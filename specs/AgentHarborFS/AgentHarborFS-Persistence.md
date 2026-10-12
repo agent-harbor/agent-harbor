@@ -64,7 +64,11 @@ state:
 ```
 
 - **Metadata** lives in SQLite (WAL journal, `synchronous=FULL`), opened
-  synchronously from the core. It holds: nodes (kind, mode, owner, times,
+  synchronously from the core. Object versions are stored once and shared
+  by every table that contains them; a table is stored as its parent's
+  table (the snapshot it was created from) plus the versions it replaced
+  or removed, so a snapshot or branch costs rows only for what changed.
+  It holds: object versions (kind, mode, owner, times,
   flags, nlink, stable inode, host identity), directory entries, streams
   (name, blob, size), extended attributes and ACLs, branches (root node,
   parent snapshot, name, materialization mode, `sealed_from_lower`,
@@ -84,25 +88,31 @@ passthrough descriptors.
 
 ## Copy-on-write model
 
-Snapshots and branches share structure, not copies:
+The model is ZFS's object set: objects have stable numbers, and each branch
+and each snapshot has its own copy-on-write object table.
 
-- Every node records the transaction that created it. A snapshot records
-  the transaction it was taken at.
-- A snapshot is its root node plus that transaction number. It is never
-  modified.
-- A branch created from a snapshot starts with the snapshot's root node.
-  A branch created from another branch's current state first snapshots it
-  implicitly.
-- Changing a node that the branch shares with a snapshot copies that node,
-  and each ancestor up to the branch root, into the branch (path copying).
-  Nodes already private to the branch are changed in place.
-- File content follows the same rule at stream level: a stream whose blob
-  is shared with a snapshot is cloned (reflink when available, copy
-  otherwise) before its first write. Kernel-backed passthrough and
-  `mmap` writes go straight to the blob, so a shared blob is cloned when a
-  file is opened for writing, before any descriptor to it is handed out.
-- A hard link is one node with several directory entries, in every branch
-  and snapshot, and survives copying.
+- Every file, directory and link is an **object** with a number (`NodeId`)
+  that is stable for its whole life, in every branch and snapshot that
+  contains it. Directory entries name objects by number. A hard link is one
+  object named by several entries.
+- Each branch and each snapshot has an **object table** mapping object
+  numbers to object versions. Tables share versions structurally.
+- `snapshot.create` copies the branch's table by reference (O(1)); the
+  snapshot's table is never modified. `branch.create` from a snapshot does
+  the same from the snapshot's table; `branch.create` from a branch's
+  current state snapshots it implicitly first.
+- Changing an object in a branch replaces that object's version in the
+  branch's table only; nothing else is copied, no parent is rewritten, and
+  open handles keep naming the same object number.
+- File content follows at stream level: a stream whose blob is shared with
+  another table is cloned (reflink when available, copy otherwise) before
+  its first write. Kernel-backed passthrough and `mmap` writes go straight
+  to the blob, so a shared blob is cloned when a file is opened for
+  writing, before any descriptor to it is handed out.
+- Open question: a snapshot taken while a passthrough descriptor is open
+  for writing shares that blob with the descriptor; writes through it after
+  the snapshot must not reach the snapshot (the descriptor is revoked and
+  reissued onto a clone, or the snapshot waits for it to close).
 
 Reclaiming space: a node or blob is reclaimed when no branch or snapshot
 can reach it. `branch.delete` and `snapshot.delete` remove the root
