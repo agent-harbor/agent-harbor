@@ -38,9 +38,9 @@
   Measured from source at the commit above: `grep -rnw agent_flags crates/*/src`
   finds the writers in `agent_launchers.rs`, `code.rs`, `acp.rs` and `task.rs`,
   and a single reader, `start.rs`, which reads only `KEY=VALUE` words. Observed
-  on 2026-10-12 while working around
-  [[file:2026-10-12-interactive-ah-codex-dies-at-startup-on-the-codex-background-server-check.org]]:
-  `-- --no-daemon` had no effect on the Codex argv.
+  on 2026-10-12 while working around interactive `ah codex` dying at startup
+  on the Codex background-server check (fixed since: Agent Harbor now passes
+  `--no-daemon` itself): `-- --no-daemon` had no effect on the Codex argv.
 
 * Suggested direction
 
