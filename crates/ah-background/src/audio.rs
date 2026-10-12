@@ -674,7 +674,7 @@ fn spawn_hold_to_talk_capture_with_control(
             if control.is_cancelled() {
                 return;
             }
-            let wav_path = match write_capture_file(&wav_data) {
+            let wav_path = match write_capture_file("hold-to-talk", &wav_data) {
                 Ok(path) => path,
                 Err(err) => {
                     let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Failed));
@@ -752,7 +752,7 @@ fn spawn_always_on_listener_with_capture(
                 }
 
                 let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Processing));
-                let wav_path = match write_capture_file(&wav_data) {
+                let wav_path = match write_capture_file("always-on", &wav_data) {
                     Ok(path) => path,
                     Err(err) => {
                         let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Failed));
@@ -762,8 +762,10 @@ fn spawn_always_on_listener_with_capture(
                 };
 
                 let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Transmitting));
+                let mut sent = false;
                 match runner.run_voice_prompt_file_with_required_leader(&wav_path, &leader_phrase) {
                     Ok(status) if status.success() => {
+                        sent = true;
                         let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Sent));
                         let _ = event_tx.send(AudioEntryEvent::Sent {
                             wav_path: wav_path.clone(),
@@ -778,7 +780,9 @@ fn spawn_always_on_listener_with_capture(
                         let _ = event_tx.send(AudioEntryEvent::Error(format!("{err:#}")));
                     }
                 }
-                if !config.save_audio {
+                // The listener hears everything said near the microphone;
+                // only speech addressed to Agent Harbor may be kept.
+                if !(sent && config.save_audio) {
                     let _ = fs::remove_file(&wav_path);
                 }
             }
@@ -849,17 +853,14 @@ pub fn wav_data_is_effectively_empty_or_silent(wav_data: &[u8]) -> bool {
     peak < 0.003
 }
 
-fn write_capture_file(wav_data: &[u8]) -> anyhow::Result<PathBuf> {
+fn write_capture_file(kind: &str, wav_data: &[u8]) -> anyhow::Result<PathBuf> {
     let dir = audio_capture_dir();
     fs::create_dir_all(&dir)
         .with_context(|| format!("creating audio capture directory {}", dir.display()))?;
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
-    let path = dir.join(format!(
-        "hold-to-talk-{}-{timestamp}.wav",
-        std::process::id()
-    ));
+    let path = dir.join(format!("{kind}-{}-{timestamp}.wav", std::process::id()));
     fs::write(&path, wav_data)
-        .with_context(|| format!("writing hold-to-talk capture {}", path.display()))?;
+        .with_context(|| format!("writing {kind} capture {}", path.display()))?;
     Ok(path)
 }
 
@@ -1940,7 +1941,9 @@ mod tests {
             always_on_enabled: true,
             leader: "Jarvis".to_string(),
             leader_suffix: "please".to_string(),
-            save_audio: false,
+            // Even when recordings are kept, speech that was not addressed
+            // to Agent Harbor is not.
+            save_audio: true,
             ..test_voice_config(true)
         };
         let worker = spawn_always_on_listener_with_capture(
@@ -1960,6 +1963,10 @@ mod tests {
 
         assert_eq!(runner.calls().len(), 1);
         assert_eq!(runner.calls()[0].1.as_deref(), Some("Jarvis, please"));
+        assert!(
+            !runner.calls()[0].0.exists(),
+            "a rejected always-on capture must be deleted"
+        );
         assert_eq!(
             states(&events),
             vec![
