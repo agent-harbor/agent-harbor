@@ -2299,6 +2299,11 @@ function TaskDetailsPageInner() {
                       initialEvents={initialActivityEvents}
                       initialEventsOwnerSessionId={initialActivityEventsOwnerSessionId}
                       class="min-h-0 flex-1"
+                      onAnswerQuestion={async (request, answer) => {
+                        const sessionId = focusedSessionId();
+                        if (!sessionId || focusedSessionIsTerminal()) return;
+                        await apiClient.answerQuestion(sessionId, request, answer);
+                      }}
                       onHeroStop={handleStopFocusedSession}
                       onSessionTerminal={() =>
                         setStreamTerminalSessionId(focusedSessionId() ?? null)

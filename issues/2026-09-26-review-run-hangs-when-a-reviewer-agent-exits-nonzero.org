@@ -55,8 +55,9 @@
   finishes nor fails reaches none of them, so the specified supervision never happens —
   not because the policy was applied wrongly, but because it is never consulted.
 
-  `ah-lib/guides/Driving-The-AH-CLI.md` adds the observable contract the run breaks: it
-  documents `<run_dir>/ah-review-*.status` as "did a worker exit, with what (absent until
+  `ah-lib/guides/Driving-The-AH-CLI.md` (since removed; its successor is
+  `ah-lib/skills/agentic-development/`) added the observable contract the run breaks: it
+  documented `<run_dir>/ah-review-*.status` as "did a worker exit, with what (absent until
   it exits)". Workers exited; no status file appeared; so the documented probe reports
   "still running" for a run that is already over. A guide is weaker ground than a spec,
   which is exactly why the gap below matters.
@@ -113,8 +114,9 @@
 
 * Related
 
-  - `ah-lib/guides/Driving-The-AH-CLI.md` — the `.status` contract this violates, and
-    its warning that liveness is not progress
+  - `ah-lib/skills/agentic-development/Liveness-And-Failure-Modes.md` — the warning that
+    liveness is not progress (the `.status` contract was in the removed
+    `ah-lib/guides/Driving-The-AH-CLI.md`)
   - `specs/Agent-Notification-Channel.md` — `session.slow`, the notification a stalled
     session is supposed to raise
   - `issues/2026-09-26-review-working-copy-default-documented-three-ways.org`

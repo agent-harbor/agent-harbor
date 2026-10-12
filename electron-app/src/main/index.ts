@@ -20,7 +20,7 @@ import {
   getAhBinaryPath,
 } from './ah-webui-subprocess';
 import { createTrayFeedbackFeed } from './tray-feedback-feed';
-import { ensureTier1Running } from './tier1-launcher';
+import { ensureBackgroundProcessRunning } from './background-process';
 import { appFeedbackEntries, feedbackNotification, LAUNCHER_CHANNEL } from './tray-activity';
 import {
   getWebuiConfig,
@@ -253,8 +253,8 @@ if (!isAutomationMode) {
 // Keep a global reference of the window object
 let mainWindow: BrowserWindow | null = null;
 // The tray icon, its activity feed and the tray channel's feedback
-// announcements belong to the resident Tier-1 launcher (`ah-tier1`), which
-// this app starts (see `ensureTier1Running`); a second tray here would put
+// announcements belong to the resident Tier-1 launcher (`ah-background`), which
+// this app starts (see `ensureBackgroundProcessRunning`); a second tray here would put
 // two Agent Harbor icons in the menu bar.
 // Feedback requests from tasks the launcher submitted come back to the
 // launcher, and this app is the surface that serves them in full
@@ -612,6 +612,7 @@ function handleDeepLink(url: string): void {
   if (mainWindow.isMinimized()) {
     mainWindow.restore();
   }
+  mainWindow.show();
   mainWindow.focus();
 
   // Navigate to the route
@@ -893,7 +894,13 @@ app.whenReady().then(async () => {
 
     // The tray icon and launcher hotkeys live in the resident Tier-1
     // launcher; make sure it is registered for login and running.
-    ensureTier1Running({ ahBinary: getAhBinaryPath(), registerAutostart: app.isPackaged });
+    ensureBackgroundProcessRunning({
+      ahBinary: getAhBinaryPath(),
+      registerAutostart: app.isPackaged,
+      // An AppImage runs from a temporary mount; relaunch it through the
+      // image itself. A development build has no executable of its own.
+      appBinary: app.isPackaged ? (process.env['APPIMAGE'] ?? process.execPath) : undefined,
+    });
 
     // Initialize global keyboard shortcuts (M7)
     // These work even when the app is not focused

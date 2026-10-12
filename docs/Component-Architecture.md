@@ -312,7 +312,7 @@ the end.
 | `agentharborfs-fuse-host`   | `agentharborfs-fuse-host`                | Linux + macOS FUSE adapter (libfuse / macFUSE). Mounts AgentHarborFS volumes.                                                                                                                                                               |
 | `agentharborfs-fuse`        | `agentharborfs-fuse`                     | Standalone FUSE binary distributed in the `agent-harbor-fs` package; mounts an AgentHarborFS workspace.                                                                                                                                     |
 | `ah lint`                   | `ah-cli`                                 | In-process linter for `.status.org` / `.milestones.org` / `.plan.org` files per `ah-lib/specs/Milestones-Files.md`.                                                                                                                         |
-| `ah-tier1`                  | `ah-tier1`                               | Tier-1 native launcher daemon with a Slint UI. M12 — empty launcher window + hotkey plumbing + Tier-2 RPC integration.                                                                                                                      |
+| `ah-background`             | `ah-background`                          | Tier-1 native launcher daemon with a Slint UI. M12 — empty launcher window + hotkey plumbing + Tier-2 RPC integration.                                                                                                                      |
 | `ah-macos-launcher`         | `ah-macos-launcher`                      | macOS sandbox launcher (library + binary). Spawns child processes under the per-session sandbox profile.                                                                                                                                    |
 | `ah-vm-provision`           | `ah-vm-provision`                        | Idempotent VM provisioning over SSH for AH fleets. Drives a chain of `ProvisionStep` impls per OS.                                                                                                                                          |
 | `ah-remote-build`           | `ah-remote-build`                        | Remote build execution on VMs after Mutagen sync.                                                                                                                                                                                           |
@@ -1196,7 +1196,7 @@ route through. Source: `crates/llm-api-proxy/src/main.rs`. The
 `libah-expected-events-notifier` shim (§2.8) lets external recorders
 push expected-event notifications into a shared proxy.
 
-## 3.15 `ah-tier1` (Tier-1 launcher daemon)
+## 3.15 `ah-background` (Tier-1 launcher daemon)
 
 The M12 Tier-1 launcher daemon with the Slint UI. Runs as a
 long-lived process providing a system-wide quick-launch surface
@@ -1488,7 +1488,7 @@ to its events.
   to construct a `GenericRestTaskManager` for tests.
 
 Test-only impls (in `crates/ah-tui/tests/`, `crates/ah-cli/tests/`,
-`crates/ah-tier1/tests/m12f_submission_rpc.rs`): recording /
+`crates/ah-background/tests/m12f_submission_rpc.rs`): recording /
 capturing / closing / completing variants.
 
 ## 4.9 `AgentExecutor` (per-agent binary plug-in point)

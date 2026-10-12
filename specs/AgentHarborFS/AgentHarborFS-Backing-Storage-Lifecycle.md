@@ -417,7 +417,7 @@ compression = "zstd"
 
 ### What a HostFs backstore is
 
-A HostFs backstore directory is **process-scoped state**, not durable storage. `HostFsBackend` names content blobs from an in-memory counter that starts at 1 in every process, and every mapping from an overlay path to a blob lives in the owning `FsCore`'s memory. When the processes using a backstore are gone, nothing can read it again, and a second process pointed at the same directory would overwrite the first one's blobs. Two rules follow:
+A **scratch** HostFs backstore directory is **process-scoped state**, not durable storage. (A persistent store is different: it is reopened by its next owner and never swept; see [AgentHarborFS-Persistence.md](AgentHarborFS-Persistence.md). This section covers scratch backstores only.) `HostFsBackend` names content blobs from an in-memory counter that starts at 1 in every process, and every mapping from an overlay path to a blob lives in the owning `FsCore`'s memory. When the processes using a backstore are gone, nothing can read it again, and a second process pointed at the same directory would overwrite the first one's blobs. Two rules follow:
 
 1. Every process that creates a HostFs backstore by default gets a **directory of its own** — never a fixed per-workspace path shared with, or inherited from, another process.
 2. The directory must be removed when its last user is gone — including when that user was killed and ran no cleanup code.

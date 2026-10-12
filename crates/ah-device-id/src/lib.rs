@@ -201,7 +201,7 @@ pub enum MachineIdSource {
 /// The environmental inputs of a device-id resolution, bundled so they can be
 /// swapped wholesale in tests.
 ///
-/// Mirrors the `AutostartPaths::for_test` precedent in `ah-tier1`: production
+/// Mirrors the `AutostartPaths::for_test` precedent in `ah-background`: production
 /// code calls [`DeviceIdentity::for_host`], tests call
 /// [`DeviceIdentity::for_test`], and both then run the identical
 /// [`DeviceIdentity::resolve`] body.

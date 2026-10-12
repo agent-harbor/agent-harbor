@@ -11,6 +11,10 @@
  * Supported URL forms:
  * - `agent-harbor://task/<id>` -> Navigate to task page `/tasks/<id>`
  * - `agent-harbor://task/<id>?tui=1` -> Navigate to task page (TUI launch is future work)
+ * - `agent-harbor://task/<id>?feedback=<feedback_id>` -> Navigate to the task
+ *   page with that feedback request open (`/tasks/<id>?feedback=<feedback_id>`),
+ *   the route a feedback delivery link names. The Tier-1 tray opens its
+ *   feedback announcements this way so they land in the app.
  * - `agent-harbor://shared/<session_id>?st=<token>` -> Navigate to the scoped
  *   read-only shared-session viewer `/shared/<session_id>?st=<token>` — the same
  *   view the web permalink `<origin>/s/<session_id>?st=<token>` resolves to
@@ -41,6 +45,9 @@ export const PROTOCOL_SCHEME = 'agent-harbor';
  */
 export const TASK_ID_PATTERN = /^[A-Za-z0-9_-]{6,128}$/;
 
+/** Feedback request ids carried by `?feedback=` (opaque, URL-safe). */
+export const FEEDBACK_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
+
 // ============================================================================
 // Types
 // ============================================================================
@@ -58,6 +65,8 @@ export interface TaskUrlAction {
   taskId: string;
   /** Whether to also launch TUI follow view (future work) */
   launchTui: boolean;
+  /** The feedback request to open on the task page, when given. */
+  feedbackId?: string;
 }
 
 /**
@@ -238,12 +247,21 @@ function parseTaskUrl(parsedUrl: URL): ParseResult {
   const tuiParam = parsedUrl.searchParams.get('tui');
   const launchTui = tuiParam === '1' || tuiParam === 'true';
 
+  const feedbackId = parsedUrl.searchParams.get('feedback');
+  if (feedbackId !== null && !FEEDBACK_ID_PATTERN.test(feedbackId)) {
+    return {
+      success: false,
+      error: `Invalid feedback ID "${feedbackId}": must be 1-128 URL-safe characters`,
+    };
+  }
+
   return {
     success: true,
     action: {
       type: 'task',
       taskId,
       launchTui,
+      ...(feedbackId !== null ? { feedbackId } : {}),
     },
   };
 }
@@ -319,6 +337,9 @@ function parseSharedSessionUrl(parsedUrl: URL): ParseResult {
  */
 export function getWebuiRoute(action: ParsedUrl): string {
   if (action.type === 'task') {
+    if (action.feedbackId) {
+      return `/tasks/${action.taskId}?feedback=${encodeURIComponent(action.feedbackId)}`;
+    }
     return `/tasks/${action.taskId}`;
   }
 

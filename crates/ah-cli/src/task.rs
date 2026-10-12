@@ -1337,6 +1337,7 @@ impl TaskCreateArgs {
                 .and_then(ah_domain_types::AgentSoftware::from_str_flexible),
             json,
             branch: None,
+            final_message: None,
         };
         crate::detach::run_detachable(
             work,
@@ -2658,23 +2659,23 @@ impl TaskCreateArgs {
         let Some(required_leader) = &self.voice_required_leader else {
             return Ok(transcript);
         };
-        let normalized = transcript.trim_start();
-        let leader = required_leader.trim();
-        if leader.is_empty() {
-            anyhow::bail!("--voice-required-leader must not be empty");
+        // The same matcher the always-on listener's phrase is defined by
+        // (ah_voice::leader), so a transcript like "Harbour. Please …" counts.
+        let config =
+            ah_voice::LeaderPhraseConfig::from_phrase(required_leader).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--voice-required-leader must be a leader and a suffix, like 'Harbor, please'"
+                )
+            })?;
+        let result = ah_voice::strip_leader_phrase(&transcript, &config);
+        match result.command {
+            Some(command) => Ok(command),
+            None => anyhow::bail!(
+                "Voice prompt did not start with required leader phrase '{}' ({:?})",
+                required_leader.trim(),
+                result.reject_reason
+            ),
         }
-        let normalized_lower = normalized.to_ascii_lowercase();
-        let leader_lower = leader.to_ascii_lowercase();
-        if !normalized_lower.starts_with(&leader_lower) {
-            anyhow::bail!(
-                "Voice prompt did not start with required leader phrase '{}'",
-                leader
-            );
-        }
-        Ok(normalized[leader_lower.len()..]
-            .trim_start_matches(|c: char| c == ',' || c == ':' || c == '-' || c.is_whitespace())
-            .trim()
-            .to_owned())
     }
 
     /// Record audio from the microphone, transcribe, and apply domain correction.

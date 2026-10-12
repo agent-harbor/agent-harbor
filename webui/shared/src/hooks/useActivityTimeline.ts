@@ -29,6 +29,7 @@
  * ```
  */
 
+import { AgentQuestionLifecycle } from '../components/task-details/cards/agent-question-lifecycle.js';
 import { createSignal, createEffect, onCleanup, createMemo, type Accessor } from 'solid-js';
 import type { SessionEventSubscriber } from '../lib/sse-manager.js';
 import {
@@ -970,6 +971,7 @@ export function useActivityTimeline(
   // it annotates. Retain the latest unresolved batch until hydration identifies
   // the corresponding most recent historical activity card.
   const pendingActivityLinkSpans = createPendingActivityLinkSpansSlot();
+  const questionLifecycle = new AgentQuestionLifecycle(sessionEventTimestampOrderKey);
   let observedSessionId: string | undefined;
 
   function retainPendingActivityLinkSpans(event: LinkSpansEvent): void {
@@ -1056,6 +1058,7 @@ export function useActivityTimeline(
     let changed = false;
     const hydrationPlan = planActivityLinkSpansHydration(scopedEvents);
     for (const event of scopedEvents) {
+      questionLifecycle.observe(event);
       const key = eventKey(event);
       const alreadyHydrated = hydratedInitialEventKeys.has(key);
 
@@ -1101,6 +1104,7 @@ export function useActivityTimeline(
         ? lastLiveActivityCardId
         : hydrationPlan.latestActivityCardId;
 
+    changed = questionLifecycle.apply(timelineVM) || changed;
     setHasInitialEventData(true);
     setIsLoading(false);
     if (changed) {
@@ -1129,6 +1133,8 @@ export function useActivityTimeline(
       updateConnectionState('connected');
       setIsLoading(false);
     }
+
+    if (questionLifecycle.observe(event) && questionLifecycle.apply(timelineVM)) triggerUpdate();
 
     // Handle status events separately (they don't create cards)
     if (isStatusEvent(event)) {
@@ -1185,6 +1191,7 @@ export function useActivityTimeline(
     // Convert event to activity card
     const card = convertSessionEventToCard(event);
     if (card && addCardIfNew(card, 'live')) {
+      if (card.type === 'agent-question') questionLifecycle.apply(timelineVM);
       triggerUpdate();
     }
 
@@ -1294,6 +1301,7 @@ export function useActivityTimeline(
     observedSessionId = sid;
     timelineVM = createTimelineVM();
     hydratedInitialEventKeys.clear();
+    questionLifecycle.clear();
     renderedCardKeys.clear();
     subAgentVMs.clear();
     pendingActivityLinkSpans.clear();

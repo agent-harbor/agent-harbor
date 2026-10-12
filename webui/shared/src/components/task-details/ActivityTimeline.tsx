@@ -89,6 +89,7 @@ import { UserCard } from './cards/UserCard.js';
 import { TaskCompletedCard } from './cards/TaskCompletedCard.js';
 import { PlanCard, type PlanEntry, type PlanEntryPriority } from './cards/PlanCard.js';
 import { LlmRequestCard } from './cards/LlmRequestCard.js';
+import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { AgentQuestionCard } from './cards/AgentQuestionCard.js';
 import { HeroCardVM } from '../../viewmodel/hero-card-vm.js';
 import {
@@ -129,7 +130,7 @@ export interface ActivityTimelineProps {
    * (AQA M6). The host delivers the answer via `ApiClient.answerQuestion`,
    * which unblocks the agent. `requestId` is the question's originating id.
    */
-  onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void;
+  onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void | Promise<void>;
   /**
    * Click-to-open handler: invoked with the resolved target when a detected
    * file-path link in activity text (thought / command output) is clicked.
@@ -185,8 +186,10 @@ export interface ActivityTimelineViewProps {
   onHeroStop?: () => void;
   /** Callback when a branch insertion point is clicked */
   onBranch?: (position: number, momentId?: string) => void;
+  /** Terminal sessions cannot have a pending question, even with partial history. */
+  questionsResolved?: boolean;
   /** Callback when a human answers an inline blocking `agentQuestion` card. */
-  onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void;
+  onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void | Promise<void>;
   /** Click-to-open handler for detected file-path links in activity text. */
   onOpenFileLink?: OpenFileLinkHandler;
   /** Whether branching is disabled (e.g., during processing) */
@@ -231,10 +234,12 @@ function formatTimestamp(date: Date): string {
  * @param card - The activity card
  * @returns Brief summary string
  */
-function getCardSummary(card: ActivityCardType): string {
+function getCardSummary(card: ActivityCardType, questionsResolved = false): string {
   const content = card.content as Record<string, unknown>;
 
   switch (card.type) {
+    case 'agent-question':
+      return `Agent question ${questionsResolved || content['answered'] === true ? 'resolved' : 'pending'}: ${content['prompt'] ?? ''}`;
     case 'thought': {
       const text = (content['text'] as string) ?? '';
       // Truncate for announcement
@@ -290,10 +295,6 @@ function getCardSummary(card: ActivityCardType): string {
       const label = displayOrchestrationKind(kind);
       return description ? `${label}: ${description}` : label;
     }
-    case 'agent-question': {
-      const prompt = (content['prompt'] as string) ?? 'Agent question';
-      return prompt.length > 50 ? `${prompt.slice(0, 50)}...` : prompt;
-    }
     default:
       return 'Activity';
   }
@@ -311,8 +312,9 @@ function renderCardContent(
   card: ActivityCardType,
   isDimmed: boolean,
   _onSelect?: (eventId: string) => void,
-  onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void,
+  onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void | Promise<void>,
   onOpenFileLink?: OpenFileLinkHandler,
+  questionsResolved?: boolean,
 ): JSX.Element {
   const timestamp = formatTimestamp(card.timestamp);
   const content = card.content as Record<string, unknown>;
@@ -539,12 +541,14 @@ function renderCardContent(
       const options = (content['options'] as SessionAgentQuestionOption[]) ?? [];
 
       const questionProps: import('./cards/AgentQuestionCard.js').AgentQuestionCardProps = {
+        answered: questionsResolved || content['answered'] === true,
         request,
         kind,
         prompt,
         options,
         timestamp,
       };
+      if (content['answer']) questionProps.answer = content['answer'] as AgentQuestionAnswer;
       if (isDimmed) questionProps.isDimmed = isDimmed;
       if (onAnswerQuestion) {
         questionProps.onSubmit = answer => onAnswerQuestion(request, answer);
@@ -576,6 +580,18 @@ function renderCardContent(
  * https://www.w3.org/WAI/ARIA/apg/patterns/feed/
  */
 export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Element {
+  const [answerVersion, setAnswerVersion] = createSignal(0);
+  const handleAnswerQuestion = async (request: string, answer: AgentQuestionAnswer) => {
+    const timeline = props.timeline;
+    await props.onAnswerQuestion?.(request, answer);
+    for (const card of timeline.cards) {
+      const content = card.content as Record<string, unknown>;
+      if (card.type === 'agent-question' && content['request'] === request) {
+        timeline.updateCard({ ...card, content: { ...content, answered: true, answer } });
+      }
+    }
+    setAnswerVersion(version => version + 1);
+  };
   // Scroll container ref
   const [scrollContainerRef, setScrollContainerRef] = createSignal<HTMLElement>();
 
@@ -590,10 +606,12 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
   // Card count for focus management
   const cardCount = createMemo(() => {
     void props.updateTrigger;
+    answerVersion();
     return props.timeline.cards.length;
   });
   const isTimelineEmpty = createMemo(() => {
     void props.updateTrigger;
+    answerVersion();
     return props.timeline.isEmpty;
   });
 
@@ -691,10 +709,12 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
 
   // Track previous card count for announcements
   let previousCardCount = props.timeline.cards.length;
+  let pendingQuestions = new Set<string>();
 
   // Announce new cards when they appear
   createEffect(() => {
     void props.updateTrigger;
+    answerVersion();
     const cards = props.timeline.cards;
     const currentCount = cards.length;
 
@@ -708,6 +728,16 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
       }
     }
 
+    const nextPending = new Set<string>();
+    for (const card of cards) {
+      if (card.type !== 'agent-question') continue;
+      const resolved =
+        props.questionsResolved || (card.content as Record<string, unknown>)['answered'] === true;
+      if (!resolved) nextPending.add(card.id);
+      else if (pendingQuestions.has(card.id))
+        announce('Agent question resolved; it is no longer awaiting an answer.');
+    }
+    pendingQuestions = nextPending;
     previousCardCount = currentCount;
   });
 
@@ -758,19 +788,28 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
     }
   });
 
-  // Get cards to render (all cards or visible range based on virtual scrolling)
-  const cardsToRender = createMemo(() => {
+  // Keep pending question components mounted across selection and SSE updates;
+  // recreating every wrapper object would erase the answer while it is typed.
+  const cardsToRender = createMemo<
+    Array<{ card: ActivityCardType; index: number; resolved: boolean }>
+  >(previous => {
+    answerVersion();
     void props.updateTrigger;
     const cards = props.timeline.cards;
-    if (!shouldVirtualScroll()) {
-      return cards.map((card, index) => ({ card, index }));
-    }
-
-    // Use virtual scroll visible indices
-    return virtualScroll.visibleIndices().map(index => ({
-      card: cards[index]!,
-      index,
-    }));
+    const resolved = props.questionsResolved ?? false;
+    const previousByCard = new Map(previous?.map(entry => [entry.card, entry]));
+    const indices = shouldVirtualScroll()
+      ? virtualScroll.visibleIndices()
+      : cards.map((_, index) => index);
+    return indices.map(index => {
+      const card = cards[index]!;
+      const existing = previousByCard.get(card);
+      return card.type === 'agent-question' &&
+        existing?.index === index &&
+        existing.resolved === resolved
+        ? existing
+        : { card, index, resolved };
+    });
   });
 
   return (
@@ -872,7 +911,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                 const timestamp = formatTimestamp(card.timestamp);
                 const ariaLabel = generateCardAriaLabel(
                   card.type,
-                  getCardSummary(card),
+                  getCardSummary(card, props.questionsResolved),
                   timestamp,
                   index + 1,
                   cardCount(),
@@ -911,8 +950,9 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                       card,
                       isDimmed,
                       props.onEventSelect,
-                      props.onAnswerQuestion,
+                      props.onAnswerQuestion ? handleAnswerQuestion : undefined,
                       props.onOpenFileLink,
+                      props.questionsResolved,
                     )}
                   </div>
                 );
@@ -931,7 +971,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
               const timestamp = formatTimestamp(card.timestamp);
               const ariaLabel = generateCardAriaLabel(
                 card.type,
-                getCardSummary(card),
+                getCardSummary(card, props.questionsResolved),
                 timestamp,
                 index + 1,
                 cardCount(),
@@ -964,8 +1004,9 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                     card,
                     isDimmed,
                     props.onEventSelect,
-                    props.onAnswerQuestion,
+                    props.onAnswerQuestion ? handleAnswerQuestion : undefined,
                     props.onOpenFileLink,
+                    props.questionsResolved,
                   )}
                 </div>
               );
@@ -1388,6 +1429,7 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
         <ActivityTimelineView
           sessionId={props.sessionId}
           timeline={timeline()}
+          questionsResolved={isTerminalStatus(props.sessionStatus ?? '')}
           updateTrigger={updateTrigger()}
           isLoading={isLoading()}
           connectionState={connectionState()}

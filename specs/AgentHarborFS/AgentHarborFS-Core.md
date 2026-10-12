@@ -697,7 +697,7 @@ core.close(h)?;
 - Snapshot immutability: once created, a snapshot’s tree and file contents are never modified.
 - Branch isolation: changes in one branch are not visible in any other branch unless explicitly copied.
 - Handle stability: a `HandleId` references a node version within the branch context that opened it; switching process bindings does not retarget existing handles.
-- Crash safety (in‑memory semantics): operations are linearizable at API boundaries; on process crash, no partial in‑core corruption is observable after restart.
+- Crash safety: operations are linearizable at API boundaries. With a persistent store, a restart after any termination reopens the state of the last committed transaction, with every snapshot and branch it contains ([AgentHarborFS-Persistence.md](AgentHarborFS-Persistence.md)); a scratch core starts empty.
 
 ### Extensibility Hooks
 

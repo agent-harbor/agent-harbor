@@ -1,0 +1,33 @@
+#+TITLE: Spec-wide lint fails on existing glossary emphasis
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ f1f8fcdd7
+  :area: specs/Glossary.md
+  :END:
+
+* Observed
+
+  While validating the agent-question review fixes, running
+  =nix develop --command just lint-specs= exited 1. The Markdown phase
+  reported two MD049 errors at =specs/Glossary.md:464:27= and
+  =specs/Glossary.md:464:32=: expected underscore emphasis, found asterisk.
+  The glossary is unchanged from the listed commit. The command stopped
+  before the later link, spelling, prose, and Mermaid checks.
+
+  Log: =/tmp/aq-spec-lint.log=. Changed-file checks of Session-Lifecycle.md
+  pass; the failure is in the broader repository gate.
+
+* Expected
+
+  =specs/AGENTS.md= says: "Before committing any change to the `specs/`
+  folder, run `just lint-specs` from the project root."
+  The repository baseline should pass that gate so an unrelated spec
+  clarification can be validated without editing glossary content.
+
+* Suggested fix
+
+  Normalize the two emphasis delimiters on the affected glossary line and
+  rerun =just lint-specs= to expose any subsequent gate failures.

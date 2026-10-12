@@ -274,7 +274,7 @@ App → Kernel VFS → FUSE/FSKit → Adapter → read(backstore_handle) → Ada
 
 2. **Shared page cache**: When multiple processes read the same file via AgentHarborFS, the kernel caches the backstore file once. Without KBP, each FUSE response would copy data separately.
 
-3. **Persistence**: Backstore files survive daemon crashes; restart and resume without data loss.
+3. **Persistence**: a persistent store's content and metadata survive the hosting process; a restart reopens every snapshot and branch ([AgentHarborFS-Persistence.md](AgentHarborFS-Persistence.md)). Scratch backstores are not persistent.
 
 4. **Native snapshots**: KBP on APFS/Btrfs/ZFS can use `clonefile()`/reflink for O(1) snapshots.
 

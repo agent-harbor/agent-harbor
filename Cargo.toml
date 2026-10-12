@@ -57,6 +57,7 @@ members = [
   "crates/ah-automation-pacing",
   # Shared session-lifecycle primitives for `ah browser` and `ah desktop`
   "crates/ah-automation-sessions",
+  "crates/ah-background",
   # Interactive background process management for agent systems
   "crates/ah-background-proc",
   "crates/ah-bot-manager",
@@ -256,7 +257,6 @@ members = [
   # Shared resolution of built test artifacts; honors CARGO_TARGET_DIR
   "crates/ah-test-paths",
   "crates/ah-test-scenarios",
-  "crates/ah-tier1",
   # RFC 6962 transparency log, shared by the native root of trust (TPWI M23)
   # and the platform's SDK release verifier (TPWI M13). It is a PARENT crate
   # because the dependency direction is platform -> parent; `ah-platform-api`
@@ -419,6 +419,7 @@ ah-analytics = { path = "./crates/ah-analytics" }
 ah-authenticator = { path = "./crates/ah-authenticator" }
 ah-automation-pacing = { path = "./crates/ah-automation-pacing" }
 ah-automation-sessions = { path = "./crates/ah-automation-sessions" }
+ah-background = { path = "./crates/ah-background" }
 ah-background-proc = { path = "./crates/ah-background-proc" }
 ah-bot-manager = { path = "./crates/ah-bot-manager" }
 ah-browser-detect = { path = "./crates/ah-browser-detect" }
@@ -528,7 +529,6 @@ ah-static-inject = { path = "./crates/ah-static-inject" }
 ah-sudo-broker = { path = "./crates/ah-sudo-broker" }
 ah-test-paths = { path = "./crates/ah-test-paths" }
 ah-test-scenarios = { path = "./crates/ah-test-scenarios" }
-ah-tier1 = { path = "./crates/ah-tier1" }
 ah-transparency-log = { path = "./crates/ah-transparency-log" }
 # ah-tui-test = { path = "./crates/ah-tui-test" } # Temporarily disabled - needs updates for new TUI architecture
 ah-tui = { path = "./crates/ah-tui" }

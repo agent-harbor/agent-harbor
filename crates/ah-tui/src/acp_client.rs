@@ -760,7 +760,7 @@ async fn send_initial_prompt(
 /// launch with **no** prompt is an empty start (`specs/CLI/direct-launchers.md`
 /// § "Starting empty"): it "has run no turn, and waits for
 /// `ah session prompt <id>`", and "the session it produces is a conversation, not
-/// a single turn" (`ah-lib/skills/Agentic-Development-With-Agent-Harbor.md`).
+/// a single turn" (`ah-lib/skills/agentic-development/Sessions.md`).
 /// Treating it as one turn withheld the reverse prompt channel from it and
 /// discarded any socket prompt that did arrive, so the documented loop could
 /// not deliver a single prompt

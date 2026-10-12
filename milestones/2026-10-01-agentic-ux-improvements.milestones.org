@@ -445,8 +445,9 @@
     =crates/ah-cli/tests/cli_doc_flag_parity.rs= enforces an opt-in table and
     there is no heading for this group to resolve against (=specs/CLI/= holds
     =agent-sandbox.md= and nothing for =ah agent= itself). The agent-facing
-    documentation is in =ah-lib/guides/Driving-The-AH-CLI.md= § "Say when you
-    confirm something", which is where an agent actually reads it, plus the spec
+    documentation is in =ah-lib/skills/agentic-development/Confirmed-Issues.md=
+    (formerly =ah-lib/guides/Driving-The-AH-CLI.md= § "Say when you confirm
+    something"), which is where an agent actually reads it, plus the spec
     section. Adding the group to =specs/CLI/= is a documentation task of its own
     and would be the prerequisite for a parity row.
   - *A cell now drives a confirmation out of a real fan-out's reviewer, and the

@@ -706,6 +706,7 @@ mod tests {
                 disposition: Some(ReviewDisposition::Released.as_str()),
                 attempts: &attempts,
                 failure: None,
+                conclusion: None,
             },
         )
         .expect("store the run's report");
@@ -796,6 +797,7 @@ mod tests {
                 disposition: None,
                 attempts: &attempts,
                 failure: None,
+                conclusion: None,
             },
         )
         .expect("record the live phase");

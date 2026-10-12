@@ -1,0 +1,4 @@
+/zahary/m/dev/runquota/tests/integration/t_shared_endpoint_second_uid.nim(290, 2
+7): Check failed: report.hasKey("uid")
+/zahary/m/dev/runquota/tests/integration/t_shared_endpoint_second_uid.nim(310, 1
+4): Check failed: false

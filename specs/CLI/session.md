@@ -196,11 +196,30 @@ DESCRIPTION
       difference between "done" and "done, and something of yours is still
       allocated", and the next action names it instead of "nothing".
 
+  A session with NO workers — a direct agent launch such as
+  `ah codex --detach`, or a command that does its work itself — has no worker
+  clause in either line: its outcome is the agent process's exit status, which
+  says nothing about whether the work is done. Its agent-written section is
+  the agent's own FINAL MESSAGE, copied from the detached log when the run
+  settles and framed under the same external banner as a worker's account. It
+  is recovered where the output has a readable boundary — `codex exec`'s last
+  `codex` section, and `claude --print`'s output (plain text, or the `result`
+  object of `--output-format json|stream-json`). An interactive TUI's byte
+  stream, `codex exec --json` and an ACP launch are not read. The next action
+  sends a reader to `--detail` when the final message was recovered, and to
+  the log (`--artifacts`) when it was not. The final message is never carried
+  in `session.finished`. Only the last 256 KiB of the log are read, the
+  message keeps its last 200 lines and 16 KiB, and every escape sequence and
+  control character other than newline and tab is removed from it both when it
+  is stored and when it is rendered, so an agent's words cannot drive the
+  reader's terminal.
+
 ARGS
   ID   The session or run id the notification named
 
 OPTIONS
-  --detail      Include each worker's own account of what it did
+  --detail      Include each worker's own account of what it did, or a
+                worker-less session's agent's final message
   --artifacts   Print the run's artifact paths (debugging; not the advertised
                 interface)
 ```

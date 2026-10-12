@@ -1201,3 +1201,55 @@ fn test_native_tui_recognizer_per_supported_agent() {
         }
     }
 }
+
+/// Negative captures exercise the same vt100 boundary as the positive goldens.
+#[test]
+fn codex_negative_golden_screens_are_not_questions() {
+    for name in [
+        "codex_negative_wrapped_checks",
+        "codex_negative_unfocused",
+        "codex_negative_two_cursors",
+        "codex_negative_out_of_order",
+        "codex_negative_skipped_number",
+        "codex_negative_wrapped_punctuation",
+    ] {
+        let parser = golden_parser(name);
+        let result = recognize(QuestionAgent::Codex, parser.screen());
+        let log = write_unique_test_log(name, &format!("{result:#?}"));
+        assert!(result.is_none(), "{name}: {}", log_hint(&log));
+    }
+}
+
+#[test]
+fn codex_menu_survives_transcript_numbers() {
+    for name in [
+        "codex_menu_transcript_list",
+        "codex_menu_wrapped_output",
+        "codex_menu_trailing_number",
+        "codex_menu_quoted_cursor",
+    ] {
+        let parser = golden_parser(name);
+        let question = recognize(QuestionAgent::Codex, parser.screen()).expect(name);
+        let baseline = golden_parser("codex_single_choice");
+        let expected = recognize(QuestionAgent::Codex, baseline.screen()).unwrap();
+        assert_eq!(question.prompt, expected.prompt);
+        if let RecognizedKind::Choice { options, .. } = question.kind {
+            assert_eq!(options.len(), 2, "{name}");
+        } else {
+            panic!("expected choice");
+        }
+    }
+}
+
+#[test]
+fn codex_upstream_and_scrolled_menus() {
+    for name in ["codex_upstream_options", "codex_scrolled_options"] {
+        let parser = golden_parser(name);
+        let question = recognize(QuestionAgent::Codex, parser.screen()).expect(name);
+        let RecognizedKind::Choice { options, .. } = question.kind else {
+            panic!("choice");
+        };
+        assert_eq!(options.len(), 3);
+        assert_eq!(options.iter().filter(|option| option.focused).count(), 1);
+    }
+}

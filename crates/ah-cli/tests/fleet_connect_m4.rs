@@ -21,8 +21,8 @@ use std::process::Command;
 use std::sync::Mutex;
 
 use ah_core::resident::autostart::{
-    AutostartEngine, AutostartPaths, AutostartPlatform, AutostartSpec, CommandOutput,
-    CommandRunner, CommandSpec, DAEMON_APP, TIER1_APP, elevation_reason,
+    AutostartEngine, AutostartPaths, AutostartPlatform, AutostartSpec, BACKGROUND_APP,
+    CommandOutput, CommandRunner, CommandSpec, DAEMON_APP, elevation_reason,
 };
 
 // =============================================================================
@@ -174,7 +174,7 @@ fn test_resident_mode_toggles_never_elevate() {
             AutostartPaths::for_test(temp.path().join("home"), Some(temp.path().join("config")));
         let runner = RecordingSupervisor::default();
 
-        for app in [DAEMON_APP, TIER1_APP] {
+        for app in [DAEMON_APP, BACKGROUND_APP] {
             let engine = AutostartEngine::new(platform, paths.clone(), app, &runner).with_uid(501);
             let spec = AutostartSpec::new(app, &program)
                 .with_args(["server", "start"])
@@ -621,9 +621,9 @@ fn test_package_postinstall_activates_no_resident_mode() {
     let mut staged: Vec<PathBuf> = Vec::new();
     for (platform, app) in [
         (AutostartPlatform::Linux, DAEMON_APP),
-        (AutostartPlatform::Linux, TIER1_APP),
+        (AutostartPlatform::Linux, BACKGROUND_APP),
         (AutostartPlatform::Macos, DAEMON_APP),
-        (AutostartPlatform::Macos, TIER1_APP),
+        (AutostartPlatform::Macos, BACKGROUND_APP),
     ] {
         let paths = AutostartPaths::for_test(uninstall_home.clone(), None);
         let runner = RecordingSupervisor::default();
@@ -779,7 +779,7 @@ fn test_package_postinstall_activates_no_resident_mode() {
         // mode behind the user's back is equally forbidden through either.
         "ah server autostart enable",
         "ah daemon autostart enable",
-        "ah-tier1 install",
+        "ah-background install",
         "ah server install",
     ];
     for relative in INSTALL_TIME_SCRIPTS {
@@ -803,6 +803,7 @@ fn test_package_postinstall_activates_no_resident_mode() {
     let cask = read_repo("packaging/homebrew/agent-harbor.rb.cask");
     for label in [
         "com.agent-harbor.daemon",
+        "com.agent-harbor.background",
         "com.agent-harbor.tier1",
         "com.agent-harbor.server",
     ] {

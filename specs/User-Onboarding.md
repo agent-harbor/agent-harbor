@@ -328,7 +328,7 @@ Exposed by `ah-rest-server` at `/api/onboard/*`:
   "autostart": {
     "enabled": true,
     "unavailable_reason": null,
-    "registration": "/Users/alice/Library/LaunchAgents/com.agent-harbor.tier1.plist"
+    "registration": "/Users/alice/Library/LaunchAgents/com.agent-harbor.background.plist"
   },
   "accept_remote_tasks": { "enabled": true, "unavailable_reason": null },
   "quick_launch_shortcuts": { "enabled": true, "unavailable_reason": null },
@@ -823,7 +823,7 @@ much of a fleet if the machine they are sitting at contributes nothing to it.
 - Confirming with the box checked calls `set_mode(Autostart, true)`, which
   writes the per-user login registration (LaunchAgent / `systemd --user` unit /
   `HKCU\…\Run` entry) through the same three backends
-  `crates/ah-tier1/src/autostart.rs` already implements for the Tier-1 launcher.
+  `crates/ah-background/src/autostart.rs` already implements for the Tier-1 launcher.
 - **No elevation, ever.** If a platform offers no non-elevating per-user
   registration, `detect_modes()` reports it `unsupported`, the checkbox is
   omitted, and the step counter adjusts. It is never degraded into a sudo

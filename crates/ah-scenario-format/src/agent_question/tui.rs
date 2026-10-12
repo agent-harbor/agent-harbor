@@ -465,25 +465,52 @@ impl QuestionDriver {
 /// selected option is prefixed with `›` (U+203A), unselected with two spaces.
 /// (Faithful to `codex-rs/tui/src/selection_list.rs::selection_option_row`.)
 fn recognize_codex(lines: &[String]) -> Option<RecognizedQuestion> {
-    let mut options = Vec::new();
-    let mut prompt = None;
-    for (row, line) in lines.iter().enumerate() {
+    // Work upwards from the bottom pane: transcript text may itself quote an
+    // older focused menu. Only the candidate block must contain one focus row.
+    let focus = lines.iter().enumerate().rev().find_map(|(row, line)| {
         let trimmed = line.trim_start();
-        if let Some((focused, label)) = parse_numbered_option(trimmed, '›') {
-            options.push(RecognizedOption {
-                row,
-                label,
-                focused,
-                selected: focused,
-            });
-        } else if !trimmed.is_empty() && options.is_empty() && !is_chrome(trimmed) {
-            // The most recent non-empty, non-chrome line before the options is the prompt.
-            prompt = Some(trimmed.to_string());
+        (trimmed.starts_with('›') && parse_numbered_option(trimmed, '›').is_some()).then_some(row)
+    })?;
+    recognize_codex_block(lines, focus)
+}
+
+fn recognize_codex_block(lines: &[String], focus: usize) -> Option<RecognizedQuestion> {
+    let is_option = |line: &String| parse_numbered_option(line.trim_start(), '›').is_some();
+    let start = lines[..focus]
+        .iter()
+        .rposition(|line| !is_option(line))
+        .map_or(0, |row| row + 1);
+    let end = lines
+        .iter()
+        .enumerate()
+        .skip(focus + 1)
+        .find_map(|(row, line)| (!is_option(line)).then_some(row))
+        .unwrap_or(lines.len());
+    let mut options = Vec::new();
+    let mut previous = None;
+    for (offset, line) in lines[start..end].iter().enumerate() {
+        let trimmed = line.trim_start();
+        let (focused, label) = parse_numbered_option(trimmed, '›')?;
+        let (_, numbered) = strip_cursor(trimmed, '›');
+        let (number, _) = numbered.trim_start().split_once(". ")?;
+        let number = number.parse::<usize>().ok()?;
+        // A scrolled window may start after 1, but visible rows must remain
+        // consecutive. Parenthesized diagnostics are never Codex options.
+        if number == 0 || previous.is_some_and(|prev| number != prev + 1) {
+            return None;
         }
+        previous = Some(number);
+        options.push(RecognizedOption {
+            row: start + offset,
+            label,
+            focused,
+            selected: focused,
+        });
     }
-    if options.is_empty() {
+    if options.iter().filter(|option| option.focused).count() != 1 {
         return None;
     }
+    let prompt = nearest_question_prompt(&lines[..start]);
     Some(RecognizedQuestion {
         agent: QuestionAgent::Codex,
         prompt: prompt.unwrap_or_default(),

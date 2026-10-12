@@ -297,7 +297,15 @@ urlencoding = "2.1"
 
 # OpenAPI
 utoipa = { version = "5", features = ["axum_extras", "chrono", "uuid"] }
-utoipa-swagger-ui = { version = "9", features = ["axum", "vendored"] }
+# Pinned to 8, not 9: this lock is the vendor source for every Rust package
+# (nix/workspace-rust-platform.nix vendors from it and builds --offline), and
+# the generated workspace source overlays platform/crates/ah-admin-api as a
+# member. That crate serves an axum 0.7 Router, so it needs the swagger-ui
+# major built for axum 0.7 -- 9 targets axum 0.8 and fails to .merge(). Nothing
+# here imports the crate (handlers::openapi::swagger_ui serves its own HTML),
+# so this declaration exists to keep the version vendored for the overlay;
+# raising it requires moving ah-admin-api to axum 0.8 first.
+utoipa-swagger-ui = { version = "8", features = ["axum", "vendored"] }
 
 # UUID generation
 uuid = { workspace = true }
