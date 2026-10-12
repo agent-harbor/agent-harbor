@@ -163,7 +163,12 @@ describe('agent question resolution', () => {
     await waitFor(() => expect(screen.queryByTestId('agent-question-submit')).toBeNull());
     receive(question('q2', 102));
     await waitFor(() => expect(screen.getAllByTestId('agent-question-submit')).toHaveLength(1));
-    receive({ type: 'status', status: 'completed', timestamp: 103 });
+    receive({
+      type: 'status',
+      sessionId: 's',
+      status: 'completed',
+      ts: new Date(103_000).toISOString(),
+    });
     await waitFor(() => expect(screen.queryByTestId('agent-question-submit')).toBeNull());
   });
 
