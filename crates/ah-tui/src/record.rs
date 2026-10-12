@@ -7802,8 +7802,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             } => {
                 question_settle_pending = false;
                 if let Some(pipe) = question_pipe.as_mut() {
-                    let now = chrono::Utc::now().timestamp() as u64;
-                    for event in pipe.on_settled(now) {
+                    for event in pipe.on_settled() {
                         debug!(?event, "native-TUI question pipe emitting lifecycle event");
                         if let Err(e) = send_sse_event(&mut daemon_client, event).await {
                             warn!("Failed to send native-TUI question event: {}", e);
@@ -7817,8 +7816,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             // burst after the rolling buffer capped) is still recognized + answered.
             _ = question_safety_tick.tick(), if question_pipe.is_some() => {
                 if let Some(pipe) = question_pipe.as_mut() {
-                    let now = chrono::Utc::now().timestamp() as u64;
-                    for event in pipe.on_settled(now) {
+                    for event in pipe.on_settled() {
                         debug!(?event, "native-TUI question pipe (safety tick) emitting lifecycle event");
                         if let Err(e) = send_sse_event(&mut daemon_client, event).await {
                             warn!("Failed to send native-TUI question event: {}", e);

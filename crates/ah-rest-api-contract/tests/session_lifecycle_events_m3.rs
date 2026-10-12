@@ -103,6 +103,7 @@ fn session_resumed_event_carries_deliverer_for_metric() {
         (SessionDeliverer::Human, "human"),
         (SessionDeliverer::Manager, "manager"),
         (SessionDeliverer::System, "system"),
+        (SessionDeliverer::Unknown, "unknown"),
     ];
     for (deliverer, tag) in cases {
         let event = SessionEvent::session_resumed(deliverer, 1_700_000_000);

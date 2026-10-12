@@ -185,6 +185,8 @@ pub struct RecorderQuestionPipe {
     state: PipeState,
     /// Monotonic counter used to mint a correlation `request` id per park.
     request_seq: u64,
+    /// Last recorder clock stamp; disambiguates same-millisecond lifecycle events.
+    last_settle_timestamp: u64,
     /// The session id this pipe belongs to (used to namespace request ids).
     session_id: String,
     /// The emulated terminal geometry — the recorder's ACTUAL PTY size, updated
@@ -217,6 +219,7 @@ impl RecorderQuestionPipe {
             buffer: Vec::with_capacity(ROLLING_WINDOW_BYTES),
             state: PipeState::Idle,
             request_seq: 0,
+            last_settle_timestamp: 0,
             session_id: session_id.into(),
             size,
             pending_proxy: None,
@@ -270,13 +273,22 @@ impl RecorderQuestionPipe {
         }
     }
 
+    /// Settle a recorder frame with monotonically increasing Unix milliseconds.
+    /// The recorder uses this on both debounce and safety-tick paths so a fast
+    /// answer cannot tie its question after REST/SSE reorder the event copies.
+    pub fn on_settled(&mut self) -> Vec<SessionEvent> {
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default();
+        self.last_settle_timestamp = now.max(self.last_settle_timestamp.saturating_add(1));
+        self.on_settled_at(self.last_settle_timestamp)
+    }
+
     /// Drive the pipe once the terminal output has settled.
     ///
     /// Returns the [`SessionEvent`]s the recorder should forward to the daemon
     /// (the park's `SessionAwaitingInput` + `AgentQuestion`, and — on a confirmed
     /// answer — `SessionResumed`). Injection into the PTY happens as a side
     /// effect through the shared writer.
-    pub fn on_settled(&mut self, now: u64) -> Vec<SessionEvent> {
+    fn on_settled_at(&mut self, now: u64) -> Vec<SessionEvent> {
         match std::mem::replace(&mut self.state, PipeState::Idle) {
             PipeState::Idle => self.settle_idle(now),
             PipeState::Parked {
@@ -384,12 +396,15 @@ impl RecorderQuestionPipe {
         if driver.detect(screen_from_bytes(&self.buffer, self.size).screen()).is_none() {
             // Disappearance alone does not prove a human answered: the agent
             // may cancel the question or redraw ordinary output over it. Retire
-            // the park as a system action; only deliver_answer's confirmed
-            // injection may attribute a resume to Human.
+            // the park with unknown attribution: a direct terminal answer and
+            // a withdrawn question are indistinguishable at this boundary.
             debug!("parked native-TUI question advanced off screen without a delivered answer");
             self.buffer.clear();
             self.state = PipeState::Idle;
-            return vec![SessionEvent::session_resumed(SessionDeliverer::System, now)];
+            return vec![SessionEvent::session_resumed(
+                SessionDeliverer::Unknown,
+                now,
+            )];
         }
         self.state = PipeState::Parked {
             request,
@@ -590,7 +605,7 @@ mod tests {
 
         // Observe the question screen and settle: parks + injects the answer.
         pipe.observe(CODEX_FRAME);
-        let events = pipe.on_settled(1000);
+        let events = pipe.on_settled_at(1000);
         // Park emits SessionAwaitingInput + AgentQuestion.
         assert_eq!(events.len(), 2, "park must emit awaiting-input + question");
         assert!(matches!(events[0], SessionEvent::SessionAwaitingInput(_)));
@@ -612,7 +627,7 @@ mod tests {
 
         // The agent accepts the selection and advances the screen.
         pipe.observe(CODEX_ANSWERED);
-        let events = pipe.on_settled(2000);
+        let events = pipe.on_settled_at(2000);
         assert_eq!(events.len(), 1, "confirmation resumes the session");
         match &events[0] {
             SessionEvent::SessionResumed(r) => {
@@ -635,7 +650,7 @@ mod tests {
         );
 
         pipe.observe(CODEX_FRAME);
-        let events = pipe.on_settled(10);
+        let events = pipe.on_settled_at(10);
         assert_eq!(events.len(), 2, "park emits awaiting-input + question");
         assert!(pipe.is_parked());
         // No keystrokes injected yet — waiting on the human.
@@ -651,7 +666,7 @@ mod tests {
         assert_eq!(injected, b"\x1b[A\r", "move up to option 1, then Enter");
 
         pipe.observe(CODEX_ANSWERED);
-        let events = pipe.on_settled(20);
+        let events = pipe.on_settled_at(20);
         match events.as_slice() {
             [SessionEvent::SessionResumed(r)] => {
                 assert_eq!(r.deliverer, SessionDeliverer::Human);
@@ -676,8 +691,58 @@ mod tests {
                 ScreenSize::default(),
             );
             pipe.observe(output.as_bytes());
-            assert!(pipe.on_settled(10).is_empty());
+            assert!(pipe.on_settled_at(10).is_empty());
             assert!(!pipe.is_parked());
+            assert!(sink.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn recorder_question_events_are_stamped_in_milliseconds() {
+        let (writer, _) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Codex,
+            writer,
+            false,
+            "timestamp-test",
+            ScreenSize::default(),
+        );
+        pipe.observe(CODEX_FRAME);
+        let before = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let events = pipe.on_settled();
+        let after = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        assert_eq!(events.len(), 2);
+        let SessionEvent::AgentQuestion(question) = &events[1] else {
+            panic!("question");
+        };
+        assert!((before..=after).contains(&question.timestamp));
+        pipe.observe(CODEX_ANSWERED);
+        let resumed = pipe.on_settled();
+        let [SessionEvent::SessionResumed(event)] = resumed.as_slice() else {
+            panic!("resume");
+        };
+        assert!(event.timestamp > question.timestamp);
+        assert_eq!(event.deliverer, SessionDeliverer::Unknown);
+    }
+
+    #[test]
+    fn parked_codex_question_survives_numbered_transcript() {
+        for transcript in ["1. Tests fail\r\n2. Lint fails\r\n", "7): Check failed\r\n"] {
+            let (writer, sink) = shared_writer();
+            let mut pipe = RecorderQuestionPipe::new(
+                QuestionAgent::Codex,
+                writer,
+                false,
+                "sess-resize",
+                ScreenSize::default(),
+            );
+            pipe.observe(CODEX_FRAME);
+            assert_eq!(pipe.on_settled_at(10).len(), 2);
+            pipe.observe(b"\x1b[2J\x1b[H");
+            pipe.observe(transcript.as_bytes());
+            pipe.observe(CODEX_FRAME);
+            assert!(pipe.on_settled_at(20).is_empty(), "{transcript}");
+            assert!(pipe.is_parked());
             assert!(sink.lock().unwrap().is_empty());
         }
     }
@@ -693,14 +758,14 @@ mod tests {
             ScreenSize::default(),
         );
         pipe.observe(CODEX_FRAME);
-        assert_eq!(pipe.on_settled(10).len(), 2);
+        assert_eq!(pipe.on_settled_at(10).len(), 2);
         pipe.observe(CODEX_ANSWERED);
-        let events = pipe.on_settled(20);
+        let events = pipe.on_settled_at(20);
         assert!(!pipe.is_parked());
         assert!(sink.lock().unwrap().is_empty());
         assert!(
             matches!(events.as_slice(), [SessionEvent::SessionResumed(r)]
-            if r.deliverer == SessionDeliverer::System)
+            if r.deliverer == SessionDeliverer::Unknown)
         );
     }
 
@@ -715,7 +780,7 @@ mod tests {
             ScreenSize::default(),
         );
         pipe.observe(b"just some normal agent output, nothing to answer\r\n");
-        assert!(pipe.on_settled(1).is_empty());
+        assert!(pipe.on_settled_at(1).is_empty());
         assert!(!pipe.is_parked());
     }
 
@@ -742,7 +807,7 @@ mod tests {
         frame.extend_from_slice(CODEX_FRAME);
 
         pipe.observe(&frame);
-        let events = pipe.on_settled(1000);
+        let events = pipe.on_settled_at(1000);
         assert_eq!(
             events.len(),
             2,
@@ -759,7 +824,7 @@ mod tests {
         );
 
         pipe.observe(CODEX_ANSWERED);
-        let events = pipe.on_settled(2000);
+        let events = pipe.on_settled_at(2000);
         match events.as_slice() {
             [SessionEvent::SessionResumed(r)] => assert_eq!(r.deliverer, SessionDeliverer::Manager),
             other => panic!("expected SessionResumed(Manager), got {other:?}"),
@@ -802,7 +867,7 @@ mod tests {
         });
 
         pipe.observe(CODEX_FRAME);
-        let events = pipe.on_settled(1000);
+        let events = pipe.on_settled_at(1000);
         assert_eq!(events.len(), 2, "park emits awaiting-input + question");
         match &events[1] {
             SessionEvent::AgentQuestion(q) => {

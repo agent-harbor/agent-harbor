@@ -106,8 +106,10 @@ pub fn reconstruct(events: &[SessionEvent]) -> SessionActivity {
                 timestamp,
             } => {
                 match (awaiting_since.take(), deliverer) {
-                    (Some(await_ts), SessionDeliverer::Human) => {
-                        // A human resolved the wait: the await→resume span was
+                    (Some(await_ts), SessionDeliverer::Human | SessionDeliverer::Unknown) => {
+                        // A human or unattributed terminal action resolved the wait:
+                        // conservatively keep the wait idle rather than crediting
+                        // automation. The await→resume span was
                         // genuine idle time and it closed the open turn.
                         if let Some(start) = turn_start.take() {
                             let turn = Interval {

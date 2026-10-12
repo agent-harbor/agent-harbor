@@ -169,7 +169,7 @@ These are the source of truth other subsystems consume:
 | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `SessionStarted`       | The session's first live process starts (`SessionEvent::session_started`).                                                                                           |
 | `SessionAwaitingInput` | The session requests input and parks (goes `Dormant` waiting on a human/Manager reply). Carries the request that opened it (`SessionEvent::session_awaiting_input`). |
-| `SessionResumed`       | A queued/delivered message causes the session to leave `Dormant` (carries the deliverer: human, Manager, or system; `SessionEvent::session_resumed`).                |
+| `SessionResumed`       | A queued/delivered message causes the session to leave `Dormant` (carries the deliverer: human, Manager, system, or unknown; `SessionEvent::session_resumed`).       |
 | `SessionEnded`         | The session terminates (completed / failed / cancelled; `SessionEvent::session_ended`).                                                                              |
 
 These events let the UI show live-vs-dormant accurately, let the analytics
@@ -177,7 +177,11 @@ These events let the UI show live-vs-dormant accurately, let the analytics
 reconstruct idle/non-idle/turn intervals precisely (rather than inferring them only from the
 feedback table), and let the Manager know when a session is parked and resumable. The
 `SessionResumed` deliverer field is what lets analytics distinguish a human-resolved wait from
-a Manager-resolved one.
+a Manager-resolved one. A native terminal question that disappears without an
+observed delivery uses `unknown`: it may have been answered directly in the terminal
+or withdrawn. Unknown attribution must not claim a system or human delivery and
+must not count as a Manager-prevented halt. Recorder question lifecycle events use
+Unix milliseconds so question and resume events within one second retain their order.
 
 ## Relationship to Other Specs
 
