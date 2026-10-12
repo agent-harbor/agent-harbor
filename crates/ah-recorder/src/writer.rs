@@ -271,7 +271,8 @@ impl AhrWriter {
         if !self.current_records.is_empty() {
             self.flush_block(false)?;
         }
-        let offset = self.file.stream_position().context("Failed to query AHR file offset")?;
+        // `flush_block` appends at the current end, which is where this block starts.
+        let offset = self.file.seek(SeekFrom::End(0)).context("Failed to query AHR file offset")?;
         self.append_record(record)?;
         self.flush_block(false)?;
         self.file.sync_all().context("Failed to sync AHR file")?;
@@ -360,10 +361,18 @@ impl AhrWriter {
         header.record_count = self.current_records.len() as u32;
         header.set_last_block(is_final);
 
-        header.write_to(&mut self.file).context("Failed to write block header")?;
+        let mut block = Vec::with_capacity(compressed_len + 64);
+        header.write_to(&mut block).context("Failed to write block header")?;
+        block.extend_from_slice(&compressed);
 
-        // Write compressed payload
-        self.file.write_all(&compressed).context("Failed to write compressed block")?;
+        // The file is append-only, but another writer may have appended since
+        // this one last wrote (the daemon's aggregator and REST server each
+        // hold a writer for a session's events file, serialized by a lock).
+        // Write at the current end, as one write, never at a cached position.
+        self.file
+            .seek(SeekFrom::End(0))
+            .context("Failed to seek to AHR append position")?;
+        self.file.write_all(&block).context("Failed to write AHR block")?;
 
         debug!(
             record_count = header.record_count,
@@ -879,6 +888,38 @@ mod tests {
             log_hint()
         );
         writeln!(log, "result=ok")?;
+        Ok(())
+    }
+
+    /// Two long-lived append writers on one file (the daemon's recorder
+    /// aggregator and its REST server each cache one for a session's
+    /// `events.ahr`) take turns under an external lock. Each block must land
+    /// after the other writer's, not at the position this writer last wrote.
+    /// Observed: the later writer overwrote the earlier one's block, leaving
+    /// `Invalid AHR magic` mid-file and every later event unreadable.
+    #[test]
+    fn interleaved_append_writers_do_not_overwrite_each_other() -> anyhow::Result<()> {
+        let temp = NamedTempFile::new()?;
+        let path = temp.path().to_path_buf();
+        let mut first = AhrWriter::open_append(&path, WriterConfig::default())?;
+        let mut second = AhrWriter::open_append(&path, WriterConfig::default())?;
+        for (use_first, bytes) in [(true, "first-a"), (false, "second"), (true, "first-b")] {
+            let writer = if use_first { &mut first } else { &mut second };
+            writer.append_record(Record::Data(RecData::new(now_ns(), 0, bytes.into())))?;
+            writer.flush_current_block()?;
+        }
+        let records = AhrReader::new(&path)?.read_all_records()?;
+        let data: Vec<Vec<u8>> = records
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::Data(data) => Some(data.bytes),
+                _ => None,
+            })
+            .collect();
+        anyhow::ensure!(
+            data == [b"first-a".to_vec(), b"second".to_vec(), b"first-b".to_vec()],
+            "replayed {data:?}"
+        );
         Ok(())
     }
 }
