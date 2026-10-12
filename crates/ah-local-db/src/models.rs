@@ -2081,30 +2081,82 @@ impl SessionStore {
     }
 
     /// Persist a reported model without changing launch identity or lifecycle fields.
+    ///
+    /// The read and the rewrite share one transaction that holds the row's
+    /// write lock, so a concurrent writer cannot interleave between them.
     pub async fn update_selected_model(&self, session_id: &str, model: &str) -> crate::Result<()> {
-        if let Some(record) = self.get(session_id).await? {
-            if let Some(raw) = record.agent_config.as_deref() {
-                let mut choice: ah_domain_types::AgentChoice = serde_json::from_str(raw)?;
-                choice.model = model.to_owned();
-                self.update_agent_config(session_id, &serde_json::to_string(&choice)?).await?;
-            }
+        let mut tx = self.begin_operation().await?;
+        self.lock_session_row(tx.as_mut(), session_id).await?;
+        if let Some(raw) = self.agent_config_on(tx.as_mut(), session_id).await? {
+            let mut choice: ah_domain_types::AgentChoice = serde_json::from_str(&raw)?;
+            choice.model = model.to_owned();
+            self.write_agent_config_on(tx.as_mut(), session_id, &serde_json::to_string(&choice)?)
+                .await?;
         }
+        tx.commit().await?;
         Ok(())
     }
 
-    /// Update agent metadata without overwriting concurrent lifecycle changes.
-    pub async fn update_agent_config(&self, session_id: &str, config: &str) -> crate::Result<()> {
-        let mut tx = self.begin_operation().await?;
+    /// Take the row's write lock before reading it. A self-assignment is a
+    /// portable lock: SQLite acquires the database write lock, PostgreSQL the
+    /// row lock, and both are held until the transaction ends.
+    async fn lock_session_row(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        session_id: &str,
+    ) -> crate::Result<()> {
         let sql = portable_conn(
-            tx.as_mut(),
+            conn,
+            "UPDATE sessions SET agent_config = agent_config WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+        );
+        sqlx::query(&sql)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
+    async fn agent_config_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        session_id: &str,
+    ) -> crate::Result<Option<String>> {
+        let sql = portable_conn(
+            conn,
+            "SELECT agent_config FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+        );
+        let config = sqlx::query_scalar::<_, Option<String>>(&sql)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(&mut *conn)
+            .await?;
+        Ok(config.flatten())
+    }
+
+    async fn write_agent_config_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        session_id: &str,
+        config: &str,
+    ) -> crate::Result<()> {
+        let sql = portable_conn(
+            conn,
             "UPDATE sessions SET agent_config = ? WHERE id = ? AND CAST(org_id AS TEXT) = ?",
         );
         sqlx::query(&sql)
             .bind(config)
             .bind(session_id)
             .bind(self.tenant.org_id().as_str())
-            .execute(tx.as_mut())
+            .execute(&mut *conn)
             .await?;
+        Ok(())
+    }
+
+    /// Update agent metadata without overwriting concurrent lifecycle changes.
+    pub async fn update_agent_config(&self, session_id: &str, config: &str) -> crate::Result<()> {
+        let mut tx = self.begin_operation().await?;
+        self.write_agent_config_on(tx.as_mut(), session_id, config).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -2112,8 +2164,16 @@ impl SessionStore {
     /// Update a session record with all fields.
     ///
     /// Only updates the session if it belongs to the current tenant.
+    ///
+    /// Callers write back a row they read earlier, so the row's acknowledged
+    /// model (see [`Self::update_selected_model`]) is kept: a lifecycle write
+    /// must not revert it to the launch placeholder it was read with.
     pub async fn update(&self, record: &SessionRecord) -> crate::Result<()> {
         let mut tx = self.begin_operation().await?;
+        self.lock_session_row(tx.as_mut(), &record.id).await?;
+        let persisted = self.agent_config_on(tx.as_mut(), &record.id).await?;
+        let agent_config =
+            keep_acknowledged_model(record.agent_config.as_deref(), persisted.as_deref());
         let sql = portable_conn(
             tx.as_mut(),
             r#"
@@ -2150,7 +2210,7 @@ impl SessionStore {
             .bind(&record.workspace_path)
             .bind(&record.started_at)
             .bind(&record.ended_at)
-            .bind(&record.agent_config)
+            .bind(&agent_config)
             .bind(&record.runtime_config)
             .bind(record.parent_session_ids.as_deref().unwrap_or("[]"))
             .bind(&record.continues_from)
@@ -2388,6 +2448,25 @@ pub struct RecordingsIndexRecord {
     pub final_event_seq: Option<i64>,
     /// RFC-3339 timestamp the finalize succeeded at.
     pub finalized_at: Option<String>,
+}
+
+/// `incoming` with the model of `persisted` when the latter records an
+/// acknowledged choice (anything but the `default` launch placeholder).
+fn keep_acknowledged_model(incoming: Option<&str>, persisted: Option<&str>) -> Option<String> {
+    let acknowledged = persisted
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|config| config.get("model")?.as_str().map(str::to_owned))
+        .filter(|model| !model.trim().is_empty() && model != "default");
+    let (Some(raw), Some(model)) = (incoming, acknowledged) else {
+        return incoming.map(str::to_owned);
+    };
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(mut config) if config.get("model").is_some_and(|current| current != model.as_str()) => {
+            config["model"] = serde_json::Value::String(model);
+            Some(config.to_string())
+        }
+        _ => Some(raw.to_owned()),
+    }
 }
 
 /// Test-only helper: insert a minimal `sessions` row with the given
@@ -6708,6 +6787,54 @@ mod tests {
             already_stopped.ended_at.as_deref(),
             Some("2026-06-01T00:00:00Z")
         );
+    }
+
+    /// A lifecycle write carrying a row read before the agent acknowledged its
+    /// model must not revert that model to the launch placeholder. Observed
+    /// as `ah session show` reporting `"model":"default"` after the daemon had
+    /// persisted the acknowledged model, whenever a status transition landed
+    /// after the acknowledgement.
+    #[tokio::test]
+    async fn lifecycle_update_keeps_an_acknowledged_model() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let session_store = SessionStore::new(db.pool(), &tenant_ctx);
+        test_insert_minimal_session_row(
+            db.pool(),
+            "acknowledged-model",
+            tenant_ctx.org_id().as_str(),
+        )
+        .await
+        .expect("insert session");
+        let launch =
+            r#"{"agent":{"software":"claude","version":"latest"},"model":"default","count":1}"#;
+        session_store
+            .update_agent_config("acknowledged-model", launch)
+            .await
+            .expect("record launch config");
+        let mut stale = session_store
+            .get("acknowledged-model")
+            .await
+            .expect("get session")
+            .expect("session exists");
+
+        session_store
+            .update_selected_model("acknowledged-model", "fable")
+            .await
+            .expect("persist acknowledged model");
+        stale.status = "failed".to_string();
+        session_store.update(&stale).await.expect("lifecycle update");
+
+        let row = session_store
+            .get("acknowledged-model")
+            .await
+            .expect("get session")
+            .expect("session exists");
+        assert_eq!(row.status, "failed");
+        let config: serde_json::Value =
+            serde_json::from_str(row.agent_config.as_deref().unwrap()).unwrap();
+        assert_eq!(config["model"], "fable", "{config}");
+        assert_eq!(config["count"], 1, "launch identity is retained: {config}");
     }
 
     #[tokio::test]

@@ -771,7 +771,22 @@ impl RecordingAggregator {
         let Some(model) = payload["model"].as_str().filter(|model| !model.trim().is_empty()) else {
             return;
         };
-        let tenant = ah_local_db::TenantContext::default();
+        // The runner names only its session; the row names the owning tenant.
+        let tenant =
+            match ah_local_db::SessionStore::tenant_id_for_session(&index.pool, session_id).await {
+                Ok(Some(org_id)) => match ah_local_db::TenantId::new(org_id) {
+                    Ok(org_id) => ah_local_db::TenantContext::new(org_id),
+                    Err(error) => {
+                        warn!(%session_id, %error, "Session row names an invalid tenant");
+                        return;
+                    }
+                },
+                Ok(None) => return,
+                Err(error) => {
+                    warn!(%session_id, %error, "Could not resolve the session's tenant");
+                    return;
+                }
+            };
         let store = ah_local_db::SessionStore::new(&index.pool, &tenant);
         if let Err(error) = store.update_selected_model(session_id, model).await {
             warn!(%session_id, %error, "Could not persist acknowledged session model");
