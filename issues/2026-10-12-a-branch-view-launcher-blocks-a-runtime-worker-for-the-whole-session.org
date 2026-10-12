@@ -1,0 +1,30 @@
+#+TITLE: A branch-view launcher blocks a Tokio worker thread for the agent's whole session
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ fix/branch-launch-path-preservation; inferred from code, not measured
+  :area: crates/sandbox-core/src/lib.rs (`Sandbox::exec_process_status{,_observed}`), crates/ah-cli/src/branch_context.rs (`run_in_bound_view`)
+  :END:
+
+* Observed
+
+  `Sandbox::exec_process_status` is an `async fn` whose body is entirely
+  synchronous: it forks the view and blocks in `waitpid` until the agent
+  exits. `run_in_bound_view` awaits it on the launcher's multi-thread Tokio
+  runtime, so one worker thread is blocked for the agent's whole session —
+  possibly hours. Raised by the concurrency and test-integrity reviewers of
+  review fcf02fda. The leftover teardown that follows it now runs on
+  `spawn_blocking`; the session wait does not.
+
+  Nothing in the launcher is known to starve today (it has little else to do
+  while the agent runs), so this is latent: any task the launcher starts
+  meanwhile competes for the remaining workers, and on a runtime with one
+  worker it would never run.
+
+* Expected
+
+  The wait runs on a blocking thread (`tokio::task::spawn_blocking` around the
+  process manager's `exec_as_pid1_status_observed`), or `exec_process_status`
+  stops being `async` so callers see that it blocks.

@@ -1,0 +1,30 @@
+#+TITLE: `ah branch rm` fails "dataset is busy" without saying that a process is still running in the branch
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ fix/branch-launch-path-preservation (after the leftover-teardown hardening); inferred from code and the ZFS daemon's error text, not measured on a ZFS host
+  :area: crates/ah-cli/src/agent/branch.rs (`ah branch rm`), crates/ah-fs-snapshots/src/zfs.rs (`execute_zfs_cleanup_plan`)
+  :END:
+
+* Observed
+
+  `ah branch exec <BRANCH> -- sh -c 'long-job &'` leaves `long-job` running in
+  the branch's path-preserving view, by design
+  (`specs/Task-Resource-Management.md`, "Processes a session leaves behind":
+  `ah branch exec` stops nothing). While it runs, the view's mount namespace
+  holds the clone, and a later `ah branch rm` fails with the daemon's
+  "cannot destroy '…-ah_branch_…': dataset is busy" (raised by the
+  concurrency reviewer of review fcf02fda).
+
+  The message names the dataset, not the cause, and nothing points the user
+  at the process.
+
+* Expected
+
+  The failure is confusion, not a crash: `ah branch rm` should say that a
+  process may still be running in the branch's view, and ideally list the
+  processes whose mount namespace binds the clone (the same `/proc/<pid>/mountinfo`
+  scan `a_finished_launch_leaves_no_process_holding_the_branch_view` uses), so
+  the user can stop them and retry.

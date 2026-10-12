@@ -67,7 +67,9 @@ launcher prepared, not this branch.
 
 These commands launch the agent with AHR session recording enabled by
 default. When run inside a branch, they inherit the branch's snapshot
-provider.
+provider. When the agent exits, the launcher stops whatever the agent left
+running in its branch view before it removes the workspace it prepared
+([Task-Resource-Management.md § Processes a session leaves behind](Task-Resource-Management.md#processes-a-session-leaves-behind)).
 
 ```
 ah claude "prompt"                      # record session, use session viewer
@@ -132,7 +134,9 @@ This:
    or `126` (not executable), as `sh` does
 
 `ah branch enter` is the same with the command defaulting to `$SHELL`, and its
-exit status is the shell's. Both are **local**: they enter branches created on
+exit status is the shell's. What the command leaves running in the branch is not stopped when
+it exits — unlike an agent launch, which stops everything it left in its view;
+see [Task-Resource-Management.md § Processes a session leaves behind](Task-Resource-Management.md#processes-a-session-leaves-behind). Both are **local**: they enter branches created on
 this host, and `--remote-server` is not implemented for them.
 
 ## Planning Entry Point: `ah plan`

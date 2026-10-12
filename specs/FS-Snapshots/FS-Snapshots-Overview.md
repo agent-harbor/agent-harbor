@@ -181,6 +181,10 @@ follow the same durable-resource safety principles as cloud/local VM leases in
   names before creating them;
 - confirm before terminal: cleanup is complete only after the clone/snapshot is
   no longer listed by ZFS;
+- nothing left holding the clone: a session's teardown first stops the
+  processes the agent left in its branch view, and only the post-session destroy
+  of the clone's dataset waits out a busy target — see
+  [Task-Resource-Management.md § Processes a session leaves behind](../Task-Resource-Management.md#processes-a-session-leaves-behind);
 - reconciliation: AH can inventory resources named with provider-owned
   temporary-resource patterns (`ah_snapshot_*` snapshots and `-ah_clone_`
   clone datasets by default, plus explicitly opted-in `-ah_branch_` clone
