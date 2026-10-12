@@ -1024,6 +1024,7 @@ dependencies = [
  "ashpd",
  "async-trait",
  "block2 0.6.2",
+ "config-core",
  "dirs 5.0.1",
  "futures",
  "global-hotkey",
@@ -1044,6 +1045,7 @@ dependencies = [
  "slint-build",
  "tempfile",
  "tokio",
+ "toml 0.8.2",
  "tray-icon",
  "x11rb",
 ]

@@ -21,6 +21,7 @@ pub const TRAY_MENU_NEW_TASK_ID: &str = "ah-background-new-task";
 pub const TRAY_MENU_NEW_CHAT_ID: &str = "ah-background-new-chat";
 pub const TRAY_MENU_OPEN_APP_ID: &str = "ah-background-open-app";
 pub const TRAY_MENU_QUIT_ID: &str = "ah-background-quit";
+pub const TRAY_MENU_ALWAYS_ON_ID: &str = "ah-background-always-on-voice";
 /// Menu ids of rows that open a link: this prefix plus the URL.
 pub const TRAY_MENU_OPEN_LINK_PREFIX: &str = "ah-background-open-link:";
 /// Menu ids of fleet machine rows: this prefix plus the device name.
@@ -183,6 +184,8 @@ pub enum TrayAction {
     OpenApp,
     /// Open a link from the menu (a feedback request's page).
     OpenLink(String),
+    /// Turn always-on listening for the leader phrase on or off.
+    ToggleAlwaysOnListening,
     Quit,
 }
 
@@ -204,6 +207,9 @@ pub fn action_for_tray_input(input: &TrayInput) -> Option<TrayAction> {
         // A machine row opens the app; the tray never administers a fleet.
         TrayInput::MenuItem { id } if id.starts_with(TRAY_MENU_FLEET_PREFIX) => {
             Some(TrayAction::OpenApp)
+        }
+        TrayInput::MenuItem { id } if id == TRAY_MENU_ALWAYS_ON_ID => {
+            Some(TrayAction::ToggleAlwaysOnListening)
         }
         TrayInput::MenuItem { id } if id == TRAY_MENU_QUIT_ID => Some(TrayAction::Quit),
         TrayInput::MenuItem { .. } => None,
@@ -488,6 +494,31 @@ pub enum TrayUpdate {
     DarkAppearance(bool),
     /// The tray channel's current feedback requests.
     Feedback(Vec<FeedbackEntry>),
+    /// Always-on listening was switched on or off.
+    Listening(ListeningMenu),
+}
+
+/// The menu's always-on listening switch. Being checked in the menu is half
+/// of what makes an open microphone visible (specs/Slint-Tier1-Launcher-PRD.md
+/// "Always-On Leader Keyword"); the icon's listening overlay is the other.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListeningMenu {
+    pub enabled: bool,
+    /// The leader phrase, e.g. `Harbor, please`.
+    pub phrase: String,
+    /// Pinned by system configuration, so the switch cannot change it.
+    pub managed: bool,
+}
+
+impl ListeningMenu {
+    pub fn label(&self) -> String {
+        let label = format!("Listen for \u{201c}{}\u{201d}", self.phrase);
+        if self.managed {
+            format!("{label} (managed)")
+        } else {
+            label
+        }
+    }
 }
 
 /// The parts of the tray menu that follow the daemon: feedback requests,
@@ -496,6 +527,8 @@ pub enum TrayUpdate {
 pub struct TrayMenuSections {
     pub feedback: Vec<FeedbackMenuRow>,
     pub fleet: Vec<FleetMenuRow>,
+    /// Shown once the listener's state is known.
+    pub listening: Option<ListeningMenu>,
 }
 
 /// What the tray shows, as a function of its inputs and the clock.
@@ -507,6 +540,7 @@ pub struct TrayModel {
     icon_size: u32,
     feedback: Vec<FeedbackEntry>,
     settings: TraySettings,
+    listening: Option<ListeningMenu>,
 }
 
 /// One frame for the platform tray.
@@ -525,6 +559,7 @@ impl TrayModel {
             audio: TrayAudioState::Idle,
             animator: TrayAnimator::new(settings.animation_enabled),
             settings,
+            listening: None,
             dark,
             // macOS draws status items at 18pt; 44px keeps them sharp on
             // Retina. Other trays take the spec's native 22px.
@@ -541,6 +576,7 @@ impl TrayModel {
         TrayMenuSections {
             feedback: feedback_menu_section(&self.feedback),
             fleet: self.animator.activity().map(fleet_menu_section).unwrap_or_default(),
+            listening: self.listening.clone(),
         }
     }
 
@@ -553,6 +589,7 @@ impl TrayModel {
             }
             TrayUpdate::DarkAppearance(dark) => self.dark = dark,
             TrayUpdate::Feedback(entries) => self.feedback = entries,
+            TrayUpdate::Listening(listening) => self.listening = Some(listening),
         }
     }
 
@@ -621,7 +658,7 @@ pub struct SystemTray {
 struct TrayComponents {
     tray_icon: tray_icon::TrayIcon,
     _menu: tray_icon::menu::Menu,
-    _items: Vec<tray_icon::menu::MenuItem>,
+    _items: Vec<Box<dyn tray_icon::menu::IsMenuItem>>,
     sections: TrayMenuSections,
 }
 
@@ -950,33 +987,52 @@ fn build_tray_components(
 #[cfg(feature = "tray")]
 fn build_tray_menu(
     sections: &TrayMenuSections,
-) -> anyhow::Result<(tray_icon::menu::Menu, Vec<tray_icon::menu::MenuItem>)> {
-    use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
+) -> anyhow::Result<(
+    tray_icon::menu::Menu,
+    Vec<Box<dyn tray_icon::menu::IsMenuItem>>,
+)> {
+    use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem};
 
     let menu = Menu::new();
-    let mut items = Vec::new();
-    let mut append = |item: MenuItem| -> anyhow::Result<()> {
+    let mut items: Vec<Box<dyn IsMenuItem>> = Vec::new();
+    fn push(
+        menu: &Menu,
+        items: &mut Vec<Box<dyn IsMenuItem>>,
+        item: impl IsMenuItem + 'static,
+    ) -> anyhow::Result<()> {
         menu.append(&item).context("failed to build ah-background tray menu")?;
-        items.push(item);
+        items.push(Box::new(item));
         Ok(())
-    };
+    }
     let separator = |menu: &Menu| {
         menu.append(&PredefinedMenuItem::separator())
             .context("failed to build ah-background tray menu")
     };
 
-    append(MenuItem::with_id(
-        TRAY_MENU_NEW_TASK_ID,
-        "New Task…",
-        true,
-        None,
-    ))?;
-    append(MenuItem::with_id(
-        TRAY_MENU_NEW_CHAT_ID,
-        "New Chat…",
-        true,
-        None,
-    ))?;
+    push(
+        &menu,
+        &mut items,
+        MenuItem::with_id(TRAY_MENU_NEW_TASK_ID, "New Task…", true, None),
+    )?;
+    push(
+        &menu,
+        &mut items,
+        MenuItem::with_id(TRAY_MENU_NEW_CHAT_ID, "New Chat…", true, None),
+    )?;
+    if let Some(listening) = &sections.listening {
+        separator(&menu)?;
+        push(
+            &menu,
+            &mut items,
+            CheckMenuItem::with_id(
+                TRAY_MENU_ALWAYS_ON_ID,
+                listening.label(),
+                !listening.managed,
+                listening.enabled,
+                None,
+            ),
+        )?;
+    }
     if !sections.feedback.is_empty() {
         separator(&menu)?;
         for row in &sections.feedback {
@@ -984,7 +1040,11 @@ fn build_tray_menu(
                 Some(link) => format!("{TRAY_MENU_OPEN_LINK_PREFIX}{link}"),
                 None => String::new(),
             };
-            append(MenuItem::with_id(id, &row.label, row.enabled, None))?;
+            push(
+                &menu,
+                &mut items,
+                MenuItem::with_id(id, &row.label, row.enabled, None),
+            )?;
         }
     }
     if !sections.fleet.is_empty() {
@@ -994,23 +1054,25 @@ fn build_tray_menu(
                 Some(device) => format!("{TRAY_MENU_FLEET_PREFIX}{device}"),
                 None => String::new(),
             };
-            append(MenuItem::with_id(id, &row.label, row.enabled, None))?;
+            push(
+                &menu,
+                &mut items,
+                MenuItem::with_id(id, &row.label, row.enabled, None),
+            )?;
         }
     }
     separator(&menu)?;
-    append(MenuItem::with_id(
-        TRAY_MENU_OPEN_APP_ID,
-        "Open Agent Harbor",
-        true,
-        None,
-    ))?;
+    push(
+        &menu,
+        &mut items,
+        MenuItem::with_id(TRAY_MENU_OPEN_APP_ID, "Open Agent Harbor", true, None),
+    )?;
     separator(&menu)?;
-    append(MenuItem::with_id(
-        TRAY_MENU_QUIT_ID,
-        "Quit Agent Harbor",
-        true,
-        None,
-    ))?;
+    push(
+        &menu,
+        &mut items,
+        MenuItem::with_id(TRAY_MENU_QUIT_ID, "Quit Agent Harbor", true, None),
+    )?;
     Ok((menu, items))
 }
 

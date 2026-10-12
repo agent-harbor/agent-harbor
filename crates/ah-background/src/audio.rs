@@ -44,6 +44,9 @@ const DEFAULT_MAX_CAPTURE_DURATION: Duration = Duration::from_secs(120);
 pub struct VoiceDesktopConfig {
     pub hold_to_talk_hotkey: String,
     pub always_on_enabled: bool,
+    /// `always_on_enabled` came from a flag or the environment, which wins
+    /// over the saved `background.always-on-voice` setting.
+    pub always_on_explicit: bool,
     pub leader: String,
     pub leader_suffix: String,
     pub silence_timeout: Duration,
@@ -57,6 +60,7 @@ impl Default for VoiceDesktopConfig {
         Self {
             hold_to_talk_hotkey: default_hold_to_talk_hotkey_string().to_owned(),
             always_on_enabled: false,
+            always_on_explicit: false,
             leader: "Harbor".to_owned(),
             leader_suffix: "please".to_owned(),
             silence_timeout: DEFAULT_SILENCE_TIMEOUT,
@@ -84,6 +88,7 @@ impl VoiceDesktopConfig {
         }
         if let Some(value) = env(ALWAYS_ON_AUDIO_ENV_VAR) {
             config.always_on_enabled = parse_bool(ALWAYS_ON_AUDIO_ENV_VAR, &value)?;
+            config.always_on_explicit = true;
         }
         if let Some(value) = env(VOICE_LEADER_ENV_VAR) {
             config.set_leader(&value)?;
@@ -145,6 +150,8 @@ pub enum AudioEntryCommand {
     HoldToTalkReleased,
     HoldToTalkCancelled,
     StopAudioCapture,
+    /// Start or stop always-on listening for the leader phrase.
+    SetAlwaysOn(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -411,7 +418,7 @@ impl AudioEntryController {
                     control.request_cancel();
                 }
             }
-            AudioEntryCommand::HoldToTalkPressed => {}
+            AudioEntryCommand::HoldToTalkPressed | AudioEntryCommand::SetAlwaysOn(_) => {}
         }
         let _ = self.tx.send(command);
     }
@@ -427,8 +434,7 @@ fn run_audio_entry_loop(
     before_handoff: Option<BeforeHandoffHook>,
 ) {
     let mut active: Option<ActiveCapture> = None;
-    let mut always_on_stop = None;
-    if config.always_on_enabled {
+    let start_always_on = || {
         let control = CaptureControl::new();
         let worker = spawn_always_on_listener_with_capture(
             config.clone(),
@@ -437,8 +443,9 @@ fn run_audio_entry_loop(
             Arc::clone(&runner),
             Arc::clone(&capture),
         );
-        always_on_stop = Some(ActiveCapture { control, worker });
-    }
+        ActiveCapture { control, worker }
+    };
+    let mut always_on_stop = config.always_on_enabled.then(start_always_on);
 
     while let Ok(command) = rx.recv() {
         match command {
@@ -466,7 +473,7 @@ fn run_audio_entry_loop(
                     capture.control.request_stop();
                     let _ = capture.worker.join();
                     clear_active_capture(&active_hold_to_talk, &capture.control);
-                    if config.always_on_enabled {
+                    if always_on_stop.is_some() {
                         let _ =
                             event_tx.send(AudioEntryEvent::State(TrayAudioState::ListeningEnabled));
                     }
@@ -478,7 +485,7 @@ fn run_audio_entry_loop(
                     let _ = capture.worker.join();
                     clear_active_capture(&active_hold_to_talk, &capture.control);
                     let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Cancelled));
-                    if config.always_on_enabled {
+                    if always_on_stop.is_some() {
                         let _ =
                             event_tx.send(AudioEntryEvent::State(TrayAudioState::ListeningEnabled));
                     }
@@ -496,6 +503,20 @@ fn run_audio_entry_loop(
                     let _ = capture.worker.join();
                 }
                 let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Idle));
+            }
+            AudioEntryCommand::SetAlwaysOn(true) => {
+                if always_on_stop.is_none() {
+                    always_on_stop = Some(start_always_on());
+                }
+            }
+            AudioEntryCommand::SetAlwaysOn(false) => {
+                if let Some(capture) = always_on_stop.take() {
+                    capture.control.request_stop();
+                    let _ = capture.worker.join();
+                    if active.is_none() {
+                        let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Idle));
+                    }
+                }
             }
         }
     }
@@ -1948,6 +1969,35 @@ mod tests {
                 TrayAudioState::ListeningEnabled,
             ]
         );
+    }
+
+    #[test]
+    fn always_on_switches_on_and_off_at_runtime() {
+        let mut log = TestLog::new("always_on_switches_on_and_off_at_runtime");
+        let capture = Arc::new(RecordingAudioCapture::new(audible_wav()).block_until_stop());
+        let runner = Arc::new(RecordingCommandRunner::default());
+        let (event_tx, event_rx) = mpsc::channel();
+        let controller = AudioEntryController::spawn_with_capture(
+            test_voice_config(false),
+            event_tx,
+            runner.clone(),
+            capture.clone(),
+        );
+
+        controller.send(AudioEntryCommand::SetAlwaysOn(true));
+        let mut events = wait_for_state(&event_rx, TrayAudioState::ListeningEnabled);
+        controller.send(AudioEntryCommand::SetAlwaysOn(false));
+        events.extend(wait_for_state(&event_rx, TrayAudioState::Idle));
+        // Switching off twice is harmless; switching on again listens again.
+        controller.send(AudioEntryCommand::SetAlwaysOn(false));
+        controller.send(AudioEntryCommand::SetAlwaysOn(true));
+        events.extend(wait_for_state(&event_rx, TrayAudioState::ListeningEnabled));
+        log.write(format!("runtime_toggle_events={events:?}"));
+
+        assert_eq!(capture.calls(), 2, "one listening session per switch-on");
+        assert_eq!(runner.calls().len(), 0);
+        controller.send(AudioEntryCommand::StopAudioCapture);
+        let _ = wait_for_state(&event_rx, TrayAudioState::Idle);
     }
 
     #[test]

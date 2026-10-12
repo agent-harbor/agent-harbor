@@ -37,6 +37,7 @@ ah-tui-multiplexer = { workspace = true, features = ["tmux"] }
 ah-voice = { workspace = true }
 ah-workflows = { workspace = true }
 anyhow = { workspace = true }
+config-core = { workspace = true }
 dirs = { workspace = true }
 futures = { workspace = true }
 global-hotkey = { workspace = true }
@@ -52,6 +53,7 @@ slint = { workspace = true, default-features = false, features = [
   "compat-1-2",
 ] }
 tokio = { workspace = true, features = ["rt"] }
+toml = { workspace = true }
 tray-icon = { workspace = true, default-features = false, optional = true }
 
 [dev-dependencies]

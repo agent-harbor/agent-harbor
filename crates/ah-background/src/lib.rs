@@ -38,6 +38,7 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey:
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 mod activity_feed;
+mod always_on;
 mod animation;
 mod audio;
 pub mod autostart;
@@ -399,8 +400,10 @@ impl Tier1Config {
                 config.voice.hold_to_talk_hotkey = validate_hotkey_value(&value)?;
             } else if let Some(value) = arg.strip_prefix("--always-on-audio=") {
                 config.voice.always_on_enabled = audio::parse_bool("--always-on-audio", value)?;
+                config.voice.always_on_explicit = true;
             } else if arg == "--always-on-audio" {
                 config.voice.always_on_enabled = true;
+                config.voice.always_on_explicit = true;
             } else if let Some(value) = arg.strip_prefix("--voice-leader=") {
                 config.voice.set_leader(value)?;
             } else if arg == "--voice-leader" {
@@ -2148,12 +2151,27 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     let controller = LauncherController::new()?;
     let (audio_event_tx, audio_event_rx) = mpsc::channel();
     let (tray_update_tx, tray_update_rx) = mpsc::channel::<tray::TrayUpdate>();
+    let saved_always_on = always_on::read_saved();
+    let mut voice = config.voice.clone();
+    voice.always_on_enabled = always_on::initially_enabled(
+        voice.always_on_explicit.then_some(voice.always_on_enabled),
+        saved_always_on,
+    );
     let audio_controller = AudioEntryController::spawn(
-        config.voice.clone(),
+        voice.clone(),
         audio_event_tx,
         Arc::new(AhCliAudioCommandRunner::from_env()),
     );
     controller.set_audio_controller(audio_controller.clone());
+    let always_on_switch = always_on::AlwaysOnSwitch::new(
+        tray::ListeningMenu {
+            enabled: voice.always_on_enabled,
+            phrase: voice.leader_phrase(),
+            managed: saved_always_on.managed,
+        },
+        audio_controller.clone(),
+        tray_update_tx.clone(),
+    );
     let _audio_event_thread = spawn_audio_event_dispatcher(
         audio_event_rx,
         tray_update_tx.clone(),
@@ -2179,6 +2197,7 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     let (tray_action_tx, tray_action_rx) = mpsc::channel();
     let _tray_action_thread = spawn_tray_action_dispatcher(
         tray_action_rx,
+        always_on_switch,
         controller.weak(),
         controller.view_model_state(),
         controller.visible_state(),
@@ -2767,6 +2786,7 @@ fn uninstall_autostart() -> anyhow::Result<()> {
 
 fn spawn_tray_action_dispatcher(
     rx: mpsc::Receiver<TrayAction>,
+    always_on: always_on::AlwaysOnSwitch,
     launcher: slint::Weak<LauncherWindow>,
     view_model: Arc<Mutex<LauncherViewModel>>,
     visible: Arc<AtomicBool>,
@@ -2774,6 +2794,10 @@ fn spawn_tray_action_dispatcher(
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         while let Ok(action) = rx.recv() {
+            if action == TrayAction::ToggleAlwaysOnListening {
+                always_on.toggle();
+                continue;
+            }
             queue_launcher_action(
                 action,
                 launcher.clone(),
@@ -2926,6 +2950,8 @@ fn apply_launcher_action(
         }
         TrayAction::OpenApp => open_full_app(),
         TrayAction::OpenLink(url) => open_link(&url),
+        // Handled by the dispatcher, off the UI thread.
+        TrayAction::ToggleAlwaysOnListening => Ok(()),
         TrayAction::Quit => {
             hide_launcher_immediately(ui, visible, animation);
             slint::quit_event_loop().context("failed to quit Slint event loop")
