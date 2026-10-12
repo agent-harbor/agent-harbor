@@ -390,3 +390,84 @@ exec /tmp/ah-activity-ns just test-rust-package-focused ah-tui -p ah-agents -p a
     tests; the proxy main.rs cells are binary tests. These need coordinator CI
     wiring beyond the current --lib shard. Other new regressions are library
     tests included by that shard.
+
+*** Committed follow-up verification
+    Code commit measured: 81e2d50f82cffd32127bef74dd2eb413fb0fc848.
+    No remote push. All commands ran in the foreground with temporary AH_HOME.
+    The cached Nix environment below has the same pinned build inputs and
+    shell hook as the workspace environment; it avoids copying another source
+    snapshot into the previously full Nix store.
+
+    The private-root helper preserves the socket ownership guard on this host
+    (the outer root inode has UID 65534). Its temporary directory is backed by
+    the volume with sufficient space; the normal 20 GiB test floor is enabled.
+    Exact /tmp/ah-review-ns contents:
+    #+begin_src sh
+    #!/bin/sh
+    exec bwrap --die-with-parent --tmpfs / --ro-bind /nix /nix --ro-bind /bin /bin --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --proc /proc --dev /dev --dir /var --bind /home/zahary/.agent-harbor/agents/codex/.cache/ah/session-review-clpwpd1o /var/tmp --bind /tmp /tmp --bind /home /home --ro-bind /etc /etc --ro-bind /run /run -- "$@"
+    #+end_src
+
+    Exact focused command (/tmp/ah-review-green.sh):
+    #+begin_src sh
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export AH_HOME
+    AH_HOME=$(mktemp -d /home/zahary/.agent-harbor/agents/codex/.cache/ah/session-review-clpwpd1o/ah-home.XXXXXX)
+    /tmp/ah-review-ns nix develop /nix/store/34b29lrrwmrvqk9428gh7pcnal9r35hk-nix-shell-env --command just test-rust-package-focused ah-cli --lib -p ah-agents -p ah-rest-server -p ah-tui -p ah-domain-types -p llm-api-proxy -p ah-tier1 --test direct_session_activity --test hotkey_smoke --bin llm-api-proxy --no-fail-fast -E '"test(/native_codex_configuration|native_model_policy|claude_acp_selects_explicit_default|sets_model_before_sending_prompt|agent_start_uses_shared|launch_metadata_records|selected_model_metadata|retryable_turn_error|acp_model_handshake|unsupported_policy_model|session_summary_exposes_provider_failure|session_summary_preserves_acknowledged_model|empty_native_launch_titles|native_assistant_logs|codex_settle_requires|codex_native_task_complete|recorder_daemon_backpressure|record_direct_fusion_routes|record_send_sse_event_routes|default_model_ids_have_one_source|goose_policy_model|test_grok_prepare_launch_headless_uses_proxy_env|synthetic_completions|scenario_models_include_grok|antigravity_model_catalog_covers|task_toolbar_shows_workspace_and_manager_model|direct_fm1_activity_reaches|claude_stop_hook_projects_awaiting_input_into_session_show|acp_model_error_finishes_session/)"'
+    #+end_src
+    Result: exit 0; 30 tests passed across 10 binaries, 6386 skipped;
+    test execution 77.581s. Log: /tmp/ah-review-committed-tests.log.
+
+    Exact direct Clippy command (/tmp/ah-review-clippy.sh):
+    #+begin_src sh
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export AH_HOME CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+    AH_HOME=$(mktemp -d /home/zahary/.agent-harbor/agents/codex/.cache/ah/session-review-clpwpd1o/clippy-home.XXXXXX)
+    nix develop /nix/store/34b29lrrwmrvqk9428gh7pcnal9r35hk-nix-shell-env --command bash -c 'scripts/check-cargo-subcommand-toolchain.sh clippy && cargo clippy --locked -p ah-cli -p ah-agents -p ah-rest-server -p ah-tui -p ah-domain-types -p llm-api-proxy -p ah-tier1 -p ah-local-db -p ah-core -p ah-rest-api-contract -p ah-server --lib --test direct_session_activity --test hotkey_smoke --bin llm-api-proxy --no-deps -- -D warnings'
+    #+end_src
+    Result: exit 0; 13m25s; all selected production libraries, named integration
+    targets and the proxy binary pass -D warnings. The dependency-only future
+    Rust compatibility notice for sqlx-postgres 0.8.0 remains upstream.
+    Log: /tmp/ah-review-committed-clippy.log. This was direct Clippy, independent
+    of the known NIX_BUILD_TOP hook skip.
+
+    Full specification lint on the same code commit:
+    #+begin_src sh
+    AH_HOME=$(mktemp -d /home/zahary/.agent-harbor/agents/codex/.cache/ah/session-review-clpwpd1o/spec-home.XXXXXX) nix develop /nix/store/34b29lrrwmrvqk9428gh7pcnal9r35hk-nix-shell-env --command just lint-specs
+    #+end_src
+    Result: exit 1, only two unchanged Glossary.md:464 MD049 emphasis errors.
+    Log: /tmp/ah-review-committed-specs.log. Both edited specifications passed
+    the focused hook; the unrelated failure is tracked in the filed issue.
+
+    All changed-file hooks passed before commit, including milestone validation,
+    and the commit repeated them successfully. Exact all-file hook driver:
+    #+begin_src python
+    import os, subprocess, tempfile
+    os.environ['AH_HOME'] = tempfile.mkdtemp(prefix='hooks-home.', dir='/home/zahary/.agent-harbor/agents/codex/.cache/ah/session-review-clpwpd1o')
+    os.environ['CARGO_PROFILE_DEV_DEBUG']='0'
+    os.environ['CARGO_INCREMENTAL']='0'
+    paths = set(subprocess.check_output(['git','diff','--name-only','-z']).decode().split('\0'))
+    paths.update(subprocess.check_output(['git','ls-files','--others','--exclude-standard','-z']).decode().split('\0'))
+    paths.discard('')
+    subprocess.run(['nix','develop','/nix/store/34b29lrrwmrvqk9428gh7pcnal9r35hk-nix-shell-env','--command','prek','run','--files',*sorted(paths)],check=True)
+    #+end_src
+    Logs: /tmp/ah-review-all-hooks-final.log and /tmp/ah-review-fix-commit.log.
+
+    Six pre-commit mutations and their intended assertion failures are recorded
+    above. The real recorded-ACP test additionally failed with the model sentinel
+    until emission, conversion and the direct recording transport were complete;
+    it now passes without weakening its API or SQLite assertions.
+
+    Remaining limits: authenticated agy model availability is unverified;
+    Configuration.md states the effort-qualified assumption and override.
+    The coordinator must wire the integration and proxy binary cells into CI;
+    --lib already includes the new library regressions. Full spec lint retains
+    the existing Glossary failure. The documented dependency-sweep --dry-run
+    mismatch is filed separately. No remote push was performed; origin/agents
+    fetch lacked HTTPS credentials, so the reviewed cached branch was used.
+
+    Shared functions touched narrowly: AgentStartArgs::run (recorded ACP route),
+    task_event_to_session_event (model selection only), RecordingAggregator
+    dispatch (model persistence only), and session event reconciliation. These
+    are the likely conflict points for parallel recorder/subsystem work.
