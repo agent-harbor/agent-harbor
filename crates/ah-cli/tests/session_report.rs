@@ -1301,3 +1301,133 @@ async fn test_session_report_needs_no_run_id_special_case() {
         );
     }
 }
+
+/// A session id prefix — the eight characters the WebUI task feed shows — is
+/// accepted wherever a session id is (`specs/CLI/session.md` § "Session id
+/// prefixes"), through the real `ah` binary:
+///
+///   * `ah session report <prefix>` resolves from the report store alone, with
+///     no server or daemon reachable;
+///   * `ah session show <prefix>` and `<prefix>.<reviewer>` resolve through the
+///     REST target's session list, against the product's own server;
+///   * an ambiguous prefix fails naming the candidates, and an unmatched one
+///     keeps the command's ordinary not-found error;
+///   * `ah agent monitor --session <prefix>` resolves inside the organization.
+///
+/// @tag agent-notification-channel
+/// @tag integration
+/// @spec specs/CLI/session.md
+// Multi-threaded for the same reason as
+// `test_session_report_needs_no_run_id_special_case`: the in-process server
+// must keep being polled while the thread blocks on `Command::output()`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_a_session_id_prefix_resolves_like_a_git_sha() {
+    let mut fixture = ReportFixture::new("session-id-prefix").await;
+    let run_id = "a7342e21-62c3-45fc-9459-c1ae60dcfe47";
+    let short = &run_id[..8];
+    let reviewers = ["corner-cases".to_string()];
+    let sessions = RunSessions::with_database_path(&fixture.database, run_id)
+        .await
+        .expect("open the fixture's session database");
+    sessions
+        .register_run(
+            "Codebase review\nTracked files: 1",
+            &fixture.path("caller-repo"),
+            ah_domain_types::AgentSoftware::Claude,
+            &reviewers,
+        )
+        .await;
+    sessions
+        .register_reviewer(
+            &reviewers[0],
+            &fixture.path("workspaces/corner-cases"),
+            None,
+            ah_domain_types::AgentSoftware::Claude,
+        )
+        .await;
+    start_report(
+        &fixture.reports(),
+        run_id,
+        "review",
+        "reviewers",
+        &reviewers,
+        &BTreeMap::new(),
+        &[],
+    )
+    .expect("start the run's report");
+
+    // 1. The report store alone: no server, no daemon in this AH_HOME.
+    let report = stdout_of(&fixture.report(&[short]));
+    assert!(
+        report.starts_with(&format!("review {run_id} running")),
+        "{report}"
+    );
+
+    // 2. Through the REST target's session list, parent and child.
+    let server = serve(&fixture.database, fixture.path("recordings")).await;
+    let child_id = ah_cli::run_sessions::reviewer_child_session_id(run_id, &reviewers[0]);
+    for (argument, expected) in [
+        (short.to_string(), run_id.to_string()),
+        (format!("{short}.corner-cases"), child_id.clone()),
+        (format!("{}.corner", &run_id[..13]), child_id.clone()),
+    ] {
+        let mut command = fixture.command();
+        command.env("AH_API_BASE_URL", &server.base_url);
+        command.args(["--json", "session", "show", &argument]);
+        let output = command.output().expect("run ah session show --json");
+        fixture.log.record(format!(
+            "ah session show {argument} -> {:?}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+        let shown: serde_json::Value =
+            serde_json::from_str(&stdout_of(&output)).expect("session show json");
+        assert_eq!(
+            shown["id"].as_str(),
+            Some(expected.as_str()),
+            "{argument}: {shown}"
+        );
+    }
+
+    // 3. Ambiguous: a second report sharing the first six characters.
+    let sibling = "a7342e99-0000-4000-8000-000000000000";
+    start_report(
+        &fixture.reports(),
+        sibling,
+        "review",
+        "reviewers",
+        &[],
+        &BTreeMap::new(),
+        &[],
+    )
+    .expect("start the sibling's report");
+    let ambiguous = fixture.report(&["a7342e"]);
+    assert!(!ambiguous.status.success());
+    let stderr = String::from_utf8_lossy(&ambiguous.stderr);
+    assert!(
+        stderr.contains("ambiguous") && stderr.contains(run_id) && stderr.contains(sibling),
+        "stderr: {stderr}"
+    );
+    // The longer prefix is unique again.
+    assert!(fixture.report(&[short]).status.success());
+
+    // 4. No match keeps the ordinary not-found error.
+    let missing = fixture.report(&["ffffffff"]);
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("no report for `ffffffff`"),
+        "stderr: {stderr}"
+    );
+
+    // 5. `ah agent monitor --session <prefix>`: an ended session drains and
+    //    exits 0, which it can only do once the prefix resolved.
+    let ended = "5e551011-0000-4000-8000-000000000001";
+    fixture.record_session(ended, "completed").await;
+    let monitored = fixture.monitor(&["--session", &ended[..8]]);
+    assert!(
+        monitored.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&monitored.stderr)
+    );
+}

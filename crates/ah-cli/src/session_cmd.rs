@@ -840,6 +840,8 @@ pub async fn handle_session_command(
     repo_path: Option<&str>,
     cli_config: Option<&str>,
 ) -> Result<()> {
+    let mut cmd = cmd;
+    resolve_session_id_prefixes(&mut cmd, config).await?;
     match cmd {
         SessionCommands::New(args) => {
             let args = *args;
@@ -1402,6 +1404,145 @@ pub async fn handle_session_command(
             .await
         }
     }
+}
+
+/// How the REST target used to list candidate session ids may be reached.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CandidateLookup {
+    /// The command itself talks to this target through
+    /// [`RestTargetArgs::client_or_observe_local_daemon`], which may start the
+    /// local daemon; resolving the id through the same call adds nothing the
+    /// command would not do anyway.
+    SameAsCommand,
+    /// The command does not otherwise need a REST target (or may never reach
+    /// one), so only an already-running daemon or an explicit server is
+    /// consulted. Starting a daemon just to expand a prefix would be a side
+    /// effect the command never had.
+    NoSpawn,
+}
+
+/// The session-id arguments of `cmd`, each with the REST target that can list
+/// its candidates.
+///
+/// This is the one place that knows which subcommand carries a session id, so
+/// prefix resolution ([`crate::session_id_resolve`]) is wired once for every
+/// subcommand rather than in each arm. `join` is absent on purpose: its
+/// `<TARGET>` is a URL or share link as often as an id, and
+/// [`crate::session_join::classify_target`] owns that decision.
+fn session_id_slots(
+    cmd: &mut SessionCommands,
+) -> Vec<(RestTargetArgs, CandidateLookup, &mut String)> {
+    use CandidateLookup::{NoSpawn, SameAsCommand};
+    fn same<'a>(
+        rest: &RestTargetArgs,
+        id: &'a mut String,
+    ) -> (RestTargetArgs, CandidateLookup, &'a mut String) {
+        (rest.clone(), CandidateLookup::SameAsCommand, id)
+    }
+    let mut slots: Vec<(RestTargetArgs, CandidateLookup, &mut String)> = Vec::new();
+    match cmd {
+        SessionCommands::New(_)
+        | SessionCommands::List(_)
+        | SessionCommands::Join(_)
+        | SessionCommands::Export(_)
+        | SessionCommands::Import(_)
+        | SessionCommands::ResumeAhr(_) => {}
+        SessionCommands::Show(a) | SessionCommands::Get(a) => {
+            slots.push(same(&a.rest, &mut a.session_id));
+        }
+        // The report is read from the local store, and must resolve with no
+        // server or daemon reachable — the store is always a candidate source.
+        SessionCommands::Report(a) => slots.push((RestTargetArgs::default(), NoSpawn, &mut a.id)),
+        SessionCommands::Watch(a) => {
+            for id in &mut a.session_ids {
+                slots.push((RestTargetArgs::default(), NoSpawn, id));
+            }
+        }
+        SessionCommands::Logs(a) | SessionCommands::Tail(a) => {
+            slots.push(same(&a.rest, &mut a.session_id));
+        }
+        SessionCommands::Prompt(a) => slots.push(same(&a.rest, &mut a.session_id)),
+        SessionCommands::Participants(a)
+        | SessionCommands::Timeline(a)
+        | SessionCommands::Branches(a) => slots.push(same(&a.rest, &mut a.session_id)),
+        SessionCommands::Share(a) => match &mut a.command {
+            Some(SessionShareCommands::List(list)) => {
+                slots.push(same(&list.rest, &mut list.session_id));
+            }
+            Some(SessionShareCommands::Revoke(revoke)) => {
+                slots.push(same(&revoke.rest, &mut revoke.session_id));
+            }
+            None => {
+                if let Some(id) = a.mint.session_id.as_mut() {
+                    slots.push((a.mint.rest.clone(), SameAsCommand, id));
+                }
+            }
+        },
+        SessionCommands::Pause(a) | SessionCommands::Stop(a) | SessionCommands::Cancel(a) => {
+            slots.push(same(&a.rest, &mut a.session_id));
+        }
+        SessionCommands::Resume(a) => slots.push(same(&a.rest, &mut a.session_id)),
+        SessionCommands::Files(a) => slots.push(same(&a.rest, &mut a.session_id)),
+        SessionCommands::File(a) => slots.push(same(&a.rest, &mut a.session_id)),
+        SessionCommands::Diff(a) => slots.push(same(&a.rest, &mut a.session_id)),
+        // `view` and `attach` can work over a local session socket with no
+        // REST target at all, so they must not start a daemon to resolve.
+        SessionCommands::View(a) => slots.push((a.rest.clone(), NoSpawn, &mut a.session_id)),
+        SessionCommands::Attach(a) => {
+            let mut rest = a.rest.clone();
+            if a.server.is_some() {
+                rest.remote_server = a.server.clone();
+            }
+            slots.push((rest, NoSpawn, &mut a.session_id));
+        }
+        SessionCommands::Snapshots(a) => slots.push(same(&a.rest, &mut a.session_id)),
+        SessionCommands::Snapshot(a) => slots.push(same(&a.rest, &mut a.session_id)),
+        SessionCommands::Moment(a) => slots.push(same(&a.rest, &mut a.session_id)),
+        SessionCommands::Seek(a) => slots.push(same(&a.rest, &mut a.session_id)),
+        SessionCommands::Branch(a) => slots.push(same(&a.rest, &mut a.session_id)),
+        SessionCommands::BranchFromSession(a) => slots.push(same(&a.rest, &mut a.session_id)),
+        SessionCommands::Children(a) | SessionCommands::Tree(a) => {
+            slots.push(same(&a.rest, &mut a.session_id));
+        }
+        SessionCommands::Summarize(a) => slots.push(same(&a.rest, &mut a.session_id)),
+        SessionCommands::Recording(a) => slots.push(same(&a.rest, &mut a.session_id)),
+        SessionCommands::Plan(a) | SessionCommands::Loop(a) => {
+            slots.push(same(&a.rest, &mut a.session_id));
+        }
+        SessionCommands::Goal(a) => slots.push(same(&a.rest, &mut a.session_id)),
+        SessionCommands::Mode(a) => slots.push(same(&a.rest, &mut a.session_id)),
+    }
+    slots
+}
+
+/// Expand every session-id prefix in `cmd` to the full id, in place
+/// (`specs/CLI/session.md` § "Session id prefixes").
+///
+/// A full id is left alone without any lookup. Otherwise the candidates are the
+/// local report store plus the session list of the command's own REST target;
+/// a target that cannot be reached contributes nothing, and an id nothing
+/// matches is kept as given so the command's own not-found error still names
+/// what it consulted.
+async fn resolve_session_id_prefixes(cmd: &mut SessionCommands, config: &Config) -> Result<()> {
+    use crate::session_id_resolve::{is_full_session_id, resolve_session_id_arg};
+    for (rest, lookup, id) in session_id_slots(cmd) {
+        if is_full_session_id(id.trim()) {
+            continue;
+        }
+        let target = match lookup {
+            CandidateLookup::SameAsCommand => rest.client_or_observe_local_daemon(config).await,
+            CandidateLookup::NoSpawn => rest.client_or_local_daemon(config),
+        };
+        let target = match target {
+            Ok(target) => Some(target),
+            Err(error) => {
+                tracing::debug!("no REST target to resolve session id `{id}` against: {error:#}");
+                None
+            }
+        };
+        *id = resolve_session_id_arg(id, target.as_ref()).await?;
+    }
+    Ok(())
 }
 
 /// Dispatch `ah session share` (mint / list / revoke), the CLI form of the
@@ -3375,6 +3516,16 @@ fn resolve_session_children(
 ///
 /// `perPage: 0` is the REST surface's own spelling of "the full list"
 /// (`FilterQuery::per_page`), and it is what `ah session list --all` sends.
+/// Every session id `target` lists, for resolving a session id prefix
+/// ([`crate::session_id_resolve`]).
+pub(crate) async fn list_all_session_ids(target: &RestTarget) -> Result<Vec<String>> {
+    Ok(fetch_all_sessions(target)
+        .await?
+        .into_iter()
+        .map(|session| session.id)
+        .collect())
+}
+
 async fn fetch_all_sessions(target: &RestTarget) -> Result<Vec<Session>> {
     let filters = FilterQuery {
         status: None,

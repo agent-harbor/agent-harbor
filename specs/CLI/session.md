@@ -75,6 +75,41 @@ SESSION IDENTIFIERS:
 - If the same branch exists in multiple repos, we use `<repo>/<branch_name>` as the session ID where `<repo>` is the VCS root directory name.
 - If still ambiguous (multiple sessions with same `<repo>/<branch_name>`), numeric suffix: `<repo>/<branch_name>.<N>` (N starts at 1).
 - `ah session list` includes repo name and creation time; output is sorted by creation time (most recent first).
+- Every `<SESSION_ID>` argument of the `ah session` commands (and
+  `ah agent monitor --session`) accepts a unique prefix of the id, as git
+  accepts an abbreviated sha — see [Session id prefixes](#session-id-prefixes).
+
+#### Session id prefixes
+
+The WebUI task feed shows the first eight characters of a session id, so a
+session id argument resolves git-style:
+
+- An **exact** match always wins, whatever its length.
+- Otherwise a **unique prefix** resolves to the full id it names.
+- An **ambiguous** prefix fails, listing the matching ids (at most 10, then a
+  count of the rest).
+- A prefix shorter than **4 characters** is refused unless it is an exact id:
+  unique today, it would silently name a different session once another is
+  created.
+- **No match** is the command's ordinary not-found error, naming what it
+  consulted.
+- A child id is `<parent>.<suffix>` (an `ah review` reviewer is
+  `<uuid>.corner-cases`). An argument containing `.` matches segment-wise — the
+  head as a prefix of the parent id, the rest as a prefix of the suffix — so
+  `a7342e21.corner-cases` and `a7342e21-62c3.corner` resolve. An argument
+  without `.` prefers top-level sessions, so a parent's short id is not
+  ambiguous with its own children; only when it prefixes no top-level id is it
+  matched against child ids.
+
+Candidates are the local report store (the one `ah session report` reads) plus
+the session list of the command's REST target, so `ah session report <prefix>`
+resolves with no server or daemon reachable. `ah agent monitor --session`
+resolves against the session records of the authenticated organization only.
+An argument that is already a full id (a canonical UUID, optionally with a
+`.<suffix>`) is used as given, with no lookup — so the suffix after a full
+parent UUID is not abbreviated. `ah session join` does not
+resolve prefixes: its `<TARGET>` is classified as a URL, share link or local
+name first.
 
 ### ah session attach
 

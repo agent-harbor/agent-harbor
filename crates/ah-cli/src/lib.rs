@@ -98,6 +98,7 @@ pub mod session_cmd;
 pub mod session_feature;
 pub mod session_file_cmd;
 pub mod session_fork;
+pub mod session_id_resolve;
 pub mod session_join;
 pub mod session_progress;
 pub mod session_report;

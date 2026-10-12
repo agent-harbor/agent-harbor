@@ -142,6 +142,7 @@ impl AgentMonitorArgs {
         );
 
         let pool = open_session_pool(&database).await?;
+        let session_id = expand_session_id_prefix(&pool, &authenticated_org, &session_id).await?;
         let records = SqliteAgentSessionRecords::new(pool.clone());
         let target = resolve_target(&records, &authenticated_org, &session_id).await?;
         // The reader gets an allowlist that admits nothing.  It never
@@ -227,6 +228,58 @@ async fn open_session_pool(database: &Path) -> Result<sqlx::SqlitePool> {
         .connect_with(options)
         .await
         .with_context(|| format!("could not open {}", database.display()))
+}
+
+/// Expand a session id prefix (`specs/CLI/session.md` § "Session id
+/// prefixes") against the session records of `authenticated_org`.
+///
+/// Only that organization's ids are candidates, so a prefix can neither
+/// resolve to nor be made ambiguous by another tenant's session — the same
+/// non-disclosure [`resolve_target`] keeps for full ids. A full id is returned
+/// without a query; an id nothing matches is returned unchanged, so
+/// [`resolve_target`] reports it as "no such session".
+pub async fn expand_session_id_prefix(
+    pool: &sqlx::SqlitePool,
+    authenticated_org: &str,
+    session_id: &str,
+) -> Result<String> {
+    use crate::session_id_resolve::{is_full_session_id, match_session_id};
+    if is_full_session_id(session_id) {
+        return Ok(session_id.to_string());
+    }
+    // Every candidate begins with the argument's parent segment, so the LIKE
+    // narrows the scan; `match_session_id` makes the actual decision. `%`,
+    // `_` and the escape character itself are literal in an id.
+    let head = session_id.split_once('.').map_or(session_id, |(head, _)| head);
+    let pattern = format!(
+        "{}%",
+        head.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    );
+    let candidates: Vec<String> = match sqlx::query_scalar(
+        "SELECT CAST(id AS TEXT) FROM sessions \
+         WHERE CAST(org_id AS TEXT) = ? AND CAST(id AS TEXT) LIKE ? ESCAPE '\\'",
+    )
+    .bind(authenticated_org)
+    .bind(pattern)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(candidates) => candidates,
+        // Not fatal here: `resolve_target` reads the same table and reports
+        // the failure with the diagnostic it has always given.
+        Err(error) => {
+            debug!(
+                component = "ah-cli",
+                operation = "agent_monitor",
+                "could not list session records to resolve a session id prefix: {error}"
+            );
+            return Ok(session_id.to_string());
+        }
+    };
+    Ok(
+        match_session_id(session_id, candidates.iter().map(String::as_str))?
+            .unwrap_or_else(|| session_id.to_string()),
+    )
 }
 
 /// Resolve the requested session inside the authenticated organization.
@@ -409,6 +462,68 @@ mod tests {
             _store: store,
             _directory: directory,
         }
+    }
+
+    /// `--session` takes a prefix, resolved only among the authenticated
+    /// organization's own sessions: another tenant's session neither resolves
+    /// nor makes the prefix ambiguous, and a missing table or an unmatched
+    /// prefix leaves the id to `resolve_target`'s "no such session".
+    #[tokio::test]
+    async fn a_session_prefix_expands_only_within_the_authenticated_organization() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        assert_eq!(
+            expand_session_id_prefix(&pool, "org-a", "a7342e21").await.expect("no table"),
+            "a7342e21"
+        );
+        sqlx::query("CREATE TABLE sessions (id TEXT NOT NULL, org_id TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .expect("create sessions");
+        let parent = "a7342e21-62c3-45fc-9459-c1ae60dcfe47";
+        for (org, id) in [
+            ("org-a", parent.to_string()),
+            ("org-a", format!("{parent}.corner-cases")),
+            ("org-b", "a7342e21-ffff-4fff-8fff-ffffffffffff".to_string()),
+            ("org-a", "a7_4e21-0000-4000-8000-000000000000".to_string()),
+        ] {
+            sqlx::query("INSERT INTO sessions (id, org_id) VALUES (?, ?)")
+                .bind(id)
+                .bind(org)
+                .execute(&pool)
+                .await
+                .expect("insert");
+        }
+        assert_eq!(
+            expand_session_id_prefix(&pool, "org-a", "a7342e21").await.expect("unique"),
+            parent
+        );
+        assert_eq!(
+            expand_session_id_prefix(&pool, "org-a", "a7342e21.corner")
+                .await
+                .expect("child"),
+            format!("{parent}.corner-cases")
+        );
+        // From org-b the same prefix names org-b's session only.
+        assert_eq!(
+            expand_session_id_prefix(&pool, "org-b", "a7342e21").await.expect("unique"),
+            "a7342e21-ffff-4fff-8fff-ffffffffffff"
+        );
+        // `_` is literal, not a LIKE wildcard: `a7_4` names only the id that
+        // really contains an underscore.
+        assert_eq!(
+            expand_session_id_prefix(&pool, "org-a", "a7_4").await.expect("unique"),
+            "a7_4e21-0000-4000-8000-000000000000"
+        );
+        assert_eq!(
+            expand_session_id_prefix(&pool, "org-c", "a7342e21").await.expect("none"),
+            "a7342e21"
+        );
+        let error = expand_session_id_prefix(&pool, "org-a", "a7").await.expect_err("short");
+        assert!(error.to_string().contains("too short"), "{error:#}");
     }
 
     fn event(summary: &str) -> NewEvent {

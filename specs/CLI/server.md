@@ -1100,7 +1100,9 @@ OPTIONS
                            `AH_SESSION_ID`, which the session bootstrap exports into every
                            process it launches, so it is omitted inside a session. With
                            neither the flag nor the variable the command refuses rather
-                           than guessing, naming both.
+                           than guessing, naming both. Accepts a unique prefix of
+                           the id (session.md § "Session id prefixes"), resolved
+                           among the authenticated organization's sessions only.
   --since <EVENT_ID>       Resume AFTER this event id, replaying everything the reader has
                            not seen. Event ids are monotonic per session for exactly this:
                            a reader that restarts passes the last id it processed and
