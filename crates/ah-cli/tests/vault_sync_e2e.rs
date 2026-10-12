@@ -367,3 +367,260 @@ async fn e2e_credential_syncs_across_two_devices() {
 
     mock.stop().await;
 }
+
+// =============================================================================
+// G8: registry ⇄ vault bridge — mint on device A, use the account on device B
+// =============================================================================
+
+/// Run `ah <args>` like [`run_ah`], feeding `stdin` to the process.
+fn run_ah_with_stdin(
+    ah_home: &std::path::Path,
+    args: &[&str],
+    stdin: &str,
+) -> (bool, String, String) {
+    use std::io::Write as _;
+    let mut child = Command::new(assert_cmd::cargo::cargo_bin("ah"))
+        .args(args)
+        .env("AH_HOME", ah_home)
+        .env("HOME", ah_home)
+        .env_remove("AH_REMOTE_SERVER")
+        .env_remove("AH_REST_BASE_URL")
+        .env("AH_VAULT_PASSPHRASE", PASSPHRASE)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn ah");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(stdin.as_bytes())
+        .expect("write stdin");
+    let output = child.wait_with_output().expect("wait ah");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+    )
+}
+
+/// Write a per-test log under the temp dir and return its path (test logging
+/// guideline: one log per test, path printed only on failure).
+fn bridge_test_log() -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "ah-cli-vault-bridge-e2e-{}-{}.log",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::write(&path, "vault bridge e2e\n").expect("write log");
+    path
+}
+
+fn append_log(path: &std::path::Path, text: &str) {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).expect("open log");
+    writeln!(file, "{text}").expect("append log");
+}
+
+/// Mint claude/codex/gemini credentials on device A through the deterministic
+/// `--from-stdin`/`--from-file` paths, push, and pull them on device B: the
+/// accounts must appear in B's registry (`ah credentials list`) with the exact
+/// credential bytes, so `ah agent start --account` can resolve them there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_minted_accounts_materialize_on_a_second_device() {
+    let log = bridge_test_log();
+    let mock = start_mock().await;
+    let dev_a = tempdir().expect("tempdir A");
+    let dev_b = tempdir().expect("tempdir B");
+    let creds_a = credentials_dir(dev_a.path());
+    let creds_b = credentials_dir(dev_b.path());
+    write_session(dev_a.path(), &mock.base_url);
+    write_session(dev_b.path(), &mock.base_url);
+
+    let check = |what: &str, (ok, out, err): (bool, String, String)| -> String {
+        append_log(&log, &format!("== {what}\nstdout:\n{out}\nstderr:\n{err}"));
+        assert!(
+            ok,
+            "{what} failed; log: {} ({} bytes)",
+            log.display(),
+            std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+        );
+        out
+    };
+
+    // --- Device A: bootstrap the vault and mint three providers ---------------
+    check(
+        "init A",
+        run_ah(
+            dev_a.path(),
+            &["credentials", "init", "--device-name", "device-a"],
+        ),
+    );
+    check(
+        "mint claude",
+        run_ah_with_stdin(
+            dev_a.path(),
+            &[
+                "credentials",
+                "mint",
+                "--provider",
+                "claude",
+                "--account",
+                "fleet",
+                "--from-stdin",
+            ],
+            "sk-ant-oat01-E2E-BRIDGE-TOKEN-0123456789\n",
+        ),
+    );
+    let codex_home = dev_a.path().join("codex-home");
+    std::fs::create_dir_all(&codex_home).expect("mkdir codex home");
+    let codex_auth = json!({
+        "OPENAI_API_KEY": null,
+        "tokens": {"access_token": "codex-e2e-access", "refresh_token": "codex-e2e-refresh",
+                   "account_id": "acct-e2e"},
+        "last_refresh": "2026-10-10T10:00:00Z"
+    });
+    std::fs::write(codex_home.join("auth.json"), codex_auth.to_string()).expect("write auth");
+    check(
+        "mint codex",
+        run_ah(
+            dev_a.path(),
+            &[
+                "credentials",
+                "mint",
+                "--provider",
+                "codex",
+                "--account",
+                "chatgpt",
+                "--from-file",
+                codex_home.to_str().expect("utf8"),
+            ],
+        ),
+    );
+    let gemini_oauth = json!({"access_token": "ya29.e2e", "refresh_token": "1//e2e-refresh",
+                              "expiry_date": 1_791_763_200_000_i64});
+    check(
+        "mint gemini",
+        run_ah_with_stdin(
+            dev_a.path(),
+            &[
+                "credentials",
+                "mint",
+                "--provider",
+                "gemini",
+                "--account",
+                "google",
+                "--from-stdin",
+            ],
+            &gemini_oauth.to_string(),
+        ),
+    );
+
+    // Minting registered the accounts on A and sealed them into A's vault.
+    let claude_id = ah_vault::object_id("fleet", "claude");
+    for id in [
+        &claude_id,
+        &ah_vault::object_id("chatgpt", "codex"),
+        &ah_vault::object_id("google", "gemini"),
+    ] {
+        assert!(
+            ah_vault::Vault::open(&creds_a).read_sealed_object(id).expect("read").is_some(),
+            "mint must seal {id}; log: {}",
+            log.display()
+        );
+    }
+
+    // --- Device A: push --------------------------------------------------------
+    let out = check(
+        "push A",
+        run_ah(
+            dev_a.path(),
+            &["credentials", "--json", "push", "--server", &mock.base_url],
+        ),
+    );
+    let report: Value = serde_json::from_str(out.trim()).expect("push json");
+    assert_eq!(
+        report["pushed"].as_array().map(Vec::len),
+        Some(3),
+        "all three minted objects are pushed: {out}"
+    );
+
+    // --- Device B: same vault UMK, pull -----------------------------------------
+    std::fs::create_dir_all(creds_b.join("vault")).expect("mkdir B vault");
+    std::fs::copy(
+        creds_a.join("vault").join("umk.json"),
+        creds_b.join("vault").join("umk.json"),
+    )
+    .expect("share wrapped UMK");
+    let out = check(
+        "pull B",
+        run_ah(
+            dev_b.path(),
+            &["credentials", "--json", "pull", "--server", &mock.base_url],
+        ),
+    );
+    let report: Value = serde_json::from_str(out.trim()).expect("pull json");
+    let mut materialized: Vec<String> = report["registry"]["materialized"]
+        .as_array()
+        .expect("registry.materialized")
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    materialized.sort();
+    assert_eq!(
+        materialized,
+        vec!["chatgpt/codex", "fleet/claude", "google/gemini"],
+        "pull must add every minted account to B's registry: {out}"
+    );
+
+    // --- Device B: the accounts are listed and hold the exact credentials -------
+    let out = check(
+        "list B",
+        run_ah(dev_b.path(), &["credentials", "--json", "list"]),
+    );
+    let list: Value = serde_json::from_str(out.trim()).expect("list json");
+    let accounts = list["accounts"].as_array().expect("accounts");
+    let fleet = accounts
+        .iter()
+        .find(|a| a["name"] == "fleet" && a["agent"] == "Claude")
+        .unwrap_or_else(|| panic!("fleet/claude listed on B: {out}"));
+    assert_eq!(fleet["credential_kind"], "long-lived-issued-token");
+    assert_eq!(fleet["encrypted"], false);
+
+    let read_key = |rel: &str| -> Value {
+        let text = std::fs::read_to_string(creds_b.join("keys").join(rel))
+            .unwrap_or_else(|e| panic!("read {rel} on B: {e}"));
+        serde_json::from_str(&text).expect("key json")
+    };
+    assert_eq!(
+        read_key("fleet/claude.json")["CLAUDE_CODE_OAUTH_TOKEN"],
+        "sk-ant-oat01-E2E-BRIDGE-TOKEN-0123456789"
+    );
+    assert_eq!(read_key("chatgpt/codex.json"), codex_auth);
+    assert_eq!(
+        read_key("google/gemini.json")["oauth_creds.json"],
+        gemini_oauth
+    );
+
+    // --- Re-pulling is idempotent: nothing new is materialized ------------------
+    let out = check(
+        "re-pull B",
+        run_ah(
+            dev_b.path(),
+            &["credentials", "--json", "pull", "--server", &mock.base_url],
+        ),
+    );
+    let report: Value = serde_json::from_str(out.trim()).expect("re-pull json");
+    assert_eq!(
+        report["registry"]["materialized"].as_array().map(Vec::len),
+        Some(0),
+        "{out}"
+    );
+
+    mock.stop().await;
+    let _ = std::fs::remove_file(&log);
+}
