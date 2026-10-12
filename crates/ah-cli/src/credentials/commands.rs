@@ -307,6 +307,22 @@ pub enum CredentialCommands {
     /// The passwordless backends (os-keychain / passkey / tpm) need no prompt;
     /// `password` reads the passphrase from `--passphrase` / `AH_VAULT_PASSPHRASE`
     /// / an interactive prompt.
+    ///
+    /// Create (enroll) a new local vault on this device from a passphrase (M3).
+    ///
+    /// This is the first-device bootstrap every other credential command
+    /// requires: `mint`, `add`, `import`, `sync`, and `share` all fail with
+    /// "no vault on this device" until a vault exists. It wraps the UMK +
+    /// identity keys under the passphrase and registers this host as the
+    /// vault's first enrolled device, leaving the session unlocked.
+    Init {
+        /// Vault passphrase: flag → AH_VAULT_PASSPHRASE → prompt.
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Human-readable name for this device (default: this host's hostname).
+        #[arg(long)]
+        device_name: Option<String>,
+    },
     Unlock {
         /// Which unlock method to use (auto|password|os-keychain|tpm|passkey).
         #[arg(long, default_value = "auto")]
@@ -394,6 +410,35 @@ pub enum CredentialCommands {
         /// unlock the vault so pulled objects can be decrypted/verified.
         #[arg(long)]
         passphrase: Option<String>,
+    },
+    /// Push the local vault's sealed objects to a server — the discoverable
+    /// one-command form of `sync --push` ("upload my credentials to this
+    /// server"). Ciphertext only; the server never sees the unseal key.
+    Push {
+        /// Server (NAME from the `[servers.<name>]` catalog or a raw http(s)
+        /// URL); defaults to the same resolution `ah login` uses.
+        #[arg(long)]
+        server: Option<String>,
+        /// Vault passphrase (flag → AH_VAULT_PASSPHRASE → prompt).
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Preview the push without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Pull sealed objects from a server into the local vault — the
+    /// discoverable one-command form of `sync --pull`. The objects stay
+    /// ciphertext until the vault is unlocked on this device.
+    Pull {
+        /// Server (NAME from the `[servers.<name>]` catalog or a raw http(s) URL).
+        #[arg(long)]
+        server: Option<String>,
+        /// Vault passphrase (flag → AH_VAULT_PASSPHRASE → prompt).
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Preview the pull without changing anything.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Enroll and manage per-account unattended-authentication factors (M3):
     /// TOTP seeds and AH-managed login passkeys, sealed under
@@ -923,9 +968,53 @@ impl CredentialsArgs {
                 )
                 .await
             }
+            CredentialCommands::Push {
+                server,
+                passphrase,
+                dry_run,
+            } => {
+                crate::credentials::sync::run_sync_command(
+                    config,
+                    &credentials_config,
+                    crate::credentials::sync::SyncArgs {
+                        push: true,
+                        pull: false,
+                        status: false,
+                        dry_run,
+                        server,
+                        passphrase,
+                        json: self.json,
+                    },
+                )
+                .await
+            }
+            CredentialCommands::Pull {
+                server,
+                passphrase,
+                dry_run,
+            } => {
+                crate::credentials::sync::run_sync_command(
+                    config,
+                    &credentials_config,
+                    crate::credentials::sync::SyncArgs {
+                        push: false,
+                        pull: true,
+                        status: false,
+                        dry_run,
+                        server,
+                        passphrase,
+                        json: self.json,
+                    },
+                )
+                .await
+            }
             CredentialCommands::UnlockMethod { command } => {
                 run_unlock_method_command(&credentials_config, command, self.json)
             }
+            CredentialCommands::Init {
+                passphrase,
+                device_name,
+            } => run_init_command(&credentials_config, passphrase, device_name, self.json),
             CredentialCommands::Unlock {
                 method,
                 passphrase,
@@ -1335,6 +1424,69 @@ fn report_set(method: ah_vault::UnlockMethod, json: bool, action: &str) -> Resul
 }
 
 /// `ah credentials unlock [--method <m>] [--remember <dur>]`.
+/// `ah credentials init` — first-device vault enrollment.
+///
+/// Wires [`ah_vault::Vault::create_first_device`], the only production path that
+/// creates the local vault (`umk.json` + identity keys + sync-state ledger)
+/// that `mint`/`add`/`import`/`sync`/`share` all require. Fails if a vault
+/// already exists on this device.
+fn run_init_command(
+    config: &CredentialsConfig,
+    passphrase: Option<String>,
+    device_name: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let credentials_dir = config
+        .storage_dir()
+        .map_err(|e| anyhow::anyhow!("resolve credentials storage dir: {e}"))?;
+    let mut vault = ah_vault::Vault::open(&credentials_dir);
+    if vault.is_initialized() {
+        anyhow::bail!(
+            "a vault already exists on this device at {}; use `ah credentials unlock` to open it",
+            credentials_dir.display()
+        );
+    }
+    let pass = resolve_vault_passphrase(passphrase)?;
+    let device = device_name.unwrap_or_else(|| {
+        gethostname::gethostname()
+            .to_string_lossy()
+            .trim()
+            .to_string()
+    });
+    let device = if device.is_empty() {
+        "this-device".to_string()
+    } else {
+        device
+    };
+    // Discard the EnrollmentUpload: local-only bootstrap does not register the
+    // device with a server here (that is the second-machine enrollment step).
+    let _upload = vault
+        .create_first_device(&pass, &device)
+        .map_err(|e| anyhow::anyhow!("create vault: {e}"))?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "initialized": true,
+                "deviceName": device,
+                "vaultDir": credentials_dir.display().to_string(),
+            }))?
+        );
+    } else {
+        println!(
+            "{} Created a new vault on this device ('{}') at {}.",
+            "✓".green(),
+            device.green(),
+            credentials_dir.display()
+        );
+        println!(
+            "  Unlocked for this session — `ah credentials mint`/`add`/`sync` can now use it."
+        );
+    }
+    Ok(())
+}
+
 fn run_unlock_command(
     config: &CredentialsConfig,
     method: &str,
