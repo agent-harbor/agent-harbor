@@ -150,6 +150,9 @@ pub use extras_fixture as extensions_fixture;
 pub use extras_install as extensions_install;
 pub use extras_translate as extensions_translate;
 pub mod fake_agent_cli;
+/// An agent `exec`ed by a launcher re-run inside a branch view dies with the
+/// launcher.
+pub mod launcher_lifecycle;
 pub mod llm_credentials;
 pub mod mcp_config;
 pub mod message_rewriter;

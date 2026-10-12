@@ -55,6 +55,8 @@ use crate::namespaces::NamespaceConfig;
 /// DNS-informed dynamic egress allowlist (EX8b): the in-netns filtering
 /// resolver and the deny-by-default dynamic-set nftables ruleset.
 pub mod dns_filter;
+/// Termination signals sent to a launcher reach the command it waits for.
+mod forward_signals;
 mod fs_policy;
 /// Hosts-only name resolution for offline sandboxes: a synthesized
 /// `/etc/hosts` is the only name source the guest has.
@@ -158,6 +160,11 @@ struct LaunchOptions {
     /// where the kernel still allows `TIOCSTI` (`dev.tty.legacy_tiocsti`;
     /// always before Linux 6.2), type commands for the user's shell.
     minimal_dev: bool,
+    /// While [`ProcessManager::exec_as_pid1_status`] waits for the command,
+    /// re-send `SIGHUP`, `SIGINT` and `SIGTERM` sent to this process to it
+    /// (see [`forward_signals`]). For a transparent launcher, whose callers
+    /// know only its PID.
+    forward_termination_signals: bool,
     /// Binds of a directory onto itself that are made only from the
     /// directory pinned when it was validated (see [`pinned`] and
     /// [`ProcessManager::with_pinned_bind`]), never by resolving the path.
@@ -1248,6 +1255,18 @@ impl ProcessManager {
         self
     }
 
+    /// Run the command as this process's stand-in: termination signals
+    /// sent to this process are passed on to it while it runs (see
+    /// [`forward_signals`]), and it is killed if this process dies
+    /// (`PR_SET_PDEATHSIG`), so a killed launcher never leaves its command
+    /// running on its own. Unlike [`Self::with_supervised_lifecycle`] the
+    /// command keeps the caller's session and terminal.
+    pub fn with_launcher_lifecycle(mut self) -> Self {
+        self.launch_options.die_with_parent = true;
+        self.launch_options.forward_termination_signals = true;
+        self
+    }
+
     /// Give the sandbox a minimal `/dev` (see `LaunchOptions::minimal_dev`).
     /// Requires the full sandbox mount tree; the launch fails closed if the
     /// minimal `/dev` cannot be built.
@@ -1378,8 +1397,22 @@ impl ProcessManager {
     /// this function performs — `sh -c 'exit 7'` is 7, and a SIGTERM death is a
     /// signal death.
     pub fn exec_as_pid1_status(&self) -> Result<std::process::ExitStatus> {
+        // Installed before the fork, so a signal that arrives while the
+        // command is being launched is held for it rather than lost.
+        let forwarding = if self.launch_options.forward_termination_signals {
+            Some(forward_signals::Forwarding::install().map_err(|e| {
+                Error::Execution(format!("Failed to install signal forwarding: {e}"))
+            })?)
+        } else {
+            None
+        };
         let launched = self.launch(&ChildStdio::default())?;
-        self.reap(launched)
+        if let Some(forwarding) = &forwarding {
+            forwarding.target(launched.child);
+        }
+        let status = self.reap(launched);
+        drop(forwarding);
+        status
     }
 
     /// Wait for a launched sandbox's first child, then stop its slirp4netns

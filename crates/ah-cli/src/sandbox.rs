@@ -1290,7 +1290,7 @@ impl SandboxRunArgs {
         {
             use crate::branch_context::{BranchView, ViewPresence};
             let branch_path = view.visible_path().to_path_buf();
-            match crate::branch_context::view_presence(&branch_path, view.provider_path()) {
+            match crate::branch_context::claim_presence(&view) {
                 ViewPresence::Inside => {
                     tracing::info!(
                         branch_path = %branch_path.display(),
@@ -1311,11 +1311,12 @@ impl SandboxRunArgs {
                     };
                     #[cfg(target_os = "linux")]
                     {
-                        let binding = crate::branch_context::plan_view_binding(
+                        let binding = plan_sandbox_view_binding(
                             exec_path,
                             source_path,
                             &crate::branch_context::read_mount_table()?,
                             &crate::branch_context::launcher_live_paths(),
+                            &effective_config,
                         )?;
                         tracing::info!(
                             branch_path = %branch_path.display(),
@@ -1683,11 +1684,12 @@ impl SandboxRunArgs {
                 {
                     crate::branch_context::read_mount_table()
                         .and_then(|mounts| {
-                            crate::branch_context::plan_view_binding(
+                            plan_sandbox_view_binding(
                                 &exec_dir,
                                 &workspace_path,
                                 &mounts,
                                 &crate::branch_context::launcher_live_paths(),
+                                &effective_config,
                             )
                         })
                         .map(|binding| Some((binding, Some(cleanup_token.clone()))))
@@ -4295,6 +4297,36 @@ async fn prepare_workspace_with_fallback_owned(
             cleanup_token: ah_fs_snapshots::generate_unique_id(),
         },
     ))
+}
+
+/// Plan the path-preserving bind of a snapshot or branch inside this sandbox
+/// ([`crate::branch_context::plan_view_binding`]), with the sandbox's own
+/// writable paths taken into account.
+///
+/// `--mount-rw`/`rw-paths` persist to the host
+/// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.1). `sandbox-core`
+/// bind-mounts each of them onto itself before it binds the snapshot, so a
+/// snapshot bound over a whole dataset covered every one beside the
+/// repository, and their writes went into the snapshot and were lost with it.
+/// They are handed to the planner, which carries them across the bind (or
+/// keeps the bind narrow when one contains the repository). Each is made
+/// absolute and canonical the way the self-bind will resolve it: a carried
+/// path must be the real directory, not a symlink to it.
+#[cfg(target_os = "linux")]
+pub(crate) fn plan_sandbox_view_binding(
+    exec_path: &Path,
+    source_path: &Path,
+    mounts: &[crate::branch_context::MountEntry],
+    live_paths: &[PathBuf],
+    config: &SandboxConfig,
+) -> Result<crate::branch_context::ViewBinding> {
+    let rw_paths: Vec<PathBuf> = config
+        .rw_paths
+        .iter()
+        .filter_map(|path| std::path::absolute(path).ok())
+        .map(|path| path.canonicalize().unwrap_or(path))
+        .collect();
+    crate::branch_context::plan_view_binding(exec_path, source_path, mounts, live_paths, &rw_paths)
 }
 
 /// Create a sandbox instance configured from CLI parameters
@@ -8107,6 +8139,56 @@ mod tests {
     }
 
     /// Tests parse_bool_flag handles yes/no, true/false, 1/0 values.
+    /// `--mount-rw` paths persist to the host
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.1). The sandbox
+    /// self-binds them before it binds a snapshot over the whole dataset, so
+    /// the planner must know them: beside the repository they are carried
+    /// across the bind, and one that contains the repository keeps the bind
+    /// narrow. Before, their writes went into the snapshot and were lost.
+    ///
+    /// @tag ah-cli
+    /// @tag unit
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_rw_paths_are_handed_to_the_view_planner() {
+        use crate::branch_context::MountEntry;
+        let mount = |point: &str, source: &str| MountEntry {
+            mount_point: PathBuf::from(point),
+            root: PathBuf::from("/"),
+            fs_type: "zfs".to_string(),
+            source: source.to_string(),
+        };
+        let mounts = vec![
+            mount("/", "rpool/root"),
+            mount("/home", "rpool/home"),
+            mount("/tmp/ah-zfs-clones/c", "rpool/home-ah_branch"),
+        ];
+        let exec = Path::new("/tmp/ah-zfs-clones/c/u/repo");
+        let source = Path::new("/home/u/repo");
+        let config = |rw: &[&str]| SandboxConfig {
+            rw_paths: rw.iter().map(|p| p.to_string()).collect(),
+            ..SandboxConfig::default()
+        };
+
+        let binding =
+            plan_sandbox_view_binding(exec, source, &mounts, &[], &config(&["/home/u/.cargo"]))
+                .expect("plan");
+        assert_eq!(binding.bind_target, Path::new("/home"));
+        assert_eq!(
+            binding.carried_host_paths,
+            vec![PathBuf::from("/home/u/.cargo")],
+            "a writable path beside the repository keeps its host content"
+        );
+
+        let binding = plan_sandbox_view_binding(exec, source, &mounts, &[], &config(&["/home/u"]))
+            .expect("plan");
+        assert_eq!(
+            (binding.bind_source.as_path(), binding.bind_target.as_path()),
+            (exec, source),
+            "a writable path containing the repository keeps the bind narrow"
+        );
+    }
+
     #[test]
     fn test_parse_bool_flag() {
         assert!(parse_bool_flag("yes").unwrap());

@@ -95,6 +95,11 @@ pub const ENV_BRANCH_PATH: &str = "AH_BRANCH_PATH";
 pub const ENV_SNAPSHOT_PROVIDER: &str = "AH_SNAPSHOT_PROVIDER";
 /// `AH_BRANCH_EXEC_PATH` — where the provider created the working copy.
 pub const ENV_BRANCH_EXEC_PATH: &str = "AH_BRANCH_EXEC_PATH";
+/// `AH_BRANCH_EXEC_INODE` — `<st_dev>:<st_ino>` of the provider's working copy,
+/// as the launcher that exported the context saw it. What lets a nested launch
+/// verify a branch presented at its provider path, where there is no second
+/// path to compare with (see [`claim_presence`]).
+pub const ENV_BRANCH_EXEC_INODE: &str = "AH_BRANCH_EXEC_INODE";
 /// `AH_BRANCH_PROVIDER` — the raw provider string, including `pending`/`none`.
 pub const ENV_BRANCH_PROVIDER: &str = "AH_BRANCH_PROVIDER";
 /// `AH_BRANCH_TASK_ID` — the git task branch checked out in the working copy.
@@ -176,6 +181,10 @@ pub fn branch_env(ctx: &BranchContext<'_>) -> Vec<(&'static str, Option<OsString
         (ENV_BRANCH_PATH, path_value(ctx.branch_path)),
         (ENV_BRANCH_EXEC_PATH, path_value(ctx.provider_exec_path)),
         (
+            ENV_BRANCH_EXEC_INODE,
+            ctx.provider_exec_path.and_then(directory_identity).map(OsString::from),
+        ),
+        (
             ENV_SNAPSHOT_PROVIDER,
             SPEC_SNAPSHOT_PROVIDERS
                 .contains(&ctx.provider)
@@ -188,6 +197,23 @@ pub fn branch_env(ctx: &BranchContext<'_>) -> Vec<(&'static str, Option<OsString
         // branch address that other workspace.
         (ENV_SNAPSHOT_CLEANUP_TOKEN, None),
     ]
+}
+
+/// `<st_dev>:<st_ino>` of the directory at `path`, the value of
+/// [`ENV_BRANCH_EXEC_INODE`]. `None` when it cannot be read — then nothing is
+/// exported, and a nested launch that needs the fingerprint refuses.
+pub fn directory_identity(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).ok()?;
+        meta.is_dir().then(|| format!("{}:{}", meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// Apply [`branch_env`] to a command that is about to be spawned.
@@ -361,14 +387,21 @@ pub struct MountEntry {
     pub source: String,
 }
 
-/// Undo mountinfo's octal escaping of space, tab, newline and backslash.
-fn unescape_mountinfo(field: &str) -> String {
-    let bytes = field.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+/// Undo mountinfo's octal escaping of space, tab, newline and backslash,
+/// returning the **bytes** the kernel escaped.
+///
+/// Bytes, not a string: a Linux path is any byte sequence, and a mount point
+/// that is not UTF-8 must stay that exact path. Decoding it lossily turned it
+/// into a path with U+FFFD in it — a path that does not exist, which the
+/// sandbox then skipped as "nothing to carry", silently covering that mount
+/// with the bind (a host filesystem vanished, or a tmpfs mask lifted and
+/// exposed what it hid).
+fn unescape_mountinfo(field: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(field.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 3 < bytes.len() {
-            let digits = &bytes[i + 1..i + 4];
+    while i < field.len() {
+        if field[i] == b'\\' && i + 3 < field.len() {
+            let digits = &field[i + 1..i + 4];
             if digits.iter().all(|d| (b'0'..=b'7').contains(d)) {
                 let value = digits.iter().fold(0u32, |acc, d| acc * 8 + u32::from(d - b'0'));
                 if let Ok(byte) = u8::try_from(value) {
@@ -378,27 +411,56 @@ fn unescape_mountinfo(field: &str) -> String {
                 }
             }
         }
-        out.push(bytes[i]);
+        out.push(field[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
+}
+
+/// A mountinfo path field, exactly as the kernel names the path.
+fn mountinfo_path(field: &[u8]) -> PathBuf {
+    let bytes = unescape_mountinfo(field);
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(OsString::from_vec(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+/// A mountinfo text field (filesystem type, source). Only ever displayed or
+/// compared, so a lossy decoding is harmless.
+fn mountinfo_text(field: &[u8]) -> String {
+    String::from_utf8_lossy(&unescape_mountinfo(field)).into_owned()
 }
 
 /// Parse `/proc/self/mountinfo` text. Lines that do not have the documented
 /// shape are skipped rather than failing the whole table.
 pub fn parse_mountinfo(text: &str) -> Vec<MountEntry> {
-    text.lines()
+    parse_mountinfo_bytes(text.as_bytes())
+}
+
+/// [`parse_mountinfo`] on the raw bytes of the file. The kernel escapes only
+/// space, tab, newline and backslash, so any other byte of a path — a
+/// non-UTF-8 one included — arrives raw; the fields are split on the ASCII
+/// separators and each one is decoded on its own, so no path is ever
+/// re-encoded.
+pub fn parse_mountinfo_bytes(text: &[u8]) -> Vec<MountEntry> {
+    text.split(|b| *b == b'\n')
         .filter_map(|line| {
-            let (before, after) = line.split_once(" - ")?;
-            let fields: Vec<&str> = before.split(' ').collect();
-            let mut tail = after.split(' ');
-            let fs_type = tail.next()?;
-            let source = tail.next()?;
+            let fields: Vec<&[u8]> = line.split(|b| *b == b' ').collect();
+            // The optional fields end at a lone `-`.
+            let separator = fields.iter().position(|field| *field == b"-")?;
+            let fs_type = fields.get(separator + 1)?;
+            let source = fields.get(separator + 2)?;
             Some(MountEntry {
-                root: PathBuf::from(unescape_mountinfo(fields.get(3)?)),
-                mount_point: PathBuf::from(unescape_mountinfo(fields.get(4)?)),
-                fs_type: unescape_mountinfo(fs_type),
-                source: unescape_mountinfo(source),
+                root: mountinfo_path(fields[..separator].get(3)?),
+                mount_point: mountinfo_path(fields[..separator].get(4)?),
+                fs_type: mountinfo_text(fs_type),
+                source: mountinfo_text(source),
             })
         })
         .collect()
@@ -406,9 +468,9 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountEntry> {
 
 /// This process's mount table.
 pub fn read_mount_table() -> Result<Vec<MountEntry>> {
-    let text = std::fs::read_to_string("/proc/self/mountinfo")
+    let text = std::fs::read("/proc/self/mountinfo")
         .context("cannot read /proc/self/mountinfo to plan the branch view")?;
-    Ok(parse_mountinfo(&text))
+    Ok(parse_mountinfo_bytes(&text))
 }
 
 /// The mount `path` resolves through: the deepest mount point that is a prefix
@@ -466,15 +528,37 @@ pub struct ViewBinding {
 /// host must keep seeing written. A mount *inside the repository* is refused:
 /// carrying it would send the command's writes there to the host, and leaving
 /// it out would present an empty directory where the user has data.
+///
+/// **A sandbox's writable paths persist to the host.** `host_rw_paths` are a
+/// sandbox's `--mount-rw`/`rw-paths`, which
+/// `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.1 lists as persisting
+/// to the host. The sandbox bind-mounts each one onto itself *before* the
+/// view's bind, so a bind over a whole dataset would cover them and send their
+/// writes into the clone. One that lies beside the repository is therefore
+/// carried like a live path. One that *contains* the repository (`--mount-rw
+/// ~`) cannot be carried — that would carry the repository back to the host —
+/// so the view keeps the narrow bind instead: the repository is the branch's,
+/// everything else under that path stays the host's, exactly what the user
+/// asked for. One inside the repository is part of the working copy and
+/// belongs to the branch, as it always has.
 pub fn plan_view_binding(
     exec_path: &Path,
     source_path: &Path,
     mounts: &[MountEntry],
     live_paths: &[PathBuf],
+    host_rw_paths: &[PathBuf],
 ) -> Result<ViewBinding> {
-    let (bind_source, bind_target) = dataset_roots(exec_path, source_path, mounts)
-        .unwrap_or_else(|| (exec_path.to_path_buf(), source_path.to_path_buf()));
     let working_dir = source_path.to_path_buf();
+    let narrow = (exec_path.to_path_buf(), source_path.to_path_buf());
+    let (bind_source, bind_target) = match dataset_roots(exec_path, source_path, mounts) {
+        Some(_)
+            if host_rw_paths.iter().any(|rw| working_dir.starts_with(rw) && rw != &working_dir) =>
+        {
+            narrow
+        }
+        Some(wide) => wide,
+        None => narrow,
+    };
 
     let mut carried: Vec<PathBuf> = Vec::new();
     for entry in mounts {
@@ -496,7 +580,7 @@ pub fn plan_view_binding(
         }
         carried.push(point.clone());
     }
-    for path in live_paths {
+    for path in live_paths.iter().chain(host_rw_paths) {
         // Only what the bind covers needs carrying, and nothing that is part of
         // the repository (or contains it) may be: the repository is exactly what
         // the branch replaces.
@@ -703,6 +787,58 @@ pub fn view_presence(visible: &Path, provider: &Path) -> ViewPresence {
     }
 }
 
+/// Whether this process is inside the branch an inherited claim names
+/// ([`inherited_branch_view`]) — the check every nested launcher makes before
+/// it trusts the branch context.
+///
+/// - A branch bound over its source is checked by comparing the two paths
+///   ([`view_presence`]).
+/// - A branch presented at its provider path has only one path, and its name
+///   proves nothing: `AH_BRANCH_PATH=<source>` alone (written by hand, by a
+///   hook, or by an older launcher) would otherwise have been trusted as
+///   "inside", and the launch would have run on the source tree with snapshots
+///   disabled. It is checked against the fingerprint the exporting launcher
+///   recorded ([`ENV_BRANCH_EXEC_INODE`]). Without one, or when the directory
+///   there is a different one, the claim cannot be confirmed — and there is
+///   no second path to build a view from — so it is
+///   [`ViewPresence::Unverifiable`], which every caller refuses.
+pub fn claim_presence(view: &BranchView) -> ViewPresence {
+    match view {
+        BranchView::BoundOverSourcePath {
+            exec_path,
+            source_path,
+        } => view_presence(source_path, exec_path),
+        BranchView::AtProviderPath(path) => {
+            fingerprint_presence(path, std::env::var(ENV_BRANCH_EXEC_INODE).ok().as_deref())
+        }
+    }
+}
+
+/// [`claim_presence`] for a branch at its provider path, given the exported
+/// fingerprint.
+pub fn fingerprint_presence(path: &Path, recorded: Option<&str>) -> ViewPresence {
+    let Some(recorded) = recorded.filter(|value| !value.is_empty()) else {
+        return ViewPresence::Unverifiable(format!(
+            "{ENV_BRANCH_EXEC_INODE} is not set, so nothing confirms that {} is the branch's \
+             working copy rather than the tree it was made from (the branch context was not \
+             exported by `ah branch exec`/`ah <agent> --branch`)",
+            path.display()
+        ));
+    };
+    match directory_identity(path) {
+        Some(actual) if actual == recorded => ViewPresence::Inside,
+        Some(actual) => ViewPresence::Unverifiable(format!(
+            "the directory at {} ({actual}) is not the working copy the branch was exported \
+             with ({recorded})",
+            path.display()
+        )),
+        None => ViewPresence::Unverifiable(format!(
+            "the branch path {} is not an accessible directory here",
+            path.display()
+        )),
+    }
+}
+
 /// The provider path of the path-preserving branch view this process is
 /// inside, if it is inside one — for a sandbox started here to keep visible
 /// across its private `/tmp`, so the launches inside that sandbox can still
@@ -722,7 +858,8 @@ pub fn provider_path_to_keep_visible() -> Option<PathBuf> {
 ///
 /// `None` when no branch path is exported. A spec-spelled `AH_BRANCH_PATH`
 /// without `AH_BRANCH_EXEC_PATH` (an older launcher, a hook) names a working
-/// copy used at its own path.
+/// copy used at its own path — a claim [`claim_presence`] confirms only with
+/// the exporting launcher's fingerprint.
 pub fn inherited_branch_view() -> Option<BranchView> {
     let absolute =
         |key: &str| std::env::var_os(key).map(PathBuf::from).filter(|path| path.is_absolute());
@@ -878,14 +1015,27 @@ impl std::error::Error for SpawnFailure {
 ///
 /// `/proc/self/exe` rather than the executable's path: inside the view that
 /// path may resolve to the clone's copy of the binary, which is whatever was
-/// there when the branch was created.
+/// there when the branch was created. `args` are the re-run's arguments —
+/// this process's own, adjusted by the caller for where the re-run starts.
 pub async fn reexec_in_bound_view(
     branch_id: &str,
     exec_path: &Path,
     source_path: &Path,
+    args: Vec<OsString>,
 ) -> Result<std::process::ExitStatus> {
     let mut argv: Vec<OsString> = vec![OsString::from("/proc/self/exe")];
-    argv.extend(std::env::args_os().skip(1));
+    argv.extend(args);
+    // The re-run is started to die with this process, but it `exec`s the agent
+    // from a worker thread, which loses that setting: name this process, so
+    // the agent's `exec` re-arms it (`ah_agents::launcher_lifecycle`).
+    // Safety: the launcher has not spawned anything that reads the
+    // environment yet; this is the moment it hands its context to the re-run.
+    unsafe {
+        std::env::set_var(
+            ah_agents::launcher_lifecycle::DIE_WITH_LAUNCHER_ENV,
+            std::process::id().to_string(),
+        )
+    };
     run_in_bound_view(branch_id, exec_path, source_path, &argv).await
 }
 
@@ -918,7 +1068,7 @@ async fn run_in_bound_view(
     use sandbox_core::{MountNamespaceScope, ProcessConfig, Sandbox};
 
     let mounts = read_mount_table()?;
-    let binding = plan_view_binding(exec_path, source_path, &mounts, &launcher_live_paths())?;
+    let binding = plan_view_binding(exec_path, source_path, &mounts, &launcher_live_paths(), &[])?;
     tracing::debug!(
         bind_source = %binding.bind_source.display(),
         bind_target = %binding.bind_target.display(),
@@ -998,9 +1148,17 @@ async fn run_in_bound_view(
         resolver_control_fd: None,
     };
 
+    // This process is only the command's stand-in, and its callers know only
+    // its PID: a `SIGTERM` from a daemon stopping a session, or a `SIGHUP`
+    // from a closed terminal, is passed on to the command instead of killing
+    // this process and orphaning the command, and a launcher that prepared
+    // the branch's clone still removes it afterwards. If this process is
+    // killed outright, the command dies with it rather than keep working in a
+    // clone the resource reaper is about to reclaim.
     let mut sandbox = Sandbox::with_namespace_config(namespace_config)
         .with_process_config(process_config)
-        .with_mount_namespace_scope(MountNamespaceScope::PathPreservingViewOnly);
+        .with_mount_namespace_scope(MountNamespaceScope::PathPreservingViewOnly)
+        .with_launcher_lifecycle();
 
     sandbox.exec_process_status().await.map_err(|error| {
         anyhow::anyhow!(
@@ -1188,6 +1346,7 @@ garbage line without separator
             Path::new("/home/u/m/dev/runquota"),
             &zfs_home_host(),
             &[],
+            &[],
         )
         .expect("plan");
         assert_eq!(binding.bind_source, Path::new("/tmp/ah-zfs-clones/clone"));
@@ -1218,6 +1377,7 @@ garbage line without separator
             Path::new("/home/u/m/dev/runquota"),
             &zfs_home_host(),
             &live,
+            &[],
         )
         .expect("plan");
         assert_eq!(
@@ -1247,6 +1407,7 @@ garbage line without separator
             Path::new("/home/u/m/dev/runquota"),
             &mounts,
             &[],
+            &[],
         )
         .expect_err("a child dataset inside the repository must be refused");
         let message = format!("{error:#}");
@@ -1257,6 +1418,157 @@ garbage line without separator
         assert!(message.contains("child datasets"), "{message}");
     }
 
+    /// A mount point that is not UTF-8 is kept byte for byte. Decoded lossily
+    /// it became a path with U+FFFD in it, which does not exist: the sandbox
+    /// skipped it as "nothing to carry", and the bind silently covered that
+    /// host mount (or lifted that tmpfs mask). Kept exactly, it is carried —
+    /// or, since `sandbox-core` speaks UTF-8, the view is refused naming it.
+    ///
+    /// @tag ah-cli
+    /// @tag unit
+    #[cfg(unix)]
+    #[test]
+    fn test_a_non_utf8_mount_point_is_kept_exactly_and_refused_not_dropped() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut text = b"94 36 0:51 / /home rw shared:40 - zfs zfs_root/root/home rw\n\
+121 94 0:53 / /home/u/caf"
+            .to_vec();
+        text.push(0xE9); // Latin-1 e-acute: not UTF-8
+        text.extend_from_slice(b"\\040x rw - tmpfs tmpfs rw\n");
+        text.extend_from_slice(
+            b"130 36 0:60 / /tmp/ah-zfs-clones/clone rw - zfs zfs_root/root/home-ah rw\n",
+        );
+        let mounts = parse_mountinfo_bytes(&text);
+        assert_eq!(mounts.len(), 3);
+        let mut expected = b"/home/u/caf".to_vec();
+        expected.push(0xE9);
+        expected.extend_from_slice(b" x");
+        assert_eq!(
+            mounts[1].mount_point.as_os_str().as_bytes(),
+            expected.as_slice(),
+            "the mount point is the exact bytes, with the escaped space undone"
+        );
+        assert!(mounts[1].mount_point.to_str().is_none());
+
+        let binding = plan_view_binding(
+            Path::new("/tmp/ah-zfs-clones/clone/u/repo"),
+            Path::new("/home/u/repo"),
+            &mounts,
+            &[],
+            &[],
+        )
+        .expect("plan");
+        assert_eq!(
+            binding.carried_host_paths,
+            vec![mounts[1].mount_point.clone()],
+            "the host mount below the dataset root is carried"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let error = overlay_for_binding(&binding, None)
+                .expect_err("a non-UTF-8 carried path cannot cross into sandbox-core");
+            assert!(format!("{error:#}").contains("non-UTF-8"), "{error:#}");
+        }
+    }
+
+    /// A sandbox's `--mount-rw` paths persist to the host
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.1). Under a bind
+    /// over the whole dataset they were covered, and their writes went into
+    /// the clone. Beside the repository they are carried; one that contains
+    /// the repository keeps the bind narrow (carrying it would carry the
+    /// repository back); one inside the repository is the branch's.
+    ///
+    /// @tag ah-cli
+    /// @tag unit
+    #[test]
+    fn test_sandbox_rw_paths_keep_persisting_to_the_host() {
+        let exec = Path::new("/tmp/ah-zfs-clones/clone/u/m/dev/runquota");
+        let source = Path::new("/home/u/m/dev/runquota");
+        let beside = [
+            PathBuf::from("/home/u/.cargo"),
+            PathBuf::from("/home/u/m/dev/runquota/target"), // inside: the branch's
+            PathBuf::from("/var/cache/shared"),             // not covered at all
+        ];
+        let binding =
+            plan_view_binding(exec, source, &zfs_home_host(), &[], &beside).expect("plan");
+        assert_eq!(
+            binding.bind_target,
+            Path::new("/home"),
+            "still the whole dataset"
+        );
+        assert_eq!(
+            binding.carried_host_paths,
+            vec![
+                PathBuf::from("/home/u/.cache/agent-harbor/btrfs_mount"),
+                PathBuf::from("/home/u/.cargo"),
+            ]
+        );
+
+        for containing in ["/home/u", "/home"] {
+            let binding = plan_view_binding(
+                exec,
+                source,
+                &zfs_home_host(),
+                &[],
+                &[PathBuf::from(containing)],
+            )
+            .expect("plan");
+            assert_eq!(
+                (binding.bind_source.as_path(), binding.bind_target.as_path()),
+                (exec, source),
+                "--mount-rw {containing} contains the repository: only the repository is the \
+                 branch's, the rest of {containing} stays the host's"
+            );
+        }
+    }
+
+    /// A branch presented at its provider path has one path, and its name
+    /// proves nothing: `AH_BRANCH_PATH=<source>` alone was trusted as "inside"
+    /// and the launch ran on the source with snapshots disabled. It is
+    /// confirmed only by the fingerprint its launcher exported.
+    ///
+    /// @tag ah-cli
+    /// @tag unit
+    #[cfg(unix)]
+    #[test]
+    fn test_a_branch_at_its_provider_path_is_confirmed_by_fingerprint_not_name() {
+        let root = tempfile::TempDir::new().expect("temp root");
+        let working_copy = root.path().join("worktree");
+        let other = root.path().join("source");
+        std::fs::create_dir_all(&working_copy).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let fingerprint = directory_identity(&working_copy).expect("fingerprint");
+
+        assert!(matches!(
+            fingerprint_presence(&working_copy, None),
+            ViewPresence::Unverifiable(reason) if reason.contains(ENV_BRANCH_EXEC_INODE)
+        ));
+        assert_eq!(
+            fingerprint_presence(&working_copy, Some(&fingerprint)),
+            ViewPresence::Inside
+        );
+        assert!(
+            matches!(
+                fingerprint_presence(&other, Some(&fingerprint)),
+                ViewPresence::Unverifiable(_)
+            ),
+            "a different directory at the claimed path is not the branch"
+        );
+
+        // The launcher that exports the context records the fingerprint, and
+        // the pre-create context (no working copy yet) removes it.
+        let ctx = BranchContext::at_provider_path("branch-1", &working_copy, "git", None);
+        assert_eq!(
+            env_of(&branch_env(&ctx), ENV_BRANCH_EXEC_INODE)
+                .map(|v| v.to_string_lossy().into_owned()),
+            Some(fingerprint)
+        );
+        assert!(is_removed(
+            &branch_env(&BranchContext::before_allocation("branch-1", None)),
+            ENV_BRANCH_EXEC_INODE
+        ));
+    }
+
     /// Shapes that are not a dataset clone of the source keep the narrow bind:
     /// a Btrfs snapshot subvolume is the repository and nothing more, a dataset
     /// mounted at `/` cannot be bound over in place, and a working copy that is
@@ -1264,8 +1576,8 @@ garbage line without separator
     #[test]
     fn test_only_a_dataset_clone_widens_the_bind() {
         let narrow = |exec: &str, source: &str, mounts: &[MountEntry]| {
-            let binding =
-                plan_view_binding(Path::new(exec), Path::new(source), mounts, &[]).expect("plan");
+            let binding = plan_view_binding(Path::new(exec), Path::new(source), mounts, &[], &[])
+                .expect("plan");
             assert_eq!(
                 (binding.bind_source.as_path(), binding.bind_target.as_path()),
                 (Path::new(exec), Path::new(source)),
