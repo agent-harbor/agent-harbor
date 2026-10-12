@@ -22,11 +22,30 @@ FUSE, WinFsp, FSKit and interpose are only the ways a process's API calls
 reach the core. No adapter keeps state of its own that persistence depends
 on.
 
-This is local bookkeeping, not content addressing. The content-addressed
-blob store and identifiers of
-[Cross-Machine-Branch-Sharing.md](Cross-Machine-Branch-Sharing.md) exist to
-move snapshots and branches between machines; a persistent store does not
-need them and does not depend on them.
+Persistence is local bookkeeping, not content addressing: a store does not
+depend on the content-addressed blob store of
+[Cross-Machine-Branch-Sharing.md](Cross-Machine-Branch-Sharing.md). The two
+are complementary. A snapshot is also a **transportable delta**: it is
+associated with a VCS commit, and what it adds to that commit (the commit's
+tree is available on any machine that has the repository) is what moves
+between machines, as session migration already does
+(`Session-Leadership-Migration.md`). A store therefore records, for each
+snapshot taken over a repository, the repository and base commit it was
+taken against, and can export a snapshot as a delta against that commit and
+import such a delta as a new snapshot. Content identity (`ah1s:` ids and
+manifests) is computed at export, not kept as the store's naming scheme.
+
+Portability has limits. The version-controlled part of a delta (sources,
+as session migration carries) is valid on any machine. Untracked content —
+build output, dependency trees, tool caches — is only valid where the
+environment that produced it matches: operating system, architecture,
+toolchains and their versions, and the environment variables the build
+read. A snapshot that carries such content records the identity of that
+environment, and an import onto a machine whose environment identity
+differs is refused or keeps only the version-controlled part. Without a
+hermetic environment (a pinned Nix closure, a reprobuild-provided
+toolchain) that identity cannot be established reliably, so such content
+is treated as local-only.
 
 ## Goals and non-goals
 
@@ -37,6 +56,8 @@ Goals:
 - `snapshot.create`, `branch.create` (from a snapshot or from a branch's
   current state) are O(1) in the size of the tree.
 - Identifiers are stable across restarts and never reused.
+- A snapshot records the VCS commit it is a delta against, so it can be
+  exported to and imported from another machine.
 - Deleting a branch or a snapshot reclaims the space only it used.
 - One implementation for every transport and platform.
 
