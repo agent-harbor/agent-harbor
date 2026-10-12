@@ -108,6 +108,11 @@ impl ZfsProvider {
         Err(unavailable().into())
     }
 
+    /// Wait out a busy dataset in a post-session teardown (no-op here).
+    pub fn waiting_out_busy_teardown(self) -> Self {
+        self
+    }
+
     /// Destroy an exact ephemeral workspace closure under stable identity.
     pub fn cleanup_workspace_exact(
         &self,

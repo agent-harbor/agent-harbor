@@ -550,6 +550,22 @@ pub(crate) async fn spawn_workspace_owner_heartbeat(
 
 impl WorkspaceCleanupArgs {
     pub async fn run(self, fs_snapshots: Option<FsSnapshotsType>) -> anyhow::Result<()> {
+        self.run_with(fs_snapshots, false).await
+    }
+
+    /// [`Self::run`] for the teardown that immediately follows the session
+    /// that used the workspace: a ZFS dataset still busy because the
+    /// session's mount namespace is being released is waited out
+    /// ([`ah_fs_snapshots::ZfsProvider::waiting_out_busy_teardown`]).
+    pub async fn run_after_session(self) -> anyhow::Result<()> {
+        self.run_with(None, true).await
+    }
+
+    async fn run_with(
+        self,
+        fs_snapshots: Option<FsSnapshotsType>,
+        after_session: bool,
+    ) -> anyhow::Result<()> {
         if self.cleanup_token.is_empty() {
             // Mirrors the daemon's local cleanup helper: empty token is a
             // no-op (typical of InPlace or disabled-provider workspaces).
@@ -594,8 +610,13 @@ impl WorkspaceCleanupArgs {
         if self.cleanup_token.starts_with("zfs:") {
             let db = crate::agent::branch::open_branch_intent_db().await?;
             let store = ResourceIntentStore::new(db.pool());
-            ah_fs_snapshots::ZfsProvider::new()
-                .cleanup_workspace_after_intent(&store, &self.cleanup_token)
+            let zfs = ah_fs_snapshots::ZfsProvider::new();
+            let zfs = if after_session {
+                zfs.waiting_out_busy_teardown()
+            } else {
+                zfs
+            };
+            zfs.cleanup_workspace_after_intent(&store, &self.cleanup_token)
                 .await
                 .with_context(|| format!("Cleanup failed for token {}", self.cleanup_token))?;
         } else {

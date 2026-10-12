@@ -3256,7 +3256,7 @@ impl AgentStartArgs {
         // ended — a launch that could not start must not leave a dataset behind.
         // The re-run has returned only once nothing is left running in the
         // view, so the clone is no longer held by it.
-        let cleanup = cleanup_prepared_workspace(&workspace).await;
+        let cleanup = cleanup_prepared_workspace_after_session(&workspace).await;
         let ended = launch_status_after_workspace_cleanup(rerun, cleanup)?;
         if let Some(cleanup_error) = &ended.unremoved_workspace {
             // The clone's ZFS intent was moved to `terminating` before the
@@ -13087,6 +13087,23 @@ fn host_for_url(host: &str) -> String {
 /// cleanup token prefix and invokes cleanup. Cleanup failures are returned so
 /// a successful agent run cannot hide a still-live durable resource.
 async fn cleanup_prepared_workspace(workspace: &PreparedWorkspace) -> anyhow::Result<()> {
+    cleanup_prepared_workspace_with(workspace, false).await
+}
+
+/// [`cleanup_prepared_workspace`] right after the session in the workspace's
+/// branch view ended: a clone dataset still held while the view's mount
+/// namespace is released is waited out (up to 6.3 s) instead of failing
+/// (`specs/Task-Resource-Management.md`, "Processes a session leaves behind").
+async fn cleanup_prepared_workspace_after_session(
+    workspace: &PreparedWorkspace,
+) -> anyhow::Result<()> {
+    cleanup_prepared_workspace_with(workspace, true).await
+}
+
+async fn cleanup_prepared_workspace_with(
+    workspace: &PreparedWorkspace,
+    after_session: bool,
+) -> anyhow::Result<()> {
     if workspace.provider == ah_fs_snapshots::SnapshotProviderKind::Disable {
         tracing::debug!(
             "skipping cleanup for disabled provider workspace: {}",
@@ -13101,12 +13118,15 @@ async fn cleanup_prepared_workspace(workspace: &PreparedWorkspace) -> anyhow::Re
         workspace.cleanup_token
     );
 
-    (super::workspace::WorkspaceCleanupArgs {
+    let cleanup = super::workspace::WorkspaceCleanupArgs {
         cleanup_token: workspace.cleanup_token.clone(),
         exec_path: workspace.exec_path.clone(),
-    })
-    .run(None)
-    .await
+    };
+    if after_session {
+        cleanup.run_after_session().await
+    } else {
+        cleanup.run(None).await
+    }
     .with_context(|| {
         format!(
             "failed to clean up workspace {} with token {}",
