@@ -21,8 +21,10 @@ import {
   initialEventsForSession,
   isActivityTextCard,
   planActivityLinkSpansHydration,
+  sessionEventTimestampOrderKey,
   type SSEConnectionState,
 } from '../../hooks/useActivityTimeline';
+import { AgentQuestionLifecycle } from '@agent-harbor/webui-shared/components/task-details/cards/agent-question-lifecycle';
 import { ActivityTimelineVM } from '../../viewmodel/activity-timeline-vm';
 import { HeroCardVM } from '../../viewmodel/hero-card-vm';
 import { subscribeToSession } from '../../lib/sse-manager.js';
@@ -69,6 +71,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
   const [heroCardId, setHeroCardId] = createSignal<string | null>(null);
   const [heroIsRunning, setHeroIsRunning] = createSignal(false);
   const [streamTerminalStatus, setStreamTerminalStatus] = createSignal<SessionStatus | null>(null);
+  const questionLifecycle = new AgentQuestionLifecycle(sessionEventTimestampOrderKey);
   const hydratedInitialEventKeys = new Set<string>();
   let unsubscribe: (() => void) | null = null;
   let connectedTimer: ReturnType<typeof setTimeout> | null = null;
@@ -201,6 +204,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     let changed = false;
     const hydrationPlan = planActivityLinkSpansHydration(scopedEvents);
     for (const event of scopedEvents) {
+      questionLifecycle.observe(event);
       const key = eventKey(event);
       const alreadyHydrated = hydratedInitialEventKeys.has(key);
 
@@ -243,6 +247,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
         ? lastLiveActivityCardId
         : hydrationPlan.latestActivityCardId;
 
+    changed = questionLifecycle.apply(timelineVM) || changed;
     setIsLoading(false);
     if (changed) {
       triggerUpdate();
@@ -254,6 +259,8 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     // when the route has moved to another focused session so stale activity or
     // a stale terminal event cannot mutate the new session's ViewModels.
     if (sourceSessionId !== props.sessionId) return;
+
+    if (questionLifecycle.observe(event) && questionLifecycle.apply(timelineVM)) triggerUpdate();
 
     if (event.type === 'status' && isTerminalStatus(event.status)) {
       enterTerminalState(event.status as SessionStatus);
@@ -276,6 +283,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
 
     const card = convertSessionEventToCard(event);
     if (addCardIfNew(card, 'live')) {
+      if (card?.type === 'agent-question') questionLifecycle.apply(timelineVM);
       triggerUpdate();
     }
   };
@@ -328,6 +336,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     observedSessionId = sessionId;
     setStreamTerminalStatus(null);
     hydratedInitialEventKeys.clear();
+    questionLifecycle.clear();
     renderedCardKeys.clear();
     pendingActivityLinkSpans.clear();
     lastActivityCardId = null;
@@ -446,6 +455,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     <ActivityTimelineView
       sessionId={props.sessionId}
       timeline={timeline()}
+      questionsResolved={sessionIsTerminal()}
       updateTrigger={updateTrigger()}
       isLoading={isLoading()}
       connectionState={connectionState()}
@@ -465,7 +475,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
             ...(props.readOnly ? {} : { onHeroStop: handleHeroStop }),
           }
         : {})}
-      {...(props.onAnswerQuestion !== undefined
+      {...(!props.readOnly && props.onAnswerQuestion !== undefined
         ? { onAnswerQuestion: props.onAnswerQuestion }
         : {})}
       {...(props.onOpenFileLink !== undefined ? { onOpenFileLink: props.onOpenFileLink } : {})}

@@ -47,7 +47,7 @@ export interface AgentQuestionCardProps {
   timestamp: string;
   /** Whether the card is dimmed (after fork point). */
   isDimmed?: boolean;
-  /** Whether the question has already been answered (renders read-only). */
+  /** Whether the question is resolved (answered, withdrawn, or session ended). */
   answered?: boolean;
   /**
    * Called with the per-kind answer payload on submit. The host delivers it via
@@ -78,7 +78,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
   const isChoice = () => props.kind === 'single_choice' || props.kind === 'multi_choice';
 
   const canSubmit = (): boolean => {
-    if (props.answered) return false;
+    if (props.answered || !props.onSubmit) return false;
     switch (props.kind) {
       case 'free_form':
         return text().trim().length > 0;
@@ -92,7 +92,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
   };
 
   const submit = (answer: AgentQuestionAnswer) => {
-    if (props.answered) return;
+    if (props.answered || !props.onSubmit) return;
     props.onSubmit?.(answer);
   };
 
@@ -134,16 +134,20 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
       onCopy={handleCopy}
     >
       <div data-testid="agent-question-card" data-question-kind={props.kind}>
-        {/* Blocked banner — the agent is STOPPED (distinct from async feedback) */}
-        <div
-          class="flex items-center gap-2 px-3 py-2 mb-3 rounded-lg bg-amber-500/10 border border-amber-500/30"
-          data-testid="agent-question-blocked-banner"
-        >
-          <span class="h-2 w-2 rounded-full bg-amber-400 animate-pulse" aria-hidden="true" />
-          <span class="text-xs text-amber-400 font-medium">
-            Agent has stopped and is waiting for your answer
-          </span>
-        </div>
+        <Show when={!props.answered}>
+          {/* Blocked banner — the agent is STOPPED (distinct from async feedback) */}
+          <div
+            class="flex items-center gap-2 px-3 py-2 mb-3 rounded-lg bg-amber-500/10 border border-amber-500/30"
+            data-testid="agent-question-blocked-banner"
+          >
+            <span class="h-2 w-2 rounded-full bg-amber-400 animate-pulse" aria-hidden="true" />
+            <span class="text-xs text-amber-400 font-medium">
+              {props.onSubmit
+                ? 'Agent has stopped and is waiting for your answer'
+                : 'Agent is waiting for an answer'}
+            </span>
+          </div>
+        </Show>
 
         {/* Prompt */}
         <div
@@ -159,12 +163,20 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
             class="px-4 py-2 rounded-lg bg-green-950/20 border border-green-800/30"
             data-testid="agent-question-answered"
           >
-            <p class="text-xs text-green-400 italic">Answered — the agent has been unblocked.</p>
+            <p class="text-xs text-green-400 italic">
+              Resolved — this question is no longer awaiting an answer.
+            </p>
           </div>
         </Show>
 
-        {/* Controls (hidden once answered) */}
-        <Show when={!props.answered}>
+        <Show when={props.answered || !props.onSubmit}>
+          <ul class="space-y-2 mb-3 text-sm text-secondary">
+            <For each={options()}>{option => <li>{option.label}</li>}</For>
+          </ul>
+        </Show>
+
+        {/* Controls are available only while pending and writable. */}
+        <Show when={!props.answered && props.onSubmit}>
           {/* single_choice → radio */}
           <Show when={props.kind === 'single_choice'}>
             <div

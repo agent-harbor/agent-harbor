@@ -89,6 +89,7 @@ import { UserCard } from './cards/UserCard.js';
 import { TaskCompletedCard } from './cards/TaskCompletedCard.js';
 import { PlanCard, type PlanEntry, type PlanEntryPriority } from './cards/PlanCard.js';
 import { LlmRequestCard } from './cards/LlmRequestCard.js';
+import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { AgentQuestionCard } from './cards/AgentQuestionCard.js';
 import { HeroCardVM } from '../../viewmodel/hero-card-vm.js';
 import {
@@ -185,6 +186,8 @@ export interface ActivityTimelineViewProps {
   onHeroStop?: () => void;
   /** Callback when a branch insertion point is clicked */
   onBranch?: (position: number, momentId?: string) => void;
+  /** Terminal sessions cannot have a pending question, even with partial history. */
+  questionsResolved?: boolean;
   /** Callback when a human answers an inline blocking `agentQuestion` card. */
   onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void;
   /** Click-to-open handler for detected file-path links in activity text. */
@@ -313,6 +316,7 @@ function renderCardContent(
   _onSelect?: (eventId: string) => void,
   onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void,
   onOpenFileLink?: OpenFileLinkHandler,
+  questionsResolved?: boolean,
 ): JSX.Element {
   const timestamp = formatTimestamp(card.timestamp);
   const content = card.content as Record<string, unknown>;
@@ -539,6 +543,7 @@ function renderCardContent(
       const options = (content['options'] as SessionAgentQuestionOption[]) ?? [];
 
       const questionProps: import('./cards/AgentQuestionCard.js').AgentQuestionCardProps = {
+        answered: questionsResolved || content['answered'] === true,
         request,
         kind,
         prompt,
@@ -913,6 +918,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                       props.onEventSelect,
                       props.onAnswerQuestion,
                       props.onOpenFileLink,
+                      props.questionsResolved,
                     )}
                   </div>
                 );
@@ -966,6 +972,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                     props.onEventSelect,
                     props.onAnswerQuestion,
                     props.onOpenFileLink,
+                    props.questionsResolved,
                   )}
                 </div>
               );
@@ -1388,6 +1395,7 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
         <ActivityTimelineView
           sessionId={props.sessionId}
           timeline={timeline()}
+          questionsResolved={isTerminalStatus(props.sessionStatus ?? '')}
           updateTrigger={updateTrigger()}
           isLoading={isLoading()}
           connectionState={connectionState()}
