@@ -17,8 +17,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use uuid::Uuid;
 
-pub mod durable;
-
 /// Fixed chunk size used for Phase 1 chunked blobs.
 ///
 /// The cross-machine sharing spec calls for 1 MiB fixed chunks before any
@@ -747,38 +745,18 @@ fn encode_chunked_manifest(chunks: &[ChunkRef]) -> Vec<u8> {
 }
 
 fn inode_hash(entry: &SnapshotEntry, xattr_root: &str, data_root: &str) -> String {
+    let mut encoded = Vec::new();
+    put_tag(&mut encoded, b"ah.cas.inode.v1");
     let kind = match entry.kind {
         SnapshotEntryKind::File { .. } => b"file".as_slice(),
         SnapshotEntryKind::Directory => b"dir".as_slice(),
         SnapshotEntryKind::Deleted => b"deleted".as_slice(),
     };
-    inode_hash_parts(
-        kind,
-        entry.mode,
-        entry.uid,
-        entry.gid,
-        entry.mtime_nanos,
-        xattr_root,
-        data_root,
-    )
-}
-
-fn inode_hash_parts(
-    kind: &[u8],
-    mode: u32,
-    uid: u32,
-    gid: u32,
-    mtime_nanos: i128,
-    xattr_root: &str,
-    data_root: &str,
-) -> String {
-    let mut encoded = Vec::new();
-    put_tag(&mut encoded, b"ah.cas.inode.v1");
     put_tag(&mut encoded, kind);
-    put_u64(&mut encoded, mode as u64);
-    put_u64(&mut encoded, uid as u64);
-    put_u64(&mut encoded, gid as u64);
-    put_i128(&mut encoded, mtime_nanos);
+    put_u64(&mut encoded, entry.mode as u64);
+    put_u64(&mut encoded, entry.uid as u64);
+    put_u64(&mut encoded, entry.gid as u64);
+    put_i128(&mut encoded, entry.mtime_nanos);
     put_str(&mut encoded, xattr_root);
     put_str(&mut encoded, data_root);
     blake3_hex(&encoded)

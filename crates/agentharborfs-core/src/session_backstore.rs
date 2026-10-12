@@ -380,35 +380,6 @@ impl SweepReport {
     }
 }
 
-/// Sweep `base` for host sessions (and interpose sessions) whose owner is
-/// gone, then create this process's own leased host session backstore
-/// there, named `<workspace-leaf>-<hash>.host-<token>` so a human can still
-/// tell which workspace a directory belonged to.
-///
-/// This is the default backstore of a filesystem host started without an
-/// explicit `--backstore-root`
-/// (`specs/AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md` § 7).
-pub fn allocate_host_session_in(
-    base: &Path,
-    workspace: &Path,
-) -> io::Result<(SessionBackstore, SweepReport)> {
-    let report = sweep_backstore_base(base);
-    let prefix = format!(
-        "{}{HOST_SESSION_INFIX}",
-        crate::config::backstore_leaf_for_workspace(workspace)
-    );
-    let session = SessionBackstore::create_in(base, &prefix)?;
-    Ok((session, report))
-}
-
-/// [`allocate_host_session_in`] under the backstore base the placement
-/// rules choose for `workspace`
-/// ([`crate::config::backstore_placement_for_workspace`]).
-pub fn allocate_host_session(workspace: &Path) -> io::Result<(SessionBackstore, SweepReport)> {
-    let base = crate::config::backstore_placement_for_workspace(workspace).base;
-    allocate_host_session_in(&base, workspace)
-}
-
 /// Reclaim every stale leased backstore directly under `parent`.
 ///
 /// Safe to run at any time, from any number of processes at once: a

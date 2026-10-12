@@ -4435,11 +4435,6 @@ mod compute_branch_exec_path_tests {
 #[cfg(target_os = "windows")]
 pub(crate) use fuse::query_host_identity;
 
-// The durable-snapshot host supervisor drives the hosts it starts through the
-// same control-file transport (see `crate::durable_hosts`).
-#[cfg(target_os = "linux")]
-pub(crate) use fuse::ControlClient;
-
 // On Linux, FUSE is the primary mechanism for AgentHarborFS.
 // On macOS, FUSE can be used alongside or instead of interpose (requires macFUSE).
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -4766,7 +4761,7 @@ mod fuse {
     }
 
     impl ControlClient {
-        pub(crate) fn new(control_path: PathBuf) -> Result<Self> {
+        pub(super) fn new(control_path: PathBuf) -> Result<Self> {
             // Bounded: the control file lives ON the mount, so this predicate
             // is a synchronous round-trip into the filesystem driver and hangs
             // forever when the host stops answering (see `crate::mount_probe`).

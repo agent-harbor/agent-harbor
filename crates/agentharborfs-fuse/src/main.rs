@@ -28,14 +28,14 @@
 //! See the AgentHarborFS documentation for available configuration options.
 
 use agentharborfs_core::FsConfig;
-use agentharborfs_core::session_backstore::{self, SessionBackstore};
 #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "fuse")))]
 use agentharborfs_fuse_host::AgentHarborFsFuse;
 use anyhow::Result;
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "fuse")))]
 use anyhow::anyhow;
 use clap::Parser;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use tracing::info;
 #[cfg(not(any(target_os = "linux", all(target_os = "macos", feature = "fuse"))))]
 use tracing::warn;
@@ -91,21 +91,10 @@ struct Args {
     #[arg(long, value_parser = ["hostfs", "in-memory"])]
     backstore: Option<String>,
 
-    /// Backstore root override (no-`--config` path, `--backstore=hostfs`).
-    /// Used verbatim, unleased and never removed. Without it the host
-    /// allocates a leased session backstore of its own under the
-    /// workspace's backstore base, sweeps that base first, and removes its
-    /// backstore on clean exit (`specs/AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md` § 7).
+    /// Backstore root override (default:
+    /// `agentharborfs_core::config::default_backstore_root(<workspace>)`).
     #[arg(long)]
     backstore_root: Option<PathBuf>,
-
-    /// Ownership lease of `--backstore-root` (an
-    /// `agentharborfs_core::session_backstore` lease file) created by the
-    /// process that supervises this host. The host attaches to it before
-    /// touching the backstore and holds it for its whole life, and refuses
-    /// to start if it cannot.
-    #[arg(long, requires = "backstore_root")]
-    backstore_lease: Option<PathBuf>,
 
     /// Overlay mode override (default: `auto`).
     #[arg(long, value_parser = ["auto", "disabled"])]
@@ -142,10 +131,10 @@ fn load_config_from_path(config_path: Option<PathBuf>) -> Result<FsConfig> {
 
 /// Build FsConfig: deserialize from `--config` JSON when given, else
 /// derive via `FsConfig::for_workspace` with per-flag overrides.
-fn load_config(args: &Args) -> Result<(FsConfig, Option<SessionBackstore>)> {
+fn load_config(args: &Args) -> Result<FsConfig> {
     if let Some(ref path) = args.config {
         let content = fs::read_to_string(path)?;
-        return Ok((serde_json::from_str(&content)?, None));
+        return Ok(serde_json::from_str(&content)?);
     }
 
     let workspace = match args.workspace_root.clone() {
@@ -155,22 +144,16 @@ fn load_config(args: &Args) -> Result<(FsConfig, Option<SessionBackstore>)> {
     };
 
     let mut config = FsConfig::for_workspace(&workspace);
-    let mut backstore_session = None;
 
     match args.backstore.as_deref().unwrap_or("hostfs") {
         "in-memory" => {
             config.backstore = agentharborfs_core::BackstoreMode::InMemory;
         }
         "hostfs" => {
-            let root = match args.backstore_root.clone() {
-                Some(root) => root,
-                None => {
-                    let session = allocate_host_backstore(&workspace)?;
-                    let root = session.root().to_path_buf();
-                    backstore_session = Some(session);
-                    root
-                }
-            };
+            let root = args
+                .backstore_root
+                .clone()
+                .unwrap_or_else(|| agentharborfs_core::config::default_backstore_root(&workspace));
             fs::create_dir_all(&root)?;
             config.backstore = agentharborfs_core::BackstoreMode::HostFs {
                 root,
@@ -195,36 +178,7 @@ fn load_config(args: &Args) -> Result<(FsConfig, Option<SessionBackstore>)> {
 
     config.overlay.materialization = args.overlay_materialization;
 
-    // The synthesized directories (`/`, `/branches/`, each branch root) are
-    // owned like the tree they overlay, so its owner can create files at a
-    // branch root under the kernel's permission checks. (A supervisor that
-    // passes `--config` sets the owner explicitly.)
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let overlaid = config.overlay.lower_root.clone().unwrap_or_else(|| workspace.clone());
-        if let Ok(metadata) = fs::metadata(&overlaid) {
-            config.security.default_uid = metadata.uid();
-            config.security.default_gid = metadata.gid();
-        }
-    }
-
-    Ok((config, backstore_session))
-}
-
-/// Sweep the workspace's backstore base for host sessions whose owner is
-/// gone, then allocate this host's own leased session backstore there.
-fn allocate_host_backstore(workspace: &Path) -> Result<SessionBackstore> {
-    let (session, report) = session_backstore::allocate_host_session(workspace)
-        .map_err(|err| anyhow!("allocating the host's session backstore: {err}"))?;
-    info!(
-        "agentharborfs-fuse: backstore sweep reclaimed {}, live {}, failed {}; session backstore {}",
-        report.reclaimed.len(),
-        report.live.len(),
-        report.failed.len(),
-        session.root().display()
-    );
-    Ok(session)
+    Ok(config)
 }
 
 fn main() -> Result<()> {
@@ -235,23 +189,7 @@ fn main() -> Result<()> {
     info!("Starting AgentHarborFS FUSE");
     info!("Mount point: {}", args.mount_point.display());
 
-    // Attach to a supervisor-created backstore's lease BEFORE anything can
-    // create or write under its root, and hold it for the whole run.
-    let _backstore_lease = match (&args.backstore_lease, &args.backstore_root) {
-        (Some(lease), Some(root)) => {
-            Some(session_backstore::attach(lease, root).map_err(|err| {
-                anyhow!(
-                    "refusing to start: cannot attach to the backstore lease {}: {err}",
-                    lease.display()
-                )
-            })?)
-        }
-        _ => None,
-    };
-    // Kept alive until the filesystem is unmounted; dropping it removes
-    // this host's own session backstore (a killed host leaves it to the
-    // next sweep).
-    let (mut config, _backstore_session) = load_config(&args)?;
+    let mut config = load_config(&args)?;
 
     // Apply writeback cache setting from CLI or environment
     if args.writeback_cache
