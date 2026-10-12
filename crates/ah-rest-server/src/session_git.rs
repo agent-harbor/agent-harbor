@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Git fallback for the session start/end snapshot contract in REST-Service/API.md.
-//! The manifest belongs to one session in one workspace. Each member repository
-//! keeps immutable trees under private refs, so committing or running another
-//! session later cannot move either endpoint of a finished session's diff.
+//! Endpoints are owned by the host session store. Private refs retain objects,
+//! but are checked against host ids; a verified host copy supplies each diff.
 
+use ah_local_db::session_git_state::git_output;
 use ah_rest_api_contract::SnapshotDiffFileStat;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,8 @@ pub(crate) struct Inspection {
     session_id: String,
     #[serde(default)]
     finalized: bool,
+    #[serde(skip)]
+    retained: bool,
 }
 
 #[derive(Clone)]
@@ -80,6 +82,58 @@ fn live_capture(workspace: &Path, session_id: &str) -> Result<std::sync::Arc<Liv
         .entry((workspace.to_path_buf(), session_id.to_owned()))
         .or_default()
         .clone())
+}
+
+/// Cache only host-observed stat data, never the agent's index flags/stat cache.
+/// Unix ctime catches writes followed by restoring mtime; racy (same-second)
+/// entries are re-read. On platforms without that fingerprint we hash again.
+#[derive(Clone)]
+struct CachedBlob {
+    fingerprint: String,
+    oid: String,
+    mode: String,
+}
+type StatCache = std::collections::HashMap<String, CachedBlob>;
+type RepoStatCaches = std::collections::HashMap<PathBuf, (std::time::Instant, StatCache)>;
+fn stat_caches() -> &'static std::sync::Mutex<RepoStatCaches> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<RepoStatCaches>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+fn fingerprint(
+    metadata: &fs::Metadata,
+    lfs: bool,
+    indexed_mode: Option<&&str>,
+    trust_mode: bool,
+) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        if metadata.ctime() < 0 || metadata.ctime() as u64 >= now.saturating_sub(1) {
+            return None;
+        }
+        Some(format!(
+            "{}:{}:{}:{}:{}:{}:{}:{}:{}:{lfs}:{indexed_mode:?}:{trust_mode}",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.len(),
+            metadata.mode(),
+            metadata.nlink(),
+            metadata.mtime(),
+            metadata.mtime_nsec(),
+            metadata.ctime(),
+            metadata.ctime_nsec()
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (metadata, lfs, indexed_mode, trust_mode);
+        None
+    }
 }
 
 // https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md
@@ -136,19 +190,15 @@ fn valid_lfs_pointer(bytes: &[u8]) -> bool {
     oid && size
 }
 
-fn manifest_path(workspace: &Path, session_id: &str) -> Result<PathBuf> {
-    Ok(ah_local_db::session_git_state::manifest_path(
-        workspace, session_id,
-    ))
-}
-
-/// Remove inspection state and retained trees for a deleted session.
-pub(crate) fn remove(workspace: &Path, session_id: &str) -> Result<()> {
-    ah_local_db::session_git_state::remove(workspace, session_id)
-}
+#[cfg(test)]
+thread_local! { static GIT_COMMANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; static HASHED_FILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 fn command(repo: &Path) -> Command {
+    #[cfg(test)]
+    GIT_COMMANDS.with(|count| count.set(count.get() + 1));
     let mut command = Command::new("git");
+    command.stdin(std::process::Stdio::null());
+    command.env("GIT_NO_REPLACE_OBJECTS", "1");
     command
         .args([
             "-c",
@@ -160,24 +210,80 @@ fn command(repo: &Path) -> Command {
         ])
         .arg("-C")
         .arg(repo);
-    for name in [
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_COMMON_DIR",
-        "GIT_DIR",
-        "GIT_INDEX_FILE",
-        "GIT_NAMESPACE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_QUARANTINE_PATH",
-        "GIT_WORK_TREE",
-    ] {
-        command.env_remove(name);
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(name);
+        }
     }
+    command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_NO_REPLACE_OBJECTS", "1");
     command.env("GIT_WORK_TREE", repo).env("GIT_NO_LAZY_FETCH", "1");
     command
 }
 
+/// Copy the endpoint graph into a fresh host repository and verify it before
+/// reading. Source config, attributes, replacement refs and rewritten loose
+/// objects cannot influence a diff after this boundary. index-pack checks object
+/// hashes and graph links; fsck checks the expected root ids actually arrived.
+fn verified_repository(repo: &Path, start: &str, end: &str) -> Result<tempfile::TempDir> {
+    use std::io::{Seek, Write};
+    use std::process::Stdio;
+    let host = tempfile::tempdir()?;
+    let mut roots = tempfile::tempfile()?;
+    writeln!(roots, "{start}\n{end}")?;
+    roots.rewind()?;
+    let pack = tempfile::tempfile()?;
+    let output = git_output(
+        command(repo)
+            .args(["pack-objects", "--stdout", "--revs"])
+            .stdin(Stdio::from(roots)),
+        Some(&pack),
+    )?;
+    ensure!(output.status.success(), "export inspection objects failed");
+    let format = if start.len() == 64 { "sha256" } else { "sha1" };
+    let initialized = git_output(
+        command(host.path()).env_remove("GIT_WORK_TREE").args([
+            "init",
+            "--bare",
+            "--template=",
+            &format!("--object-format={format}"),
+        ]),
+        None,
+    )?;
+    ensure!(
+        initialized.status.success(),
+        "initialize verification repository failed"
+    );
+    let mut pack = pack;
+    pack.rewind()?;
+    let imported = git_output(
+        command(host.path())
+            .args(["index-pack", "--strict", "--stdin"])
+            .stdin(Stdio::from(pack)),
+        None,
+    )?;
+    ensure!(
+        imported.status.success(),
+        "inspection object graph corrupted"
+    );
+    git(
+        host.path(),
+        &[
+            "fsck",
+            "--strict",
+            "--no-reflogs",
+            "--no-dangling",
+            start,
+            end,
+        ],
+    )?;
+    Ok(host)
+}
+
 fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = command(repo).args(args).output()?;
+    let output = git_output(command(repo).args(args), None)?;
     ensure!(
         output.status.success(),
         "git {} in {}: {}",
@@ -262,34 +368,25 @@ fn discover(workspace: &Path) -> Vec<PathBuf> {
 
 /// Capture before work starts; a launcher registering the same session again
 /// keeps the original baseline. A copied manifest from another branch does not.
-pub fn start(workspace: &Path, session_id: &str) -> Result<()> {
-    if !workspace.is_dir() {
-        return Ok(());
-    }
+fn capture_start(workspace: &Path, session_id: &str) -> Result<Inspection> {
     let workspace = dunce::canonicalize(workspace)?;
-    if let Some(existing) = load(&workspace, session_id)? {
-        if existing.workspace == workspace {
-            return Ok(());
-        }
-    }
     let paths = discover(&workspace);
-    let _lock = lock_manifest(&workspace, session_id)?;
-    if load(&workspace, session_id)?.is_some_and(|saved| saved.workspace == workspace) {
-        return Ok(());
-    }
     let mut inspection = Inspection {
         workspace: workspace.clone(),
         repositories: Vec::new(),
         session_id: session_id.to_owned(),
         finalized: false,
+        retained: false,
     };
     for path in paths {
         let relative = path.strip_prefix(&workspace)?.to_path_buf();
         if repo_path(&workspace, &relative).is_err() {
             continue;
         }
-        let head = match command(&path).args(["rev-parse", "--verify", "--quiet", "HEAD"]).output()
-        {
+        let head = match git_output(
+            command(&path).args(["rev-parse", "--verify", "--quiet", "HEAD"]),
+            None,
+        ) {
             Ok(head) => head,
             Err(error) => {
                 tracing::warn!(%error, "unavailable repository at launch");
@@ -315,21 +412,6 @@ pub fn start(workspace: &Path, session_id: &str) -> Result<()> {
             Ok(tree) => {
                 let mut repository = inspection.repositories[index].clone();
                 repository.start = tree;
-                let repo = workspace.join(&repository.path);
-                if let Err(error) = git(
-                    &repo,
-                    &[
-                        "update-ref",
-                        &format!(
-                            "refs/ah/session-git/{}/start",
-                            ah_local_db::session_git_state::ref_key(&workspace, session_id)
-                        ),
-                        &repository.start,
-                    ],
-                ) {
-                    tracing::warn!(%error, "could not retain repository baseline");
-                    continue;
-                }
                 valid.push(repository);
             }
             Err(error) => {
@@ -338,69 +420,39 @@ pub fn start(workspace: &Path, session_id: &str) -> Result<()> {
         }
     }
     inspection.repositories = valid;
-    inspection.save(session_id)
+    Ok(inspection)
 }
 
-/// Freeze the end before publishing terminal status. Replayed terminal writes
-/// retain the first snapshot instead of absorbing later sessions' changes.
-pub fn finish(workspace: &Path, session_id: &str) -> Result<()> {
-    if load(workspace, session_id)?.is_none() {
-        return Ok(());
-    }
-    let _lock = lock_manifest(workspace, session_id)?;
-    let Some(mut inspection) = load(workspace, session_id)? else {
-        return Ok(());
-    };
-    ensure!(
-        inspection.workspace == dunce::canonicalize(workspace)?,
-        "session workspace changed without a launch baseline"
-    );
-    if inspection.finalized {
-        return Ok(());
-    }
-    inspection.refresh(true)?;
-    inspection.finalized = true;
-    inspection.save(session_id)
-}
-
-pub(crate) fn load(workspace: &Path, session_id: &str) -> Result<Option<Inspection>> {
-    match fs::read(manifest_path(workspace, session_id)?) {
-        Ok(bytes) => {
-            let inspection: Inspection = serde_json::from_slice(&bytes)?;
+/// Load only the authoritative host store. Workspace manifests are never read.
+pub(crate) async fn load(
+    store: &(impl ah_local_db::session_git_state::Store + ?Sized),
+    session_id: &str,
+) -> Result<Option<Inspection>> {
+    store
+        .inspection_load(session_id)
+        .await?
+        .map(|value| {
+            let mut inspection: Inspection = serde_json::from_str(&value)?;
+            ensure!(
+                inspection.session_id == session_id,
+                "inspection session mismatch"
+            );
             for repo in &inspection.repositories {
                 for oid in std::iter::once(&repo.start).chain(repo.end.iter()) {
                     ensure!(
-                        matches!(oid.len(), 40 | 64)
-                            && oid.bytes().all(|byte| byte.is_ascii_hexdigit()),
-                        "invalid session Git tree id"
+                        matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()),
+                        "invalid tree id"
                     );
                 }
             }
-            Ok(Some(inspection))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-// The launcher, recorder wrapper and operator stop may all publish for one
-// session. Serialize their captures so the first complete endpoint wins even
-// when two processes attempt settlement together.
-fn lock_manifest(workspace: &Path, session_id: &str) -> Result<fs::File> {
-    let path = manifest_path(workspace, session_id)?.with_extension("lock");
-    fs::create_dir_all(path.parent().context("manifest parent")?)?;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
-    fs2::FileExt::lock_exclusive(&file)?;
-    Ok(file)
+            inspection.retained = true;
+            Ok(inspection)
+        })
+        .transpose()
 }
 
 impl Inspection {
-    fn refresh(&mut self, retain: bool) -> Result<()> {
+    fn refresh(&mut self) -> Result<()> {
         for path in discover(&self.workspace) {
             let relative = path.strip_prefix(&self.workspace)?.to_path_buf();
             if !self.repositories.iter().any(|r| r.path == relative) {
@@ -420,42 +472,7 @@ impl Inspection {
             if self.repositories[index].end.is_some() {
                 continue;
             }
-            let tree = self.capture(index).and_then(|tree| {
-                if retain {
-                    let repo = repo_path(&self.workspace, &self.repositories[index].path)?;
-                    // Newly discovered repositories start at the empty tree;
-                    // retain that endpoint too so Git GC cannot erase the diff.
-                    git(
-                        &repo,
-                        &[
-                            "update-ref",
-                            &format!(
-                                "refs/ah/session-git/{}/start",
-                                ah_local_db::session_git_state::ref_key(
-                                    &self.workspace,
-                                    &self.session_id
-                                )
-                            ),
-                            &self.repositories[index].start,
-                        ],
-                    )?;
-                    git(
-                        &repo,
-                        &[
-                            "update-ref",
-                            &format!(
-                                "refs/ah/session-git/{}/end",
-                                ah_local_db::session_git_state::ref_key(
-                                    &self.workspace,
-                                    &self.session_id
-                                )
-                            ),
-                            &tree,
-                        ],
-                    )?;
-                }
-                Ok(tree)
-            });
+            let tree = self.capture(index);
             match tree {
                 Ok(tree) => {
                     self.repositories[index].end = Some(tree);
@@ -469,13 +486,81 @@ impl Inspection {
         Ok(())
     }
 
-    fn save(&self, session_id: &str) -> Result<()> {
-        let path = manifest_path(&self.workspace, session_id)?;
-        let parent = path.parent().context("manifest parent")?;
-        fs::create_dir_all(parent)?;
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(file.as_file_mut(), self)?;
-        file.persist(path)?;
+    fn pin(&self) -> Result<()> {
+        for repository in &self.repositories {
+            if repository.capture_error.is_some() {
+                continue;
+            }
+            let repo = repo_path(&self.workspace, &repository.path)?;
+            for (endpoint, oid) in [
+                ("start", Some(&repository.start)),
+                ("end", repository.end.as_ref()),
+            ] {
+                if let Some(oid) = oid {
+                    git(
+                        &repo,
+                        &[
+                            "update-ref",
+                            &format!(
+                                "refs/ah/session-git/{}/{endpoint}",
+                                ah_local_db::session_git_state::ref_key(
+                                    &self.workspace,
+                                    &self.session_id
+                                )
+                            ),
+                            oid,
+                        ],
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_refs(&self) -> Result<()> {
+        if !self.retained {
+            return Ok(());
+        }
+        for repository in &self.repositories {
+            if repository.capture_error.is_some() {
+                continue;
+            }
+            // A vanished live member is recorded by refresh as a capture
+            // failure; keep that more precise error rather than a ref error.
+            if !self.finalized && repo_path(&self.workspace, &repository.path).is_err() {
+                continue;
+            }
+            let checked = (|| -> Result<()> {
+                let repo = repo_path(&self.workspace, &repository.path)?;
+                for (endpoint, oid) in [
+                    ("start", Some(&repository.start)),
+                    ("end", repository.end.as_ref()),
+                ] {
+                    if let Some(oid) = oid {
+                        let actual = text(
+                            &repo,
+                            &[
+                                "rev-parse",
+                                "--verify",
+                                &format!(
+                                    "refs/ah/session-git/{}/{endpoint}",
+                                    ah_local_db::session_git_state::ref_key(
+                                        &self.workspace,
+                                        &self.session_id
+                                    )
+                                ),
+                            ],
+                        )?;
+                        ensure!(actual.trim() == oid, "inspection ref target changed");
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error) = checked {
+                tracing::warn!(%error, "inspection ref verification failed");
+                return Err(IncompleteInspection::Unavailable(repository.path.clone()).into());
+            }
+        }
         Ok(())
     }
 
@@ -500,25 +585,35 @@ impl Inspection {
 
         let repository = &self.repositories[index];
         let repo = repo_path(&self.workspace, &repository.path)?;
+        let cached = {
+            let mut caches =
+                stat_caches().lock().map_err(|_| anyhow::anyhow!("stat cache poisoned"))?;
+            caches.retain(|_, (time, _)| time.elapsed() < std::time::Duration::from_secs(60));
+            caches.remove(&repo).map(|(_, entries)| entries).unwrap_or_default()
+        };
+        let mut next_cache = StatCache::new();
         let temporary = tempfile::tempdir()?;
         let index = temporary.path().join("index");
         let run = |args: &[&str], input: &[u8]| -> Result<String> {
-            let mut child = command(&repo)
-                .env("GIT_INDEX_FILE", &index)
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            child.stdin.take().context("Git stdin")?.write_all(input)?;
-            let output = child.wait_with_output()?;
+            // File-backed stdin avoids a pipe deadlock when a batch's output
+            // fills stdout before Git finishes consuming its input.
+            let mut stdin = tempfile::tempfile()?;
+            stdin.write_all(input)?;
+            stdin.rewind()?;
+            let output = git_output(
+                command(&repo)
+                    .env("GIT_INDEX_FILE", &index)
+                    .args(args)
+                    .stdin(Stdio::from(stdin)),
+                None,
+            )?;
             ensure!(
                 output.status.success(),
                 "git snapshot in {}: {}",
                 repo.display(),
                 String::from_utf8_lossy(&output.stderr)
             );
-            Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+            Ok(String::from_utf8(output.stdout)?)
         };
         // Read the tracked set through Git so split indexes resolve relative to
         // their real directory. Rebuilding from empty discards assume-unchanged,
@@ -565,10 +660,32 @@ impl Inspection {
             .collect::<std::collections::HashMap<_, _>>();
         let trust_file_mode = text(&repo, &["config", "--bool", "core.filemode"])
             .map_or(true, |value| value.trim() != "false");
+        if !repository.start.is_empty() {
+            let tracked = text(
+                &repo,
+                &["ls-tree", "-r", "--name-only", "-z", &repository.start],
+            )?;
+            paths.extend(tracked.split('\0').filter(|p| !p.is_empty()).map(str::to_owned));
+        }
         paths.sort();
         paths.dedup();
         run(&["read-tree", "--empty"], &[])?;
+        let mut attribute_input = paths.join("\0").into_bytes();
+        attribute_input.push(0);
+        let attributes = if paths.is_empty() {
+            String::new()
+        } else {
+            run(&["check-attr", "--stdin", "-z", "filter"], &attribute_input)?
+        };
+        let fields = attributes.split('\0').collect::<Vec<_>>();
+        let lfs_paths = fields
+            .chunks(3)
+            .filter(|entry| entry.len() == 3 && entry[2] == "lfs")
+            .map(|entry| entry[0].to_owned())
+            .collect::<std::collections::HashSet<_>>();
         let mut entries = Vec::new();
+        let mut pending = Vec::new();
+        let mut hash_paths = String::new();
         for path in paths {
             let relative = repository.path.join(&path);
             if relative.ancestors().any(|ancestor| {
@@ -590,15 +707,32 @@ impl Inspection {
             if metadata.is_dir() {
                 continue;
             }
-            let (mode, oid) = if metadata.file_type().is_symlink() {
-                let target = fs::read_link(&full)?;
-                (
-                    "120000",
-                    run(
-                        &["hash-object", "-w", "--no-filters", "--stdin"],
-                        target.as_os_str().as_encoded_bytes(),
-                    )?,
+            let signature = if metadata.is_file() {
+                fingerprint(
+                    &metadata,
+                    lfs_paths.contains(&path),
+                    index_modes.get(path.as_str()),
+                    trust_file_mode,
                 )
+            } else {
+                None
+            };
+            if let Some(previous) = cached.get(&path) {
+                if signature.as_ref() == Some(&previous.fingerprint) {
+                    entries.extend_from_slice(
+                        format!("{} {}\t{path}\0", previous.mode, previous.oid).as_bytes(),
+                    );
+                    next_cache.insert(path, previous.clone());
+                    continue;
+                }
+            }
+            // Stable host-owned inputs prevent a worktree symlink swap from
+            // redirecting the later batch. No full LFS bytes reach this spool.
+            let object_path = temporary.path().join(format!("blob-{}", pending.len()));
+            let mode = if metadata.file_type().is_symlink() {
+                let target = fs::read_link(&full)?;
+                fs::write(&object_path, target.as_os_str().as_encoded_bytes())?;
+                "120000"
             } else {
                 ensure!(
                     metadata.is_file(),
@@ -614,17 +748,18 @@ impl Inspection {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::OpenOptionsExt;
-                    options.custom_flags(libc::O_NOFOLLOW);
+                    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
                 }
                 let mut file = options.open(&full)?;
-                // check-attr only parses attributes; it never runs a filter.
-                let attrs = git(&repo, &["check-attr", "-z", "filter", "--", &path])?;
-                let lfs = attrs.split(|b| *b == 0).nth(2) == Some(b"lfs".as_slice());
-                let oid = if lfs {
+                ensure!(
+                    file.metadata()?.is_file(),
+                    "snapshot input stopped being a regular file"
+                );
+                if lfs_paths.contains(&path) {
                     let mut prefix = Vec::new();
                     Read::by_ref(&mut file).take(1025).read_to_end(&mut prefix)?;
                     if valid_lfs_pointer(&prefix) {
-                        run(&["hash-object", "-w", "--no-filters", "--stdin"], &prefix)?
+                        fs::write(&object_path, &prefix)?;
                     } else {
                         file.rewind()?;
                         let mut digest = Sha256::new();
@@ -638,32 +773,17 @@ impl Inspection {
                             digest.update(&buffer[..count]);
                             size += count as u64;
                         }
-                        let pointer = format!(
-                            "version https://git-lfs.github.com/spec/v1\noid sha256:{:x}\nsize {size}\n",
-                            digest.finalize()
-                        );
-                        run(
-                            &["hash-object", "-w", "--no-filters", "--stdin"],
-                            pointer.as_bytes(),
-                        )?
+                        fs::write(
+                            &object_path,
+                            format!(
+                                "version https://git-lfs.github.com/spec/v1\noid sha256:{:x}\nsize {size}\n",
+                                digest.finalize()
+                            ),
+                        )?;
                     }
                 } else {
-                    // No path is passed to hash-object and --no-filters is
-                    // explicit: neither clean nor process commands can execute.
-                    let child = command(&repo)
-                        .args(["hash-object", "-w", "--no-filters", "--stdin"])
-                        .stdin(Stdio::from(file))
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .spawn()?;
-                    let output = child.wait_with_output()?;
-                    ensure!(
-                        output.status.success(),
-                        "hash worktree bytes: {}",
-                        String::from_utf8_lossy(&output.stderr)
-                    );
-                    String::from_utf8(output.stdout)?.trim().to_owned()
-                };
+                    std::io::copy(&mut file, &mut fs::File::create(&object_path)?)?;
+                }
                 #[cfg(unix)]
                 let executable = {
                     use std::os::unix::fs::PermissionsExt;
@@ -671,17 +791,68 @@ impl Inspection {
                 };
                 #[cfg(not(unix))]
                 let executable = false;
-                let mode = if trust_file_mode {
+                if trust_file_mode {
                     if executable { "100755" } else { "100644" }
                 } else {
                     index_modes.get(path.as_str()).copied().unwrap_or("100644")
-                };
-                (mode, oid)
+                }
             };
-            entries.extend_from_slice(format!("{mode} {oid}\t{path}\0").as_bytes());
+            // Temp paths have no user-controlled line breaks. JSON's ASCII
+            // escapes are also Git's quoted --stdin-paths format here.
+            hash_paths.push_str(&serde_json::to_string(&object_path)?);
+            hash_paths.push('\n');
+            // Changes while reading are never cached. Subsequent captures must
+            // re-read instead of reusing a blob with mismatched metadata.
+            let signature = signature.filter(|value| {
+                fs::symlink_metadata(&full)
+                    .ok()
+                    .and_then(|meta| {
+                        fingerprint(
+                            &meta,
+                            lfs_paths.contains(&path),
+                            index_modes.get(path.as_str()),
+                            trust_file_mode,
+                        )
+                    })
+                    .as_ref()
+                    == Some(value)
+            });
+            pending.push((mode.to_owned(), path, signature));
         }
+        let hashes = if pending.is_empty() {
+            String::new()
+        } else {
+            run(
+                &["hash-object", "-w", "--no-filters", "--stdin-paths"],
+                hash_paths.as_bytes(),
+            )?
+        };
+        let hashes = hashes.lines().collect::<Vec<_>>();
+        ensure!(hashes.len() == pending.len(), "incomplete Git hash batch");
+        for ((mode, path, signature), oid) in pending.iter().zip(hashes) {
+            entries.extend_from_slice(format!("{mode} {oid}\t{path}\0").as_bytes());
+            if let Some(signature) = signature {
+                next_cache.insert(
+                    path.clone(),
+                    CachedBlob {
+                        fingerprint: signature.clone(),
+                        oid: oid.to_string(),
+                        mode: mode.clone(),
+                    },
+                );
+            }
+        }
+        #[cfg(test)]
+        HASHED_FILES.with(|count| count.set(pending.len()));
         run(&["update-index", "-z", "--index-info"], &entries)?;
-        run(&["write-tree"], &[])
+        let tree = run(&["write-tree"], &[])?.trim().to_owned();
+        let mut caches =
+            stat_caches().lock().map_err(|_| anyhow::anyhow!("stat cache poisoned"))?;
+        if caches.len() >= 8 {
+            caches.clear();
+        }
+        caches.insert(repo, (std::time::Instant::now(), next_cache));
+        Ok(tree)
     }
 
     pub(crate) fn diff(&self, workspace: &Path, terminal: bool) -> Result<Diff> {
@@ -690,18 +861,34 @@ impl Inspection {
             "session baseline belongs to a different workspace"
         );
         if !terminal {
+            self.verify_refs()?;
             // Only the short lookup holds the process-wide map lock. Git work
             // and cache refresh serialize solely with this session's requests.
             let entry = live_capture(&self.workspace, &self.session_id)?;
-            let mut cached =
-                entry.lock().map_err(|_| anyhow::anyhow!("session capture cache poisoned"))?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut cached = loop {
+                match entry.try_lock() {
+                    Ok(guard) => break guard,
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        anyhow::bail!("capture cache poisoned")
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        ensure!(
+                            std::time::Instant::now() < deadline,
+                            "capture wait timed out"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+            };
             if let Some((time, diff)) = cached.as_ref() {
                 if time.elapsed() < std::time::Duration::from_secs(2) {
                     return Ok(diff.clone());
                 }
             }
             let mut inspection = self.clone();
-            inspection.refresh(false)?;
+            inspection.retained = false;
+            inspection.refresh()?;
             inspection.finalized = true;
             let diff = inspection.diff(workspace, true)?;
             *cached = Some((std::time::Instant::now(), diff.clone()));
@@ -719,6 +906,7 @@ impl Inspection {
                 return Err(IncompleteInspection::MissingEnd(repository.path.clone()).into());
             }
         }
+        self.verify_refs()?;
         let mut result = Diff {
             diff: String::new(),
             stat: String::new(),
@@ -735,10 +923,12 @@ impl Inspection {
                     Some(end) => end.clone(),
                     None => self.capture(index)?,
                 };
+                let repo = repo_path(&self.workspace, &repository.path)?;
+                let verified = verified_repository(&repo, &repository.start, &end)?;
+                let repo = verified.path();
                 if end == repository.start {
                     return Ok(result);
                 }
-                let repo = repo_path(&self.workspace, &repository.path)?;
                 let prefix = if repository.path.as_os_str().is_empty() {
                     String::new()
                 } else {
@@ -759,7 +949,7 @@ impl Inspection {
                     args.extend_from_slice(extra);
                     args.extend([repository.start.as_str(), end.as_str(), "--", "."]);
                     args.extend(exclusions.iter().map(String::as_str));
-                    text(&repo, &args)
+                    text(repo, &args)
                 };
                 result.diff.push_str(&run(&["--binary", &source, &destination])?);
                 if !prefix.is_empty() {
@@ -839,6 +1029,7 @@ impl Inspection {
             self.finalized,
             "terminal session has no captured ending snapshot"
         );
+        self.verify_refs()?;
         for repository in self.repositories.iter().rev() {
             let Some(end) = repository.end.as_ref() else {
                 continue;
@@ -853,33 +1044,95 @@ impl Inspection {
             let Ok(repo) = repo_path(&self.workspace, &repository.path) else {
                 return Ok(None);
             };
+            let verified = verified_repository(&repo, &repository.start, end)?;
+            let repo = verified.path();
             let relative = relative.to_str().context("file path is not UTF-8")?;
-            let entry = text(&repo, &["ls-tree", end, "--", relative])?;
+            let entry = text(repo, &["ls-tree", end, "--", relative])?;
             if !entry.starts_with("100644 ") && !entry.starts_with("100755 ") {
                 return Ok(None);
             }
-            return Ok(Some(git(&repo, &["show", &format!("{end}:{relative}")])?));
+            return Ok(Some(git(repo, &["show", &format!("{end}:{relative}")])?));
         }
         Ok(None)
     }
 }
 
-/// Run Git work on the blocking pool; launch and terminal publication await the
-/// capture so neither can race ahead of its inspection boundary.
-pub async fn record_start(workspace: &Path, session_id: &str) -> Result<()> {
+/// Capture on the blocking pool, then atomically publish to the same store used
+/// for status. No transaction spans Git work and no workspace lock is acquired.
+pub async fn record_start(
+    store: &(impl ah_local_db::session_git_state::Store + ?Sized),
+    workspace: &Path,
+    session_id: &str,
+) -> Result<()> {
+    let cleanup_workspace = workspace.to_path_buf();
+    let cleanup_id = session_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        ah_local_db::session_git_state::cleanup_legacy(&cleanup_workspace, &cleanup_id)
+    })
+    .await??;
+
+    if store.inspection_load(session_id).await?.is_some() || !workspace.is_dir() {
+        return Ok(());
+    }
     let workspace = workspace.to_path_buf();
-    let session_id = session_id.to_owned();
-    tokio::task::spawn_blocking(move || start(&workspace, &session_id)).await?
+    let id = session_id.to_owned();
+    let inspection = tokio::task::spawn_blocking(move || capture_start(&workspace, &id)).await??;
+    let value = serde_json::to_string(&inspection)?;
+    store.inspection_cas(session_id, None, &value).await?;
+    if let Some(winner) = load(store, session_id).await? {
+        tokio::task::spawn_blocking(move || winner.pin()).await??;
+    }
+    Ok(())
 }
 
-/// Freeze the fallback before publishing a terminal session status.
-pub async fn record_end(workspace: &Path, session_id: &str) -> Result<()> {
+/// First finalized publication wins, including explicit capture failures.
+pub async fn record_end(
+    store: &(impl ah_local_db::session_git_state::Store + ?Sized),
+    workspace: &Path,
+    session_id: &str,
+) -> Result<()> {
+    let cleanup_workspace = workspace.to_path_buf();
+    let cleanup_id = session_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        ah_local_db::session_git_state::cleanup_legacy(&cleanup_workspace, &cleanup_id)
+    })
+    .await??;
+
+    let Some(expected) = store.inspection_load(session_id).await? else {
+        return Ok(());
+    };
+    let mut inspection: Inspection = serde_json::from_str(&expected)?;
+    if inspection.finalized {
+        return Ok(());
+    }
     let workspace = workspace.to_path_buf();
-    let session_id = session_id.to_owned();
-    tokio::task::spawn_blocking(move || finish(&workspace, &session_id)).await?
+    let inspection = tokio::task::spawn_blocking(move || -> Result<Inspection> {
+        ensure!(
+            inspection.workspace == dunce::canonicalize(&workspace)?,
+            "inspection workspace changed"
+        );
+        inspection.refresh()?;
+        inspection.finalized = true;
+        Ok(inspection)
+    })
+    .await??;
+    store
+        .inspection_cas(
+            session_id,
+            Some(&expected),
+            &serde_json::to_string(&inspection)?,
+        )
+        .await?;
+    if let Some(winner) = load(store, session_id).await? {
+        tokio::task::spawn_blocking(move || winner.pin()).await??;
+    }
+    Ok(())
 }
 
-pub(crate) async fn record_session(session: &ah_rest_api_contract::Session) {
+pub(crate) async fn record_session(
+    store: &(impl ah_local_db::session_git_state::Store + ?Sized),
+    session: &ah_rest_api_contract::Session,
+) {
     if session.base_snapshot.is_some()
         || session.workspace.host.is_some()
         || matches!(
@@ -894,9 +1147,9 @@ pub(crate) async fn record_session(session: &ah_rest_api_contract::Session) {
         return;
     }
     let result = if session.status.is_terminal() {
-        record_end(workspace, &session.id).await
+        record_end(store, workspace, &session.id).await
     } else {
-        record_start(workspace, &session.id).await
+        record_start(store, workspace, &session.id).await
     };
     if let Err(error) = result {
         tracing::warn!(session_id = %session.id, "could not capture session Git inspection: {error:#}");
@@ -907,19 +1160,42 @@ pub(crate) async fn record_session(session: &ah_rest_api_contract::Session) {
 mod tests {
     // Real Git and filesystem boundaries; no agent or Git adapter is mocked.
     use super::*;
+    use ah_local_db::session_git_state::Store;
     use std::io::Write;
 
     struct Fixture {
         directory: tempfile::TempDir,
         session: String,
         log: PathBuf,
+        store: ah_local_db::SessionStore,
+        db: ah_local_db::Database,
+        host: tempfile::TempDir,
     }
 
     impl Fixture {
-        fn new() -> Self {
+        async fn new() -> Self {
+            let host = tempfile::tempdir().unwrap();
+            let db = ah_local_db::Database::open_sqlite_path(
+                &host.path().join("host.sqlite"),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+            let tenant = ah_local_db::TenantContext::default();
+            let session = uuid::Uuid::new_v4().to_string();
+            ah_local_db::models::test_insert_minimal_session_row(
+                db.pool(),
+                &session,
+                tenant.org_id().as_str(),
+            )
+            .await
+            .unwrap();
             Self {
+                store: ah_local_db::SessionStore::new(db.pool(), &tenant),
+                db,
+                host,
                 directory: tempfile::tempdir().unwrap(),
-                session: uuid::Uuid::new_v4().to_string(),
+                session,
                 log: tempfile::NamedTempFile::new().unwrap().keep().unwrap().1,
             }
         }
@@ -940,22 +1216,21 @@ mod tests {
             git(&path, &["commit", "-qm", "baseline"]).unwrap();
             path
         }
-        fn start(&self) {
-            start(self.directory.path(), &self.session).unwrap();
+        async fn start(&self) {
+            record_start(&self.store, self.directory.path(), &self.session).await.unwrap();
         }
-        fn diff(&self, terminal: bool) -> Diff {
-            let inspection = load(self.directory.path(), &self.session).unwrap().unwrap();
+        async fn diff(&self, terminal: bool) -> Diff {
+            let inspection = load(&self.store, &self.session).await.unwrap().unwrap();
             let diff = inspection.diff(self.directory.path(), terminal).unwrap();
             fs::write(&self.log, &diff.diff).unwrap();
             diff
         }
-        fn finish(&self) {
-            finish(self.directory.path(), &self.session).unwrap();
+        async fn finish(&self) {
+            record_end(&self.store, self.directory.path(), &self.session).await.unwrap();
         }
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
-            let _ = remove(self.directory.path(), &self.session);
             if std::thread::panicking() {
                 let size = fs::metadata(&self.log).map(|metadata| metadata.len()).unwrap_or(0);
                 let _ = writeln!(
@@ -967,15 +1242,249 @@ mod tests {
         }
     }
 
-    #[test]
-    fn session_git_removed_member_reports_failure_and_preserves_other_captures() {
-        let f = Fixture::new();
+    #[tokio::test]
+    async fn session_git_host_stat_cache_detects_restored_mtime() {
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        let file = repo.join("file");
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        capture_start(f.directory.path(), &f.session).unwrap();
+        capture_start(f.directory.path(), &f.session).unwrap();
+        #[cfg(unix)]
+        assert_eq!(
+            HASHED_FILES.with(std::cell::Cell::get),
+            0,
+            "unchanged files lost the host stat cache"
+        );
+        fs::write(&file, "modified\n").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        let saved = capture_start(f.directory.path(), &f.session).unwrap();
+        assert_eq!(HASHED_FILES.with(std::cell::Cell::get), 1);
+        assert_eq!(
+            text(
+                &repo,
+                &["show", &format!("{}:file", saved.repositories[0].start)]
+            )
+            .unwrap(),
+            "modified\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_git_batches_large_repository_capture() {
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        let count = std::env::var("AH_INSPECTION_FILE_COUNT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2048);
+        for index in 0..count {
+            fs::write(repo.join(format!("file-{index}")), "batch data\n").unwrap();
+        }
+        GIT_COMMANDS.with(|count| count.set(0));
+        let started = std::time::Instant::now();
+        let inspection = capture_start(f.directory.path(), &f.session).unwrap();
+        let commands = GIT_COMMANDS.with(std::cell::Cell::get);
+        writeln!(
+            fs::OpenOptions::new().append(true).open(&f.log).unwrap(),
+            "files={count} commands={commands} duration={:?}",
+            started.elapsed()
+        )
+        .unwrap();
+        assert!(
+            commands < 25,
+            "capture spawned {commands} Git commands for {count} files"
+        );
+        let tree = &inspection.repositories[0].start;
+        assert_eq!(
+            text(&repo, &["ls-tree", "-r", "--name-only", tree]).unwrap().lines().count(),
+            count + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn session_git_agent_refs_and_replacements_cannot_rewrite_diff() {
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        f.start().await;
+        fs::write(repo.join("file"), "frozen evidence\n").unwrap();
+        f.finish().await;
+        let saved = load(&f.store, &f.session).await.unwrap().unwrap();
+        let repository = &saved.repositories[0];
+        let end = repository.end.as_ref().unwrap();
+        let retained = format!(
+            "refs/ah/session-git/{}/end",
+            ah_local_db::session_git_state::ref_key(&saved.workspace, &f.session)
+        );
+        git(&repo, &["update-ref", &retained, &repository.start]).unwrap();
+        assert!(
+            saved.diff(f.directory.path(), true).is_err(),
+            "changed private ref was trusted"
+        );
+        git(&repo, &["update-ref", &retained, end]).unwrap();
+        // Neither replacements nor agent-controlled attributes can alter the
+        // output rendered from the verified host repository.
+        git(
+            &repo,
+            &[
+                "update-ref",
+                &format!("refs/replace/{end}"),
+                &repository.start,
+            ],
+        )
+        .unwrap();
+        fs::write(repo.join(".git/info/attributes"), "* -diff\n").unwrap();
+        assert!(f.diff(true).await.diff.contains("+frozen evidence"));
+    }
+
+    #[tokio::test]
+    async fn session_git_agent_objects_cannot_rewrite_diff() {
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        f.start().await;
+        fs::write(repo.join("file"), "frozen evidence\n").unwrap();
+        f.finish().await;
+        let saved = load(&f.store, &f.session).await.unwrap().unwrap();
+        let repository = &saved.repositories[0];
+        let end = repository.end.as_ref().unwrap();
+        // Keep the ref unchanged and replace the loose tree under its old
+        // filename. Checking only OID syntax or ref targets cannot detect this.
+        let object = |oid: &str| repo.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+        fs::remove_file(object(end)).unwrap();
+        fs::copy(object(&repository.start), object(end)).unwrap();
+        assert!(
+            saved.diff(f.directory.path(), true).is_err(),
+            "corrupt object graph was trusted"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_git_conditional_publication_preserves_first_capture() {
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        f.start().await;
+        let initial = f.store.inspection_load(&f.session).await.unwrap().unwrap();
+        fs::write(repo.join("file"), "first end\n").unwrap();
+        f.finish().await;
+        let final_value = f.store.inspection_load(&f.session).await.unwrap().unwrap();
+        assert!(!f.store.inspection_cas(&f.session, Some(&initial), &initial).await.unwrap());
+        assert!(!f.store.inspection_cas(&f.session, None, &initial).await.unwrap());
+        assert_eq!(
+            f.store.inspection_load(&f.session).await.unwrap().unwrap(),
+            final_value
+        );
+        fs::write(repo.join("file"), "later writer\n").unwrap();
+        f.finish().await;
+        assert!(f.diff(true).await.diff.contains("+first end"));
+    }
+
+    #[tokio::test]
+    async fn session_git_agent_manifest_cannot_erase_terminal_diff() {
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        f.start().await;
+        fs::write(repo.join("file"), "host must report this\n").unwrap();
+        f.finish().await;
+        let inspection = load(&f.store, &f.session).await.unwrap().unwrap();
+        let mut forged = serde_json::to_value(&inspection).unwrap();
+        for repository in forged["repositories"].as_array_mut().unwrap() {
+            repository["end"] = repository["start"].clone();
+            repository["capture_error"] = serde_json::Value::Null;
+        }
+        forged["finalized"] = true.into();
+        let legacy = f.directory.path().join(".ah/session-git");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(
+            legacy.join(format!(
+                "{}.json",
+                ah_local_db::session_git_state::key(&f.session)
+            )),
+            serde_json::to_vec(&forged).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            f.diff(true).await.diff.contains("+host must report this"),
+            "agent rewrote the trusted endpoint"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_git_agent_lock_cannot_delay_finish() {
+        use std::io::{BufRead, Read};
+        use std::process::Stdio;
+        if let Some(path) = std::env::var_os("AH_INSPECTION_LOCK_HELPER") {
+            let lock = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path)
+                .unwrap();
+            fs2::FileExt::lock_exclusive(&lock).unwrap();
+            writeln!(std::io::stdout(), "LOCK_READY").unwrap();
+            std::io::stdout().flush().unwrap();
+            std::io::stdin().read_exact(&mut [0]).unwrap();
+            return;
+        }
+        let f = Fixture::new().await;
+        f.repo("repo");
+        f.start().await;
+        let legacy = f.directory.path().join(".ah/session-git");
+        fs::create_dir_all(&legacy).unwrap();
+        let path = legacy.join(format!(
+            "{}.lock",
+            ah_local_db::session_git_state::key(&f.session)
+        ));
+        let mut agent = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session_git::tests::session_git_agent_lock_cannot_delay_finish",
+                "--nocapture",
+            ])
+            .env("AH_INSPECTION_LOCK_HELPER", &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(fs::File::create(&f.log).unwrap()))
+            .spawn()
+            .unwrap();
+        let mut output = std::io::BufReader::new(agent.stdout.take().unwrap());
+        loop {
+            let mut line = String::new();
+            assert_ne!(
+                output.read_line(&mut line).unwrap(),
+                0,
+                "lock helper exited before acquiring lock"
+            );
+            if line.trim().ends_with("LOCK_READY") {
+                break;
+            }
+        }
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            record_end(&f.store, f.directory.path(), &f.session),
+        )
+        .await;
+        agent.stdin.take().unwrap().write_all(b"x").unwrap();
+        assert!(agent.wait().unwrap().success());
+        assert!(result.is_ok(), "agent lock stalled host settlement");
+        result.unwrap().unwrap();
+        assert!(!path.exists(), "legacy artifact was not removed");
+    }
+
+    #[tokio::test]
+    async fn session_git_removed_member_reports_failure_and_preserves_other_captures() {
+        let f = Fixture::new().await;
         let removed = f.repo("removed");
         let kept = f.repo("kept");
-        f.start();
+        f.start().await;
         fs::remove_dir_all(removed).unwrap();
         fs::write(kept.join("file"), "changed\n").unwrap();
-        let live = load(f.directory.path(), &f.session).unwrap().unwrap();
+        let live = load(&f.store, &f.session).await.unwrap().unwrap();
         assert!(
             live.diff(f.directory.path(), false)
                 .err()
@@ -983,8 +1492,8 @@ mod tests {
                 .to_string()
                 .contains("removed: capture failed at end")
         );
-        f.finish();
-        let saved = load(f.directory.path(), &f.session).unwrap().unwrap();
+        f.finish().await;
+        let saved = load(&f.store, &f.session).await.unwrap().unwrap();
         assert!(
             saved
                 .diff(f.directory.path(), true)
@@ -999,22 +1508,22 @@ mod tests {
         );
         // Replaying settlement must not capture repositories from a later session.
         f.repo("later");
-        f.finish();
-        let saved = load(f.directory.path(), &f.session).unwrap().unwrap();
+        f.finish().await;
+        let saved = load(&f.store, &f.session).await.unwrap().unwrap();
         assert!(!saved.repositories.iter().any(|repo| repo.path.starts_with("later")));
     }
 
-    #[test]
-    fn session_git_missing_member_metadata_does_not_capture_parent() {
-        let f = Fixture::new();
+    #[tokio::test]
+    async fn session_git_missing_member_metadata_does_not_capture_parent() {
+        let f = Fixture::new().await;
         let root = f.repo("");
         let member = f.repo("member");
-        f.start();
+        f.start().await;
         fs::remove_dir_all(member.join(".git")).unwrap();
         fs::write(root.join("file"), "root change\n").unwrap();
         fs::write(member.join("file"), "former member change\n").unwrap();
-        f.finish();
-        let saved = load(f.directory.path(), &f.session).unwrap().unwrap();
+        f.finish().await;
+        let saved = load(&f.store, &f.session).await.unwrap().unwrap();
         assert!(
             saved
                 .diff(f.directory.path(), true)
@@ -1030,93 +1539,99 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn session_git_bad_member_does_not_block_start() {
-        let f = Fixture::new();
+    #[tokio::test]
+    async fn session_git_bad_member_does_not_block_start() {
+        let f = Fixture::new().await;
         let kept = f.repo("kept");
-        let outside = Fixture::new();
+        let outside = Fixture::new().await;
         let external = outside.repo("external");
         std::os::unix::fs::symlink(external, f.directory.path().join("escape")).unwrap();
-        f.start();
+        f.start().await;
         fs::write(kept.join("file"), "changed\n").unwrap();
-        f.finish();
-        assert_eq!(f.diff(true).files[0].path, "kept/file");
+        f.finish().await;
+        assert_eq!(f.diff(true).await.files[0].path, "kept/file");
     }
 
-    #[test]
-    fn session_git_new_nested_repository_is_all_added() {
-        let f = Fixture::new();
+    #[tokio::test]
+    async fn session_git_new_nested_repository_is_all_added() {
+        let f = Fixture::new().await;
         f.repo("parent");
-        f.start();
+        f.start().await;
         f.repo("parent/new");
         assert!(
             f.diff(false)
+                .await
                 .files
                 .iter()
                 .any(|file| file.path == "parent/new/file" && file.status == "added")
         );
-        f.finish();
+        f.finish().await;
         assert!(
             f.diff(true)
+                .await
                 .files
                 .iter()
                 .any(|file| file.path == "parent/new/file" && file.status == "added")
         );
     }
 
-    #[test]
-    fn session_git_overlapping_in_place_sessions_share_attribution() {
-        let f = Fixture::new();
+    #[tokio::test]
+    async fn session_git_overlapping_in_place_sessions_share_attribution() {
+        let f = Fixture::new().await;
         let repo = f.repo("repo");
-        f.start();
+        f.start().await;
         fs::write(repo.join("before_second"), "first session in flight\n").unwrap();
         let second = uuid::Uuid::new_v4().to_string();
-        start(f.directory.path(), &second).unwrap();
+        ah_local_db::models::test_insert_minimal_session_row(
+            f.db.pool(),
+            &second,
+            ah_local_db::TenantContext::default().org_id().as_str(),
+        )
+        .await
+        .unwrap();
+        record_start(&f.store, f.directory.path(), &second).await.unwrap();
         fs::write(repo.join("overlap"), "shared interval\n").unwrap();
-        f.finish();
-        finish(f.directory.path(), &second).unwrap();
-        let other = load(f.directory.path(), &second)
+        f.finish().await;
+        record_end(&f.store, f.directory.path(), &second).await.unwrap();
+        let other = load(&f.store, &second)
+            .await
             .unwrap()
             .unwrap()
             .diff(f.directory.path(), true)
             .unwrap();
-        assert!(f.diff(true).files.iter().any(|file| file.path == "repo/overlap"));
+        assert!(f.diff(true).await.files.iter().any(|file| file.path == "repo/overlap"));
         assert!(other.files.iter().any(|file| file.path == "repo/overlap"));
         assert!(!other.files.iter().any(|file| file.path == "repo/before_second"));
-        remove(f.directory.path(), &second).unwrap();
+        f.store.delete(&second).await.unwrap();
     }
 
-    #[test]
-    fn session_git_live_cache_and_state_cleanup() {
-        let f = Fixture::new();
+    #[tokio::test]
+    async fn session_git_live_cache_and_state_cleanup() {
+        let f = Fixture::new().await;
         let repo = f.repo("repo");
-        f.start();
-        assert!(f.directory.path().join(".ah/session-git").exists());
-        assert!(f.diff(false).files.is_empty());
+        f.start().await;
+        assert!(!f.directory.path().join(".ah/session-git").exists());
+        assert!(f.diff(false).await.files.is_empty());
         fs::write(repo.join("file"), "changed\n").unwrap();
         assert!(
-            f.diff(false).files.is_empty(),
+            f.diff(false).await.files.is_empty(),
             "live GET must reuse recent capture"
         );
-        f.finish();
+        f.finish().await;
         assert_eq!(
-            f.diff(true).files.len(),
+            f.diff(true).await.files.len(),
             1,
             "terminal capture bypasses cache"
         );
-        let manifest = manifest_path(f.directory.path(), &f.session).unwrap();
-        remove(f.directory.path(), &f.session).unwrap();
-        assert!(!manifest.exists());
+        f.store.delete(&f.session).await.unwrap();
+        assert!(load(&f.store, &f.session).await.unwrap().is_none());
         assert!(text(&repo, &["for-each-ref", "refs/ah/session-git"]).unwrap().is_empty());
-        assert!(
-            manifest.with_extension("lock").exists(),
-            "keep stable lock inode"
-        );
+        assert!(!f.directory.path().join(".ah/session-git").exists());
     }
 
-    #[test]
-    fn session_git_rejects_repository_filter_execution() {
-        let f = Fixture::new();
+    #[tokio::test]
+    async fn session_git_rejects_repository_filter_execution() {
+        let f = Fixture::new().await;
         let repo = f.repo("repo");
         git(
             &repo,
@@ -1129,36 +1644,36 @@ mod tests {
         .unwrap();
         git(&repo, &["config", "filter.attack.required", "true"]).unwrap();
         fs::write(repo.join(".gitattributes"), "*.large filter=attack\n").unwrap();
-        f.start();
+        f.start().await;
         fs::write(repo.join("asset.large"), "full asset bytes\n").unwrap();
         let index = fs::read(repo.join(".git/index")).unwrap();
-        f.finish();
+        f.finish().await;
         assert!(
             !repo.join("filter-executed").exists(),
             "inspection executed agent-selected code"
         );
         assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
-        let inspection = load(f.directory.path(), &f.session).unwrap().unwrap();
+        let inspection = load(&f.store, &f.session).await.unwrap().unwrap();
         assert_eq!(
             inspection.terminal_content("repo/asset.large").unwrap().unwrap(),
             b"full asset bytes\n"
         );
     }
 
-    #[test]
-    fn session_git_terminal_requires_finalized_manifest() {
-        let f = Fixture::new();
+    #[tokio::test]
+    async fn session_git_terminal_requires_finalized_manifest() {
+        let f = Fixture::new().await;
         f.repo("repo");
-        f.start();
-        let inspection = load(f.directory.path(), &f.session).unwrap().unwrap();
+        f.start().await;
+        let inspection = load(&f.store, &f.session).await.unwrap().unwrap();
         assert!(
             inspection.diff(f.directory.path(), true).is_err(),
             "unfinished terminal capture must not report no changes"
         );
     }
-    #[test]
-    fn session_git_lfs_is_native_and_never_stores_full_content() {
-        let f = Fixture::new();
+    #[tokio::test]
+    async fn session_git_lfs_is_native_and_never_stores_full_content() {
+        let f = Fixture::new().await;
         let repo = f.repo("repo");
         git(
             &repo,
@@ -1167,7 +1682,7 @@ mod tests {
         .unwrap();
         git(&repo, &["config", "filter.lfs.required", "true"]).unwrap();
         fs::write(repo.join(".gitattributes"), "*.large filter=lfs\n").unwrap();
-        f.start();
+        f.start().await;
         let bytes = vec![42u8; 1024 * 1024];
         fs::write(repo.join("asset.large"), &bytes).unwrap();
         let pointer = format!(
@@ -1182,9 +1697,9 @@ mod tests {
         );
         fs::write(repo.join("extended.large"), &extended).unwrap();
         fs::write(repo.join("empty.large"), "").unwrap();
-        f.finish();
+        f.finish().await;
         assert!(!repo.join("lfs-executed").exists());
-        let inspection = load(f.directory.path(), &f.session).unwrap().unwrap();
+        let inspection = load(&f.store, &f.session).await.unwrap().unwrap();
         for path in ["repo/asset.large", "repo/existing.large"] {
             assert_eq!(
                 inspection.terminal_content(path).unwrap().unwrap(),
@@ -1208,52 +1723,67 @@ mod tests {
         );
     }
 
-    #[test]
-    fn session_git_index_flags_and_split_index_cannot_hide_edits() {
+    #[tokio::test]
+    async fn session_git_index_flags_and_split_index_cannot_hide_edits() {
         for flag in ["--assume-unchanged", "--skip-worktree"] {
-            let f = Fixture::new();
+            let f = Fixture::new().await;
             let repo = f.repo("repo");
             git(&repo, &["update-index", "--split-index"]).unwrap();
             git(&repo, &["update-index", flag, "file"]).unwrap();
             let index = fs::read(repo.join(".git/index")).unwrap();
-            f.start();
+            f.start().await;
             fs::write(repo.join("file"), "hidden change\n").unwrap();
-            f.finish();
-            assert!(f.diff(true).diff.contains("+hidden change"));
+            f.finish().await;
+            assert!(f.diff(true).await.diff.contains("+hidden change"));
             assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
         }
     }
 
-    #[test]
-    fn session_git_workspace_scopes_reused_session_ids() {
-        let first = Fixture::new();
-        let mut second = Fixture::new();
+    #[tokio::test]
+    async fn session_git_workspace_scopes_reused_session_ids() {
+        let first = Fixture::new().await;
+        let mut second = Fixture::new().await;
         second.session = first.session.clone();
+        ah_local_db::models::test_insert_minimal_session_row(
+            second.db.pool(),
+            &second.session,
+            ah_local_db::TenantContext::default().org_id().as_str(),
+        )
+        .await
+        .unwrap();
         let repo = first.repo("repo");
         second.repo("repo");
-        first.start();
-        second.start();
+        first.start().await;
+        second.start().await;
         fs::write(repo.join("file"), "first workspace\n").unwrap();
-        first.finish();
-        second.finish();
-        assert!(first.diff(true).diff.contains("+first workspace"));
-        assert!(second.diff(true).files.is_empty());
+        first.finish().await;
+        second.finish().await;
+        assert!(first.diff(true).await.diff.contains("+first workspace"));
+        assert!(second.diff(true).await.files.is_empty());
     }
 
-    #[test]
-    fn session_git_cross_home_processes_share_manifest() {
+    #[tokio::test]
+    async fn session_git_cross_home_processes_share_manifest() {
         if let Ok(action) = std::env::var("AH_SESSION_GIT_TEST_ACTION") {
             let workspace =
                 PathBuf::from(std::env::var_os("AH_SESSION_GIT_TEST_WORKSPACE").unwrap());
             let session = std::env::var("AH_SESSION_GIT_TEST_SESSION").unwrap();
+            let db = ah_local_db::Database::open_sqlite_path(
+                &PathBuf::from(std::env::var_os("AH_SESSION_GIT_TEST_DATABASE").unwrap()),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+            let store =
+                ah_local_db::SessionStore::new(db.pool(), &ah_local_db::TenantContext::default());
             match action.as_str() {
-                "start" => start(&workspace, &session).unwrap(),
-                "finish" => finish(&workspace, &session).unwrap(),
+                "start" => record_start(&store, &workspace, &session).await.unwrap(),
+                "finish" => record_end(&store, &workspace, &session).await.unwrap(),
                 _ => panic!("unknown helper action"),
             }
             return;
         }
-        let f = Fixture::new();
+        let f = Fixture::new().await;
         let repo = f.repo("repo");
         for action in ["start", "finish"] {
             let home = tempfile::tempdir().unwrap();
@@ -1264,6 +1794,10 @@ mod tests {
                     "--nocapture",
                 ])
                 .env("AH_HOME", home.path())
+                .env(
+                    "AH_SESSION_GIT_TEST_DATABASE",
+                    f.host.path().join("host.sqlite"),
+                )
                 .env("AH_SESSION_GIT_TEST_ACTION", action)
                 .env("AH_SESSION_GIT_TEST_WORKSPACE", f.directory.path())
                 .env("AH_SESSION_GIT_TEST_SESSION", &f.session)
@@ -1280,70 +1814,32 @@ mod tests {
                 fs::write(repo.join("file"), "different home\n").unwrap();
             }
         }
-        assert!(f.diff(true).diff.contains("+different home"));
+        assert!(f.diff(true).await.diff.contains("+different home"));
     }
 
     #[tokio::test]
-    async fn session_git_reaps_orphaned_manifest_and_refs() {
-        let f = Fixture::new();
+    async fn session_git_state_survives_status_writes_and_dies_with_row() {
+        let f = Fixture::new().await;
         let repo = f.repo("repo");
-        f.start();
-        f.finish();
-        let path = manifest_path(f.directory.path(), &f.session).unwrap();
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_times(
-                fs::FileTimes::new().set_modified(
-                    std::time::SystemTime::now() - std::time::Duration::from_secs(3601),
-                ),
-            )
-            .unwrap();
-        let db = ah_local_db::Database::open_in_memory().await.unwrap();
-        let tenant = ah_local_db::TenantContext::default();
-        ah_local_db::models::test_insert_minimal_session_row(
-            db.pool(),
-            &f.session,
-            tenant.org_id().as_str(),
-        )
-        .await
-        .unwrap();
-        ah_local_db::session_git_state::reap(db.pool(), f.directory.path(), &tenant)
-            .await
-            .unwrap();
-        assert!(path.exists(), "a durable session must retain its captures");
-        sqlx::query("DELETE FROM sessions WHERE id = ?")
-            .bind(&f.session)
-            .execute(db.pool())
-            .await
-            .unwrap();
-        fs::write(path.with_extension("owner"), "another-tenant").unwrap();
-        ah_local_db::session_git_state::reap(db.pool(), f.directory.path(), &tenant)
-            .await
-            .unwrap();
-        assert!(
-            path.exists(),
-            "tenant-scoped absence cannot reap another owner's capture"
-        );
-        fs::remove_file(path.with_extension("owner")).unwrap();
-        ah_local_db::session_git_state::register_owner(f.directory.path(), &f.session, &tenant)
-            .unwrap();
-        ah_local_db::session_git_state::reap(db.pool(), f.directory.path(), &tenant)
-            .await
-            .unwrap();
-        assert!(!path.exists());
+        f.start().await;
+        f.finish().await;
+        let before = f.store.inspection_load(&f.session).await.unwrap();
+        let record = f.store.get(&f.session).await.unwrap().unwrap();
+        f.store.insert(&record).await.unwrap();
+        assert_eq!(f.store.inspection_load(&f.session).await.unwrap(), before);
+        f.store.delete(&f.session).await.unwrap();
+        assert!(f.store.inspection_load(&f.session).await.unwrap().is_none());
         assert!(text(&repo, &["for-each-ref", "refs/ah/session-git"]).unwrap().is_empty());
     }
 
-    #[test]
-    fn session_git_live_capture_lock_is_scoped_to_session() {
-        let first = Fixture::new();
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_git_live_capture_lock_is_scoped_to_session() {
+        let first = Fixture::new().await;
         first.repo("repo");
-        first.start();
-        let second = Fixture::new();
+        first.start().await;
+        let second = Fixture::new().await;
         second.repo("repo");
-        second.start();
+        second.start().await;
         let slot = live_capture(first.directory.path(), &first.session).unwrap();
         let held = slot.lock().unwrap();
         assert!(std::sync::Arc::ptr_eq(
@@ -1352,7 +1848,7 @@ mod tests {
         ));
         let (send, receive) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let diff = second.diff(false);
+            let diff = tokio::runtime::Runtime::new().unwrap().block_on(second.diff(false));
             send.send(diff.files.len()).unwrap();
         });
         let completed = receive.recv_timeout(std::time::Duration::from_secs(5));
@@ -1367,19 +1863,12 @@ mod tests {
 
     #[tokio::test]
     async fn session_git_database_deletion_removes_refs_without_rest_store() {
-        let f = Fixture::new();
+        let f = Fixture::new().await;
         let repo = f.repo("repo");
-        f.start();
-        f.finish();
-        let db = ah_local_db::Database::open_in_memory().await.unwrap();
+        f.start().await;
+        f.finish().await;
+        let db = &f.db;
         let tenant = ah_local_db::TenantContext::default();
-        ah_local_db::models::test_insert_minimal_session_row(
-            db.pool(),
-            &f.session,
-            tenant.org_id().as_str(),
-        )
-        .await
-        .unwrap();
         sqlx::query("UPDATE sessions SET workspace_path = ? WHERE id = ?")
             .bind(f.directory.path().to_str().unwrap())
             .bind(&f.session)
@@ -1390,36 +1879,43 @@ mod tests {
             .delete(&f.session)
             .await
             .unwrap();
-        assert!(load(f.directory.path(), &f.session).unwrap().is_none());
+        assert!(load(&f.store, &f.session).await.unwrap().is_none());
         assert!(text(&repo, &["for-each-ref", "refs/ah/session-git"]).unwrap().is_empty());
     }
-    #[test]
-    fn session_git_retains_index_modes_when_filemode_is_disabled() {
-        let f = Fixture::new();
+    #[tokio::test]
+    async fn session_git_retains_index_modes_when_filemode_is_disabled() {
+        let f = Fixture::new().await;
         let repo = f.repo("repo");
         git(&repo, &["config", "core.filemode", "false"]).unwrap();
         git(&repo, &["update-index", "--chmod=+x", "file"]).unwrap();
-        f.start();
-        let saved = load(f.directory.path(), &f.session).unwrap().unwrap();
+        f.start().await;
+        let saved = load(&f.store, &f.session).await.unwrap().unwrap();
         assert!(
             text(&repo, &["ls-tree", &saved.repositories[0].start, "file"])
                 .unwrap()
                 .starts_with("100755 ")
         );
     }
-    #[test]
-    fn session_git_nested_workspace_metadata_is_not_a_user_change() {
-        let f = Fixture::new();
+    #[tokio::test]
+    async fn session_git_nested_workspace_metadata_is_not_a_user_change() {
+        let f = Fixture::new().await;
         let repo = f.repo("repo");
-        f.start();
+        f.start().await;
         let child = uuid::Uuid::new_v4().to_string();
-        start(&repo, &child).unwrap();
-        finish(&repo, &child).unwrap();
-        f.finish();
+        ah_local_db::models::test_insert_minimal_session_row(
+            f.db.pool(),
+            &child,
+            ah_local_db::TenantContext::default().org_id().as_str(),
+        )
+        .await
+        .unwrap();
+        record_start(&f.store, &repo, &child).await.unwrap();
+        record_end(&f.store, &repo, &child).await.unwrap();
+        f.finish().await;
         assert!(
-            f.diff(true).files.is_empty(),
+            f.diff(true).await.files.is_empty(),
             "nested workspace inspection state leaked into the session diff"
         );
-        remove(&repo, &child).unwrap();
+        f.store.delete(&child).await.unwrap();
     }
 }

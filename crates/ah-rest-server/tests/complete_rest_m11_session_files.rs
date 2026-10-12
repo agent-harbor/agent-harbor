@@ -578,7 +578,6 @@ async fn test_session_files_include_member_commits_without_prior_session_changes
 /// finalization from its otherwise valid manifest. No lifecycle adapter is mocked.
 #[tokio::test]
 async fn test_terminal_session_without_end_snapshot_returns_error() -> anyhow::Result<()> {
-    use sha2::{Digest, Sha256};
     let mut log = TestLog::new("terminal-missing-end");
     let temp = tempfile::tempdir()?;
     let workspace = temp.path().join("workspace");
@@ -596,22 +595,27 @@ async fn test_terminal_session_without_end_snapshot_returns_error() -> anyhow::R
     .send()
     .await?
     .error_for_status()?;
-    let filename = format!("{:x}.json", Sha256::digest(session.as_bytes()));
-    let shared = workspace.join(".ah/session-git").join(&filename);
-    let manifest = if shared.exists() {
-        shared
-    } else {
-        ah_core::user_home::ah_base_config_dir()
-            .unwrap()
-            .join("session-git")
-            .join(filename)
-    };
-    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+    // Fault injection at the host database, modelling a terminal row whose
+    // capture never finalized. Workspace edits are tested separately below.
+    let db = ah_local_db::Database::open_sqlite_path(
+        &temp.path().join("rest.sqlite"),
+        &Default::default(),
+    )
+    .await?;
+    let saved: String = sqlx::query_scalar("SELECT git_inspection FROM sessions WHERE id = ?")
+        .bind(session)
+        .fetch_one(db.pool())
+        .await?;
+    let mut saved: serde_json::Value = serde_json::from_str(&saved)?;
     saved["finalized"] = false.into();
     for repo in saved["repositories"].as_array_mut().unwrap() {
         repo["end"] = serde_json::Value::Null;
     }
-    fs::write(manifest, serde_json::to_vec(&saved)?)?;
+    sqlx::query("UPDATE sessions SET git_inspection = ? WHERE id = ?")
+        .bind(serde_json::to_string(&saved)?)
+        .bind(session)
+        .execute(db.pool())
+        .await?;
     for endpoint in ["files", "diff"] {
         let response = http
             .get(format!(
@@ -724,6 +728,91 @@ async fn test_session_files_report_repository_capture_failure() -> anyhow::Resul
         log.record(format!("{endpoint}: {status} {body}"));
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(body.contains("removed: capture failed at end"), "{body}");
+    }
+    server.stop().await;
+    Ok(())
+}
+
+/// Real HTTP, SQLite and Git. Agent edits target only workspace/Git state;
+/// the test reads the host row solely to construct the adversarial payload.
+#[tokio::test]
+async fn test_session_inspection_rejects_agent_forgery() -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    let mut log = TestLog::new("agent-inspection-forgery");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    run_git(&workspace, &["init", "-q"])?;
+    let server = create_m11_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = client.create_task(&sample_task_request(&workspace, "host state")).await?;
+    let session = &task.session_ids[0];
+    fs::write(workspace.join("evidence"), "cannot be hidden\n")?;
+    let http = reqwest::Client::new();
+    http.post(format!(
+        "{}/api/v1/sessions/{session}/stop",
+        server.base_url
+    ))
+    .send()
+    .await?
+    .error_for_status()?;
+    let db = ah_local_db::Database::open_sqlite_path(
+        &temp.path().join("rest.sqlite"),
+        &Default::default(),
+    )
+    .await?;
+    let saved: String = sqlx::query_scalar("SELECT git_inspection FROM sessions WHERE id = ?")
+        .bind(session)
+        .fetch_one(db.pool())
+        .await?;
+    let mut forged: serde_json::Value = serde_json::from_str(&saved)?;
+    for repo in forged["repositories"].as_array_mut().unwrap() {
+        repo["end"] = repo["start"].clone();
+        repo["capture_error"] = serde_json::Value::Null;
+    }
+    forged["finalized"] = true.into();
+    let legacy = workspace.join(".ah/session-git");
+    fs::create_dir_all(&legacy)?;
+    fs::write(
+        legacy.join(format!("{:x}.json", Sha256::digest(session.as_bytes()))),
+        serde_json::to_vec(&forged)?,
+    )?;
+    fs::write(workspace.join("evidence"), "later replacement\n")?;
+    fs::write(workspace.join(".git/info/attributes"), "* -diff\n")?;
+    let response = http
+        .get(format!(
+            "{}/api/v1/sessions/{session}/files",
+            server.base_url
+        ))
+        .send()
+        .await?
+        .error_for_status()?;
+    let files: serde_json::Value = response.json().await?;
+    log.record(format!("files after forgery: {files}"));
+    assert_eq!(files["total"], 1);
+    assert_eq!(files["items"][0]["path"], "evidence");
+    let diff = client.diff_session_file(session, "evidence", None).await?;
+    assert!(diff.diff.contains("+cannot be hidden"));
+    assert!(!diff.diff.contains("later replacement"));
+    let end_ref = format!(
+        "refs/ah/session-git/{}/end",
+        ah_local_db::session_git_state::ref_key(&std::fs::canonicalize(&workspace)?, session)
+    );
+    let start: &str = forged["repositories"][0]["start"].as_str().unwrap();
+    run_git(&workspace, &["update-ref", &end_ref, start])?;
+    for endpoint in ["files", "diff"] {
+        let response = http
+            .get(format!(
+                "{}/api/v1/sessions/{session}/{endpoint}",
+                server.base_url
+            ))
+            .send()
+            .await?;
+        let status = response.status();
+        let body = response.text().await?;
+        log.record(format!("{endpoint} after ref forgery: {status} {body}"));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body.contains("inspection"));
     }
     server.stop().await;
     Ok(())

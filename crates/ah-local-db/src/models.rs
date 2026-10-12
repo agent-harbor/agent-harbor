@@ -1409,6 +1409,42 @@ pub struct SessionStore {
     team: Option<crate::tenant::TeamId>,
 }
 
+#[async_trait::async_trait]
+impl crate::session_git_state::Store for SessionStore {
+    async fn inspection_load(&self, session_id: &str) -> anyhow::Result<Option<String>> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut tx = self.begin_operation().await?;
+            let sql = portable_conn(
+                tx.as_mut(),
+                "SELECT git_inspection FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+            );
+            let row = sqlx::query(&sql)
+                .bind(session_id)
+                .bind(self.tenant.org_id().as_str())
+                .fetch_optional(tx.as_mut())
+                .await?;
+            let value = row.map(|row| row.try_get::<Option<String>, _>(0)).transpose()?.flatten();
+            tx.commit().await?;
+            Ok(value)
+        })
+        .await?
+    }
+    async fn inspection_cas(
+        &self,
+        session_id: &str,
+        expected: Option<&str>,
+        value: &str,
+    ) -> anyhow::Result<bool> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut tx = self.begin_operation().await?;
+            let sql = portable_conn(tx.as_mut(), "UPDATE sessions SET git_inspection = ? WHERE id = ? AND CAST(org_id AS TEXT) = ? AND (git_inspection = ? OR (git_inspection IS NULL AND CAST(? AS TEXT) IS NULL))");
+            let result = sqlx::query(&sql).bind(value).bind(session_id).bind(self.tenant.org_id().as_str()).bind(expected).bind(expected).execute(tx.as_mut()).await?;
+            tx.commit().await?;
+            Ok(result.rows_affected() == 1)
+        }).await?
+    }
+}
+
 /// Database-native filters for the bounded session-list monitoring path.
 ///
 /// The REST contract owns pagination, while this type keeps the persistence
@@ -1826,19 +1862,6 @@ impl SessionStore {
             ));
         }
         tx.commit().await?;
-        if let Some(workspace) = record.workspace_path.as_deref() {
-            let workspace = std::path::Path::new(workspace);
-            if let Err(error) =
-                crate::session_git_state::register_owner(workspace, &record.id, &self.tenant)
-            {
-                tracing::warn!(%error, "could not register Git inspection owner");
-            }
-            if let Err(error) =
-                crate::session_git_state::reap(&self.pool, workspace, &self.tenant).await
-            {
-                tracing::warn!(%error, "could not reap orphaned Git inspection state");
-            }
-        }
         Ok(())
     }
 
@@ -2123,7 +2146,12 @@ impl SessionStore {
     ///
     /// Only deletes the session if it belongs to the current tenant.
     pub async fn delete(&self, session_id: &str) -> crate::Result<()> {
+        use crate::session_git_state::Store;
         let removed = self.get(session_id).await?;
+        let inspection = self
+            .inspection_load(session_id)
+            .await
+            .map_err(|e| crate::Error::generic(e.to_string()))?;
         let mut tx = self.begin_operation().await?;
         let sql = portable_conn(
             tx.as_mut(),
@@ -2135,11 +2163,19 @@ impl SessionStore {
             .execute(tx.as_mut())
             .await?;
         tx.commit().await?;
-        if let Some(record) = removed {
-            if let Some(workspace) = record.workspace_path {
-                crate::session_git_state::remove(std::path::Path::new(&workspace), session_id)
-                    .map_err(|error| crate::Error::Generic(error.to_string()))?;
-            }
+        if let Some(workspace) = removed.and_then(|row| row.workspace_path) {
+            let id = session_id.to_owned();
+            tokio::task::spawn_blocking(move || {
+                crate::session_git_state::cleanup_legacy(std::path::Path::new(&workspace), &id)
+            })
+            .await
+            .map_err(|error| crate::Error::generic(error.to_string()))?
+            .map_err(|error| crate::Error::generic(error.to_string()))?;
+        }
+        if let Some(value) = inspection {
+            crate::session_git_state::remove_refs(value)
+                .await
+                .map_err(|e| crate::Error::generic(e.to_string()))?;
         }
         Ok(())
     }

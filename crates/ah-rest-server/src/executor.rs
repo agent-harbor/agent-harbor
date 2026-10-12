@@ -14364,8 +14364,9 @@ mod tests {
         );
         assert_eq!(session.session.status, SessionStatus::Completed);
         assert_eq!(terminal_events, 1);
-        let inspection =
-            crate::session_git::load(workspace.path(), &session_id)?.expect("recorded launch");
+        let inspection = crate::session_git::load(store.as_ref(), &session_id)
+            .await?
+            .expect("recorded launch");
         assert_eq!(
             inspection.diff(workspace.path(), true)?.files[0].path,
             "recorded"
@@ -14376,7 +14377,7 @@ mod tests {
             b"recorder change\n"
         );
         store.delete_session(&session_id).await?;
-        assert!(crate::session_git::load(workspace.path(), &session_id)?.is_none());
+        assert!(crate::session_git::load(store.as_ref(), &session_id).await?.is_none());
         result_log.complete();
         Ok(())
     }

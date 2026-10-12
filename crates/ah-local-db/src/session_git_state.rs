@@ -1,13 +1,10 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Workspace-owned Git inspection state. Kept below the database layer so all
-//! session deletion paths (CLI and REST) can release private refs.
+//! Host-owned inspection state. No workspace file is an authority.
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    fs,
     path::{Component, Path, PathBuf},
     process::Command,
 };
@@ -25,259 +22,191 @@ pub fn ref_key(workspace: &Path, session_id: &str) -> String {
     format!("{:x}", digest.finalize())
 }
 
-pub fn directory(workspace: &Path) -> PathBuf {
-    workspace.join(".ah/session-git")
+/// Atomic publication: the baseline and first finalized endpoint win.
+/// Implementations must bound database/lock waits and never hold a transaction
+/// while capturing Git. The value is private host data, not client session input.
+#[async_trait::async_trait]
+pub trait Store: Send + Sync {
+    async fn inspection_load(&self, session_id: &str) -> Result<Option<String>>;
+    async fn inspection_cas(
+        &self,
+        session_id: &str,
+        expected: Option<&str>,
+        value: &str,
+    ) -> Result<bool>;
 }
 
-pub fn manifest_path(workspace: &Path, session_id: &str) -> PathBuf {
-    directory(workspace).join(format!("{}.json", key(session_id)))
-}
-
-#[derive(Deserialize)]
-struct Manifest {
-    workspace: PathBuf,
-    session_id: String,
-    repositories: Vec<Repository>,
-}
-#[derive(Deserialize)]
-struct Repository {
-    path: PathBuf,
-}
-
-/// List recorded session IDs. The caller must check the authoritative database
-/// before removing an orphan; scoped query absence is not proof of deletion.
-pub fn sessions(workspace: &Path) -> Result<Vec<String>> {
-    let entries = match fs::read_dir(directory(workspace)) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
-    let mut ids = Vec::new();
-    for entry in entries {
-        let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "json") {
-            let saved: Manifest = serde_json::from_slice(&fs::read(path)?)?;
-            ids.push(saved.session_id);
+/// Ephemeral servers retain inspection state in host memory.
+#[derive(Default)]
+pub struct MemoryStore(tokio::sync::Mutex<std::collections::HashMap<String, String>>);
+#[async_trait::async_trait]
+impl Store for MemoryStore {
+    async fn inspection_load(&self, session_id: &str) -> Result<Option<String>> {
+        Ok(
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.0.lock())
+                .await?
+                .get(session_id)
+                .cloned(),
+        )
+    }
+    async fn inspection_cas(
+        &self,
+        session_id: &str,
+        expected: Option<&str>,
+        value: &str,
+    ) -> Result<bool> {
+        let mut values =
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.0.lock()).await?;
+        if values.get(session_id).map(String::as_str) != expected {
+            return Ok(false);
         }
+        values.insert(session_id.to_owned(), value.to_owned());
+        Ok(true)
     }
-    Ok(ids)
+}
+impl MemoryStore {
+    pub async fn remove(&self, session_id: &str) -> Result<()> {
+        let value = tokio::time::timeout(std::time::Duration::from_secs(5), self.0.lock())
+            .await?
+            .remove(session_id);
+        if let Some(value) = value {
+            remove_refs(value).await?;
+        }
+        Ok(())
+    }
 }
 
-/// Remove refs before the manifest so a failed deletion remains retryable.
-pub fn remove(workspace: &Path, session_id: &str) -> Result<()> {
-    let path = manifest_path(workspace, session_id);
-    if !path.exists() {
-        return Ok(());
-    }
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_extension("lock"))?;
-    fs2::FileExt::lock_exclusive(&lock)?;
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
+/// Ref cleanup runs off the async runtime. Stored paths are host-owned, and
+/// deleting a session never opens or waits on an agent-controlled lock file.
+pub async fn remove_refs(value: String) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        #[derive(serde::Deserialize)]
+        struct Manifest {
+            workspace: PathBuf,
+            session_id: String,
+            repositories: Vec<Repository>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Repository {
+            path: PathBuf,
+        }
+        let saved: Manifest = serde_json::from_str(&value)?;
+        let workspace = std::fs::canonicalize(&saved.workspace)?;
+        cleanup_legacy(&workspace, &saved.session_id)?;
+        for repository in saved.repositories {
+            ensure!(
+                repository.path.components().all(|c| matches!(c, Component::Normal(_))),
+                "invalid inspection path"
+            );
+            let repo = saved.workspace.join(repository.path);
+            if !repo.join(".git").exists() {
+                continue;
+            }
+            ensure!(
+                std::fs::canonicalize(&repo)?.starts_with(&workspace),
+                "inspection repository escaped workspace"
+            );
+            for endpoint in ["start", "end"] {
+                let mut command = Command::new("git");
+                for (name, _) in std::env::vars_os() {
+                    if name.to_string_lossy().starts_with("GIT_") {
+                        command.env_remove(name);
+                    }
+                }
+                let output = git_output(
+                    command
+                        .args([
+                            "-c",
+                            "core.hooksPath=/dev/null",
+                            "-c",
+                            "core.fsmonitor=false",
+                            "-C",
+                        ])
+                        .arg(&repo)
+                        .args([
+                            "update-ref",
+                            "-d",
+                            &format!(
+                                "refs/ah/session-git/{}/{endpoint}",
+                                ref_key(&saved.workspace, &saved.session_id)
+                            ),
+                        ]),
+                    None,
+                )
+                .context("remove inspection ref")?;
+                ensure!(output.status.success(), "remove inspection ref failed");
+            }
+        }
+        Ok(())
+    })
+    .await?
+}
+
+/// Remove only obsolete inspection artifacts; never read their content or lock
+/// them. Do not follow symlinks into unrelated user directories.
+pub fn cleanup_legacy(workspace: &Path, session_id: &str) -> Result<()> {
+    let root = match cap_std::fs::Dir::open_ambient_dir(workspace, cap_std::ambient_authority()) {
+        Ok(root) => root,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    let saved: Manifest = serde_json::from_slice(&bytes)?;
-    ensure!(
-        saved.session_id == session_id,
-        "inspection session mismatch"
-    );
-    let workspace = fs::canonicalize(workspace)?;
-    ensure!(
-        fs::canonicalize(&saved.workspace)? == workspace,
-        "inspection workspace mismatch"
-    );
-    // Capture used the recorded spelling (dunce normalizes Windows prefixes).
-    // Re-canonicalizing it with std::fs must not change the retained namespace.
-    let retained_key = ref_key(&saved.workspace, session_id);
-    for repository in saved.repositories {
-        ensure!(
-            repository.path.components().all(|c| matches!(c, Component::Normal(_))),
-            "invalid inspection repository path"
-        );
-        let repo = workspace.join(repository.path);
-        if !repo.join(".git").exists() {
-            continue;
+    let directory = match root.open_dir(".ah/session-git") {
+        Ok(dir) => dir,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(());
         }
-        ensure!(
-            fs::canonicalize(&repo)?.starts_with(&workspace),
-            "inspection repository escaped workspace"
-        );
-        for endpoint in ["start", "end"] {
-            let mut command = Command::new("git");
-            for name in [
-                "GIT_DIR",
-                "GIT_COMMON_DIR",
-                "GIT_WORK_TREE",
-                "GIT_NAMESPACE",
-                "GIT_OBJECT_DIRECTORY",
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-                "GIT_INDEX_FILE",
-                "GIT_QUARANTINE_PATH",
-            ] {
-                command.env_remove(name);
-            }
-            let output = command
-                .args([
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-c",
-                    "core.fsmonitor=false",
-                    "-C",
-                ])
-                .arg(&repo)
-                .args([
-                    "update-ref",
-                    "-d",
-                    &format!("refs/ah/session-git/{retained_key}/{endpoint}"),
-                ])
-                .output()
-                .context("remove inspection ref")?;
-            ensure!(
-                output.status.success(),
-                "remove inspection ref: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        Err(e) => return Err(e.into()),
+    };
+    for extension in ["json", "lock", "owner"] {
+        match directory.remove_file(format!("{}.{extension}", key(session_id))) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
     }
-    match fs::remove_file(path.with_extension("owner")) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    fs::remove_file(path)?;
-    // Lock files are intentionally stable: unlinking a held lock allows another
-    // process to create a different inode and bypass mutual exclusion.
+    let _ = root.remove_dir(".ah/session-git");
+    let _ = root.remove_dir(".ah");
     Ok(())
 }
 
-/// Associate an existing launch capture with its durable tenant before reaping.
-/// The sidecar avoids rewriting the manifest while another process settles it.
-pub fn register_owner(
-    workspace: &Path,
-    session_id: &str,
-    tenant: &crate::TenantContext,
-) -> Result<()> {
-    use std::io::Write;
-    let path = manifest_path(workspace, session_id);
-    if !path.exists() {
-        return Ok(());
-    }
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_extension("lock"))?;
-    fs2::FileExt::lock_exclusive(&lock)?;
-    if !path.exists() {
-        return Ok(());
-    }
-    let owner = path.with_extension("owner");
-    match fs::OpenOptions::new().write(true).create_new(true).open(&owner) {
-        Ok(mut file) => file.write_all(tenant.org_id().as_str().as_bytes())?,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            ensure!(
-                fs::read_to_string(owner)? == tenant.org_id().as_str(),
-                "inspection owner mismatch"
-            );
+/// Run Git with a bounded wait and file-backed output, so large batches cannot
+/// deadlock on full pipes. A killed child is always reaped before returning.
+pub fn git_output(
+    command: &mut Command,
+    destination: Option<&std::fs::File>,
+) -> Result<std::process::Output> {
+    use std::io::{Read, Seek};
+    use std::process::Stdio;
+    use wait_timeout::ChildExt;
+    let mut stdout = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile()?;
+    command.stdout(Stdio::from(destination.unwrap_or(&stdout).try_clone()?));
+    command.stderr(Stdio::from(stderr.try_clone()?));
+    let mut child = command.spawn()?;
+    let status = match child.wait_timeout(std::time::Duration::from_secs(30))? {
+        Some(status) => status,
+        None => {
+            child.kill()?;
+            child.wait()?;
+            anyhow::bail!("Git inspection timed out");
         }
-        Err(error) => return Err(error.into()),
+    };
+    stdout.rewind()?;
+    stderr.rewind()?;
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    if destination.is_none() {
+        stdout.read_to_end(&mut out)?;
     }
-    Ok(())
-}
-
-/// Reap abandoned captures when a workspace next registers a session. Owned
-/// captures are checked only in their tenant scope; PostgreSQL RLS absence is
-/// never used to decide the fate of an unowned or another tenant's capture.
-pub async fn reap(
-    pool: &sqlx::AnyPool,
-    workspace: &Path,
-    tenant: &crate::TenantContext,
-) -> Result<()> {
-    let postgres = crate::db_time::backend_is_postgres(pool).await?;
-    for session_id in sessions(workspace)? {
-        let path = manifest_path(workspace, &session_id);
-        // Capture precedes row insertion. Give unfinished registration an hour
-        // before treating database absence as an orphan.
-        let age = fs::metadata(&path)?.modified()?.elapsed().unwrap_or_default();
-        if age < std::time::Duration::from_secs(3600) {
-            continue;
-        }
-        let missing = match fs::read_to_string(path.with_extension("owner")) {
-            Ok(owner) if owner == tenant.org_id().as_str() => {
-                crate::models::SessionStore::new(pool, tenant)
-                    .existing_ids(std::slice::from_ref(&session_id))
-                    .await?
-                    .is_empty()
-            }
-            Ok(_) => false,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                !postgres
-                    && crate::models::SessionStore::tenant_id_for_session(pool, &session_id)
-                        .await?
-                        .is_none()
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if missing {
-            remove(workspace, &session_id)?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    // Real filesystem and Git refs; no persistence or Git adapter is mocked.
-    use super::*;
-    use std::io::Write;
-
-    #[test]
-    fn session_git_cleanup_uses_recorded_workspace_ref_key() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let log = tempfile::NamedTempFile::new()?.keep()?.1;
-        let run = |args: &[&str]| -> Result<String> {
-            let output = Command::new("git").arg("-C").arg(temp.path()).args(args).output()?;
-            writeln!(
-                fs::OpenOptions::new().append(true).open(&log)?,
-                "{args:?}: {output:?}"
-            )?;
-            ensure!(
-                output.status.success(),
-                "Git failed; log {} ({} bytes)",
-                log.display(),
-                fs::metadata(&log)?.len()
-            );
-            Ok(String::from_utf8(output.stdout)?.trim().to_owned())
-        };
-        run(&["init", "-q"])?;
-        // Model differing canonical path spellings, such as dunce's Windows
-        // path versus std::fs's extended-length prefix. Both resolve here.
-        fs::create_dir(temp.path().join("child"))?;
-        let recorded = temp.path().join("child/..");
-        let session = "namespace-normalization";
-        let tree = run(&["mktree"])?;
-        let retained = format!("refs/ah/session-git/{}/start", ref_key(&recorded, session));
-        run(&["update-ref", &retained, &tree])?;
-        fs::create_dir_all(directory(temp.path()))?;
-        fs::write(
-            manifest_path(temp.path(), session),
-            serde_json::to_vec(&serde_json::json!({
-                "workspace": recorded, "session_id": session, "repositories": [{"path": ""}]
-            }))?,
-        )?;
-        remove(temp.path(), session)?;
-        assert!(
-            run(&["for-each-ref", &retained])?.is_empty(),
-            "retained ref leaked; log {} ({} bytes)",
-            log.display(),
-            fs::metadata(&log)?.len()
-        );
-        Ok(())
-    }
+    stderr.read_to_end(&mut err)?;
+    Ok(std::process::Output {
+        status,
+        stdout: out,
+        stderr: err,
+    })
 }

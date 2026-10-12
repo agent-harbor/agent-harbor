@@ -557,7 +557,7 @@ pub(crate) fn sort_sessions_newest_first(sessions: &mut [Session]) {
 }
 
 #[async_trait::async_trait]
-pub trait SessionStore: Send + Sync {
+pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
     /// Direct pool for explicitly broad local/background-worker code and test
     /// fault injection. Hosted request stores return `None` so callers cannot
     /// accidentally bypass signed tenant transactions.
@@ -610,11 +610,9 @@ pub trait SessionStore: Send + Sync {
     /// fields, conditionally, without synthesizing a second event.
     async fn publish_recorder_terminal_status(
         &self,
-        _session_id: &str,
-        _status: SessionStatus,
-    ) -> anyhow::Result<()> {
-        anyhow::bail!("store does not support conditional recorder publication")
-    }
+        session_id: &str,
+        status: SessionStatus,
+    ) -> anyhow::Result<()>;
     async fn update_session(
         &self,
         session_id: &str,
@@ -962,6 +960,7 @@ fn is_legacy_unscoped_session_tenant(org_id: &str) -> bool {
 
 /// In-memory session store implementation (for development/testing)
 pub struct InMemorySessionStore {
+    inspection: ah_local_db::session_git_state::MemoryStore,
     sessions: tokio::sync::RwLock<HashMap<String, InternalSession>>,
     broadcasters: tokio::sync::RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>,
     /// Maps child_session_id -> parent_session_ids for event fan-out.
@@ -973,6 +972,7 @@ pub struct InMemorySessionStore {
 impl InMemorySessionStore {
     pub fn new() -> Self {
         Self {
+            inspection: Default::default(),
             sessions: tokio::sync::RwLock::new(HashMap::new()),
             broadcasters: tokio::sync::RwLock::new(HashMap::new()),
             parent_registry: tokio::sync::RwLock::new(HashMap::new()),
@@ -983,6 +983,7 @@ impl InMemorySessionStore {
     /// Create a new in-memory session store with AHR event recording.
     pub fn with_ahr_writers(ahr_event_writers: Arc<AhrEventWriterRegistry>) -> Self {
         Self {
+            inspection: Default::default(),
             sessions: tokio::sync::RwLock::new(HashMap::new()),
             broadcasters: tokio::sync::RwLock::new(HashMap::new()),
             parent_registry: tokio::sync::RwLock::new(HashMap::new()),
@@ -1095,7 +1096,7 @@ impl SessionStore for InMemorySessionStore {
                 };
 
                 let mut sessions = self.sessions.write().await;
-                sessions.insert(session_id.clone(), internal_session);
+                sessions.insert(session_id.clone(), internal_session.clone());
                 drop(sessions);
 
                 let (tx, _) = broadcast::channel(128);
@@ -1169,7 +1170,7 @@ impl SessionStore for InMemorySessionStore {
         if !snapshot.session.status.is_terminal() {
             let mut terminal = snapshot.session;
             terminal.status = status.clone();
-            crate::session_git::record_session(&terminal).await;
+            crate::session_git::record_session(self, &terminal).await;
         }
         let mut sessions = self.sessions.write().await;
         let session = sessions
@@ -1217,13 +1218,9 @@ impl SessionStore for InMemorySessionStore {
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
         {
             let mut sessions = self.sessions.write().await;
-            if let Some(removed) = sessions.remove(session_id) {
-                crate::session_git::remove(
-                    std::path::Path::new(&removed.session.workspace.mount_path),
-                    session_id,
-                )?;
-            }
+            sessions.remove(session_id);
         }
+        self.inspection.remove(session_id).await?;
         self.broadcasters.write().await.remove(session_id);
         self.parent_registry.write().await.retain(|child_id, parent_ids| {
             parent_ids.remove(session_id);
@@ -2943,7 +2940,7 @@ impl SessionStore for DatabaseSessionStore {
                     snapshot_provider = %internal_session.session.workspace.snapshot_provider,
                     "create_session: caching session with snapshot_provider"
                 );
-                crate::session_git::record_session(&internal_session.session).await;
+
                 let runtime_config_json = persisted_runtime_config_json(&internal_session.session);
                 // Publish the authoritative nullable team scope before the
                 // cache row. A concurrent team-scoped list can therefore never
@@ -2955,7 +2952,7 @@ impl SessionStore for DatabaseSessionStore {
                 {
                     let mut sessions = self.sessions.write().await;
                     self.deleted_sessions.write().await.remove(&session_id);
-                    sessions.insert(session_id.clone(), internal_session);
+                    sessions.insert(session_id.clone(), internal_session.clone());
                 }
 
                 // Seed per-session event history and broadcaster (in-memory)
@@ -3020,6 +3017,7 @@ impl SessionStore for DatabaseSessionStore {
                         starting_point_fallback_reason: None,
                     };
                     session_store.insert(&session_record).await?;
+                    crate::session_git::record_session(self, &internal_session.session).await;
 
                     let task_launch_params = TaskLaunchParamsRecord {
                         id: 0, // Will be set by database
@@ -3069,7 +3067,6 @@ impl SessionStore for DatabaseSessionStore {
         launch_params: Option<TaskLaunchParamsRecord>,
         team: Option<&ah_local_db::TeamId>,
     ) -> anyhow::Result<()> {
-        crate::session_git::record_session(&session.session).await;
         let session_id = session.session.id.clone();
         let mut record = Self::internal_session_to_record(&session)?;
         record.task_id = task_id.clone();
@@ -3102,6 +3099,7 @@ impl SessionStore for DatabaseSessionStore {
         let session_store = self.db_session_store(&tenant).with_team(team.cloned());
         let task_store = self.db_task_store(&tenant);
         session_store.insert(&record).await?;
+        crate::session_git::record_session(self, &session.session).await;
 
         if let Some(mut launch_params) = launch_params {
             launch_params.session_id = session_id;
@@ -3313,7 +3311,7 @@ impl SessionStore for DatabaseSessionStore {
         let tenant = self.tenant_context_for_session_record(session_id, Some(&snapshot)).await?;
         let mut terminal = snapshot.session;
         terminal.status = status.clone();
-        crate::session_git::record_session(&terminal).await;
+        crate::session_git::record_session(self, &terminal).await;
         let ended_at = Utc::now();
         let changed = self
             .db_session_store(&tenant)
@@ -3344,7 +3342,7 @@ impl SessionStore for DatabaseSessionStore {
         if self.deleted_sessions.read().await.contains(session_id) {
             return Ok(());
         }
-        crate::session_git::record_session(&session.session).await;
+        crate::session_git::record_session(self, &session.session).await;
         let mut stamped = session.clone();
         stamped.touch();
         let session = &stamped;
@@ -3482,12 +3480,6 @@ impl SessionStore for DatabaseSessionStore {
             .await?;
         let session_store = self.db_session_store(&tenant);
         session_store.delete(session_id).await?;
-        if let Some(removed) = removed_session {
-            crate::session_git::remove(
-                std::path::Path::new(&removed.session.workspace.mount_path),
-                session_id,
-            )?;
-        }
         Ok(())
     }
 
@@ -4051,6 +4043,37 @@ impl SessionStore for DatabaseSessionStore {
             .or_default()
             .insert(parent_session_id.to_string());
         Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl ah_local_db::session_git_state::Store for InMemorySessionStore {
+    async fn inspection_load(&self, id: &str) -> anyhow::Result<Option<String>> {
+        self.inspection.inspection_load(id).await
+    }
+    async fn inspection_cas(
+        &self,
+        id: &str,
+        expected: Option<&str>,
+        value: &str,
+    ) -> anyhow::Result<bool> {
+        self.inspection.inspection_cas(id, expected, value).await
+    }
+}
+#[async_trait::async_trait]
+impl ah_local_db::session_git_state::Store for DatabaseSessionStore {
+    async fn inspection_load(&self, id: &str) -> anyhow::Result<Option<String>> {
+        let tenant = self.tenant_context_for_session_record(id, None).await?;
+        self.db_session_store(&tenant).inspection_load(id).await
+    }
+    async fn inspection_cas(
+        &self,
+        id: &str,
+        expected: Option<&str>,
+        value: &str,
+    ) -> anyhow::Result<bool> {
+        let tenant = self.tenant_context_for_session_record(id, None).await?;
+        self.db_session_store(&tenant).inspection_cas(id, expected, value).await
     }
 }
 

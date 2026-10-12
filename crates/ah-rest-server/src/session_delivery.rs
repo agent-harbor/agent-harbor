@@ -4161,8 +4161,31 @@ mod tests {
         }
     }
 
+    #[async_trait::async_trait]
+    impl ah_local_db::session_git_state::Store for TransitionAfterReadStore {
+        async fn inspection_load(&self, id: &str) -> anyhow::Result<Option<String>> {
+            self.inner.inspection_load(id).await
+        }
+        async fn inspection_cas(
+            &self,
+            id: &str,
+            expected: Option<&str>,
+            value: &str,
+        ) -> anyhow::Result<bool> {
+            self.inner.inspection_cas(id, expected, value).await
+        }
+    }
+
     #[async_trait]
     impl SessionStore for TransitionAfterReadStore {
+        async fn publish_recorder_terminal_status(
+            &self,
+            id: &str,
+            status: ah_rest_api_contract::SessionStatus,
+        ) -> anyhow::Result<()> {
+            self.inner.publish_recorder_terminal_status(id, status).await
+        }
+
         fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
             self.inner.session_delivery_pool()
         }

@@ -5024,8 +5024,10 @@ async fn local_session_diff(
         .snapshots;
     let Some(first) = snapshots.first() else {
         let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
+        let inspection =
+            load_git_inspection(state.session_store.as_ref(), &internal_session.session).await?;
         let git_diff = run_durable_inspection_blocking(move || {
-            git_worktree_session_diff(&internal_session.session)
+            git_worktree_session_diff(inspection, &internal_session.session)
         })
         .await?;
         return Ok(redacted_json_response(
@@ -5197,8 +5199,11 @@ async fn list_session_files_scoped(
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
             let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
+            let inspection =
+                load_git_inspection(state.session_store.as_ref(), &internal_session.session)
+                    .await?;
             return run_durable_inspection_blocking(move || {
-                list_git_worktree_session_files(&internal_session.session, query)
+                list_git_worktree_session_files(inspection, &internal_session.session, query)
                     .map(|response| redacted_json_response(response, policy))
             })
             .await;
@@ -5727,9 +5732,16 @@ pub async fn get_session_file_metadata(
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
             let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+            let inspection =
+                load_git_inspection(state.session_store.as_ref(), &internal_session.session)
+                    .await?;
             return run_durable_inspection_blocking(move || {
-                get_git_worktree_session_file_metadata(&internal_session.session, &requested_path)
-                    .map(Json)
+                get_git_worktree_session_file_metadata(
+                    inspection,
+                    &internal_session.session,
+                    &requested_path,
+                )
+                .map(Json)
             })
             .await;
         }
@@ -5914,8 +5926,12 @@ async fn read_session_file_content_scoped(
             let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
             // A5: the git-worktree fallback is now redaction-aware (scrubs the
             // body under a redacting policy; byte-identical on the owner path).
+            let inspection =
+                load_git_inspection(state.session_store.as_ref(), &internal_session.session)
+                    .await?;
             return run_durable_inspection_blocking(move || {
                 read_git_worktree_session_file_content(
+                    inspection,
                     &internal_session.session,
                     &requested_path,
                     headers,
@@ -6052,8 +6068,12 @@ async fn get_session_file_diff_scoped(
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
             let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
+            let inspection =
+                load_git_inspection(state.session_store.as_ref(), &internal_session.session)
+                    .await?;
             return run_durable_inspection_blocking(move || {
                 get_git_worktree_session_file_diff(
+                    inspection,
                     &internal_session.session,
                     &requested_path,
                     query,
@@ -6254,13 +6274,20 @@ struct GitWorktreeDiff {
     files: Vec<SnapshotDiffFileStat>,
 }
 
-fn git_worktree_session_diff(session: &Session) -> ServerResult<GitWorktreeDiff> {
-    let workspace = git_worktree_workspace(session)?;
-    let inspection = crate::session_git::load(&workspace, &session.id)
+async fn load_git_inspection(
+    store: &dyn crate::models::SessionStore,
+    session: &Session,
+) -> ServerResult<crate::session_git::Inspection> {
+    crate::session_git::load(store, &session.id).await
         .map_err(|error| ServerError::Internal(error.to_string()))?
-        .ok_or_else(|| ServerError::NotFound(format!(
-            "session '{}' has no recorded Git launch baseline; its changes cannot be reconstructed from the current HEAD", session.id
-        )))?;
+        .ok_or_else(|| ServerError::NotFound(format!("session '{}' has no recorded Git launch baseline; its changes cannot be reconstructed from the current HEAD", session.id)))
+}
+
+fn git_worktree_session_diff(
+    inspection: crate::session_git::Inspection,
+    session: &Session,
+) -> ServerResult<GitWorktreeDiff> {
+    let workspace = git_worktree_workspace(session)?;
     let captured = inspection.diff(&workspace, session.status.is_terminal()).map_err(|error| {
         match error.downcast_ref::<crate::session_git::IncompleteInspection>() {
             Some(reason) => ServerError::SessionInspectionIncomplete(reason.to_string()),
@@ -6286,10 +6313,11 @@ fn git_worktree_session_diff(session: &Session) -> ServerResult<GitWorktreeDiff>
 }
 
 fn list_git_worktree_session_files(
+    inspection: crate::session_git::Inspection,
     session: &Session,
     query: ListSessionFilesQuery,
 ) -> ServerResult<ListSessionFilesResponse> {
-    let diff = git_worktree_session_diff(session)?;
+    let diff = git_worktree_session_diff(inspection, session)?;
     let status_filters = status_filters(query.status.as_deref());
     let path_filter = query.path.as_deref();
     let mut items = diff
@@ -6336,10 +6364,11 @@ fn list_git_worktree_session_files(
 }
 
 fn get_git_worktree_session_file_metadata(
+    inspection: crate::session_git::Inspection,
     session: &Session,
     requested_path: &str,
 ) -> ServerResult<SessionFileMetadata> {
-    let diff = git_worktree_session_diff(session)?;
+    let diff = git_worktree_session_diff(inspection, session)?;
     let stat = find_session_diff_file(&diff.files, requested_path).ok_or_else(|| {
         ServerError::NotFound(format!(
             "session '{}' file '{}' was not modified in git worktree",
@@ -6350,12 +6379,13 @@ fn get_git_worktree_session_file_metadata(
 }
 
 fn read_git_worktree_session_file_content(
+    inspection: crate::session_git::Inspection,
     session: &Session,
     requested_path: &str,
     headers: HeaderMap,
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
-    let diff = git_worktree_session_diff(session)?;
+    let diff = git_worktree_session_diff(inspection, session)?;
     let stat = find_session_diff_file(&diff.files, requested_path).ok_or_else(|| {
         ServerError::NotFound(format!(
             "session '{}' file '{}' was not modified in git worktree",
@@ -6397,11 +6427,12 @@ fn read_git_worktree_session_file_content(
 }
 
 fn get_git_worktree_session_file_diff(
+    inspection: crate::session_git::Inspection,
     session: &Session,
     requested_path: &str,
     query: SessionFileDiffQuery,
 ) -> ServerResult<SessionFileDiffResponse> {
-    let diff = git_worktree_session_diff(session)?;
+    let diff = git_worktree_session_diff(inspection, session)?;
     let stat = find_session_diff_file(&diff.files, requested_path).ok_or_else(|| {
         ServerError::NotFound(format!(
             "session '{}' file '{}' was not modified in git worktree",

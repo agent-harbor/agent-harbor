@@ -2321,6 +2321,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "cap-std",
  "chrono",
  "dashmap 6.2.1",
  "fs2",
@@ -2335,6 +2336,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "wait-timeout",
 ]
 
 [[package]]

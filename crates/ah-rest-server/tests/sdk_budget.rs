@@ -102,7 +102,30 @@ struct CountingSessionStore {
 }
 
 #[async_trait::async_trait]
+impl ah_local_db::session_git_state::Store for CountingSessionStore {
+    async fn inspection_load(&self, id: &str) -> anyhow::Result<Option<String>> {
+        self.inner.inspection_load(id).await
+    }
+    async fn inspection_cas(
+        &self,
+        id: &str,
+        expected: Option<&str>,
+        value: &str,
+    ) -> anyhow::Result<bool> {
+        self.inner.inspection_cas(id, expected, value).await
+    }
+}
+
+#[async_trait::async_trait]
 impl SessionStore for CountingSessionStore {
+    async fn publish_recorder_terminal_status(
+        &self,
+        id: &str,
+        status: ah_rest_api_contract::SessionStatus,
+    ) -> anyhow::Result<()> {
+        self.inner.publish_recorder_terminal_status(id, status).await
+    }
+
     async fn get_session_events(&self, session_id: &str) -> anyhow::Result<Vec<SessionEvent>> {
         self.counts.per_session.fetch_add(1, AtomicOrdering::SeqCst);
         self.inner.get_session_events(session_id).await

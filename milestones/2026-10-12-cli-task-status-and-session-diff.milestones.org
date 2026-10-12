@@ -7,7 +7,7 @@
   :PROPERTIES:
   :next_steps: Resolve overlapping in-place attribution; review follow-up fixes and wire integration targets into PR CI. Do not push.
   :last_updated: 2026-10-12
-  :executive_summary: Second re-review fixes pass 30 focused tests and explicit Clippy: filter-free native capture, explicit incomplete endpoints, session-scoped capture locks, workspace-owned state and ref cleanup, and conditional recorder status publication. The original security and incomplete-endpoint regressions both failed against d657a60ea production code. Overlapping in-place attribution remains open.
+  :executive_summary: Third re-review replaces agent-writable inspection manifests with host session-row state, conditional publication and verified Git object graphs. Both new workspace-forgery and lock regressions failed against the prior implementation. Final validation is in progress. The second re-review measured 29 focused tests plus one separate recorder teardown test; overlapping in-place attribution remains open.
   :current_milestone: M1
   :END:
 
@@ -432,3 +432,103 @@
     missing GitHub fetch credentials remain environmental/repository exceptions.
     Both commits are local; no push was performed. All builds, tests and hooks
     ran in the foreground, with temporary AH_HOME values.
+
+
+*** Third Re-review: Host-owned Inspection State
+    Review run 3311c8e1 correctly rejected the workspace manifest as an
+    authority. This section supersedes the second re-review's persistence and
+    locking design. The user explicitly authorized the database boundary and
+    requested new commits, no push, foreground execution and temporary AH_HOME.
+
+    =sessions.git_inspection= is private host data, with matching SQLite and
+    PostgreSQL migrations. Ordinary row updates and upserts do not write this
+    column. Both the CLI recorder and REST server use the same tenant-scoped
+    session store. Baseline/finalization publication compares the old value;
+    database waits are bounded and no transaction spans Git capture.
+
+    Workspace manifests are never imported. Legacy artifacts are unlinked
+    without reading them or taking their flock. No new inspection files or
+    locks are written in the workspace. Git work and cleanup use the blocking
+    pool. Git children have bounded waits and file-backed input/output.
+
+    Private refs are compared with the host-stored ids. Endpoint object graphs
+    are copied into a temporary host repository and verified before rendering,
+    isolating diff output from replacement refs, repository attributes/config
+    and corrupt source objects. Capture batches check-attr and hash-object;
+    LFS pointer generation remains native and filter commands stay disabled.
+
+    Recorder terminal publication is a required SessionStore method. The
+    mock/scenario stores update lifecycle fields conditionally; ACP and test
+    wrappers delegate to the underlying implementation. No default runtime
+    failure remains. The HTTP integration target is explicitly selected by
+    the Linux PR workflow, in addition to library regressions.
+
+*** Third Re-review Negative Controls
+    Production baseline: =db752040e=, carrying the reviewed =f19e15f91= changes
+    on pre-fetched =origin/agents= (=6900d2f36=). Before applying the storage fix:
+    #+begin_src sh
+    AH_HOME=$(mktemp -d /tmp/ah-host-state.XXXXXX) just test-rust-package-focused ah-rest-server --lib '-E "test(session_git_agent_)"'
+    #+end_src
+    Result: 2 tests run, 0 passed, 2 failed (exit 100).
+    =session_git_agent_manifest_cannot_erase_terminal_diff= failed with
+    "agent rewrote the trusted endpoint". The lock regression failed with
+    "agent lock stalled host settlement" after its two-second deadline.
+    Log: /tmp/ah-host-state-before.log. Both assertions exercised real Git
+    and filesystem locks; neither failure was a compilation/setup error.
+
+    Fetch failed because HTTPS credentials are unavailable. The user had
+    already fetched origin/agents, which is the base used here. Neither this
+    session nor its tests used the operator's real AH_HOME. No legacy state
+    directory existed at the workspace root or product checkout when checked.
+
+*** Third Re-review Mutation and Performance Evidence
+    The restored implementation passed 35 focused server tests, including all
+    seven cases in =complete_rest_m11_session_files= (log:
+    /tmp/ah-host-tests4.log). The standalone object-corruption case was then
+    separated from the ref/replacement case without removing its assertion.
+
+    Negative controls temporarily restored workspace-manifest reads, disabled
+    ref checks and host-repository rendering, restored per-file check-attr,
+    removed ctime from the stat fingerprint, and restored the mock-store bail.
+    #+begin_src sh
+    AH_HOME=$(mktemp -d /tmp/ah-host-negative.XXXXXX) just test-rust-package-focused ah-rest-server --lib --test complete_rest_m11_session_files '-E "test(session_git_agent_manifest) | test(session_git_agent_refs) | test(session_git_agent_objects) | test(session_git_batches) | test(session_git_host_stat_cache) | test(recorder_terminal_publication_works_for_mock_control) | test(test_session_inspection_rejects_agent_forgery)"'
+    #+end_src
+    Result: seven tests run, six failed, one passed (exit 100).
+    Log: /tmp/ah-host-negative.log. The failures were the terminal-publication
+    error, erased manifest endpoint, changed private ref, excessive Git commands,
+    restored-mtime invalidation (zero files rehashed instead of one), and HTTP
+    forgery (zero reported files instead of one). The object-corruption case
+    remained protected by Git itself: a separate real-Git probe reproduced
+    exit 128, "hash mismatch" / "invalid object", even without the host copy.
+    Both mutated source files were restored and verified with SHA-256.
+
+    The first negative-control attempt failed before compilation because the
+    shared ZFS pool was full; it is not mutation evidence. Nix garbage collection
+    of unreachable paths restored 35 GiB headroom. The source backups survived
+    in /tmp, and restoration hashes were verified before restarting the run.
+
+    #+begin_src sh
+    AH_HOME=$(mktemp -d /tmp/ah-host-50k.XXXXXX) AH_INSPECTION_FILE_COUNT=50000 just test-rust-package-focused ah-rest-server --lib --test complete_rest_m11_session_files '-E "test(session_git_batches_large_repository_capture)"'
+    #+end_src
+    Result: one passed (exit 0). The fixture adds 50,000 small files: capture
+    used 12 Git processes and took 3.389 seconds; the full test took 5.41 seconds.
+    Log: /tmp/ah-host-50k.log. This is a process-count regression and a measured
+    small-file fixture, not a claim about every production repository.
+
+    Strict Clippy passed for all libraries and test targets in ah-local-db,
+    ah-rest-server and ah-cli (log: /tmp/ah-host-clippy2.log):
+    #+begin_src sh
+    AH_HOME=$(mktemp -d /tmp/ah-host-clippy2.XXXXXX) ./scripts/nix-env.sh -c 'env -u NIX_BUILD_TOP CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo clippy --locked -p ah-local-db -p ah-rest-server -p ah-cli --lib --tests --no-deps -- -D warnings'
+    #+end_src
+    The first lint attempt caught an existing task-status integration fixture
+    still calling DetachedChildSettlement::for_this_process with one argument.
+    Its call now supplies None for the added final-message option; its assertions
+    are unchanged. Cargo.lock also records the pinned platform's existing
+    ah-mcp-egress dependency edge, required for the locked build.
+
+    The dependency change also requires the platform workspace lock. Running
+    =just refresh-cargo-locks= updated only =platform/Cargo.lock=; the parent lock
+    was already current. Platform commit =4f816da= records that lock-only change.
+    The parent gitlink includes it. The locked metadata hook passed for both
+    complete graphs and all supported target triples. This commit is local and
+    must accompany the parent when the coordinator lands the branch.

@@ -664,12 +664,24 @@ and size in a native LFS pointer; full LFS content is never written to Git's obj
 database. Existing valid LFS pointers are preserved. Index flags and split indexes
 must not hide worktree changes, and inspection must not modify the user's index.
 
-Git manifests live in the workspace's `.ah/session-git/` directory, independently
-of `AH_HOME`, and are excluded from capture. Session deletion removes the manifest,
-ownership metadata and private Git refs. Empty lock files keep stable lock inodes.
-Orphaned captures older than an hour are reaped when the workspace next registers
-a session. Tenant-scoped database absence is used only for captures owned by that
-tenant; unowned captures require a database with unscoped visibility.
+Inspection endpoints, finalization and capture errors are host-owned data stored
+on the session row in Agent Harbor's database. The CLI recorder and REST server
+use the same session store. Nothing the host trusts for inspection may live where
+the agent can write, including the workspace and its `.git` directories.
+Publication uses conditional database updates with bounded waits; capture runs
+outside transactions on the blocking pool. No inspection locks or manifests are
+created in the workspace. Obsolete `.ah/session-git` artifacts are removed without
+reading or locking them; they are never imported as trusted endpoints.
+
+Private Git refs retain the objects, but are not the source of truth. Before
+inspection, their targets must match the host-stored tree ids. Replacement refs
+are disabled. Missing or altered refs/objects produce an explicit inspection
+error, never a successful empty diff. Session deletion removes the host record
+and releases private refs on the blocking pool.
+
+Capture batches Git attribute queries and object hashing rather than spawning
+Git per file. Agent-writable index flags and stat data cannot suppress inspection.
+Repository clean/process commands are never executed.
 
 Concurrent in-place sessions share attribution: both include changes made during
 their overlapping interval, regardless of which session wrote them. A session

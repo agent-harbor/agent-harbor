@@ -1566,7 +1566,7 @@ async fn test_cli_launch_terminal_task_status() {
                 .error_for_status()
                 .unwrap();
         }
-        ah_cli::detach::DetachedChildSettlement::for_this_process("codex")
+        ah_cli::detach::DetachedChildSettlement::for_this_process("codex", None)
             .await
             .unwrap()
             .settle(&result)

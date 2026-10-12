@@ -852,20 +852,31 @@ impl RunSessions {
     }
 
     async fn upsert(&self, record: &SessionRecord, what: &str) {
-        if let Some(workspace) = record.workspace_path.as_deref() {
-            if let Err(error) =
-                ah_rest_server::session_git::record_start(Path::new(workspace), &record.id).await
-            {
-                Self::complain(format_args!(
-                    "could not record the session's Git baseline: {error:#}"
-                ));
-            }
-        }
         if let Err(error) = self.db.create_session(record).await {
             Self::complain(format_args!(
                 "could not register {what} ({}): {error:#}",
                 record.id
             ));
+        }
+        let tenant = match self.session_tenant(&record.id).await {
+            Ok(tenant) => tenant,
+            Err(error) => {
+                Self::complain(format_args!("could not resolve capture tenant: {error:#}"));
+                return;
+            }
+        };
+        if let Some(workspace) = record.workspace_path.as_deref() {
+            if let Err(error) = ah_rest_server::session_git::record_start(
+                &ah_local_db::SessionStore::new(self.db.database().pool(), &tenant),
+                Path::new(workspace),
+                &record.id,
+            )
+            .await
+            {
+                Self::complain(format_args!(
+                    "could not record the session's Git baseline: {error:#}"
+                ));
+            }
         }
     }
 
@@ -881,9 +892,12 @@ impl RunSessions {
         if ended {
             if let Ok(Some(record)) = store.get(session_id).await {
                 if let Some(workspace) = record.workspace_path.as_deref() {
-                    if let Err(error) =
-                        ah_rest_server::session_git::record_end(Path::new(workspace), session_id)
-                            .await
+                    if let Err(error) = ah_rest_server::session_git::record_end(
+                        &store,
+                        Path::new(workspace),
+                        session_id,
+                    )
+                    .await
                     {
                         Self::complain(format_args!(
                             "could not freeze the session's Git diff: {error:#}"
@@ -1149,16 +1163,13 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(record.status, "completed");
-        let manifest =
-            ah_core::user_home::ah_base_config_dir()
-                .unwrap()
-                .join("session-git")
-                .join(format!(
-                    "{:x}.json",
-                    <sha2::Sha256 as sha2::Digest>::digest(id.as_bytes())
-                ));
-        let state: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+        use ah_local_db::session_git_state::Store;
+        let saved = ah_local_db::SessionStore::new(runs.db.database().pool(), &tenant)
+            .inspection_load(&id)
+            .await
+            .unwrap()
+            .unwrap();
+        let state: serde_json::Value = serde_json::from_str(&saved).unwrap();
         assert_eq!(state["finalized"], true);
         assert!(state["repositories"][0]["end"].is_string());
     }

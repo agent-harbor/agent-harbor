@@ -430,6 +430,13 @@ jobs:
         # above continues to compile the complete workspace.
         run: just test-rust-unit-shard ${{ matrix.shard }} ${{ matrix.total }}
 
+      - name: Run session inspection HTTP regressions
+        if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
+        run: |
+          export AH_HOME=$(mktemp -d)
+          trap 'rm -rf "$AH_HOME"' EXIT
+          just test-rust-package-focused ah-rest-server --test complete_rest_m11_session_files
+
       # The shared setup action currently exports the devshell loader path
       # job-wide. Clear it before JavaScript actions so the runner's host Node
       # does not load Nix GCC libraries built against a newer glibc. The shared
