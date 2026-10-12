@@ -1334,7 +1334,15 @@ pub unsafe extern "C" fn af_create_child_by_id(
     } else {
         parent_id
     };
-    match core.create_child_by_id(actual_parent_id, name, item_type, mode) {
+    // Object numbers are per branch; this id-only entry point has always
+    // addressed the default branch's tree (branch roots map to node 1 above).
+    match core.create_child_by_id(
+        agentharborfs_core::BranchId::DEFAULT,
+        actual_parent_id,
+        name,
+        item_type,
+        mode,
+    ) {
         Ok(nid) => {
             unsafe {
                 *out_node_id = nid;

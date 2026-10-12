@@ -4,6 +4,7 @@
 use super::*;
 use crate::config::{BackstoreMode, CopyUpMode, InterposeConfig, OverlayConfig};
 
+mod object_tables;
 #[cfg(unix)]
 mod unix;
 
@@ -1206,15 +1207,17 @@ fn test_branch_process_isolation() {
     // Create a branch from snapshot
     let branch = core.branch_create_from_snapshot(snap, Some("test")).unwrap();
 
-    // Verify that the branch has a different root than the snapshot
+    // The branch has its own object table (copy-on-write), separate from the
+    // snapshot's even though it starts out sharing every object with it.
     {
-        let snapshots = core.snapshots.lock().unwrap();
-        let snapshot = snapshots.get(&snap).unwrap();
-        let branches = core.branches.lock().unwrap();
-        let branch_info = branches.get(&branch).unwrap();
-        assert_ne!(
-            snapshot.root_id, branch_info.root_id,
-            "Branch should have different root than snapshot"
+        let nodes = core.nodes().lock().unwrap();
+        assert!(
+            nodes.table(branch).is_some(),
+            "the branch has no object table"
+        );
+        assert!(
+            nodes.table(snap).is_some(),
+            "the snapshot has no object table"
         );
     }
 

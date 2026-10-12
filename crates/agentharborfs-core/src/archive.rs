@@ -126,6 +126,7 @@ pub fn export_branch_archive<W: Write>(
             let mut builder = tar::Builder::new(encoder);
             walk_and_archive(
                 core,
+                branch_id,
                 root_id,
                 Path::new(""),
                 &mut builder,
@@ -140,6 +141,7 @@ pub fn export_branch_archive<W: Write>(
             let mut builder = tar::Builder::new(output);
             walk_and_archive(
                 core,
+                branch_id,
                 root_id,
                 Path::new(""),
                 &mut builder,
@@ -210,6 +212,7 @@ fn should_prune(path: &Path, policy: &PruningPolicy) -> bool {
 /// Recursively walk the node tree and add entries to the tar archive.
 fn walk_and_archive<W: Write>(
     core: &FsCore,
+    branch_id: BranchId,
     node_id: NodeId,
     relative_path: &Path,
     builder: &mut tar::Builder<W>,
@@ -224,7 +227,7 @@ fn walk_and_archive<W: Write>(
 
     let node = {
         let nodes = core.nodes().lock().unwrap();
-        nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
+        nodes.get(branch_id, &node_id).cloned().ok_or(FsError::NotFound)?
     };
 
     match &node.kind {
@@ -259,6 +262,7 @@ fn walk_and_archive<W: Write>(
                 };
                 walk_and_archive(
                     core,
+                    branch_id,
                     child_id,
                     &child_path,
                     builder,
@@ -456,8 +460,8 @@ pub fn import_branch_archive<R: Read>(
         }
         None => {
             // Create a branch with a fresh empty root directory
-            let root_id = core.create_directory_node()?;
             let branch_id = BranchId::new();
+            let root_id = core.create_directory_node(branch_id)?;
             let branch = Branch {
                 id: branch_id,
                 root_id,

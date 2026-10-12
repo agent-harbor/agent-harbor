@@ -55,7 +55,15 @@ fn test_create_with_non_utf8_name_and_readdir_bytes() {
     // Percent-encoding path for internal create pathless API is handled via create_child_by_id; here we simulate
     let (parent_id, _) = core.resolve_path_public(&pid, "/raw".as_ref()).unwrap();
     let name_bytes = vec![0x66, 0x6F, 0x80, 0x6F]; // "fo\x80o" invalid UTF-8
-    let node_id = core.create_child_by_id(parent_id, &name_bytes, 0, 0o644).unwrap();
+    let node_id = core
+        .create_child_by_id(
+            core.branch_for_process(&pid),
+            parent_id,
+            &name_bytes,
+            0,
+            0o644,
+        )
+        .unwrap();
     assert!(node_id > 0);
 
     // readdir_plus_raw returns the original bytes
@@ -2488,7 +2496,7 @@ fn test_drop_branch_with_hook_removes_exclusive_interpose_backstore_entries() {
 
     let mut evicted_count = 0usize;
     core.drop_branch_with_hook(branch_id, |nid| {
-        if let Some(fd) = core.take_passthrough_fd(nid) {
+        if let Some(fd) = core.take_passthrough_fd(branch_id, nid) {
             evicted_count += 1;
             drop(fd);
         }
@@ -3047,7 +3055,7 @@ fn test_passthrough_fd_caching_answers_stat() {
     // restore so we can both verify presence and continue using
     // the fd in subsequent assertions.
     let cached = core
-        .take_passthrough_fd(node_id)
+        .take_passthrough_fd(core.branch_for_process(&pid), node_id)
         .expect("fd_open create branch must populate passthrough_fd on the node");
     let st_before = cached.fstat().expect("daemon-side fstat must succeed");
     assert_eq!(
@@ -3085,7 +3093,7 @@ fn test_passthrough_fd_caching_answers_stat() {
     {
         let mut nodes = core.nodes().lock().unwrap();
         nodes
-            .get_mut(&crate::vfs::NodeId(node_id))
+            .get_mut(core.branch_for_process(&pid), &crate::vfs::NodeId(node_id))
             .expect("node must still exist")
             .passthrough_fd = Some(cached);
     }
@@ -3253,7 +3261,9 @@ fn test_passthrough_fd_evicted_by_drop_branch_with_hook() {
     // close-session hook would see it.
     {
         let nodes = core.nodes().lock().unwrap();
-        let node = nodes.get(&crate::vfs::NodeId(node_id)).expect("created node must exist");
+        let node = nodes
+            .get(branch_id, &crate::vfs::NodeId(node_id))
+            .expect("created node must exist");
         assert!(
             node.passthrough_fd.is_some(),
             "fd_open create branch should have populated passthrough_fd"
@@ -3267,7 +3277,7 @@ fn test_passthrough_fd_evicted_by_drop_branch_with_hook() {
     // daemon's wiring is intentional.
     let mut evicted_count = 0usize;
     core.drop_branch_with_hook(branch_id, |nid: u64| {
-        if let Some(fd) = core.take_passthrough_fd(nid) {
+        if let Some(fd) = core.take_passthrough_fd(branch_id, nid) {
             evicted_count += 1;
             drop(fd);
         }
@@ -3282,7 +3292,7 @@ fn test_passthrough_fd_evicted_by_drop_branch_with_hook() {
     // exclusive nodes are removed) AND a fresh take should return
     // None (defensive — if the node somehow survived, the fd
     // should still have been taken).
-    let leftover = core.take_passthrough_fd(node_id);
+    let leftover = core.take_passthrough_fd(branch_id, node_id);
     assert!(
         leftover.is_none(),
         "after close-session eviction, take_passthrough_fd must return None"

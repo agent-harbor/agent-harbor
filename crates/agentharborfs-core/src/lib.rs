@@ -25,6 +25,7 @@ pub mod bump_allocator;
 pub(crate) mod casefold;
 pub mod copy_up_stats;
 pub mod device_allocator;
+pub(crate) mod node_tables;
 pub mod overlay;
 pub mod path_classify;
 pub mod reflink;
