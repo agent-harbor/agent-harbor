@@ -244,6 +244,8 @@ pub struct CatalogEntryRef {
     pub org_id: String,
     pub team_id: Option<String>,
     pub name: String,
+    /// How far the workspace's enrollment has come on this database.
+    pub enrollment: crate::EnrollmentState,
 }
 
 /// The configuration scopes a session resolves: its organization, team and
@@ -342,8 +344,8 @@ impl WorkspaceReferences {
     /// Every catalog row, of every organization.
     pub async fn catalog(conn: &mut sqlx::AnyConnection) -> crate::Result<Vec<CatalogEntryRef>> {
         let rows = sqlx::query(
-            "SELECT id, uid, CAST(org_id AS TEXT) AS org_id, team_id, name FROM workspaces \
-             ORDER BY id",
+            "SELECT id, uid, CAST(org_id AS TEXT) AS org_id, team_id, name, enrollment_state \
+             FROM workspaces ORDER BY id",
         )
         .fetch_all(&mut *conn)
         .await?;
@@ -355,6 +357,9 @@ impl WorkspaceReferences {
                     org_id: row.try_get("org_id")?,
                     team_id: row.try_get("team_id")?,
                     name: row.try_get("name")?,
+                    enrollment: crate::EnrollmentState::parse(
+                        &row.try_get::<String, _>("enrollment_state")?,
+                    )?,
                 })
             })
             .collect()

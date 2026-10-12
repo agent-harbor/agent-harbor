@@ -3024,7 +3024,7 @@ impl fuser::Filesystem for AgentHarborFsFuse {
 
         let mut is_fifo = false;
         if let Some(node_id_u64) = self.node_id_from_inode(ino) {
-            let branch = Self::resolve_branch_context(&path)
+            let branch = Self::resolve_branch_context(path)
                 .map(|(branch, _)| branch)
                 .unwrap_or(BranchId::DEFAULT);
             is_fifo = matches!(

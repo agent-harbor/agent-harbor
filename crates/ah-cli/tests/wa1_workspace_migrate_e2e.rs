@@ -35,6 +35,9 @@ use serde_json::Value;
 
 const ORG: &str = "00000000-0000-0000-0000-000000000000";
 
+/// An identity no workspace of this machine's catalog has.
+const FOREIGN_UID: &str = "ws_01J9Z3K7Q8M2N4P6R8S0T2V4W9";
+
 /// An isolated user environment for the `ah` binary.
 struct IsolatedUser {
     home: PathBuf,
@@ -178,9 +181,10 @@ fn entry<'a>(report: &'a Value, site: &str, row: &str) -> &'a Value {
 
 /// Real local database seeded with path-keyed tasks and sessions,
 /// integer-keyed sessions and string references (including an unresolvable
-/// path and an ambiguous name). The dry run reports every mapping and conflict
-/// and writes nothing; the real run preserves every task and session row and
-/// records exactly the mappings the dry run reported.
+/// path, an ambiguous name, and a path whose checkout declares an identity
+/// this machine's catalog does not hold). The dry run reports every mapping
+/// and conflict and writes nothing; the real run preserves every task and
+/// session row and records exactly the mappings the dry run reported.
 ///
 /// Vacuity guard: the seed counts of every family (path, integer, name, and the
 /// legacy configuration key) are asserted non-zero, and the dry run is asserted
@@ -195,6 +199,14 @@ async fn e2e_wa1_migration_reconciles_reference_families() {
     let enrolled = WorkspaceFixture::builder().build().expect("enrolled fixture");
     let other = WorkspaceFixture::builder().build().expect("other enrolled fixture");
     let unenrolled = WorkspaceFixture::builder().build().expect("unenrolled fixture");
+    // A checkout whose `.ah-workspace` declares an identity this machine's
+    // catalog does not hold (a copy enrolled elsewhere, or a hand-written id).
+    let foreign = WorkspaceFixture::builder().build().expect("foreign fixture");
+    std::fs::write(
+        foreign.root.join(".ah-workspace"),
+        format!("id = \"{FOREIGN_UID}\"\n"),
+    )
+    .expect("declare an identity the catalog does not hold");
     let user = IsolatedUser::new(&enrolled.base);
     user.ah_ok(
         &enrolled.root,
@@ -232,6 +244,7 @@ async fn e2e_wa1_migration_reconciles_reference_families() {
         format!("INSERT INTO tasks (id, prompt, workspace_path) VALUES ('t-mapped', 'p', '{}')", p(&enrolled.root)),
         format!("INSERT INTO tasks (id, prompt, workspace_path) VALUES ('t-gone', 'p', '{}')", p(&gone)),
         format!("INSERT INTO tasks (id, prompt, workspace_path) VALUES ('t-unenrolled', 'p', '{}')", p(&unenrolled.root)),
+        format!("INSERT INTO tasks (id, prompt, workspace_path) VALUES ('t-foreign', 'p', '{}')", p(&foreign.root)),
         // Paths and integers: sessions.
         format!("INSERT INTO sessions (id, status, started_at, workspace_path, workspace_id) VALUES ('s-agree', 'completed', 'now', '{}', {alpha_id})", p(&enrolled.root)),
         format!("INSERT INTO sessions (id, status, started_at, workspace_id) VALUES ('s-integer', 'completed', 'now', {other_id})"),
@@ -342,6 +355,7 @@ async fn e2e_wa1_migration_reconciles_reference_families() {
         ("tasks", "t-mapped"),
         ("tasks", "t-gone"),
         ("tasks", "t-unenrolled"),
+        ("tasks", "t-foreign"),
         ("sessions", "s-agree"),
         ("sessions", "s-integer"),
         ("sessions", "s-conflict"),
@@ -417,6 +431,26 @@ async fn e2e_wa1_migration_reconciles_reference_families() {
         outcome(&dry, "tasks.workspace_path", "t-unenrolled"),
         "unresolved"
     );
+    // A path whose checkout declares an identity the catalog does not hold is
+    // reported, not mapped to that identity (negative control: `t-mapped`,
+    // whose identity the catalog holds, maps above).
+    assert_eq!(
+        identity(&foreign.root),
+        FOREIGN_UID,
+        "vacuity: the checkout declares it"
+    );
+    assert_eq!(
+        outcome(&dry, "tasks.workspace_path", "t-foreign"),
+        "unresolved"
+    );
+    assert!(
+        entry(&dry, "tasks.workspace_path", "t-foreign")["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("does not hold"),
+        "the report says why: {:#}",
+        entry(&dry, "tasks.workspace_path", "t-foreign")
+    );
     assert_eq!(outcome(&dry, "sessions.workspace_path", "s-agree"), mapped);
     assert_eq!(outcome(&dry, "sessions.workspace_id", "s-agree"), mapped);
     assert_eq!(
@@ -491,7 +525,7 @@ async fn e2e_wa1_migration_reconciles_reference_families() {
     );
     assert_eq!(
         (task_count, session_count),
-        (3, 4),
+        (4, 4),
         "every task and session row remains"
     );
     // …and records exactly the reported mappings, and nothing for the rest.
@@ -502,6 +536,7 @@ async fn e2e_wa1_migration_reconciles_reference_families() {
             ("tasks", "t-mapped", some(&uid)),
             ("tasks", "t-gone", None),
             ("tasks", "t-unenrolled", None),
+            ("tasks", "t-foreign", None),
             ("sessions", "s-agree", some(&uid)),
             ("sessions", "s-integer", some(&other_uid)),
             ("sessions", "s-conflict", None),

@@ -23,7 +23,7 @@
 
 use crate::types::{BranchId, SnapshotId};
 use crate::vfs::{Node, NodeId, NodeKind};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// The table of one branch or one snapshot.
@@ -52,9 +52,67 @@ impl From<SnapshotId> for Scope {
 #[derive(Default)]
 pub(crate) struct NodeTables {
     tables: HashMap<Scope, NodeMap>,
+    /// Objects changed in each branch since the store last committed it
+    /// (`AgentHarborFS-Persistence.md` § Transactions). Only kept for a
+    /// persistent core.
+    dirty: Option<HashMap<BranchId, HashSet<NodeId>>>,
 }
 
+/// One branch object to write to the store: its new version, or `None`
+/// where the branch removed it.
+pub(crate) type DirtyObject = (BranchId, NodeId, Option<Node>);
+
 impl NodeTables {
+    /// Start recording which branch objects change, for a persistent core.
+    pub(crate) fn track_changes(&mut self) {
+        self.dirty.get_or_insert_with(HashMap::new);
+    }
+
+    fn mark(&mut self, scope: Scope, id: NodeId) {
+        if let (Some(dirty), Scope::Branch(branch)) = (self.dirty.as_mut(), scope) {
+            dirty.entry(branch).or_default().insert(id);
+        }
+    }
+
+    /// Record that `id` changed in `branch` (a commit that failed gives its
+    /// changes back this way).
+    pub(crate) fn mark_changed(&mut self, branch: BranchId, id: NodeId) {
+        self.mark(Scope::Branch(branch), id);
+    }
+
+    /// Whether any branch has changes the store has not committed.
+    pub(crate) fn has_changes(&self) -> bool {
+        self.dirty.as_ref().is_some_and(|d| d.values().any(|ids| !ids.is_empty()))
+    }
+
+    /// Take the uncommitted changes of `branch` (or of every branch), with
+    /// the current version of each changed object. Called under the same
+    /// lock that guards every change, so what it returns is one consistent
+    /// state.
+    pub(crate) fn drain_changes(&mut self, branch: Option<BranchId>) -> Vec<DirtyObject> {
+        let Some(dirty) = self.dirty.as_mut() else {
+            return Vec::new();
+        };
+        let taken: Vec<(BranchId, HashSet<NodeId>)> = match branch {
+            Some(b) => dirty.remove(&b).map(|ids| vec![(b, ids)]).unwrap_or_default(),
+            None => dirty.drain().collect(),
+        };
+        let mut out = Vec::new();
+        for (branch, ids) in taken {
+            let table = self.tables.get(&Scope::Branch(branch));
+            for id in ids {
+                let node = table.and_then(|t| t.get(&id)).map(|n| (**n).clone());
+                out.push((branch, id, node));
+            }
+        }
+        out
+    }
+
+    /// Install a table loaded from the store.
+    pub(crate) fn install_table(&mut self, scope: impl Into<Scope>, table: NodeMap) {
+        self.tables.insert(scope.into(), table);
+    }
+
     /// The table of `scope`, if it exists.
     pub(crate) fn table(&self, scope: impl Into<Scope>) -> Option<&NodeMap> {
         self.tables.get(&scope.into())
@@ -72,7 +130,11 @@ impl NodeTables {
 
     /// Drop `scope`'s table. Versions no other table holds are freed.
     pub(crate) fn drop_table(&mut self, scope: impl Into<Scope>) -> Option<NodeMap> {
-        self.tables.remove(&scope.into())
+        let scope = scope.into();
+        if let (Some(dirty), Scope::Branch(branch)) = (self.dirty.as_mut(), scope) {
+            dirty.remove(&branch);
+        }
+        self.tables.remove(&scope)
     }
 
     /// The version of object `id` in `scope`.
@@ -91,6 +153,8 @@ impl NodeTables {
             debug_assert!(false, "snapshot tables are immutable");
             return None;
         }
+        self.tables.get(&scope)?.get(id)?;
+        self.mark(scope, *id);
         let slot = self.tables.get_mut(&scope)?.get_mut(id)?;
         if Arc::get_mut(slot).is_none() {
             let mut private = (**slot).clone();
@@ -107,6 +171,7 @@ impl NodeTables {
             !matches!(scope, Scope::Snapshot(_)),
             "snapshot tables are immutable"
         );
+        self.mark(scope, id);
         self.tables.entry(scope).or_default().insert(id, Arc::new(node));
     }
 
@@ -118,6 +183,7 @@ impl NodeTables {
             "snapshot tables are immutable"
         );
         let removed = self.tables.get_mut(&scope)?.remove(id)?;
+        self.mark(scope, *id);
         Some(Arc::try_unwrap(removed).unwrap_or_else(|shared| (*shared).clone()))
     }
 }

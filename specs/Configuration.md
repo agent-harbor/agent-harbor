@@ -404,6 +404,14 @@ database layer's document is the disjoint union of its fragments; provenance
 records which **fragment** (not just which layer) introduced each key, so
 `ah config <key> --explain` can name the owning subsystem.
 
+The client reads a `remote-server` deployment's DB workspace layer at the start of
+every command, so a server that cannot be reached is not asked again for a minute,
+and meanwhile the layer is the client's cached copy of that server's last answer
+(for at most 24 hours after the server confirmed it, and only while the
+workspace's enrollment on that machine is in force), reported as stale with the
+time it was confirmed
+([Workspaces → An unreachable server](Workspaces.md#where-enrollment-state-lives)).
+
 #### Conflict warnings (database repo vs in-tree repo)
 
 Because the database repo layer sits directly above the in-tree repo scope, the

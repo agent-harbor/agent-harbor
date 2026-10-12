@@ -13,8 +13,11 @@
 //! 2. **Paths** (`tasks.workspace_path`, `sessions.workspace_path`,
 //!    `channels.workspace_path`, a scheduled task payload's `workspace_path`)
 //!    map to the identity of the workspace detected at the path, when the path
-//!    still exists and the workspace there is enrolled. Anything else keeps its
-//!    path and is reported, never guessed.
+//!    still exists and the workspace there is enrolled: the identity its
+//!    `.ah-workspace` declares must be in this machine's catalog, in the
+//!    reference's organization, with its enrollment in force (provisional or
+//!    enrolled), because a checkout can declare any identity. Anything else
+//!    keeps its path and is reported, never guessed.
 //! 3. **Free-form strings** (chat project/room bindings, chat RBAC mappings,
 //!    delegated agents) map by an exact `ws_` identity of the catalog, or by an
 //!    exact name match within the owning team. A row that records no team may
@@ -285,9 +288,30 @@ fn resolve(
 ) -> Outcome {
     let in_org = || catalog.iter().filter(|entry| entry.org_id == reference.org_id);
     match reference.site.family() {
+        // The identity comes from `.ah-workspace` inside the checkout, which
+        // anyone who can write the checkout can set to any `ws_` value. It
+        // counts only when this machine's catalog holds that identity, in the
+        // reference's organization, with its enrollment in force (provisional
+        // or enrolled): otherwise the path is reported, never mapped to an
+        // identity nothing here vouches for.
         ah_local_db::ReferenceFamily::Path => match resolve_path(&reference.value) {
-            Ok(workspace_id) => Outcome::Mapped { workspace_id },
             Err(reason) => Outcome::Unresolved { reason },
+            Ok(workspace_id) => match in_org().find(|entry| entry.uid == workspace_id) {
+                Some(entry) if entry.enrollment.is_active() => Outcome::Mapped { workspace_id },
+                Some(entry) => Outcome::Unresolved {
+                    reason: format!(
+                        "the workspace at the path declares {workspace_id}, whose enrollment \
+                         on this machine is {:?}, not in force",
+                        entry.enrollment.as_str()
+                    ),
+                },
+                None => Outcome::Unresolved {
+                    reason: format!(
+                        "the workspace at the path declares {workspace_id}, which this \
+                         machine's catalog does not hold"
+                    ),
+                },
+            },
         },
         ah_local_db::ReferenceFamily::Integer => {
             let id = reference.value.parse::<i64>().ok();
@@ -582,6 +606,7 @@ mod tests {
             org_id: ORG.to_string(),
             team_id: team.map(str::to_string),
             name: name.to_string(),
+            enrollment: ah_local_db::EnrollmentState::Enrolled,
         }
     }
 
@@ -730,5 +755,68 @@ mod tests {
         assert!(matches!(outcomes[4], KeyOutcome::Unresolved { .. }));
         assert_eq!(writes.keys.len(), 1);
         assert_eq!(writes.keys[0].0.name, "extras");
+    }
+
+    /// A path maps only to an identity this machine's catalog holds with its
+    /// enrollment in force: the checkout's `.ah-workspace` can declare any
+    /// identity. Negative control: the same resolver's identity that the
+    /// catalog holds, enrolled or provisional, maps.
+    #[test]
+    fn a_path_maps_only_to_an_identity_the_catalog_holds_in_force() {
+        let mut provisional = workspace(2, "ws_P", None, "provisional");
+        provisional.enrollment = ah_local_db::EnrollmentState::Provisional;
+        let mut unenrolled = workspace(3, "ws_U", None, "unenrolled");
+        unenrolled.enrollment = ah_local_db::EnrollmentState::Unenrolled;
+        let mut elsewhere = workspace(4, "ws_O", None, "other-org");
+        elsewhere.org_id = "another-org".to_string();
+        let catalog = [
+            workspace(1, "ws_A", None, "alpha"),
+            provisional,
+            unenrolled,
+            elsewhere,
+        ];
+        let declared = |value: &str| -> std::result::Result<String, String> {
+            Ok(value.trim_start_matches("/ws/").to_string())
+        };
+        let references = [
+            reference(ReferenceSite::TaskPath, "enrolled", "/ws/ws_A"),
+            reference(ReferenceSite::TaskPath, "provisional", "/ws/ws_P"),
+            reference(ReferenceSite::TaskPath, "unknown", "/ws/ws_Z"),
+            reference(ReferenceSite::TaskPath, "unenrolled", "/ws/ws_U"),
+            reference(ReferenceSite::TaskPath, "other-org", "/ws/ws_O"),
+        ];
+        let (entries, _, writes) = plan(&references, &catalog, &[], &declared);
+        let outcome = |row: &str| outcome_of(&entries, "tasks.workspace_path", row).clone();
+        assert_eq!(
+            outcome("enrolled"),
+            Outcome::Mapped {
+                workspace_id: "ws_A".to_string()
+            }
+        );
+        assert_eq!(
+            outcome("provisional"),
+            Outcome::Mapped {
+                workspace_id: "ws_P".to_string()
+            }
+        );
+        for row in ["unknown", "unenrolled", "other-org"] {
+            assert!(
+                matches!(outcome(row), Outcome::Unresolved { .. }),
+                "{row}: {:?}",
+                outcome(row)
+            );
+        }
+        match outcome("unknown") {
+            Outcome::Unresolved { reason } => {
+                assert!(reason.contains("does not hold"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut rows: Vec<String> = writes.rows.iter().map(|(_, row, _)| row.clone()).collect();
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec!["enrolled".to_string(), "provisional".to_string()]
+        );
     }
 }

@@ -30,6 +30,7 @@ use test_log::TestLog;
 
 const CATALOG_VERSION: i64 = 20261011000001;
 const REFERENCES_VERSION: i64 = 20261012000001;
+const CONFIG_KEYS_VERSION: i64 = 20261012000003;
 
 /// The embedded migration set up to, and excluding, `version`.
 fn migrations_before(version: i64) -> Migrator {
@@ -298,4 +299,169 @@ async fn test_workspace_id_high_water_mark_survives_the_catalog_rebuild() {
          (got {repaired})"
     );
     connection.close().await.expect("close");
+}
+
+const TENANT_ZERO: &str = "00000000-0000-0000-0000-000000000000";
+const OTHER_ORG: &str = "11111111-1111-1111-1111-111111111111";
+
+/// The identity of workspace `id`.
+async fn workspace_uid(connection: &mut SqliteConnection, id: i64) -> String {
+    sqlx::query_scalar("SELECT uid FROM workspaces WHERE id = ?")
+        .bind(id)
+        .fetch_one(connection)
+        .await
+        .expect("workspace identity")
+}
+
+/// Every row of the DB workspace configuration tables, every column, for an
+/// exact before/after comparison.
+async fn configuration_rows(connection: &mut SqliteConnection) -> Vec<String> {
+    let mut rows: Vec<String> = sqlx::query_scalar(
+        "SELECT 'fragment|' || org_id || '|' || scope || '|' || scope_key || '|' \
+                || fragment_name || '|' || document || '|' || enforced || '|' \
+                || version || '|' || COALESCE(updated_by, '') || '|' || updated_at \
+         FROM config_fragments ORDER BY rowid",
+    )
+    .fetch_all(&mut *connection)
+    .await
+    .expect("read config_fragments");
+    let files: Vec<String> = sqlx::query_scalar(
+        "SELECT 'file|' || org_id || '|' || scope || '|' || scope_key || '|' || name || '|' \
+                || content || '|' || content_type || '|' || version || '|' \
+                || COALESCE(updated_by, '') || '|' || updated_at \
+         FROM config_files ORDER BY rowid",
+    )
+    .fetch_all(&mut *connection)
+    .await
+    .expect("read config_files");
+    rows.extend(files);
+    rows
+}
+
+/// Migration `20261012000003_workspace_config_keys` on a populated SQLite
+/// database: every legacy integer key of the DB workspace scope that is
+/// exactly the id of a workspace of its organization moves to that
+/// workspace's identity, and nothing else changes.
+///
+/// Left exactly as they were: a key whose workspace already has an entry of
+/// that name under its identity (no merge, no overwrite), another
+/// organization's workspace id, an id no workspace has, a non-canonical
+/// spelling of a real id, and a team-scope key that happens to be numeric.
+///
+/// Vacuity guard: before the upgrade the database holds an entry under each of
+/// those shapes and no moved entry exists under any identity; the
+/// before/after comparison covers every column of every row, so a moved row
+/// is shown to keep its document, pins, version and audit columns.
+#[tokio::test]
+async fn test_workspace_config_keys_migration_rekeys_a_populated_database() {
+    let mut log = TestLog::new("workspace-config-keys-sqlite");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("daemon.sqlite");
+
+    let mut connection = connect(&path).await;
+    run_sqlite_migrations(&mut connection, &migrations_before(CONFIG_KEYS_VERSION))
+        .await
+        .expect("apply the migrations before the config-key move");
+    for statement in [
+        format!("INSERT INTO workspaces (id, name, org_id) VALUES (11, 'alpha', '{TENANT_ZERO}')"),
+        format!("INSERT INTO workspaces (id, name, org_id) VALUES (12, 'beta', '{TENANT_ZERO}')"),
+        format!("INSERT INTO workspaces (id, name, org_id) VALUES (13, 'gamma', '{OTHER_ORG}')"),
+    ] {
+        sqlx::query(&statement).execute(&mut connection).await.expect("seed workspaces");
+    }
+    let alpha = workspace_uid(&mut connection, 11).await;
+    let beta = workspace_uid(&mut connection, 12).await;
+    let fragment = |org: &str, scope: &str, key: &str, name: &str, document: &str| {
+        format!(
+            "INSERT INTO config_fragments (org_id, scope, scope_key, fragment_name, document, \
+             enforced, version, updated_by, updated_at) VALUES ('{org}', '{scope}', '{key}', \
+             '{name}', '{document}', '[\"pinned.key\"]', 4, 'admin@example.test', \
+             '2026-01-02T03:04:05Z')"
+        )
+    };
+    let file = |org: &str, key: &str, name: &str, content: &str| {
+        format!(
+            "INSERT INTO config_files (org_id, scope, scope_key, name, content, version, \
+             updated_by, updated_at) VALUES ('{org}', 'workspace', '{key}', '{name}', \
+             '{content}', 2, 'admin@example.test', '2026-01-02T03:04:05Z')"
+        )
+    };
+    for statement in [
+        // Moves to alpha's identity.
+        fragment(TENANT_ZERO, "workspace", "11", "extras", r#"{"a":1}"#),
+        // Beta already has `extras` under its identity: left, a conflict.
+        fragment(TENANT_ZERO, "workspace", "12", "extras", r#"{"legacy":1}"#),
+        fragment(
+            TENANT_ZERO,
+            "workspace",
+            &beta,
+            "extras",
+            r#"{"current":1}"#,
+        ),
+        // Beta's other fragment moves.
+        fragment(TENANT_ZERO, "workspace", "12", "other", r#"{"b":1}"#),
+        // Gamma belongs to another organization: left.
+        fragment(TENANT_ZERO, "workspace", "13", "extras", r#"{"c":1}"#),
+        // No workspace has id 999: left.
+        fragment(TENANT_ZERO, "workspace", "999", "extras", r#"{"d":1}"#),
+        // Not the canonical spelling of 11: left.
+        fragment(TENANT_ZERO, "workspace", "011", "spelled", r#"{"e":1}"#),
+        // A numeric key of another scope: left.
+        fragment(TENANT_ZERO, "team", "11", "extras", r#"{"f":1}"#),
+        // Virtual files follow the same rule.
+        file(TENANT_ZERO, "11", "prompts/review.md", "moves"),
+        file(TENANT_ZERO, "12", "prompts/review.md", "legacy"),
+        file(TENANT_ZERO, &beta, "prompts/review.md", "current"),
+    ] {
+        sqlx::query(&statement)
+            .execute(&mut connection)
+            .await
+            .expect("seed configuration");
+    }
+    let before = configuration_rows(&mut connection).await;
+    log.record(format!("before:\n{}", before.join("\n")));
+    let under_alpha: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM config_fragments WHERE scope_key = ?")
+            .bind(&alpha)
+            .fetch_one(&mut connection)
+            .await
+            .expect("count alpha's entries");
+    assert_eq!(before.len(), 11, "vacuity: every shape is seeded");
+    assert_eq!(
+        under_alpha, 0,
+        "vacuity: nothing is keyed by alpha's identity yet"
+    );
+    connection.close().await.expect("close");
+
+    let mut connection = connect(&path).await;
+    run_sqlite_migrations(&mut connection, &SQLITE_MIGRATOR)
+        .await
+        .expect("apply the config-key move");
+    let after = configuration_rows(&mut connection).await;
+    log.record(format!("after:\n{}", after.join("\n")));
+    connection.close().await.expect("close");
+
+    // Exactly the movable keys changed, and only their scope_key.
+    let expected: Vec<String> = before
+        .iter()
+        .map(|row| {
+            let fields: Vec<&str> = row.split('|').collect();
+            let rekey = match (fields[0], fields[2], fields[3], fields[4]) {
+                ("fragment", "workspace", "11", "extras") => Some(&alpha),
+                ("fragment", "workspace", "12", "other") => Some(&beta),
+                ("file", "workspace", "11", "prompts/review.md") => Some(&alpha),
+                _ => None,
+            };
+            match rekey {
+                Some(uid) => {
+                    let mut fields: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
+                    fields[3] = uid.clone();
+                    fields.join("|")
+                }
+                None => row.clone(),
+            }
+        })
+        .collect();
+    assert_ne!(expected, before, "vacuity: some key is expected to move");
+    assert_eq!(after, expected);
 }

@@ -28,6 +28,8 @@ pub mod device_allocator;
 pub(crate) mod node_tables;
 pub mod overlay;
 pub mod path_classify;
+pub(crate) mod persist;
+pub(crate) mod persistence;
 pub mod reflink;
 pub mod session_backstore;
 pub mod storage;

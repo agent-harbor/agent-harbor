@@ -6,6 +6,8 @@ use crate::config::{BackstoreMode, CopyUpMode, InterposeConfig, OverlayConfig};
 
 mod object_tables;
 #[cfg(unix)]
+mod persistence;
+#[cfg(unix)]
 mod unix;
 
 mod case_sensitivity;

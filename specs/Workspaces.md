@@ -190,6 +190,32 @@ DB workspace layer to learn it, then again with the layer. A layer that cannot b
 read is reported and contributes nothing. The record lives outside the checkout,
 so a repository cannot enroll itself by committing a file.
 
+**An unreachable server.** The layer is read at the start of every command, so a
+server that drops packets, or accepts the connection and never answers, must not
+stall every command. Connecting is bounded to one second and the whole read to
+three. When the server cannot be reached (no connection, no answer in time, or a
+5xx), this machine records that and does not ask that server for that workspace
+again for 60 seconds; a burst of commands pays the wait once. Meanwhile, and on the
+failed read itself, the layer is this machine's cached copy of the last answer that
+server gave for the workspace, merged and reported as **stale**: `ah config
+--explain` and `ah workspace show` name the server, say `STALE` and give when that
+answer was confirmed, and a warning names the failure. With no cached answer,
+nothing is merged, as before. The cached answer stands in for an outage, not for
+the server: it is used only while this machine's enrollment record of the
+workspace is in force (a workspace this machine has since seen unenrolled or
+deleted gets nothing from it), and only within 24 hours of the server last
+confirming it, after which nothing is merged until the server answers again, so
+a machine cut off from the server, by accident or by someone blocking it, does not
+keep merging values the server may have withdrawn. A stale answer never changes
+the enrollment record (it already holds what the server last said), so the
+workspace file's trust stays what it was. The cache, kept beside the local
+database (a directory private to the user) and keyed by server and identity,
+holds only answers of servers the invoking user named; a server named only by
+the checkout is neither asked nor served from it. An answer refusing the
+caller (401, 403, other 4xx) is not an outage and falls back to nothing; an answer
+that the server has no such workspace for the caller's team drops the cached
+copy.
+
 ### Workspace reproduction on executors
 
 ☐ Planned: preparation is the project-materializer protocol of
@@ -380,14 +406,19 @@ ah workspace delete --clean
 Reconciles the workspace references stored in this machine's database with
 workspace identities, following
 [Workspace Repositories → Identity → Migration](Workspace-Repositories.md#identity):
-paths map to the identity of the enrolled workspace detected there, the
-integer `sessions.workspace_id` maps through the catalog, free-form names map by
-an exact identity or name within the owning team, and the DB workspace
+paths map to the identity of the enrolled workspace detected there (only when
+this machine's catalog holds that identity with its enrollment in force: a
+checkout's `.ah-workspace` can declare any identity), the integer
+`sessions.workspace_id` maps through the catalog, free-form names map by an exact
+identity or name within the owning team, and the DB workspace
 configuration keys that are integer ids move to the identity. Unresolvable,
 ambiguous and conflicting references are reported, never guessed, and no
 workspace is created. `--dry-run` prints the full mapping and conflict report
 and writes nothing; `--format json` prints it as JSON. Tasks and sessions keep
-their rows: only their `workspace_uid` is filled.
+their rows: only their `workspace_uid` is filled. Integer configuration keys
+are also moved by the schema migration `20261012000003_workspace_config_keys` on
+every database, hosted included, so on an upgraded machine the command finds only
+the keys that migration had to leave, and reports why.
 
 ```bash
 ah workspace migrate --dry-run

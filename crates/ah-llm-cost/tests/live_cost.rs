@@ -157,6 +157,9 @@ async fn send(client: &reqwest::Client, provider: &Provider) -> Value {
 }
 
 #[tokio::test]
+// An opt-in live test: stderr is how it reports the skip and each provider's
+// billed usage to the person running it.
+#[allow(clippy::disallowed_methods)]
 async fn live_cost_predicted_hit_billed_as_hit() {
     if std::env::var("AH_LIVE_COST").ok().as_deref() != Some("1") {
         eprintln!("live_cost_predicted_hit_billed_as_hit: skipped (set AH_LIVE_COST=1)");
