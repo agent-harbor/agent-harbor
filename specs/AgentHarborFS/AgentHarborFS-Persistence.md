@@ -81,7 +81,7 @@ state:
 ├── meta.sqlite       metadata (SQLite, WAL)
 ├── meta.sqlite-wal
 └── blobs/
-    └── <ab>/<blob-id>  file content, one immutable-once-shared blob per stream version
+    └── <ab>/<id>     file content, one immutable-once-shared blob per stream version
 ```
 
 - **Metadata** lives in SQLite (WAL journal, `synchronous=FULL`), opened
@@ -98,10 +98,11 @@ state:
   table with the store format version, the configuration fingerprint (see
   [Configuration](#configuration-the-store-is-opened-with)) and identifier
   high-water marks.
-- **Content** lives in `blobs/`, named by a random 128-bit identifier,
-  created with `create_new` and never truncated or renamed. Blob names never
-  collide with each other, across processes or restarts, and never share a
-  namespace with anything else in the store.
+- **Content** lives in `blobs/<ab>/<id>`, named by an unpredictable
+  64-bit identifier and created with `create_new` (a name that exists is
+  never opened; another is drawn), then never truncated or renamed. Blob
+  names never collide with each other, across processes or restarts, and
+  never share a namespace with anything else in the store.
 
 Runtime-only state is never persisted: open handles, locks, process
 bindings and identities, event subscriptions, caches, and cached
