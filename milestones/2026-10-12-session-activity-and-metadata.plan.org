@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Finish strict hook validation and committed-tree verification; record measured commits for coordinator review. Do not push.
+  :next_steps: Adversarial review and coordinator landing; add the four CLI integration cells to CI. Do not push from this branch.
   :last_updated: 2026-10-12
   :current_milestone: SAM1
   :END:
@@ -21,7 +21,7 @@
 * Milestones
 ** SAM1: Activity, metadata and ACP model selection
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on:
    :complexity: high
    :END:
@@ -152,7 +152,9 @@
     The restored full suite passed 43/43 in 45.613 seconds. Strict clippy passed for the workspace, all targets and all features
     (/tmp/ah-activity-clippy-strict-final.log). The complete hook pass also passed
     (/tmp/ah-activity-hooks-clean.log), including actual WebUI type checking
-    with NIX_BUILD_TOP removed. Final committed-tree verification remains pending. The ah-lib TypeScript
+    with NIX_BUILD_TOP removed. Committed-tree verification passed at
+    78c294bddb7ccc3e8813c20eb92de672db661a82: 43 Rust checks, 347 ah-lib tests,
+    and WebUI type checking. The commit itself passed every applicable hook. The ah-lib TypeScript
     suite passed all 347 tests in 30 files (just test-ah-lib).
 
     The development shell sets NIX_BUILD_TOP, causing the normal clippy hook
@@ -227,6 +229,32 @@ exec /tmp/ah-activity-ns just test-rust-package-focused ah-tui -p ah-agents -p a
     /tmp/ah-activity-ns env -u NIX_BUILD_TOP CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 prek run clippy --files crates/ah-agents/src/acp_session.rs > /tmp/ah-activity-clippy-strict-final.log 2>&1
     python3 scripts/hooks/run-node-tool.py markdownlint-cli2 --no-globs -- specs/Configuration.md specs/Session-Analytics.md ah-lib/agents/Implementation-Agent.md ah-lib/review-agents/*.md
     #+end_src
+
+**** Committed-tree verification
+    Measured revision: 78c294bddb7ccc3e8813c20eb92de672db661a82
+    (fix(session): publish activity and settle failed ACP turns).
+    The working tree was clean throughout this run. Each log begins with the
+    full SHA and exact subprocess command. The foreground runner assigned a
+    fresh temporary AH_HOME and removed NIX_BUILD_TOP from its subprocess
+    environment; it ran these commands inside the Nix development shell:
+    #+begin_src sh
+    /tmp/ah-activity-check > /tmp/ah-session-measured-78c294bddb7c-rust.log 2>&1
+    just test-ah-lib > /tmp/ah-session-measured-78c294bddb7c-ah-lib.log 2>&1
+    just webui-type-check > /tmp/ah-session-measured-78c294bddb7c-webui.log 2>&1
+    #+end_src
+    - Rust: 43 passed, 6868 outside the focused selection; runtime 44.650 seconds.
+      This includes all four direct_session_activity integration cells.
+    - ah-lib: 347 passed in 30 files; duration 28.85 seconds.
+    - WebUI type checking: exit 0.
+    - Full changed-file hooks: passed, including strict clippy, actual WebUI
+      type checking and milestone validation. The commit reran these gates.
+      Logs: /tmp/ah-activity-hooks-clean.log and /tmp/ah-session-code-commit.log.
+    - /tmp/ah-session-measure-summary.log records all three exit codes as 0.
+
+    Git had no configured author in this checkout. The commit command used
+    the identity on the branch's recent commits, scoped through git -c:
+    Zahary Karadjov <zahary@agent-harbor.com>. No global identity was changed.
+    No remote push was performed. This follow-up changes only the evidence plan.
 
 *** Outstanding Tasks
     The leading --config recorder re-exec failure is recorded in
