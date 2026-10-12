@@ -122,13 +122,39 @@ fn create_temp_git_repo() -> TempDir {
     dir
 }
 
+/// `git`, resolved once from the test process's `PATH`.
+///
+/// A spawn error from `Command::new("git").current_dir(dir)` does not say
+/// which of the two was missing: Rust reports a failed `chdir` in the child
+/// exactly like a missing program (`No such file or directory`). Resolving the
+/// program up front, and naming the directory in [`init_git_repo`], keeps the
+/// two apart — a host run once reported "git not found" for a directory the
+/// test had never created.
+fn git() -> Command {
+    static GIT: OnceLock<PathBuf> = OnceLock::new();
+    let program = GIT.get_or_init(|| {
+        which::which("git").unwrap_or_else(|error| {
+            panic!(
+                "`git` is not on the test process's PATH ({error}); PATH={:?}",
+                std::env::var_os("PATH")
+            )
+        })
+    });
+    Command::new(program)
+}
+
 fn init_git_repo(path: &Path) {
+    assert!(
+        path.is_dir(),
+        "init_git_repo: {} is not a directory (create it first)",
+        path.display()
+    );
     let run = |args: &[&str]| {
-        let out = Command::new("git")
+        let out = git()
             .args(args)
             .current_dir(path)
             .output()
-            .unwrap_or_else(|error| panic!("git {args:?}: {error}"));
+            .unwrap_or_else(|error| panic!("git {args:?} in {}: {error}", path.display()));
         assert!(
             out.status.success(),
             "git {args:?} failed: {}",
@@ -145,7 +171,7 @@ fn init_git_repo(path: &Path) {
 }
 
 fn git_worktree_count(repo: &Path) -> usize {
-    let out = Command::new("git")
+    let out = git()
         .args(["worktree", "list"])
         .current_dir(repo)
         .output()
@@ -1405,6 +1431,15 @@ fn create_zfs_branch(
     ))
 }
 
+/// `(st_dev, st_ino)` of a directory as this process sees it, in the form
+/// `stat -c %d:%i` prints, so a probe run inside a view can be compared with it.
+fn dir_identity(path: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let meta =
+        std::fs::metadata(path).unwrap_or_else(|error| panic!("stat {}: {error}", path.display()));
+    format!("{}:{}", meta.dev(), meta.ino())
+}
+
 /// **`ah claude --branch <zfs branch>` runs the agent at the original path,
 /// on the clone — and a nested `ah sandbox` stays on the clone.**
 ///
@@ -1414,10 +1449,18 @@ fn create_zfs_branch(
 /// was cold for every session. And a nested `ah sandbox` trusted
 /// `AH_BRANCH_PATH` — run outside the view, that is the live dataset.
 ///
-/// The fake agent records its `pwd`, the mount source of its working
-/// directory, and the mount source a nested `ah sandbox` sees. The test itself
-/// then runs `ah sandbox` *outside* the view with the branch's variables, the
-/// shape of a process the daemon starts on the host.
+/// Everything is decided **by effect**, never by mount names: the directory a
+/// command runs in is compared with the clone by `(st_dev, st_ino)` (a bind
+/// mount keeps both, and device numbers are not namespaced), and each command
+/// writes a marker that must land in the clone and not in the source. The
+/// first host run of this cell asserted `findmnt -T .` instead, and failed on a
+/// correct sandbox: `findmnt` picks the mountinfo row with the longest
+/// matching mount point, and `ah sandbox` self-binds its working directory
+/// (still the source) *before* the clone is bound over the dataset root, so a
+/// shadowed, unreachable row named the source dataset.
+///
+/// The test itself then runs `ah sandbox` *outside* the view with the branch's
+/// variables, the shape of a process the daemon starts on the host.
 ///
 /// @tag ah-cli
 /// @tag integration
@@ -1426,7 +1469,7 @@ fn create_zfs_branch(
 #[serial_test::file_serial(zfs_snapshot_lifecycle)]
 fn launcher_in_zfs_branch_runs_at_the_original_path_and_nested_sandbox_stays_in_the_clone()
 -> anyhow::Result<()> {
-    let Some((dataset, repo, _repo_guard)) = zfs_test_repository("launcher_zfs")? else {
+    let Some((_dataset, repo, _repo_guard)) = zfs_test_repository("launcher_zfs")? else {
         ci_skip_tracker::skip!(
             "no ZFS userland on this host (`zfs` is not on PATH), so the ZFS test dataset \
              cannot be provisioned. Runs with OpenZFS, the test dataset provisioned \
@@ -1436,6 +1479,12 @@ fn launcher_in_zfs_branch_runs_at_the_original_path_and_nested_sandbox_stays_in_
     let mut log = FailureLog::new(SUITE, "launcher-zfs-branch");
     init_git_repo(&repo);
     let (exec_path, guard) = create_zfs_branch(&repo, &unique_name("launcher-zfs"), &mut log)?;
+    let clone_id = dir_identity(&exec_path);
+    let source_id = dir_identity(&repo);
+    anyhow::ensure!(
+        clone_id != source_id,
+        "the clone and the source must be different directories ({clone_id})"
+    );
 
     // Outside the dataset, so the agent's report is the same file inside and
     // outside the view.
@@ -1444,10 +1493,11 @@ fn launcher_in_zfs_branch_runs_at_the_original_path_and_nested_sandbox_stays_in_
     let agent = fake_agent(
         bin.path(),
         &observed,
-        r#"echo "source=$(findmnt -n -o SOURCE -T . | tail -1)"
-echo "nested_sandbox=$("$AH" sandbox -- findmnt -n -o SOURCE -T . 2>&1 | tail -1)"
+        r#"echo "cwd_id=$(stat -c %d:%i .)"
+echo "nested_id=$("$AH" sandbox -- sh -c 'stat -c %d:%i . && echo nested > nested_sandbox_marker' 2>"$AH_NESTED_STDERR" | tail -1)"
 echo agent > launcher_zfs_marker"#,
     );
+    let nested_stderr = bin.path().join("nested-sandbox.stderr");
     let out = ah()
         .args([
             "claude",
@@ -1463,9 +1513,16 @@ echo agent > launcher_zfs_marker"#,
         .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
         .env("AH_CLAUDE_BINARY", &agent)
         .env("AH", ah_bin())
+        .env("AH_NESTED_STDERR", &nested_stderr)
         .env_remove("IN_AGENT_SHELL")
         .output()?;
     log.output("ah claude --branch zfs", &out);
+    log.note(&format!(
+        "clone {} = {clone_id}, source {} = {source_id}, nested sandbox stderr: {}",
+        exec_path.display(),
+        repo.display(),
+        std::fs::read_to_string(&nested_stderr).unwrap_or_default()
+    ));
     let seen = observations(&observed);
     anyhow::ensure!(
         out.status.success(),
@@ -1480,30 +1537,38 @@ echo agent > launcher_zfs_marker"#,
          {} ({seen:?})",
         exec_path.display()
     );
-    let source = seen.get("source").cloned().unwrap_or_default();
-    assert!(
-        source.starts_with(&dataset)
-            && !source.starts_with(&format!("{dataset}["))
-            && source != dataset,
-        "the agent's working directory is the clone dataset, not {dataset}: {source:?}"
+    assert_eq!(
+        seen.get("cwd_id"),
+        Some(&clone_id),
+        "the agent's working directory IS the clone (source is {source_id}) ({seen:?})"
     );
-    let nested = seen.get("nested_sandbox").cloned().unwrap_or_default();
-    assert!(
-        !nested.is_empty() && !nested.starts_with(&format!("{dataset}[")) && nested != dataset,
-        "a nested `ah sandbox` stays on the clone, never on {dataset}: {nested:?}"
+    assert_eq!(
+        seen.get("nested_id"),
+        Some(&clone_id),
+        "a nested `ah sandbox` runs in the clone (source is {source_id}) ({seen:?}); its stderr \
+         is in the failure log"
     );
-    assert!(
-        exec_path.join("launcher_zfs_marker").is_file(),
-        "the write lands in the clone"
-    );
-    assert!(
-        !repo.join("launcher_zfs_marker").exists(),
-        "ISOLATION: the write must not reach the source repository"
-    );
+    for marker in ["launcher_zfs_marker", "nested_sandbox_marker"] {
+        assert!(
+            exec_path.join(marker).is_file(),
+            "{marker}: the write lands in the clone {}",
+            exec_path.display()
+        );
+        assert!(
+            !repo.join(marker).exists(),
+            "ISOLATION: {marker} must not reach the source repository"
+        );
+    }
 
     // The daemon-started shape: the branch's variables, no view.
     let outside = ah()
-        .args(["sandbox", "--", "findmnt", "-n", "-o", "SOURCE", "-T", "."])
+        .args([
+            "sandbox",
+            "--",
+            "sh",
+            "-c",
+            "stat -c %d:%i . && echo outside > outside_sandbox_marker",
+        ])
         .current_dir(&repo)
         .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
         .env("AH_BRANCH_ID", &guard.id)
@@ -1513,13 +1578,22 @@ echo agent > launcher_zfs_marker"#,
     log.output("ah sandbox outside the view", &outside);
     let landed = stdout_of(&outside).lines().last().unwrap_or_default().trim().to_string();
     assert!(
-        outside.status.success()
-            && !landed.is_empty()
-            && landed != dataset
-            && !landed.starts_with(&format!("{dataset}[")),
-        "THE HOLE: `ah sandbox` with the branch's variables but outside its view must run in \
-         the branch, never on {dataset}; it ran on {landed:?}:\n{}",
+        outside.status.success(),
+        "`ah sandbox` with the branch's variables outside its view must run (in the branch):\n{}",
         stderr_of(&outside)
+    );
+    assert_eq!(
+        landed, clone_id,
+        "THE HOLE: `ah sandbox` with the branch's variables but outside its view must run in \
+         the clone ({clone_id}), never in the source ({source_id})"
+    );
+    assert!(
+        exec_path.join("outside_sandbox_marker").is_file(),
+        "THE HOLE: the write of a sandbox started outside the view lands in the clone"
+    );
+    assert!(
+        !repo.join("outside_sandbox_marker").exists(),
+        "THE HOLE: the write of a sandbox started outside the view must NOT reach the source"
     );
     drop(guard);
     Ok(())
@@ -1549,6 +1623,7 @@ fn sandbox_on_zfs_sees_a_git_dir_outside_the_launch_directory_in_the_snapshot() 
     };
     let mut log = FailureLog::new(SUITE, "sandbox-zfs-gitdir-outside");
     let member = workspace.join("member");
+    std::fs::create_dir_all(&member)?;
     init_git_repo(&member);
     std::fs::create_dir_all(workspace.join(".repo/projects"))?;
     std::fs::rename(
@@ -1557,8 +1632,7 @@ fn sandbox_on_zfs_sees_a_git_dir_outside_the_launch_directory_in_the_snapshot() 
     )?;
     std::os::unix::fs::symlink("../.repo/projects/member.git", member.join(".git"))?;
     std::fs::create_dir_all(workspace.join("sibling"))?;
-    let head_before =
-        Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&member).output()?;
+    let head_before = git().args(["rev-parse", "HEAD"]).current_dir(&member).output()?;
 
     let out = ah()
         .args([
@@ -1580,8 +1654,7 @@ fn sandbox_on_zfs_sees_a_git_dir_outside_the_launch_directory_in_the_snapshot() 
         "git and the sibling must both work inside the sandbox:\n{}",
         stderr_of(&out)
     );
-    let head_after =
-        Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&member).output()?;
+    let head_after = git().args(["rev-parse", "HEAD"]).current_dir(&member).output()?;
     assert_eq!(
         stdout_of(&head_before),
         stdout_of(&head_after),

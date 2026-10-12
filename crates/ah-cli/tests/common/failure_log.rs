@@ -35,6 +35,13 @@ impl FailureLog {
         .expect("write integration-test log");
         self.file.flush().expect("flush integration-test log");
     }
+
+    /// A free-form line: what a test measured that is not a process's output.
+    #[allow(dead_code)] // not every suite that includes this module uses it
+    pub fn note(&mut self, text: &str) {
+        writeln!(self.file, "[note] {text}\n").expect("write integration-test log");
+        self.file.flush().expect("flush integration-test log");
+    }
 }
 
 impl Drop for FailureLog {
