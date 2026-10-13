@@ -404,3 +404,94 @@ fn a_host_link_copied_up_keeps_the_host_links_times() {
         "and through its handle"
     );
 }
+
+/// The resolver the daemon uses leaves a file the open creates to the
+/// daemon's own open of the copy, which it hands to the program
+/// ([`crate::FsCore::fd_open_windows_resolve_target_for_open`],
+/// `WindowsOpenTarget::create_pending`): the name is the branch's at once,
+/// the copy does not exist until that open makes it, and the file is then
+/// reported as its copy. A directory, and an object that exists, are made or
+/// copied up by the resolver as before. Until 2026-10-10 the resolver made
+/// every new file and closed it, so the program wrote through a reopen,
+/// which ReFS lays out differently (agent-harbor-pm
+/// `issues/2026-10-10-a-file-the-session-creates-is-made-by-an-open-the-program-does-not-hold.md`).
+#[test]
+fn a_file_the_daemons_open_creates_is_left_to_that_open() {
+    let s = Session::new();
+    for (name, flags) in [
+        ("excl.txt", O_WRONLY | O_CREAT | O_EXCL),
+        ("openif.txt", O_WRONLY | O_CREAT),
+    ] {
+        let path = s.ws(name);
+        let target = s
+            .core
+            .fd_open_windows_resolve_target_for_open(4242, &path, flags, 0)
+            .expect("resolve a create");
+        assert_eq!(target.created, Some(true), "{name}: the open makes it");
+        assert!(target.create_pending, "{name}: left to the caller's open");
+        assert!(!target.path.exists(), "{name}: the copy is not made yet");
+        assert!(
+            listed(&s, s.ws.path()).contains_key(name),
+            "{name}: the name is the branch's at once"
+        );
+        // The daemon's open makes it.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target.path)
+            .expect("the caller's open makes the copy");
+        file.write_all(b"new!").expect("write");
+        drop(file);
+        assert_eq!(
+            s.core.interposed_object_metadata(&s.pid, &path),
+            Some(opened(&target.path)),
+            "{name}: reported as its copy"
+        );
+        // An open of the object it now is finds it.
+        let again = s
+            .core
+            .fd_open_windows_resolve_target_for_open(4242, &path, flags & !O_EXCL, 0)
+            .expect("resolve the existing file");
+        assert_eq!(
+            (again.created, again.create_pending),
+            (Some(false), false),
+            "{name}: an existing object is not created again"
+        );
+        assert!(!path.exists(), "{name}: the branch's, not the host's");
+    }
+    // An exclusive create of a name the branch has fails, as on the host.
+    assert!(
+        s.core
+            .fd_open_windows_resolve_target_for_open(
+                4242,
+                &s.ws("excl.txt"),
+                O_WRONLY | O_CREAT | O_EXCL,
+                0
+            )
+            .is_err()
+    );
+    // A directory is made by the resolver.
+    let dir = s.ws("newdir");
+    let target = s
+        .core
+        .fd_open_windows_resolve_target_for_open(
+            4242,
+            &dir,
+            crate::platform::O_DIRECTORY | O_CREAT | O_EXCL,
+            0,
+        )
+        .expect("resolve a directory create");
+    assert!(!target.create_pending, "a directory is made here");
+    assert!(target.path.is_dir(), "the directory's copy is made");
+    // A host file is copied up, not created.
+    let host = s.ws("tfile.txt");
+    let target = s
+        .core
+        .fd_open_windows_resolve_target_for_open(4242, &host, O_WRONLY | O_CREAT, 0)
+        .expect("resolve a host file");
+    assert_eq!(
+        (target.created, target.create_pending),
+        (Some(false), false)
+    );
+    assert!(target.path.is_file(), "the host file's copy is made");
+}

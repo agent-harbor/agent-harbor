@@ -784,6 +784,13 @@ pub struct WindowsOpenTarget {
     /// names (a passthrough or carve-out host object): whether the daemon's
     /// own open of `path` created it is then the answer.
     pub created: Option<bool>,
+    /// `path` names a FILE the open creates that does not exist yet: the
+    /// caller's own open of `path` must make it (`CREATE_NEW`, with the
+    /// attributes the open names), so the program's handle is the one that
+    /// created it
+    /// ([`FsCore::fd_open_windows_resolve_target_for_open`](crate::FsCore::fd_open_windows_resolve_target_for_open)).
+    /// Always `false` from the resolvers that make it themselves.
+    pub create_pending: bool,
 }
 
 /// Directory entry information
