@@ -1,0 +1,283 @@
+#+TITLE: Self-Hosted Fleet Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M1 OSS login, M2 operator-token ergonomics
+  :last_updated: 2026-10-13
+  :current_milestone: M1
+  :executive_summary: Let one person enroll every machine they own as an executor of a self-hosted OSS Agent Harbor server (through ah login, or the operator path on headless machines), start and steer coding-agent sessions on any executor from any machine with tmux/psmux observability through ah session attach, and run them with credentials synced through the blind vault relay.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: ah login enrolls executors against an OSS (API-key) server; a durable OSS hub identity; session placement on chosen executors of a SingleUser server; session commands that authenticate to OSS servers; a multiplexer window per remote session; credentials available on every executor without plaintext on the server; a consistent user-config location and lossless configuration writes on every OS.
+  :related_specs: [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]], [[file:../specs/Credential-Threat-Model.md][Credential-Threat-Model.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/CLI/login.md][CLI/login.md]], [[file:../specs/Remote-Mode.md][Remote-Mode.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]]
+  :END:
+
+  Most milestones are OS-independent and are developed and tested on Linux;
+  :requires: marks the ones that need macOS or Windows
+  (Self-Hosted-Fleet.md §4).
+
+* Milestones
+
+** M0: Plan committed
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [x] specs/Self-Hosted-Fleet.md, specs/Credential-Threat-Model.md and this file landed on agents.
+
+*** Verification
+    - test_name: git status
+      description: The specs and milestones file are committed and pass the milestone lint
+      status: passing
+
+** M1: ah login against an OSS (API-key) server
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] ah-rest-server: POST /api/v1/auth/api-key/session exchanges an ApiKey for an HS256 session JWT and refresh token whose subject is the deployment owner (Self-Hosted-Fleet.md §3.1); refresh_token grant on /api/v1/auth/token for these sessions.
+    - [ ] ah-cli: resolve_server resolves [servers.<name>] catalog entries; an api_key/api_key_file entry logs in through the exchange, stores the session in the SessionStore and pokes the daemon (ReconcileFleet).
+    - [ ] Self-enroll accepts the exchanged session on a SingleUser server; the daemon writes the auto enrollment row and connects.
+    - [ ] specs/CLI/login.md and Executor-Enrollment.md §2.4 document the OSS flow; the browser-vs-device default contradiction between CLI/login.md and Platform-Login-and-Credential-Sync.md is resolved.
+
+*** Verification
+    - test_name: test_oss_api_key_session_exchange
+      description: An ApiKey yields a JWT and refresh token; a wrong key yields 401; the API key never appears in the stored session
+      status: pending
+    - test_name: test_login_catalog_name_against_single_user_server
+      description: ah login --server <name> against an in-process SingleUser server stores a session from the catalog entry's api_key_file
+      status: pending
+    - test_name: test_login_self_enrolls_executor_on_single_user_server
+      description: After login the daemon self-enrolls, enrollments.toml has a source=auto row, and the server lists the executor as connected
+      status: pending
+
+** M2: Operator enrollment ergonomics
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: small
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] ah executors mint-token --server <name> [--executor-id <id>] [--ttl <dur>] wraps POST /api/v1/executors/bootstrap-token.
+    - [ ] CLI/server.md and Executor-Enrollment.md §2.3 document ah enroll install --bootstrap-token and --fleet-url.
+
+*** Verification
+    - test_name: test_executors_mint_token_then_enroll_install
+      description: A minted token redeems through ah enroll install against an in-process SingleUser hub and the executor connects
+      status: pending
+
+** M3: Durable OSS hub identity
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] The OSS server takes a persistent SVID CA and token-signing key from configured paths, generating them on first start, so enrollments survive restarts and upgrades.
+    - [ ] The NixOS fleet-hub module exposes the CA and key paths, BYO executors, the gateway URL, the listener binding and an API-key file as options.
+    - [ ] The OSS server accepts multiple named API keys so each client can have its own.
+
+*** Verification
+    - test_name: test_oss_hub_restart_keeps_enrollments
+      description: An executor enrolled against an in-process OSS hub reconnects without re-enrollment after the hub restarts with the same CA and key paths
+      status: pending
+    - test_name: test_oss_multiple_named_api_keys
+      description: Two named API keys both authenticate; removing one revokes only that client
+      status: pending
+
+** M4: Feature advertisement and placement on a SingleUser server
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] Daemon-enrolled executors advertise the executor-feature catalog (os.linux, os.macos, os.windows, …) at Hello.
+    - [ ] On a SingleUser server ah agent start --executor <id> places the session on that executor; --requires <feature> places it on a matching executor; an unsatisfiable request fails listing the connected executors.
+
+*** Verification
+    - test_name: test_single_user_executor_placement
+      description: With two enrolled in-process executors, --executor selects each one and --requires os.linux selects the matching one
+      status: pending
+    - test_name: test_daemon_enrollment_advertises_os_feature
+      description: The server records the os.* feature for a daemon-enrolled executor
+      status: pending
+
+** M5: Session commands authenticate to OSS servers
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] agent start, session list, view, attach, prompt and stop accept --server <NAME|URL> and resolve catalog entries.
+    - [ ] They authenticate with the entry's session or ApiKey, including the session attach WebSocket.
+
+*** Verification
+    - test_name: test_session_attach_sends_authorization
+      description: session attach against an API-key server connects; without credentials it fails with a clear 401 message
+      status: pending
+    - test_name: test_session_commands_resolve_catalog_server
+      description: Each session command addressed with --server <name> reaches the catalog URL with the catalog credentials
+      status: pending
+
+** M6: tmux observability for remote sessions
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] ah session attach <id> --tmux [--tmux-target <session>:<window>] reuses or creates a tmux window named after the session and attaches inside it.
+    - [ ] ah agent start … --attach-in-tmux [--tmux-window <name>] starts the session and opens its window.
+    - [ ] ah session tmux-sync [--server <name>] opens a window for every running session that has none.
+    - [ ] Detach never stops the session; re-running reattaches; the attach reconnects across hub restarts.
+
+*** Verification
+    - test_name: test_attach_tmux_creates_and_reuses_window
+      description: In a scratch tmux server, the first attach creates the named window and a second invocation reuses it
+      status: pending
+    - test_name: test_tmux_attach_survives_detach_and_hub_restart
+      description: Closing the window leaves the session running; after a hub restart the attach reconnects and shows new output
+      status: pending
+    - test_name: test_session_tmux_sync_opens_missing_windows
+      description: tmux-sync opens exactly one window per running session without a window
+      status: pending
+
+** M7: Credentials on every executor
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] Device enrollment into an existing vault (G2): one command that enrolls the host as a vault device, pulls and unlocks.
+    - [ ] The daemon's background sync materializes pulled accounts into the registry (G9a); deletions propagate as tombstones (G9c).
+    - [ ] Encrypted-at-rest accounts launch through the unlocked vault (G9b).
+    - [ ] A session started from a client machine on a remote executor receives a Claude setup-token account by launcher projection, with no plaintext on the server.
+
+*** Verification
+    - test_name: test_second_device_enrolls_pulls_and_launches
+      description: A second in-process device joins the vault, pulls, and launches an agent with a pulled account
+      status: pending
+    - test_name: test_remote_session_gets_projected_setup_token
+      description: A session placed on a remote in-process executor sees CLAUDE_CODE_OAUTH_TOKEN; the relay holds only ciphertext
+      status: pending
+    - test_name: test_tombstone_prevents_resurrection
+      description: An account removed on one device is not re-materialized by another device's pull
+      status: pending
+
+** M8: Consistent user-config location (loader)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] user-config-location (system scope) and AH_USER_CONFIG_LOCATION implemented as specified in Configuration.md; every user-scope writer targets the resolved file.
+    - [ ] The TUI Settings dialog uses the resolved path and preserves keys it does not own.
+
+*** Verification
+    - test_name: test_user_config_location_xdg_from_system_layer
+      description: A system file with user-config-location = "xdg" makes the loader read and writers write $XDG_CONFIG_HOME/agent-harbor/config.toml
+      status: pending
+    - test_name: test_settings_dialog_preserves_foreign_keys
+      description: Saving from the Settings dialog keeps [servers.*] and other keys it does not manage
+      status: pending
+
+** M9: Compare-and-swap configuration writes (Linux)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] The config writer commits through renameat2(RENAME_EXCHANGE) with swap-back and patch re-application on conflict, a check-then-rename fallback and an advisory sidecar lock, as specified in Configuration.md (Writing configuration files).
+
+*** Verification
+    - test_name: test_config_cas_detects_concurrent_writer
+      description: A write racing an external edit swaps back, re-applies the patch on the new base and keeps both changes
+      status: pending
+    - test_name: test_config_cas_fallback_without_exchange
+      description: On a filesystem without RENAME_EXCHANGE the check-then-rename path is used and recorded
+      status: pending
+
+** M10: macOS: compare-and-swap commit and system configuration path
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8, M9
+   :complexity: small
+   :requires: os.macos
+   :END:
+
+*** Deliverables
+    - [ ] renamex_np(RENAME_SWAP) backend for the config writer on APFS.
+    - [ ] user-config-location read from /Library/Application Support/agent-harbor/config.toml on macOS (end-to-end check of M8).
+
+*** Verification
+    - test_name: test_config_cas_renamex_swap_on_apfs
+      description: The racing-writer test passes on APFS through renamex_np
+      status: pending
+
+** M11: Windows executor surface
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M6
+   :complexity: medium
+   :requires: os.windows
+   :END:
+
+*** Deliverables
+    - [ ] ah session attach --tmux and tmux-sync drive psmux windows on Windows.
+    - [ ] ah login enrollment with daemon autostart (HKCU Run) and remote-task acceptance works on Windows.
+    - [ ] ReplaceFileW backend for the compare-and-swap configuration commit.
+
+*** Verification
+    - test_name: test_attach_psmux_creates_and_reuses_window
+      description: On Windows, the first attach creates the named psmux window and a second invocation reuses it
+      status: pending
+    - test_name: test_config_cas_replacefile_on_ntfs
+      description: The racing-writer configuration test passes on NTFS through ReplaceFileW
+      status: pending
+
+** M12: Cross-OS acceptance suite
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3, M4, M6, M7, M10, M11
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] A scripted acceptance run (just recipe) that, against any OSS hub, enrolls an executor per OS through ah login, starts a session with a synced issued-token account on each, attaches in a multiplexer window, prompts, stops, and checks recovery after an executor restart and a hub restart.
+    - [ ] specs/Self-Hosted-Fleet.md lists the validated commands; docs for self-hosting operators describe the flow end to end.
+
+*** Verification
+    - test_name: cross_os_acceptance_run
+      description: The acceptance run passes with one Linux, one macOS and one Windows executor
+      status: pending
+
