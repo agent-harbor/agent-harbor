@@ -3798,6 +3798,7 @@ name = "ah-vault"
 version = "0.6.8"
 dependencies = [
  "ah-vault-crypto",
+ "apple-native-keyring-store",
  "keyring",
  "keyring-core",
  "rand_core 0.6.4",
@@ -3808,6 +3809,7 @@ dependencies = [
  "thiserror 1.0.69",
  "toml 0.8.2",
  "tss-esapi",
+ "windows-native-keyring-store",
  "zeroize",
 ]
 
