@@ -25,6 +25,7 @@ pub mod monitoring;
 pub mod network;
 pub mod org;
 pub mod policy_floor;
+pub mod project_materializers;
 pub mod rendezvous;
 pub mod repo;
 pub mod repositories;

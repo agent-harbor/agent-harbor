@@ -232,18 +232,55 @@ source selection and migration conflicts.
 
 ### Project materializer protocol
 
-Add a registered, versioned materializer descriptor containing an executable argv,
-protocol version, configuration schema, and required capabilities. Selection of a
-materializer uses normal trusted configuration/extension activation; a downloaded
-workspace cannot cause arbitrary host script execution through discovery.
+✓ Implemented by WA2: the protocol, the preparer and its shared checks
+(`crates/ah-project-materializer`), the plain Git adapter
+(`crates/ah-git-materializer`), the conformance suite and `ah workspace materialize`.
+
+A registered, versioned materializer descriptor contains an executable argv,
+protocol version, configuration, and required capabilities; the configuration
+is validated against the configuration schema the materializer's `describe`
+publishes. Selection of a materializer uses normal trusted configuration/extension
+activation; a downloaded workspace cannot cause arbitrary host script execution
+through discovery. A descriptor is registered from exactly three places:
+
+- **Built in:** `plain-git`, the plain Git adapter, which `ah` serves itself
+  (`ah __project-materializer plain-git`, an internal mode dispatched before
+  anything else runs), so it exists wherever `ah` is installed. The same adapter
+  is also the standalone `ah-git-materializer` executable.
+- **Trusted configuration:** `[project-materializers.<id>]`
+  ([Configuration](Configuration.md#project-materializersid-sections)), honoured only
+  when every key of the entry comes from a layer of the configured trust tier
+  (System, User, the database layers, or the workspace file at its enrolled
+  revision). An entry a repository scope, an unenrolled workspace file, the
+  environment, `--config` or a flag declared or changed is refused as a whole and
+  reported with the offending scopes.
+- **Extension activation:** a `[[project_materializers]]` part (`id`, an
+  Extension-relative `executable`, `args`, `protocol_version`,
+  `required_capabilities`) of an installed Extension whose enablement
+  (`extras.<name>.enabled` or `extensions.<name>.enabled`) only configured-tier
+  layers set ([Extensions](Extensions.md)).
+
+The registry never reads a checkout's files. Capabilities form a closed vocabulary:
+`network.fetch`, `credentials.repository`, `git.submodules` and `build-hooks`; the
+preparer grants the first three, narrowed to what the descriptor declares, and
+refuses `build-hooks` until build hooks get their explicit authorization.
 
 Rust types for the protocol are named `ProjectMaterializer*`. The existing
 `ah_delegated_agent_workspace::Materializer`, which builds a delegated agent's
 workspace from its template, is unrelated and keeps its name.
 
 The process protocol consumes one JSON request on stdin and emits one JSON response
-on stdout; diagnostics go to stderr. Resolution is split from planning so that
-planning can be pure:
+on stdout; diagnostics go to stderr. Every request and response is defined by
+[`Schemas/project-materializer.v1.schema.json`](Schemas/project-materializer.v1.schema.json),
+with golden documents in `Schemas/project-materializer.v1.golden/`. A request
+carries `protocol_version` (1), `operation`, optional `config` and `params`; a
+response carries `protocol_version`, `operation` and either `result` or `error`
+(`{code, message}`). A request in a version the materializer does not speak is
+answered with the error code `unsupported-protocol-version` and the
+`supported_versions`; the client surfaces it, a response in another version, and
+a descriptor declaring another version as one typed error
+(`ProjectMaterializerError::UnsupportedProtocolVersion`). Resolution is split from
+planning so that planning can be pure:
 
 | Operation     | Network and writes                                                       | Request/result contract                                                                                                                                                                                                                                    |
 | ------------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -252,29 +289,107 @@ planning can be pure:
 | `plan`        | None (verified by running it with no network and a read-only filesystem) | Given a resolution snapshot, projects and optional repository selection: the project catalog, dependency closure with the reason each repository was added, stable repo IDs, relative paths, URLs, pinned commits, build inputs, and required credentials. |
 | `materialize` | Network and destination writes                                           | Given the authorized plan and destination, create repositories and prepared assets; return actual commits, layout, dependency links, and verification evidence.                                                                                            |
 
-Final materialization must match the authorized plan. Reject unknown projects,
-path traversal, absolute or overlapping roots, symlinked destinations,
-unsupported capabilities, and dependencies outside the grant. Handle cancellation
-and retries with a durable invocation key. Materialization writes into a fresh
-directory that is published only after its evidence is verified, so a failure
-leaves nothing to resume and never launches an agent into a partial workspace.
+A resolution snapshot is content-addressed: its `id` is `sha256:` of the canonical
+JSON (keys sorted, no insignificant whitespace) of its other fields, and the
+preparer recomputes it before `plan` sees the snapshot. A plan lists the requested
+projects, the catalog, the closure (each repository's ID, path, URL, ref, pinned
+commit, `depends_on`, credential reference and reasons — `project`, `selected`, or
+`dependency` of another), build inputs, required credentials and required
+capabilities. `materialize` returns each repository's path and commit, the
+dependency links, and `git-head` evidence (`HEAD` and its tree) per repository.
 
-Invoke argv directly, never through a shell. Execute materializers with scoped
-repository credentials, destination-only writes, bounded network/build
-capabilities, and logged outputs. Build hooks require the same explicit
-authorization as other executable workspace assets.
+**Isolation of each operation.** `describe` and `plan` run in the Linux session
+sandbox (`sandbox_core::SessionSandbox`): an isolated network in which only
+`localhost` resolves, a read-only host view, and an empty scratch directory as the
+only writable path, which must still be empty afterwards; the request reaches
+stdin from a file the sandbox cannot see. Where no sandbox is available (other
+platforms, or a host without unprivileged user namespaces), the preparer refuses
+to run them unless its caller opted into the fallback. Only the interactive
+`ah workspace materialize` opts in: it runs them unconfined, warns on stderr and
+reports `Plan isolation: unconfined` (`plan_isolation` in JSON). Nothing a
+checkout contains selects the fallback; hosted and other unattended preparation
+never opts in, and the conformance suite fails `plan-is-pure` when `plan` did not
+run in the sandbox. `resolve` runs in the preparer-owned cache directory,
+`materialize` in its staging directory, each in its own process group, which a
+timeout, a cancellation or the operation's end kills.
 
-Proposed CLI:
+**Checks shared by every adapter**, applied by the preparer:
+
+- `resolve` writes only to the preparer-owned cache (verified by the conformance
+  suite's filesystem diff) and returns a content-addressed snapshot.
+- Before anything is written, the plan is judged: final materialization must
+  match the authorized plan, so reject unknown projects, path traversal, absolute
+  or overlapping roots (and empty, `.` or `.git` components), symlinked
+  destinations, unsupported capabilities, dependencies, reasons or credentials
+  outside the closure, an incomplete closure, a plan of another snapshot, and
+  dependencies outside the grant (when a grant is given; WA4's profiles give
+  one).
+- An existing non-empty destination is refused right before `materialize` would
+  be invoked, unless the invocation key already published it there.
+- The result must match the authorized plan: the same repositories at the same
+  paths and commits, the plan's dependency links, `git-head` evidence for each;
+  and on disk every planned repository is a real directory (no symlink on the
+  way) that is the top level of its own Git repository at the pinned commit with
+  the reported tree, and nothing else exists outside the repositories.
+
+**Durable invocation keys and publication.** Materialization writes into a fresh
+staging directory beside the destination (`.<name>.ah-materialize-<key>-…`),
+which is renamed onto the destination only after the result is verified, so a
+failure leaves nothing to resume and never launches an agent into a partial
+workspace. Every materialization runs under an invocation key (by default derived
+from the plan's content address and the destination). The preparer records the
+key's state durably in its state directory — started (with the staging
+directory), verified, published or failed — so a retry with the same key and
+plan, also after a preparer restart, returns the published result without
+invoking the materializer, finishes a publication interrupted after
+verification, or discards a killed attempt's staging directory and starts again.
+A key reused for another plan or destination is refused. A cancelled or killed
+`materialize` publishes nothing.
+
+Invoke argv directly, never through a shell; a configured `argv[0]` is an
+absolute path or a bare program name looked up on `PATH`, never a path relative
+to the working directory, which a checkout could supply.
+
+**Trust model.** A registered materializer is trusted code: registration (above)
+is the gate, and a checkout cannot pass it. What runs confined today is the pure
+half: `describe` and `plan` (above). `resolve` and `materialize` run as the
+invoking user — unconfined, with the user's network, Git configuration and
+credentials — because they fetch repositories that need those credentials and
+nothing yet releases scoped credentials to a confined process (the session
+sandbox hides `~/.ssh`, the SSH agent socket and the home directory). What is
+enforced about their writes is that nothing is _published_ unless it is exactly
+the plan: `materialize` is pointed at the staging directory, which is inspected
+before it is renamed onto the destination, and is killed with its process group
+when it ends. That `resolve` writes only to the cache is checked by the
+conformance suite's filesystem diff, not enforced at run time.
+
+The target is to execute materializers with scoped repository credentials (the
+plan's credential references, released for one preparation), destination-only
+writes (`resolve` confined to the cache, `materialize` to its staging directory
+with a read-only view of the cache), bounded network/build capabilities
+(network only with `network.fetch`), and logged outputs. It is planned with the
+admission path that releases credential references (WA5); until then a registered
+materializer's `resolve` and `materialize` run with the full rights of whoever runs
+the preparer. Build
+hooks require the same explicit authorization as other executable workspace
+assets.
+
+CLI ([`ah workspace materialize`](CLI/workspace.md#ah-workspace-materialize)):
 
 ```text
 ah workspace materialize [OPTIONS] <DESTINATION>
 
 OPTIONS:
-  --source <REPO@REV>    Workspace repository and source revision.
-  --project <NAME>      Project selection; repeatable.
-  --repo <ID>           Optional repository subset; repeatable.
-  --materializer <ID>   Registered materializer implementation.
-  --dry-run             Run describe/resolve/plan; print the plan and required grants.
+  --source <REPO@REV>      Workspace repository and source revision (default:
+                           the workspace root checkout at HEAD).
+  --project <NAME>         Project selection; repeatable.
+  --repo <ID>              Optional repository subset; repeatable.
+  --materializer <ID>      Registered materializer implementation (default plain-git).
+  --invocation-key <KEY>   Durable invocation key (default: derived from the plan
+                           and the destination).
+  --dry-run                Run describe/resolve/plan; print the plan and required
+                           grants; write nothing.
+  --format <text|json>     Output format.
 
 ARGUMENTS:
   DESTINATION           Prepared workspace root. Must not exist or must be empty.
@@ -282,7 +397,32 @@ ARGUMENTS:
 
 **Plain Git adapter.** Membership is a TOML list of repositories with paths, URLs
 and refs; no build hooks. It ships first and is the reference implementation that
-the conformance suite is developed against.
+the conformance suite is developed against. The membership file lives in the
+workspace source repository (`.agents/projects.toml` unless the descriptor's
+`config` sets `membership-path`):
+
+```toml
+[repositories.lib]
+path = "libs/lib"
+url = "https://git.example.invalid/acme/lib.git"
+ref = "v2.1.0"                # branch, tag or commit; default HEAD
+
+[repositories.app]
+path = "app"
+url = "https://git.example.invalid/acme/app.git"
+depends-on = ["lib"]
+credential = "acme-git"       # a credential reference, never a secret
+
+[projects.web]
+description = "The web application"
+repositories = ["app"]
+```
+
+Any other key is an error, so a build hook cannot be declared. `resolve` fetches
+the source revision and every repository's ref into bare repositories of the
+cache and pins each to a commit; `plan` computes the closure under `depends-on`;
+`materialize` makes self-contained clones (no alternates, no hard links) checked
+out, detached, at the pinned commits.
 
 **Reprobuild adapter.** Consumes Reprobuild's projects/repo-sets/repo fragments and
 lock records through Reprobuild commands, without duplicating its metadata parser
@@ -300,7 +440,16 @@ AH owns the protocol and authorization; materializers own their membership and
 build conventions. A conformance suite, runnable against any materializer
 executable, checks the protocol contract (schemas, version refusal, purity of
 `plan`, refusals, retry idempotence) so the two adapters and third-party
-materializers are held to the same rules.
+materializers are held to the same rules. It is the library
+`ah_project_materializer::conformance` and the `ah-materializer-conformance`
+binary (`--source REPO@REV --project NAME … -- <materializer argv>`), and runs
+through the production preparer: `describe` conforms, an unknown protocol version
+is refused, `resolve` writes only to its cache and is repeatable, `plan` is pure
+(sandboxed) and deterministic and passes the shared checks with the expected
+closure, an unknown project is refused with `unknown-project`, a non-empty
+destination is refused before invocation, `materialize` matches the plan, a retry
+with the same key after a preparer restart is idempotent, and a killed
+`materialize` publishes nothing.
 
 ### Full workspace starting points and session views
 
@@ -393,8 +542,8 @@ configuration drafts and never move files in a developer checkout.
 
 ## Key Integration Tests
 
-Planned; no coverage is claimed. The campaign file lists each test with its
-assurance fields.
+The campaign file lists each test with its assurance fields and status; items
+marked ✓ are covered by passing tests (WA1, WA2), the rest are planned.
 
 - Source resolution from any working directory inside root, member, and nested
   repositories, with a member repository that has its own `.ah/`, for both an
@@ -403,9 +552,9 @@ assurance fields.
   wins over DB team and loses to User and DB workspace, and pins still bind.
 - Migration dry run over a database seeded with all three reference families,
   including unresolvable paths and ambiguous names.
-- Materializer conformance suite run against the plain Git adapter, the Reprobuild
-  adapter, and a deliberately broken fixture materializer (the negative control).
-- `plan` run under a sandbox with no network and a read-only filesystem.
+- Materializer conformance suite run against the plain Git adapter (✓), the Reprobuild
+  adapter (WA2b), and a deliberately broken fixture materializer (the negative control, ✓).
+- ✓ `plan` run under a sandbox with no network and a read-only filesystem.
 - Two sessions derived from one baseline with different selections; parked
   repositories unreadable from inside each, through direct paths, symlinks,
   alternates and `/proc`; baseline checksum unchanged afterwards.

@@ -1011,6 +1011,38 @@ Beyond `log-level`, logging is configured by `LoggingConfig`
 | `log-dir`    | path   | Directory for log files (host path, resolved per-host) |
 | `log-file`   | string | Log file name (joined under `log-dir`)                 |
 
+### `[project-materializers.<id>]` Sections
+
+Registered [project materializers](Workspace-Repositories.md#project-materializer-protocol):
+executables that map a workspace's project selection to a pinned repository
+layout (`ProjectMaterializerEntry`, `crates/ah-config-types/src/project_materializers.rs`).
+
+```toml
+[project-materializers.monorepo-tool]
+argv = ["/opt/monorepo-tool/bin/materializer", "--quiet"]  # run directly, never through a shell
+protocol-version = 1
+required-capabilities = ["network.fetch"]
+config = { membership-path = "workspace/projects.toml" }  # validated against the schema `describe` publishes
+```
+
+| Key                     | Type        | Purpose                                                                                               |
+| ----------------------- | ----------- | ----------------------------------------------------------------------------------------------------- |
+| `argv`                  | array (≥ 1) | Executable (absolute path or name on `PATH`) and leading arguments, passed verbatim as argv           |
+| `protocol-version`      | integer     | Protocol version the executable speaks; only `1` exists, others are refused with a typed error        |
+| `required-capabilities` | array       | Capabilities it may need (`network.fetch`, `credentials.repository`, `git.submodules`, `build-hooks`) |
+| `config`                | table       | Sent with every request                                                                               |
+
+Registering a descriptor lets `ah` start a process, so an entry is honoured only
+when **every** key of it comes from a layer of the configured trust tier: System,
+User, the database layers, or the workspace file at its enrolled revision
+([Configuration source and precedence](Workspace-Repositories.md#configuration-source-and-precedence)).
+An entry any other layer declared or changed — repository scopes, an unenrolled
+workspace file, `AH_*` environment variables, `--config`, flags — is not
+registered, and `ah workspace materialize` reports it with the offending scopes.
+`plain-git`, the plain Git adapter `ah` serves itself, is built in; a trusted
+entry with that ID replaces it. Extensions contribute materializers through
+`[[project_materializers]]` parts ([Extensions](Extensions.md)).
+
 ### `[repositories]` Section
 
 Multi-repository discovery/catalog configuration

@@ -200,6 +200,15 @@ skills = true
   The flag **gates** where the Extension is
   selectable (per-task/per-role vs per-workspace — see Enablement
   Resolution).
+- **`[[project_materializers]]`** contributes
+  [project materializers](Workspace-Repositories.md#project-materializer-protocol):
+  each entry has an `id` (lowercase, unique in the Extension), an
+  Extension-relative `executable`, verbatim `args`, the `protocol_version` it
+  speaks and its `required_capabilities`. It is code-bearing, so it derives the
+  `privileged` warning, and it never affects sessions. A contribution is
+  registered only while the Extension's enablement comes from configured-tier
+  layers alone; an Extension a checkout's own configuration enables contributes
+  no materializer.
 - **`[[options]]`** is the typed options schema (below); values
   interpolate into any piece via `${options.<key>}`.
 - **`superseded_by`** is an optional author-side deprecation pointer to a
@@ -236,7 +245,8 @@ separate manifest.
 
 The Extensions service is the single management plane for every plugin part. The
 part table in `extension.toml` is a closed type discriminator: agent-native
-`[[plugins]]`, `[[ui_plugins]]`, and `[[active_proxy_plugins]]` have distinct
+`[[plugins]]`, `[[ui_plugins]]`, `[[active_proxy_plugins]]` and
+`[[project_materializers]]` have distinct
 validators, compatibility rules, grant presentations, installation handlers,
 and runtime handlers. An unknown code-bearing part type fails installation. The
 Marketplace never guesses a runtime from a filename or executable extension.

@@ -324,6 +324,20 @@ impl ProcessManager {
     /// be called from within a Tokio runtime, which drives the output
     /// readers.
     pub async fn spawn_captured(self) -> Result<SandboxedChild> {
+        // std opens with O_CLOEXEC; the child dup2()s it onto stdin.
+        let stdin = std::fs::File::open("/dev/null")?;
+        self.spawn_captured_with_stdin(stdin).await
+    }
+
+    /// [`spawn_captured`](Self::spawn_captured) with the sandboxed command's
+    /// stdin read from `stdin` instead of `/dev/null`.
+    ///
+    /// The file is opened by the caller, outside the sandbox, so it may lie in
+    /// a path the sandbox cannot see: a protocol request handed to a confined
+    /// process is the intended use. The descriptor is duplicated onto the
+    /// child's stdin, and the caller's copy is closed once the sandbox is
+    /// launched.
+    pub async fn spawn_captured_with_stdin(self, stdin: std::fs::File) -> Result<SandboxedChild> {
         if tokio::runtime::Handle::try_current().is_err() {
             return Err(Error::Execution(
                 "spawn_captured must be called from within a Tokio runtime".to_string(),
@@ -332,8 +346,7 @@ impl ProcessManager {
 
         let (stdout_read, stdout_write) = cloexec_pipe()?;
         let (stderr_read, stderr_write) = cloexec_pipe()?;
-        // std opens with O_CLOEXEC; the child dup2()s it onto stdin.
-        let stdin = OwnedFd::from(std::fs::File::open("/dev/null")?);
+        let stdin = OwnedFd::from(stdin);
 
         let manager = self.with_supervised_lifecycle();
         let exited = Arc::new(Mutex::new(false));

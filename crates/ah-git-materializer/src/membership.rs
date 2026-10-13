@@ -1,0 +1,168 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The plain Git adapter's membership file.
+//!
+//! A TOML file in the workspace source repository (by default
+//! `.agents/projects.toml`) lists the repositories with their paths, URLs and
+//! refs, and the projects that group them:
+//!
+//! ```toml
+//! [repositories.shared]
+//! path = "libs/shared"
+//! url = "https://example.invalid/shared.git"
+//! ref = "main"                 # branch, tag or commit; default HEAD
+//!
+//! [repositories.frontend]
+//! path = "frontend"
+//! url = "https://example.invalid/frontend.git"
+//! depends-on = ["shared"]
+//! credential = "github-org"    # a credential reference, never a secret
+//!
+//! [projects.web]
+//! description = "The web front end"
+//! repositories = ["frontend"]
+//! ```
+//!
+//! There are no build hooks: an unknown key anywhere is an error, so a file
+//! that tries to declare one is refused rather than half-honoured.
+
+use ah_project_materializer::validate::classify_path;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// The default membership file path in the source repository.
+pub const DEFAULT_MEMBERSHIP_PATH: &str = ".agents/projects.toml";
+
+/// The membership file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Membership {
+    /// Repositories by ID.
+    #[serde(default)]
+    pub repositories: BTreeMap<String, RepositoryEntry>,
+    /// Projects by name.
+    #[serde(default)]
+    pub projects: BTreeMap<String, ProjectEntry>,
+}
+
+/// One repository.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct RepositoryEntry {
+    /// Path relative to the workspace root.
+    pub path: String,
+    /// Where to fetch it from.
+    pub url: String,
+    /// Branch, tag or commit (default `HEAD`).
+    #[serde(rename = "ref", default = "default_ref")]
+    pub git_ref: String,
+    /// Repositories it needs beside it.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    /// Credential reference for fetching it.
+    #[serde(default)]
+    pub credential: Option<String>,
+}
+
+fn default_ref() -> String {
+    "HEAD".to_string()
+}
+
+/// One project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectEntry {
+    /// Human description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Member repositories.
+    pub repositories: Vec<String>,
+}
+
+impl Membership {
+    /// Parse and check a membership file.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let membership: Membership = toml::from_str(text).map_err(|e| e.to_string())?;
+        membership.check()?;
+        Ok(membership)
+    }
+
+    /// Internal consistency: valid IDs and paths, every reference defined.
+    pub fn check(&self) -> Result<(), String> {
+        for (id, repo) in &self.repositories {
+            if !valid_id(id) {
+                return Err(format!(
+                    "repository ID {id:?} must be letters, digits, '.', '_' or '-'"
+                ));
+            }
+            if let Err((class, why)) = classify_path(&repo.path) {
+                return Err(format!(
+                    "repository {id} has path {:?} ({class}: {why})",
+                    repo.path
+                ));
+            }
+            if repo.url.trim().is_empty() || repo.url.starts_with('-') {
+                return Err(format!("repository {id} has an invalid url {:?}", repo.url));
+            }
+            if repo.git_ref.trim().is_empty() || repo.git_ref.starts_with('-') {
+                return Err(format!(
+                    "repository {id} has an invalid ref {:?}",
+                    repo.git_ref
+                ));
+            }
+            for dependency in &repo.depends_on {
+                if !self.repositories.contains_key(dependency) {
+                    return Err(format!(
+                        "repository {id} depends on undefined repository {dependency}"
+                    ));
+                }
+            }
+        }
+        for (name, project) in &self.projects {
+            for member in &project.repositories {
+                if !self.repositories.contains_key(member) {
+                    return Err(format!(
+                        "project {name} lists undefined repository {member}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && id.len() <= 128
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A build hook (an unknown key) is refused, not ignored.
+    #[test]
+    fn unknown_keys_such_as_build_hooks_are_refused() {
+        let text = "[repositories.a]\npath = \"a\"\nurl = \"u\"\nbuild = \"make\"\n";
+        assert!(Membership::parse(text).is_err());
+        let text = "[repositories.a]\npath = \"a\"\nurl = \"u\"\n";
+        assert!(Membership::parse(text).is_ok());
+    }
+
+    /// References and paths are checked.
+    #[test]
+    fn dangling_references_and_unsafe_paths_are_refused() {
+        for text in [
+            "[repositories.a]\npath = \"a\"\nurl = \"u\"\ndepends-on = [\"b\"]\n",
+            "[projects.p]\nrepositories = [\"a\"]\n",
+            "[repositories.a]\npath = \"../a\"\nurl = \"u\"\n",
+            "[repositories.a]\npath = \"/a\"\nurl = \"u\"\n",
+            "[repositories.a]\npath = \"a\"\nurl = \"u\"\nref = \"--upload-pack=x\"\n",
+        ] {
+            assert!(Membership::parse(text).is_err(), "{text}");
+        }
+    }
+}

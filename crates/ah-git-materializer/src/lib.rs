@@ -1,0 +1,396 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The plain Git project materializer: the reference implementation of the
+//! project materializer protocol (`specs/Workspace-Repositories.md`
+//! §"Project materializer protocol", "Plain Git adapter").
+//!
+//! Membership is a TOML file in the workspace source repository
+//! ([`membership`]). The operations:
+//!
+//! - `describe` reports the protocol version, platforms, capabilities and the
+//!   configuration schema (`membership-path`).
+//! - `resolve` fetches the source revision into a bare repository in the
+//!   preparer-owned cache, reads the membership file at that commit, fetches
+//!   every member repository's ref into its own bare cache repository and
+//!   pins it to a commit. Nothing outside the cache is written.
+//! - `plan` is a pure function of the snapshot: the closure of the selected
+//!   projects (or repository subset) under `depends-on`, with the reason for
+//!   each repository.
+//! - `materialize` clones each repository into the destination (self-contained
+//!   clones: no alternates, no hard links) and checks out the pinned commit,
+//!   detached; it reports the commits, layout, dependency links and evidence.
+//!
+//! Everything is also usable as a library through [`GitMaterializer`], which
+//! implements [`ProjectMaterializerAdapter`].
+
+pub mod git;
+pub mod membership;
+
+use ah_project_materializer::adapter::ProjectMaterializerAdapter;
+use ah_project_materializer::canonical::snapshot_id;
+use ah_project_materializer::capability;
+use ah_project_materializer::protocol::{
+    CatalogProject, ClosureReason, DependencyLink, DescribeParams, DescribeResult,
+    EVIDENCE_GIT_HEAD, ErrorCode, Evidence, MaterializeParams, MaterializeResult,
+    MaterializedRepository, Plan, PlanParams, PlannedRepository, ProtocolError, RequiredCredential,
+    ResolutionSnapshot, ResolveParams, ResolveResult, ResolvedSource, SUPPORTED_PROTOCOL_VERSIONS,
+};
+use membership::{DEFAULT_MEMBERSHIP_PATH, Membership};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+
+/// The name `describe` reports, and the snapshot's `materializer`.
+pub const NAME: &str = "plain-git";
+
+/// The adapter's configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct GitMaterializerConfig {
+    /// The membership file's path in the source repository.
+    #[serde(default = "default_membership_path")]
+    pub membership_path: String,
+}
+
+fn default_membership_path() -> String {
+    DEFAULT_MEMBERSHIP_PATH.to_string()
+}
+
+impl Default for GitMaterializerConfig {
+    fn default() -> Self {
+        Self {
+            membership_path: default_membership_path(),
+        }
+    }
+}
+
+/// The JSON Schema of [`GitMaterializerConfig`], as `describe` publishes it.
+pub fn config_schema() -> Value {
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+            "membership-path": {
+                "description": "Path of the membership TOML file in the workspace source repository.",
+                "type": "string",
+                "minLength": 1
+            }
+        },
+        "additionalProperties": false
+    })
+}
+
+/// What `resolve` pins, as the snapshot's `data`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotData {
+    /// The membership file's path.
+    pub membership_path: String,
+    /// The parsed membership at the source commit.
+    pub membership: Membership,
+    /// Every repository's pinned commit.
+    pub pins: BTreeMap<String, String>,
+}
+
+/// The plain Git adapter.
+#[derive(Clone, Debug, Default)]
+pub struct GitMaterializer;
+
+fn config_of(config: &Value) -> Result<GitMaterializerConfig, ProtocolError> {
+    serde_json::from_value(config.clone())
+        .map_err(|e| ProtocolError::new(ErrorCode::InvalidConfiguration, e.to_string()))
+}
+
+fn data_of(snapshot: &ResolutionSnapshot) -> Result<SnapshotData, ProtocolError> {
+    if snapshot.materializer != NAME {
+        return Err(ProtocolError::new(
+            ErrorCode::InvalidRequest,
+            format!(
+                "the snapshot was made by {}, not {NAME}",
+                snapshot.materializer
+            ),
+        ));
+    }
+    serde_json::from_value(snapshot.data.clone())
+        .map_err(|e| ProtocolError::new(ErrorCode::InvalidRequest, format!("snapshot data: {e}")))
+}
+
+/// The cache bare repository for `url` under `cache_dir`.
+fn cache_repo(cache_dir: &Path, kind: &str, url: &str) -> PathBuf {
+    let digest = ah_project_materializer::canonical::sha256_address(url.as_bytes());
+    cache_dir.join(kind).join(format!("{}.git", &digest["sha256:".len()..][..32]))
+}
+
+impl ProjectMaterializerAdapter for GitMaterializer {
+    fn describe(
+        &self,
+        config: &Value,
+        _params: DescribeParams,
+    ) -> Result<DescribeResult, ProtocolError> {
+        config_of(config)?;
+        Ok(DescribeResult {
+            name: NAME.to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            protocol_versions: SUPPORTED_PROTOCOL_VERSIONS.to_vec(),
+            platforms: vec![
+                "linux".to_string(),
+                "macos".to_string(),
+                "windows".to_string(),
+            ],
+            capabilities: vec![
+                capability::NETWORK_FETCH.to_string(),
+                capability::CREDENTIALS_REPOSITORY.to_string(),
+            ],
+            config_schema: config_schema(),
+        })
+    }
+
+    fn resolve(
+        &self,
+        config: &Value,
+        params: ResolveParams,
+    ) -> Result<ResolveResult, ProtocolError> {
+        let config = config_of(config)?;
+        let cache_dir = PathBuf::from(&params.cache_dir);
+        if !cache_dir.is_absolute() {
+            return Err(ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                "cache_dir must be absolute",
+            ));
+        }
+        let failed = |e: String| ProtocolError::new(ErrorCode::ResolveFailed, e);
+        let source_cache = cache_repo(&cache_dir, "sources", &params.source.repository);
+        let commit = git::fetch_pin(
+            &source_cache,
+            &params.source.repository,
+            &params.source.revision,
+        )
+        .map_err(failed)?;
+        let text =
+            git::show_file(&source_cache, &commit, &config.membership_path).map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::InvalidMembership,
+                    format!("cannot read {} at {commit}: {e}", config.membership_path),
+                )
+            })?;
+        let membership = Membership::parse(&text)
+            .map_err(|e| ProtocolError::new(ErrorCode::InvalidMembership, e))?;
+        let mut pins = BTreeMap::new();
+        for (id, repo) in &membership.repositories {
+            let bare = cache_repo(&cache_dir, "repositories", &repo.url);
+            let pinned = git::fetch_pin(&bare, &repo.url, &repo.git_ref)
+                .map_err(|e| failed(format!("repository {id}: {e}")))?;
+            pins.insert(id.clone(), pinned);
+        }
+        let data = SnapshotData {
+            membership_path: config.membership_path,
+            membership,
+            pins,
+        };
+        let data = serde_json::to_value(&data).expect("snapshot data serializes");
+        let source = ResolvedSource {
+            repository: params.source.repository,
+            revision: params.source.revision,
+            commit,
+        };
+        Ok(ResolveResult {
+            snapshot: ResolutionSnapshot {
+                id: snapshot_id(NAME, &source, &data),
+                materializer: NAME.to_string(),
+                source,
+                data,
+            },
+        })
+    }
+
+    fn plan(&self, config: &Value, params: PlanParams) -> Result<Plan, ProtocolError> {
+        config_of(config)?;
+        let data = data_of(&params.snapshot)?;
+        plan_from(
+            &data,
+            &params.snapshot.id,
+            &params.projects,
+            params.repositories.as_deref(),
+        )
+    }
+
+    fn materialize(
+        &self,
+        config: &Value,
+        params: MaterializeParams,
+    ) -> Result<MaterializeResult, ProtocolError> {
+        config_of(config)?;
+        let failed = |e: String| ProtocolError::new(ErrorCode::MaterializeFailed, e);
+        let destination = PathBuf::from(&params.destination);
+        if !destination.is_absolute() || !destination.is_dir() {
+            return Err(failed(format!(
+                "the destination {} must be an existing absolute directory",
+                destination.display()
+            )));
+        }
+        let mut repositories = Vec::new();
+        let mut evidence = Vec::new();
+        for repo in &params.plan.repositories {
+            let target = destination.join(&repo.path);
+            if target.exists() {
+                return Err(failed(format!(
+                    "{} already exists in the destination",
+                    repo.path
+                )));
+            }
+            git::clone_at(&repo.url, &repo.commit, &target)
+                .map_err(|e| failed(format!("repository {}: {e}", repo.id)))?;
+            let (head, tree) = git::head_and_tree(&target)
+                .map_err(|e| failed(format!("repository {}: {e}", repo.id)))?;
+            repositories.push(MaterializedRepository {
+                id: repo.id.clone(),
+                path: repo.path.clone(),
+                commit: head.clone(),
+            });
+            evidence.push(Evidence {
+                repository: repo.id.clone(),
+                kind: EVIDENCE_GIT_HEAD.to_string(),
+                head,
+                tree,
+            });
+        }
+        let dependency_links = params
+            .plan
+            .repositories
+            .iter()
+            .flat_map(|repo| {
+                repo.depends_on.iter().map(move |dependency| DependencyLink {
+                    from: repo.id.clone(),
+                    to: dependency.clone(),
+                })
+            })
+            .collect();
+        Ok(MaterializeResult {
+            repositories,
+            dependency_links,
+            evidence,
+        })
+    }
+}
+
+/// The plan of `projects` (narrowed to `subset`) over a snapshot's data: a
+/// pure function.
+pub fn plan_from(
+    data: &SnapshotData,
+    snapshot_id: &str,
+    projects: &[String],
+    subset: Option<&[String]>,
+) -> Result<Plan, ProtocolError> {
+    let membership = &data.membership;
+    membership
+        .check()
+        .map_err(|e| ProtocolError::new(ErrorCode::InvalidMembership, e))?;
+    for project in projects {
+        if !membership.projects.contains_key(project) {
+            return Err(ProtocolError::new(
+                ErrorCode::UnknownProject,
+                format!(
+                    "project {project} is not defined (defined: {:?})",
+                    membership.projects.keys().collect::<Vec<_>>()
+                ),
+            ));
+        }
+    }
+    let members: BTreeSet<&str> = projects
+        .iter()
+        .flat_map(|project| membership.projects[project].repositories.iter().map(String::as_str))
+        .collect();
+
+    let mut reasons: BTreeMap<String, BTreeSet<ClosureReason>> = BTreeMap::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    match subset {
+        Some(subset) => {
+            for id in subset {
+                if !members.contains(id.as_str()) {
+                    return Err(ProtocolError::new(
+                        ErrorCode::UnknownRepository,
+                        format!("repository {id} is not a member of the selected projects"),
+                    ));
+                }
+                reasons.entry(id.clone()).or_default().insert(ClosureReason::Selected);
+                queue.push_back(id.clone());
+            }
+        }
+        None => {
+            for project in projects {
+                for id in &membership.projects[project].repositories {
+                    reasons.entry(id.clone()).or_default().insert(ClosureReason::Project {
+                        project: project.clone(),
+                    });
+                    queue.push_back(id.clone());
+                }
+            }
+        }
+    }
+    let mut seen: BTreeSet<String> = queue.iter().cloned().collect();
+    while let Some(id) = queue.pop_front() {
+        for dependency in &membership.repositories[&id].depends_on {
+            reasons
+                .entry(dependency.clone())
+                .or_default()
+                .insert(ClosureReason::Dependency { of: id.clone() });
+            if seen.insert(dependency.clone()) {
+                queue.push_back(dependency.clone());
+            }
+        }
+    }
+
+    let mut repositories = Vec::new();
+    let mut credentials: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (id, why) in reasons {
+        let entry = &membership.repositories[&id];
+        let commit = data.pins.get(&id).cloned().ok_or_else(|| {
+            ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                format!("the snapshot pins no commit for {id}"),
+            )
+        })?;
+        if let Some(credential) = &entry.credential {
+            credentials.entry(credential.clone()).or_default().push(id.clone());
+        }
+        repositories.push(PlannedRepository {
+            id: id.clone(),
+            path: entry.path.clone(),
+            url: entry.url.clone(),
+            git_ref: Some(entry.git_ref.clone()),
+            commit,
+            depends_on: entry.depends_on.clone(),
+            reasons: why.into_iter().collect(),
+            credential: entry.credential.clone(),
+        });
+    }
+    let mut required_capabilities = vec![capability::NETWORK_FETCH.to_string()];
+    if !credentials.is_empty() {
+        required_capabilities.push(capability::CREDENTIALS_REPOSITORY.to_string());
+    }
+    Ok(Plan {
+        snapshot_id: snapshot_id.to_string(),
+        projects: projects.to_vec(),
+        catalog: membership
+            .projects
+            .iter()
+            .map(|(name, project)| CatalogProject {
+                name: name.clone(),
+                description: project.description.clone(),
+                repositories: project.repositories.clone(),
+            })
+            .collect(),
+        repositories,
+        build_inputs: Vec::new(),
+        required_credentials: credentials
+            .into_iter()
+            .map(|(reference, repositories)| RequiredCredential {
+                reference,
+                repositories,
+            })
+            .collect(),
+        required_capabilities,
+    })
+}

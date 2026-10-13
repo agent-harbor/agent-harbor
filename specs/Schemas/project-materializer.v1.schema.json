@@ -1,0 +1,493 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agent-harbor.com/project-materializer.v1.schema.json",
+  "title": "Project Materializer Protocol, version 1",
+  "description": "One JSON request on stdin, one JSON response on stdout (specs/Workspace-Repositories.md, Project materializer protocol). Each operation's request and response is a definition below; a document is validated against the definition of its operation and direction. The root accepts any of them.",
+  "anyOf": [
+    { "$ref": "#/$defs/describe_request" },
+    { "$ref": "#/$defs/describe_response" },
+    { "$ref": "#/$defs/resolve_request" },
+    { "$ref": "#/$defs/resolve_response" },
+    { "$ref": "#/$defs/plan_request" },
+    { "$ref": "#/$defs/plan_response" },
+    { "$ref": "#/$defs/materialize_request" },
+    { "$ref": "#/$defs/materialize_response" },
+    { "$ref": "#/$defs/error_response" }
+  ],
+  "$defs": {
+    "protocol_version": {
+      "description": "The protocol version this schema describes. A request carrying another version is answered with the error code unsupported-protocol-version.",
+      "const": 1
+    },
+    "configuration": {
+      "description": "The descriptor's configuration, validated by the preparer against the config_schema the materializer's describe publishes.",
+      "type": "object"
+    },
+    "repository_id": {
+      "description": "Stable repository identifier within one workspace.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "project_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "relative_path": {
+      "description": "A path relative to the materialization root, with '/' separators. Absolute paths, '..' components and overlapping roots are refused by the preparer, not by this schema, so that the refusal names its class.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "commit": {
+      "description": "A full SHA-1 or SHA-256 object id.",
+      "type": "string",
+      "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+    },
+    "snapshot_id": {
+      "description": "Content address of a resolution snapshot: sha256 of the canonical JSON (keys sorted, no insignificant whitespace) of the snapshot without its id.",
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "capability": {
+      "description": "A capability the materializer needs from the preparer (network.fetch, credentials.repository, git.submodules, build-hooks). Unknown names are unsupported.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*$"
+    },
+    "invocation_key": {
+      "description": "Durable key of one materialization; a retry with the same key and plan is idempotent.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "source": {
+      "description": "The workspace source: a repository (URL or absolute local path) and a revision (ref or commit).",
+      "type": "object",
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "revision": { "type": "string", "minLength": 1 }
+      },
+      "required": ["repository", "revision"],
+      "additionalProperties": false
+    },
+    "resolution_snapshot": {
+      "description": "Everything plan needs, fetched and pinned by resolve. data is materializer-specific and opaque to the preparer.",
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "#/$defs/snapshot_id" },
+        "materializer": { "type": "string", "minLength": 1 },
+        "source": {
+          "type": "object",
+          "properties": {
+            "repository": { "type": "string", "minLength": 1 },
+            "revision": { "type": "string", "minLength": 1 },
+            "commit": { "$ref": "#/$defs/commit" }
+          },
+          "required": ["repository", "revision", "commit"],
+          "additionalProperties": false
+        },
+        "data": { "type": "object" }
+      },
+      "required": ["id", "materializer", "source", "data"],
+      "additionalProperties": false
+    },
+    "closure_reason": {
+      "description": "Why a repository is in the dependency closure.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": { "const": "project" },
+            "project": { "$ref": "#/$defs/project_name" }
+          },
+          "required": ["kind", "project"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": { "const": "selected" }
+          },
+          "required": ["kind"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": { "const": "dependency" },
+            "of": { "$ref": "#/$defs/repository_id" }
+          },
+          "required": ["kind", "of"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "planned_repository": {
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "#/$defs/repository_id" },
+        "path": { "$ref": "#/$defs/relative_path" },
+        "url": { "type": "string", "minLength": 1 },
+        "ref": { "type": "string", "minLength": 1 },
+        "commit": { "$ref": "#/$defs/commit" },
+        "depends_on": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/repository_id" },
+          "uniqueItems": true
+        },
+        "reasons": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/closure_reason" },
+          "minItems": 1
+        },
+        "credential": {
+          "description": "Credential reference (never a secret) needed to fetch this repository.",
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": ["id", "path", "url", "commit", "depends_on", "reasons"],
+      "additionalProperties": false
+    },
+    "catalog_project": {
+      "type": "object",
+      "properties": {
+        "name": { "$ref": "#/$defs/project_name" },
+        "description": { "type": "string" },
+        "repositories": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/repository_id" },
+          "uniqueItems": true
+        }
+      },
+      "required": ["name", "repositories"],
+      "additionalProperties": false
+    },
+    "build_input": {
+      "description": "An input a build step of the materialized workspace consumes, pinned by digest. The plain Git adapter has none.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "digest": { "type": "string", "minLength": 1 }
+      },
+      "required": ["name", "digest"],
+      "additionalProperties": false
+    },
+    "required_credential": {
+      "type": "object",
+      "properties": {
+        "reference": { "type": "string", "minLength": 1 },
+        "repositories": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/repository_id" },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "required": ["reference", "repositories"],
+      "additionalProperties": false
+    },
+    "plan": {
+      "type": "object",
+      "properties": {
+        "snapshot_id": { "$ref": "#/$defs/snapshot_id" },
+        "projects": {
+          "description": "The projects the plan was made for, as requested.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/project_name" },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "catalog": {
+          "description": "Every project the snapshot defines.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/catalog_project" }
+        },
+        "repositories": {
+          "description": "The dependency closure: every repository the materialization creates.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/planned_repository" },
+          "minItems": 1
+        },
+        "build_inputs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/build_input" }
+        },
+        "required_credentials": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/required_credential" }
+        },
+        "required_capabilities": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/capability" },
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "snapshot_id",
+        "projects",
+        "catalog",
+        "repositories",
+        "build_inputs",
+        "required_credentials",
+        "required_capabilities"
+      ],
+      "additionalProperties": false
+    },
+    "materialized_repository": {
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "#/$defs/repository_id" },
+        "path": { "$ref": "#/$defs/relative_path" },
+        "commit": { "$ref": "#/$defs/commit" }
+      },
+      "required": ["id", "path", "commit"],
+      "additionalProperties": false
+    },
+    "dependency_link": {
+      "type": "object",
+      "properties": {
+        "from": { "$ref": "#/$defs/repository_id" },
+        "to": { "$ref": "#/$defs/repository_id" }
+      },
+      "required": ["from", "to"],
+      "additionalProperties": false
+    },
+    "evidence": {
+      "description": "What the materializer observed after creating a repository; the preparer checks it against the destination before publishing.",
+      "type": "object",
+      "properties": {
+        "repository": { "$ref": "#/$defs/repository_id" },
+        "kind": { "const": "git-head" },
+        "head": { "$ref": "#/$defs/commit" },
+        "tree": { "$ref": "#/$defs/commit" }
+      },
+      "required": ["repository", "kind", "head", "tree"],
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "enum": [
+            "unsupported-protocol-version",
+            "unknown-operation",
+            "invalid-request",
+            "invalid-configuration",
+            "unknown-project",
+            "unknown-repository",
+            "invalid-membership",
+            "unsupported-capability",
+            "resolve-failed",
+            "plan-failed",
+            "materialize-failed",
+            "internal"
+          ]
+        },
+        "message": { "type": "string" },
+        "supported_versions": {
+          "description": "Present with unsupported-protocol-version: the versions the materializer speaks.",
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1 },
+          "minItems": 1
+        }
+      },
+      "required": ["code", "message"],
+      "additionalProperties": false
+    },
+    "describe_request": {
+      "type": "object",
+      "properties": {
+        "protocol_version": { "$ref": "#/$defs/protocol_version" },
+        "operation": { "const": "describe" },
+        "config": { "$ref": "#/$defs/configuration" },
+        "params": { "type": "object", "additionalProperties": false }
+      },
+      "required": ["protocol_version", "operation", "params"],
+      "additionalProperties": false
+    },
+    "describe_response": {
+      "type": "object",
+      "properties": {
+        "protocol_version": { "$ref": "#/$defs/protocol_version" },
+        "operation": { "const": "describe" },
+        "result": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "version": { "type": "string", "minLength": 1 },
+            "protocol_versions": {
+              "type": "array",
+              "items": { "type": "integer", "minimum": 1 },
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "platforms": {
+              "type": "array",
+              "items": { "enum": ["linux", "macos", "windows"] },
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "capabilities": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/capability" },
+              "uniqueItems": true
+            },
+            "config_schema": {
+              "description": "JSON Schema (draft 2020-12) of the configuration object.",
+              "type": "object"
+            }
+          },
+          "required": ["name", "version", "protocol_versions", "platforms", "capabilities", "config_schema"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["protocol_version", "operation", "result"],
+      "additionalProperties": false
+    },
+    "resolve_request": {
+      "type": "object",
+      "properties": {
+        "protocol_version": { "$ref": "#/$defs/protocol_version" },
+        "operation": { "const": "resolve" },
+        "config": { "$ref": "#/$defs/configuration" },
+        "params": {
+          "type": "object",
+          "properties": {
+            "source": { "$ref": "#/$defs/source" },
+            "cache_dir": {
+              "description": "Absolute path of the preparer-owned cache: the only place resolve may write.",
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": ["source", "cache_dir"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["protocol_version", "operation", "params"],
+      "additionalProperties": false
+    },
+    "resolve_response": {
+      "type": "object",
+      "properties": {
+        "protocol_version": { "$ref": "#/$defs/protocol_version" },
+        "operation": { "const": "resolve" },
+        "result": {
+          "type": "object",
+          "properties": {
+            "snapshot": { "$ref": "#/$defs/resolution_snapshot" }
+          },
+          "required": ["snapshot"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["protocol_version", "operation", "result"],
+      "additionalProperties": false
+    },
+    "plan_request": {
+      "type": "object",
+      "properties": {
+        "protocol_version": { "$ref": "#/$defs/protocol_version" },
+        "operation": { "const": "plan" },
+        "config": { "$ref": "#/$defs/configuration" },
+        "params": {
+          "type": "object",
+          "properties": {
+            "snapshot": { "$ref": "#/$defs/resolution_snapshot" },
+            "projects": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/project_name" },
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "repositories": {
+              "description": "Optional subset of the projects' repositories; the closure adds their dependencies.",
+              "type": "array",
+              "items": { "$ref": "#/$defs/repository_id" },
+              "uniqueItems": true
+            }
+          },
+          "required": ["snapshot", "projects"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["protocol_version", "operation", "params"],
+      "additionalProperties": false
+    },
+    "plan_response": {
+      "type": "object",
+      "properties": {
+        "protocol_version": { "$ref": "#/$defs/protocol_version" },
+        "operation": { "const": "plan" },
+        "result": { "$ref": "#/$defs/plan" }
+      },
+      "required": ["protocol_version", "operation", "result"],
+      "additionalProperties": false
+    },
+    "materialize_request": {
+      "type": "object",
+      "properties": {
+        "protocol_version": { "$ref": "#/$defs/protocol_version" },
+        "operation": { "const": "materialize" },
+        "config": { "$ref": "#/$defs/configuration" },
+        "params": {
+          "type": "object",
+          "properties": {
+            "plan": { "$ref": "#/$defs/plan" },
+            "destination": {
+              "description": "Absolute path of a fresh, empty staging directory; the preparer publishes it after verifying the result.",
+              "type": "string",
+              "minLength": 1
+            },
+            "invocation_key": { "$ref": "#/$defs/invocation_key" }
+          },
+          "required": ["plan", "destination", "invocation_key"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["protocol_version", "operation", "params"],
+      "additionalProperties": false
+    },
+    "materialize_response": {
+      "type": "object",
+      "properties": {
+        "protocol_version": { "$ref": "#/$defs/protocol_version" },
+        "operation": { "const": "materialize" },
+        "result": {
+          "type": "object",
+          "properties": {
+            "repositories": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/materialized_repository" },
+              "minItems": 1
+            },
+            "dependency_links": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/dependency_link" }
+            },
+            "evidence": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/evidence" },
+              "minItems": 1
+            }
+          },
+          "required": ["repositories", "dependency_links", "evidence"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["protocol_version", "operation", "result"],
+      "additionalProperties": false
+    },
+    "error_response": {
+      "description": "Any operation's refusal or failure. operation is absent when the request named none the materializer knows.",
+      "type": "object",
+      "properties": {
+        "protocol_version": { "$ref": "#/$defs/protocol_version" },
+        "operation": { "type": "string" },
+        "error": { "$ref": "#/$defs/error" }
+      },
+      "required": ["protocol_version", "error"],
+      "additionalProperties": false
+    }
+  }
+}

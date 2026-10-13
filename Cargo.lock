@@ -1199,6 +1199,7 @@ dependencies = [
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
+ "ah-git-materializer",
  "ah-identity-provider",
  "ah-ipc",
  "ah-lib-loader",
@@ -1216,6 +1217,7 @@ dependencies = [
  "ah-passthrough-protocol",
  "ah-platform-api",
  "ah-proc-contain",
+ "ah-project-materializer",
  "ah-recorder",
  "ah-remote-exec",
  "ah-remote-session",
@@ -1239,6 +1241,7 @@ dependencies = [
  "ah-starting-point",
  "ah-static-inject",
  "ah-sudo-broker",
+ "ah-test-paths",
  "ah-tui",
  "ah-tui-multiplexer",
  "ah-vault",
@@ -2152,6 +2155,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-git-materializer"
+version = "0.6.8"
+dependencies = [
+ "ah-project-materializer",
+ "ah-repo",
+ "ah-test-paths",
+ "ci-skip-tracker",
+ "nix 0.30.1",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 0.8.2",
+]
+
+[[package]]
 name = "ah-hang-diag"
 version = "0.6.8"
 dependencies = [
@@ -2819,6 +2838,28 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "ah-project-materializer"
+version = "0.6.8"
+dependencies = [
+ "ah-config-types",
+ "clap",
+ "config-core",
+ "dunce",
+ "hex",
+ "jsonschema 0.29.1",
+ "libc",
+ "proptest",
+ "sandbox-core",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

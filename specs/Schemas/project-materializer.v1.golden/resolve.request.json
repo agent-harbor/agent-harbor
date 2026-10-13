@@ -1,0 +1,14 @@
+{
+  "protocol_version": 1,
+  "operation": "resolve",
+  "config": {
+    "membership-path": ".agents/projects.toml"
+  },
+  "params": {
+    "source": {
+      "repository": "https://git.example.invalid/acme/workspace.git",
+      "revision": "main"
+    },
+    "cache_dir": "/var/cache/agent-harbor/project-materializers/plain-git"
+  }
+}

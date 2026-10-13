@@ -18,6 +18,9 @@ utoipa = ["dep:utoipa"]
 ah-domain-types = { workspace = true }
 schemars = { version = "0.8", features = ["preserve_order"] }
 serde = { workspace = true }
+# `[project-materializers.<id>] config` is an arbitrary table handed to the
+# materializer as JSON.
+serde_json = { workspace = true }
 shellexpand = "3"
 # Parsing the `[servers.<name>]` catalog for `parse_servers_catalog`, shared by
 # the `ah servers` CLI and the daemon's `config/reload` "servers" subsystem.

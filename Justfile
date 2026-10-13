@@ -196,6 +196,11 @@ CARGO_BUILD_AH_FS_SNAPSHOTS_DAEMON := "-p ah-fs-snapshots-daemon"
 # tests (ah-remote-session, ah-cli), so it must be freshly built for them.
 CARGO_BUILD_AH_REMOTE_SESSION_DAEMON := "-p ah-remote-session-daemon"
 CARGO_BUILD_AH_CLI := "-p ah-cli"
+# The standalone plain Git project materializer and its fault-injecting
+# fixture are spawned by the ah-cli and ah-git-materializer WA2 tests, and the
+# conformance runner of ah-project-materializer by the ah-git-materializer ones.
+# (`ah` serves the same adapter itself as its built-in `plain-git`.)
+CARGO_BUILD_AH_GIT_MATERIALIZER := "-p ah-git-materializer -p ah-project-materializer"
 CARGO_BUILD_FS_SNAPSHOTS_HARNESS := "-p fs-snapshots-test-harness"
 CARGO_BUILD_AGENTHARBORFS_FUSE_HOST := "--package agentharborfs-fuse-host --features fuse"
 CARGO_RELEASE_BUILD_AGENTHARBORFS_FUSE_STRESS := "--package agentharborfs-fuse-stress --release"
@@ -224,6 +229,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_AH_FOLLOWERD + " " + \
   CARGO_BUILD_AH_ACCESS_POINTD + " " + \
   CARGO_BUILD_AH_CLI + " " + \
+  CARGO_BUILD_AH_GIT_MATERIALIZER + " " + \
   CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS_PLATFORM + " " + \
   CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS + " " + \
   CARGO_BUILD_NETWORK_ENFORCEMENT_TESTS_PLATFORM + " " + \
@@ -256,6 +262,7 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
   CARGO_BUILD_AH_COMMAND_TRACE_SHIM + " " + \
   CARGO_BUILD_AH_COMMAND_TRACE_E2E + " " + \
   CARGO_BUILD_AH_CLI + " " + \
+  CARGO_BUILD_AH_GIT_MATERIALIZER + " " + \
   CARGO_BUILD_MOCK_AGENT + " " + \
   CARGO_BUILD_AH_AGENTS + " " + \
   CARGO_BUILD_PARITY_BINARIES + " " + \

@@ -85,6 +85,14 @@ pub struct SchemaRoot {
     /// See `specs/Plugin-Framework.md`.
     pub experimental: Option<ah_config_types::experimental::ExperimentalConfig>,
 
+    /// Registered project materializer descriptors, keyed by ID. Honoured only
+    /// from trusted layers (the registry in `ah-project-materializer` filters
+    /// by provenance); the schema here makes a malformed entry fail its
+    /// layer's load. See `specs/Workspace-Repositories.md` §"Project
+    /// materializer protocol".
+    #[serde(default, rename = "project-materializers")]
+    pub project_materializers: Option<ah_config_types::project_materializers::ProjectMaterializers>,
+
     /// Collections stay at known top-level keys
     #[serde(default)]
     pub server: Vec<ah_config_types::server::Server>,

@@ -401,6 +401,9 @@ ah-logging = { workspace = true }
 
 # UI and TUI dependencies
 ah-analytics = { workspace = true }
+# WA2: the plain Git project materializer `ah` serves as its built-in
+# `plain-git` (`ah __project-materializer plain-git`).
+ah-git-materializer = { workspace = true }
 ah-llm-cost = { workspace = true }
 ah-mux = { workspace = true, features = ["ah-native"] }
 ah-mux-core = { workspace = true }
@@ -414,6 +417,7 @@ ah-native-root = { workspace = true }
 # session-record resolver that scopes a session id to its own organization).
 ah-notification-routing = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
+ah-project-materializer = { workspace = true }
 ah-recorder = { workspace = true }
 # SSH-Remote-Sessions (`ah task --remote`): SSH transport + remote-session
 # orchestrator (M4).
@@ -604,6 +608,9 @@ ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
 # (`ah-remote-session-daemon`, located in target/ at test time).
 ah-remote-exec = { workspace = true, features = ["test-support"] }
 ah-remote-session-daemon = { workspace = true }
+# WA2: locates the fault-injecting project materializer fixture built by
+# `ah-git-materializer` (another package's binary).
+ah-test-paths = { workspace = true }
 assert_cmd = "2.0"
 async-trait = "0.1"
 axum = { version = "0.7", features = ["tokio", "macros"] }

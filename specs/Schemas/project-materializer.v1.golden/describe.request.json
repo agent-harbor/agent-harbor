@@ -1,0 +1,8 @@
+{
+  "protocol_version": 1,
+  "operation": "describe",
+  "config": {
+    "membership-path": ".agents/projects.toml"
+  },
+  "params": {}
+}

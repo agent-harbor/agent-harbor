@@ -120,6 +120,15 @@ fn terminate_for_broken_stdout() -> ! {
 /// configuration below is exactly what `#[tokio::main]` builds, so nothing
 /// about scheduling changes; only the stack under it does.
 fn main() -> Result<()> {
+    // The built-in plain Git project materializer: `ah` re-executes itself to
+    // serve one protocol request, so the adapter exists wherever `ah` is
+    // installed. Dispatched before the runtime, Clap, configuration and
+    // logging, which a sandboxed `plan` must not touch.
+    let arguments = std::env::args_os().collect::<Vec<_>>();
+    if let Some(code) = ah_cli::workspace_materialize::maybe_serve_builtin_materializer(&arguments)
+    {
+        std::process::exit(code);
+    }
     let result = ah_core::async_entrypoint::run_on_entrypoint_stack("ah-main", || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()

@@ -71,6 +71,10 @@ pub enum WorkspaceCommands {
     /// Reconcile the workspace references stored in this machine's database
     /// (paths, catalog ids, names) with workspace identities
     Migrate(crate::workspace_migrate::MigrateArgs),
+    /// Prepare projects of the workspace at pinned commits through a
+    /// registered project materializer (`--dry-run` prints the plan and the
+    /// grants it needs)
+    Materialize(crate::workspace_materialize::MaterializeArgs),
     /// Import a legacy `.ah/config.toml`, which is never loaded, into the
     /// workspace file of the workspace's root configuration source
     #[command(name = "import-legacy-config")]
@@ -176,6 +180,9 @@ pub async fn run(args: &WorkspaceArgs, cwd: &Path, config: &ConfigResult) -> any
         WorkspaceCommands::Unenroll(unenroll) => run_unenroll(unenroll, cwd, config).await,
         WorkspaceCommands::Delete(delete) => run_delete(delete, cwd, config).await,
         WorkspaceCommands::Migrate(migrate) => crate::workspace_migrate::run(migrate).await,
+        WorkspaceCommands::Materialize(materialize) => {
+            crate::workspace_materialize::run(materialize, cwd, config).await
+        }
         WorkspaceCommands::ImportLegacyConfig { from, dry_run } => {
             run_import_legacy_config(from.as_deref(), *dry_run, cwd)
         }

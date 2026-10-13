@@ -128,6 +128,7 @@ pub mod workspace_cmd;
 pub mod workspace_db_layer;
 pub(crate) mod workspace_db_layer_cache;
 pub mod workspace_enrollment;
+pub mod workspace_materialize;
 pub mod workspace_migrate;
 
 pub trait SubcommandOverrides {
