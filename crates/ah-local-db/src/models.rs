@@ -2450,8 +2450,10 @@ pub struct RecordingsIndexRecord {
     pub finalized_at: Option<String>,
 }
 
-/// `incoming` with the model of `persisted` when the latter records an
-/// acknowledged choice (anything but the `default` launch placeholder).
+/// `incoming` with the model of `persisted` when `incoming` still carries the
+/// `default` launch placeholder and `persisted` records an acknowledged choice
+/// (anything but that placeholder). Any model `incoming` names itself is a
+/// choice of its own and is written as given.
 fn keep_acknowledged_model(incoming: Option<&str>, persisted: Option<&str>) -> Option<String> {
     let acknowledged = persisted
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
@@ -2461,7 +2463,7 @@ fn keep_acknowledged_model(incoming: Option<&str>, persisted: Option<&str>) -> O
         return incoming.map(str::to_owned);
     };
     match serde_json::from_str::<serde_json::Value>(raw) {
-        Ok(mut config) if config.get("model").is_some_and(|current| current != model.as_str()) => {
+        Ok(mut config) if config.get("model").and_then(|m| m.as_str()) == Some("default") => {
             config["model"] = serde_json::Value::String(model);
             Some(config.to_string())
         }
@@ -6835,6 +6837,48 @@ mod tests {
             serde_json::from_str(row.agent_config.as_deref().unwrap()).unwrap();
         assert_eq!(config["model"], "fable", "{config}");
         assert_eq!(config["count"], 1, "launch identity is retained: {config}");
+    }
+
+    /// The acknowledged model replaces only the `default` launch placeholder.
+    /// A write that names a different model is a new choice (a model switch
+    /// recorded through `update`), and it must land.
+    #[tokio::test]
+    async fn lifecycle_update_with_a_named_model_replaces_the_acknowledged_one() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let session_store = SessionStore::new(db.pool(), &tenant_ctx);
+        test_insert_minimal_session_row(db.pool(), "switched-model", tenant_ctx.org_id().as_str())
+            .await
+            .expect("insert session");
+        session_store
+            .update_agent_config(
+                "switched-model",
+                r#"{"agent":{"software":"claude","version":"latest"},"model":"default"}"#,
+            )
+            .await
+            .expect("record launch config");
+        session_store
+            .update_selected_model("switched-model", "fable")
+            .await
+            .expect("persist acknowledged model");
+        let mut record = session_store
+            .get("switched-model")
+            .await
+            .expect("get session")
+            .expect("session exists");
+        record.agent_config = Some(
+            r#"{"agent":{"software":"claude","version":"latest"},"model":"sonnet"}"#.to_string(),
+        );
+        session_store.update(&record).await.expect("lifecycle update");
+
+        let row = session_store
+            .get("switched-model")
+            .await
+            .expect("get session")
+            .expect("session exists");
+        let config: serde_json::Value =
+            serde_json::from_str(row.agent_config.as_deref().unwrap()).unwrap();
+        assert_eq!(config["model"], "sonnet", "{config}");
     }
 
     #[tokio::test]
