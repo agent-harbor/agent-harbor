@@ -5141,9 +5141,14 @@ impl FsCore {
     /// ([`Self::link_node_metadata`]), so the handle reports what a listing
     /// and a by-name query of the link report. Called at every open of the
     /// link itself. Best-effort; off Windows a no-op.
-    fn give_placeholder_the_links_times(&self, upper: &Path, node_id: NodeId) {
+    fn give_placeholder_the_links_times(
+        &self,
+        upper: &Path,
+        nscope: impl Into<crate::node_tables::Scope> + Copy,
+        node_id: NodeId,
+    ) {
         #[cfg(windows)]
-        if let Some(link) = self.link_node_metadata(node_id) {
+        if let Some(link) = self.link_node_metadata(nscope, node_id) {
             let times = crate::win_host_object::Times {
                 creation: link.creation_time,
                 last_access: link.last_access_time,
@@ -5155,7 +5160,7 @@ impl FsCore {
             }
         }
         #[cfg(not(windows))]
-        let _ = (upper, node_id);
+        let _ = (upper, nscope, node_id);
     }
 
     /// The Windows `FILE_ATTRIBUTE_*` bits of the workspace object `path`
@@ -10460,7 +10465,7 @@ impl FsCore {
                     // with its host link's times, a link the session set
                     // times on), so the handle reports what a listing and a
                     // query by name of the link report now.
-                    self.give_placeholder_the_links_times(&upper_path, node_id);
+                    self.give_placeholder_the_links_times(&upper_path, branch_id, node_id);
                     return Ok((upper_path, Some(false)));
                 }
                 if is_dir {
