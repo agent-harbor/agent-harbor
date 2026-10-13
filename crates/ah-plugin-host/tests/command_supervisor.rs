@@ -662,3 +662,68 @@ fn command_supervisor_ignores_a_queued_signal_that_claims_the_parent() {
         std::panic::resume_unwind(error);
     }
 }
+
+/// A supervisor started with `SIGHUP` and `SIGINT` ignored (`nohup`, a
+/// background job of a non-interactive shell) gives the command exactly that:
+/// both stay ignored in it. And an ignored `SIGHUP` is not a request to
+/// retire the tree, even from the parent.
+#[test]
+fn command_supervisor_keeps_inherited_ignored_signals_ignored() {
+    use std::io::BufRead;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ah-plugin-host-fixture"));
+    command
+        .arg(ah_proc_contain::command_supervisor::ARGUMENT)
+        .args(["sh", "-c", "grep SigIgn /proc/self/status; exec sleep 60"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    unsafe {
+        command.pre_exec(|| {
+            for signal in [libc::SIGHUP, libc::SIGINT] {
+                if libc::signal(signal, libc::SIG_IGN) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let mut supervisor = command.spawn().unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut line = String::new();
+        std::io::BufReader::new(supervisor.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let ignored = u64::from_str_radix(line.trim().trim_start_matches("SigIgn:").trim(), 16)
+            .unwrap_or_else(|error| panic!("{line:?}: {error}"));
+        let bit = |signal: libc::c_int| ignored & (1 << (signal - 1)) != 0;
+        assert!(
+            bit(libc::SIGHUP),
+            "SIGHUP no longer ignored in the command: {line}"
+        );
+        assert!(
+            bit(libc::SIGINT),
+            "SIGINT no longer ignored in the command: {line}"
+        );
+        unsafe { libc::kill(supervisor.id() as i32, libc::SIGHUP) };
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            supervisor.try_wait().unwrap().is_none(),
+            "an ignored SIGHUP retired the tree"
+        );
+        unsafe { libc::kill(supervisor.id() as i32, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = supervisor.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "TERM did not retire the tree");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(143));
+    }));
+    let _ = supervisor.kill();
+    let _ = supervisor.wait();
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}

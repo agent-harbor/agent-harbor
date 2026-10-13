@@ -12,18 +12,61 @@
 //! documented snapshot-containment limitation, not evidence of full isolation.
 
 use crate::deferral::DeferredSignals;
-use crate::retirement::{RetirementState, Subreaper};
+use crate::retirement::{Retirement, RetirementState, Subreaper};
 use crate::walk::{Guard, Walker, start_time};
-use std::{
-    ffi::OsString,
-    io,
-    os::unix::process::CommandExt,
-    process::Command,
-    time::{Duration, Instant},
-};
+use std::{ffi::OsString, io, os::unix::process::CommandExt, process::Command, time::Duration};
 
 /// Private re-exec mode, handled before the application's runtime starts.
 pub const ARGUMENT: &str = "__ah-supervise-command-tree";
+
+/// How long members get to act on the graceful signal, and how long the
+/// kernel then gets to finish them after `SIGKILL`.
+const GRACE: Duration = Duration::from_secs(2);
+const KILL_BUDGET: Duration = Duration::from_secs(2);
+
+/// The dispositions the supervisor changes for itself — `SIGINT` and
+/// `SIGQUIT` ignored, `SIGCHLD` not ignored — as it inherited them, to give
+/// the command back exactly what it would have inherited: a background job's
+/// ignored `SIGINT` stays ignored in it.
+struct Inherited([(libc::c_int, libc::sigaction); 3]);
+
+impl Inherited {
+    fn save() -> io::Result<Self> {
+        let mut saved = [(libc::SIGINT, unsafe {
+            std::mem::zeroed::<libc::sigaction>()
+        }); 3];
+        for ((signal, action), wanted) in
+            saved.iter_mut().zip([libc::SIGINT, libc::SIGQUIT, libc::SIGCHLD])
+        {
+            *signal = wanted;
+            // SAFETY: a null new action only queries.
+            if unsafe { libc::sigaction(wanted, std::ptr::null(), action) } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(Self(saved))
+    }
+
+    fn ignored(&self, wanted: libc::c_int) -> bool {
+        self.0
+            .iter()
+            .any(|(signal, action)| *signal == wanted && action.sa_sigaction == libc::SIG_IGN)
+    }
+
+    /// An async-signal-safe hook for `CommandExt::pre_exec`.
+    fn child_restore_hook(&self) -> impl FnMut() -> io::Result<()> + Send + Sync + 'static + use<> {
+        let saved = self.0;
+        move || {
+            for (signal, action) in &saved {
+                // SAFETY: restoring what sigaction returned; async-signal-safe.
+                if unsafe { libc::sigaction(*signal, action, std::ptr::null_mut()) } == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        }
+    }
+}
 
 /// How a supervised command ended.
 #[derive(Debug, PartialEq, Eq)]
@@ -97,13 +140,18 @@ fn supervise(args: Vec<OsString>) -> io::Result<Exit> {
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing supervised command"))?;
     let parent = unsafe { libc::getppid() };
+    let inherited = Inherited::save()?;
     // An inherited SIG_IGN would auto-reap the root and lose its status; it
     // is reset before deferral, so SIGCHLD is deferred (and so wakes us).
-    if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
+    if inherited.ignored(libc::SIGCHLD)
+        && unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR
+    {
         return Err(io::Error::last_os_error());
     }
     // This is a private process which exits immediately after returning. Keep
     // signals blocked through return so late requests cannot replace its code.
+    // A signal the supervisor inherited ignored (`nohup`: SIGHUP) stays
+    // ignored, and so never requests a retirement.
     let signals = std::mem::ManuallyDrop::new(DeferredSignals::new()?);
     let _adoption = Subreaper::acquire()?;
     let pid = unsafe { libc::getpid() };
@@ -113,25 +161,20 @@ fn supervise(args: Vec<OsString>) -> io::Result<Exit> {
         return Err(io::Error::other("cannot validate supervisor containment"));
     }
     let mut walker = Walker::with_capacity(64);
-    unsafe {
-        // The agent keeps the original foreground group and terminal job
-        // control. Ctrl-C/QUIT go to it, never authorize tree teardown here.
-        for signal in [libc::SIGINT, libc::SIGQUIT] {
-            if libc::signal(signal, libc::SIG_IGN) == libc::SIG_ERR {
-                return Err(io::Error::last_os_error());
-            }
+    // The agent keeps the original foreground group and terminal job
+    // control. Ctrl-C/QUIT go to it, never authorize tree teardown here.
+    for signal in [libc::SIGINT, libc::SIGQUIT] {
+        if unsafe { libc::signal(signal, libc::SIG_IGN) } == libc::SIG_ERR {
+            return Err(io::Error::last_os_error());
         }
     }
     let mut command = Command::new(program);
     command.args(arguments);
     unsafe {
+        let mut restore_dispositions = inherited.child_restore_hook();
         let mut restore_mask = signals.child_restore_hook();
         command.pre_exec(move || {
-            for signal in [libc::SIGINT, libc::SIGQUIT] {
-                if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
-                    return Err(io::Error::last_os_error());
-                }
-            }
+            restore_dispositions()?;
             restore_mask()
         });
     }
@@ -140,9 +183,7 @@ fn supervise(args: Vec<OsString>) -> io::Result<Exit> {
         Err(error) => return Ok(not_started(program, &error)),
     };
     let mut root_status = None;
-    let mut force_at = None;
-    let mut abandon_at = None;
-    let mut next_kill = Instant::now();
+    let mut retirement: Option<Retirement> = None;
     let mut signal = 0;
     loop {
         let empty = loop {
@@ -163,30 +204,7 @@ fn supervise(args: Vec<OsString>) -> io::Result<Exit> {
             }
             break reaped == -1;
         };
-        let now = Instant::now();
-        if force_at.is_none() && (signal != 0 || root_status.is_some()) {
-            walker.remember(&mut guard);
-            if signal != libc::SIGUSR1 {
-                guard.signal_members(if signal == libc::SIGHUP {
-                    libc::SIGHUP
-                } else {
-                    libc::SIGTERM
-                });
-                guard.signal_members(libc::SIGCONT);
-            }
-            force_at = Some(now + Duration::from_secs(2));
-        }
-        if signal == libc::SIGUSR1 {
-            force_at = Some(now);
-        }
-        if force_at.is_some_and(|at| now >= at) && now >= next_kill {
-            abandon_at.get_or_insert(now + Duration::from_secs(2));
-            walker.kill_tree(&mut guard);
-            guard.signal_members(libc::SIGKILL);
-            #[cfg(target_os = "linux")]
-            walker.kill_children(&guard, libc::SIGKILL);
-            next_kill = now + Duration::from_millis(100);
-        }
+        // Linux: a subreaper with no child left has no descendant left.
         #[cfg(target_os = "linux")]
         let retired = empty;
         #[cfg(not(target_os = "linux"))]
@@ -199,30 +217,49 @@ fn supervise(args: Vec<OsString>) -> io::Result<Exit> {
                 })
                 .ok_or_else(|| io::Error::other("lost command exit status"));
         }
-        if abandon_at.is_some_and(|at| now >= at) {
-            // A stuck root has no status to propagate. Report failure without
-            // claiming that termination completed.
-            return Ok(Exit {
-                code: root_status.map(exit_code).unwrap_or(1),
-                retirement: RetirementState::TimedOut(guard.survivors()),
-            });
+        if retirement.is_none() && (signal != 0 || root_status.is_some()) {
+            let graceful = if signal == libc::SIGHUP {
+                libc::SIGHUP
+            } else {
+                libc::SIGTERM
+            };
+            retirement = Some(Retirement::new(GRACE, KILL_BUDGET, true).with_signal(graceful));
+        }
+        if let Some(retirement) = &mut retirement {
+            if signal == libc::SIGUSR1 {
+                retirement.hurry();
+            }
+            if let RetirementState::TimedOut(survivors) =
+                retirement.step(&mut walker, &mut guard, |_| true)
+            {
+                // A stuck root has no status to propagate. Report failure
+                // without claiming that termination completed.
+                return Ok(Exit {
+                    code: root_status.map(exit_code).unwrap_or(1),
+                    retirement: RetirementState::TimedOut(survivors),
+                });
+            }
+            // Children /proc does not show (hidepid) are still ours to kill.
+            #[cfg(target_os = "linux")]
+            if retirement.forcing() {
+                walker.kill_children(&guard, libc::SIGKILL);
+            }
         }
         let mut timeout = if cfg!(target_os = "macos") {
             Duration::from_millis(250)
         } else {
             Duration::from_secs(86400)
         };
-        if let Some(at) = force_at {
+        if let Some(retirement) = &retirement {
             timeout = timeout.min(
-                if now >= at { next_kill } else { at }.saturating_duration_since(Instant::now()),
+                retirement.next_deadline().saturating_duration_since(std::time::Instant::now()),
             );
         }
-        if let Some(at) = abandon_at {
-            timeout = timeout.min(at.saturating_duration_since(Instant::now()));
-        }
         signal = signals.wait_from(timeout, parent)?;
+        // Darwin has no subreaper: remember members while they are still
+        // below us, before their parents exit and orphan them to launchd.
         #[cfg(target_os = "macos")]
-        if force_at.is_none() {
+        if retirement.is_none() {
             walker.remember(&mut guard);
         }
     }

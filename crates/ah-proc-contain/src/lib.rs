@@ -108,7 +108,7 @@
 //!   ignored signal ignored.
 //! - `command_supervisor`: the private re-exec (`ARGUMENT`,
 //!   `run_if_requested`, `executable`) that runs one command under a
-//!   dedicated subreaper.
+//!   dedicated subreaper and retires its tree with a `Retirement`.
 //!
 //! A branch launcher (a dedicated, single-threaded process per session — these
 //! are process-wide settings, never for a multi-session daemon) composes them:
