@@ -562,8 +562,12 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =0fedf3f2c90f487032616cc46639538cd2d78412=.
-      (2026-10-13: the gitlink moves to =0fedf3f=, which records the
+      reviewed platform commit =6fffb00c7fc030cc44b2d5783b0cc5732edab909=.
+      (2026-10-14: the gitlink moves to =6fffb00=, which records the
+      =libc= edge =config-core= gained for CAS configuration writes on Linux
+      in the platform =Cargo.lock=; the lock, the three contract oracles and
+      this record move with it.)
+      (2026-10-13: the gitlink had moved to =0fedf3f=, which records the
       =serde_json= edge =ah-config-types= gained for project materializer
       descriptors (WA2) in the platform =Cargo.lock=; the lock, the three
       contract oracles and this record move with it.)
@@ -679,7 +683,7 @@
       The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-HzmX8xjAOGYsC5+02f8llFdNXNFQyHmpzP8MOV01/fU== with lastModified =1791865476=.
+      reviewed platform lock NAR =sha256-rdOk/T3xOEO/FPM5d+10IAjhtfv05EQJRTQAXRMBANw== with lastModified =1791929176=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).
