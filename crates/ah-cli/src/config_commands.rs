@@ -364,9 +364,9 @@ fn remove_config_value(path: &std::path::Path, key: &str) -> Result<()> {
 
     let rendered = toml::to_string_pretty(&document)
         .map_err(|err| anyhow::anyhow!("failed to serialize config '{}': {err}", path.display()))?;
-    std::fs::write(path, rendered)
-        .map_err(|err| anyhow::anyhow!("failed to write config '{}': {err}", path.display()))?;
-    Ok(())
+    // Through the shared writer: atomic, mode-preserving, and it writes
+    // through a dotfiles-managed symlink instead of replacing it.
+    write_text_atomically(path, &rendered)
 }
 
 fn remove_toml_dotted(root: &mut toml::Value, dotted: &str) -> Result<bool> {
@@ -1408,6 +1408,28 @@ mod tests {
             "explain-security must show the org pin dropping the repo relaxation:\n{sec}"
         );
     }
+    /// `ah config set` and `ah config delete` write through a dotfiles-managed
+    /// symlink: the target is updated and the link survives both.
+    #[cfg(unix)]
+    #[test]
+    fn config_set_and_delete_write_through_a_symlinked_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("dotfiles-config.toml");
+        std::fs::write(&source, "[repo]\nname = \"keep-me\"\n").expect("seed source");
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&source, &link).expect("symlink");
+        let is_link = || std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink();
+
+        write_config_value(&link, "repo.task-runner", "just").expect("set through link");
+        assert!(is_link(), "`ah config set` replaced the symlink");
+        assert!(std::fs::read_to_string(&source).unwrap().contains("task-runner = \"just\""));
+
+        remove_config_value(&link, "repo.task-runner").expect("delete through link");
+        assert!(is_link(), "`ah config delete` replaced the symlink");
+        let content = std::fs::read_to_string(&source).unwrap();
+        assert!(!content.contains("task-runner") && content.contains("keep-me"));
+    }
+
     /// `write_config_key` preserves the value's TOML type, leaves every other
     /// key alone, and does not widen the file's permissions.
     ///

@@ -152,16 +152,14 @@ pub fn persist_selections(selections: &UserSelections) -> Result<(), OnboardConf
 }
 
 /// Write content to path atomically using temp file + rename.
+///
+/// Delegates to the shared config writer so a dotfiles-managed symlink at
+/// `path` is written through (its target is updated, the link survives) and a
+/// link into a read-only location fails with an actionable error instead of
+/// being replaced by a regular file.
 fn atomic_write(path: &Path, content: &str) -> io::Result<()> {
-    use std::io::Write as IoWrite;
-
-    let temp_path = path.with_extension("toml.tmp");
-    let mut file = std::fs::File::create(&temp_path)?;
-    file.write_all(content.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&temp_path, path)?;
-    Ok(())
+    config_core::writer::write_text_atomically(path, content)
+        .map_err(|err| io::Error::other(format!("{err:#}")))
 }
 
 /// Return user-scoped configuration file path.
@@ -377,5 +375,33 @@ mod tests {
         );
 
         std::env::remove_var(crate::user_home::AH_TEST_HOME_ENV);
+    }
+
+    /// Onboarding writes through a dotfiles-managed symlink instead of
+    /// replacing it with a regular file.
+    #[cfg(unix)]
+    #[test]
+    fn test_persist_writes_through_a_symlinked_config() {
+        let dir = TempDir::new().unwrap();
+        let source = dir.path().join("dotfiles-config.toml");
+        std::fs::write(&source, "ui = \"tui\"\n").unwrap();
+        let ah_home = dir.path().join("ah-home");
+        std::fs::create_dir_all(&ah_home).unwrap();
+        std::os::unix::fs::symlink(&source, ah_home.join("config.toml")).unwrap();
+        std::env::set_var("AH_HOME", &ah_home);
+
+        let selections = UserSelections {
+            multiplexer: "tmux".to_string(),
+            agents: vec!["codex".to_string()],
+        };
+        persist_selections(&selections).expect("persist should succeed");
+
+        let link = user_config_path();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        let content = std::fs::read_to_string(&source).unwrap();
+        assert!(content.contains("ui = \"tui\""));
+        assert!(content.contains("multiplexer = \"tmux\""));
+
+        std::env::remove_var("AH_HOME");
     }
 }

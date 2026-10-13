@@ -1,4 +1,4 @@
-<!-- cspell:words unscannable -->
+<!-- cspell:words unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW -->
 
 ## AH Configuration
 
@@ -23,6 +23,7 @@ Layered configuration supports system, user, repo, and repo-user scopes. Values 
   - macOS: `$HOME/Library/Application Support/agent-harbor/config.toml`
   - Windows: `%APPDATA%/agent-harbor/config.toml` (precedence is given to `~/.config` when both exist as noted below)
   - Custom (when `AH_HOME` is set): `$AH_HOME/config.toml`
+  - Consistent across OSes when the system file sets `user-config-location` — see [Choosing the user configuration location](#choosing-the-user-configuration-location-user-config-location)
 - Workspace file: `.agents/workspace.toml` of the workspace's one selected configuration source — the root checkout by default, or a dedicated repository at a pinned commit and path ([Workspace Repositories](Workspace-Repositories.md#configuration-source-and-precedence)). Members' `.agents/workspace.toml` files are never discovered.
 - Repo: `<repo>/.agents/config.toml`
 - Repo‑user: `<repo>/.agents/config.user.toml` (ignored by VCS; add to `.gitignore`)
@@ -32,6 +33,64 @@ A legacy `<workspace>/.ah/config.toml` is **not** a configuration location: it i
 Paths are illustrative; the CLI prints the exact search order in `ah config --explain` and logs them at debug level.
 
 The `AH_HOME` environment variable can override the default user configuration and data directory locations. When set, it changes the user configuration file to `$AH_HOME/config.toml` and the local SQLite database to `$AH_HOME/state.db` (see [State-Persistence.md](State-Persistence.md)).
+
+#### Choosing the user configuration location (`user-config-location`)
+
+The per-platform user locations above follow each OS's conventions, which is the
+right default. Operators who manage one configuration across several operating
+systems (a dotfiles repository linked into place by GNU Stow or Home Manager,
+say) want **one** location on every OS instead. The system-scope key
+`user-config-location` provides that switch:
+
+```toml
+# /etc/agent-harbor/config.toml
+# /Library/Application Support/agent-harbor/config.toml   (macOS)
+# %ProgramData%/agent-harbor/config.toml                   (Windows)
+user-config-location = "xdg"
+```
+
+| Value                        | User configuration file                                                                                                                          |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `"platform"` (default)       | The per-platform location listed above, unchanged (including the Windows `~/.config` precedence rule).                                           |
+| `"xdg"`                      | `$XDG_CONFIG_HOME/agent-harbor/config.toml` when `XDG_CONFIG_HOME` is set, otherwise `$HOME/.config/agent-harbor/config.toml` — on **every** OS. |
+| a path (`"~/…"` or absolute) | That file. A leading `~` expands to the home directory; relative paths are rejected.                                                             |
+
+Resolution happens **while loading**, because the key decides where the user
+layer comes from:
+
+1. `AH_HOME`, when set, wins: the user file is `$AH_HOME/config.toml` and
+   `user-config-location` is not consulted.
+2. Otherwise the environment variable `AH_USER_CONFIG_LOCATION` (same values)
+   wins over the system file. It exists for hosts without an administrator-
+   managed system file and for tests; like `AH_HOME` it is read before any
+   layer loads.
+3. Otherwise the loader reads the **system layer first**, takes
+   `user-config-location` from it, and only then resolves and loads the user
+   layer.
+
+The key is honored **only at system scope** (and through the environment
+variable). A value in any other layer — user, workspace file, repo, repo-user,
+`--config`, or a database layer — cannot influence where the user layer was
+read from; it is ignored and `ah config --explain` reports it as
+"`user-config-location` is only honored at system scope". Admin enforcement
+applies as for any system key.
+
+Only the **configuration file** moves. Data directories (credential vault,
+`state.db`, logs, caches) keep their per-platform locations, so switching the
+location never strands or duplicates state.
+
+Every writer that targets the user scope — `ah config set` without `--scope`
+or with `--scope user`, `ah servers add/remove`, onboarding, and the TUI
+Settings dialog — writes to the **resolved** location. `ah config --explain`
+prints the resolved user path together with the reason (default platform path,
+`xdg` from the system file, explicit path, `AH_USER_CONFIG_LOCATION`, or
+`AH_HOME`).
+
+When the resolved file does not exist, the user layer is simply empty, exactly
+as for the platform default; the loader never falls back to the platform path,
+so a configuration is never read from two places at once. A one-time notice
+names the old per-platform file when it exists and is non-empty, so a value
+left behind there after switching is not silently lost.
 
 ### Admin-enforced values
 
@@ -102,6 +161,91 @@ layer make a value binding on the layers that would otherwise override it. Pins
 are what enforce policy (an org admin pins a value developers cannot change; a
 developer pins a value their agents cannot change), independent of who wins the
 ordinary merge. See [Non-overridable pins](#non-overridable-pins-generalized).
+
+### Writing configuration files
+
+Several commands rewrite configuration files in place (`ah config set`,
+`ah servers add/remove`, onboarding, the TUI Settings dialog, `ah server
+remote-tasks`). Every such write goes through one writer with the guarantees
+below. They exist because configuration files are often **links** — a dotfiles
+repository linked into place by GNU Stow or Home Manager, sometimes as a chain
+(`~/.config/agent-harbor/config.toml` → a Home Manager store entry → a writable
+file in the operator's repository) — and because AH is not the only writer:
+editors, `git pull` in that repository, and several AH processes (CLI, TUI,
+daemon) may touch the same file.
+
+#### Links are preserved; the write lands at the destination
+
+The writer resolves the path through every link to the final file and performs
+the whole write **there**: the temporary file is created in the destination's
+directory, renamed over the destination, and the destination's existing mode
+is preserved. The links themselves are never replaced, so a linked
+configuration stays linked and the change appears in the operator's
+repository, where it can be reviewed and committed.
+
+If the destination is not writable (for example, the chain ends in a read-only
+store such as `/nix/store`, or the directory is read-only), the write fails
+with an error naming both the link and the resolved destination, and telling
+the operator to edit the source of the link. It never falls back to replacing
+the link with a regular file.
+
+A path that is not a link behaves exactly as before.
+
+#### Atomicity
+
+The new content is written to a temporary file in the destination directory,
+flushed (`fsync`), and moved into place with a single rename (then the
+directory is flushed), so a crash or a concurrent reader never observes a
+truncated file.
+
+#### Compare-and-swap: never overwrite a concurrent change
+
+Writes are **patches**: the writer reads the current file (the **base**),
+applies a key-level edit that preserves formatting and comments, and must not
+publish the result if the file changed after the base was read — otherwise an
+edit made in an editor, a `git pull` in the linked repository, or another AH
+process would be silently lost.
+
+No mainstream filesystem offers a content-conditional rename, so AH builds
+compare-and-swap from an **atomic swap** where the platform provides one:
+
+1. Read the base and record its fingerprint: SHA-256 of the content, plus
+   device, inode, size and modification time as a fast pre-check.
+2. Compute the patched content and write it to a temporary file in the
+   destination directory (as above).
+3. **Swap** the temporary file and the destination atomically:
+   - Linux: `renameat2(…, RENAME_EXCHANGE)` (ext4, XFS, Btrfs, tmpfs, F2FS and
+     others; some network and overlay filesystems refuse it).
+   - macOS: `renamex_np(…, RENAME_SWAP)` (APFS, HFS+).
+   - Windows: `ReplaceFileW` with a backup file, which atomically replaces the
+     destination and hands back the replaced file as the backup.
+4. The file swapped out (now at the temporary path, or the Windows backup) is
+   exactly what was in place at the instant of the swap. Compare it with the
+   base fingerprint:
+   - **Equal:** the swap was a valid compare-and-swap; delete the swapped-out
+     file. Done.
+   - **Different:** someone wrote in between. Swap back immediately, restoring
+     their version, then re-read it as the new base, re-apply the same
+     key-level patch, and retry from step 2. After a bounded number of
+     conflicts (default 5) the write fails with a conflict error naming the
+     file.
+
+The window in which a reader could observe AH's version before a swap-back is
+the few microseconds between steps 3 and 4, and only when a conflict actually
+happened; a lost update is impossible because the other writer's content is
+never discarded.
+
+Where no atomic swap is available (the call is unsupported on that
+filesystem), the writer falls back to **check-then-rename**: re-verify the
+fingerprint immediately before the plain rename. This narrows the race to the
+gap between the check and the rename but cannot close it; `ah config --explain`
+and debug logs record which commit method was used.
+
+AH's own processes additionally serialize their writes to one file with an
+advisory lock on a sidecar `<file>.lock` in the destination directory (`flock`
+on Unix, `LockFileEx` on Windows), so AH writers never race each other and the
+compare-and-swap only has to catch writers outside AH, which do not take the
+lock.
 
 ### A layer that does not load
 
@@ -1343,6 +1487,7 @@ Session-viewer and built-in-multiplexer behavior (`SessionViewer`,
 
 - CLI flags override environment, which override repo-user, repo, user, then system scope.
 - On Windows, `~/.config` takes precedence over `%APPDATA%` only when both are present.
+- Every writer of a configuration file (`ah config set|delete`, `ah servers add|remove`, `ah onboard`, the TUI Settings Dialog, `ah extras`, …) writes atomically and **through symlinks**: when the file is a symlink (or a chain of them, as Home Manager produces), the final target is replaced and every link is kept. If the target is not writable — for example it resolves into the read-only `/nix/store` — the write fails with an error naming the link and its target; the link is never replaced by a regular file.
 - The CLI can read, write, and explain config values via `ah config`.
 - Backend selection: if `remote-server` is set (by flag/env/config), AH uses the REST API; otherwise it uses the local SQLite database.
 - Repo detection: when `--repo` is not specified, AH walks parent directories to find a VCS root among supported systems; commands requiring a repo fail with a clear error when none is found.
@@ -1401,7 +1546,8 @@ api-key = "ah_sec_..."
 
 [servers.office-2]
 url = "https://ah.office-2.corp/api"
-api-key = "ah_sec_..."
+auth_mode = "api_key"
+api_key_file = "~/.config/agent-harbor/keys/office-2.apikey"  # preferred over an inline key
 
 # Legacy backward-compatibility format (automatically aliased to [servers.<name>]):
 # [[server]]
@@ -1427,6 +1573,10 @@ kind = "devcontainer"   # a named sandbox profile; see Sandboxing/Sandbox-Profil
 # The legacy `[[sandbox-profile]] name = "container" type = "container"` list is
 # still read, as this keyed form, with a deprecation warning.
 ```
+
+Catalog keys are written in `snake_case` (`auth_mode`, `api_key`, `api_key_file`, `user_id`) by `ah servers add`; the kebab-case spellings (`auth-mode`, `api-key`, `api-key-file`, `user-id`) are accepted too. `api_key_file` has the same semantics as `[[llm-provider]] api-key-file`: `~` is expanded, surrounding whitespace is trimmed, a missing or unreadable file is an error, and it takes precedence over an inline `api_key`.
+
+`ah servers add <name> <url> --api-key-file <path>` records the reference. `ah servers add <name> <url> --api-key <key>` writes the key inline into a plain config file, but when the user config is a symlink (or sits in a symlinked directory) — i.e. it is managed by dotfiles tooling and may be committed — the key is instead stored in `<config dir>/keys/<name>.apikey` (mode `0600`, directory `0700`; the directory of the link, not of its target) and referenced via `api_key_file`. `ah servers list` never prints key material.
 
 Flags and mapping:
 

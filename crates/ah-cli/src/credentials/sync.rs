@@ -197,7 +197,8 @@ pub async fn run_sync_command(
 /// Resolve the sync target to `(base_url, api_key)`.
 ///
 /// A `[servers.<name>]` catalog entry (written by `ah servers add`) takes
-/// precedence: an `api_key` entry returns its key so the transport uses the OSS
+/// precedence: an `api_key` entry returns its key (from `api_key_file` when set,
+/// else the inline `api_key`) so the transport uses the OSS
 /// `Authorization: ApiKey <key>` scheme; an `oauth2`/`header` entry returns its
 /// URL with no key (the SessionStore JWT path). A raw URL or an unknown name
 /// falls through to [`crate::login::resolve_server`].
@@ -205,14 +206,14 @@ fn resolve_sync_target(
     server_arg: Option<&str>,
     config: &ConfigResult,
 ) -> Result<(String, Option<String>)> {
-    use ah_config_types::server::ServerAuthMode;
     if let Some(name) = server_arg {
         let catalog = crate::server_catalog::load_catalog(&config.paths.user).unwrap_or_default();
         if let Some(entry) = catalog.get(name) {
-            let api_key = match entry.auth_mode {
-                ServerAuthMode::ApiKey => entry.api_key.clone(),
-                _ => None,
-            };
+            // `api_key_file` (preferred) then inline `api_key`; other modes
+            // resolve to no key without touching any file.
+            let api_key = entry
+                .resolve_api_key()
+                .map_err(|err| anyhow::anyhow!("server '{name}': {err}"))?;
             return Ok((entry.url.clone(), api_key));
         }
     }
