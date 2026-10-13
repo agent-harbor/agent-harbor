@@ -31,8 +31,8 @@
 //!   re-sent. A terminal **hangup** is the exception: the kernel sends its
 //!   `SIGHUP` to the session leader alone (`tty_signal_session_leader`), so a
 //!   launcher that leads its session — started directly as a terminal's or a
-//!   multiplexer pane's command — always re-sends it; the command did not
-//!   receive it;
+//!   multiplexer pane's command — always re-sends it, with the `SIGCONT` the
+//!   kernel pairs it with; the command did not receive it;
 //! - a signal marked as one of a stop sent to **every process of a tree**
 //!   individually (`si_code == SI_QUEUE` with the value
 //!   [`ah_proc_contain::walk::TREE_SIGNAL`]: the command supervisor's, or a
@@ -50,7 +50,7 @@
 //! A signal this launcher inherited ignored (`nohup`: `SIGHUP`) stays
 //! ignored, for it and — through `fork` and `execve` — for the command.
 
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use nix::libc;
 
@@ -63,6 +63,11 @@ static TARGET: AtomicI32 = AtomicI32::new(0);
 static PENDING: AtomicI32 = AtomicI32::new(0);
 /// The launcher that installed the handlers.
 static LAUNCHER: AtomicI32 = AtomicI32::new(0);
+/// Whether that launcher leads its session (`getsid(0) == getpid()`), decided
+/// once at [`Forwarding::install`]: a process cannot stop being a session
+/// leader, and the handler then needs no syscall beyond POSIX's
+/// async-signal-safe set to know it.
+static SESSION_LEADER: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn forward(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
     // Async-signal-safe only: atomics, getpid, kill, signal, raise.
@@ -82,18 +87,26 @@ extern "C" fn forward(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut l
             PENDING.store(signal, Ordering::SeqCst);
             return;
         }
+        let session_leader = SESSION_LEADER.load(Ordering::SeqCst);
         if !info.is_null()
             && command_received(
                 signal,
                 &*info,
                 libc::getpgid(target),
                 libc::getpgrp(),
-                libc::getsid(0) == libc::getpid(),
+                session_leader,
             )
         {
             return;
         }
         libc::kill(target, signal);
+        if !info.is_null() && is_terminal_hangup(signal, &*info) && session_leader {
+            // The kernel pairs a hangup's SIGHUP with SIGCONT, to the session
+            // leader alone; pass that on too, so a command stopped with its
+            // group (Ctrl-Z with no job-control shell) wakes up to handle the
+            // hangup rather than leaving the launcher waiting on it forever.
+            libc::kill(target, libc::SIGCONT);
+        }
     }
 }
 
@@ -111,7 +124,7 @@ fn command_received(
     match info.si_code {
         // A hangup reaches only the session leader: if that is this launcher,
         // nobody else in its group was sent it.
-        libc::SI_KERNEL if signal == libc::SIGHUP && session_leader => false,
+        libc::SI_KERNEL if is_terminal_hangup(signal, info) && session_leader => false,
         libc::SI_KERNEL => command_group == own_group,
         // SAFETY: a queued signal's `si_value` is set by its sender.
         libc::SI_QUEUE => {
@@ -119,6 +132,11 @@ fn command_received(
         }
         _ => false,
     }
+}
+
+/// Whether `signal`/`info` is the kernel's terminal hangup.
+fn is_terminal_hangup(signal: libc::c_int, info: &libc::siginfo_t) -> bool {
+    signal == libc::SIGHUP && info.si_code == libc::SI_KERNEL
 }
 
 /// Re-sends [`FORWARDED`] signals to the command while alive; restores the
@@ -135,6 +153,11 @@ impl Forwarding {
         TARGET.store(0, Ordering::SeqCst);
         PENDING.store(0, Ordering::SeqCst);
         LAUNCHER.store(std::process::id() as i32, Ordering::SeqCst);
+        // SAFETY: plain syscalls with no arguments that can fail here.
+        SESSION_LEADER.store(
+            unsafe { libc::getsid(0) == libc::getpid() },
+            Ordering::SeqCst,
+        );
         let mut previous = Vec::with_capacity(FORWARDED.len());
         for signal in FORWARDED {
             // SAFETY: a zeroed sigaction is a valid starting point; the
@@ -349,6 +372,53 @@ mod tests {
         );
 
         drop(forwarding);
+    }
+
+    /// Through the real handler: a launcher that leads its session passes a
+    /// terminal hangup on to a command in its own group, followed by the
+    /// SIGCONT the kernel pairs it with.
+    #[test]
+    fn a_session_leader_forwards_a_hangup_and_its_sigcont() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let log = dir.path().join("signals");
+        let ready = log.with_extension("ready");
+        let child = Owned(
+            std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    &format!(
+                        "trap 'echo HUP >> {log}' HUP; trap 'echo CONT >> {log}' CONT; \
+                         touch {ready}; while :; do sleep 0.02; done",
+                        log = log.display(),
+                        ready = ready.display()
+                    ),
+                ])
+                .spawn()
+                .expect("spawn the recording shell"),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the recording shell did not start"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let forwarding = Forwarding::install().expect("install");
+        // This test process does not lead a session; the handler reads the
+        // flag install() decided, so the session-leader case is set directly.
+        SESSION_LEADER.store(true, Ordering::SeqCst);
+        forwarding.target(nix::unistd::Pid::from_raw(child.0.id() as i32));
+        queue_to_self(libc::SIGHUP, libc::SI_KERNEL, 0);
+        settle();
+        let seen = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(
+            seen.lines().collect::<Vec<_>>(),
+            vec!["HUP", "CONT"],
+            "the hangup and its SIGCONT are passed on once each: {seen:?}"
+        );
+        drop(forwarding);
+        SESSION_LEADER.store(false, Ordering::SeqCst);
     }
 
     fn kernel_info(signal: libc::c_int) -> libc::siginfo_t {
