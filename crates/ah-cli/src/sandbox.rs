@@ -1614,27 +1614,27 @@ impl SandboxRunArgs {
         // `ah agent fs snapshot`).
         if let Ok(exe) = std::env::current_exe() {
             if let Some(exe_dir) = exe.parent() {
-                let exe_dir_str = exe_dir.to_string_lossy().to_string();
-                let existing_path = env_vars
-                    .iter()
-                    .find(|(k, _)| k == "PATH")
-                    .map(|(_, v)| v.clone())
-                    .unwrap_or_default();
-                // Use the platform-native PATH separator (`;` on Windows,
-                // `:` elsewhere).  A hard-coded `:` was corrupting Windows
-                // PATH: the prepended entry got fused with the first real
-                // entry across a `;`, dropping that real entry from the
-                // search.  In our setup this dropped the MinGW gcc dir, so
-                // inside-sandbox `gcc` resolved to a stranded `gcc.exe`
-                // shim that cannot find its companion cc1.
-                let sep = if cfg!(windows) { ';' } else { ':' };
-                let new_path = if existing_path.is_empty() {
-                    exe_dir_str
-                } else {
-                    format!("{exe_dir_str}{sep}{existing_path}")
-                };
-                env_vars.retain(|(k, _)| k != "PATH");
-                env_vars.push(("PATH".to_string(), new_path));
+                prepend_to_path_env_var(&mut env_vars, &exe_dir.to_string_lossy(), cfg!(windows));
+            }
+        }
+        // A `PATH` past cmd.exe's limit breaks every bare-name command a
+        // `cmd /c` script runs ("'ping' is not recognized"), inside the
+        // sandbox exactly as on the host. Name the cause in the log instead
+        // of leaving the child's error to be misread as a sandbox defect.
+        #[cfg(windows)]
+        if let Some((name, value)) =
+            env_vars.iter().find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+        {
+            let chars = value.encode_utf16().count();
+            if chars > CMD_EXE_MAX_SEARCHABLE_PATH_CHARS {
+                tracing::warn!(
+                    variable = %name,
+                    chars,
+                    limit = CMD_EXE_MAX_SEARCHABLE_PATH_CHARS,
+                    "the sandboxed command's PATH is longer than cmd.exe can search; \
+                     bare command names run through cmd.exe will not be found \
+                     (shorten the host PATH: remove duplicate and missing entries)"
+                );
             }
         }
 
@@ -7503,6 +7503,110 @@ fn set_child_pwd_to_working_dir(env_vars: &mut Vec<(String, String)>, working_di
     ah_core::child_working_dir::set_child_pwd_env_var(env_vars, working_dir);
 }
 
+/// The longest `PATH` value `cmd.exe` can still search, in characters.
+///
+/// `cmd.exe` caps a command line and a variable expansion at 8191
+/// characters (<https://learn.microsoft.com/en-us/troubleshoot/windows-client/shell-experience/command-line-string-limitation>),
+/// and its command search gives up *entirely* — every bare name, even
+/// `ping` in System32, reports "is not recognized" — once `PATH` is longer.
+/// Measured 2026-10-13: an 8191-character `PATH` still resolves `ping`, an
+/// 8192-character one does not. Used only for diagnostics: the sandbox
+/// hands its child the host's `PATH` (§ 1.2 of
+/// `specs/Sandboxing/Local-Sandboxing-on-Windows.md`) and never truncates it.
+#[cfg(windows)]
+const CMD_EXE_MAX_SEARCHABLE_PATH_CHARS: usize = 8191;
+
+/// Prepend `dir` to the `PATH` variable in `env_vars`, the environment a
+/// sandboxed child will receive.
+///
+/// `windows` selects the platform's rules (a parameter rather than
+/// `cfg!(windows)` so both sets are unit-tested on every host):
+///
+/// - **Variable names are case-insensitive on Windows**
+///   (<https://learn.microsoft.com/en-us/windows/win32/procthread/environment-variables>).
+///   A parent started from Explorer, `cmd.exe` or PowerShell carries the
+///   variable as `Path`, not `PATH`. Matching only `PATH` used to miss it,
+///   so the child received *two* entries — `Path=<host PATH>` and
+///   `PATH=<dir>` — and which one a program saw depended on how it read its
+///   environment block. The existing variable is updated in place, under the
+///   parent's own spelling, and any other spelling of it is dropped.
+/// - **An entry is never duplicated.** When `dir` is already on `PATH`
+///   (under any spelling the platform's search treats as the same
+///   directory), that occurrence is moved to the front rather than a second
+///   copy added. Lookup order is identical — the first occurrence wins
+///   either way — and the child's `PATH` stays exactly as long as the
+///   host's, so the sandbox cannot be what pushes it past `cmd.exe`'s
+///   search limit (`CMD_EXE_MAX_SEARCHABLE_PATH_CHARS`).
+fn prepend_to_path_env_var(env_vars: &mut Vec<(String, String)>, dir: &str, windows: bool) {
+    let is_path_name = |name: &str| {
+        if windows {
+            name.eq_ignore_ascii_case("PATH")
+        } else {
+            name == "PATH"
+        }
+    };
+    let Some(index) = env_vars.iter().position(|(name, _)| is_path_name(name)) else {
+        env_vars.push(("PATH".to_string(), dir.to_string()));
+        return;
+    };
+    let name = env_vars[index].0.clone();
+    let new_value = prepend_path_list_entry(&env_vars[index].1, dir, windows);
+    // Drop every spelling of the variable, then re-add it once under the
+    // parent's own name at its original position.
+    env_vars.retain(|(key, _)| !is_path_name(key));
+    env_vars.insert(index.min(env_vars.len()), (name, new_value));
+}
+
+/// `dir` followed by the entries of the search-path list `existing` that do
+/// not name the same directory (see [`prepend_to_path_env_var`]). Empty
+/// entries are kept: on Unix an empty entry means the current directory.
+fn prepend_path_list_entry(existing: &str, dir: &str, windows: bool) -> String {
+    // Windows' separator is `;` and Unix's `:` — a hard-coded `:` once fused
+    // the prepended entry with the first real Windows entry and dropped it
+    // from the search.
+    let sep = if windows { ';' } else { ':' };
+    if existing.is_empty() {
+        return dir.to_string();
+    }
+    let key = |entry: &str| path_list_entry_key(entry, windows);
+    let dir_key = key(dir);
+    let mut out = String::with_capacity(dir.len() + 1 + existing.len());
+    out.push_str(dir);
+    for entry in existing.split(sep) {
+        if !entry.is_empty() && key(entry) == dir_key {
+            continue;
+        }
+        out.push(sep);
+        out.push_str(entry);
+    }
+    out
+}
+
+/// The form under which the platform's search treats two `PATH` entries as
+/// the same directory: on Windows, case-insensitive, with `/` and `\`
+/// equivalent and trailing separators ignored; on Unix, byte-exact apart
+/// from trailing `/`.
+fn path_list_entry_key(entry: &str, windows: bool) -> String {
+    if windows {
+        let normalized = entry.replace('/', "\\").to_ascii_lowercase();
+        let trimmed = normalized.trim_end_matches('\\');
+        // `C:\` must not become `C:`, which is drive-relative (the current
+        // directory on C:), i.e. a different entry.
+        if trimmed.is_empty() || trimmed.ends_with(':') {
+            normalized
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        let trimmed = entry.trim_end_matches('/');
+        if trimmed.is_empty() {
+            entry.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
 /// Parse a boolean flag string (yes/no, true/false, 1/0)
 pub fn parse_bool_flag(s: &str) -> Result<bool> {
     match s.to_lowercase().as_str() {
@@ -8065,6 +8169,103 @@ mod tests {
             find_shim_library_in_dir(&lib, "agentharborfs_interpose_shim").as_deref(),
             Some(agentharborfs_shim.as_path()),
             "AgentHarborFS interpose lookup must not be captured by the sandbox shim"
+        );
+    }
+
+    /// Regression (agent-harbor-pm `issues/2026-10-12-the-backstore-lifecycle-
+    /// tests-sandboxed-cmd-cannot-find-ping-under-nextest.md`): a parent whose
+    /// variable is spelled `Path` — the Windows default outside MSYS — must
+    /// not hand the child a second, `PATH=<ah dir>`-only entry.
+    #[test]
+    fn windows_path_prepend_updates_the_parents_own_spelling_once() {
+        let mut env_vars = vec![
+            (
+                "ComSpec".to_string(),
+                r"C:\WINDOWS\system32\cmd.exe".to_string(),
+            ),
+            (
+                "Path".to_string(),
+                r"C:\WINDOWS\system32;C:\WINDOWS".to_string(),
+            ),
+            ("TEMP".to_string(), r"C:\t".to_string()),
+        ];
+        prepend_to_path_env_var(&mut env_vars, r"C:\ah\bin", true);
+        let path_entries: Vec<&(String, String)> =
+            env_vars.iter().filter(|(name, _)| name.eq_ignore_ascii_case("PATH")).collect();
+        assert_eq!(
+            path_entries,
+            vec![&(
+                "Path".to_string(),
+                r"C:\ah\bin;C:\WINDOWS\system32;C:\WINDOWS".to_string()
+            )],
+            "exactly one PATH variable, under the parent's spelling, carrying the host entries"
+        );
+        assert_eq!(
+            env_vars.len(),
+            3,
+            "unrelated variables are kept: {env_vars:?}"
+        );
+    }
+
+    /// Regression (same issue): when the `ah` directory is already on `PATH`
+    /// (as under nextest, which puts the target dir there, in a different
+    /// spelling), the sandbox must not lengthen `PATH` with a duplicate — it
+    /// moves the entry to the front instead.
+    #[test]
+    fn windows_path_prepend_moves_an_existing_entry_instead_of_duplicating_it() {
+        let host = r"C:/ah-targets/t\debug\deps;C:/ah-targets/t\debug\;C:\WINDOWS\system32";
+        let mut env_vars = vec![("PATH".to_string(), host.to_string())];
+        prepend_to_path_env_var(&mut env_vars, r"C:\AH-TARGETS\t\debug", true);
+        assert_eq!(
+            env_vars,
+            vec![(
+                "PATH".to_string(),
+                r"C:\AH-TARGETS\t\debug;C:/ah-targets/t\debug\deps;C:\WINDOWS\system32".to_string()
+            )]
+        );
+        assert!(
+            env_vars[0].1.len() <= host.len(),
+            "the child's PATH must not be longer than the host's when the entry was present"
+        );
+    }
+
+    #[test]
+    fn path_prepend_keeps_unix_semantics() {
+        // Case matters on Unix, an empty entry (current directory) is kept,
+        // and a `Path` variable is a different variable.
+        let mut env_vars = vec![
+            ("Path".to_string(), "/unrelated".to_string()),
+            (
+                "PATH".to_string(),
+                "/opt/AH/bin:/usr/bin::/opt/ah/bin/".to_string(),
+            ),
+        ];
+        prepend_to_path_env_var(&mut env_vars, "/opt/ah/bin", false);
+        assert_eq!(
+            env_vars,
+            vec![
+                ("Path".to_string(), "/unrelated".to_string()),
+                (
+                    "PATH".to_string(),
+                    "/opt/ah/bin:/opt/AH/bin:/usr/bin:".to_string()
+                ),
+            ]
+        );
+        let mut empty = Vec::new();
+        prepend_to_path_env_var(&mut empty, "/opt/ah/bin", false);
+        assert_eq!(empty, vec![("PATH".to_string(), "/opt/ah/bin".to_string())]);
+    }
+
+    #[test]
+    fn windows_path_entry_identity_keeps_drive_roots_distinct_from_drive_relative() {
+        assert_eq!(path_list_entry_key(r"C:\", true), r"c:\");
+        assert_ne!(
+            path_list_entry_key(r"C:\", true),
+            path_list_entry_key("C:", true)
+        );
+        assert_eq!(
+            path_list_entry_key(r"C:/Windows/System32/", true),
+            path_list_entry_key(r"c:\windows\system32", true)
         );
     }
 

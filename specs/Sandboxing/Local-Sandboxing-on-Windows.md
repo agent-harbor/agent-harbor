@@ -473,6 +473,30 @@ Behavior:
 
 - If cohort state is unavailable, the shim **fails closed** rather than returning unfiltered host results.
 
+#### The child's `PATH` is the host's (§ 1.2)
+
+In interpose mode the sandboxed command gets `ah`'s own environment plus the session's control
+variables, and its `PATH` is the host's with one change: the directory holding `ah` is put first, so
+scripts in the sandbox can run `ah` subcommands. Environment variable names are case-insensitive on
+Windows ([Environment Variables](https://learn.microsoft.com/en-us/windows/win32/procthread/environment-variables)),
+so the variable is updated under the parent's own spelling (`Path` when `ah` was started from
+Explorer, `cmd.exe` or PowerShell). If `ah`'s directory is already on `PATH`, that entry is moved to
+the front rather than a second copy added, so the child's `PATH` is never longer than the host's.
+Until 2026-10-13 only a variable spelled `PATH` was recognised: a parent with `Path` gave the child
+two variables, `Path=<host PATH>` and `PATH=<ah's directory>`, and which one a program read depended on
+how it searched its environment block. Pinned by the `sandbox::tests::*path_prepend*` unit tests
+(`crates/ah-cli/src/sandbox.rs`).
+
+`cmd.exe` resolves **no** bare command name — not even `ping` in System32 — once `PATH` is longer
+than 8191 characters ([Command prompt line string limitation](https://learn.microsoft.com/en-us/troubleshoot/windows-client/shell-experience/command-line-string-limitation);
+measured: 8191 resolves, 8192 does not). That is host behaviour, which the sandbox passes through
+unchanged: it never truncates `PATH`, and it logs a warning when the child's `PATH` is past the
+limit. The test harness keeps its own `PATH` under the limit (`scripts/run-test-suite.sh`, via
+`scripts/lib/windows-search-path.sh`, which drops duplicate entries and entries naming no
+directory); `sandboxed_cmd_resolves_a_system32_tool_by_bare_name` in
+`crates/ah-cli/tests/sandbox_backstore_lifecycle_windows.rs` pins that a sandboxed `cmd.exe`
+resolves `ping`.
+
 ### 4.5 Process object DACLs as the enforcement backstop
 
 - Every sandbox process object is created with a DACL that grants debug/terminate/query rights to:

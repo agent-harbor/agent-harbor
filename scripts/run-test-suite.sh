@@ -106,6 +106,24 @@ MINGW* | MSYS* | CYGWIN* | Windows_NT) _is_windows=1 ;;
 *) _is_windows=0 ;;
 esac
 
+# ── Windows: a PATH cmd.exe can still search ──────────────────────────────
+# Past 8191 characters cmd.exe resolves no bare command name at all, so every
+# `cmd /c` a test runs — directly or inside `ah sandbox` — fails with "'ping'
+# is not recognized". The user's PATH, the dev env and nextest's per-test
+# prefix together exceeded that on the Windows dev host, mostly through
+# entries naming directories that no longer exist. Drop duplicate and missing
+# entries (keeping missing ones inside this checkout, which a step of the run
+# may create); lookups are unchanged. See scripts/lib/windows-search-path.sh.
+if ((_is_windows)); then
+  # shellcheck source=lib/windows-search-path.sh
+  source "$(dirname "${BASH_SOURCE[0]}")/lib/windows-search-path.sh"
+  _path_dropped_log="$(mktemp)"
+  PATH="$(ah_windows_search_path_normalize "$PATH" "${_wt_root:-$PWD}" 2>"$_path_dropped_log")"
+  export PATH
+  echo "PATH: removed $(grep -c '^dropped duplicate ' "$_path_dropped_log") duplicate and $(grep -c '^dropped missing ' "$_path_dropped_log") missing entries (cmd.exe searches at most ${AH_CMD_EXE_MAX_SEARCHABLE_PATH_CHARS} characters)"
+  rm -f "$_path_dropped_log"
+fi
+
 # Some `just test-*` recipes use a shebang body and therefore bypass Just's
 # configured scripts/nix-env.sh shell. Establish the same Cargo boundary here
 # so every wrapped Unix test build gets checkout-local workspace-member
