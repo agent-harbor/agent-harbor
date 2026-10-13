@@ -6210,22 +6210,24 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         // Connect to the task manager socket
         match ipc_connect(std::path::Path::new(task_manager_socket)).await {
             Ok(stream) => {
-                // First, send the session ID (length-prefixed)
+                // Open with the typed recorder-control registration. The
+                // per-user daemon's `task_manager_sock` reads only framed
+                // registrations: the raw length-prefixed session id this
+                // recorder used to send made it drop the connection, so the
+                // inbound reader below died with "early eof" and nothing this
+                // recorder forwarded reached a follower.
                 let session_id = args.session_id.as_ref().unwrap_or(&"unknown".to_string()).clone();
-                let session_id_bytes = session_id.as_bytes();
-                let session_id_len = session_id_bytes.len() as u32;
-                let len_bytes = session_id_len.to_le_bytes();
+                let registration = TaskManagerMessage::RegisterRecorderControl(
+                    ah_core::task_manager_wire::RegisterRecorderControlPayload::new(
+                        &session_id,
+                        args.session_socket.as_deref().map(std::path::Path::new),
+                    ),
+                );
 
                 let (mut reader, mut writer) = tokio::io::split(stream);
 
-                if let Err(e) = writer.write_all(&len_bytes).await {
-                    warn!(
-                        "Failed to send session ID length to task manager socket: {}",
-                        e
-                    );
-                    None
-                } else if let Err(e) = writer.write_all(session_id_bytes).await {
-                    warn!("Failed to send session ID to task manager socket: {}", e);
+                if let Err(e) = registration.write_to(&mut writer).await {
+                    warn!("Failed to register with task manager socket: {}", e);
                     None
                 } else {
                     info!("Task manager event streaming socket established");
@@ -6233,6 +6235,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     // Spawn listener for inbound inject messages
                     let inject_tx = tm_inject_tx.clone();
                     let signal_tx = tm_signal_tx.clone();
+                    let resize_tx = session_resize_tx.clone();
                     tokio::spawn(async move {
                         loop {
                             match TaskManagerMessage::read_from(&mut reader).await {
@@ -6242,11 +6245,17 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 Ok(TaskManagerMessage::Signal(sig)) => {
                                     let _ = signal_tx.send(sig);
                                 }
+                                // The task manager's explicit "resize agent to
+                                // fit" (`TaskController::inject_resize`) — the
+                                // same request a follower makes on the session
+                                // socket, so it takes the same route.
+                                Ok(TaskManagerMessage::PtyResize(size)) => {
+                                    let _ = resize_tx.send(size);
+                                }
                                 Ok(TaskManagerMessage::SendPrompt(_))
                                 | Ok(TaskManagerMessage::SessionEvent(_))
                                 | Ok(TaskManagerMessage::SessionEventSeq(_))
                                 | Ok(TaskManagerMessage::PtyData(_))
-                                | Ok(TaskManagerMessage::PtyResize(_))
                                 | Ok(TaskManagerMessage::CommandChunk(_))
                                 | Ok(TaskManagerMessage::PtyExit(_))
                                 | Ok(TaskManagerMessage::ExitStatus(_))
@@ -6262,6 +6271,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 | Ok(TaskManagerMessage::PromptSubscriberReady(_))
                                 | Ok(TaskManagerMessage::TerminalStatusPublished(_))
                                 | Ok(TaskManagerMessage::ProducerDrained(_))
+                                | Ok(TaskManagerMessage::RegisterRecorderControl(_))
                                 | Ok(TaskManagerMessage::DeliverQuestionAnswer(_)) => {
                                     // PTY recorder doesn't handle SendPrompt — that's
                                     // for the ACP launcher's socket reader.

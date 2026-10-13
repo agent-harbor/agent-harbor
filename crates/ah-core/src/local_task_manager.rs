@@ -60,6 +60,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PromptSubscriberReady(_) => "PromptSubscriberReady",
         TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
         TaskManagerMessage::ProducerDrained(_) => "ProducerDrained",
+        TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
     }
 }
 
@@ -2919,6 +2920,13 @@ impl GenericLocalTaskManager {
                         "Ignoring RegisterSession frame on local task manager socket"
                     );
                 }
+                Ok(TaskManagerMessage::RegisterRecorderControl(_)) => {
+                    // A registration is only valid as the opening frame.
+                    tracing::trace!(
+                        session_id = %session_id,
+                        "Ignoring repeated RegisterRecorderControl frame on local task manager socket"
+                    );
+                }
                 Ok(TaskManagerMessage::RegisterRunner(_)) => {
                     // RegisterRunner is the versioned daemon-mediated
                     // aggregator handshake; local task manager sockets should
@@ -3195,6 +3203,14 @@ impl GenericLocalTaskManager {
                 Ok(TaskManagerConnectionRegistration::PromptSubscriber(
                     session_id,
                 ))
+            }
+            // The PTY recorder's typed control opener: the same registration
+            // as the legacy raw-id opener below. This manager allocates the
+            // session socket itself, so the announced one is not needed.
+            Ok(TaskManagerMessage::RegisterRecorderControl(payload)) => {
+                String::from_utf8(payload.session_id)
+                    .map(TaskManagerConnectionRegistration::Recorder)
+                    .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in session ID: {}", e))
             }
             Ok(other) => anyhow::bail!(
                 "recorder opening frame must register a session, got {}",

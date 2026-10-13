@@ -3186,22 +3186,40 @@ impl TaskExecutor {
     pub async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
         let mut payload = message.as_bytes().to_vec();
         payload.push(b'\n');
+        self.deliver_terminal_control(session_id, TaskManagerMessage::InjectInput(payload))
+            .await
+    }
+
+    /// Hand one terminal control frame (`InjectInput` or `PtyResize`) to the
+    /// recorder that owns `session_id`'s PTY.
+    ///
+    /// The recorder's control connection is tried first — registered by this
+    /// executor's own task-manager socket, or by the per-user daemon's
+    /// recording aggregator through [`Self::attach_recorder_control`] for a
+    /// CLI-launched session. When there is none (or it has just closed), the
+    /// recorder's follower session socket is the same PTY reached the way an
+    /// attached `ah` terminal reaches it: a *passthrough* recorder never takes
+    /// a recorder-control registration and serves input only there. A session
+    /// with neither is an error, never a silent success — callers report it.
+    async fn deliver_terminal_control(
+        &self,
+        session_id: &str,
+        frame: TaskManagerMessage,
+    ) -> anyhow::Result<()> {
         let sender = {
             let guard = self.recorder_senders.lock().await;
             guard.get(session_id).cloned()
         };
-        if let Some(sender) = sender {
-            return sender.send(TaskManagerMessage::InjectInput(payload)).map_err(|error| {
-                anyhow::anyhow!("failed to queue terminal input for session {session_id}: {error}")
-            });
-        }
+        let frame = match sender {
+            Some(sender) => match sender.send(frame) {
+                Ok(()) => return Ok(()),
+                // The connection closed between lookup and send; its cleanup
+                // has not run yet. Try the session socket instead.
+                Err(mpsc::error::SendError(frame)) => frame,
+            },
+            None => frame,
+        };
 
-        // A *passthrough* recorder does not take a recorder-control
-        // registration: its task-manager connection is a write-only typed
-        // event runner, and it serves follower input on its own session
-        // socket instead. That socket is the same PTY, reached the way an
-        // attached `ah` terminal reaches it, so terminal delivery works for
-        // both recorder flavours rather than only the raw one.
         let socket_path = self.session_socket_path(session_id).await.ok_or_else(|| {
             anyhow::anyhow!("no recorder connection available for session {session_id}")
         })?;
@@ -3213,11 +3231,51 @@ impl TaskExecutor {
                     socket_path.display()
                 )
             })?;
-        TaskManagerMessage::InjectInput(payload)
+        frame
             .write_to(&mut stream)
             .await
             .with_context(|| format!("failed to write terminal input to session {session_id}"))?;
         Ok(())
+    }
+
+    /// Adopt a PTY recorder's control connection that connected to a listener
+    /// this executor does not own — the per-user daemon's recording
+    /// aggregator, which read its `RegisterRecorderControl` opener — so
+    /// `inject_message` / `inject_bytes` / `inject_resize` / runtime signals
+    /// reach it exactly as they reach a recorder this executor launched.
+    ///
+    /// `sender` replaces any previous registration for the session (a
+    /// reconnecting recorder supersedes its stale self); `session_socket`,
+    /// when announced, is remembered as the fallback route.
+    pub async fn attach_recorder_control(
+        &self,
+        session_id: &str,
+        sender: mpsc::UnboundedSender<TaskManagerMessage>,
+        session_socket: Option<PathBuf>,
+    ) {
+        self.recorder_senders.lock().await.insert(session_id.to_string(), sender);
+        if let Some(path) = session_socket {
+            self.session_socket_paths.lock().await.insert(session_id.to_string(), path);
+        }
+    }
+
+    /// Undo [`Self::attach_recorder_control`] — but only if `sender` is still
+    /// the registered one, so a recorder that already reconnected is not
+    /// unregistered by its predecessor's late cleanup.
+    pub async fn detach_recorder_control(
+        &self,
+        session_id: &str,
+        sender: &mpsc::UnboundedSender<TaskManagerMessage>,
+    ) {
+        remove_recorder_sender_if_current(&self.recorder_senders, session_id, &sender.downgrade())
+            .await;
+    }
+
+    /// Fan a recorder's terminal frame (`PtyData` / `PtyResize` / `PtyExit` /
+    /// `CommandChunk`) out to terminal followers and the session's backlog —
+    /// the `TaskSocketHub` `/pty` and `/terminal` read from.
+    pub async fn publish_terminal_frame(&self, session_id: &str, frame: TaskManagerMessage) {
+        self.task_socket_hub.record(session_id, frame).await;
     }
 
     /// Snapshot whether a launcher capable of consuming structured prompts is
@@ -3282,58 +3340,26 @@ impl TaskExecutor {
     }
 
     /// Inject raw bytes into the session PTY (no newline).
+    ///
+    /// Same routes as [`Self::inject_message`]; an unreachable terminal is an
+    /// error rather than a silently dropped keystroke.
     pub async fn inject_bytes(&self, session_id: &str, bytes: &[u8]) -> anyhow::Result<()> {
-        let sender = {
-            let guard = self.recorder_senders.lock().await;
-            guard.get(session_id).cloned()
-        };
-        if let Some(tx) = sender {
-            if let Err(e) = tx.send(TaskManagerMessage::InjectInput(bytes.to_vec())) {
-                error!(
-                    "Failed to forward inject_bytes to recorder for {}: {}",
-                    session_id, e
-                );
-            }
-        } else {
-            debug!(
-                "No recorder sender found for {}; inject_bytes will be dropped",
-                session_id
-            );
-        }
-        Ok(())
+        self.deliver_terminal_control(session_id, TaskManagerMessage::InjectInput(bytes.to_vec()))
+            .await
     }
 
     /// Forward an explicit PTY resize to the running agent by sending a
-    /// `PtyResize` frame down the recorder socket. The recorder's writer half
-    /// already understands inbound `PtyResize` frames (it applies them to the
-    /// agent's remote PTY via SIGWINCH), so no daemon/recorder change is needed:
-    /// this reuses the exact same `recorder_senders` channel `inject_bytes` uses
-    /// for `InjectInput`. Only the WebUI live-terminal "resize agent to fit"
-    /// opt-in reaches here; the terminal WS never calls it automatically.
+    /// `PtyResize` frame to its recorder, which applies it to the agent's PTY.
+    /// Only the WebUI live-terminal "resize agent to fit" opt-in reaches here;
+    /// the terminal WS never calls it automatically.
     pub async fn inject_resize(
         &self,
         session_id: &str,
         cols: u16,
         rows: u16,
     ) -> anyhow::Result<()> {
-        let sender = {
-            let guard = self.recorder_senders.lock().await;
-            guard.get(session_id).cloned()
-        };
-        if let Some(tx) = sender {
-            if let Err(e) = tx.send(TaskManagerMessage::PtyResize((cols, rows))) {
-                error!(
-                    "Failed to forward inject_resize to recorder for {}: {}",
-                    session_id, e
-                );
-            }
-        } else {
-            debug!(
-                "No recorder sender found for {}; inject_resize will be dropped",
-                session_id
-            );
-        }
-        Ok(())
+        self.deliver_terminal_control(session_id, TaskManagerMessage::PtyResize((cols, rows)))
+            .await
     }
 
     /// Subscribe to PTY backlog + live stream for a session.
@@ -7021,6 +7047,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PromptSubscriberReady(_) => "PromptSubscriberReady",
         TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
         TaskManagerMessage::ProducerDrained(_) => "ProducerDrained",
+        TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
     }
 }
 
@@ -7340,6 +7367,13 @@ async fn handle_recorder_connection(
         }
         Ok(TaskManagerMessage::RegisterPromptSubscriber(session_id)) => {
             (String::from_utf8(session_id)?, true, false, false)
+        }
+        // The PTY recorder's typed control opener — the same registration as
+        // the legacy raw-id opener below. This executor allocated the session
+        // socket for every recorder it launches, so the announced one adds
+        // nothing here.
+        Ok(TaskManagerMessage::RegisterRecorderControl(payload)) => {
+            (String::from_utf8(payload.session_id)?, false, true, false)
         }
         Ok(other) => anyhow::bail!(
             "task manager socket opening frame must register a session, got {}",
@@ -7775,6 +7809,9 @@ async fn handle_recorder_connection(
             }
             Ok(TaskManagerMessage::RegisterPromptSubscriber(_)) => {
                 debug!(session = %session_id, "Received repeated prompt-subscriber registration on REST executor socket; ignoring");
+            }
+            Ok(TaskManagerMessage::RegisterRecorderControl(_)) => {
+                debug!(session = %session_id, "Received repeated recorder-control registration on REST executor socket; ignoring");
             }
             Ok(TaskManagerMessage::ProducerDrained(version)) => {
                 // The portable publication barrier. Treat it exactly like the
@@ -14526,6 +14563,92 @@ mod tests {
             std::env::remove_var("AH_SOCKET_DIR");
         }
 
+        Ok(())
+    }
+
+    /// A recorder adopted from the per-user daemon's aggregator
+    /// (`attach_recorder_control`) is reached by every terminal route — the
+    /// one CLI-launched sessions had none of — and a terminal with no route
+    /// at all is an error rather than a silent `Ok(())` (`inject_bytes` and
+    /// `inject_resize` used to drop the input and report success).
+    #[tokio::test]
+    async fn aggregator_attached_recorder_takes_terminal_input_and_missing_route_errors()
+    -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        let session_id = "cli-launched-session";
+
+        for (route, result) in [
+            (
+                "inject_message",
+                executor.inject_message(session_id, "hi").await,
+            ),
+            (
+                "inject_bytes",
+                executor.inject_bytes(session_id, b"hi").await,
+            ),
+            (
+                "inject_resize",
+                executor.inject_resize(session_id, 100, 30).await,
+            ),
+        ] {
+            let error = result.expect_err("a session with no terminal route must be an error");
+            assert!(
+                error.to_string().contains("no recorder connection available"),
+                "{route} must name the missing terminal route: {error:#}"
+            );
+        }
+
+        let (sender, mut recorder) = mpsc::unbounded_channel::<TaskManagerMessage>();
+        executor.attach_recorder_control(session_id, sender.clone(), None).await;
+        executor.inject_message(session_id, "steer").await?;
+        executor.inject_bytes(session_id, b"raw").await?;
+        executor.inject_resize(session_id, 100, 30).await?;
+        assert_eq!(
+            recorder.recv().await,
+            Some(TaskManagerMessage::InjectInput(b"steer\n".to_vec()))
+        );
+        assert_eq!(
+            recorder.recv().await,
+            Some(TaskManagerMessage::InjectInput(b"raw".to_vec()))
+        );
+        assert_eq!(
+            recorder.recv().await,
+            Some(TaskManagerMessage::PtyResize((100, 30)))
+        );
+
+        // A reconnected recorder supersedes its predecessor, and the
+        // predecessor's late cleanup must not unregister it.
+        let (successor, mut successor_rx) = mpsc::unbounded_channel::<TaskManagerMessage>();
+        executor.attach_recorder_control(session_id, successor.clone(), None).await;
+        executor.detach_recorder_control(session_id, &sender).await;
+        executor.inject_bytes(session_id, b"after").await?;
+        assert_eq!(
+            successor_rx.recv().await,
+            Some(TaskManagerMessage::InjectInput(b"after".to_vec()))
+        );
+
+        executor.detach_recorder_control(session_id, &successor).await;
+        assert!(
+            executor.inject_bytes(session_id, b"gone").await.is_err(),
+            "a detached recorder must no longer be reported as reachable"
+        );
+        Ok(())
+    }
+
+    /// Terminal frames an aggregator publishes reach `subscribe_pty`'s
+    /// backlog — the source `/pty` and `/terminal` stream.
+    #[tokio::test]
+    async fn published_terminal_frames_reach_the_pty_backlog() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        executor
+            .publish_terminal_frame("cli-session", TaskManagerMessage::PtyData(b"out".to_vec()))
+            .await;
+        let (backlog, _live) = executor.subscribe_pty("cli-session").await?;
+        assert_eq!(backlog, vec![TaskManagerMessage::PtyData(b"out".to_vec())]);
         Ok(())
     }
 

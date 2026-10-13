@@ -194,6 +194,58 @@ pub enum TaskManagerMessage {
     /// barrier — so producers may send it unconditionally. Appended last to keep
     /// every prior SSZ union selector stable.
     ProducerDrained(u8),
+    /// PTY recorder → task manager: opening handshake of the recorder's
+    /// **control** connection — the one terminal followers are fed from
+    /// (`PtyData` / `PtyResize` / `PtyExit` / `CommandChunk`) and the one
+    /// `InjectInput` / `PtyResize` / `Signal` travel back down
+    /// (`specs/Auto-Daemonization.md` § "The two-process model").
+    ///
+    /// It replaces the raw length-prefixed UTF-8 session id the recorder used
+    /// to open with. Only the REST executor's private socket understood that
+    /// opener; the per-user daemon's `task_manager_sock` — the socket every
+    /// CLI-launched session is told about — only reads framed registrations,
+    /// so it dropped the connection and the recorder's inbound reader died
+    /// with "early eof". A typed opener is the same on both listeners.
+    ///
+    /// This is distinct from [`Self::RegisterSession`] / [`Self::RegisterRunner`]
+    /// (event producers, which must never take over a session's input route)
+    /// and from [`Self::RegisterPromptSubscriber`]. Appended last to keep every
+    /// prior SSZ union selector stable.
+    RegisterRecorderControl(RegisterRecorderControlPayload),
+}
+
+/// Payload for [`TaskManagerMessage::RegisterRecorderControl`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct RegisterRecorderControlPayload {
+    /// UTF-8 session id bytes.
+    pub session_id: Vec<u8>,
+    /// UTF-8 path of the recorder's follower session socket, or empty when
+    /// the recorder serves none. Lets the task manager reach the same PTY the
+    /// way an attached terminal does when the control connection is gone.
+    pub session_socket: Vec<u8>,
+}
+
+impl RegisterRecorderControlPayload {
+    /// Build a payload for `session_id`, optionally announcing the
+    /// recorder's follower session socket.
+    pub fn new(session_id: &str, session_socket: Option<&std::path::Path>) -> Self {
+        Self {
+            session_id: session_id.as_bytes().to_vec(),
+            session_socket: session_socket
+                .map(|path| path.to_string_lossy().into_owned().into_bytes())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The announced session socket, if any.
+    pub fn session_socket_path(&self) -> Option<std::path::PathBuf> {
+        if self.session_socket.is_empty() {
+            return None;
+        }
+        String::from_utf8(self.session_socket.clone())
+            .ok()
+            .map(std::path::PathBuf::from)
+    }
 }
 
 /// The only [`TaskManagerMessage::ProducerDrained`] version defined today.
@@ -1228,6 +1280,57 @@ mod tests {
             log.record(format!("frame={frame:?} decoded={decoded:?}"));
             assert_eq!(decoded, frame);
         }
+    }
+
+    /// `RegisterRecorderControl` is APPENDED to the SSZ union: every existing
+    /// selector keeps its byte, so an older peer still decodes every frame it
+    /// knew, and the new opener round-trips with and without a session socket.
+    #[tokio::test]
+    async fn recorder_control_registration_is_appended_and_round_trips() {
+        use ssz::Encode;
+        let mut log = WireFailureLog::new("recorder-control-registration");
+        let drained = TaskManagerMessage::ProducerDrained(PRODUCER_DRAINED_VERSION_CURRENT);
+        let with_socket =
+            TaskManagerMessage::RegisterRecorderControl(RegisterRecorderControlPayload::new(
+                "ses-1",
+                Some(std::path::Path::new("/run/ah-sess/ses-1/recorder.sock")),
+            ));
+        let without_socket = TaskManagerMessage::RegisterRecorderControl(
+            RegisterRecorderControlPayload::new("ses-1", None),
+        );
+        log.record(format!(
+            "drained selector={} control selector={}",
+            drained.as_ssz_bytes()[0],
+            with_socket.as_ssz_bytes()[0]
+        ));
+        assert_eq!(
+            drained.as_ssz_bytes()[0],
+            22,
+            "existing selectors must not move"
+        );
+        assert_eq!(
+            with_socket.as_ssz_bytes()[0],
+            23,
+            "the new variant must be appended"
+        );
+
+        for frame in [with_socket, without_socket] {
+            let (mut writer, mut reader) = tokio::io::duplex(1024);
+            frame.write_to(&mut writer).await.expect("write recorder control frame");
+            let decoded = TaskManagerMessage::read_from(&mut reader)
+                .await
+                .expect("read recorder control frame");
+            log.record(format!("frame={frame:?} decoded={decoded:?}"));
+            assert_eq!(decoded, frame);
+        }
+        let TaskManagerMessage::RegisterRecorderControl(payload) =
+            TaskManagerMessage::RegisterRecorderControl(RegisterRecorderControlPayload::new(
+                "ses-1", None,
+            ))
+        else {
+            unreachable!()
+        };
+        assert_eq!(payload.session_socket_path(), None);
     }
 
     /// The publication barrier must be announced *in band* and strictly after

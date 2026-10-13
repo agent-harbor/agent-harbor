@@ -9809,17 +9809,49 @@ pub async fn stream_session_pty(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Sse<SessionSseStream>> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     let controller = state
         .task_controller
         .as_ref()
         .ok_or_else(|| ServerError::NotImplemented("PTY streaming not available".into()))?;
 
-    let (backlog, receiver) = controller.subscribe_pty(&session_id).await.map_err(|_| {
+    let (mut backlog, receiver) = controller.subscribe_pty(&session_id).await.map_err(|_| {
         ServerError::NotImplemented("PTY streaming not available for this session".into())
     })?;
 
+    // API.md § "Stream Session PTY": "Streams PTY backlog followed by live
+    // terminal output". The in-memory backlog only exists while this server
+    // has been relaying the session; once the session ended (or the daemon
+    // restarted) it is empty, and the session's own `recording.ahr` is the
+    // backlog. An ended session then has no live output to follow, so the
+    // stream ends after it instead of idling forever on keep-alives.
+    let mut ended = false;
+    if backlog.is_empty() {
+        if let Some(recordings_dir) = state.config.recordings_dir.as_ref() {
+            match crate::handlers::recording_rpc::recorded_terminal_frames(
+                recordings_dir,
+                &session_id,
+            ) {
+                Ok(Some(recorded)) => {
+                    backlog = recorded;
+                    ended = session_has_ended(&session.session.status);
+                }
+                Ok(None) => {}
+                Err(error) => warn!(
+                    session_id = %session_id,
+                    error = %error,
+                    "could not replay the session recording as PTY backlog"
+                ),
+            }
+        }
+    }
+
     let history_stream = stream::iter(backlog.into_iter().map(pty_to_sse));
+    if ended {
+        let history_only: SessionSseStream = Box::pin(history_stream);
+        return Ok(Sse::new(history_only)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")));
+    }
     let live_stream = stream::unfold(receiver, move |mut rx| {
         let session_id = session_id.clone();
         async move {

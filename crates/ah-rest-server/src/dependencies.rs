@@ -400,18 +400,55 @@ pub trait TaskController: Send + Sync {
     }
 
     /// Inject raw bytes into the PTY (no newline).
-    async fn inject_bytes(&self, _session_id: &str, _bytes: &[u8]) -> anyhow::Result<()> {
-        Ok(())
+    ///
+    /// The default errors, like [`Self::inject_message`]'s: a controller with
+    /// no terminal must not report keystrokes it dropped as written.
+    async fn inject_bytes(&self, session_id: &str, _bytes: &[u8]) -> anyhow::Result<()> {
+        anyhow::bail!("no terminal transport is available for session {session_id}")
     }
 
     /// Forward an explicit terminal resize (cols, rows) to the running agent's
     /// PTY. This is the opt-in "resize agent to fit" path used by the WebUI live
     /// terminal — it is never invoked automatically (see the M8 layout rule that
     /// the browser adapts to the agent's fixed grid rather than resizing it).
-    /// Default no-op for backends that do not expose PTY resize.
-    async fn inject_resize(&self, _session_id: &str, _cols: u16, _rows: u16) -> anyhow::Result<()> {
-        Ok(())
+    /// The default errors for backends that do not expose PTY resize.
+    async fn inject_resize(&self, session_id: &str, _cols: u16, _rows: u16) -> anyhow::Result<()> {
+        anyhow::bail!("no terminal transport is available for session {session_id}")
     }
+
+    /// Adopt the control connection of a PTY recorder that registered on a
+    /// listener this controller does not own — the per-user daemon's recording
+    /// aggregator, after reading its `RegisterRecorderControl` opener — so
+    /// [`Self::inject_message`], [`Self::inject_bytes`] and
+    /// [`Self::inject_resize`] reach a CLI-launched session's PTY.
+    ///
+    /// `sender` carries frames back to the recorder; `session_socket` is the
+    /// recorder's follower socket when it serves one. A controller with no
+    /// terminal registry refuses, and the aggregator keeps the connection open
+    /// for its terminal frames regardless.
+    async fn attach_recorder_control(
+        &self,
+        session_id: &str,
+        _sender: tokio::sync::mpsc::UnboundedSender<TaskManagerMessage>,
+        _session_socket: Option<PathBuf>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("this controller cannot adopt the recorder of session {session_id}")
+    }
+
+    /// Undo [`Self::attach_recorder_control`] if `sender` is still the
+    /// session's registered recorder.
+    async fn detach_recorder_control(
+        &self,
+        _session_id: &str,
+        _sender: &tokio::sync::mpsc::UnboundedSender<TaskManagerMessage>,
+    ) {
+    }
+
+    /// Fan a recorder's terminal frame (`PtyData`, `PtyResize`, `PtyExit`,
+    /// `CommandChunk`) out to the backlog and live receivers
+    /// [`Self::subscribe_pty`] serves. Default: discarded, for backends that
+    /// expose no PTY stream.
+    async fn publish_terminal_frame(&self, _session_id: &str, _frame: TaskManagerMessage) {}
 
     /// Optional follower session socket path for attaching terminals.
     async fn session_socket_path(&self, _session_id: &str) -> anyhow::Result<Option<PathBuf>> {
@@ -553,6 +590,28 @@ impl TaskController for TaskExecutor {
 
     async fn session_socket_path(&self, session_id: &str) -> anyhow::Result<Option<PathBuf>> {
         Ok(TaskExecutor::session_socket_path(self, session_id).await)
+    }
+
+    async fn attach_recorder_control(
+        &self,
+        session_id: &str,
+        sender: tokio::sync::mpsc::UnboundedSender<TaskManagerMessage>,
+        session_socket: Option<PathBuf>,
+    ) -> anyhow::Result<()> {
+        TaskExecutor::attach_recorder_control(self, session_id, sender, session_socket).await;
+        Ok(())
+    }
+
+    async fn detach_recorder_control(
+        &self,
+        session_id: &str,
+        sender: &tokio::sync::mpsc::UnboundedSender<TaskManagerMessage>,
+    ) {
+        TaskExecutor::detach_recorder_control(self, session_id, sender).await;
+    }
+
+    async fn publish_terminal_frame(&self, session_id: &str, frame: TaskManagerMessage) {
+        TaskExecutor::publish_terminal_frame(self, session_id, frame).await;
     }
 
     async fn subscribe_pty(
