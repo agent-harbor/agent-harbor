@@ -1366,6 +1366,96 @@ fn test_save_to_scope_persists_general_options() {
     );
 }
 
+/// Self-Hosted-Fleet **M8**: saving from the Settings dialog preserves keys it
+/// does not own — `[servers.*]` and any other foreign key stay intact.
+///
+/// The dialog used to rewrite the whole file from its own fields, which erased
+/// everything it did not manage (server catalogs written by `ah servers add`,
+/// operator-added keys, keys inside `[general]`/`[agent]` it does not surface).
+/// The save is now a patch onto the existing document.
+#[test]
+fn test_settings_dialog_preserves_foreign_keys() {
+    let (mut log, log_path) = common::create_test_log("preserve_foreign_keys");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let temp_dir = tempdir().expect("create temp dir");
+    let project_root = temp_dir.path().to_path_buf();
+
+    // Seed an existing config with foreign keys the dialog does not manage:
+    // a `[servers.*]` table, a top-level key, and a foreign key *inside* a
+    // table the dialog does write (`[general].custom-foreign`).
+    let config_path = ConfigurationScope::Project
+        .config_path(Some(&project_root))
+        .expect("config path should resolve");
+    std::fs::create_dir_all(config_path.parent().unwrap()).expect("mkdir .agents");
+    std::fs::write(
+        &config_path,
+        r#"top-level-foreign = "keep-me"
+
+[general]
+custom-foreign = "survives"
+
+[servers.prod]
+url = "https://prod.example.com"
+token = "secret-token"
+
+[servers.staging]
+url = "https://staging.example.com"
+"#,
+    )
+    .expect("seed config");
+
+    let mut state = SettingsDialogState::new(&settings, Some(project_root.clone()));
+    state.config_scope = ConfigurationScope::Project;
+    state.general.theme = "owned-theme".to_string();
+
+    writeln!(log, "Saving over a config with foreign keys").expect("write log");
+    state.save_to_scope(&settings).expect("save_to_scope should succeed");
+
+    let contents =
+        std::fs::read_to_string(&config_path).expect("should read merged config");
+    writeln!(log, "Merged config:\n{contents}").expect("write log");
+
+    // Parse rather than string-match so table ordering is irrelevant.
+    let doc: toml::Value = contents.parse().expect("merged config parses");
+
+    // The dialog's own key was written.
+    assert_eq!(
+        doc.get("general").and_then(|g| g.get("theme")).and_then(|v| v.as_str()),
+        Some("owned-theme"),
+        "the dialog's own key must be written (log: {log_hint})"
+    );
+
+    // Every foreign key survived.
+    assert_eq!(
+        doc.get("top-level-foreign").and_then(|v| v.as_str()),
+        Some("keep-me"),
+        "top-level foreign key must survive (log: {log_hint})"
+    );
+    assert_eq!(
+        doc.get("general").and_then(|g| g.get("custom-foreign")).and_then(|v| v.as_str()),
+        Some("survives"),
+        "foreign key inside [general] must survive (log: {log_hint})"
+    );
+    let servers = doc.get("servers").expect("[servers.*] must survive");
+    assert_eq!(
+        servers.get("prod").and_then(|s| s.get("url")).and_then(|v| v.as_str()),
+        Some("https://prod.example.com"),
+        "[servers.prod] must survive intact (log: {log_hint})"
+    );
+    assert_eq!(
+        servers.get("prod").and_then(|s| s.get("token")).and_then(|v| v.as_str()),
+        Some("secret-token"),
+        "[servers.prod].token must survive (log: {log_hint})"
+    );
+    assert_eq!(
+        servers.get("staging").and_then(|s| s.get("url")).and_then(|v| v.as_str()),
+        Some("https://staging.example.com"),
+        "[servers.staging] must survive (log: {log_hint})"
+    );
+}
+
 /// Verifies that the dialog state stores and returns the provided project root path correctly.
 #[test]
 fn test_state_has_project_root() {

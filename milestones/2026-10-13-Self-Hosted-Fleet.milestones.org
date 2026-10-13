@@ -195,23 +195,34 @@
 
 ** M8: Consistent user-config location (loader)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: medium
    :requires: os.linux
    :END:
 
+   NOTE (2026-10-13): landed + independently verified. config-core resolves the
+   user-scope config path from the system-scope =user-config-location= key and the
+   =AH_USER_CONFIG_LOCATION= env var per Configuration.md (paths.rs/lib.rs); every
+   user-scope writer targets the resolved file AND now commits through the M9 CAS
+   path (write_config_key_cas), closing the M9 caller-routing follow-up. The TUI
+   Settings dialog (view_model/settings_dialog.rs) reads/writes the resolved path and
+   preserves foreign keys ([servers.*] etc.). Both tests built and RUN GREEN; the
+   full config-core writer suite stays green (66 passed) after the re-routing.
+
 *** Deliverables
-    - [ ] user-config-location (system scope) and AH_USER_CONFIG_LOCATION implemented as specified in Configuration.md; every user-scope writer targets the resolved file.
-    - [ ] The TUI Settings dialog uses the resolved path and preserves keys it does not own.
+    - [X] user-config-location (system scope) and AH_USER_CONFIG_LOCATION implemented as specified in Configuration.md; every user-scope writer targets the resolved file.
+    - [X] The TUI Settings dialog uses the resolved path and preserves keys it does not own.
 
 *** Verification
     - test_name: test_user_config_location_xdg_from_system_layer
+      file: crates/config-core/src/paths.rs
       description: A system file with user-config-location = "xdg" makes the loader read and writers write $XDG_CONFIG_HOME/agent-harbor/config.toml
-      status: pending
+      status: passing
     - test_name: test_settings_dialog_preserves_foreign_keys
+      file: crates/ah-tui/tests/settings_dialog_tests.rs
       description: Saving from the Settings dialog keeps [servers.*] and other keys it does not manage
-      status: pending
+      status: passing
 
 ** M9: Compare-and-swap configuration writes (Linux)
    :PROPERTIES:
@@ -227,7 +238,8 @@
    fallback (errno EINVAL/ENOSYS/ENOTSUP/EXDEV or disable_atomic_swap), an advisory
    .lock sidecar via fs2, and a CasReport recording CommitMethod + conflict count;
    symlink/read-only/nix-store guards reused via prepare_write_target. The macOS
-   renamex_np(RENAME_SWAP) path is wired on the same unix branch (verified by M10);
+   renamex_np(RENAME_SWAP) path is wired on the same unix branch (present/compiled,
+   but NOT macOS-verified — M10 remains unclaimed until tested on APFS);
    the Windows ReplaceFileW backend is gated under cfg(windows) (lands with M11).
    Both tests built and RUN GREEN on Linux (and all 11 writer-module tests pass).
 

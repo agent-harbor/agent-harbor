@@ -17,8 +17,8 @@ pub struct Paths {
 
 /// Discover configuration file paths for the current environment
 pub fn discover_paths(repo_root: Option<&Path>) -> Paths {
-    let system = get_system_config_path();
-    let user = get_user_config_path();
+    let system = system_config_path();
+    let user = resolve_user_config_path(&system);
 
     let (repo, repo_user) = if let Some(repo_root) = repo_root {
         let repo = repo_root.join(REPO_CONFIG_DIR).join("config.toml");
@@ -90,6 +90,128 @@ pub fn discover_repo_root_from_cwd() -> Option<PathBuf> {
     discover_repo_root(&std::env::current_dir().ok()?)
 }
 
+/// The per-platform system configuration file path (`/etc/agent-harbor/…`,
+/// `/Library/Application Support/…`, `%ProgramData%/…`). Public so the loader,
+/// the CLI and the TUI resolve the user path against the same system file.
+pub fn system_config_path() -> PathBuf {
+    get_system_config_path()
+}
+
+/// How the user configuration file path was resolved. Recorded so
+/// `ah config --explain` can print the reason alongside the resolved path, as
+/// `specs/Configuration.md` requires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserConfigLocationReason {
+    /// `AH_HOME` was set; the user file is `$AH_HOME/config.toml` and
+    /// `user-config-location` is not consulted.
+    AhHome,
+    /// The `AH_USER_CONFIG_LOCATION` environment variable selected it (carries
+    /// the raw value).
+    EnvVar(String),
+    /// The system layer's `user-config-location` key selected it (carries the
+    /// raw value).
+    SystemKey(String),
+    /// No override in force; the per-platform default location.
+    PlatformDefault,
+}
+
+/// Resolve the user-scope configuration file path, honoring the three
+/// overrides from `specs/Configuration.md` §"Choosing the user configuration
+/// location", in precedence order:
+///
+/// 1. `AH_HOME` ⇒ `$AH_HOME/config.toml` (wins; the key is not consulted).
+/// 2. `AH_USER_CONFIG_LOCATION` (same values as the key) ⇒ its resolution.
+/// 3. The **system** file's `user-config-location` key ⇒ its resolution.
+/// 4. Otherwise the per-platform default.
+///
+/// Resolution happens while loading because the key decides where the user
+/// layer comes from; every user-scope writer targets the path this returns, so
+/// the loader and the writers never disagree about where the user file lives.
+pub fn resolve_user_config_path(system_path: &Path) -> PathBuf {
+    resolve_user_config_path_with_reason(system_path).0
+}
+
+/// [`resolve_user_config_path`] with the reason it chose, for `--explain`.
+pub fn resolve_user_config_path_with_reason(
+    system_path: &Path,
+) -> (PathBuf, UserConfigLocationReason) {
+    if let Ok(ah_home) = std::env::var("AH_HOME") {
+        if !ah_home.is_empty() {
+            return (
+                PathBuf::from(ah_home).join("config.toml"),
+                UserConfigLocationReason::AhHome,
+            );
+        }
+    }
+    if let Ok(value) = std::env::var("AH_USER_CONFIG_LOCATION") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            if let Some(path) = resolve_location_value(trimmed) {
+                return (path, UserConfigLocationReason::EnvVar(trimmed.to_string()));
+            }
+        }
+    }
+    if let Some(value) = read_system_user_config_location(system_path) {
+        if let Some(path) = resolve_location_value(&value) {
+            return (path, UserConfigLocationReason::SystemKey(value));
+        }
+    }
+    (
+        platform_user_config_path(),
+        UserConfigLocationReason::PlatformDefault,
+    )
+}
+
+/// Resolve one `user-config-location` value (from the key or the env var) to a
+/// path. `None` means the value is rejected (a relative path), in which case
+/// the caller falls back to the platform default.
+fn resolve_location_value(value: &str) -> Option<PathBuf> {
+    match value {
+        "platform" => Some(platform_user_config_path()),
+        "xdg" => Some(xdg_user_config_path()),
+        "~" => home_dir().map(PathBuf::from),
+        other => {
+            if let Some(rest) = other.strip_prefix("~/") {
+                home_dir().map(|home| PathBuf::from(home).join(rest))
+            } else {
+                let path = PathBuf::from(other);
+                // Relative paths are rejected per the spec; only an absolute
+                // path is a valid explicit location.
+                path.is_absolute().then_some(path)
+            }
+        }
+    }
+}
+
+/// Read the top-level `user-config-location` key out of the system file, if the
+/// file exists, parses, and carries the key as a string. Independent of schema
+/// validation: resolution must happen before any layer is loaded.
+fn read_system_user_config_location(system_path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(system_path).ok()?;
+    let value: toml::Value = text.parse().ok()?;
+    value.get("user-config-location")?.as_str().map(str::to_string)
+}
+
+/// The home directory, from `HOME` (Unix) or `USERPROFILE` (Windows).
+fn home_dir() -> Option<String> {
+    std::env::var("HOME").ok().or_else(|| std::env::var("USERPROFILE").ok())
+}
+
+/// `$XDG_CONFIG_HOME/agent-harbor/config.toml` when `XDG_CONFIG_HOME` is set,
+/// otherwise `$HOME/.config/agent-harbor/config.toml` — on **every** OS. This
+/// is the `"xdg"` value of `user-config-location`.
+pub fn xdg_user_config_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("agent-harbor").join("config.toml");
+        }
+    }
+    PathBuf::from(home_dir().unwrap_or_else(|| "/tmp".into()))
+        .join(".config")
+        .join("agent-harbor")
+        .join("config.toml")
+}
+
 /// Get system configuration path based on platform
 fn get_system_config_path() -> PathBuf {
     if cfg!(target_os = "linux") {
@@ -106,13 +228,13 @@ fn get_system_config_path() -> PathBuf {
     }
 }
 
-/// Get user configuration path based on platform and AH_HOME
-fn get_user_config_path() -> PathBuf {
-    // Check AH_HOME override first
-    if let Ok(ah_home) = std::env::var("AH_HOME") {
-        return PathBuf::from(ah_home).join("config.toml");
-    }
-
+/// The per-platform **default** user configuration file path — the
+/// `"platform"` value of `user-config-location`.
+///
+/// This is the location when no override is in force. `AH_HOME` is handled one
+/// level up in [`resolve_user_config_path`] (it overrides the location
+/// entirely), so it is intentionally not consulted here.
+pub fn platform_user_config_path() -> PathBuf {
     if cfg!(target_os = "linux") {
         std::env::var("XDG_CONFIG_HOME")
             .map(|p| PathBuf::from(p).join("agent-harbor").join("config.toml"))

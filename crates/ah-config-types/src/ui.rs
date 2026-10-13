@@ -72,6 +72,15 @@ pub struct UiRoot {
     /// --explain-security` lists it and repo-scoped settings are
     /// reported as coming from an untrusted scope.
     pub agent_session_user: Option<String>,
+
+    /// Where the **user**-scope configuration file is resolved from
+    /// (`user-config-location`): `"platform"` (default), `"xdg"`, or an
+    /// explicit path (`"~/…"` or absolute). Honored **only** at system scope
+    /// and through the `AH_USER_CONFIG_LOCATION` environment variable; a value
+    /// in any other layer is ignored. See `specs/Configuration.md`
+    /// §"Choosing the user configuration location". Present in the schema so a
+    /// system file that sets it still loads under `deny_unknown_fields`.
+    pub user_config_location: Option<String>,
 }
 
 /// `[session-viewer]` configuration (Click-To-Open-File M5 / Session-Viewer-UI

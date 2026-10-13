@@ -1663,6 +1663,108 @@ multiplexer = "zellij"
         );
     }
 
+    /// Save/restore an environment variable around a block so a test that must
+    /// set a process-global like `XDG_CONFIG_HOME` leaves it as it found it.
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &std::path::Path) -> Self {
+            let previous = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let previous = std::env::var(key).ok();
+            std::env::remove_var(key);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    /// Self-Hosted-Fleet **M8**: a system file with `user-config-location =
+    /// "xdg"` makes the loader READ, and writers WRITE,
+    /// `$XDG_CONFIG_HOME/agent-harbor/config.toml`.
+    ///
+    /// Exercises the whole chain end to end: path resolution reads the key out
+    /// of the system file, the compare-and-swap writer lands the user value at
+    /// the resolved XDG path, and `load_all` then reads it back from there with
+    /// `User` provenance.
+    #[test]
+    fn test_user_config_location_xdg_from_system_layer() {
+        let temp_dir = TempDir::new().unwrap();
+
+        // The two overrides that outrank the system key must be absent, or the
+        // system `user-config-location` would never be consulted.
+        let _ah_home = EnvVarGuard::remove("AH_HOME");
+        let _env_loc = EnvVarGuard::remove("AH_USER_CONFIG_LOCATION");
+
+        // A system file that declares the user layer lives at the XDG location.
+        let system_path = temp_dir.path().join("etc").join("config.toml");
+        std::fs::create_dir_all(system_path.parent().unwrap()).unwrap();
+        std::fs::write(&system_path, "user-config-location = \"xdg\"\n").unwrap();
+
+        // Point XDG_CONFIG_HOME at a fresh directory so the resolved user file
+        // is deterministic and isolated from the developer's real config.
+        let xdg_home = temp_dir.path().join("xdg");
+        let _xdg = EnvVarGuard::set("XDG_CONFIG_HOME", &xdg_home);
+
+        // Resolution reads the key from the system file and lands on
+        // $XDG_CONFIG_HOME/agent-harbor/config.toml.
+        let (resolved, reason) =
+            paths::resolve_user_config_path_with_reason(&system_path);
+        let expected = xdg_home.join("agent-harbor").join("config.toml");
+        assert_eq!(resolved, expected, "user layer must resolve to the XDG path");
+        assert_eq!(
+            reason,
+            paths::UserConfigLocationReason::SystemKey("xdg".to_string())
+        );
+
+        // A user-scope writer targets the resolved file through the CAS commit
+        // path (M9), creating the agent-harbor directory under XDG as it goes.
+        writer::write_config_key_cas(
+            &resolved,
+            "ui",
+            toml::Value::String("tui".into()),
+            &writer::CasOptions::default(),
+        )
+        .expect("cas write to the resolved XDG user path");
+        assert!(expected.exists(), "the writer must create the XDG user file");
+
+        // The loader reads the user layer from the resolved XDG path.
+        let loaded_paths = paths::Paths {
+            system: system_path.clone(),
+            user: resolved.clone(),
+            repo: None,
+            repo_user: None,
+            cli_config: None,
+        };
+        let resolved_cfg = load_all(&loaded_paths, None).unwrap();
+        assert_eq!(resolved_cfg.json["ui"], "tui");
+        assert_eq!(
+            resolved_cfg.provenance.winner.get("ui"),
+            Some(&Scope::User),
+            "the value must be read from the XDG user layer"
+        );
+
+        // And `discover_paths` itself (the production entry point) resolves the
+        // user path through the same key when pointed at this system file via
+        // the real platform system path is not available in a test, so assert
+        // on the resolver, which `discover_paths` delegates to.
+        assert_eq!(paths::resolve_user_config_path(&system_path), expected);
+    }
+
     /// Verifies the complete configuration loading pipeline: merging multiple layers
     /// (user, repo) with correct precedence and tracking provenance for each value.
     #[test]
