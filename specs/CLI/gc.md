@@ -79,16 +79,18 @@ DESCRIPTION
 
   Agent launches keep the developer's cache locations
   (Credentials-Management.md § "Developer Caches In An AH-Managed Home"), so a
-  managed home's `.cache` is no longer written by agent launches. It still
-  holds build output and tool caches from earlier launches, and also Agent
-  Harbor's own data: the Git snapshot provider's shadow repositories under
-  `ah/git-shadows`, which the session database may still reference and
-  `ah branch rm` reclaims with their branch. The report ends with one
-  `rm -rf` command per reclaimable entry of those `.cache` directories,
-  never the directory itself and never `ah/git-shadows`. The command itself
-  deletes nothing: removing them is the user's decision. Directories that launches still write (`.cargo`, `.rustup`,
-  … when the launcher leaves the corresponding variable unset) are listed
-  but never suggested for removal.
+  managed home's `.cache` no longer receives build caches. The report ends with
+  one `rm -rf` command per entry of an allow-list of rebuildable build caches
+  (`ah/cargo-target`, `ah/cargo-home` — the repository dev shell's build output
+  and Cargo home) and nothing else: the same `.cache` also holds Agent Harbor's
+  own state — the Git snapshot provider's shadow repositories and live session
+  worktrees (`ah/git-shadows`, `ah/git-worktrees`), AgentHarborFS backing
+  stores and mount points (`agent-harbor/agentharborfs-*`), VM snapshot
+  metadata — which is listed with its size but never suggested; `ah branch rm`
+  reclaims it with its branch. The command itself deletes nothing: removing
+  anything is the user's decision. Directories that launches still write
+  (`.cargo`, `.rustup`, … when the launcher leaves the corresponding variable
+  unset) are listed but never suggested for removal.
 
 OPTIONS
   --top <N>   How many of the largest entries to list per directory

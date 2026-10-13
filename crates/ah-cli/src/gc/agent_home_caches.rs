@@ -41,26 +41,39 @@ pub struct CacheEntry {
     pub bytes: u64,
 }
 
-/// Entries below a managed home's `.cache` that hold Agent Harbor's own data
-/// rather than build output, relative to `.cache`. The Git snapshot provider
-/// keeps its shadow repositories in `ah/git-shadows` (`ah-fs-snapshots`
-/// `git.rs`), and the session database may still reference them, so they are
-/// never suggested for removal; `ah branch rm` reclaims them with their branch.
-const AH_DATA_UNDER_CACHE: &[&str] = &["ah/git-shadows"];
+/// The entries below a managed home's `.cache`, relative to it, that the
+/// report suggests removing: the repository dev shell's build output and
+/// Cargo home (`nix/devshell.nix`), which a build recreates. This is an
+/// allow-list on purpose. The same `.cache` also holds Agent Harbor's own
+/// state, which must never be suggested: the Git snapshot provider's shadow
+/// repositories and live session worktrees (`ah/git-shadows`,
+/// `ah/git-worktrees`, `ah-fs-snapshots` `git.rs`), AgentHarborFS backing
+/// stores and live FUSE mount points (`agent-harbor/agentharborfs-*`), VM
+/// snapshot metadata (`ah-vm/…`), and whatever a future provider adds there.
+const REBUILDABLE_BUILD_CACHES: &[&str] = &["ah/cargo-target", "ah/cargo-home"];
+
+/// Whether `entry` (relative to `.cache`) is, or lies inside, an allow-listed
+/// build cache. An entry that is an *ancestor* of one (`ah`, when `.cache/ah`
+/// could not be listed) is not: removing it would take Agent Harbor's state
+/// with it.
+fn is_rebuildable(entry: &Path) -> bool {
+    REBUILDABLE_BUILD_CACHES.iter().any(|cache| entry.starts_with(cache))
+}
 
 /// A toolchain directory present in a managed home.
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolchainDir {
     pub path: PathBuf,
     pub bytes: u64,
-    /// Whether new agent launches still write here. `.cache` is no longer
-    /// written: launches set `XDG_CACHE_HOME` to the developer's.
+    /// Whether new agent launches still put tool caches here. `.cache` no
+    /// longer receives build caches: launches set `XDG_CACHE_HOME` to the
+    /// developer's. (Agent Harbor itself may still write its own state under
+    /// it, see [`REBUILDABLE_BUILD_CACHES`].)
     pub still_written: bool,
     pub largest: Vec<CacheEntry>,
-    /// The entries a user may remove to reclaim the space: every measured
-    /// entry of a directory launches no longer write, except Agent Harbor's
-    /// own data ([`AH_DATA_UNDER_CACHE`]). Empty while launches still write
-    /// the directory.
+    /// The entries a user may remove to reclaim the space: the allow-listed
+    /// build caches ([`REBUILDABLE_BUILD_CACHES`]) of a directory launches no
+    /// longer put tool caches in. Empty while launches still write it.
     pub reclaimable: Vec<CacheEntry>,
 }
 
@@ -143,13 +156,7 @@ fn inventory_with(
             let reclaimable = if still_written {
                 Vec::new()
             } else {
-                entries
-                    .iter()
-                    .filter(|entry| {
-                        !AH_DATA_UNDER_CACHE.iter().any(|kept| entry.path.starts_with(kept))
-                    })
-                    .cloned()
-                    .collect()
+                entries.iter().filter(|entry| is_rebuildable(&entry.path)).cloned().collect()
             };
             entries.truncate(top);
             total_bytes += bytes;
@@ -314,7 +321,7 @@ pub fn render(report: &AgentHomeCachesReport) -> String {
             let note = if dir.still_written {
                 ""
             } else {
-                "  (no longer written by agent launches)"
+                "  (agent launches no longer put build caches here)"
             };
             let _ = writeln!(
                 out,
@@ -345,12 +352,13 @@ pub fn render(report: &AgentHomeCachesReport) -> String {
             out,
             "\nAgent launches now use the developer's {XDG_CACHE_HOME} \
              (specs/Credentials-Management.md § \"Developer Caches In An AH-Managed Home\"), so \
-             what earlier launches left in the managed homes' .cache directories is build \
-             output and tool caches; agent credentials and configuration are not stored there. \
-             {} is Agent Harbor's own snapshot data and is not listed: `ah branch rm` reclaims \
-             it with its branch. To reclaim the space, end the agent sessions started before \
-             the change and run:",
-            AH_DATA_UNDER_CACHE.join(", ")
+             the build caches earlier launches left in the managed homes are no longer used. \
+             Only those are suggested ({}); everything else under .cache is listed for \
+             information only, because it may be Agent Harbor's own state (snapshot \
+             repositories, live session worktrees, AgentHarborFS stores and mount points) that \
+             `ah branch rm` reclaims with its branch. To reclaim the build caches, end the agent \
+             sessions started before the change and run:",
+            REBUILDABLE_BUILD_CACHES.join(", ")
         );
         for path in reclaimable {
             let _ = writeln!(out, "  rm -rf {}", shell_quote(&path.display().to_string()));
@@ -441,35 +449,64 @@ mod tests {
     }
 
     #[test]
-    fn agent_harbor_snapshot_data_is_never_suggested_for_removal() {
+    fn only_allow_listed_build_caches_are_suggested_for_removal() {
         let root = tempfile::tempdir().expect("tempdir");
         let agents = root.path().join("agents");
         let cache = agents.join("claude/.cache");
         write_noise(&cache.join("ah/cargo-target/aaaa/big"), 1 << 20);
+        write_noise(&cache.join("ah/cargo-home/registry/x"), 32 << 10);
+        // Agent Harbor's own state, and a tool cache nobody vouched for.
         write_noise(&cache.join("ah/git-shadows/repo-1/HEAD"), 64 << 10);
-        let report = inventory(&agents, 5).expect("inventory");
-        let text = render(&report);
-        assert!(
-            text.contains(&format!(
-                "rm -rf '{}'",
-                cache.join("ah/cargo-target").display()
-            )),
-            "{text}"
+        write_noise(&cache.join("ah/git-worktrees/s_b/file"), 64 << 10);
+        write_noise(
+            &cache.join("agent-harbor/agentharborfs-backstores/b/x"),
+            64 << 10,
         );
-        assert!(
-            !text.contains(&format!(
-                "rm -rf '{}'",
-                cache.join("ah/git-shadows").display()
-            )),
-            "the Git snapshot provider's shadow repositories are Agent Harbor data: {text}"
+        write_noise(&cache.join("ah-vm/lima-snapshots/x"), 64 << 10);
+        write_noise(&cache.join("pip/x"), 64 << 10);
+        let report = inventory(&agents, 10).expect("inventory");
+        let text = render(&report);
+        let suggested: Vec<String> = text
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("rm -rf "))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            suggested,
+            vec![
+                format!("'{}'", cache.join("ah/cargo-target").display()),
+                format!("'{}'", cache.join("ah/cargo-home").display()),
+            ],
+            "{text}"
         );
         assert!(
             report.homes[0].dirs[0]
                 .largest
                 .iter()
-                .any(|e| e.path == Path::new("ah/git-shadows")),
-            "still measured and listed, only not suggested: {report:?}"
+                .any(|e| e.path == Path::new("ah/git-worktrees")),
+            "Agent Harbor state is still measured and listed, only not suggested: {report:?}"
         );
+    }
+
+    /// An entry that is an ancestor of an allow-listed cache (`.cache/ah`
+    /// measured as a leaf, as it is when it cannot be listed) is never
+    /// suggested: removing it would take Agent Harbor's state with it.
+    #[test]
+    fn an_ancestor_of_a_build_cache_is_never_suggested() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let agents = root.path().join("agents");
+        let cache = agents.join("claude/.cache");
+        write_noise(&cache.join("ah"), 1 << 20);
+        let report = inventory(&agents, 5).expect("inventory");
+        assert!(
+            report.homes[0].dirs[0].largest.iter().any(|e| e.path == Path::new("ah")),
+            "{report:?}"
+        );
+        assert!(!render(&report).contains("rm -rf"), "{}", render(&report));
+        assert!(!is_rebuildable(Path::new("ah")));
+        assert!(is_rebuildable(Path::new("ah/cargo-target")));
+        assert!(is_rebuildable(Path::new("ah/cargo-target/aaaa")));
+        assert!(!is_rebuildable(Path::new("ah/git-worktrees")));
     }
 
     #[test]
