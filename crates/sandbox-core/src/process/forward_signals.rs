@@ -24,11 +24,15 @@
 //! clean-up short). The handler can tell that in two cases:
 //!
 //! - a signal the **kernel** generated (`si_code == SI_KERNEL`: Ctrl-C,
-//!   Ctrl-\, a terminal hangup) went to the terminal's foreground process
-//!   group, which this launcher is in (it received it): the command received
-//!   it too unless it has left this launcher's process group (this launch
-//!   keeps the caller's group; an agent may move itself to another), in which
-//!   case it is re-sent;
+//!   Ctrl-\) went to the terminal's foreground process group, which this
+//!   launcher is in (it received it): the command received it too unless it
+//!   has left this launcher's process group (this launch keeps the caller's
+//!   group; an agent may move itself to another), in which case it is
+//!   re-sent. A terminal **hangup** is the exception: the kernel sends its
+//!   `SIGHUP` to the session leader alone (`tty_signal_session_leader`), so a
+//!   launcher that leads its session — started directly as a terminal's or a
+//!   multiplexer pane's command — always re-sends it; the command did not
+//!   receive it;
 //! - a signal marked as one of a stop sent to **every process of a tree**
 //!   individually (`si_code == SI_QUEUE` with the value
 //!   [`ah_proc_contain::walk::TREE_SIGNAL`]: the command supervisor's, or a
@@ -78,7 +82,15 @@ extern "C" fn forward(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut l
             PENDING.store(signal, Ordering::SeqCst);
             return;
         }
-        if !info.is_null() && command_received(&*info, libc::getpgid(target), libc::getpgrp()) {
+        if !info.is_null()
+            && command_received(
+                signal,
+                &*info,
+                libc::getpgid(target),
+                libc::getpgrp(),
+                libc::getsid(0) == libc::getpid(),
+            )
+        {
             return;
         }
         libc::kill(target, signal);
@@ -86,10 +98,20 @@ extern "C" fn forward(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut l
 }
 
 /// Whether the command — in process group `command_group` (`-1` once gone),
-/// with this launcher in `own_group` — received the signal `info` describes
-/// itself (see the module documentation). Async-signal-safe.
-fn command_received(info: &libc::siginfo_t, command_group: i32, own_group: i32) -> bool {
+/// with this launcher in `own_group` and leading its session when
+/// `session_leader` — received the signal `signal`/`info` describes itself
+/// (see the module documentation). Async-signal-safe.
+fn command_received(
+    signal: libc::c_int,
+    info: &libc::siginfo_t,
+    command_group: i32,
+    own_group: i32,
+    session_leader: bool,
+) -> bool {
     match info.si_code {
+        // A hangup reaches only the session leader: if that is this launcher,
+        // nobody else in its group was sent it.
+        libc::SI_KERNEL if signal == libc::SIGHUP && session_leader => false,
         libc::SI_KERNEL => command_group == own_group,
         // SAFETY: a queued signal's `si_value` is set by its sender.
         libc::SI_QUEUE => {
@@ -327,6 +349,53 @@ mod tests {
         );
 
         drop(forwarding);
+    }
+
+    fn kernel_info(signal: libc::c_int) -> libc::siginfo_t {
+        // SAFETY: an all-zero siginfo_t is valid; only the header is read.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        info.si_signo = signal;
+        info.si_code = libc::SI_KERNEL;
+        info
+    }
+
+    /// A terminal hangup is sent to the session leader alone, so a launcher
+    /// that leads its session forwards it even to a command in its own group;
+    /// Ctrl-C and Ctrl-\ reach the whole foreground group and are not
+    /// forwarded again, session leader or not.
+    #[test]
+    fn a_hangup_to_a_session_leading_launcher_is_forwarded() {
+        let group = 4242;
+        assert!(
+            !command_received(libc::SIGHUP, &kernel_info(libc::SIGHUP), group, group, true),
+            "the session leader alone received the hangup"
+        );
+        assert!(
+            command_received(
+                libc::SIGHUP,
+                &kernel_info(libc::SIGHUP),
+                group,
+                group,
+                false
+            ),
+            "a launcher that does not lead its session received it with its group"
+        );
+        for signal in [libc::SIGINT, libc::SIGQUIT] {
+            assert!(
+                command_received(signal, &kernel_info(signal), group, group, true),
+                "the terminal sends {signal} to the whole foreground group"
+            );
+        }
+        assert!(
+            !command_received(
+                libc::SIGHUP,
+                &kernel_info(libc::SIGHUP),
+                group + 1,
+                group,
+                false
+            ),
+            "a command outside the group did not receive it"
+        );
     }
 
     /// A launcher started under `nohup` keeps ignoring SIGHUP while it

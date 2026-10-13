@@ -767,12 +767,17 @@ impl Guard {
 }
 
 /// The `si_value` of a signal sent with [`Guard::send_to_tree`] (its
-/// `si_code` is `SI_QUEUE`, and `si_pid` the sender's, as the kernel requires
-/// of a queued signal): "AHTR". A process that forwards the termination
+/// `si_code` is `SI_QUEUE`): "AHTR". A process that forwards the termination
 /// signals it receives to its child — `sandbox-core`'s launcher — does not
 /// forward one so marked, because whoever sent it sends the same signal to
 /// every process of the tree, that child included. Linux only: Darwin has no
 /// queued signals.
+///
+/// The mark is **advisory**. `rt_sigqueueinfo(2)` lets any process allowed to
+/// signal the receiver choose `si_value`, and `si_pid`/`si_uid` too, so a
+/// same-user process can send a marked signal to suppress one forward. That
+/// grants it nothing it lacks: it could signal or ignore the child directly,
+/// and a stop's `SIGKILL` escalation does not depend on the mark.
 pub const TREE_SIGNAL: usize = 0x4148_5452;
 
 /// A `siginfo_t` as a queued signal's sender fills it in
