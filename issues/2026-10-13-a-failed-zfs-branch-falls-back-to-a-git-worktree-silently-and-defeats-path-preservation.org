@@ -1,0 +1,32 @@
+#+TITLE: When ZFS cannot snapshot, a sandboxed launch silently falls back to a git worktree at another path, defeating path preservation
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-13
+  :observed_in: local build of agents at cb29929ac (`ah 0.6.8-dev`), and installed 0.6.7
+  :area: workspace preparation's provider fallback (crates/ah-cli/src/agent/workspace.rs, `--fs-snapshots auto`)
+  :END:
+
+* Observed
+
+  With =zfs_root/root/home= unable to snapshot ("out of space … has a refreservation of
+  200.0 GiB but only 156.8 GiB is available"), a default sandboxed launch prepared its
+  workspace as a git worktree under =~/.cache/ah/git-worktrees/ah_3131332_…_0_main= instead,
+  and said nothing. In that worktree:
+
+  - =pwd= is not the original path, so the dev shell's path-derived =CARGO_TARGET_DIR=
+    (=~/.cache/ah/cargo-target/<sha256(pwd -P)>=, nix/devshell.nix) is a new, empty one — a
+    cold build;
+  - submodules are not checked out, so cargo fails outright:
+    =failed to read …/platform/crates/ah-platform-api/Cargo.toml=;
+  - =../= is the git-worktrees directory, not the workspace's sibling repositories.
+
+* Expected
+
+  specs/FS-Snapshots/FS-Snapshots-Overview.md path preservation and
+  specs/Sandboxing/Local-Sandboxing-on-Linux.md §1 (the developer illusion). A fallback that
+  breaks both must not be silent: either fail the launch with the snapshot error (the reason
+  the user can act on), or fall back only with a prominent warning that names what the
+  fallback loses and how to fix the snapshot provider. A worktree fallback must at least
+  initialize submodules.

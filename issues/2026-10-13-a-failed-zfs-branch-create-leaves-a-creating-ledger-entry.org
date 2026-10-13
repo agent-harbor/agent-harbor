@@ -1,0 +1,23 @@
+#+TITLE: A failed ZFS branch create leaves a branch in `creating` state, and deleting it reports resources "Destroyed" that never existed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-13
+  :observed_in: local build of agents at cb29929ac (`ah 0.6.8-dev`, isolated AH_HOME)
+  :area: branch creation's resource-intent ledger and `ah branch delete` / `ah branch rm` reporting
+  :END:
+
+* Observed
+
+  Two ZFS branch preparations failed at the snapshot step (pool out of space). Each left a
+  branch row in =creating= state that =ah branch list= showed. =ah branch delete= on them
+  then reported two zfs resources =Destroyed= — a snapshot and a clone that were never
+  created.
+
+* Expected
+
+  specs/Task-Resource-Management.md: the ledger records intents so a reconciler can reach
+  what was created. A preparation that fails before creating anything must settle its intent
+  as failed (and not list the branch as usable), and teardown must report what it actually
+  did: "nothing to destroy" for a resource that never existed, not "Destroyed".
