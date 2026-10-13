@@ -3220,3 +3220,45 @@ async fn verify_dashboard_drives_extras_intent() {
         Some(EXTRAS_UNAVAILABLE_NOTICE)
     );
 }
+
+/// Regression: saving the Settings Dialog over a dotfiles-managed symlink must
+/// update the link's target and keep the link (it used to `rename` a temp file
+/// over the link, replacing it with a regular file).
+#[cfg(unix)]
+#[test]
+fn test_save_to_scope_writes_through_symlinked_config() {
+    let (mut log, _log_path) = common::create_test_log("save_scope_symlink");
+    let settings = create_test_settings();
+    let temp_dir = tempdir().expect("create temp dir");
+    let project_root = temp_dir.path().join("project");
+    let dotfiles = temp_dir.path().join("dotfiles");
+    std::fs::create_dir_all(project_root.join(".agents")).expect("mkdir .agents");
+    std::fs::create_dir_all(&dotfiles).expect("mkdir dotfiles");
+    let source = dotfiles.join("config.toml");
+    std::fs::write(&source, "# managed by dotfiles\n").expect("seed source");
+    let link = project_root.join(".agents").join("config.toml");
+    std::os::unix::fs::symlink(&source, &link).expect("symlink");
+
+    let mut state = SettingsDialogState::new(&settings, Some(project_root.clone()));
+    state.config_scope = ConfigurationScope::Project;
+    state.general.theme = "symlink-theme".to_string();
+    state.save_to_scope(&settings).expect("save_to_scope should succeed");
+
+    let link_meta = std::fs::symlink_metadata(&link).expect("link metadata");
+    writeln!(
+        log,
+        "link is symlink: {}",
+        link_meta.file_type().is_symlink()
+    )
+    .expect("log");
+    assert!(
+        link_meta.file_type().is_symlink(),
+        "the settings dialog replaced the symlink with a regular file"
+    );
+    let contents = std::fs::read_to_string(&source).expect("read source");
+    writeln!(log, "source contents:\n{contents}").expect("log");
+    assert!(
+        contents.contains("symlink-theme"),
+        "the link target must be updated"
+    );
+}

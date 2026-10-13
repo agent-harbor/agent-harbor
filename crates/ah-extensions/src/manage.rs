@@ -527,12 +527,10 @@ pub fn write_extras_default(
 
     let rendered = toml::to_string_pretty(&document)
         .with_context(|| format!("failed to serialize config '{}'", path.display()))?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create config dir '{}'", parent.display()))?;
-    }
-    std::fs::write(&path, rendered)
-        .with_context(|| format!("failed to write config '{}'", path.display()))?;
+    // The shared config writer creates the directory, writes atomically, keeps
+    // the file's mode, and writes through a dotfiles-managed symlink instead
+    // of replacing it.
+    config_core::writer::write_text_atomically(&path, &rendered)?;
     Ok(result)
 }
 

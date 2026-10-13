@@ -1592,25 +1592,16 @@ impl SettingsDialogState {
         Ok(toml)
     }
 
-    /// Perform atomic write of content to file path
-    /// Uses write-to-temp + rename pattern for atomicity
-    fn atomic_write(&self, path: &PathBuf, content: &str) -> Result<(), std::io::Error> {
-        use std::io::Write;
-
-        // Create a temporary file in the same directory
-        let mut temp_path = path.clone();
-        temp_path.set_extension("tmp");
-
-        // Write content to temporary file
-        let mut temp_file = std::fs::File::create(&temp_path)?;
-        temp_file.write_all(content.as_bytes())?;
-        temp_file.sync_all()?; // Ensure data is written to disk
-        drop(temp_file); // Close the file
-
-        // Atomically rename temporary file to target path
-        std::fs::rename(&temp_path, path)?;
-
-        Ok(())
+    /// Perform atomic write of content to file path.
+    ///
+    /// Delegates to the shared config writer: write-to-temp + rename for
+    /// atomicity, and — when `path` is a dotfiles-managed symlink — the
+    /// resolved target file is replaced while the link itself survives. A link
+    /// into a read-only location (e.g. `/nix/store`) is an error, never a
+    /// silent replacement of the link with a regular file.
+    fn atomic_write(&self, path: &std::path::Path, content: &str) -> Result<(), std::io::Error> {
+        config_core::writer::write_text_atomically(path, content)
+            .map_err(|err| std::io::Error::other(format!("{err:#}")))
     }
 
     /// Cycle configuration scope
