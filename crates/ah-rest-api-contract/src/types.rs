@@ -3145,22 +3145,23 @@ pub struct DevcontainerInfo {
 }
 
 /// Never retain credentials, including malformed URLs that cannot be safely
-/// parsed. Git's scp-style SSH remotes carry a username but no password.
+/// parsed (specs/Session-Analytics.md: "Launch VCS metadata must remove URL
+/// credentials before storage").
+///
+/// The result is repository identity, never a clone source: user information
+/// is dropped from every form. The one exception is the `git` account of an
+/// scp-style SSH remote (`git@host:path`), the conventional shared login that
+/// names no one and authenticates nothing. Any other user part may be a token
+/// used as the username (`ghp_…@host:repo`, `x-access-token@host/repo`), and
+/// there is no way to tell a login from a token by its text.
 pub fn redact_remote_url(remote: &str) -> Option<String> {
     if !remote.contains("://") {
         // scp-like (`user@host:path`), bare `host/path` or a local path. Drop
-        // a query/fragment and any password; `git@` names an account, not a
-        // secret.
+        // a query/fragment and any user information but `git@`.
         let remote = remote.split(['?', '#']).next().unwrap_or_default();
         return Some(match remote.split_once('@') {
-            Some((userinfo, host)) if !userinfo.contains('/') => {
-                let user = userinfo.split(':').next().unwrap_or_default();
-                if user.is_empty() {
-                    host.to_owned()
-                } else {
-                    format!("{user}@{host}")
-                }
-            }
+            Some(("git", host)) => format!("git@{host}"),
+            Some((userinfo, host)) if !userinfo.contains('/') => host.to_owned(),
             _ => remote.to_owned(),
         });
     }
@@ -13021,7 +13022,7 @@ mod tests {
             ("example.invalid/x#token=secret", "example.invalid/x"),
             (
                 "user:secret@example.invalid:repo.git",
-                "user@example.invalid:repo.git",
+                "example.invalid:repo.git",
             ),
             (
                 ":secret@example.invalid:repo.git",
@@ -13030,6 +13031,15 @@ mod tests {
             (
                 "git@example.invalid:org/repo.git",
                 "git@example.invalid:org/repo.git",
+            ),
+            // A token used as the username authenticates by itself.
+            (
+                "ghp_secrettoken@example.invalid:org/repo.git",
+                "example.invalid:org/repo.git",
+            ),
+            (
+                "x-access-token@example.invalid/org/repo.git",
+                "example.invalid/org/repo.git",
             ),
             ("/srv/repos/project", "/srv/repos/project"),
             ("../relative/a@b", "../relative/a@b"),

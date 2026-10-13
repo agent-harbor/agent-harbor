@@ -1060,7 +1060,11 @@ impl SessionStore for InMemorySessionStore {
                         devcontainer_details: None,
                     },
                     vcs: VcsInfo {
-                        repo_url: request.repo.url.as_ref().map(|u| u.to_string()),
+                        repo_url: request
+                            .repo
+                            .url
+                            .as_ref()
+                            .and_then(|url| redact_remote_url(url.as_str())),
                         branch: request.repo.branch.clone(),
                         commit: request.repo.commit.clone(),
                     },
@@ -2907,7 +2911,11 @@ impl SessionStore for DatabaseSessionStore {
                             devcontainer_details: None,
                         },
                         vcs: VcsInfo {
-                            repo_url: request.repo.url.as_ref().map(|u| u.to_string()),
+                            repo_url: request
+                                .repo
+                                .url
+                                .as_ref()
+                                .and_then(|url| redact_remote_url(url.as_str())),
                             branch: request.repo.branch.clone(),
                             commit: request.repo.commit.clone(),
                         },
@@ -3026,7 +3034,11 @@ impl SessionStore for DatabaseSessionStore {
                         id: 0, // Will be set by database
                         session_id: session_id.clone(),
                         prompt: request.prompt.clone(),
-                        repo_url: request.repo.url.as_ref().map(|u| u.to_string()),
+                        repo_url: request
+                            .repo
+                            .url
+                            .as_ref()
+                            .and_then(|url| redact_remote_url(url.as_str())),
                         branch: request.repo.branch.clone(),
                         commit: request.repo.commit.clone(),
                         delivery: None, // TODO: Map delivery config
