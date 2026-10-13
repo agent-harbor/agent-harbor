@@ -2735,13 +2735,25 @@ type RecordedChildTerminationDeadline = (tokio::time::Instant, u32);
 /// Deliver a graceful lifecycle signal and arm one bounded escalation window.
 /// Repeated signals do not move an existing deadline forward, so signal floods
 /// cannot keep an uncooperative child alive indefinitely.
+///
+/// On Unix the PTY leader is the command supervisor, which accepts the signal
+/// from its parent and sends it to every member of the tree itself; it alone
+/// is signalled, as for the forced stop, so the agent receives it once.
 fn arm_recorded_child_termination(
     session: &mut RecordingSession,
     agent_pid: Option<u32>,
     signal: u32,
     deadline: &mut Option<RecordedChildTerminationDeadline>,
 ) {
-    if let Err(error) = deliver_recorded_child_signal(session, agent_pid, signal) {
+    #[cfg(unix)]
+    let delivered = agent_pid.context("recorded supervisor PID is unavailable").and_then(|pid| {
+        let signal =
+            libc::c_int::try_from(signal).context("recorded child signal exceeds c_int")?;
+        ah_recorder::pty_utils::signal_pty_supervisor(pid, signal).map_err(Into::into)
+    });
+    #[cfg(not(unix))]
+    let delivered = deliver_recorded_child_signal(session, agent_pid, signal);
+    if let Err(error) = delivered {
         error!(signal, %error, "Failed to deliver graceful signal to recorded process tree");
         if let Err(kill_error) = session.kill_child() {
             error!(signal, error = %kill_error, "Fallback child termination failed");
@@ -9467,6 +9479,97 @@ while True: signal.pause()
             "USR1 reached the agent group; {}",
             log_hint(&log_path)
         );
+    }
+
+    /// A graceful stop goes to the supervisor alone, which fans it out once.
+    /// The stand-in supervisor forwards TERM to its agent the way the real one
+    /// signals every member; the agent counts what it receives. Signalling
+    /// the supervisor's whole group delivered a second TERM to the agent.
+    #[tokio::test]
+    async fn graceful_recorded_stop_reaches_the_agent_once() {
+        let (mut log, log_path) = create_log("graceful_recorded_stop_reaches_the_agent_once");
+        let scratch = tempfile::tempdir().expect("fixture directory");
+        let received = scratch.path().join("agent-term-count");
+        let script = r#"
+import os, signal, sys, time
+r, w = os.pipe()
+child = os.fork()
+if child == 0:
+    os.close(r)
+    def count(*_):
+        with open(sys.argv[1], 'a') as f: f.write('TERM\n')
+    signal.signal(signal.SIGTERM, count)
+    os.write(w, b'x')
+    while True: signal.pause()
+os.close(w)
+os.read(r, 1)
+def stop(*_):
+    # Apart in time, so two deliveries cannot merge into one pending TERM.
+    time.sleep(.3)
+    os.kill(child, signal.SIGTERM)
+    time.sleep(.3)
+    os.kill(child, signal.SIGKILL)
+    os.waitpid(child, 0)
+    sys.exit(35)
+signal.signal(signal.SIGTERM, stop)
+print('READY', flush=True)
+while True: signal.pause()
+"#;
+        let (mut recorder, rx) = PtyRecorder::spawn(
+            "python3",
+            &[
+                "-c".into(),
+                script.into(),
+                received.to_string_lossy().into_owned(),
+            ],
+            PtyRecorderConfig::default(),
+        )
+        .expect("spawn PTY supervisor stand-in");
+        let pid = recorder.child_pid().expect("PTY leader PID");
+        let mut guard = ProcessGroupGuard { pid, armed: true };
+        let writer = recorder.take_writer();
+        let (capture, killer, _) = recorder.start_capture_and_get_killer();
+        let mut session = RecordingSession::new(writer, capture, killer, rx, None, None);
+        let mut output = Vec::new();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                match session.next_event().await {
+                    Some(PtyEvent::Data(bytes)) => {
+                        output.extend_from_slice(&bytes);
+                        if output.windows(5).any(|part| part == b"READY") {
+                            break;
+                        }
+                    }
+                    other => panic!("fixture readiness: {other:?}; {}", log_hint(&log_path)),
+                }
+            }
+        })
+        .await
+        .expect("fixture readiness timeout");
+        let mut deadline = None;
+        arm_recorded_child_termination(&mut session, Some(pid), 15, &mut deadline);
+        let code = timeout(Duration::from_secs(5), async {
+            loop {
+                match session.next_event().await {
+                    Some(PtyEvent::Exit { code }) => break code,
+                    Some(PtyEvent::Data(bytes)) => output.extend_from_slice(&bytes),
+                    Some(PtyEvent::Resize { .. }) => {}
+                    other => panic!("fixture exit: {other:?}; {}", log_hint(&log_path)),
+                }
+            }
+        })
+        .await
+        .expect("fixture exit timeout");
+        guard.armed = false;
+        let count = std::fs::read_to_string(&received).unwrap_or_default().lines().count();
+        writeln!(
+            log,
+            "code={code:?}, agent TERM count={count}, output={}",
+            String::from_utf8_lossy(&output)
+        )
+        .expect("log output");
+        assert_eq!(code, Some(35), "{}", log_hint(&log_path));
+        assert_eq!(count, 1, "agent TERM count; {}", log_hint(&log_path));
     }
 
     /// Closing a tmux pane sends SIGHUP. A child that ignores it must keep the
