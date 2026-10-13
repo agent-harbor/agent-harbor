@@ -2267,6 +2267,10 @@ const SANDBOX_RUNTIME_PARENT_ENV_VARS: &[&str] = &[
 #[cfg(target_os = "linux")]
 fn sandbox_parent_env_is_allowed(key: &str) -> bool {
     SANDBOX_RUNTIME_PARENT_ENV_VARS.contains(&key)
+        // The developer's tool-cache locations (`CARGO_HOME`, `RUSTUP_HOME`,
+        // `GOPATH`, `XDG_CACHE_HOME`): see
+        // specs/Credentials-Management.md § "Developer Caches In An AH-Managed Home".
+        || crate::agent::managed_home_env::is_tool_cache_env_var(key)
         || key.starts_with("LC_")
         || key.starts_with("AH_CMDTRACE_")
         || key.starts_with("AH_H5_FS_INTERPOSE_")
@@ -5816,6 +5820,7 @@ impl AgentStartArgs {
         }
 
         scrub_internal_env_vars();
+        self.export_developer_cache_env();
 
         // If ACP with socket forwarding, use the special path
         if is_acp_with_socket {
@@ -10449,6 +10454,19 @@ impl AgentStartArgs {
         }
 
         report
+    }
+
+    /// Give an agent launched into its AH-managed home the launcher's cache
+    /// locations, through this process's environment, which every adapter and
+    /// every execution path (raw exec, spawn, the sandbox allowlist) inherits.
+    /// The values are this process's own effective locations, so Agent
+    /// Harbor's own behaviour is unchanged.
+    ///
+    /// @spec specs/Credentials-Management.md#developer-caches-in-an-ah-managed-home
+    fn export_developer_cache_env(&self) {
+        if self.home_isolation.enabled() {
+            crate::agent::managed_home_env::export_developer_cache_env();
+        }
     }
 
     /// Build the home directory path for the agent
@@ -16692,6 +16710,139 @@ mod tests {
         assert!(
             !config.copy_credentials,
             "host-home mode must not copy credentials into the real HOME"
+        );
+    }
+
+    /// An agent launched into its AH-managed home gets the launcher's cache
+    /// locations (`specs/Credentials-Management.md` § "Developer Caches In An
+    /// AH-Managed Home"): the launcher exports them into its own environment,
+    /// and each adapter's command inherits them — including OpenCode's and
+    /// Goose's, whose adapters used to point `XDG_CACHE_HOME` into the managed
+    /// home.
+    ///
+    /// The environment asserted is the *effective* one: the command's own
+    /// setting, else what it inherits from this process. Before the fix Claude's
+    /// was unset, so the repository dev shell built into
+    /// `$AH_HOME/agents/claude/.cache`.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn isolated_agent_command_keeps_the_launchers_cache_dirs() {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let developer_home = tempfile::tempdir().expect("temp developer HOME");
+        let ah_home = tempfile::tempdir().expect("temp AH_HOME");
+        let work = tempfile::tempdir().expect("temp cwd");
+        let cargo_home = developer_home.path().join(".cache/ah/cargo-home");
+        let _home = EnvVarGuard::set_path("HOME", developer_home.path());
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", developer_home.path());
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _xdg_cache_home = EnvVarGuard::remove("XDG_CACHE_HOME");
+        let _cargo_home = EnvVarGuard::set_path("CARGO_HOME", &cargo_home);
+        let _rustup_home = EnvVarGuard::remove("RUSTUP_HOME");
+        let _api_key = EnvVarGuard::set("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key");
+
+        for (agent_software, agent) in [
+            (
+                AgentSoftware::Claude,
+                Box::new(ah_agents::claude()) as Box<dyn AgentExecutor>,
+            ),
+            (AgentSoftware::Opencode, Box::new(ah_agents::opencode())),
+            (AgentSoftware::Goose, Box::new(ah_agents::goose())),
+        ] {
+            let wrapper = Wrapper::parse_from([
+                "cmd",
+                "--agent",
+                agent_software.cli_arg(),
+                "--home-isolation",
+                "isolated",
+                "--working-copy",
+                "in-place",
+                "--cwd",
+                work.path().to_str().expect("utf-8 cwd"),
+                "--prompt",
+                "hello",
+                "--non-interactive",
+            ]);
+            // What `run()` does before any launch path prepares the agent.
+            wrapper.args.export_developer_cache_env();
+            let config = wrapper
+                .args
+                .build_agent_config(agent_software, &ResolvedCredentials::EnvironmentFallback)
+                .await
+                .expect("isolated config builds");
+            let managed_home =
+                AgentStartArgs::managed_agent_home_path(ah_home.path(), agent_software);
+            assert_eq!(
+                config.home_dir, managed_home,
+                "precondition: an isolated launch"
+            );
+
+            let cmd = agent.prepare_launch(config).await.expect("isolated launch prepares");
+            let effective = |key: &str| -> Option<String> {
+                match cmd.as_std().get_envs().find(|(name, _)| *name == key) {
+                    Some((_, value)) => value.map(|value| value.to_string_lossy().into_owned()),
+                    None => std::env::var(key).ok(),
+                }
+            };
+
+            assert_eq!(
+                effective("HOME").map(PathBuf::from),
+                Some(managed_home.clone()),
+                "{agent_software:?}: precondition: the agent's HOME is its managed home"
+            );
+            assert_eq!(
+                effective("XDG_CACHE_HOME").map(PathBuf::from),
+                Some(developer_home.path().join(".cache")),
+                "{agent_software:?}: the agent's cache is the launcher's $HOME/.cache, not \
+                 {}",
+                managed_home.join(".cache").display()
+            );
+            assert_eq!(
+                effective("CARGO_HOME").map(PathBuf::from),
+                Some(cargo_home.clone()),
+                "{agent_software:?}: the launcher's explicit CARGO_HOME reaches the agent"
+            );
+            assert_eq!(
+                effective("RUSTUP_HOME"),
+                None,
+                "{agent_software:?}: a location the launcher left unset is not invented"
+            );
+        }
+    }
+
+    /// The Linux sandbox builds its agent's environment from an allowlist; the
+    /// developer's tool-cache locations are on it, so a sandboxed agent in a
+    /// managed home keeps them as an unsandboxed one does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_environment_keeps_the_developers_tool_cache_locations() {
+        let parent = [
+            ("XDG_CACHE_HOME", "/home/dev/.cache"),
+            ("CARGO_HOME", "/home/dev/.cache/ah/cargo-home"),
+            ("RUSTUP_HOME", "/home/dev/.rustup"),
+            ("GOPATH", "/home/dev/go"),
+            ("CARGO_TARGET_DIR", "/home/dev/.cache/ah/cargo-target/0123"),
+        ]
+        .map(|(key, value)| (key.to_string(), value.to_string()));
+        let environment: HashMap<String, String> =
+            build_sandbox_process_environment(parent, std::iter::empty())
+                .into_iter()
+                .collect();
+        for key in ["XDG_CACHE_HOME", "CARGO_HOME", "RUSTUP_HOME", "GOPATH"] {
+            assert!(
+                environment.contains_key(key),
+                "{key} must reach the sandboxed agent"
+            );
+        }
+        assert!(
+            !environment.contains_key("CARGO_TARGET_DIR"),
+            "a path-keyed location is derived again inside, not carried"
         );
     }
 

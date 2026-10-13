@@ -908,7 +908,6 @@ mod tests {
             "XDG_CONFIG_HOME",
             "XDG_DATA_HOME",
             "XDG_STATE_HOME",
-            "XDG_CACHE_HOME",
             "APPDATA",
             "LOCALAPPDATA",
             GOOSE_PATH_ROOT_ENV_VAR,
