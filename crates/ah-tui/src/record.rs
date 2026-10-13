@@ -23,7 +23,7 @@ use crate::viewer::{
 };
 use ah_agents::{CommandTraceBridge, CommandTraceBridgeConfig};
 use ah_core::task_manager::SessionEvent as CoreSessionEvent;
-use ah_core::task_manager_ipc::{BoxedIpcStream, IpcListener, connect as ipc_connect};
+use ah_core::task_manager_ipc::{IpcListener, connect as ipc_connect};
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_recorder::{
@@ -83,7 +83,6 @@ use std::sync::{
 };
 use std::thread;
 use tokio::io::AsyncWriteExt;
-type OwnedWriteHalf = tokio::io::WriteHalf<BoxedIpcStream>;
 #[cfg(unix)]
 use tokio::signal;
 use tokio::{
@@ -6200,107 +6199,53 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         }
     }
 
-    let mut events_sender: Option<OwnedWriteHalf> = if let Some(task_manager_socket) =
-        args.task_manager_socket.as_ref()
-    {
-        debug!(
-            "Setting up task manager socket for event streaming, path: {}",
-            task_manager_socket
-        );
-        // Connect to the task manager socket
-        match ipc_connect(std::path::Path::new(task_manager_socket)).await {
-            Ok(stream) => {
-                // Open with the typed recorder-control registration. The
-                // per-user daemon's `task_manager_sock` reads only framed
-                // registrations: the raw length-prefixed session id this
-                // recorder used to send made it drop the connection, so the
-                // inbound reader below died with "early eof" and nothing this
-                // recorder forwarded reached a follower.
-                let session_id = args.session_id.as_ref().unwrap_or(&"unknown".to_string()).clone();
-                let registration = TaskManagerMessage::RegisterRecorderControl(
-                    ah_core::task_manager_wire::RegisterRecorderControlPayload::new(
-                        &session_id,
-                        args.session_socket.as_deref().map(std::path::Path::new),
-                    ),
-                );
-
-                let (mut reader, mut writer) = tokio::io::split(stream);
-
-                if let Err(e) = registration.write_to(&mut writer).await {
-                    warn!("Failed to register with task manager socket: {}", e);
-                    None
-                } else {
-                    info!("Task manager event streaming socket established");
-
-                    // Spawn listener for inbound inject messages
-                    let inject_tx = tm_inject_tx.clone();
-                    let signal_tx = tm_signal_tx.clone();
-                    let resize_tx = session_resize_tx.clone();
-                    tokio::spawn(async move {
-                        loop {
-                            match TaskManagerMessage::read_from(&mut reader).await {
-                                Ok(TaskManagerMessage::InjectInput(bytes)) => {
-                                    let _ = inject_tx.send(bytes);
-                                }
-                                Ok(TaskManagerMessage::Signal(sig)) => {
-                                    let _ = signal_tx.send(sig);
-                                }
-                                // The task manager's explicit "resize agent to
-                                // fit" (`TaskController::inject_resize`) — the
-                                // same request a follower makes on the session
-                                // socket, so it takes the same route.
-                                Ok(TaskManagerMessage::PtyResize(size)) => {
-                                    let _ = resize_tx.send(size);
-                                }
-                                Ok(TaskManagerMessage::SendPrompt(_))
-                                | Ok(TaskManagerMessage::SessionEvent(_))
-                                | Ok(TaskManagerMessage::SessionEventSeq(_))
-                                | Ok(TaskManagerMessage::PtyData(_))
-                                | Ok(TaskManagerMessage::CommandChunk(_))
-                                | Ok(TaskManagerMessage::PtyExit(_))
-                                | Ok(TaskManagerMessage::ExitStatus(_))
-                                | Ok(TaskManagerMessage::SessionFileEvent(_))
-                                | Ok(TaskManagerMessage::RegisterSession(_))
-                                | Ok(TaskManagerMessage::RegisterRunner(_))
-                                | Ok(TaskManagerMessage::PassthroughPing(_))
-                                | Ok(TaskManagerMessage::PassthroughPong(_))
-                                | Ok(TaskManagerMessage::BacklogFloor(_))
-                                | Ok(TaskManagerMessage::RegisterPromptSubscriber(_))
-                                | Ok(TaskManagerMessage::SendPromptOperation(_))
-                                | Ok(TaskManagerMessage::PromptDeliveryAck(_))
-                                | Ok(TaskManagerMessage::PromptSubscriberReady(_))
-                                | Ok(TaskManagerMessage::TerminalStatusPublished(_))
-                                | Ok(TaskManagerMessage::ProducerDrained(_))
-                                | Ok(TaskManagerMessage::RegisterRecorderControl(_))
-                                | Ok(TaskManagerMessage::DeliverQuestionAnswer(_)) => {
-                                    // PTY recorder doesn't handle SendPrompt — that's
-                                    // for the ACP launcher's socket reader.
-                                    // DeliverQuestionAnswer arrives on the session
-                                    // socket (setup_session_socket), not here.
-                                    // Recorder should not receive the rest; ignore.
-                                }
-                                Err(e) => {
-                                    warn!("Task manager socket read failed: {}", e);
-                                    break;
-                                }
-                            }
-                        }
-                    });
-
-                    Some(writer)
+    // The recorder's control connection: terminal frames to the task manager,
+    // `InjectInput` / `Signal` / `PtyResize` back. It is bound to a capability
+    // minted here, in this process, before the agent exists — the agent shares
+    // this socket (`AH_TASK_MANAGER_SOCKET` above) and must not be able to
+    // register as this or any other session's recorder (see
+    // `ah_core::recorder_control`). The link reconnects after a daemon restart.
+    let control_link: Option<crate::recorder_control_link::RecorderControlLink> = match (
+        args.task_manager_socket.as_ref(),
+        args.session_id.as_ref(),
+    ) {
+        (Some(task_manager_socket), Some(session_id)) => {
+            let capability = ah_core::recorder_control::RecorderControlCapability::mint();
+            let recordings_dir = ah_server::recorder::default_recordings_dir();
+            match ah_core::recorder_control::bind(&recordings_dir, session_id, &capability) {
+                Ok(outcome) => {
+                    debug!(?outcome, session_id = %session_id, "bound the recorder-control capability")
                 }
+                Err(error) => warn!(
+                    session_id = %session_id,
+                    error = %error,
+                    "could not bind this recorder's control capability; the daemon will \
+                     refuse its control connection"
+                ),
             }
-            Err(e) => {
-                warn!(
-                    "Failed to connect to task manager socket {}: {}",
-                    task_manager_socket, e
-                );
-                None
-            }
+            Some(crate::recorder_control_link::RecorderControlLink::spawn(
+                crate::recorder_control_link::LinkConfig {
+                    socket: PathBuf::from(task_manager_socket),
+                    session_id: session_id.clone(),
+                    session_socket: args.session_socket.as_ref().map(PathBuf::from),
+                    capability,
+                    start_offset: 0,
+                },
+                crate::recorder_control_link::InboundRoutes {
+                    inject: tm_inject_tx.clone(),
+                    signal: tm_signal_tx.clone(),
+                    resize: session_resize_tx.clone(),
+                },
+            ))
         }
-    } else {
-        debug!("No task manager socket requested");
-        None
+        (Some(_), None) => {
+            warn!("no session id: this recorder cannot register a control connection");
+            None
+        }
+        (None, _) => {
+            debug!("No task manager socket requested");
+            None
+        }
     };
 
     // AHR-Event-Fusion spec hooks_available policy:
@@ -8267,11 +8212,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         // guarantees the local task manager can transition the dashboard card into
                         // a terminal state (Stop → Clear) even when the agent doesn't emit an
                         // explicit completion status.
-                        if let Some(sender) = events_sender.as_mut() {
-                            let msg = TaskManagerMessage::ExitStatus(exit_code);
-                            if let Err(e) = msg.write_to(sender).await {
-                                warn!("Failed to send ExitStatus message: {}", e);
-                            }
+                        if let Some(link) = control_link.as_ref() {
+                            link.send_frame(TaskManagerMessage::ExitStatus(exit_code)).await;
                         }
 
                         // Followers (passthrough mode) should exit immediately rather than waiting
@@ -8307,6 +8249,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             warn!(%error, "Ignoring invalid PTY resize event");
                             continue;
                         }
+                        // Where this output lands in the recording's PTY stream:
+                        // every branch below records all of it, in order.
+                        let pty_offset_before = session.current_byte_offset();
                         needs_redraw = true;
                         if let PtyEvent::Data(ref data) = pty_event {
                             last_pty_output_at = Some(std::time::Instant::now());
@@ -8702,16 +8647,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             }
                         }
 
-                        // Forward PTY data over task manager socket for followers
-                        if let Some(sender) = events_sender.as_mut() {
+                        // Forward PTY data over task manager socket for followers,
+                        // with the PTY offset it was recorded at.
+                        if let Some(link) = control_link.as_ref() {
                             match &pty_event {
-                                PtyEvent::Data(data) => {
-                                    let _ = TaskManagerMessage::PtyData(data.clone()).write_to(sender).await;
-                                }
-                                PtyEvent::Resize { cols, rows } => {
-                                    let resize = TaskManagerMessage::PtyResize((*cols, *rows));
-                                    let _ = resize.write_to(sender).await;
-                                }
+                                PtyEvent::Data(data) => link.forward_pty(pty_offset_before, data),
+                                PtyEvent::Resize { cols, rows } => link
+                                    .forward_frame(TaskManagerMessage::PtyResize((*cols, *rows))),
                                 _ => {}
                             }
                         }
@@ -8783,14 +8725,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             // if the PTY event stream closes without delivering an Exit event.
                             let exit_code = u32::MAX;
 
-                            if let Some(sender) = events_sender.as_mut() {
-                                let msg = TaskManagerMessage::ExitStatus(exit_code);
-                                if let Err(e) = msg.write_to(sender).await {
-                                    warn!(
-                                        "Failed to send ExitStatus after PTY channel closed: {}",
-                                        e
-                                    );
-                                }
+                            if let Some(link) = control_link.as_ref() {
+                                link.send_frame(TaskManagerMessage::ExitStatus(exit_code)).await;
                             }
 
                             if let Some(sock) = session_socket_broadcast.as_ref() {
@@ -9112,6 +9048,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     ipc_server.shutdown().await;
     if let Some(mut server) = session_socket_server.take() {
         server.shutdown().await;
+    }
+
+    // Deliver the control link's last frames (the child's exit) and close it:
+    // nothing reaches this session's PTY any more.
+    if let Some(link) = control_link {
+        link.close(Duration::from_secs(5)).await;
     }
 
     // Finalize recording

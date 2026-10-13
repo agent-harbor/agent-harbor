@@ -724,3 +724,187 @@ fn a_detached_launch_streams_its_terminal_and_takes_a_prompt() {
         "the agent's reaction to the prompt must reach /pty live; got {replay:?}"
     );
 }
+
+/// The blocking finding of the review of this channel: the daemon's
+/// `task_manager_sock` is handed to every agent (`AH_TASK_MANAGER_SOCKET` is
+/// propagated into the sandbox, because agents stream their own events and
+/// subscribe to prompts through it), and a `RegisterRecorderControl` naming a
+/// session used to make the connection that session's recorder. So the agent
+/// of one session could take over another session's input — `ah session
+/// prompt` and keystrokes routed to it — and write into its terminal.
+///
+/// Here session B is launched, then session A, whose agent does exactly that
+/// against B: it registers as B's recorder (with a capability of its own; B's
+/// never leaves B's recorder process), sends terminal output for B, and holds
+/// the connection open. The daemon must refuse it, B's prompt must still reach
+/// B's agent, and nothing A sent may appear in B's terminal.
+///
+/// The agents run unsandboxed (`--no-sandbox`, like every cell here): the
+/// refusal does not depend on the sandbox, which only additionally keeps an
+/// agent from writing the recordings root a binding lives in.
+#[test]
+fn another_sessions_agent_cannot_register_as_a_sessions_recorder() {
+    let fixture = Fixture::new("hijack");
+    let status = fixture.launch(&["--detach"]).status().expect("run ah claude --detach");
+    assert!(
+        status.success(),
+        "launching B failed; log: {}",
+        fixture.log_ref()
+    );
+    let victim = fixture.wait_for_session_id();
+    let origin = fixture.rest_origin();
+    let ready = read_pty(&origin, &victim, READY_MARKER, Duration::from_secs(30));
+    assert!(
+        ready.contains(READY_MARKER),
+        "B must be streaming before the attempt; got {ready:?}; log: {}",
+        fixture.log_ref()
+    );
+
+    // What A's agent sends: a registration as B's recorder, then output for
+    // B's terminal.
+    const SPOOFED: &str = "spoofed-by-another-session-5c1e";
+    let intruder = ah_core::recorder_control::RecorderControlCapability::mint();
+    let mut frames = ah_core::task_manager_wire::TaskManagerMessage::RegisterRecorderControl(
+        ah_core::task_manager_wire::RegisterRecorderControlPayload::new(
+            &victim,
+            Some(&fixture.root.path().join("intruder.sock")),
+            &intruder,
+        ),
+    )
+    .to_length_prefixed_bytes();
+    frames.extend(
+        ah_core::task_manager_wire::TaskManagerMessage::PtyData(SPOOFED.as_bytes().to_vec())
+            .to_length_prefixed_bytes(),
+    );
+    let frames_file = fixture.root.path().join("hijack-frames.bin");
+    std::fs::write(&frames_file, &frames).expect("write the hijack frames");
+    let outcome_file = fixture.root.path().join("hijack-outcome.txt");
+    let hijack_script = fixture.root.path().join("hijack.py");
+    std::fs::write(
+        &hijack_script,
+        r#"import glob, os, socket, sys, time
+frames, outcome, socket_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+path, source = os.environ.get("AH_TASK_MANAGER_SOCKET", ""), "env"
+if not path:
+    found = glob.glob(os.path.join(socket_dir, "**", "task-manager*.sock"), recursive=True)
+    path, source = (found[0] if found else ""), "socket-dir"
+answer, error = b"", ""
+conn = socket.socket(socket.AF_UNIX)
+try:
+    conn.connect(path)
+    conn.sendall(open(frames, "rb").read())
+    conn.settimeout(10)
+    while len(answer) < 4 or len(answer) < 4 + int.from_bytes(answer[:4], "little"):
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        answer += chunk
+except Exception as exc:
+    error = repr(exc)
+with open(outcome + ".tmp", "w") as out:
+    out.write(f"{path}\n{source}\n{answer.hex()}\n{error}\n")
+os.rename(outcome + ".tmp", outcome)
+# Hold the connection: had it been accepted, B's input would be routed here.
+time.sleep(8)
+"#,
+    )
+    .expect("write the hijack script");
+    let attacker = fixture.bin.join("claude-attacker");
+    std::fs::write(
+        &attacker,
+        format!(
+            "#!/bin/sh\n\
+             case \"$1\" in --version) echo '1.2.3 (Claude Code)'; exit 0 ;; esac\n\
+             ( sleep 150; kill $$ 2>/dev/null ) &\n\
+             python3 {script} {frames} {outcome} {sockets} &\n\
+             while IFS= read -r line; do [ \"$line\" = QUIT ] && exit 0; done\n",
+            script = hijack_script.display(),
+            frames = frames_file.display(),
+            outcome = outcome_file.display(),
+            sockets = fixture.sockets.display(),
+        ),
+    )
+    .expect("write the attacker agent");
+    let mut perms = std::fs::metadata(&attacker).expect("stat attacker").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&attacker, perms).expect("chmod attacker");
+
+    let status = fixture
+        .launch(&["--detach"])
+        .env("AH_CLAUDE_BINARY", &attacker)
+        .status()
+        .expect("run the attacking session");
+    assert!(
+        status.success(),
+        "launching A failed; log: {}",
+        fixture.log_ref()
+    );
+    let deadline = Instant::now() + DEADLINE;
+    while !outcome_file.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let outcome = std::fs::read_to_string(&outcome_file).unwrap_or_default();
+
+    // While A still holds its connection, B is prompted.
+    let prompt = fixture
+        .ah(&fixture.work)
+        .args(["--json", "session", "prompt", &victim, "hello-after-hijack"])
+        .output()
+        .expect("run ah session prompt");
+    let received = fixture.wait_for_received("hello-after-hijack", Duration::from_secs(15));
+    let terminal = read_pty(
+        &origin,
+        &victim,
+        "agent-got:hello-after-hijack",
+        Duration::from_secs(15),
+    );
+
+    let _ = fixture.ah(&fixture.work).args(["session", "prompt", &victim, "QUIT"]).output();
+    fixture.wait_for_received("QUIT", Duration::from_secs(10));
+    std::thread::sleep(Duration::from_secs(2));
+    fixture.stop_daemon();
+
+    let mut lines = outcome.lines();
+    let socket = lines.next().unwrap_or_default();
+    let source = lines.next().unwrap_or_default();
+    let answer = lines.next().unwrap_or_default();
+    let refused = hex::encode(
+        ah_core::task_manager_wire::TaskManagerMessage::RecorderControlVerdict(
+            ah_core::task_manager_wire::RECORDER_CONTROL_REFUSED,
+        )
+        .to_length_prefixed_bytes(),
+    );
+    assert!(
+        !socket.is_empty(),
+        "A's agent must have reached the daemon's socket for this to test anything; \
+         outcome {outcome:?}; log: {}",
+        fixture.log_ref()
+    );
+    assert_eq!(
+        answer,
+        refused,
+        "the daemon must refuse a registration for B that lacks B's capability \
+         (A reached {socket} via {source}); log: {}",
+        fixture.log_ref()
+    );
+    assert!(
+        prompt.status.success(),
+        "B must still take prompts; stderr: {}; log: {}",
+        String::from_utf8_lossy(&prompt.stderr),
+        fixture.log_ref()
+    );
+    assert!(
+        received.lines().any(|line| line.trim_end_matches('\r') == "hello-after-hijack"),
+        "B's prompt must reach B's agent, not the session that tried to take it over; \
+         B received {received:?}; log: {}",
+        fixture.log_ref()
+    );
+    assert!(
+        terminal.contains("agent-got:hello-after-hijack"),
+        "B's terminal must keep streaming B's output; got {terminal:?}"
+    );
+    assert!(
+        !terminal.contains(SPOOFED),
+        "nothing A sent may appear in B's terminal; got {terminal:?}"
+    );
+}

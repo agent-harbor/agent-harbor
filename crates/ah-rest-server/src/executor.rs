@@ -1794,6 +1794,10 @@ pub struct TaskExecutor {
     task_socket_hub: Arc<crate::task_socket::TaskSocketHub>,
     task_manager_socket_path: PathBuf,
     session_socket_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
+    /// What [`Self::attach_recorder_control`] registered per session, so a
+    /// live registration is only replaced by its own owner and
+    /// [`Self::detach_recorder_control`] undoes exactly what was added.
+    recorder_control_attachments: Arc<Mutex<HashMap<String, RecorderControlAttachment>>>,
     /// Whether command tracing is enabled for spawned agents.
     /// When enabled, a CommandTraceBridge is started for each task to capture
     /// command execution events from the shim and forward them to SSE clients.
@@ -1977,6 +1981,7 @@ impl TaskExecutor {
             task_socket_hub: Arc::new(crate::task_socket::TaskSocketHub::new()),
             task_manager_socket_path,
             session_socket_paths: Arc::new(Mutex::new(HashMap::new())),
+            recorder_control_attachments: Arc::new(Mutex::new(HashMap::new())),
             enable_command_tracing,
             command_trace_bridges: Arc::new(Mutex::new(HashMap::new())),
             shim_event_adapters: Arc::new(Mutex::new(HashMap::new())),
@@ -2179,6 +2184,7 @@ impl TaskExecutor {
             task_socket_hub: Arc::clone(&self.task_socket_hub),
             task_manager_socket_path: self.task_manager_socket_path.clone(),
             session_socket_paths: Arc::clone(&self.session_socket_paths),
+            recorder_control_attachments: Arc::clone(&self.recorder_control_attachments),
             enable_command_tracing: self.enable_command_tracing,
             command_trace_bridges: Arc::clone(&self.command_trace_bridges),
             shim_event_adapters: Arc::clone(&self.shim_event_adapters),
@@ -3240,35 +3246,100 @@ impl TaskExecutor {
 
     /// Adopt a PTY recorder's control connection that connected to a listener
     /// this executor does not own — the per-user daemon's recording
-    /// aggregator, which read its `RegisterRecorderControl` opener — so
-    /// `inject_message` / `inject_bytes` / `inject_resize` / runtime signals
-    /// reach it exactly as they reach a recorder this executor launched.
+    /// aggregator, which read its `RegisterRecorderControl` opener and verified
+    /// its capability — so `inject_message` / `inject_bytes` / `inject_resize`
+    /// / runtime signals reach it exactly as they reach a recorder this
+    /// executor launched.
     ///
-    /// `sender` replaces any previous registration for the session (a
-    /// reconnecting recorder supersedes its stale self); `session_socket`,
-    /// when announced, is remembered as the fallback route.
+    /// A live registration is replaced only by the same owner (`owner_digest`,
+    /// the verified capability's digest) reconnecting. A live recorder of any
+    /// other identity — including one on this executor's own socket — keeps
+    /// the session, and this is an error the aggregator turns into a refusal.
+    /// `session_socket`, when announced, becomes the fallback route unless this
+    /// executor allocated the session's socket itself; it is withdrawn again by
+    /// [`Self::detach_recorder_control`].
     pub async fn attach_recorder_control(
         &self,
         session_id: &str,
         sender: mpsc::UnboundedSender<TaskManagerMessage>,
         session_socket: Option<PathBuf>,
-    ) {
-        self.recorder_senders.lock().await.insert(session_id.to_string(), sender);
-        if let Some(path) = session_socket {
-            self.session_socket_paths.lock().await.insert(session_id.to_string(), path);
+        owner_digest: &str,
+    ) -> anyhow::Result<()> {
+        let mut senders = self.recorder_senders.lock().await;
+        let mut attachments = self.recorder_control_attachments.lock().await;
+        if senders.get(session_id).is_some_and(|live| !live.is_closed()) {
+            let same_owner = attachments
+                .get(session_id)
+                .is_some_and(|attachment| attachment.owner_digest == owner_digest);
+            if !same_owner {
+                anyhow::bail!(
+                    "session {session_id} already has a live recorder of another identity"
+                );
+            }
         }
+        senders.insert(session_id.to_string(), sender.clone());
+
+        let mut announced_socket = None;
+        if let Some(path) = session_socket {
+            let mut paths = self.session_socket_paths.lock().await;
+            let previous_announcement =
+                attachments.get(session_id).and_then(|a| a.session_socket.as_ref());
+            let allocated_here = paths
+                .get(session_id)
+                .is_some_and(|current| Some(current) != previous_announcement);
+            if !allocated_here {
+                paths.insert(session_id.to_string(), path.clone());
+                announced_socket = Some(path);
+            }
+        }
+        attachments.insert(
+            session_id.to_string(),
+            RecorderControlAttachment {
+                owner_digest: owner_digest.to_string(),
+                sender: sender.downgrade(),
+                session_socket: announced_socket,
+            },
+        );
+        drop(attachments);
+        drop(senders);
+        self.task_socket_hub.recorder_attached(session_id).await;
+        Ok(())
     }
 
     /// Undo [`Self::attach_recorder_control`] — but only if `sender` is still
     /// the registered one, so a recorder that already reconnected is not
-    /// unregistered by its predecessor's late cleanup.
+    /// unregistered by its predecessor's late cleanup. The session socket the
+    /// recorder announced goes with it: a path left behind would be the
+    /// fallback route for a socket some later process may own.
     pub async fn detach_recorder_control(
         &self,
         session_id: &str,
         sender: &mpsc::UnboundedSender<TaskManagerMessage>,
     ) {
-        remove_recorder_sender_if_current(&self.recorder_senders, session_id, &sender.downgrade())
-            .await;
+        let mut senders = self.recorder_senders.lock().await;
+        let mut attachments = self.recorder_control_attachments.lock().await;
+        if senders.get(session_id).is_some_and(|current| current.same_channel(sender)) {
+            senders.remove(session_id);
+        }
+        let ours = attachments.get(session_id).is_some_and(|attachment| {
+            attachment
+                .sender
+                .upgrade()
+                .is_some_and(|registered| registered.same_channel(sender))
+        });
+        if !ours {
+            return;
+        }
+        let attachment = attachments.remove(session_id);
+        if let Some(path) = attachment.and_then(|attachment| attachment.session_socket) {
+            let mut paths = self.session_socket_paths.lock().await;
+            if paths.get(session_id) == Some(&path) {
+                paths.remove(session_id);
+            }
+        }
+        drop(attachments);
+        drop(senders);
+        self.task_socket_hub.recorder_detached(session_id).await;
     }
 
     /// Fan a recorder's terminal frame (`PtyData` / `PtyResize` / `PtyExit` /
@@ -3371,6 +3442,14 @@ impl TaskExecutor {
         broadcast::Receiver<TaskManagerMessage>,
     )> {
         Ok(self.task_socket_hub.subscribe(session_id).await)
+    }
+
+    /// [`Self::subscribe_pty`] with the PTY byte offset its backlog starts at.
+    pub async fn subscribe_pty_from_floor(
+        &self,
+        session_id: &str,
+    ) -> crate::task_socket::TerminalSubscription {
+        self.task_socket_hub.subscribe_from_floor(session_id).await
     }
 
     /// Start the task executor
@@ -7048,7 +7127,18 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
         TaskManagerMessage::ProducerDrained(_) => "ProducerDrained",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
+        TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
     }
+}
+
+/// One [`TaskExecutor::attach_recorder_control`] registration.
+struct RecorderControlAttachment {
+    /// Digest of the capability the aggregator verified.
+    owner_digest: String,
+    /// The registered sender, to recognise this registration on detach.
+    sender: mpsc::WeakUnboundedSender<TaskManagerMessage>,
+    /// The session socket this registration put into `session_socket_paths`.
+    session_socket: Option<PathBuf>,
 }
 
 async fn remove_recorder_sender_if_current(
@@ -7358,28 +7448,43 @@ async fn handle_recorder_connection(
         is_prompt_subscriber,
         accepts_recorder_control,
         advertise_terminal_publication,
+        typed_recorder_control,
     ) = match <TaskManagerMessage as ssz::Decode>::from_ssz_bytes(&open_buf) {
-        Ok(TaskManagerMessage::RegisterSession(payload)) => {
-            (String::from_utf8(payload.session_id)?, false, false, false)
-        }
-        Ok(TaskManagerMessage::RegisterRunner(payload)) => {
-            (String::from_utf8(payload.session_id)?, false, false, true)
-        }
+        Ok(TaskManagerMessage::RegisterSession(payload)) => (
+            String::from_utf8(payload.session_id)?,
+            false,
+            false,
+            false,
+            false,
+        ),
+        Ok(TaskManagerMessage::RegisterRunner(payload)) => (
+            String::from_utf8(payload.session_id)?,
+            false,
+            false,
+            true,
+            false,
+        ),
         Ok(TaskManagerMessage::RegisterPromptSubscriber(session_id)) => {
-            (String::from_utf8(session_id)?, true, false, false)
+            (String::from_utf8(session_id)?, true, false, false, false)
         }
         // The PTY recorder's typed control opener — the same registration as
-        // the legacy raw-id opener below. This executor allocated the session
-        // socket for every recorder it launches, so the announced one adds
-        // nothing here.
-        Ok(TaskManagerMessage::RegisterRecorderControl(payload)) => {
-            (String::from_utf8(payload.session_id)?, false, true, false)
-        }
+        // the legacy raw-id opener below, and as unauthenticated as it on this
+        // private socket (see
+        // issues/2026-10-12-the-rest-executors-task-manager-socket-lets-any-holder-take-over-a-sessions-recorder-route.org).
+        // This executor allocated the session socket for every recorder it
+        // launches, so the announced one adds nothing here.
+        Ok(TaskManagerMessage::RegisterRecorderControl(payload)) => (
+            String::from_utf8(payload.session_id)?,
+            false,
+            true,
+            false,
+            true,
+        ),
         Ok(other) => anyhow::bail!(
             "task manager socket opening frame must register a session, got {}",
             task_manager_message_debug_name(&other)
         ),
-        Err(_) => (String::from_utf8(open_buf)?, false, true, false),
+        Err(_) => (String::from_utf8(open_buf)?, false, true, false, false),
     };
 
     // ACP launchers use a dedicated typed registration whose reader turns
@@ -7489,6 +7594,15 @@ async fn handle_recorder_connection(
     });
     if advertise_terminal_publication {
         let _ = terminal_status_sender.send(TaskManagerMessage::TerminalStatusPublished(0));
+    }
+    // A typed recorder-control opener waits for its verdict before it streams.
+    if typed_recorder_control {
+        let _ = terminal_status_sender.send(TaskManagerMessage::RecorderControlVerdict(
+            ah_core::task_manager_wire::RECORDER_CONTROL_ACCEPTED,
+        ));
+    }
+    if accepts_recorder_control {
+        hub.recorder_attached(&session_id).await;
     }
 
     // A terminal-looking event can describe a failed ACP turn while the agent
@@ -7702,7 +7816,12 @@ async fn handle_recorder_connection(
                 debug!(session = %session_id, sig, "Recorder sent signal frame (ignored by executor)");
             }
             Ok(TaskManagerMessage::ExitStatus(code)) => {
-                debug!(session = %session_id, code, "Recorder sent exit status frame (ignored by executor)");
+                // The PTY recorder reports its child's exit as `ExitStatus`;
+                // to a terminal follower that is the end of the stream.
+                if accepts_recorder_control {
+                    hub.record(&session_id, TaskManagerMessage::PtyExit(code)).await;
+                }
+                debug!(session = %session_id, code, "Recorder sent exit status frame");
             }
             Ok(TaskManagerMessage::SessionFileEvent(event)) => {
                 debug!(session = %session_id, "Received legacy session file event: {:?}", event);
@@ -7801,17 +7920,24 @@ async fn handle_recorder_connection(
                 // recorder follower channel, not the REST executor socket.
                 debug!(session = %session_id, "Received passthrough latency probe on REST executor socket; ignoring");
             }
-            Ok(TaskManagerMessage::BacklogFloor(_)) => {
-                // Session-Sharing M14: the backlog-floor frame is a recorder →
-                // follower session-socket control frame, not a recorder → server
-                // frame. The REST executor socket should never see it; drop it.
-                debug!(session = %session_id, "Received BacklogFloor on REST executor socket; ignoring");
+            Ok(TaskManagerMessage::BacklogFloor(offset)) => {
+                // A recorder-control connection announces the PTY byte offset
+                // of its next `PtyData` (wire docs of `RegisterRecorderControl`);
+                // the hub keeps followers stitched to `recording.ahr` with it.
+                if accepts_recorder_control {
+                    hub.record(&session_id, TaskManagerMessage::BacklogFloor(offset)).await;
+                } else {
+                    debug!(session = %session_id, "Received BacklogFloor from an event producer; ignoring");
+                }
             }
             Ok(TaskManagerMessage::RegisterPromptSubscriber(_)) => {
                 debug!(session = %session_id, "Received repeated prompt-subscriber registration on REST executor socket; ignoring");
             }
             Ok(TaskManagerMessage::RegisterRecorderControl(_)) => {
                 debug!(session = %session_id, "Received repeated recorder-control registration on REST executor socket; ignoring");
+            }
+            Ok(TaskManagerMessage::RecorderControlVerdict(_)) => {
+                debug!(session = %session_id, "Received a recorder-control verdict on REST executor socket; ignoring");
             }
             Ok(TaskManagerMessage::ProducerDrained(version)) => {
                 // The portable publication barrier. Treat it exactly like the
@@ -7919,6 +8045,7 @@ async fn handle_recorder_connection(
 
     if let Some(identity) = recorder_sender_identity.as_ref() {
         remove_recorder_sender_if_current(&recorder_senders, &session_id, identity).await;
+        hub.recorder_detached(&session_id).await;
     }
 
     drop(terminal_status_sender);
@@ -14601,7 +14728,15 @@ mod tests {
         }
 
         let (sender, mut recorder) = mpsc::unbounded_channel::<TaskManagerMessage>();
-        executor.attach_recorder_control(session_id, sender.clone(), None).await;
+        let announced = PathBuf::from("/tmp/ah-test-owner-a.sock");
+        executor
+            .attach_recorder_control(
+                session_id,
+                sender.clone(),
+                Some(announced.clone()),
+                "owner-a",
+            )
+            .await?;
         executor.inject_message(session_id, "steer").await?;
         executor.inject_bytes(session_id, b"raw").await?;
         executor.inject_resize(session_id, 100, 30).await?;
@@ -14618,10 +14753,47 @@ mod tests {
             Some(TaskManagerMessage::PtyResize((100, 30)))
         );
 
-        // A reconnected recorder supersedes its predecessor, and the
+        // A recorder of another identity cannot displace the live one: its
+        // input keeps reaching the session's own recorder, and the session
+        // socket the owner announced stays the fallback route.
+        let (intruder, mut intruder_rx) = mpsc::unbounded_channel::<TaskManagerMessage>();
+        let refused = executor
+            .attach_recorder_control(
+                session_id,
+                intruder.clone(),
+                Some(PathBuf::from("/tmp/ah-test-intruder.sock")),
+                "owner-b",
+            )
+            .await;
+        assert!(
+            refused.is_err(),
+            "a live recorder must not be replaced by another owner"
+        );
+        executor.inject_bytes(session_id, b"still-mine").await?;
+        assert_eq!(
+            recorder.recv().await,
+            Some(TaskManagerMessage::InjectInput(b"still-mine".to_vec()))
+        );
+        assert!(
+            intruder_rx.try_recv().is_err(),
+            "nothing may reach the intruder"
+        );
+        assert_eq!(
+            executor.session_socket_path(session_id).await,
+            Some(announced.clone())
+        );
+
+        // The same owner reconnecting supersedes its predecessor, and the
         // predecessor's late cleanup must not unregister it.
         let (successor, mut successor_rx) = mpsc::unbounded_channel::<TaskManagerMessage>();
-        executor.attach_recorder_control(session_id, successor.clone(), None).await;
+        executor
+            .attach_recorder_control(
+                session_id,
+                successor.clone(),
+                Some(announced.clone()),
+                "owner-a",
+            )
+            .await?;
         executor.detach_recorder_control(session_id, &sender).await;
         executor.inject_bytes(session_id, b"after").await?;
         assert_eq!(
@@ -14630,6 +14802,11 @@ mod tests {
         );
 
         executor.detach_recorder_control(session_id, &successor).await;
+        assert_eq!(
+            executor.session_socket_path(session_id).await,
+            None,
+            "the socket a departed recorder announced must not stay a delivery route"
+        );
         assert!(
             executor.inject_bytes(session_id, b"gone").await.is_err(),
             "a detached recorder must no longer be reported as reachable"

@@ -83,6 +83,7 @@ pub mod plugin_host_supervisor;
 pub mod plugin_install;
 pub mod plugin_tenancy;
 pub mod plugin_webhook;
+pub mod pty_stream;
 pub mod quic_recording_ingest;
 pub mod resume_machinery;
 pub mod safety_fallback;

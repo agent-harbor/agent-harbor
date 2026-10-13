@@ -61,6 +61,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
         TaskManagerMessage::ProducerDrained(_) => "ProducerDrained",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
+        TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
     }
 }
 
@@ -2918,6 +2919,13 @@ impl GenericLocalTaskManager {
                     tracing::trace!(
                         session_id = %session_id,
                         "Ignoring RegisterSession frame on local task manager socket"
+                    );
+                }
+                Ok(TaskManagerMessage::RecorderControlVerdict(_)) => {
+                    // Task manager -> recorder only.
+                    tracing::trace!(
+                        session_id = %session_id,
+                        "Ignoring RecorderControlVerdict frame on local task manager socket"
                     );
                 }
                 Ok(TaskManagerMessage::RegisterRecorderControl(_)) => {

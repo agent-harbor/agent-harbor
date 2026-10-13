@@ -2400,7 +2400,9 @@ async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<(
     // starts. Otherwise a failure was only a log line and the viewer opened
     // over a terminal that would never receive a byte — indistinguishable from
     // a session that is merely quiet.
-    let (connected_tx, connected_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+    // An async channel: this function runs on the runtime, and waiting here
+    // must not take a worker thread from it.
+    let (connected_tx, connected_rx) = tokio::sync::oneshot::channel::<Result<()>>();
     let bridge = std::thread::Builder::new()
         .name("ah-session-view-follower".to_string())
         .spawn(move || {
@@ -2449,14 +2451,19 @@ async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<(
             });
         })
         .context("spawning session-view follower thread")?;
-    match connected_rx.recv() {
+    // Every route `resolve_session_view_stream` tries is bounded, so this
+    // answers instead of hanging on an unresponsive server.
+    let join_bridge = |bridge: std::thread::JoinHandle<()>| async move {
+        let _ = tokio::task::spawn_blocking(move || bridge.join()).await;
+    };
+    match connected_rx.await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
-            let _ = bridge.join();
+            join_bridge(bridge).await;
             return Err(error.context(format!("cannot view session {}", args.session_id)));
         }
         Err(_) => {
-            let _ = bridge.join();
+            join_bridge(bridge).await;
             bail!(
                 "cannot view session {}: the follower exited before connecting",
                 args.session_id
@@ -2476,7 +2483,7 @@ async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<(
     let result = ah_tui::agent_session_loop::run_session_viewer(deps).await;
     // The follower thread exits when its stdio pipes close (viewer dropped) or the
     // remote session ends; join best-effort so we don't leak it.
-    let _ = bridge.join();
+    join_bridge(bridge).await;
     result
 }
 
@@ -2542,6 +2549,37 @@ pub async fn resolve_session_view_stream(
     ah_core::task_manager_ipc::BoxedIpcStream,
     crate::show_execution::PredictionTransport,
 )> {
+    resolve_session_view_stream_within(
+        SESSION_VIEW_ATTACH_TIMEOUT,
+        session_id,
+        session_socket,
+        execution_id,
+        remote_via_daemon,
+        daemon_socket,
+        terminal_server,
+    )
+    .await
+}
+
+/// How long the terminal WebSocket step of `ah session view` may take to
+/// attach. Without a bound an unresponsive server left the command hung with
+/// neither a viewer nor an error.
+pub const SESSION_VIEW_ATTACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// [`resolve_session_view_stream`] with an explicit bound on every network
+/// step.
+pub async fn resolve_session_view_stream_within(
+    timeout: std::time::Duration,
+    session_id: &str,
+    session_socket: Option<PathBuf>,
+    execution_id: Option<&str>,
+    remote_via_daemon: bool,
+    daemon_socket: Option<PathBuf>,
+    terminal_server: Option<String>,
+) -> Result<(
+    ah_core::task_manager_ipc::BoxedIpcStream,
+    crate::show_execution::PredictionTransport,
+)> {
     if remote_via_daemon {
         let execution = execution_id.context("--remote-via-daemon requires --id <EXECUTION_ID>")?;
         let daemon_sock = if let Some(p) = daemon_socket {
@@ -2553,12 +2591,21 @@ pub async fn resolve_session_view_stream(
                 "--remote-via-daemon: daemon socket path not provided and AH_DAEMON_SOCKET missing"
             );
         };
-        let stream = ah_server::rpc::client::open_session_socket_tunnel_via_daemon(
-            &daemon_sock,
-            session_id,
-            execution,
+        let stream = tokio::time::timeout(
+            timeout,
+            ah_server::rpc::client::open_session_socket_tunnel_via_daemon(
+                &daemon_sock,
+                session_id,
+                execution,
+            ),
         )
         .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "opening session-socket tunnel via daemon: no answer within {}s",
+                timeout.as_secs_f32()
+            )
+        })?
         .map_err(|e| anyhow::anyhow!("opening session-socket tunnel via daemon: {e}"))?;
         return Ok((
             stream,
@@ -2585,15 +2632,21 @@ pub async fn resolve_session_view_stream(
         return Err(socket_error);
     };
     let (cols, rows) = crate::session_attach_terminal::current_viewport();
-    let stream = crate::session_attach::connect(crate::session_attach::AttachRequest {
+    let attach = crate::session_attach::connect(crate::session_attach::AttachRequest {
         server: server.clone(),
         session_id: session_id.to_string(),
         read_only: false,
         backlog: None,
         cols,
         rows,
-    })
-    .await
+    });
+    let stream = match tokio::time::timeout(timeout, attach).await {
+        Ok(attached) => attached,
+        Err(_) => Err(anyhow::anyhow!(
+            "{server} did not answer the terminal attach within {}s",
+            timeout.as_secs_f32()
+        )),
+    }
     .with_context(|| {
         format!(
             "session {session_id} has no session socket on this machine ({socket_error:#}), \

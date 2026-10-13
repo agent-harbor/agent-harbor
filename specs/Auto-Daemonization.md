@@ -416,6 +416,27 @@ daemon what an enrolled executor is to a remote server.
 | Worker keeps host's environment            | Yes, the executor inherits the host's PATH/env                               | Yes, the agent inherits the terminal's PATH/env                                                                                        |
 | Coordinator is short-lived without workers | Server stays up serving REST                                                 | Daemon stays up; idles out after timeout                                                                                               |
 
+The coordinator → worker direction is a session's interactive input, so only
+the session's own recorder may carry it. The `task_manager_sock` is not proof
+of that: every agent is handed the socket (it streams its own events and
+subscribes to prompts through it). A recorder therefore registers its control
+connection (`RegisterRecorderControl`) with a per-session capability — 256
+random bits minted inside the recorder process before it spawns the agent,
+never placed in an environment variable, argument or file — and the daemon
+answers with `RecorderControlVerdict`. The daemon verifies the capability
+against the session's binding, the capability's SHA-256 digest that the
+recorder wrote exclusively to `recorder-control.sha256` in the session's
+directory under the recordings root (outside every sandbox's writable paths).
+The daemon never creates a binding itself, so a process that can reach the
+socket but cannot write the recordings root cannot claim any session, bound or
+not. A live registration is replaced only by the same capability reconnecting.
+Terminal frames (`PtyData`, `PtyResize`, `PtyExit`) reach a session's followers
+only from its authorised control connection, never from an event producer's
+connection. The binding outlives the daemon: after a daemon restart the
+recorder reconnects with the same capability, announces with `BacklogFloor` the
+PTY byte offset its stream resumes at, and resends its most recent output so
+followers lose nothing between the recording and the live stream.
+
 The wire format already exists. ACP's "TaskManager Event Pipeline"
 ([ACP.md](ACP.md):101–148) describes exactly this flow for ACP-aware
 agents: `--task-manager-socket <path>` plumbs a UDS through to the

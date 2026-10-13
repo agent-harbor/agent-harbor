@@ -41,6 +41,7 @@ pub mod nodejs_interpreter;
 pub mod observed_events;
 pub mod onboard;
 pub mod push;
+pub mod recorder_control;
 pub mod remote_branches_enumerator;
 pub mod remote_repositories_enumerator;
 pub mod remote_workspace_files_enumerator;

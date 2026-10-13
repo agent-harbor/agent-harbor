@@ -389,7 +389,38 @@ impl RecordingAggregator {
                          safe path component"
                     );
                 }
-                return self.serve_recorder_control(stream, session_id, session_socket).await;
+                // Naming a session is not authority over it: every agent can
+                // reach this socket. Only the holder of the capability the
+                // session was bound to may become its recorder (see
+                // `ah_core::recorder_control`). This never creates a binding.
+                let digest = match ah_core::recorder_control::verify(
+                    &self.inner.recordings_dir,
+                    &session_id,
+                    &payload.capability,
+                ) {
+                    Ok(ah_core::recorder_control::Verdict::Authorized { digest }) => digest,
+                    outcome => {
+                        let reason = match outcome {
+                            Ok(ah_core::recorder_control::Verdict::Unbound) => {
+                                "the session has no recorder binding".to_string()
+                            }
+                            Ok(_) => {
+                                "the capability does not match the session's binding".to_string()
+                            }
+                            Err(error) => format!("its binding could not be read: {error}"),
+                        };
+                        warn!(
+                            session_id = %session_id,
+                            reason = %reason,
+                            "refusing a recorder-control registration"
+                        );
+                        refuse_recorder_control(&mut stream).await;
+                        bail!("RegisterRecorderControl for session {session_id} refused: {reason}");
+                    }
+                };
+                return self
+                    .serve_recorder_control(stream, session_id, session_socket, digest)
+                    .await;
             }
             other => {
                 bail!(
@@ -438,7 +469,7 @@ impl RecordingAggregator {
 
         let disconnected_status = loop {
             match TaskManagerMessage::read_from(&mut stream).await {
-                Ok(msg) => self.dispatch(&session_id, msg).await,
+                Ok(msg) => self.dispatch(&session_id, msg, FrameSource::EventProducer).await,
                 Err(err) if is_eof(&err) => {
                     debug!(session_id = %session_id, "recorder closed task_manager_sock connection");
                     break SessionStatus::Stopped;
@@ -489,24 +520,32 @@ impl RecordingAggregator {
         stream: BoxedIpcStream,
         session_id: String,
         session_socket: Option<PathBuf>,
+        owner_digest: String,
     ) -> Result<()> {
         let (mut reader, mut writer) = tokio::io::split(stream);
         let (sender, mut outbound) = tokio::sync::mpsc::unbounded_channel::<TaskManagerMessage>();
 
         let attached = match self.prompt_controller.as_ref() {
             Some(controller) => match controller
-                .attach_recorder_control(&session_id, sender.clone(), session_socket)
+                .attach_recorder_control(&session_id, sender.clone(), session_socket, &owner_digest)
                 .await
             {
                 Ok(()) => true,
                 Err(err) => {
+                    // An authorised capability whose session is still served
+                    // by a live recorder of a different identity (one this
+                    // daemon's executor launched itself): never take it over.
                     warn!(
                         session_id = %session_id,
                         error = %err,
-                        "task controller refused the recorder's control connection; \
-                         its PTY cannot be steered from this daemon"
+                        "task controller refused the recorder's control connection"
                     );
-                    false
+                    let mut stream = reader.unsplit(writer);
+                    refuse_recorder_control(&mut stream).await;
+                    bail!(
+                        "RegisterRecorderControl for session {session_id} refused by the task \
+                         controller: {err:#}"
+                    );
                 }
             },
             None => {
@@ -518,40 +557,106 @@ impl RecordingAggregator {
             }
         };
 
-        let writer_task = tokio::spawn(async move {
-            while let Some(frame) = outbound.recv().await {
-                if frame.write_to(&mut writer).await.is_err() {
-                    break;
+        // The verdict precedes everything else the recorder reads here, so it
+        // knows it is the session's recorder before any input reaches it.
+        TaskManagerMessage::RecorderControlVerdict(
+            ah_core::task_manager_wire::RECORDER_CONTROL_ACCEPTED,
+        )
+        .write_to(&mut writer)
+        .await
+        .context("writing the recorder-control verdict")?;
+
+        // The outbound half. A frame the controller queued is only worth
+        // anything if it reaches the recorder, so the queue is closed — and
+        // later sends fail, which `deliver_terminal_control` reports — as soon
+        // as the recorder is known to be gone: at EOF (signalled below,
+        // BEFORE the controller unregisters the sender) or when a write stalls
+        // because the recorder stopped reading, which also bounds what can
+        // accumulate in the queue.
+        let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<()>();
+        let writer_session = session_id.clone();
+        let mut writer_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut close_rx => break,
+                    frame = outbound.recv() => {
+                        let Some(frame) = frame else { break };
+                        match tokio::time::timeout(
+                            RECORDER_CONTROL_WRITE_TIMEOUT,
+                            frame.write_to(&mut writer),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => {
+                                debug!(
+                                    session_id = %writer_session,
+                                    error = %error,
+                                    "writing to the recorder's control connection failed"
+                                );
+                                break;
+                            }
+                            Err(_) => {
+                                warn!(
+                                    session_id = %writer_session,
+                                    timeout_secs = RECORDER_CONTROL_WRITE_TIMEOUT.as_secs(),
+                                    "the recorder stopped reading its control connection; \
+                                     closing it"
+                                );
+                                break;
+                            }
+                        }
+                    }
                 }
+            }
+            outbound.close();
+            let mut dropped = 0usize;
+            while outbound.try_recv().is_ok() {
+                dropped += 1;
+            }
+            if dropped > 0 {
+                warn!(
+                    session_id = %writer_session,
+                    dropped,
+                    "frames queued for a recorder that left were not delivered"
+                );
             }
         });
 
         debug!(session_id = %session_id, attached, "RecordingAggregator: recorder control registered");
-        loop {
-            match TaskManagerMessage::read_from(&mut reader).await {
-                Ok(msg) => self.dispatch(&session_id, msg).await,
-                Err(err) if is_eof(&err) => {
-                    debug!(session_id = %session_id, "recorder closed its control connection");
-                    break;
-                }
-                Err(err) => {
-                    warn!(
-                        session_id = %session_id,
-                        error = %err,
-                        "recorder control connection read failed; closing it"
-                    );
-                    break;
-                }
+        let writer_finished_first = loop {
+            tokio::select! {
+                read = TaskManagerMessage::read_from(&mut reader) => match read {
+                    Ok(msg) => self.dispatch(&session_id, msg, FrameSource::RecorderControl).await,
+                    Err(err) if is_eof(&err) => {
+                        debug!(session_id = %session_id, "recorder closed its control connection");
+                        break false;
+                    }
+                    Err(err) => {
+                        warn!(
+                            session_id = %session_id,
+                            error = %err,
+                            "recorder control connection read failed; closing it"
+                        );
+                        break false;
+                    }
+                },
+                _ = &mut writer_task => break true,
             }
-        }
+        };
 
+        // Close the queue first, so nothing sent from here on is reported as
+        // delivered, and only then unregister the sender.
+        if !writer_finished_first {
+            let _ = close_tx.send(());
+            let _ = writer_task.await;
+        }
         if attached {
             if let Some(controller) = self.prompt_controller.as_ref() {
                 controller.detach_recorder_control(&session_id, &sender).await;
             }
         }
-        // The peer is gone; nothing queued for it can be delivered.
-        writer_task.abort();
         Ok(())
     }
 
@@ -908,7 +1013,13 @@ impl RecordingAggregator {
         }
     }
 
-    async fn dispatch(&self, session_id: &str, msg: TaskManagerMessage) {
+    async fn dispatch(&self, session_id: &str, msg: TaskManagerMessage, source: FrameSource) {
+        // Terminal frames feed what `/pty` and `/terminal` serve as the
+        // session's screen, so only the session's authorised recorder may
+        // publish them. An event producer's connection names its session
+        // without proof — any agent can open one — and must not be able to
+        // write into another session's terminal.
+        let terminal = source == FrameSource::RecorderControl;
         match msg {
             TaskManagerMessage::SessionEvent(event) => {
                 self.write_event(session_id, &event);
@@ -944,8 +1055,13 @@ impl RecordingAggregator {
             // frames. AhrEventWriterRegistry only persists SessionEvent
             // payloads today.
             TaskManagerMessage::CommandChunk(chunk) => {
-                self.publish_terminal_frame(session_id, TaskManagerMessage::CommandChunk(chunk.clone()))
+                if terminal {
+                    self.publish_terminal_frame(
+                        session_id,
+                        TaskManagerMessage::CommandChunk(chunk.clone()),
+                    )
                     .await;
+                }
                 let level = if chunk.stream == 1 {
                     SessionLogLevel::Error
                 } else {
@@ -960,7 +1076,10 @@ impl RecordingAggregator {
             TaskManagerMessage::PtyExit(code) => {
                 // Followers exit on this frame instead of waiting for the
                 // socket to close.
-                self.publish_terminal_frame(session_id, TaskManagerMessage::PtyExit(code)).await;
+                if terminal {
+                    self.publish_terminal_frame(session_id, TaskManagerMessage::PtyExit(code))
+                        .await;
+                }
                 let ts = chrono::Utc::now().timestamp_millis() as u64;
                 let event = SessionEvent::log(
                     SessionLogLevel::Info,
@@ -971,6 +1090,12 @@ impl RecordingAggregator {
                 self.write_event(session_id, &event);
             }
             TaskManagerMessage::ExitStatus(code) => {
+                // The PTY recorder reports its child's exit as `ExitStatus`;
+                // to a terminal follower that is the end of the stream.
+                if terminal {
+                    self.publish_terminal_frame(session_id, TaskManagerMessage::PtyExit(code))
+                        .await;
+                }
                 let ts = chrono::Utc::now().timestamp_millis() as u64;
                 let event = SessionEvent::log(
                     SessionLogLevel::Info,
@@ -982,8 +1107,22 @@ impl RecordingAggregator {
             }
             // The terminal stream itself. The recorder persists it to its own
             // `recording.ahr`; here it only has to reach terminal followers.
-            frame @ (TaskManagerMessage::PtyData(_) | TaskManagerMessage::PtyResize(_)) => {
+            // `BacklogFloor` is the recorder announcing the PTY byte offset of
+            // the next `PtyData`, which lets a follower stitch the live stream
+            // to `recording.ahr`.
+            frame @ (TaskManagerMessage::PtyData(_)
+            | TaskManagerMessage::PtyResize(_)
+            | TaskManagerMessage::BacklogFloor(_))
+                if terminal =>
+            {
                 self.publish_terminal_frame(session_id, frame).await;
+            }
+            TaskManagerMessage::PtyData(_) | TaskManagerMessage::PtyResize(_) => {
+                warn!(
+                    session_id = %session_id,
+                    "Discarding a terminal frame from a connection that is not the session's \
+                     recorder"
+                );
             }
             // TODO(M8/M10): persist SessionFileEvent through the AHR writer
             // once the AhrEventWriterRegistry API accepts non-SessionEvent
@@ -1037,6 +1176,12 @@ impl RecordingAggregator {
                 warn!(
                     session_id = %session_id,
                     "Discarding duplicate RegisterRecorderControl frame; one connection serves one session"
+                );
+            }
+            TaskManagerMessage::RecorderControlVerdict(_) => {
+                debug!(
+                    session_id = %session_id,
+                    "Discarding RecorderControlVerdict; it only travels to the recorder"
                 );
             }
         }
@@ -1175,12 +1320,40 @@ fn variant_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::BacklogFloor(_) => "BacklogFloor",
         TaskManagerMessage::RegisterPromptSubscriber(_) => "RegisterPromptSubscriber",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
+        TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
         TaskManagerMessage::SendPromptOperation(_) => "SendPromptOperation",
         TaskManagerMessage::PromptDeliveryAck(_) => "PromptDeliveryAck",
         TaskManagerMessage::PromptSubscriberReady(_) => "PromptSubscriberReady",
         TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
         TaskManagerMessage::ProducerDrained(_) => "ProducerDrained",
     }
+}
+
+/// Which kind of `task_manager_sock` connection a frame arrived on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameSource {
+    /// `RegisterSession` / `RegisterRunner`: appends events; proves nothing.
+    EventProducer,
+    /// An authorised `RegisterRecorderControl` connection.
+    RecorderControl,
+}
+
+/// How long one frame to a recorder may take to write before the recorder is
+/// considered to have stopped reading its control connection.
+const RECORDER_CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Tell a recorder its registration was refused. Best effort: the connection
+/// is closed right after either way.
+async fn refuse_recorder_control<S>(stream: &mut S)
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    let _ = TaskManagerMessage::RecorderControlVerdict(
+        ah_core::task_manager_wire::RECORDER_CONTROL_REFUSED,
+    )
+    .write_to(stream)
+    .await;
+    let _ = tokio::io::AsyncWriteExt::shutdown(stream).await;
 }
 
 fn is_eof(err: &std::io::Error) -> bool {
@@ -1987,6 +2160,7 @@ mod tests {
     struct RecorderControlProbe {
         published: tokio::sync::Mutex<Vec<(String, TaskManagerMessage)>>,
         senders: tokio::sync::Mutex<Vec<RecorderControlRegistration>>,
+        owners: tokio::sync::Mutex<Vec<String>>,
         detached: tokio::sync::Mutex<Vec<String>>,
     }
 
@@ -2001,7 +2175,9 @@ mod tests {
             session_id: &str,
             sender: tokio::sync::mpsc::UnboundedSender<TaskManagerMessage>,
             session_socket: Option<PathBuf>,
+            owner_digest: &str,
         ) -> anyhow::Result<()> {
+            self.owners.lock().await.push(owner_digest.to_string());
             self.senders.lock().await.push((session_id.to_string(), sender, session_socket));
             Ok(())
         }
@@ -2048,6 +2224,8 @@ mod tests {
             agg_clone.handle_connection(stream).await
         });
 
+        let capability = ah_core::recorder_control::RecorderControlCapability::mint();
+        ah_core::recorder_control::bind(tmp.path(), "ses-control", &capability).unwrap();
         let client = ah_ipc::connect(&sock_path).await.unwrap();
         let (mut client_reader, mut client_writer) = tokio::io::split(client);
         let follower_socket = tmp.path().join("follower.sock");
@@ -2055,11 +2233,19 @@ mod tests {
             ah_core::task_manager_wire::RegisterRecorderControlPayload::new(
                 "ses-control",
                 Some(&follower_socket),
+                &capability,
             ),
         )
         .write_to(&mut client_writer)
         .await
         .unwrap();
+        // (1) the registration is authorised before anything else arrives.
+        assert_eq!(
+            TaskManagerMessage::read_from(&mut client_reader).await.unwrap(),
+            TaskManagerMessage::RecorderControlVerdict(
+                ah_core::task_manager_wire::RECORDER_CONTROL_ACCEPTED
+            )
+        );
         TaskManagerMessage::PtyData(b"hello from the pty".to_vec())
             .write_to(&mut client_writer)
             .await
@@ -2136,6 +2322,669 @@ mod tests {
             probe.detached.lock().await.clone(),
             vec!["ses-control".to_string()]
         );
+        assert_eq!(
+            probe.owners.lock().await.clone(),
+            vec![capability.digest_hex()]
+        );
+    }
+
+    /// Connect, send `opener`, and return the aggregator's result plus the
+    /// first frame (if any) the connection answered with.
+    async fn serve_one_opener(
+        agg: RecordingAggregator,
+        dir: &std::path::Path,
+        opener: TaskManagerMessage,
+        follow_up: Vec<TaskManagerMessage>,
+    ) -> (Result<()>, Option<TaskManagerMessage>) {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let sock_path = dir.join(format!(
+            "agg-{}.sock",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let mut listener = IpcListener::bind(&sock_path).unwrap();
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            agg.handle_connection(stream).await
+        });
+        let mut client = ah_ipc::connect(&sock_path).await.unwrap();
+        opener.write_to(&mut client).await.unwrap();
+        for frame in follow_up {
+            let _ = frame.write_to(&mut client).await;
+        }
+        let answer = tokio::time::timeout(
+            Duration::from_secs(5),
+            TaskManagerMessage::read_from(&mut client),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
+        drop(client);
+        let result = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the aggregator must finish with the connection")
+            .unwrap();
+        (result, answer)
+    }
+
+    /// The blocking finding: any process holding `task_manager_sock` — every
+    /// agent is handed it — could register as another session's recorder and
+    /// take its input and its terminal stream. A registration must present the
+    /// capability the session was bound to; naming the session is not enough,
+    /// an unbound session can be claimed by nobody, and a refused connection
+    /// reaches neither the controller's input routes nor the session's
+    /// terminal.
+    #[tokio::test]
+    async fn recorder_control_requires_the_sessions_capability() {
+        let mut log = TestLog::new("recorder-control-capability");
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = Arc::new(RecorderControlProbe::default());
+        let agg = RecordingAggregator::new(tmp.path().to_path_buf())
+            .with_prompt_subscriber_controller(Some(
+                probe.clone() as Arc<dyn ah_rest_server::dependencies::TaskController>
+            ));
+        let owner = ah_core::recorder_control::RecorderControlCapability::mint();
+        ah_core::recorder_control::bind(tmp.path(), "ses-b", &owner).unwrap();
+        let spoofed_output = vec![TaskManagerMessage::PtyData(b"spoofed".to_vec())];
+
+        let refused = TaskManagerMessage::RecorderControlVerdict(
+            ah_core::task_manager_wire::RECORDER_CONTROL_REFUSED,
+        );
+        for (case, session, capability) in [
+            (
+                "wrong capability",
+                "ses-b",
+                ah_core::recorder_control::RecorderControlCapability::mint(),
+            ),
+            (
+                "unbound session",
+                "ses-unbound",
+                ah_core::recorder_control::RecorderControlCapability::mint(),
+            ),
+        ] {
+            let (result, answer) = serve_one_opener(
+                agg.clone(),
+                tmp.path(),
+                TaskManagerMessage::RegisterRecorderControl(
+                    ah_core::task_manager_wire::RegisterRecorderControlPayload::new(
+                        session,
+                        Some(&tmp.path().join("attacker.sock")),
+                        &capability,
+                    ),
+                ),
+                spoofed_output.clone(),
+            )
+            .await;
+            log.write(format!("{case}: result={result:?} answer={answer:?}"));
+            assert!(result.is_err(), "{case}: the registration must be refused");
+            assert_eq!(
+                answer,
+                Some(refused.clone()),
+                "{case}: the recorder is told so"
+            );
+        }
+        assert!(
+            !ah_core::recorder_control::binding_path(tmp.path(), "ses-unbound")
+                .unwrap()
+                .exists(),
+            "a refused registration must not bind the session"
+        );
+        let mut empty_capability =
+            ah_core::task_manager_wire::RegisterRecorderControlPayload::new("ses-b", None, &owner);
+        empty_capability.capability.clear();
+        let (result, answer) = serve_one_opener(
+            agg.clone(),
+            tmp.path(),
+            TaskManagerMessage::RegisterRecorderControl(empty_capability),
+            spoofed_output.clone(),
+        )
+        .await;
+        assert!(
+            result.is_err() && answer == Some(refused),
+            "no capability: refused"
+        );
+
+        assert!(
+            probe.senders.lock().await.is_empty(),
+            "no input route was handed out"
+        );
+        assert!(
+            probe.published.lock().await.is_empty(),
+            "nothing reached the terminal"
+        );
+
+        // The owner is accepted.
+        let (result, answer) = serve_one_opener(
+            agg.clone(),
+            tmp.path(),
+            TaskManagerMessage::RegisterRecorderControl(
+                ah_core::task_manager_wire::RegisterRecorderControlPayload::new(
+                    "ses-b", None, &owner,
+                ),
+            ),
+            vec![],
+        )
+        .await;
+        log.write(format!("owner: result={result:?} answer={answer:?}"));
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            answer,
+            Some(TaskManagerMessage::RecorderControlVerdict(
+                ah_core::task_manager_wire::RECORDER_CONTROL_ACCEPTED
+            ))
+        );
+        assert_eq!(probe.senders.lock().await.len(), 1);
+    }
+
+    /// Serve every connection on `listener` with `agg` until aborted.
+    fn serve_aggregator(
+        agg: RecordingAggregator,
+        mut listener: IpcListener,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let agg = agg.clone();
+                tokio::spawn(async move {
+                    let _ = agg.handle_connection(stream).await;
+                });
+            }
+        })
+    }
+
+    /// The daemon a CLI-launched session talks to: an aggregator in front of
+    /// the REST executor, both real.
+    async fn daemon_with_executor(
+        recordings: &std::path::Path,
+        socket: &std::path::Path,
+    ) -> (
+        Arc<ah_rest_server::executor::TaskExecutor>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let db = Arc::new(ah_local_db::Database::open_in_memory().await.unwrap());
+        let store = Arc::new(ah_rest_server::models::DatabaseSessionStore::new(
+            Arc::clone(&db),
+        ));
+        let executor = Arc::new(ah_rest_server::executor::TaskExecutor::new(db, store, None));
+        let agg = RecordingAggregator::new(recordings.to_path_buf())
+            .with_prompt_subscriber_controller(Some(
+                executor.clone() as Arc<dyn ah_rest_server::dependencies::TaskController>
+            ));
+        let _ = std::fs::remove_file(socket);
+        let listener = IpcListener::bind(socket).unwrap();
+        (executor, serve_aggregator(agg, listener))
+    }
+
+    async fn register_control(
+        socket: &std::path::Path,
+        session: &str,
+        capability: &ah_core::recorder_control::RecorderControlCapability,
+        session_socket: Option<&std::path::Path>,
+    ) -> (BoxedIpcStream, TaskManagerMessage) {
+        let mut stream = ah_ipc::connect(socket).await.unwrap();
+        TaskManagerMessage::RegisterRecorderControl(
+            ah_core::task_manager_wire::RegisterRecorderControlPayload::new(
+                session,
+                session_socket,
+                capability,
+            ),
+        )
+        .write_to(&mut stream)
+        .await
+        .unwrap();
+        let verdict = tokio::time::timeout(
+            Duration::from_secs(5),
+            TaskManagerMessage::read_from(&mut stream),
+        )
+        .await
+        .expect("a verdict in time")
+        .expect("a verdict");
+        (stream, verdict)
+    }
+
+    /// The blocking finding end to end, through the real aggregator and the
+    /// real REST executor behind it: with session B's recorder registered,
+    /// another process names B with a capability of its own and sends terminal
+    /// output for it. It is refused, B's prompts and keystrokes keep reaching
+    /// B's recorder, and nothing it sent reaches B's terminal. After a daemon
+    /// restart — when B has no live registration for a moment — the intruder
+    /// still cannot claim B, and B's recorder proves itself with the same
+    /// capability and is steerable again.
+    #[tokio::test]
+    async fn an_intruder_cannot_take_a_sessions_input_route_through_the_daemon() {
+        let mut log = TestLog::new("recorder-control-intruder-e2e");
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("tm.sock");
+        let accepted = TaskManagerMessage::RecorderControlVerdict(
+            ah_core::task_manager_wire::RECORDER_CONTROL_ACCEPTED,
+        );
+        let refused = TaskManagerMessage::RecorderControlVerdict(
+            ah_core::task_manager_wire::RECORDER_CONTROL_REFUSED,
+        );
+        let owner = ah_core::recorder_control::RecorderControlCapability::mint();
+        ah_core::recorder_control::bind(tmp.path(), "ses-b", &owner).unwrap();
+        let intruder = ah_core::recorder_control::RecorderControlCapability::mint();
+
+        let (executor, daemon) = daemon_with_executor(tmp.path(), &socket).await;
+        let (mut recorder, verdict) = register_control(&socket, "ses-b", &owner, None).await;
+        assert_eq!(verdict, accepted, "B's own recorder is accepted");
+        TaskManagerMessage::BacklogFloor(0).write_to(&mut recorder).await.unwrap();
+        TaskManagerMessage::PtyData(b"b-output".to_vec())
+            .write_to(&mut recorder)
+            .await
+            .unwrap();
+
+        let (mut intruding, verdict) = register_control(
+            &socket,
+            "ses-b",
+            &intruder,
+            Some(&tmp.path().join("intruder.sock")),
+        )
+        .await;
+        log.write(format!("intruder verdict while B is live: {verdict:?}"));
+        assert_eq!(
+            verdict, refused,
+            "a registration without B's capability is refused"
+        );
+        let _ = TaskManagerMessage::PtyData(b"SPOOFED".to_vec()).write_to(&mut intruding).await;
+
+        executor.inject_message("ses-b", "hello").await.expect("B is steerable");
+        let delivered = tokio::time::timeout(
+            Duration::from_secs(5),
+            TaskManagerMessage::read_from(&mut recorder),
+        )
+        .await
+        .expect("B's prompt in time")
+        .unwrap();
+        assert_eq!(
+            delivered,
+            TaskManagerMessage::InjectInput(b"hello\n".to_vec())
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (backlog, _live) = executor.subscribe_pty("ses-b").await.unwrap();
+        log.write(format!("B's terminal backlog: {backlog:?}"));
+        assert!(backlog.contains(&TaskManagerMessage::PtyData(b"b-output".to_vec())));
+        assert!(
+            !backlog.contains(&TaskManagerMessage::PtyData(b"SPOOFED".to_vec())),
+            "nothing the intruder sent may reach B's terminal"
+        );
+        assert_eq!(executor.session_socket_path("ses-b").await, None);
+
+        // The daemon restarts. B's recorder has not reconnected yet.
+        daemon.abort();
+        drop(recorder);
+        drop(intruding);
+        let (executor, daemon) = daemon_with_executor(tmp.path(), &socket).await;
+        let (_intruding, verdict) = register_control(&socket, "ses-b", &intruder, None).await;
+        log.write(format!("intruder verdict after a restart: {verdict:?}"));
+        assert_eq!(
+            verdict, refused,
+            "a session without a live registration still cannot be claimed"
+        );
+        assert!(
+            executor.inject_message("ses-b", "nobody").await.is_err(),
+            "no route was handed to the intruder"
+        );
+        let (mut recorder, verdict) = register_control(&socket, "ses-b", &owner, None).await;
+        assert_eq!(
+            verdict, accepted,
+            "B's recorder reconnects with the same capability"
+        );
+        executor.inject_bytes("ses-b", b"again").await.expect("B is steerable again");
+        let delivered = tokio::time::timeout(
+            Duration::from_secs(5),
+            TaskManagerMessage::read_from(&mut recorder),
+        )
+        .await
+        .expect("B's input in time")
+        .unwrap();
+        assert_eq!(
+            delivered,
+            TaskManagerMessage::InjectInput(b"again".to_vec())
+        );
+        daemon.abort();
+    }
+
+    /// A capability that matches the binding is still not enough to displace a
+    /// recorder that is live under another identity. Here B's binding is taken
+    /// over (as a re-run recorder does when it finds its predecessor's pid gone)
+    /// while B's first recorder is still connected: the newcomer is refused by
+    /// the task controller, and B's input keeps reaching the live recorder.
+    #[tokio::test]
+    async fn a_live_recorder_is_not_displaced_by_another_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("tm.sock");
+        let first = ah_core::recorder_control::RecorderControlCapability::mint();
+        ah_core::recorder_control::bind(tmp.path(), "ses-b", &first).unwrap();
+        let (executor, daemon) = daemon_with_executor(tmp.path(), &socket).await;
+        let (mut live, verdict) = register_control(&socket, "ses-b", &first, None).await;
+        assert_eq!(
+            verdict,
+            TaskManagerMessage::RecorderControlVerdict(
+                ah_core::task_manager_wire::RECORDER_CONTROL_ACCEPTED
+            )
+        );
+
+        let second = ah_core::recorder_control::RecorderControlCapability::mint();
+        let binding = ah_core::recorder_control::binding_path(tmp.path(), "ses-b").unwrap();
+        std::fs::write(&binding, format!("{}\n", second.digest_hex())).unwrap();
+        let (_newcomer, verdict) = register_control(&socket, "ses-b", &second, None).await;
+        assert_eq!(
+            verdict,
+            TaskManagerMessage::RecorderControlVerdict(
+                ah_core::task_manager_wire::RECORDER_CONTROL_REFUSED
+            ),
+            "a live recorder must not be replaced by another identity"
+        );
+        executor.inject_bytes("ses-b", b"to-the-live-one").await.unwrap();
+        let delivered = tokio::time::timeout(
+            Duration::from_secs(5),
+            TaskManagerMessage::read_from(&mut live),
+        )
+        .await
+        .expect("input in time")
+        .unwrap();
+        assert_eq!(
+            delivered,
+            TaskManagerMessage::InjectInput(b"to-the-live-one".to_vec())
+        );
+        daemon.abort();
+    }
+
+    /// Write a `recording.ahr` holding `chunks` of PTY output (contiguous from
+    /// offset 0) after an initial resize, flushed and finalized.
+    fn write_recording(path: &std::path::Path, chunks: &[&[u8]]) {
+        use ah_recorder::{AhrWriter, RecData, RecResize, Record, WriterConfig};
+        let mut writer = AhrWriter::create(path, WriterConfig::default()).unwrap();
+        writer.append_record(Record::Resize(RecResize::new(0, 100, 30))).unwrap();
+        let mut offset = 0u64;
+        for (index, chunk) in chunks.iter().enumerate() {
+            writer
+                .append_record(Record::Data(RecData::new(
+                    index as u64 + 1,
+                    offset,
+                    chunk.to_vec(),
+                )))
+                .unwrap();
+            offset += chunk.len() as u64;
+        }
+        writer.finalize().unwrap();
+    }
+
+    /// Every frame a `/pty` stream yields until it ends, with a deadline.
+    async fn drain_pty(
+        mut stream: ah_rest_server::pty_stream::PtyStream,
+    ) -> Vec<TaskManagerMessage> {
+        let mut frames = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), stream.next_frame()).await {
+                Ok(Some(frame)) => frames.push(frame),
+                Ok(None) => return frames,
+                Err(_) => panic!("the /pty stream did not end; so far {frames:?}"),
+            }
+        }
+    }
+
+    fn pty_bytes(frames: &[TaskManagerMessage]) -> String {
+        frames
+            .iter()
+            .filter_map(|frame| match frame {
+                TaskManagerMessage::PtyData(bytes) => {
+                    Some(String::from_utf8_lossy(bytes).into_owned())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The live/backlog boundary of `/pty` (review warning): the in-memory
+    /// backlog after a daemon restart starts mid-session and overlaps what
+    /// `recording.ahr` already holds; the recorder resends output after a
+    /// reconnect; and it skips bytes the recording does not have yet. Joined
+    /// by PTY offset, every byte is sent once and in order: the recording up
+    /// to the backlog's floor, then the relay, with resent bytes cut off and
+    /// the stream ending at the session's exit.
+    #[tokio::test]
+    async fn pty_stream_joins_recording_and_relay_by_offset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let recording = tmp.path().join("recording.ahr");
+        write_recording(&recording, &[b"0123456789", b"abcdefghij"]);
+
+        let hub = ah_rest_server::task_socket::TaskSocketHub::new();
+        // The recorder reconnected to a restarted daemon and resent from 6.
+        hub.record("s", TaskManagerMessage::BacklogFloor(6)).await;
+        hub.record("s", TaskManagerMessage::PtyData(b"6789abcdefghij".to_vec())).await;
+        let subscription = hub.subscribe_from_floor("s").await;
+        assert_eq!(subscription.floor, Some(6));
+        let stream = ah_rest_server::pty_stream::PtyStream::live(
+            "s".into(),
+            Some(recording.clone()),
+            subscription,
+        );
+
+        hub.record("s", TaskManagerMessage::PtyData(b"LIVE".to_vec())).await;
+        // Another reconnect, resending output the follower already has.
+        hub.record("s", TaskManagerMessage::BacklogFloor(16)).await;
+        hub.record("s", TaskManagerMessage::PtyData(b"ghijLIVE+m".to_vec())).await;
+        hub.record("s", TaskManagerMessage::PtyData(b"ore".to_vec())).await;
+        // Bytes the recorder skipped and the recording does not hold.
+        hub.record("s", TaskManagerMessage::BacklogFloor(40)).await;
+        hub.record("s", TaskManagerMessage::PtyData(b"END".to_vec())).await;
+        hub.record("s", TaskManagerMessage::PtyExit(0)).await;
+
+        let frames = drain_pty(stream).await;
+        assert_eq!(
+            frames.first(),
+            Some(&TaskManagerMessage::PtyResize((100, 30)))
+        );
+        assert_eq!(pty_bytes(&frames), "0123456789abcdefghijLIVE+moreEND");
+        assert_eq!(frames.last(), Some(&TaskManagerMessage::PtyExit(0)));
+    }
+
+    /// An ended session's `/pty` is its recording, and then the end of the
+    /// stream — whether or not this daemon still holds a backlog for it.
+    #[tokio::test]
+    async fn an_ended_sessions_pty_is_its_recording_and_then_ends() {
+        let tmp = tempfile::tempdir().unwrap();
+        let recording = tmp.path().join("recording.ahr");
+        write_recording(&recording, &[b"first ", b"second"]);
+        let frames = drain_pty(ah_rest_server::pty_stream::PtyStream::recorded_only(
+            "s".into(),
+            Some(recording),
+        ))
+        .await;
+        assert_eq!(pty_bytes(&frames), "first second");
+    }
+
+    /// The ended/replay path is taken whenever the session has ended (review
+    /// warning: it was taken only when the in-memory backlog was empty, so a
+    /// session that ended while this daemon kept its backlog streamed that
+    /// backlog and then waited forever).
+    #[tokio::test]
+    async fn an_ended_session_with_a_backlog_still_gets_its_recording_and_an_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let recording = tmp.path().join("recording.ahr");
+        write_recording(&recording, &[b"the whole ", b"session"]);
+        let db = Arc::new(ah_local_db::Database::open_in_memory().await.unwrap());
+        let store = Arc::new(ah_rest_server::models::DatabaseSessionStore::new(
+            Arc::clone(&db),
+        ));
+        let executor = ah_rest_server::executor::TaskExecutor::new(db, store, None);
+        executor
+            .publish_terminal_frame("s", TaskManagerMessage::PtyData(b"session".to_vec()))
+            .await;
+        let stream = ah_rest_server::pty_stream::PtyStream::open(
+            &executor,
+            "s".into(),
+            Some(recording),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pty_bytes(&drain_pty(stream).await), "the whole session");
+    }
+
+    /// Replaying a long recording reads it on a blocking thread a few frames
+    /// ahead of the follower, never the whole recording into memory.
+    #[tokio::test]
+    async fn a_long_recording_is_streamed_not_materialized() {
+        let tmp = tempfile::tempdir().unwrap();
+        let recording = tmp.path().join("recording.ahr");
+        let chunk = vec![b'x'; 64 * 1024];
+        let chunks: Vec<&[u8]> = std::iter::repeat_n(chunk.as_slice(), 40).collect();
+        write_recording(&recording, &chunks);
+
+        let mut frames =
+            ah_rest_server::pty_stream::stream_recorded_terminal(recording, 0, u64::MAX);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            frames.len() <= 8,
+            "the reader must stay a few frames ahead, not decode everything up front: {} queued",
+            frames.len()
+        );
+        let mut total = 0usize;
+        while let Some(frame) = frames.recv().await {
+            if let TaskManagerMessage::PtyData(bytes) = frame.unwrap() {
+                total += bytes.len();
+            }
+        }
+        assert_eq!(total, 40 * 64 * 1024, "and still deliver all of it");
+    }
+
+    /// Terminal state is evicted once a session's stream ended (review
+    /// warning: every session ever run kept its backlog and broadcaster for the
+    /// daemon's lifetime), which also ends its live followers.
+    #[tokio::test]
+    async fn the_hub_evicts_a_session_after_its_stream_ended() {
+        let hub = ah_rest_server::task_socket::TaskSocketHub::new();
+        hub.recorder_attached("ended").await;
+        hub.record("ended", TaskManagerMessage::BacklogFloor(0)).await;
+        hub.record("ended", TaskManagerMessage::PtyData(vec![0u8; 1024])).await;
+        let mut follower = hub.subscribe_from_floor("ended").await.receiver;
+        hub.record("ended", TaskManagerMessage::PtyExit(0)).await;
+        hub.recorder_detached("ended").await;
+        hub.record("live", TaskManagerMessage::PtyData(b"still here".to_vec())).await;
+
+        hub.sweep_at_for_tests(
+            std::time::Instant::now()
+                + ah_rest_server::task_socket::HUB_ENDED_RETENTION
+                + Duration::from_secs(1),
+        );
+        assert_eq!(
+            hub.session_count(),
+            1,
+            "only the live session keeps its state"
+        );
+        assert_eq!(
+            follower.recv().await.unwrap(),
+            TaskManagerMessage::PtyExit(0)
+        );
+        assert!(matches!(
+            follower.recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Closed)
+        ));
+    }
+
+    /// When a recorder leaves, the session socket it announced stops being a
+    /// delivery route (review warning: the path stayed in the executor's map,
+    /// a fallback to a socket some later process may own).
+    #[tokio::test]
+    async fn a_departed_recorders_session_socket_is_withdrawn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("tm.sock");
+        let capability = ah_core::recorder_control::RecorderControlCapability::mint();
+        ah_core::recorder_control::bind(tmp.path(), "ses-sock", &capability).unwrap();
+        let (executor, daemon) = daemon_with_executor(tmp.path(), &socket).await;
+        let announced = tmp.path().join("follower.sock");
+        let (recorder, _) =
+            register_control(&socket, "ses-sock", &capability, Some(&announced)).await;
+        assert_eq!(
+            executor.session_socket_path("ses-sock").await,
+            Some(announced)
+        );
+        drop(recorder);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while executor.session_socket_path("ses-sock").await.is_some()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(executor.session_socket_path("ses-sock").await, None);
+        daemon.abort();
+    }
+
+    /// A recorder that stops reading its control connection must not make
+    /// input queue up without bound and be reported delivered (review
+    /// warning): the stalled write is given up on, the queue is closed, and
+    /// delivery then fails.
+    #[tokio::test]
+    async fn input_for_a_recorder_that_stopped_reading_stops_being_accepted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("tm.sock");
+        let capability = ah_core::recorder_control::RecorderControlCapability::mint();
+        ah_core::recorder_control::bind(tmp.path(), "ses-stall", &capability).unwrap();
+        let (executor, daemon) = daemon_with_executor(tmp.path(), &socket).await;
+        // Registered, then never read from again.
+        let (_stalled, _) = register_control(&socket, "ses-stall", &capability, None).await;
+
+        let chunk = vec![b'k'; 256 * 1024];
+        let deadline = tokio::time::Instant::now()
+            + super::RECORDER_CONTROL_WRITE_TIMEOUT
+            + Duration::from_secs(10);
+        let mut accepted = 0usize;
+        let refused = loop {
+            match executor.inject_bytes("ses-stall", &chunk).await {
+                Ok(()) => accepted += 1,
+                Err(error) => break Some(error),
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert!(
+            refused.is_some(),
+            "input kept being accepted for a recorder that reads nothing ({accepted} chunks)"
+        );
+        daemon.abort();
+    }
+
+    /// An event producer's connection (`RegisterSession`) proves nothing about
+    /// the session it names, so the terminal frames it sends are not published
+    /// into that session's `/pty` / `/terminal` stream.
+    #[tokio::test]
+    async fn event_producers_cannot_publish_terminal_frames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = Arc::new(RecorderControlProbe::default());
+        let agg = RecordingAggregator::new(tmp.path().to_path_buf())
+            .with_prompt_subscriber_controller(Some(
+                probe.clone() as Arc<dyn ah_rest_server::dependencies::TaskController>
+            ));
+        let sock_path = tmp.path().join("agg.sock");
+        let mut listener = IpcListener::bind(&sock_path).unwrap();
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            agg.handle_connection(stream).await
+        });
+        let mut client = ah_ipc::connect(&sock_path).await.unwrap();
+        for frame in [
+            TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+                session_id: b"ses-victim".to_vec(),
+                last_event_seq: 0,
+            }),
+            TaskManagerMessage::PtyData(b"spoofed".to_vec()),
+            TaskManagerMessage::PtyResize((1, 1)),
+            TaskManagerMessage::BacklogFloor(0),
+            TaskManagerMessage::PtyExit(0),
+            TaskManagerMessage::ExitStatus(0),
+        ] {
+            frame.write_to(&mut client).await.unwrap();
+        }
+        client.shutdown().await.ok();
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+        assert!(
+            probe.published.lock().await.is_empty(),
+            "an event producer must not write into a session's terminal stream"
+        );
     }
 
     /// A recorder-control id is a path component for the controller's
@@ -2157,7 +3006,11 @@ mod tests {
         });
         let mut client = ah_ipc::connect(&sock_path).await.unwrap();
         TaskManagerMessage::RegisterRecorderControl(
-            ah_core::task_manager_wire::RegisterRecorderControlPayload::new("../escape", None),
+            ah_core::task_manager_wire::RegisterRecorderControlPayload::new(
+                "../escape",
+                None,
+                &ah_core::recorder_control::RecorderControlCapability::mint(),
+            ),
         )
         .write_to(&mut client)
         .await

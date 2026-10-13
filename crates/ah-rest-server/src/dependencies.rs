@@ -423,14 +423,19 @@ pub trait TaskController: Send + Sync {
     /// [`Self::inject_resize`] reach a CLI-launched session's PTY.
     ///
     /// `sender` carries frames back to the recorder; `session_socket` is the
-    /// recorder's follower socket when it serves one. A controller with no
-    /// terminal registry refuses, and the aggregator keeps the connection open
-    /// for its terminal frames regardless.
+    /// recorder's follower socket when it serves one. `owner_digest` is the
+    /// digest of the capability the aggregator verified the recorder against
+    /// (`ah_core::recorder_control`): a live registration is only ever
+    /// replaced by the same owner reconnecting, never by another one, and an
+    /// error here makes the aggregator refuse the connection. A controller with
+    /// no terminal registry refuses, and the aggregator keeps the connection
+    /// open for its terminal frames regardless.
     async fn attach_recorder_control(
         &self,
         session_id: &str,
         _sender: tokio::sync::mpsc::UnboundedSender<TaskManagerMessage>,
         _session_socket: Option<PathBuf>,
+        _owner_digest: &str,
     ) -> anyhow::Result<()> {
         anyhow::bail!("this controller cannot adopt the recorder of session {session_id}")
     }
@@ -467,6 +472,21 @@ pub trait TaskController: Send + Sync {
         Err(anyhow::anyhow!(
             "PTY subscription not supported by this TaskController"
         ))
+    }
+
+    /// [`Self::subscribe_pty`] together with the PTY byte offset the backlog
+    /// starts at, so `/pty` can serve what precedes it from the session's
+    /// `recording.ahr`. The default knows no offsets (`floor: None`).
+    async fn subscribe_pty_from_floor(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<crate::task_socket::TerminalSubscription> {
+        let (backlog, receiver) = self.subscribe_pty(session_id).await?;
+        Ok(crate::task_socket::TerminalSubscription {
+            floor: None,
+            backlog,
+            receiver,
+        })
     }
 
     /// Forward an answer given on a relayed feedback request to the server
@@ -597,9 +617,16 @@ impl TaskController for TaskExecutor {
         session_id: &str,
         sender: tokio::sync::mpsc::UnboundedSender<TaskManagerMessage>,
         session_socket: Option<PathBuf>,
+        owner_digest: &str,
     ) -> anyhow::Result<()> {
-        TaskExecutor::attach_recorder_control(self, session_id, sender, session_socket).await;
-        Ok(())
+        TaskExecutor::attach_recorder_control(
+            self,
+            session_id,
+            sender,
+            session_socket,
+            owner_digest,
+        )
+        .await
     }
 
     async fn detach_recorder_control(
@@ -622,6 +649,13 @@ impl TaskController for TaskExecutor {
         broadcast::Receiver<TaskManagerMessage>,
     )> {
         TaskExecutor::subscribe_pty(self, session_id).await
+    }
+
+    async fn subscribe_pty_from_floor(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<crate::task_socket::TerminalSubscription> {
+        Ok(TaskExecutor::subscribe_pty_from_floor(self, session_id).await)
     }
 
     async fn respond_to_relayed_feedback(

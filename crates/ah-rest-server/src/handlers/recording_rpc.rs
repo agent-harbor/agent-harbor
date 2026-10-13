@@ -193,62 +193,14 @@ fn load_recording_from_path(path: &Path) -> ServerResult<LocalRecording> {
     Ok(LocalRecording::Held(replay_recording(replay)?))
 }
 
-/// Largest `PtyData` frame [`recorded_terminal_frames`] coalesces recorded
-/// output into. Recorders write one `Data` record per PTY read (often a few
-/// bytes); replaying those one-to-one would make a long session's backlog
-/// millions of SSE events.
-const RECORDED_TERMINAL_CHUNK_BYTES: usize = 64 * 1024;
-
-/// The terminal stream a session's held `recording.ahr` captured, as the
-/// `PtyResize` / `PtyData` frames a live follower would have received.
-///
-/// This is the backlog for a session whose live one is gone — it ended, or
-/// the daemon that buffered it in memory restarted. `Ok(None)` when this
-/// server does not hold the recording. Only the PTY stream is replayed: agent
-/// events are served by the events endpoints, not the terminal ones.
-pub(crate) fn recorded_terminal_frames(
+/// Path of `session_id`'s held `recording.ahr`, or `None` when this server
+/// does not hold one.
+pub(crate) fn held_recording_path(
     recordings_dir: &Path,
     session_id: &str,
-) -> ServerResult<Option<Vec<ah_core::task_manager_wire::TaskManagerMessage>>> {
-    use ah_core::task_manager_wire::TaskManagerMessage;
-
+) -> ServerResult<Option<std::path::PathBuf>> {
     let path = recording_ahr_path_in(recordings_dir, session_id)?;
-    if !path.exists() {
-        return Ok(None);
-    }
-    let replay = replay_ahr_file(&path).map_err(|e| {
-        ServerError::Internal(format!(
-            "failed to replay recording {}: {e}",
-            path.display()
-        ))
-    })?;
-
-    let mut frames = vec![TaskManagerMessage::PtyResize((
-        replay.initial_cols,
-        replay.initial_rows,
-    ))];
-    let mut pending = Vec::new();
-    for event in replay.events {
-        match event {
-            AhrEvent::Data { data, .. } => {
-                pending.extend_from_slice(&data);
-                if pending.len() >= RECORDED_TERMINAL_CHUNK_BYTES {
-                    frames.push(TaskManagerMessage::PtyData(std::mem::take(&mut pending)));
-                }
-            }
-            AhrEvent::Resize { cols, rows, .. } => {
-                if !pending.is_empty() {
-                    frames.push(TaskManagerMessage::PtyData(std::mem::take(&mut pending)));
-                }
-                frames.push(TaskManagerMessage::PtyResize((cols, rows)));
-            }
-            AhrEvent::Snapshot(_) | AhrEvent::AgentEvent { .. } => {}
-        }
-    }
-    if !pending.is_empty() {
-        frames.push(TaskManagerMessage::PtyData(pending));
-    }
-    Ok(Some(frames))
+    Ok(path.exists().then_some(path))
 }
 
 /// Resolve a session's recording from the server's configured `recordings_dir`.

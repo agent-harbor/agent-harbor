@@ -1262,10 +1262,18 @@ Streams PTY backlog followed by live terminal output for a session. Events are S
 
 Auth: same as other session endpoints (API key/JWT/tenant scoped). Intended for follower terminals and dashboards that do not use ACP.
 
-When the server holds no in-memory backlog for the session (it ended, or the
-server restarted since), the backlog is replayed from the session's
-`recording.ahr`; for an ended session the stream then closes instead of waiting
-for live output that cannot come.
+The backlog has two sources: the bounded in-memory backlog the server keeps
+while it relays the session, and the session's `recording.ahr`. They are
+joined by PTY byte offset: whatever lies in front of the in-memory backlog (all
+of it after a server restart, or what the in-memory cap evicted) is replayed
+from the recording, and every byte is sent once, in order, whichever source it
+came from. The recording is read incrementally, never loaded whole.
+
+For an ended session the recording is the whole stream, and the stream closes
+after it instead of waiting for live output that cannot come. A live stream
+closes after the session's exit (the final `PtyExit`). This is also how a
+client renders an ended session's terminal: the terminal WebSocket refuses an
+ended session with `409 no_live_execution`.
 
 `/pty` is **read-only** and lossy-by-design (SSE, JSON-wrapped, no upstream
 channel). Interactive attachment uses the WebSocket endpoint below.

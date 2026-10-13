@@ -211,8 +211,34 @@ pub enum TaskManagerMessage {
     /// (event producers, which must never take over a session's input route)
     /// and from [`Self::RegisterPromptSubscriber`]. Appended last to keep every
     /// prior SSZ union selector stable.
+    ///
+    /// The payload carries the session's
+    /// [`crate::recorder_control::RecorderControlCapability`]: the task manager
+    /// answers with [`Self::RecorderControlVerdict`] and serves the connection
+    /// only when the capability matches the session's binding. Naming a
+    /// session id is not enough — every agent can reach this socket.
+    ///
+    /// After an accepted verdict the recorder sends [`Self::BacklogFloor`]
+    /// with the PTY byte offset of the next `PtyData` it forwards, and again
+    /// whenever it skipped bytes (a reconnect, a full queue), so a follower can
+    /// stitch the terminal stream to the session's `recording.ahr` without
+    /// gaps or repeats.
     RegisterRecorderControl(RegisterRecorderControlPayload),
+    /// Task manager → PTY recorder: the answer to a
+    /// [`Self::RegisterRecorderControl`] opener —
+    /// [`RECORDER_CONTROL_ACCEPTED`] or [`RECORDER_CONTROL_REFUSED`]. A refused
+    /// connection is closed after it; the recorder must not retry with the same
+    /// capability, which will be refused again. Appended last to keep every
+    /// prior SSZ union selector stable.
+    RecorderControlVerdict(u8),
 }
+
+/// [`TaskManagerMessage::RecorderControlVerdict`]: the registration was
+/// authorised and the connection is the session's recorder control route.
+pub const RECORDER_CONTROL_ACCEPTED: u8 = 1;
+/// [`TaskManagerMessage::RecorderControlVerdict`]: the capability did not
+/// match the session's binding (or the session has none).
+pub const RECORDER_CONTROL_REFUSED: u8 = 0;
 
 /// Payload for [`TaskManagerMessage::RegisterRecorderControl`].
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -223,17 +249,24 @@ pub struct RegisterRecorderControlPayload {
     /// the recorder serves none. Lets the task manager reach the same PTY the
     /// way an attached terminal does when the control connection is gone.
     pub session_socket: Vec<u8>,
+    /// The session's [`crate::recorder_control::RecorderControlCapability`].
+    pub capability: Vec<u8>,
 }
 
 impl RegisterRecorderControlPayload {
     /// Build a payload for `session_id`, optionally announcing the
     /// recorder's follower session socket.
-    pub fn new(session_id: &str, session_socket: Option<&std::path::Path>) -> Self {
+    pub fn new(
+        session_id: &str,
+        session_socket: Option<&std::path::Path>,
+        capability: &crate::recorder_control::RecorderControlCapability,
+    ) -> Self {
         Self {
             session_id: session_id.as_bytes().to_vec(),
             session_socket: session_socket
                 .map(|path| path.to_string_lossy().into_owned().into_bytes())
                 .unwrap_or_default(),
+            capability: capability.as_bytes().to_vec(),
         }
     }
 
@@ -1289,19 +1322,23 @@ mod tests {
     async fn recorder_control_registration_is_appended_and_round_trips() {
         use ssz::Encode;
         let mut log = WireFailureLog::new("recorder-control-registration");
+        let capability = crate::recorder_control::RecorderControlCapability::mint();
         let drained = TaskManagerMessage::ProducerDrained(PRODUCER_DRAINED_VERSION_CURRENT);
         let with_socket =
             TaskManagerMessage::RegisterRecorderControl(RegisterRecorderControlPayload::new(
                 "ses-1",
                 Some(std::path::Path::new("/run/ah-sess/ses-1/recorder.sock")),
+                &capability,
             ));
         let without_socket = TaskManagerMessage::RegisterRecorderControl(
-            RegisterRecorderControlPayload::new("ses-1", None),
+            RegisterRecorderControlPayload::new("ses-1", None, &capability),
         );
+        let verdict = TaskManagerMessage::RecorderControlVerdict(RECORDER_CONTROL_ACCEPTED);
         log.record(format!(
-            "drained selector={} control selector={}",
+            "drained selector={} control selector={} verdict selector={}",
             drained.as_ssz_bytes()[0],
-            with_socket.as_ssz_bytes()[0]
+            with_socket.as_ssz_bytes()[0],
+            verdict.as_ssz_bytes()[0]
         ));
         assert_eq!(
             drained.as_ssz_bytes()[0],
@@ -1313,8 +1350,13 @@ mod tests {
             23,
             "the new variant must be appended"
         );
+        assert_eq!(
+            verdict.as_ssz_bytes()[0],
+            24,
+            "the verdict must be appended after the opener"
+        );
 
-        for frame in [with_socket, without_socket] {
+        for frame in [with_socket, without_socket, verdict] {
             let (mut writer, mut reader) = tokio::io::duplex(1024);
             frame.write_to(&mut writer).await.expect("write recorder control frame");
             let decoded = TaskManagerMessage::read_from(&mut reader)
@@ -1323,14 +1365,9 @@ mod tests {
             log.record(format!("frame={frame:?} decoded={decoded:?}"));
             assert_eq!(decoded, frame);
         }
-        let TaskManagerMessage::RegisterRecorderControl(payload) =
-            TaskManagerMessage::RegisterRecorderControl(RegisterRecorderControlPayload::new(
-                "ses-1", None,
-            ))
-        else {
-            unreachable!()
-        };
+        let payload = RegisterRecorderControlPayload::new("ses-1", None, &capability);
         assert_eq!(payload.session_socket_path(), None);
+        assert_eq!(payload.capability, capability.as_bytes());
     }
 
     /// The publication barrier must be announced *in band* and strictly after
