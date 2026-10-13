@@ -1852,7 +1852,6 @@ impl DatabaseSessionStore {
         })
     }
 
-    /// Convert InternalSession to SessionRecord for database storage
     /// The durable row [`SessionStore::insert_session_for_team`] writes for a
     /// cached session: its derived record, bound to `task_id`, with the
     /// session's workspace mount as its workspace path. A hosted placement
@@ -1868,6 +1867,7 @@ impl DatabaseSessionStore {
         Ok(record)
     }
 
+    /// Convert InternalSession to SessionRecord for database storage
     fn internal_session_to_record(session: &InternalSession) -> anyhow::Result<SessionRecord> {
         let starting_point_selection = session.session.starting_point_selection.as_ref();
         let base_snapshot = session.session.base_snapshot.as_ref();

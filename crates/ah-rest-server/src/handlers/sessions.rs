@@ -5385,6 +5385,13 @@ async fn local_session_diff(
         .snapshots;
     let Some(first) = snapshots.first() else {
         let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
+        // The git-worktree fallback reads the session's workspace on THIS
+        // server. A hosted session's workspace is a tenant-chosen path on its
+        // executor, so a hosted deployment never falls back to it.
+        crate::hosted_placement::refuse_server_filesystem(
+            &state.config,
+            "Reading a session's workspace without its executor",
+        )?;
         let inspection =
             load_git_inspection(state.session_store.as_ref(), &internal_session.session).await?;
         let git_diff = run_durable_inspection_blocking(move || {
@@ -5459,6 +5466,12 @@ pub async fn resolve_session_path(
     Json(request): Json<ah_rest_api_contract::ResolvePathRequest>,
 ) -> ServerResult<Json<ah_rest_api_contract::ResolvePathResponse>> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    // A hosted session's workspace is a path on its executor: indexing it here
+    // would walk whatever this server holds at that tenant-chosen path.
+    crate::hosted_placement::refuse_server_filesystem(
+        &state.config,
+        "Resolving a path in a session's workspace",
+    )?;
     let workspace_root = PathBuf::from(&internal_session.session.workspace.mount_path);
 
     // Build the workspace filename index at the viewed snapshot (whole
@@ -5560,6 +5573,13 @@ async fn list_session_files_scoped(
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
             let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
+            // The git-worktree fallback reads the session's workspace on THIS
+            // server. A hosted session's workspace is a tenant-chosen path on its
+            // executor, so a hosted deployment never falls back to it.
+            crate::hosted_placement::refuse_server_filesystem(
+                &state.config,
+                "Reading a session's workspace without its executor",
+            )?;
             let inspection =
                 load_git_inspection(state.session_store.as_ref(), &internal_session.session)
                     .await?;
@@ -6093,6 +6113,13 @@ pub async fn get_session_file_metadata(
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
             let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+            // The git-worktree fallback reads the session's workspace on THIS
+            // server. A hosted session's workspace is a tenant-chosen path on its
+            // executor, so a hosted deployment never falls back to it.
+            crate::hosted_placement::refuse_server_filesystem(
+                &state.config,
+                "Reading a session's workspace without its executor",
+            )?;
             let inspection =
                 load_git_inspection(state.session_store.as_ref(), &internal_session.session)
                     .await?;
@@ -6285,6 +6312,13 @@ async fn read_session_file_content_scoped(
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
             let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
+            // The git-worktree fallback reads the session's workspace on THIS
+            // server. A hosted session's workspace is a tenant-chosen path on its
+            // executor, so a hosted deployment never falls back to it.
+            crate::hosted_placement::refuse_server_filesystem(
+                &state.config,
+                "Reading a session's workspace without its executor",
+            )?;
             // A5: the git-worktree fallback is now redaction-aware (scrubs the
             // body under a redacting policy; byte-identical on the owner path).
             let inspection =
@@ -6429,6 +6463,13 @@ async fn get_session_file_diff_scoped(
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
             let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
+            // The git-worktree fallback reads the session's workspace on THIS
+            // server. A hosted session's workspace is a tenant-chosen path on its
+            // executor, so a hosted deployment never falls back to it.
+            crate::hosted_placement::refuse_server_filesystem(
+                &state.config,
+                "Reading a session's workspace without its executor",
+            )?;
             let inspection =
                 load_git_inspection(state.session_store.as_ref(), &internal_session.session)
                     .await?;

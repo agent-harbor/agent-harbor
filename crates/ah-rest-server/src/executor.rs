@@ -2026,7 +2026,8 @@ impl TaskExecutor {
             return Ok(());
         }
         anyhow::bail!(
-            "this deployment runs sessions only on an organization's own executors;              the server's executor does not start session '{session_id}'"
+            "this deployment runs sessions only on an organization's own executors; \
+             the server's executor does not start session '{session_id}'"
         )
     }
 

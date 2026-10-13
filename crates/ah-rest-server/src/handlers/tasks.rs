@@ -197,7 +197,12 @@ pub(crate) fn hosted_task_session(
 /// what it did lives in the workflow commands and the `ah-lib` workflow library
 /// (`Long-Horizon-Task-Execution.md` §"TypeScript Loop Driver (Orchestration)").
 /// It is not ported to executors.
-pub(crate) const AGENT_HARBOR_ENGINE_NOT_HOSTED: &str = "taskExecutor.engine \"agent-harbor\"      runs the in-server TypeScript loop driver, which a hosted deployment never runs: its sessions      run only on your organization's executors. The loop driver is superseded by the workflow      commands (`ah implement`, `ah plan`, `ah spec`, `ah research`, `ah review`) and the ah-lib      workflow library (ah-lib/workflows, ah-lib/loops). Submit a hosted task with      taskExecutor.engine \"native\" or \"manager-harness\"";
+pub(crate) const AGENT_HARBOR_ENGINE_NOT_HOSTED: &str = "taskExecutor.engine \"agent-harbor\" \
+     runs the in-server TypeScript loop driver, which a hosted deployment never runs: its sessions \
+     run only on your organization's executors. The loop driver is superseded by the workflow \
+     commands (`ah implement`, `ah plan`, `ah spec`, `ah research`, `ah review`) and the ah-lib \
+     workflow library (ah-lib/workflows, ah-lib/loops). Submit a hosted task with \
+     taskExecutor.engine \"native\" or \"manager-harness\"";
 
 /// The durable row of a session `POST /api/v1/tasks` creates.
 fn task_session_record(
@@ -4102,6 +4107,10 @@ pub async fn get_task_diff(
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to look up task: {e}")))?
         .ok_or_else(|| ServerError::TaskNotFound(task_id.clone()))?;
+    // The legacy diff runs git (including `git add -N`) in the task's workspace
+    // on THIS server. A hosted task's workspace is a tenant-chosen path on its
+    // executor, which a hosted server never reads or writes.
+    crate::hosted_placement::refuse_server_filesystem(&state.config, "A task workspace diff")?;
 
     let workspace_path = task.workspace_path.ok_or_else(|| {
         ServerError::BadRequest(format!("Task {task_id} has no workspace path configured"))

@@ -4044,7 +4044,13 @@ async fn real_hosted_project_repository_requests_use_signed_restricted_transacti
         .send()
         .await
         .expect("viewer team-session workspace status");
-    assert_eq!(viewer_team_session.status(), StatusCode::OK);
+    // Batch P1 review: in a hosted deployment a session's workspace path names
+    // a directory on its executor, never one on this server, so it is not an
+    // index a tenant may open here (only a registered repository root is, as
+    // for `POST /api/v1/snapshots`). The session-path ownership rule applies
+    // where sessions run on the server (`tenant_isolation`
+    // `semantic-search-workspace-isolation`).
+    assert_eq!(viewer_team_session.status(), StatusCode::NOT_FOUND);
     let viewer_org_session = client
         .get(format!("{base}/api/v1/semantic-search/status"))
         .header("host", "agent-harbor.com")
@@ -4074,7 +4080,7 @@ async fn real_hosted_project_repository_requests_use_signed_restricted_transacti
         .send()
         .await
         .expect("owner organization-session workspace status");
-    assert_eq!(owner_org_session.status(), StatusCode::OK);
+    assert_eq!(owner_org_session.status(), StatusCode::NOT_FOUND);
     let owner_other_team_session = client
         .get(format!("{base}/api/v1/semantic-search/status"))
         .header("host", "agent-harbor.com")
@@ -11676,6 +11682,253 @@ async fn hosted_byo_session_snapshots_never_touch_the_servers_filesystem() {
         "a seek wrote next to the server directory"
     );
     cell.finish().await;
+}
+
+/// A git checkout on the hosted server holding a committed file, a modified
+/// file and an untracked file that only the server may read.
+fn server_git_checkout() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a directory on the hosted server");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args([
+                "-c",
+                "user.name=P1 Review",
+                "-c",
+                "user.email=p1@example.test",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("run git on the server checkout");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(dir.path().join("tracked.txt"), "committed\n").expect("write tracked");
+    git(&["add", "tracked.txt"]);
+    git(&["commit", "-q", "-m", "server checkout"]);
+    std::fs::write(
+        dir.path().join("tracked.txt"),
+        "committed\np1-server-only-diff-secret\n",
+    )
+    .expect("modify tracked");
+    std::fs::write(
+        dir.path().join("server-secret.txt"),
+        "p1-server-only-untracked-secret\n",
+    )
+    .expect("write untracked");
+    std::fs::write(
+        dir.path().join("server.milestones.org"),
+        "* p1-server-only-milestone-secret
+",
+    )
+    .expect("write a server milestone file");
+    dir
+}
+
+/// The index of `dir`'s checkout, which a server-side diff must not touch.
+fn git_index_bytes(dir: &std::path::Path) -> Vec<u8> {
+    std::fs::read(dir.join(".git").join("index")).expect("read the checkout's index")
+}
+
+/// Review of Batch P1: the task- and session-workspace routes outside the
+/// snapshot family never read or write the hosted server's own filesystem at a
+/// tenant-chosen path. Each route below did, at a hosted task's or session's
+/// unvalidated workspace path: the task diff ran `git diff` (and `git add -N`)
+/// in it and returned the diff, the milestones route walked it and returned
+/// its milestone files, resolve-path walked it, the git-worktree
+/// fallback of the session file/diff routes read it, the list filters and the
+/// semantic-search ownership rule probed it, a sub-session's named worktree ran
+/// git in it, and the editor stash and feedback content wrote under it.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_workspace_routes_never_touch_the_servers_filesystem() {
+    let cell = ByoCell::new("p1-review-server-filesystem", false).await;
+    let checkout = server_git_checkout();
+    let server_path = checkout.path().display().to_string();
+    let encoded_path = urlencoding::encode(&server_path).into_owned();
+    let index_before = git_index_bytes(checkout.path());
+    let leaked = |body: &serde_json::Value| {
+        let text = body.to_string();
+        text.contains("p1-server-only") || text.contains("server-secret.txt")
+    };
+
+    // A hosted task and a task-less session whose workspace names the checkout.
+    let (status, body) = cell
+        .post(
+            "/api/v1/tasks",
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({
+                "prompt": "P1 review: a task whose workspace names a server checkout",
+                "repo": {"mode": "none"},
+                "runtime": {"type": "local"},
+                "workspace_path": server_path,
+                "output": {"format": "text", "flavor": "native"},
+                "agents": [{
+                    "agent": {"software": "Codex", "version": "latest"},
+                    "model": "p1-model",
+                    "count": 1,
+                    "settings": {}
+                }],
+                "taskExecutor": {"engine": "native"}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let task_id = body["task_id"].as_str().expect("task id").to_string();
+    let session_id = body["session_ids"][0].as_str().expect("session id").to_string();
+
+    // A session row no path placed (no assignment, so no executor route):
+    // the file and diff routes then reach their git-worktree fallback.
+    let unrouted = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO public.sessions \
+           (id, org_id, status, started_at, workspace_path, agent_config, runtime_config, \
+            parent_session_ids) \
+         VALUES ($1, $2::uuid, 'completed', $3, $4, $5, '{}', '[]')",
+    )
+    .bind(&unrouted)
+    .bind(&cell.a.org_id)
+    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(&server_path)
+    .bind(
+        serde_json::json!({
+            "agent": {"software": "Codex", "version": "latest"},
+            "model": "p1-model",
+            "count": 1,
+            "settings": {}
+        })
+        .to_string(),
+    )
+    .execute(&cell.admin)
+    .await
+    .expect("seed an unrouted session of org a");
+
+    let refused = [
+        (
+            reqwest::Method::GET,
+            format!("/api/v1/tasks/{task_id}/diff"),
+            None,
+        ),
+        (
+            reqwest::Method::GET,
+            format!("/api/v1/tasks/{task_id}/milestones"),
+            None,
+        ),
+        (
+            reqwest::Method::POST,
+            format!("/api/v1/sessions/{session_id}/resolve-path"),
+            Some(serde_json::json!({"token": "server-secret.txt"})),
+        ),
+        (
+            reqwest::Method::GET,
+            format!("/api/v1/sessions/{unrouted}/diff"),
+            None,
+        ),
+        (
+            reqwest::Method::GET,
+            format!("/api/v1/sessions/{unrouted}/files"),
+            None,
+        ),
+        (
+            reqwest::Method::GET,
+            format!("/api/v1/sessions/{unrouted}/files/content/server-secret.txt"),
+            None,
+        ),
+        (
+            reqwest::Method::GET,
+            format!("/api/v1/snapshots?workspacePath={encoded_path}"),
+            None,
+        ),
+        (
+            reqwest::Method::GET,
+            format!("/api/v1/branches?workspacePath={encoded_path}"),
+            None,
+        ),
+        (
+            reqwest::Method::POST,
+            format!("/api/v1/sessions/{session_id}/stash?path=notes.txt&editor_pid=4242"),
+            Some(serde_json::json!("p1 stash")),
+        ),
+    ];
+    // Every route is exercised before anything is asserted, so a failure names
+    // every route that still reaches the server's filesystem, not the first.
+    let mut violations = Vec::new();
+    for (method, uri, request) in &refused {
+        let (status, body) = cell
+            .send(
+                method.clone(),
+                uri,
+                ByoAuth::Member(&cell.a),
+                request.clone(),
+            )
+            .await;
+        if status != StatusCode::NOT_IMPLEMENTED || leaked(&body) {
+            violations.push(format!("{method} {uri} -> {status} {body}"));
+        }
+    }
+
+    // A session's workspace path is not an index the tenant may open.
+    let (status, body) = cell
+        .get(
+            &format!("/api/v1/semantic-search/status?workspace_path={encoded_path}"),
+            ByoAuth::Member(&cell.a),
+        )
+        .await;
+    if status != StatusCode::NOT_FOUND {
+        violations.push(format!("semantic-search status -> {status} {body}"));
+    }
+
+    // A sub-session's named worktree is not checked with git on the server.
+    let token = cell.sdk_token(&cell.a, &task_id);
+    let (status, body) = cell
+        .post(
+            &format!("/api/v1/tasks/{task_id}/sub-sessions"),
+            ByoAuth::Sdk(&token),
+            serde_json::json!({
+                "role": "implementation",
+                "prompt": "P1 review: a named worktree",
+                "workspace": {"path": server_path}
+            }),
+        )
+        .await;
+    if status != StatusCode::NOT_IMPLEMENTED {
+        violations.push(format!("sub-session workspace path -> {status} {body}"));
+    }
+
+    // Feedback content is never written under the task's workspace path.
+    let feedback_id: i64 = sqlx::query_scalar(
+        "INSERT INTO feedback_requests (task_id, feedback_type, question, status, org_id) \
+         VALUES ($1, 'question', 'P1 review?', 'pending', $2::uuid) RETURNING id::bigint",
+    )
+    .bind(&task_id)
+    .bind(&cell.a.org_id)
+    .fetch_one(&cell.admin)
+    .await
+    .expect("seed a feedback request of the hosted task");
+    let (status, body) = cell
+        .send(
+            reqwest::Method::PUT,
+            &format!("/api/v1/tasks/{task_id}/feedback/{feedback_id}/content/note.txt"),
+            ByoAuth::Member(&cell.a),
+            Some(serde_json::json!("p1 feedback")),
+        )
+        .await;
+    cell.record(format!("feedback content PUT -> {status} {body}"));
+
+    if checkout.path().join(".ah").exists() {
+        violations.push("a hosted route wrote under the tenant-chosen server path".to_string());
+    }
+    if git_index_bytes(checkout.path()) != index_before {
+        violations.push("a hosted route rewrote the server checkout's git index".to_string());
+    }
+    cell.finish().await;
+    assert!(
+        violations.is_empty(),
+        "hosted routes touched the server's own filesystem:\n{}",
+        violations.join("\n")
+    );
 }
 
 /// Owner scoping (P1, Fleet Connect M1 §2.4.5): a hosted placement never lands

@@ -66,6 +66,12 @@ async fn list_snapshots_scoped(
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
     if let Some(workspace_path) = query.workspace_path.as_deref() {
+        // The filter canonicalizes the path on THIS server, which answers
+        // whether a tenant-named server directory exists.
+        crate::hosted_placement::refuse_server_filesystem(
+            &state.config,
+            "Filtering snapshots by workspace path",
+        )?;
         validate_workspace_path(workspace_path, &state.config.execution)
             .map_err(|err| ServerError::BadRequest(format!("Invalid workspace path: {}", err)))?;
     }

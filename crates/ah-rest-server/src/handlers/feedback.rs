@@ -515,8 +515,13 @@ async fn feedback_content_root(
     let relayed = crate::feedback_relay::RelayedFeedback::of_record(&record);
     let base = match (&remote_session_id, task.workspace_path) {
         // A relayed request's content lives on the hand-off target, never in
-        // the source workspace here.
-        (None, Some(workspace_path)) if relayed.is_none() => {
+        // the source workspace here. A hosted task's workspace path names a
+        // directory on its executor, never one on this server, so a hosted
+        // deployment keeps the content in the server's own per-org store.
+        (None, Some(workspace_path))
+            if relayed.is_none()
+                && crate::hosted_placement::local_execution_allowed(&state.config) =>
+        {
             PathBuf::from(workspace_path).join(".ah").join("feedback")
         }
         _ => server_feedback_content_store(state)?.join(tenant_ctx.org_id().as_str()),

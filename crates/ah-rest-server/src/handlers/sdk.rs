@@ -1030,10 +1030,19 @@ pub(crate) async fn create_sub_session(
                 .map_err(ServerError::BadRequest)?,
             )
         }
-        Some(crate::sub_session_workspace::SubSessionWorkspaceRequest::Path(requested)) => Some(
-            crate::sub_session_workspace::resolve_path(requested, &workspace_path)
-                .map_err(ServerError::BadRequest)?,
-        ),
+        Some(crate::sub_session_workspace::SubSessionWorkspaceRequest::Path(requested)) => {
+            // Checking a named worktree canonicalizes the path and runs
+            // `git worktree list` in the task's workspace on THIS server. A
+            // hosted task's workspace is a tenant-chosen path on its executor.
+            crate::hosted_placement::refuse_server_filesystem(
+                &state.config,
+                "A sub-session workspace path",
+            )?;
+            Some(
+                crate::sub_session_workspace::resolve_path(requested, &workspace_path)
+                    .map_err(ServerError::BadRequest)?,
+            )
+        }
     };
     if let Some(resolved) = resolved_workspace.as_ref() {
         labels.extend(resolved.labels.clone());
