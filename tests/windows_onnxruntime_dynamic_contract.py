@@ -86,9 +86,15 @@ def check_cargo(tree: Tree) -> int:
     )
     ort = deps.get("ort", {})
     require("load-dynamic" in ort.get("features", []), f"{SEMANTIC}: Windows `ort` must enable `load-dynamic`")
+    for dep in ("dep:ort", "dep:libloading"):
+        require(
+            dep in semantic.get("features", {}).get("fastembed", []),
+            f"{SEMANTIC}: the `fastembed` feature must enable `{dep}`, which ensure_loaded uses",
+        )
     require(
-        "dep:ort" in semantic.get("features", {}).get("fastembed", []),
-        f"{SEMANTIC}: the `fastembed` feature must enable `dep:ort`, which ensure_loaded uses",
+        "libloading" in deps,
+        f"{SEMANTIC}: Windows must depend on libloading: ensure_loaded checks the DLL with it before "
+        "ort::init_from, which hangs on a library it cannot load",
     )
     levels = [int(f.removeprefix("api-")) for f in ort.get("features", []) if re.fullmatch(r"api-\d+", f)]
     require(levels, f"{SEMANTIC}: Windows `ort` must name its API level (api-NN), as fastembed's does")
@@ -181,7 +187,8 @@ MUTATIONS = {
     # The ort feature list is one array element per line (taplo's layout);
     # this drops the `load-dynamic` element of ah-semantic-index's Windows ort.
     "semantic-ort-links-statically": (SEMANTIC, '  "load-dynamic",\n', ""),
-    "explicit-load-dropped": (SEMANTIC, 'fastembed = ["dep:fastembed", "dep:ort"]', 'fastembed = ["dep:fastembed"]'),
+    "explicit-load-dropped": (SEMANTIC, '"dep:libloading", "dep:ort"]', '"dep:libloading"]'),
+    "precheck-dropped": (SEMANTIC, '"dep:fastembed", "dep:libloading",', '"dep:fastembed",'),
     "voice-links-statically": (VOICE, 'features = ["load-dynamic"]', "features = []"),
     "x64-not-provisioned": (JUSTFILE, "provision-onnxruntime-windows.py\" --arch x64", "true\" --arch x64"),
     "arm64-wrong-arch": (JUSTFILE, 'provision-onnxruntime-windows.py" --arch arm64', 'provision-onnxruntime-windows.py" --arch x64'),

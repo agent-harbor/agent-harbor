@@ -19,7 +19,7 @@ tracing = { workspace = true }
 
 [features]
 default = ["fastembed"]
-fastembed = ["dep:fastembed", "dep:ort"]
+fastembed = ["dep:fastembed", "dep:libloading", "dep:ort"]
 
 # Windows loads ONNX Runtime at run time instead of linking it into ah.exe.
 # The prebuilt static ONNX Runtime that `ort` downloads by default was compiled
@@ -33,6 +33,9 @@ fastembed = ["dep:fastembed", "dep:ort"]
 # must match the version fastembed pins.
 [target.'cfg(windows)'.dependencies]
 fastembed = { version = "5", optional = true, features = ["ort-load-dynamic"] }
+# Checks onnxruntime.dll before ort sees it: ort::init_from hangs on a
+# library it cannot load (see src/onnx_runtime.rs). The version ort uses.
+libloading = { version = "0.9", optional = true }
 ort = { version = "=2.0.0-rc.12", optional = true, default-features = false, features = [
   "std",
   "load-dynamic",

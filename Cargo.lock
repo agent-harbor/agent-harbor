@@ -3443,6 +3443,7 @@ name = "ah-semantic-index"
 version = "0.1.0"
 dependencies = [
  "fastembed",
+ "libloading 0.9.0",
  "ort",
  "rusqlite",
  "serde",
