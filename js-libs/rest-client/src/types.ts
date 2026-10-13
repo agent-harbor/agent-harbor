@@ -905,6 +905,10 @@ export interface Session {
   };
   /** Last 3 events for SSR pre-population (active sessions only) */
   recent_events?: (SessionEvent | Record<string, unknown>)[];
+  /** Explicit turn-end/question state; source identifies heuristic estimates. */
+  awaiting_input?: boolean | undefined;
+  awaiting_input_source?: string | undefined;
+  failure_reason?: string | undefined;
 }
 
 /**
@@ -1309,6 +1313,20 @@ export type AgentQuestionAnswer = { text: string } | { optionIds: string[] } | {
  * The `type` field is the discriminator, matching the Rust `SessionEvent` enum
  * which uses `#[serde(tag = "type", rename_all = "snake_case")]`.
  */
+/** An explicit native hook or labelled estimate of a turn boundary. */
+export interface SessionAwaitingInputEvent {
+  type: 'session_awaiting_input';
+  request: string;
+  timestamp: number;
+}
+
+export interface SessionResumedEvent {
+  type: 'session_resumed';
+  deliverer: 'human' | 'manager' | 'system';
+  participant_id?: string;
+  timestamp: number;
+}
+
 export type SessionEvent =
   | StatusEvent
   | LogEvent
@@ -1328,6 +1346,8 @@ export type SessionEvent =
   | LlmRequestEvent
   | ContextFilesEvent
   | SessionAgentQuestionEvent
+  | SessionAwaitingInputEvent
+  | SessionResumedEvent
   | LinkSpansEvent;
 
 /**

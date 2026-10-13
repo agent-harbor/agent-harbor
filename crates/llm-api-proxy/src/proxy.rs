@@ -913,7 +913,10 @@ pub struct ModelMapping {
     pub source_pattern: String,
     /// Target provider name
     pub provider: String,
-    /// Target model name to use
+    /// Target model this mapping declares. Empty (or absent on the wire) means
+    /// the requested model passes through unchanged. Routing reads only
+    /// `source_pattern` and `provider`; the proxy does not rewrite the model.
+    #[serde(default)]
     pub model: String,
 }
 
@@ -2782,18 +2785,19 @@ impl LlmApiProxy {
         let default_provider = &config.routing.default_provider;
 
         let models = if config.scenario.agent_type.as_deref() == Some("grok") {
-            vec![
-                "grok-build".to_string(),
-                "grok-composer-2.5-fast".to_string(),
-            ]
+            vec![ah_domain_types::model_defaults::provider_model("xai")]
         } else if let Some(provider) = config.providers.get(default_provider) {
             if !provider.models.is_empty() {
                 provider.models.clone()
             } else {
-                vec!["gpt-4o".to_string()]
+                vec![ah_domain_types::model_defaults::provider_model(
+                    default_provider,
+                )]
             }
         } else {
-            vec!["gpt-4o".to_string()]
+            vec![ah_domain_types::model_defaults::provider_model(
+                default_provider,
+            )]
         };
 
         let model_objects: Vec<serde_json::Value> =
@@ -3436,8 +3440,10 @@ mod tests {
         let data = response.payload["data"].as_array().expect("data array");
         let ids: Vec<_> = data.iter().filter_map(|model| model["id"].as_str()).collect();
 
-        assert!(ids.contains(&"grok-build"));
-        assert!(ids.contains(&"grok-composer-2.5-fast"));
+        assert_eq!(
+            ids,
+            vec![ah_domain_types::model_defaults::provider_model("xai")]
+        );
     }
 
     /// Test: 401 is classified as credential error.

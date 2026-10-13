@@ -42,7 +42,12 @@ fn exec_of(program: &Path, args: &[&str]) -> Result<(File, Exec), String> {
     let image = File::open(program).map_err(|e| e.to_string())?;
     let identity = FileIdentity::of_fd(image.as_raw_fd()).ok_or("fstat failed")?;
     let head = std::fs::read(program).map_err(|e| e.to_string())?;
-    let env = BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
+    // Resolve fixture tools from the development environment. Nix hosts need
+    // not provide sleep (or other coreutils) under /usr/bin or /bin.
+    let env = BTreeMap::from([(
+        "PATH".to_owned(),
+        std::env::var("PATH").map_err(|error| error.to_string())?,
+    )]);
     let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
     let exec = Exec::new(
         image.as_raw_fd(),

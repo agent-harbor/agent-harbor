@@ -153,7 +153,11 @@ of its order. The orders reuse the policy floor's `Monotonicity` machinery
 Details of the orders: `allow-network` is an override of `network` (`true` ≡
 `host`, `false` ≡ `none`); `allowlist` and `brokered` sit between `host` and
 `none` and are unordered against each other, so moving between them is
-widening. An unset limit is unlimited, the weakest value. `tmpfs-size = 0`
+widening. An unset limit is unlimited, the weakest value, for these
+comparisons; the reduction later resolves it to its
+[host-relative default](../Configuration.md#host-relative-resource-defaults),
+so a resolved spec always carries `pids-max`, `memory-max` and `tmpfs-size`.
+An unset `tmpfs-size` is likewise weaker than any non-zero size. `tmpfs-size = 0`
 disables `/tmp` isolation and is therefore the weakest size. For
 `limits.io-max`, every device the profile throttles must stay throttled with
 each limit no higher; devices may be added. Lists compare as sets. Under

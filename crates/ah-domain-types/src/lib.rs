@@ -29,6 +29,7 @@ pub mod extra_capability;
 pub mod fs_snapshots;
 pub mod login_surface;
 pub mod mcp;
+pub mod model_defaults;
 pub mod multi_os;
 pub mod remote_view;
 pub mod repository;

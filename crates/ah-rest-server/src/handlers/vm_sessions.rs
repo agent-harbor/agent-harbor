@@ -1634,6 +1634,7 @@ async fn record_vm_session_state(
                         .as_ref()
                         .and_then(|selection| selection.fallback_reason.clone()),
                     head_snapshot: None,
+                    activity: Default::default(),
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{session_id}"),
                         events: format!("/api/v1/sessions/{session_id}/events"),

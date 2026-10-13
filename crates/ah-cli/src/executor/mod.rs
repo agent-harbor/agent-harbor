@@ -28,6 +28,7 @@
 //! ```
 
 pub mod discovery;
+pub mod mint_token;
 pub mod provision;
 
 use crate::agent;
@@ -57,6 +58,14 @@ pub enum ExecutorCommands {
     List(discovery::ExecutorListArgs),
     /// Show one executor's capabilities and whether you may use it
     Show(discovery::ExecutorShowArgs),
+    /// Mint a single-use executor bootstrap token for a catalog server
+    ///
+    /// Wraps `POST /api/v1/executors/bootstrap-token` against a
+    /// `[servers.<name>]` entry and prints the token + fleet URL to feed into
+    /// `ah enroll install --bootstrap-token --fleet-url` (Executor-Enrollment.md
+    /// §2.3).
+    #[command(name = "mint-token")]
+    MintToken(mint_token::MintTokenArgs),
     /// Provision a remote machine with Agent Harbor
     Provision(provision::ProvisionArgs),
     /// Enroll this machine as an executor with an Agent Harbor server
@@ -70,10 +79,11 @@ impl ExecutorArgs {
     /// Dispatch to the appropriate executor subcommand.
     ///
     /// This is the production entry point called from `main.rs`.
-    pub async fn run(self, config: &crate::config::Config, json: bool) -> anyhow::Result<()> {
+    pub async fn run(self, config: &crate::config::ConfigResult, json: bool) -> anyhow::Result<()> {
         match self.command {
-            ExecutorCommands::List(args) => args.run(config, json).await,
-            ExecutorCommands::Show(args) => args.run(config, json).await,
+            ExecutorCommands::List(args) => args.run(&config.config, json).await,
+            ExecutorCommands::Show(args) => args.run(&config.config, json).await,
+            ExecutorCommands::MintToken(args) => args.run(config, json).await,
             ExecutorCommands::Provision(args) => args.run().await,
             ExecutorCommands::Enroll(args) => run_deprecated_enroll(*args).await,
         }

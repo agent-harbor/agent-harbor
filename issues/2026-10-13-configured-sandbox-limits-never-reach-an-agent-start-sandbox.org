@@ -1,0 +1,39 @@
+#+TITLE: Configured and REST-requested sandbox limits never reach an `ah agent start` sandbox
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-13
+  :observed_in: agent-harbor @ fa47516c0 (origin/agents), found while fixing the host-relative sandbox defaults
+  :area: `crates/ah-cli/src/sandbox.rs` (`create_sandbox_from_args_with_cgroup_root`), `crates/ah-core/src/agent_executor.rs` (`sandbox_config_to_cli_args`)
+  :END:
+
+* Observed
+
+  `ah agent start --sandbox` (and `ah claude` / `ah codex`, which launch through
+  it) builds its Linux sandbox in `create_sandbox_from_args_with_cgroup_root`,
+  which takes no `[sandbox]` configuration: every resource key gets its
+  host-relative default, and `[sandbox] tmpfs-size` / `[sandbox.limits]` from
+  any configuration layer are ignored. Only `ah sandbox run` applies them.
+
+  REST task creation resolves and stores a session's `sandbox.limits` and
+  `tmpfs-size`, but `AgentExecutor::sandbox_config_to_cli_args` deliberately
+  does not forward them ("runtime-only sandbox settings … are retained in REST
+  session metadata"), so the agent process it launches enforces the defaults,
+  not the values the session record reports.
+
+* Expected
+
+  [[file:../specs/Configuration.md::*Host-relative resource defaults][Configuration § Host-relative resource defaults]]:
+  "An explicit value always wins". [[file:../specs/Sandboxing/Sandbox-Spec.md::*Crossing process boundaries][Sandbox-Spec § Crossing process boundaries]]:
+  the parent passes the resolved spec and "the session record stores the spec
+  and its digest. Audit and `ah session show` report what a session actually
+  ran under."
+
+* Next step
+
+  Sandbox Profiles SBP-M3: `ah agent start` reduces through
+  `resolve_sandbox_spec` (with `SandboxRequest::host =
+  SandboxHostCapacity::detect()`), and `ah-core` passes the parent's resolved
+  spec with `--resolved-sandbox-spec`; the cgroup and `/tmp` size are then
+  lowered from `SandboxSpec::limits` / `filesystem.tmpfs_size`.

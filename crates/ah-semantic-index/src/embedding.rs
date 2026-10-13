@@ -40,6 +40,9 @@ impl FastEmbedProvider {
 
     /// Create a provider with a specific model.
     pub fn with_model(model: fastembed::EmbeddingModel) -> Result<Self> {
+        // On Windows ONNX Runtime is loaded at run time; load it explicitly so
+        // a missing or too-old onnxruntime.dll is an error, not ort's panic.
+        crate::onnx_runtime::ensure_loaded()?;
         let model = fastembed::TextEmbedding::try_new(
             fastembed::InitOptions::new(model).with_show_download_progress(true),
         )

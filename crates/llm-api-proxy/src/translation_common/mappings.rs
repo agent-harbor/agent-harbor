@@ -159,12 +159,11 @@ pub fn map_role(from: ApiFormat, to: ApiFormat, role: &str) -> String {
 ///
 /// # Returns
 /// A default model name for that format
-pub fn default_model_for_format(format: ApiFormat) -> &'static str {
-    match format {
-        ApiFormat::OpenAIChat => "gpt-4o",
-        ApiFormat::OpenAIResponses => "gpt-5.1-codex-max",
-        ApiFormat::Anthropic => "claude-sonnet-4-5-20250929",
-    }
+pub fn default_model_for_format(format: ApiFormat) -> String {
+    ah_domain_types::model_defaults::provider_model(match format {
+        ApiFormat::OpenAIChat | ApiFormat::OpenAIResponses => "openai",
+        ApiFormat::Anthropic => "anthropic",
+    })
 }
 
 /// Check if a stop reason indicates tool use

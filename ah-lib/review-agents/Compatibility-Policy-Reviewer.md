@@ -104,7 +104,7 @@ REPORTING RULES:
 [code_review.compatibility]
 enabled = true
 blocking = false
-model = "haiku"
+# Omit model to use the configured quality default (specs/Configuration.md).
 # Indicate whether product is shipped
 product_shipped = false
 

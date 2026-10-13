@@ -11,18 +11,8 @@ use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use super::proc_table::{Entry, descendants, parse_stat};
 use super::*;
-
-fn entry(pid: i32, parent: i32, state: char) -> Entry {
-    Entry {
-        pid,
-        parent,
-        process_group: pid,
-        state,
-        start_time: 100 + pid as u64,
-    }
-}
+use crate::walk::Refusal;
 
 /// A shell in a process group of its own, running `script`.
 fn shell(script: &str) -> Child {
@@ -53,13 +43,11 @@ fn quick() -> Escalation {
     Escalation {
         term_grace: Duration::from_millis(500),
         kill_grace: Duration::from_secs(10),
-        poll_interval: Duration::from_millis(20),
     }
 }
 
-fn never() -> bool {
-    false
-}
+/// No deferral to hurry the stop.
+const NEVER: Option<&DeferralWatch> = None;
 
 fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -70,7 +58,13 @@ fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
 }
 
 fn alive(pid: u32) -> bool {
-    proc_table::read_entry(pid as i32).is_some_and(|entry| !entry.exited())
+    walk::read_stat(pid as i32).is_some_and(|stat| !stat.zombie)
+}
+
+/// The state letter `/proc/<pid>/stat` shows (the main thread's).
+fn state(pid: i32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.split_whitespace().next()?.chars().next()
 }
 
 fn read_pid(path: &Path) -> u32 {
@@ -78,49 +72,6 @@ fn read_pid(path: &Path) -> u32 {
         std::fs::read_to_string(path).is_ok_and(|text| text.ends_with('\n'))
     });
     std::fs::read_to_string(path).expect("pid file").trim().parse().expect("a pid")
-}
-
-#[test]
-fn stat_fields_are_counted_from_the_last_parenthesis() {
-    let stat =
-        b"4242 (we ird) (name)) S 17 4240 4240 0 -1 4194304 1 2 3 4 5 6 7 8 20 0 3 0 987654 1 2";
-    assert_eq!(
-        parse_stat(4242, stat),
-        Some(Entry {
-            pid: 4242,
-            parent: 17,
-            process_group: 4240,
-            state: 'S',
-            start_time: 987_654,
-        })
-    );
-    assert_eq!(parse_stat(1, b"garbage"), None);
-    assert_eq!(parse_stat(1, b"1 (short) S 0 1"), None, "too few fields");
-}
-
-/// Grandchildren count, and so do the children of an exited process (they
-/// are not re-parented until it is reaped); nothing outside the subtree does,
-/// and parents come before their children.
-#[test]
-fn descendants_cover_the_whole_subtree_parents_first() {
-    let table = [
-        entry(14, 13, 'S'),
-        entry(12, 11, 'R'),
-        entry(10, 1, 'S'),
-        entry(11, 10, 'S'),
-        entry(13, 10, 'Z'),
-        entry(20, 1, 'S'),
-        entry(21, 20, 'S'),
-    ];
-    let found: Vec<i32> = descendants(10, &table).iter().map(|e| e.pid).collect();
-    let mut sorted = found.clone();
-    sorted.sort_unstable();
-    assert_eq!(sorted, vec![11, 12, 13, 14]);
-    let position = |pid| found.iter().position(|p| *p == pid).expect("listed");
-    assert!(
-        position(11) < position(12) && position(13) < position(14),
-        "{found:?}"
-    );
 }
 
 /// A leftover that ignores `SIGTERM` outlives the `SIGTERM` grace and is
@@ -131,7 +82,7 @@ fn a_leftover_that_ignores_sigterm_is_killed_after_the_grace() {
     let mut child = trapping_shell(dir.path(), "trap '' TERM");
     let group = child.id();
     let started = Instant::now();
-    let report = ProcessTree::of_this_process().stop(&in_group(group), &quick(), &never);
+    let report = ProcessTree::of_this_process().stop(&in_group(group), &quick(), NEVER);
     assert!(report.terminated.contains(&group), "{report:?}");
     assert!(
         report.killed.contains(&group),
@@ -164,15 +115,13 @@ fn a_stopped_leftover_is_continued_so_it_can_act_on_sigterm() {
     let group = child.id();
     // SAFETY: kill(2) on our own unreaped child.
     assert_eq!(unsafe { libc::kill(group as i32, libc::SIGSTOP) }, 0);
-    wait_until("the shell is stopped", || {
-        proc_table::read_entry(group as i32).is_some_and(|e| e.state == 'T')
-    });
+    wait_until("the shell is stopped", || state(group as i32) == Some('T'));
     let escalation = Escalation {
         term_grace: Duration::from_secs(15),
         ..quick()
     };
     let started = Instant::now();
-    let report = ProcessTree::of_this_process().stop(&in_group(group), &escalation, &never);
+    let report = ProcessTree::of_this_process().stop(&in_group(group), &escalation, NEVER);
     assert!(report.killed.is_empty(), "it needed SIGKILL: {report:?}");
     assert!(report.remaining.is_empty(), "{report:?}");
     assert!(marker.exists(), "its SIGTERM trap ran");
@@ -189,7 +138,7 @@ fn a_stopped_leftover_is_continued_so_it_can_act_on_sigterm() {
 /// stopped too. It stays a descendant because this process is a subreaper.
 #[test]
 fn a_process_started_during_the_grace_is_stopped_too() {
-    become_subreaper().expect("become a subreaper");
+    let _adoption = Subreaper::acquire().expect("become a subreaper");
     let dir = tempfile::tempdir().expect("temp dir");
     let late = dir.path().join("late-pid");
     let mut child = trapping_shell(
@@ -204,7 +153,7 @@ fn a_process_started_during_the_grace_is_stopped_too() {
         term_grace: Duration::from_secs(15),
         ..quick()
     };
-    let report = ProcessTree::of_this_process().stop(&in_group(group), &escalation, &never);
+    let report = ProcessTree::of_this_process().stop(&in_group(group), &escalation, NEVER);
     let late_pid = read_pid(&late);
     assert!(report.terminated.contains(&late_pid), "{report:?}");
     assert!(report.remaining.is_empty(), "{report:?}");
@@ -249,20 +198,19 @@ fn a_process_whose_main_thread_exited_is_still_a_living_leftover() {
             libc::_exit(4);
         }
     }
-    wait_until("the main thread has exited", || {
-        proc_table::read_entry(pid).is_some_and(|e| e.state == 'Z')
-    });
+    wait_until("the main thread has exited", || state(pid) == Some('Z'));
     let found = ProcessTree::of_this_process()
         .living_descendants()
         .into_iter()
         .find(|d| d.pid == pid);
     let found = found.expect("listed as a living descendant");
-    assert_ne!(found.task, pid, "found through its running thread");
+    let task = walk::living_task(pid).expect("a running thread");
+    assert_ne!(task, pid, "found through its running thread");
     assert!(
         found.mount_namespace().is_some(),
         "its namespace is read through that thread"
     );
-    let report = ProcessTree::of_this_process().stop(&|d| d.pid == pid, &quick(), &never);
+    let report = ProcessTree::of_this_process().stop(&|d| d.pid == pid, &quick(), NEVER);
     assert_eq!(report.terminated, vec![pid as u32], "{report:?}");
     assert!(report.remaining.is_empty(), "{report:?}");
     let mut status = 0;
@@ -283,17 +231,20 @@ fn a_signal_never_reaches_a_process_that_is_not_the_listed_one() {
         .into_iter()
         .find(|d| d.pid == pid)
         .expect("listed");
-    let successor = Descendant {
-        start_time: listed.start_time + 1,
-        ..listed.clone()
-    };
-    assert!(
-        !signal_pinned(&successor, libc::SIGKILL),
+    let me = std::process::id() as i32;
+    let mut guard = Guard::new(me, walk::start_time(me).expect("own start time")).expect("guard");
+    let successor = Entry::identified(pid, listed.start_time + 1);
+    assert_eq!(
+        guard.send(&successor, libc::SIGKILL),
+        Err(Refusal::Gone),
         "not the listed process"
     );
     std::thread::sleep(Duration::from_millis(100));
     assert!(alive(pid as u32), "the process was not signalled");
-    assert!(signal_pinned(&listed, libc::SIGKILL));
+    assert_eq!(
+        guard.send(&Entry::identified(pid, listed.start_time), libc::SIGKILL),
+        Ok(())
+    );
     let _ = child.wait();
 }
 
@@ -332,9 +283,7 @@ fn a_deferred_termination_signal_is_recorded_and_hurries_the_stop() {
         ..quick()
     };
     let started = Instant::now();
-    let report = ProcessTree::of_this_process().stop(&in_group(group), &escalation, &|| {
-        watch.requested().is_some()
-    });
+    let report = ProcessTree::of_this_process().stop(&in_group(group), &escalation, Some(&watch));
     assert!(report.hurried, "{report:?}");
     assert!(report.killed.contains(&group), "{report:?}");
     assert!(
@@ -495,7 +444,7 @@ fn only_processes_in_other_mount_namespaces_are_selected_even_when_non_dumpable(
     let report = tree.stop(
         &|d| (d.pid == host || d.pid == session) && in_view(d),
         &quick(),
-        &never,
+        NEVER,
     );
     assert_eq!(report.terminated, vec![session as u32], "{report:?}");
     assert!(report.remaining.is_empty(), "{report:?}");
@@ -513,7 +462,7 @@ fn only_processes_in_other_mount_namespaces_are_selected_even_when_non_dumpable(
 /// taken from it.
 #[test]
 fn adopted_orphans_are_reaped_and_own_children_are_not() {
-    become_subreaper().expect("become a subreaper");
+    let _adoption = Subreaper::acquire().expect("become a subreaper");
     let dir = tempfile::tempdir().expect("temp dir");
     let orphan_file = dir.path().join("orphan-pid");
     let mut own = shell(&format!(
@@ -535,4 +484,58 @@ fn adopted_orphans_are_reaped_and_own_children_are_not() {
         "the orphan is gone, not a zombie"
     );
     assert_eq!(reaper.stop(), 1);
+}
+
+/// An orphan that exits before a pass has seen it alive is reaped too: the
+/// selection is made on the zombie. The reaper used to select orphans only
+/// while they were alive, so this one stayed a zombie until the launcher
+/// exited.
+#[test]
+fn an_orphan_that_exits_before_a_pass_sees_it_is_reaped() {
+    let _adoption = Subreaper::acquire().expect("become a subreaper");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let orphan_file = dir.path().join("orphan-pid");
+    let mut own = shell(&format!(
+        "( sleep 0.05 & echo $! > {orphan}.tmp && mv {orphan}.tmp {orphan} ); sleep 30",
+        orphan = orphan_file.display()
+    ));
+    let group = own.id();
+    // The orphan lives 50 ms; a pass comes every 500 ms.
+    let reaper = OrphanReaper::start(in_group(group), Duration::from_millis(500)).expect("start");
+    reaper.own_child(group);
+    let orphan = read_pid(&orphan_file);
+    wait_until("the orphan is reaped", || reaper.reaped() == 1);
+    assert!(
+        !Path::new(&format!("/proc/{orphan}")).exists(),
+        "the orphan is gone, not a zombie"
+    );
+    let _ = own.kill();
+    let _ = own.wait();
+    assert_eq!(reaper.stop(), 1);
+}
+
+/// With a launcher's selection (a user namespace other than its own), a child
+/// the launcher started itself is never reaped — not even one forked by a
+/// thread that has since exited, which the kernel re-parents to the main
+/// thread like an orphan — so its owner's `wait` still finds it.
+#[test]
+fn a_child_started_by_this_process_is_never_reaped_even_unnamed() {
+    let _adoption = Subreaper::acquire().expect("become a subreaper");
+    let own = UserNamespace::of_this_process().expect("own user namespace");
+    let reaper =
+        OrphanReaper::start(outside_user_namespace(own), Duration::from_millis(20)).expect("start");
+    let mut named = shell("sleep 30");
+    reaper.own_child(named.id());
+    let mut unnamed = std::thread::spawn(|| Command::new("true").spawn().expect("spawn true"))
+        .join()
+        .expect("spawning thread");
+    let pid = unnamed.id() as i32;
+    wait_until("the unnamed child has exited", || state(pid) == Some('Z'));
+    // Many passes.
+    std::thread::sleep(Duration::from_millis(300));
+    let status = unnamed.wait().expect("the owner still reaps its own child");
+    assert!(status.success(), "{status:?}");
+    assert_eq!(reaper.stop(), 0);
+    let _ = named.kill();
+    let _ = named.wait();
 }

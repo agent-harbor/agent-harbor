@@ -125,6 +125,7 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         enrollment_service: None,
         sandbox_host_capacity: Arc::new(FixedSandboxHostCapacityProvider {
             capacity: SandboxHostCapacity {
+                available_cpus: Some(24),
                 physical_memory_bytes: Some(host_memory_bytes),
             },
         }),
@@ -394,7 +395,10 @@ async fn e2e_complete_rest_m6_explicit_sandbox_overrides_default() -> anyhow::Re
     assert_eq!(default_sandbox.allow_kvm, Some(true));
     let default_limits = default_sandbox.limits.as_ref().expect("default limits");
     assert_eq!(default_limits.memory_max.as_deref(), Some("8589934592"));
-    assert_eq!(default_limits.memory_high.as_deref(), Some("4294967296"));
+    assert_eq!(default_limits.memory_high, None);
+    assert_eq!(default_limits.cpu_max, None, "no default CPU quota");
+    assert_eq!(default_limits.pids_max, Some(24 * 256));
+    assert_eq!(default_sandbox.tmpfs_size.as_deref(), Some("4294967296"));
 
     let mut explicit_sandbox = stable_test_sandbox_config();
     explicit_sandbox.debug = Some(false);

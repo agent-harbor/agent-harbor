@@ -1572,6 +1572,7 @@ dependencies = [
  "ah-domain-types",
  "ah-sandbox",
  "config-core",
+ "libc",
  "schemars 0.8.22",
  "serde",
  "serde_json",
@@ -1870,6 +1871,7 @@ dependencies = [
  "libc",
  "once_cell",
  "postcard",
+ "quote",
  "regex",
  "rusqlite",
  "rustc-hash 2.1.2",
@@ -1880,6 +1882,7 @@ dependencies = [
  "sha2 0.10.9",
  "shell-words",
  "strum 0.26.3",
+ "syn 2.0.117",
  "tempfile",
  "tokio",
  "tracing",
@@ -3467,6 +3470,8 @@ name = "ah-semantic-index"
 version = "0.1.0"
 dependencies = [
  "fastembed",
+ "libloading 0.9.0",
+ "ort",
  "rusqlite",
  "serde",
  "serde_json",
@@ -3700,6 +3705,7 @@ dependencies = [
  "ah-mux-ah",
  "ah-mux-core",
  "ah-plugin-protocol",
+ "ah-proc-contain",
  "ah-recorder",
  "ah-repo",
  "ah-rest-api-contract",
@@ -6712,15 +6718,19 @@ dependencies = [
  "ah-config-types",
  "anyhow",
  "config 0.14.1",
+ "fs2",
  "jsonschema 0.17.1",
+ "libc",
  "proptest",
  "schemars 0.8.22",
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
  "toml 0.8.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -11687,6 +11697,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "libloading"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "754ca22de805bb5744484a5b151a9e1a8e837d5dc232c2d7d8c2e3492edc8b60"
+dependencies = [
+ "cfg-if",
+ "windows-link 0.2.1",
+]
+
+[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13786,6 +13806,7 @@ version = "2.0.0-rc.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7de3af33d24a745ffb8fab904b13478438d1cd52868e6f17735ef6e1f8bf133"
 dependencies = [
+ "libloading 0.9.0",
  "ndarray",
  "ort-sys",
  "smallvec",
@@ -16135,6 +16156,7 @@ name = "sandbox-core"
 version = "0.6.8"
 dependencies = [
  "ah-egress-broker",
+ "ah-proc-contain",
  "ah-sudo-broker",
  "anyhow",
  "ci-skip-tracker",

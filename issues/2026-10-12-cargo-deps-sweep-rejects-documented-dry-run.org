@@ -1,0 +1,20 @@
+#+TITLE: Cargo dependency sweep rejects the documented dry-run flag
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ 8b2235a8b plus session-review-followup working tree
+  :area: scripts/sweep-cargo-deps.sh, docs/contributors/Cargo-Target-Disk-Policy.md
+  :END:
+
+* Observed
+  The disk preflight and Cargo-Target-Disk-Policy.md recommend
+  =just sweep-cargo-deps --dry-run=. The script rejects =--dry-run= with exit 2.
+  Its default invocation is already report-only and succeeds without the flag.
+  Logs: /tmp/ah-review-disk-report.log and /tmp/ah-review-disk-report-2.log.
+
+* Expected
+  The documented diagnostic command should run without modifying artifacts.
+  Accepting the redundant flag or correcting both callers would resolve the
+  mismatch. No cache deletion was performed during this investigation.

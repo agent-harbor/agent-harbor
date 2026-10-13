@@ -17,10 +17,10 @@
 //! below it) — and when:
 //!
 //! - [`SessionLeftovers::adopt`], before the view starts: the launcher becomes
-//!   a child subreaper, so whatever the agent leaves behind is re-parented to
-//!   it rather than to `init`, and starts reaping those orphans as they exit,
-//!   leaving alone the one child `sandbox-core` waits for
-//!   ([`SessionLeftovers::session_started`]);
+//!   a child subreaper for as long as the leftovers are held, so whatever the
+//!   agent leaves behind is re-parented to it rather than to `init`, and
+//!   starts reaping those orphans as they exit, leaving alone the one child
+//!   `sandbox-core` waits for ([`SessionLeftovers::session_started`]);
 //! - [`SessionLeftovers::stop`], once the agent has exited: `SIGTERM` (with
 //!   `SIGCONT`), 5 s, `SIGKILL`, 5 s — cut short by a termination signal the
 //!   launcher receives meanwhile, which [`TerminationHold`] records instead of
@@ -29,7 +29,8 @@
 use std::time::Duration;
 
 use ah_proc_contain::linux::process_tree::{
-    self, DeferralWatch, Escalation, MountNamespace, OrphanReaper, ProcessTree, TerminationDeferral,
+    self, DeferralWatch, Escalation, MountNamespace, OrphanReaper, ProcessTree, Subreaper,
+    TerminationDeferral, UserNamespace,
 };
 
 /// The launcher's termination signals (`SIGHUP`, `SIGINT`, `SIGTERM`),
@@ -72,19 +73,24 @@ pub(super) struct SessionLeftovers {
     /// which case nothing can be told apart and nothing is stopped.
     own_namespace: Option<MountNamespace>,
     reaper: Option<OrphanReaper>,
+    /// Held until the leftovers are stopped: orphans re-parented meanwhile
+    /// are still found.
+    adoption: Option<Subreaper>,
 }
 
 impl SessionLeftovers {
     /// Adopt the orphans of the session about to start, and reap them as they
     /// exit. Must be called before the view is started.
     pub(super) fn adopt() -> Self {
-        if let Err(error) = process_tree::become_subreaper() {
-            tracing::warn!(
-                %error,
-                "cannot become a child subreaper: processes the agent leaves behind in its \
-                 branch view cannot be found and stopped"
-            );
-        }
+        let adoption = Subreaper::acquire()
+            .map_err(|error| {
+                tracing::warn!(
+                    %error,
+                    "cannot become a child subreaper: processes the agent leaves behind in its \
+                     branch view cannot be found and stopped"
+                );
+            })
+            .ok();
         let own_namespace = match MountNamespace::of_this_process() {
             Ok(namespace) => Some(namespace),
             Err(error) => {
@@ -96,19 +102,35 @@ impl SessionLeftovers {
                 None
             }
         };
-        let reaper = own_namespace.clone().and_then(|own| {
+        // Orphans are adopted only as a subreaper. They are selected once
+        // exited, when only their user namespace (the view's) still says
+        // where they ran.
+        let own_user_namespace = UserNamespace::of_this_process()
+            .map_err(|error| {
+                tracing::warn!(
+                    %error,
+                    "cannot read this process's user namespace: the orphans the agent leaves \
+                     behind are not reaped until the launcher exits"
+                );
+            })
+            .ok();
+        let reaper = adoption.as_ref().and(own_user_namespace).and_then(|own| {
             OrphanReaper::start(
-                process_tree::outside_mount_namespace(own),
+                process_tree::outside_user_namespace(own),
                 process_tree::REAP_INTERVAL,
             )
             .map_err(|error| {
-                tracing::warn!(%error, "cannot start reaping the orphans the agent leaves behind");
+                tracing::warn!(
+                    %error,
+                    "cannot start reaping the orphans the agent leaves behind"
+                );
             })
             .ok()
         });
         Self {
             own_namespace,
             reaper,
+            adoption,
         }
     }
 
@@ -128,6 +150,7 @@ impl SessionLeftovers {
         let Self {
             own_namespace,
             reaper,
+            adoption,
         } = self;
         let Some(own) = own_namespace else {
             return Vec::new();
@@ -136,10 +159,11 @@ impl SessionLeftovers {
             let report = ProcessTree::of_this_process().stop(
                 &process_tree::outside_mount_namespace(own),
                 &escalation(),
-                &|| watch.as_ref().is_some_and(|watch| watch.requested().is_some()),
+                watch.as_ref(),
             );
             // Dropped here, on the blocking thread: it joins the reaper's.
             drop(reaper);
+            drop(adoption);
             report
         })
         .await;
@@ -172,6 +196,5 @@ fn escalation() -> Escalation {
     Escalation {
         term_grace: Duration::from_secs(5),
         kill_grace: Duration::from_secs(5),
-        poll_interval: Duration::from_millis(50),
     }
 }

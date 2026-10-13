@@ -35,6 +35,7 @@ ci-skip-tracker = { workspace = true }
 # not a process-group walk). `sysinfo` supplies the parent links and start
 # times; `nix` supplies identity-checked signal delivery.
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = { workspace = true }
 nix = { workspace = true, features = ["process", "signal"] }
 sysinfo = { workspace = true }
 tracing = { workspace = true }

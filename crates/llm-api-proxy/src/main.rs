@@ -3478,15 +3478,24 @@ fn is_openai_chat_session_title_request(body: &serde_json::Value) -> bool {
     })
 }
 
-fn synthetic_openai_chat_text_response(content: &str, streaming: bool) -> ProxyResponse {
+fn synthetic_openai_chat_text_response(
+    content: &str,
+    streaming: bool,
+    requested_model: Option<&str>,
+) -> ProxyResponse {
+    let selected_model = requested_model
+        .filter(|model| !model.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("openai"));
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let created = chrono::Utc::now().timestamp();
 
     if streaming {
         let escaped = serde_json::to_string(content).unwrap_or_else(|_| "\"Session\"".to_string());
+        let model = serde_json::to_string(&selected_model).expect("string serialization");
         let sse_data = format!(
-            "data: {{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"gpt-4o-mini\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{escaped}}},\"finish_reason\":null}}]}}\n\n\
-data: {{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"gpt-4o-mini\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":0,\"completion_tokens\":1,\"total_tokens\":1}}}}\n\n\
+            "data: {{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{escaped}}},\"finish_reason\":null}}]}}\n\n\
+data: {{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":0,\"completion_tokens\":1,\"total_tokens\":1}}}}\n\n\
 data: [DONE]\n\n"
         );
         return ProxyResponse {
@@ -3507,7 +3516,7 @@ data: [DONE]\n\n"
             "id": id,
             "object": "chat.completion",
             "created": created,
-            "model": "gpt-4o-mini",
+            "model": selected_model,
             "choices": [{
                 "index": 0,
                 "message": {
@@ -4079,15 +4088,15 @@ fn antigravity_available_models_payload() -> serde_json::Value {
                 "MODEL_PLACEHOLDER_M36",
                 "Agent Harbor Test Checkpoint",
             ),
-            "gemini-2.5-flash-lite": antigravity_model(
+            (ah_domain_types::model_defaults::identifiers::GEMINI_2_5_FLASH_LITE): antigravity_model(
                 "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE",
                 "Gemini 2.5 Flash Lite",
             ),
-            "gemini-2.5-flash": antigravity_model(
+            (ah_domain_types::model_defaults::identifiers::GEMINI_2_5_FLASH): antigravity_model(
                 "MODEL_GOOGLE_GEMINI_2_5_FLASH",
                 "Gemini 2.5 Flash",
             ),
-            "gemini-2.5-pro": antigravity_model(
+            (ah_domain_types::model_defaults::identifiers::GEMINI_2_5_PRO): antigravity_model(
                 "MODEL_GOOGLE_GEMINI_2_5_PRO",
                 "Gemini 2.5 Pro",
             ),
@@ -4350,13 +4359,13 @@ async fn handle_cursor_get_me() -> Response {
 
 async fn handle_cursor_get_usable_models() -> Response {
     cursor_proto_response(llm_api_proxy::cursor_proto::encode_cursor_model_list(
-        "gpt-4o",
+        &ah_domain_types::model_defaults::provider_model("cursor"),
     ))
 }
 
 async fn handle_cursor_get_default_model() -> Response {
     cursor_proto_response(llm_api_proxy::cursor_proto::encode_cursor_default_model(
-        "gpt-4o",
+        &ah_domain_types::model_defaults::provider_model("cursor"),
     ))
 }
 
@@ -4528,7 +4537,7 @@ async fn drive_cursor_run_sse(
     let prompt = resolve_cursor_initial_prompt(&state, &request_id, Duration::from_secs(5)).await;
 
     let initial_payload = serde_json::json!({
-        "model": "gpt-4o",
+        "model": ah_domain_types::model_defaults::provider_model("openai"),
         "messages": [{
             "role": "user",
             "content": prompt,
@@ -4628,7 +4637,7 @@ async fn drive_cursor_run_sse(
             send_cursor_message(tx, dispatch.encode_completed_frame()).await?;
 
             let tool_result_payload = serde_json::json!({
-                "model": "gpt-4o",
+                "model": ah_domain_types::model_defaults::provider_model("openai"),
                 "messages": [{
                     "role": "tool",
                     "tool_call_id": bookkeeping.tool_call_id,
@@ -5916,6 +5925,7 @@ async fn handle_chat_completion(
         return proxy_response_to_axum_response(synthetic_openai_chat_text_response(
             "File creation task",
             streaming,
+            body.get("model").and_then(serde_json::Value::as_str),
         ));
     }
 
@@ -6258,7 +6268,7 @@ fn openai_responses_failed_event(error_message: String, model: Option<&str>) -> 
             "id": format!("resp_{}", uuid::Uuid::new_v4()),
             "object": "response",
             "created_at": chrono::Utc::now().timestamp(),
-            "model": model.filter(|value| !value.is_empty()).unwrap_or("gpt-4o"),
+            "model": model.filter(|value| !value.is_empty()).map(str::to_owned).unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("openai")),
             "status": "failed",
             "output": [],
             "error": {
@@ -6522,7 +6532,7 @@ async fn handle_openai_responses_websocket(
                     "model": payload
                         .get("model")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("gpt-4o"),
+                        .map(str::to_owned).unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("openai")),
                     "status": "in_progress"
                 }
             });
@@ -6784,7 +6794,7 @@ fn openai_responses_payload_to_ws_events(payload: &serde_json::Value) -> Vec<ser
             "model": payload
                 .get("model")
                 .and_then(|value| value.as_str())
-                .unwrap_or("gpt-4o"),
+                .map(str::to_owned).unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("openai")),
             "status": "in_progress"
         }
     });
@@ -6986,7 +6996,7 @@ async fn handle_openai_responses_stream(
         "response": {
             "id": response_id,
             "created_at": chrono::Utc::now().timestamp(),
-            "model": "gpt-4o",
+            "model": ah_domain_types::model_defaults::provider_model("openai"),
             "status": "in_progress"
         }
     });
@@ -8224,6 +8234,33 @@ mod tests {
         path
     }
 
+    #[test]
+    fn synthetic_completions_preserve_the_requested_model() {
+        let log =
+            std::env::temp_dir().join(format!("synthetic-model-{}.log", uuid::Uuid::new_v4()));
+        let response = synthetic_openai_chat_text_response("title", false, Some("account-model"));
+        std::fs::write(&log, response.payload.to_string()).unwrap();
+        assert_eq!(response.payload["model"], "account-model");
+        let response = synthetic_openai_chat_text_response("title", true, Some("account-model"));
+        for data in response
+            .sse_data
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+        {
+            if data == "[DONE]" {
+                continue;
+            }
+            let chunk: serde_json::Value = serde_json::from_str(data).unwrap();
+            assert_eq!(chunk["model"], "account-model");
+        }
+        let response = synthetic_openai_chat_text_response("title", false, None);
+        assert_eq!(
+            response.payload["model"],
+            ah_domain_types::model_defaults::provider_model("openai")
+        );
+    }
+
     /// Empty `llmResponse` entries separate dialect-native rounds, but are not
     /// turns in AMP's one-request-per-turn protocol. Keep this direct test
     /// beside the converter so the grouping invariant cannot be covered only
@@ -9409,7 +9446,7 @@ timeline:
     #[test]
     fn openai_chat_session_title_request_is_detected() {
         let body = serde_json::json!({
-            "model": "gpt-4o-mini",
+            "model": ah_domain_types::model_defaults::provider_model("openai"),
             "messages": [
                 {
                     "role": "system",

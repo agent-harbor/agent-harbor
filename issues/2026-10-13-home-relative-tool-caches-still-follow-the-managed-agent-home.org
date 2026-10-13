@@ -1,0 +1,45 @@
+#+TITLE: Tool caches that no environment variable names still follow the AH-managed agent home
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-13
+  :observed_in: fix/managed-home-keeps-developer-caches (the fix for the cold agent builds)
+  :area: agent launch environment / AH-managed agent homes
+  :END:
+
+* Observed
+
+  An agent launched into its AH-managed home now gets the developer's =XDG_CACHE_HOME=. It
+  also gets =CARGO_HOME=, =RUSTUP_HOME= and =GOPATH= when the launcher sets them
+  (specs/Credentials-Management.md § "Developer Caches In An AH-Managed Home"). Tools that
+  derive a cache from =HOME= with no XDG lookup and no variable set still resolve it under
+  =$AH_HOME/agents/<agent>/=:
+
+  - =~/.cargo= and =~/.rustup= when the launcher leaves =CARGO_HOME= / =RUSTUP_HOME= unset.
+    Cargo then re-downloads the registry into the managed home. A rustup proxy finds no
+    toolchain there and installs one, gigabytes per agent family.
+  - =~/.npm=, =~/.yarn=, =~/.bun=, =~/.pnpm-store=, =~/.gradle=, =~/.m2=.
+  - On macOS, =~/Library/Caches=, which no variable moves.
+
+  These writes leave the branch and are shared by every concurrent session of the agent
+  family, which is the defect the fix removed for =XDG_CACHE_HOME=. =ah gc agent-home-caches=
+  reports these directories but does not prevent them.
+
+* Why the fix stopped short
+
+  AH must not invent =CARGO_HOME= (or any tool-specific variable) when the launcher leaves it
+  unset. The repository dev shell treats an unset =CARGO_HOME= differently from =~/.cargo=
+  (it moves it under =XDG_CACHE_HOME=). A different =CARGO_HOME= changes the fingerprint of
+  every registry dependency, which forces the full rebuild the fix exists to avoid.
+
+* Expected
+
+  The managed home isolates the agent CLI's credentials, configuration and state, and nothing
+  else (specs/Credentials-Management.md). The complete answer inverts the projection. The
+  agent runs with the developer's real =HOME=, and only the agent's own directories are
+  redirected into the managed home. Several agents have variables for that: =CLAUDE_CONFIG_DIR=,
+  =CODEX_HOME=, the OpenCode/Goose XDG config/data/state roots and =GOOSE_PATH_ROOT=. Agents
+  without such a variable (Cursor and others) need a per-agent answer: a bind mount inside the
+  sandbox, or keep today's managed =HOME=. This changes every adapter's credential projection
+  and pruning, so it needs a design decision before implementation.

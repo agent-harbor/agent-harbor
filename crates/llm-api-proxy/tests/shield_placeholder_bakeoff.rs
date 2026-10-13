@@ -179,7 +179,8 @@ async fn placeholder_format_bakeoff() {
         );
         return;
     };
-    let model = std::env::var("AH_SHIELD_BAKEOFF_MODEL").unwrap_or_else(|_| "gpt-4o-mini".into());
+    let model = std::env::var("AH_SHIELD_BAKEOFF_MODEL")
+        .unwrap_or_else(|_| ah_domain_types::model_defaults::provider_model("openai"));
     let api_key = std::env::var("AH_SHIELD_BAKEOFF_API_KEY").ok();
     let trials: usize = std::env::var("AH_SHIELD_BAKEOFF_TRIALS")
         .ok()

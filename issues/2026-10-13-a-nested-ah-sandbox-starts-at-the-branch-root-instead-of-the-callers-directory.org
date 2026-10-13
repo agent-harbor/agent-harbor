@@ -1,0 +1,20 @@
+#+TITLE: A nested `ah sandbox` inside a branch starts at the branch root instead of the caller's directory
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-13
+  :observed_in: local build of agents at cb29929ac, `ah sandbox` run inside `ah branch exec`
+  :area: sandbox launch cwd when re-executing inside a branch view (crates/ah-cli/src/sandbox.rs, branch_context.rs)
+  :END:
+
+* Observed
+
+  Inside =ah branch exec qa-warm -- …= started from =~/ah/dev/agent-harbor=, a nested
+  =ah sandbox -- pwd= printed =/home/zahary/ah/dev= (the branch root), not the caller's
+  =/home/zahary/ah/dev/agent-harbor=.
+
+* Expected
+
+  FS-Snapshots path preservation / Local-Sandboxing-on-Linux §1: the sandboxed command runs where
+  it was launched; the branch root is the snapshot boundary, not the working directory.

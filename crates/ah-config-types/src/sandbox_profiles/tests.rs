@@ -1156,17 +1156,99 @@ fn test_third_party_grant_pins_profile_through_resolver() {
 }
 
 /// With no selection anywhere, every resolution uses the built-in `local`
-/// profile, with today's `[sandbox]` defaults.
+/// profile, with today's `[sandbox]` defaults; its resource keys come from the
+/// host-relative resolution (here an unknown host: the bounded fallbacks).
 #[test]
 fn no_selection_resolves_to_local_with_section_defaults() {
+    use crate::sandbox_defaults::{FALLBACK_MEMORY_MAX_BYTES, MIN_DEFAULT_PIDS_MAX};
     let spec = resolve(&SandboxRequest::default(), Vec::new()).expect("local");
     assert_eq!(spec.origin.profile.as_str(), DEFAULT_PROFILE);
     let section = SandboxConfig::default();
     assert_eq!(spec.process.debug, section.effective_debug());
     assert_eq!(spec.nesting.containers, section.effective_containers());
     assert_eq!(spec.network, NetworkPolicy::None);
-    assert_eq!(spec.limits.pids_max(), SandboxLimits::default().pids_max);
-    assert_eq!(spec.filesystem.tmpfs_size.bytes(), 256 << 20);
+    assert_eq!(spec.limits.pids_max(), Some(MIN_DEFAULT_PIDS_MAX));
+    assert_eq!(spec.limits.cpu_max(), None);
+    assert_eq!(
+        spec.limits.memory_max().map(|m| m.bytes()),
+        Some(FALLBACK_MEMORY_MAX_BYTES)
+    );
+    assert_eq!(
+        spec.filesystem.tmpfs_size.bytes(),
+        FALLBACK_MEMORY_MAX_BYTES / 2
+    );
+}
+
+/// The reduction resolves unset resource keys against the request's host
+/// through `sandbox_defaults` (`Configuration.md` § Host-relative resource
+/// defaults): on a 24-CPU, 128 GiB host the `local` spec has no CPU quota,
+/// 80% of memory, 256 PIDs per CPU and a `/tmp` of half the memory budget.
+/// Explicit `[sandbox]` values win, and the profile's revision does not depend
+/// on the host.
+#[test]
+fn test_unset_resource_keys_resolve_against_the_request_host() {
+    use crate::sandbox_defaults::SandboxHostCapacity;
+    const GIB: u64 = 1 << 30;
+    let host = |cpus, memory| SandboxRequest {
+        host: SandboxHostCapacity {
+            available_cpus: Some(cpus),
+            physical_memory_bytes: Some(memory),
+        },
+        ..SandboxRequest::default()
+    };
+
+    let big = resolve(&host(24, 128 * GIB), Vec::new()).expect("local");
+    assert_eq!(big.limits.cpu_max(), None, "no default CPU quota");
+    assert_eq!(big.limits.pids_max(), Some(24 * 256));
+    let memory_max = 128 * GIB * 8 / 10;
+    assert_eq!(big.limits.memory_max().map(|m| m.bytes()), Some(memory_max));
+    assert_eq!(big.limits.memory_high(), None);
+    assert_eq!(big.filesystem.tmpfs_size.bytes(), memory_max / 2);
+
+    let small = resolve(&host(2, 8 * GIB), Vec::new()).expect("local");
+    assert_eq!(small.limits.pids_max(), Some(1024));
+    assert_eq!(
+        small.limits.memory_max().map(|m| m.bytes()),
+        Some(8 * GIB * 8 / 10)
+    );
+    assert_eq!(
+        big.origin, small.origin,
+        "the profile revision is host-independent"
+    );
+    assert_ne!(
+        big.digest(),
+        small.digest(),
+        "the spec records what the host resolved"
+    );
+
+    let explicit = resolve(
+        &host(24, 128 * GIB),
+        vec![user(json!({ "sandbox": {
+            "tmpfs-size": "512m",
+            "limits": { "pids-max": 300, "memory-max": "4g", "cpu-max": "200000 100000" }
+        } }))],
+    )
+    .expect("explicit");
+    assert_eq!(explicit.limits.pids_max(), Some(300));
+    assert_eq!(
+        explicit.limits.memory_max().map(|m| m.bytes()),
+        Some(4 * GIB)
+    );
+    assert_eq!(
+        explicit.limits.cpu_max().map(|c| (c.quota_us(), c.period_us())),
+        Some((200_000, 100_000))
+    );
+    assert_eq!(explicit.filesystem.tmpfs_size.bytes(), 512 << 20);
+
+    // An explicit memory-max with no tmpfs-size sizes /tmp from it.
+    let derived = resolve(
+        &host(24, 128 * GIB),
+        vec![user(
+            json!({ "sandbox": { "limits": { "memory-max": "4g" } } }),
+        )],
+    )
+    .expect("derived");
+    assert_eq!(derived.filesystem.tmpfs_size.bytes(), 2 * GIB);
 }
 
 /// An unknown name lists the names that resolve in this scope.

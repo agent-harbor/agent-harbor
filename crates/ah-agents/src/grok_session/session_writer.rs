@@ -26,7 +26,8 @@ const CHAT_HISTORY_FILE: &str = "chat_history.jsonl";
 const DEFAULT_SYSTEM_PROMPT: &str = "You are Grok, a helpful AI assistant.";
 
 /// Default Grok model identifier when metadata does not specify one.
-const DEFAULT_MODEL_ID: &str = "grok-composer-2.5-fast";
+#[cfg(test)]
+const DEFAULT_MODEL_ID: &str = ah_domain_types::model_defaults::XAI;
 
 // ============================================================================
 // Data Structures for Grok chat_history.jsonl Format
@@ -266,7 +267,10 @@ impl GrokSessionWriter {
     }
 
     fn model_id(session_metadata: &SessionMetadata) -> String {
-        session_metadata.model.clone().unwrap_or_else(|| DEFAULT_MODEL_ID.to_string())
+        session_metadata
+            .model
+            .clone()
+            .unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("xai"))
     }
 
     fn events_to_values(

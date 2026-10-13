@@ -904,3 +904,6 @@ mod tests {
         assert_eq!(agent.unwrap().name(), "grok");
     }
 }
+
+mod native_model_policy;
+pub use native_model_policy::native_policy_model;

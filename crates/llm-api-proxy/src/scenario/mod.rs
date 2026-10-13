@@ -5300,7 +5300,7 @@ impl ScenarioSession {
                     "id": format!("msg_{}", Uuid::new_v4()),
                     "type": "message",
                     "role": "assistant",
-                    "model": "claude-3-5-sonnet-20241022",
+                    "model": ah_domain_types::model_defaults::ANTHROPIC,
                     "content": content,
                     "stop_reason": "end_turn",
                     "stop_sequence": null,
@@ -5323,7 +5323,7 @@ impl ScenarioSession {
                     "id": format!("chatcmpl-{}", Uuid::new_v4()),
                     "object": "chat.completion",
                     "created": chrono::Utc::now().timestamp(),
-                    "model": "gpt-4",
+                    "model": ah_domain_types::model_defaults::OPENAI,
                     "choices": [{
                         "index": 0,
                         "message": {
@@ -5352,7 +5352,7 @@ impl ScenarioSession {
                     "id": format!("resp-{}", Uuid::new_v4()),
                     "object": "response",
                     "created": chrono::Utc::now().timestamp(),
-                    "model": "gpt-4",
+                    "model": ah_domain_types::model_defaults::OPENAI,
                     "status": "completed",
                     "output": [{
                         "role": "assistant",
@@ -5404,7 +5404,7 @@ impl ScenarioSession {
                     "id": format!("msg_{}", Uuid::new_v4()),
                     "type": "message",
                     "role": "assistant",
-                    "model": "claude-3-5-sonnet-20241022",
+                    "model": ah_domain_types::model_defaults::ANTHROPIC,
                     "content": content,
                     "stop_reason": "end_turn",
                     "stop_sequence": null,
@@ -5427,7 +5427,7 @@ impl ScenarioSession {
                     "id": format!("chatcmpl-{}", Uuid::new_v4()),
                     "object": "chat.completion",
                     "created": chrono::Utc::now().timestamp(),
-                    "model": "gpt-4",
+                    "model": ah_domain_types::model_defaults::OPENAI,
                     "choices": [{
                         "index": 0,
                         "message": {
@@ -5456,7 +5456,7 @@ impl ScenarioSession {
                     "id": format!("resp-{}", Uuid::new_v4()),
                     "object": "response",
                     "created": chrono::Utc::now().timestamp(),
-                    "model": "gpt-4",
+                    "model": ah_domain_types::model_defaults::OPENAI,
                     "status": "completed",
                     "output": [{
                         "role": "assistant",
@@ -5913,7 +5913,7 @@ impl ScenarioSession {
             "id": format!("chatcmpl-{}", Uuid::new_v4()),
             "object": "chat.completion",
             "created": Utc::now().timestamp(),
-            "model": "gpt-4o-mini",
+            "model": ah_domain_types::model_defaults::OPENAI,
             "choices": choices,
             "usage": {
                 "prompt_tokens": input_tokens,
@@ -5977,7 +5977,7 @@ impl ScenarioSession {
             "id": format!("msg_{}", Uuid::new_v4()),
             "type": "message",
             "role": "assistant",
-            "model": "claude-3-5-sonnet-20241022",
+            "model": ah_domain_types::model_defaults::ANTHROPIC,
             "content": content,
             "stop_reason": stop_reason,
             "stop_sequence": null,
@@ -6033,7 +6033,7 @@ impl ScenarioSession {
             "id": format!("resp-{}", Uuid::new_v4()),
             "object": "response",
             "created": Utc::now().timestamp(),
-            "model": "gpt-4o-mini",
+            "model": ah_domain_types::model_defaults::OPENAI,
             "status": "completed",
             "output": output_items,
             "usage": {
@@ -6183,7 +6183,7 @@ impl ScenarioSession {
                         "id": format!("msg_{}", uuid::Uuid::new_v4()),
                         "type": "message",
                         "role": "assistant",
-                        "model": "claude-3-5-sonnet-20241022",
+                        "model": ah_domain_types::model_defaults::ANTHROPIC,
                         "content": [],
                         "stop_reason": null,
                         "stop_sequence": null,
@@ -6403,7 +6403,7 @@ impl ScenarioSession {
                     "id": completion_id,
                     "object": "chat.completion.chunk",
                     "created": created,
-                    "model": "gpt-4o",
+                    "model": ah_domain_types::model_defaults::OPENAI,
                     "choices": [choice]
                 });
                 sse_events.push(format!("data: {}\n\n", chunk));
@@ -6423,7 +6423,7 @@ impl ScenarioSession {
                         "id": completion_id,
                         "object": "chat.completion.chunk",
                         "created": created,
-                        "model": "gpt-4o",
+                        "model": ah_domain_types::model_defaults::OPENAI,
                         "choices": [choice]
                     });
                     sse_events.push(format!("data: {}\n\n", chunk));
@@ -6459,7 +6459,7 @@ impl ScenarioSession {
                         "id": completion_id,
                         "object": "chat.completion.chunk",
                         "created": created,
-                        "model": "gpt-4o",
+                        "model": ah_domain_types::model_defaults::OPENAI,
                         "choices": [choice]
                     });
                     sse_events.push(format!("data: {}\n\n", chunk));
@@ -6483,7 +6483,7 @@ impl ScenarioSession {
                             "id": completion_id,
                             "object": "chat.completion.chunk",
                             "created": created,
-                            "model": "gpt-4o",
+                            "model": ah_domain_types::model_defaults::OPENAI,
                             "choices": [choice]
                         });
                         sse_events.push(format!("data: {}\n\n", chunk));
@@ -6506,7 +6506,7 @@ impl ScenarioSession {
                             "id": completion_id,
                             "object": "chat.completion.chunk",
                             "created": created,
-                            "model": "gpt-4o",
+                            "model": ah_domain_types::model_defaults::OPENAI,
                             "choices": [choice],
                     "usage": {
                         "prompt_tokens": input_tokens,
@@ -6555,7 +6555,7 @@ impl ScenarioSession {
                         "id": &response_id,
                         "object": "response",
                         "created_at": created_at,
-                        "model": "gpt-4o",
+                        "model": ah_domain_types::model_defaults::OPENAI,
                         "status": "in_progress",
                         "output": []
                     }
@@ -6567,7 +6567,7 @@ impl ScenarioSession {
                         "id": &response_id,
                         "object": "response",
                         "created_at": created_at,
-                        "model": "gpt-4o",
+                        "model": ah_domain_types::model_defaults::OPENAI,
                         "status": "in_progress",
                         "output": []
                     }
@@ -6800,7 +6800,7 @@ impl ScenarioSession {
                     "id": &response_id,
                     "object": "response",
                     "created_at": created_at,
-                    "model": "gpt-4o",
+                    "model": ah_domain_types::model_defaults::OPENAI,
                     "status": "completed",
                     "output": completed_output_items,
                     "usage": {

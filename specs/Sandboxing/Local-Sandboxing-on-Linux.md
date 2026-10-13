@@ -229,9 +229,9 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 - Place sandbox processes in a **dedicated cgroup v2** subtree with limits:
   - `pids.max` to prevent fork bombs.
 
-  - `memory.max`/`memory.high` to contain runaway builds. When a REST task omits memory limits, resolve `memory.max` at task creation as 80% of the executor host's physical memory and `memory.high` as half of the resolved `memory.max`. If host capacity is unknown, use a conservative bounded fallback rather than leaving memory unlimited.
+  - `memory.max`/`memory.high` to contain runaway builds. Unset limits take the [host-relative resource defaults](../Configuration.md#host-relative-resource-defaults) on every launch path (`memory.max` = 80% of host memory, no `memory.high`; a bounded fallback when host capacity is unknown, never unlimited).
 
-  - `cpu.max` and optional IO throttling for fairness.
+  - Optional `cpu.max` and IO throttling. CPU fairness between sessions comes from the proportional `cpu.weight` of each sandbox's scope, which is work-conserving; there is no default `cpu.max` quota, so an agent's build can use every idle core, as the developer's would (§1, the developer illusion).
 
 - A local unprivileged launch obtains a fresh writable delegation from the
   user's systemd manager (`Delegate=yes`). AH fails closed before starting the
@@ -327,7 +327,7 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 7. **devpts & /dev**: Similarly, mount **devpts** in the child (`newinstance,gid=tty,mode=0620,ptmxmode=0666`); mount a minimal **/dev** (tmpfs) and populate required nodes (`null,zero,urandom,tty,ptmx,pts/*`).
 
-8. **tmpfs** (in child): mount tmpfs for `/tmp` and `/run` (per‑session private state). Use configured `--tmpfs-size` for `/tmp` capacity (default 256MB).
+8. **tmpfs** (in child): mount tmpfs for `/tmp` and `/run` (per‑session private state). Use configured `--tmpfs-size` for `/tmp` capacity (default: half of the resolved `memory.max`, see [host-relative resource defaults](../Configuration.md#host-relative-resource-defaults)).
 
 9. **Filesystem sealing** (executed within user namespace context):
    - Static mode: make the whole mount tree **read‑only** with one `mount_setattr(AT_RECURSIVE, MOUNT_ATTR_RDONLY)` on `/`, after overlays, hidden paths and IPC hiding are in place, then re‑enable exactly the writable areas of §5.4.1. Fails closed (no bind‑remount fallback).
@@ -337,7 +337,7 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 10. **Writable carve‑outs** (executed within user namespace context): bind‑mount project dirs and caches **read‑write**; create optional **overlayfs** upperdirs for paths that need in‑place writes (e.g., `/usr/local`, `~/.local/share`).
 
-11. **Cgroup v2** (prepared by the host supervisor before namespace creation): enter a fresh delegated user-systemd scope, move only the current AH supervisor out of the otherwise-empty unit root, create a distinct `sbx-<id>` child, set and read back `pids.max`, `memory.high/max`, `memory.swap.max`, and `cpu.max`, then attach the supervisor so every forked workload descendant inherits the boundary. Any setup or verification failure aborts the launch.
+11. **Cgroup v2** (prepared by the host supervisor before namespace creation): enter a fresh delegated user-systemd scope, move only the current AH supervisor out of the otherwise-empty unit root, create a distinct `sbx-<id>` child, set and read back `pids.max`, `memory.max`, `memory.swap.max`, and — when configured — `memory.high` and `cpu.max`, then attach the supervisor so every forked workload descendant inherits the boundary. Any setup or verification failure aborts the launch.
 
 12. **Drop privileges**: clear ambient caps; tighten bounding set; set securebits (keep caps off across exec); remain root‑in‑ns only if needed.
 
@@ -443,7 +443,8 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 - Enable the required controllers at the now-empty unit root and create one
   distinct direct `sbx-<uuid>/` child. Set and verify `pids.max`,
-  `memory.max`/`memory.high`, `memory.swap.max`, and `cpu.max` on this child.
+  `memory.max`, `memory.swap.max`, and — when configured — `memory.high` and
+  `cpu.max` on this child.
   Limits or counters from the outer systemd scope are not AH enforcement
   evidence.
 

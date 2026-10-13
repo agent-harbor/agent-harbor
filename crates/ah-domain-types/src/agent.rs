@@ -10,6 +10,21 @@ use std::path::PathBuf;
 
 use crate::experimental_features::ExperimentalFeature;
 
+/// A session title uses the first nonblank prompt line, with Markdown heading
+/// markers removed and a character (not byte) limit. Shared by launch and the
+/// first prompt of an empty ACP session.
+pub fn session_prompt_title(prompt: &str) -> Option<String> {
+    let line = prompt
+        .lines()
+        .map(|line| line.trim().trim_start_matches('#').trim())
+        .find(|line| !line.is_empty())?;
+    let mut title: String = line.chars().take(160).collect();
+    if line.chars().count() > 160 {
+        title.push('…');
+    }
+    Some(title)
+}
+
 /// Supported agent software types
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]

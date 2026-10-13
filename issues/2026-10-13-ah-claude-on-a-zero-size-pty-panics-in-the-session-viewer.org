@@ -1,0 +1,21 @@
+#+TITLE: `ah claude` on a 0×0 pty panics with an arithmetic overflow in the session viewer
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-13
+  :observed_in: local build of agents at cb29929ac (`ah 0.6.8-dev`)
+  :area: crates/ah-tui/src/view/session_viewer.rs (~line 548)
+  :END:
+
+* Observed
+
+  Launching =ah claude= under a pty whose window size is 0×0 (as some harnesses and
+  =script=-style wrappers create) panics:
+  =attempt to subtract with overflow= at =crates/ah-tui/src/view/session_viewer.rs:548=.
+
+* Expected
+
+  A zero or tiny terminal size is a valid state (a detached or not-yet-sized pty): layout
+  arithmetic must saturate and the viewer must render nothing (or wait for SIGWINCH) rather than
+  panic and take the launch down.

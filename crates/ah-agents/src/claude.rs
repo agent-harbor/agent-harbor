@@ -1830,6 +1830,12 @@ impl CredentialAcquirer for ClaudeAgent {
 fn snapshot_hook_settings(snapshot_cmd: &str) -> serde_json::Value {
     serde_json::json!({
         "hooks": {
+            "Stop": [{ "hooks": [{ "type": "command",
+                "command": format!("{} --activity awaiting-input || true", snapshot_cmd),
+                "timeout": 10 }] }],
+            "UserPromptSubmit": [{ "hooks": [{ "type": "command",
+                "command": format!("{} --activity resumed || true", snapshot_cmd),
+                "timeout": 10 }] }],
             "PostToolUse": [
                 {
                     "matcher": "^(Bash|Write|Edit|NotebookEdit|MultiEdit)$",
@@ -1853,6 +1859,28 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn claude_hooks_signal_stop_and_prompt_resume() {
+        let log_path = std::env::temp_dir().join(format!(
+            "claude_hooks_signal_stop_and_prompt_resume-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &log_path,
+            "Running claude_hooks_signal_stop_and_prompt_resume\n",
+        )
+        .unwrap();
+        let settings = snapshot_hook_settings("ah agent fs snapshot");
+        assert_eq!(
+            settings["hooks"]["Stop"][0]["hooks"][0]["command"],
+            "ah agent fs snapshot --activity awaiting-input || true"
+        );
+        assert_eq!(
+            settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
+            "ah agent fs snapshot --activity resumed || true"
+        );
+    }
 
     #[cfg(unix)]
     fn mode_bits(path: &Path) -> u32 {

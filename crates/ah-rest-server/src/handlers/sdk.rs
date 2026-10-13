@@ -1179,6 +1179,7 @@ pub(crate) async fn create_sub_session(
         starting_point_selection: None,
         starting_point_fallback_reason: None,
         head_snapshot: None,
+        activity: Default::default(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
             events: format!("/api/v1/sessions/{session_id}/events"),
@@ -1190,7 +1191,11 @@ pub(crate) async fn create_sub_session(
         id: 0,
         session_id: session_id.clone(),
         prompt: prompt.clone(),
-        repo_url: session.vcs.repo_url.clone(),
+        repo_url: session
+            .vcs
+            .repo_url
+            .as_deref()
+            .and_then(ah_rest_api_contract::redact_remote_url),
         branch: session.vcs.branch.clone(),
         commit: session.vcs.commit.clone(),
         delivery: None,
@@ -2698,6 +2703,7 @@ async fn record_ask_session(
         starting_point_selection: None,
         starting_point_fallback_reason: None,
         head_snapshot: None,
+        activity: Default::default(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
             events: format!("/api/v1/sessions/{session_id}/events"),
@@ -2709,7 +2715,11 @@ async fn record_ask_session(
         id: 0,
         session_id: session_id.clone(),
         prompt: request.prompt.clone(),
-        repo_url: session.vcs.repo_url.clone(),
+        repo_url: session
+            .vcs
+            .repo_url
+            .as_deref()
+            .and_then(ah_rest_api_contract::redact_remote_url),
         branch: session.vcs.branch.clone(),
         commit: session.vcs.commit.clone(),
         delivery: None,
@@ -2914,10 +2924,10 @@ fn default_agent() -> AgentChoice {
             software: AgentSoftware::Claude,
             version: "latest".to_string(),
         },
-        model: "sonnet".to_string(),
+        model: ah_domain_types::model_defaults::provider_model("claude"),
         count: 1,
         settings: HashMap::new(),
-        display_name: Some("Claude Sonnet".to_string()),
+        display_name: Some("Claude (quality default)".to_string()),
         acp_stdio_launch_command: None,
         tier: None,
     }

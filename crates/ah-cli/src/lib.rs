@@ -415,6 +415,7 @@ pub enum Commands {
     /// Manage the connected-servers catalog (`[servers.<name>]`, Remote-Mode M3).
     Servers(server_catalog::ServersArgs),
     /// Executor management commands
+    #[command(alias = "executors")]
     Executor(executor::ExecutorArgs),
     /// Manage the per-host enrollment-daemon's enrollment registry (M9).
     Enroll(enroll::EnrollArgs),

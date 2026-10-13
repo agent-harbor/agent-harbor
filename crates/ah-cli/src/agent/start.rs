@@ -2267,6 +2267,10 @@ const SANDBOX_RUNTIME_PARENT_ENV_VARS: &[&str] = &[
 #[cfg(target_os = "linux")]
 fn sandbox_parent_env_is_allowed(key: &str) -> bool {
     SANDBOX_RUNTIME_PARENT_ENV_VARS.contains(&key)
+        // The developer's tool-cache locations (`CARGO_HOME`, `RUSTUP_HOME`,
+        // `GOPATH`, `XDG_CACHE_HOME`): see
+        // specs/Credentials-Management.md § "Developer Caches In An AH-Managed Home".
+        || crate::agent::managed_home_env::is_tool_cache_env_var(key)
         || key.starts_with("LC_")
         || key.starts_with("AH_CMDTRACE_")
         || key.starts_with("AH_H5_FS_INTERPOSE_")
@@ -5807,7 +5811,16 @@ impl AgentStartArgs {
         #[cfg(target_os = "linux")]
         let inherited_session_fork_socket = crate::session_fork::endpoint_from_env();
 
+        // The outer recorder already owns the daemon's sequence counter.
+        // Give the Harbor ACP wrapper its supplied direct route so metadata
+        // joins that recording without a second sequenced producer. The wrapper
+        // strips this capability before spawning the vendor process.
+        if agent_software == AgentSoftware::Acp && socket_from_recorder_env {
+            std::env::set_var("AH_TASK_MANAGER_DIRECT_SOCKET", "1");
+        }
+
         scrub_internal_env_vars();
+        self.export_developer_cache_env();
 
         // If ACP with socket forwarding, use the special path
         if is_acp_with_socket {
@@ -7589,34 +7602,36 @@ impl AgentStartArgs {
         }
     }
 
+    /// Routing patterns for the proxy session: which requests go to the
+    /// session's provider. The proxy matches a pattern as a case-insensitive
+    /// substring of the requested model, so a pattern cannot tell a family
+    /// alias from a pinned ID that contains it (`sonnet` is inside
+    /// `claude-sonnet-4-5-20250929`). The mappings therefore name no target
+    /// model and every request keeps the model it asked for: an explicit model
+    /// outranks the quality-first policy, and the policy is applied when the
+    /// agent is launched, not by the proxy (specs/Configuration.md §
+    /// Quality-first model defaults).
     fn proxy_model_mappings(provider_kind: ProxyProviderKind) -> Vec<serde_json::Value> {
-        let provider_name = provider_kind.name();
-        match provider_kind {
-            ProxyProviderKind::OpenAi => vec![
-                json!({"source_pattern": "gpt-4", "provider": provider_name, "model": "gpt-4o"}),
-                json!({"source_pattern": "gpt-5", "provider": provider_name, "model": "gpt-5.5"}),
-                json!({"source_pattern": "qwen", "provider": provider_name, "model": "gpt-4o"}),
+        use ah_domain_types::model_defaults::identifiers;
+        let provider = provider_kind.name();
+        let patterns: &[&str] = match provider_kind {
+            ProxyProviderKind::OpenAi => &["gpt", "qwen"],
+            ProxyProviderKind::Anthropic => &[
+                "claude",
+                identifiers::FABLE,
+                identifiers::OPUS,
+                identifiers::SONNET,
+                identifiers::HAIKU,
             ],
-            ProxyProviderKind::Anthropic => vec![
-                json!({"source_pattern": "claude", "provider": provider_name, "model": "claude-opus-4-6"}),
-                json!({"source_pattern": "haiku", "provider": provider_name, "model": "claude-haiku-4-5-20251001"}),
-                json!({"source_pattern": "opus", "provider": provider_name, "model": "claude-opus-4-6"}),
-                json!({"source_pattern": "sonnet", "provider": provider_name, "model": "claude-sonnet-4-5-20250929"}),
-            ],
-            ProxyProviderKind::Google => vec![
-                json!({"source_pattern": "gemini", "provider": provider_name, "model": "gemini-2.5-pro"}),
-            ],
-            ProxyProviderKind::GitHub => vec![
-                json!({"source_pattern": "copilot", "provider": provider_name, "model": "claude-sonnet-4-5-20250929"}),
-            ],
-            ProxyProviderKind::Cursor => vec![
-                json!({"source_pattern": "cursor", "provider": provider_name, "model": "gpt-4o"}),
-                json!({"source_pattern": "gpt", "provider": provider_name, "model": "gpt-4o"}),
-            ],
-            ProxyProviderKind::OpenRouter => vec![
-                json!({"source_pattern": "gpt-4", "provider": provider_name, "model": "openai/gpt-4o"}),
-            ],
-        }
+            ProxyProviderKind::Google => &["gemini"],
+            ProxyProviderKind::GitHub => &["copilot"],
+            ProxyProviderKind::Cursor => &["cursor", "gpt"],
+            ProxyProviderKind::OpenRouter => &["gpt"],
+        };
+        patterns
+            .iter()
+            .map(|pattern| json!({ "source_pattern": pattern, "provider": provider }))
+            .collect()
     }
 
     fn proxy_headers_for_credential(
@@ -8906,9 +8921,7 @@ impl AgentStartArgs {
             config = config.task_manager_socket(socket_path.clone());
         }
 
-        // Set model only when the user supplied a generic or agent-specific
-        // model flag. Otherwise preserve the third-party agent's own default
-        // and any model configured in that agent's native config files.
+        // Explicit AH choices win, followed by native configuration, then policy.
         let model = match agent_software {
             AgentSoftware::Codex => {
                 // codex-model takes precedence over model.
@@ -8937,7 +8950,10 @@ impl AgentStartArgs {
             _ => self.model.clone(),
         };
 
-        if let Some(model) = model {
+        if let Some(model) = model
+            .filter(|model| !model.trim().is_empty() && model != "default")
+            .or_else(|| ah_agents::native_policy_model(agent_software, &config))
+        {
             config = config.model(model);
         }
 
@@ -10440,6 +10456,19 @@ impl AgentStartArgs {
         report
     }
 
+    /// Give an agent launched into its AH-managed home the launcher's cache
+    /// locations, through this process's environment, which every adapter and
+    /// every execution path (raw exec, spawn, the sandbox allowlist) inherits.
+    /// The values are this process's own effective locations, so Agent
+    /// Harbor's own behaviour is unchanged.
+    ///
+    /// @spec specs/Credentials-Management.md#developer-caches-in-an-ah-managed-home
+    fn export_developer_cache_env(&self) {
+        if self.home_isolation.enabled() {
+            crate::agent::managed_home_env::export_developer_cache_env();
+        }
+    }
+
     /// Build the home directory path for the agent
     fn build_home_dir(&self, agent_software: AgentSoftware) -> anyhow::Result<PathBuf> {
         Ok(Self::managed_agent_home_path(
@@ -10543,7 +10572,7 @@ impl AgentStartArgs {
 
         // Create ACP session configuration
         let session_config = AcpSessionConfig {
-            agent_command: acp_command,
+            agent_command: acp_command.clone(),
             workspace_dir: Some(config.working_dir.clone()),
             session_socket_dir: ah_agents::default_session_socket_dir(),
             sandbox_config,
@@ -10568,7 +10597,33 @@ impl AgentStartArgs {
         // launch has deliberately disabled the reverse prompt subscriber, so
         // make its first completed turn terminal; interactive launches retain
         // the process for durable follow-up delivery.
-        session.set_terminate_after_turn(self.non_interactive);
+        session.set_terminate_after_turn(self.non_interactive && config.prompt.is_some());
+        session.set_initial_model_is_policy(
+            [
+                &self.model,
+                &self.claude_model,
+                &self.codex_model,
+                &self.gemini_model,
+                &self.grok_model,
+                &self.copilot_model,
+            ]
+            .iter()
+            .all(|model| {
+                model
+                    .as_deref()
+                    .is_none_or(|value| value.trim().is_empty() || value == "default")
+            }),
+        );
+        session.set_initial_model(
+            config
+                .model
+                .clone()
+                .filter(|model| !model.trim().is_empty() && model != "default")
+                .or_else(|| {
+                    ah_domain_types::model_defaults::acp_agent(&acp_command)
+                        .and_then(|agent| ah_agents::native_policy_model(agent, &config))
+                }),
+        );
 
         // Drive the session's terminal/fs routing via the single `CommandRedirect`
         // DECISION rather than only the ambient env. The parent (`ah ssh` /
@@ -10951,11 +11006,9 @@ impl AgentStartArgs {
                     }
                 }
                 res = session.run_until_ended() => {
-                    // `run_until_ended` observes process termination, not an
-                    // ACP turn boundary. A live process remains pending here
-                    // and continues to accept prompts through the other select
-                    // branch. Once this future resolves, keeping the socket
-                    // registered would advertise a dead consumer.
+                    // Successful turns remain repromptable. Process termination
+                    // or a failed turn ends this consumer so the owner publishes
+                    // its terminal report and monitor notification.
                     break res.context("ACP session failed");
                 }
             }
@@ -16008,6 +16061,57 @@ mod tests {
         );
     }
 
+    /// The proxy routes a request by the longest `source_pattern` contained in
+    /// its model (llm-api-proxy routing). Every requested model — a pinned
+    /// dated ID, an older generation, or a family alias — must reach its
+    /// provider unchanged: a mapping that names a target model would replace an
+    /// explicit choice, which specs/Configuration.md § Quality-first model
+    /// defaults ranks above the policy.
+    #[test]
+    fn proxy_model_mappings_pass_an_explicit_model_through() {
+        for (provider_kind, requested_models) in [
+            (
+                ProxyProviderKind::Anthropic,
+                &[
+                    "claude-sonnet-4-5-20250929",
+                    "claude-3-opus-20240229",
+                    "claude-3-5-sonnet-20241022",
+                    "claude-haiku-4-5-20251001",
+                    "sonnet",
+                    "opus",
+                    "fable",
+                ][..],
+            ),
+            (
+                ProxyProviderKind::OpenAi,
+                &["gpt-5.1-codex", "gpt-4o", "qwen3-coder"][..],
+            ),
+            (ProxyProviderKind::Google, &["gemini-2.5-flash"][..]),
+        ] {
+            let mappings = AgentStartArgs::proxy_model_mappings(provider_kind);
+            for requested in requested_models {
+                let mapping = mappings
+                    .iter()
+                    .filter(|mapping| {
+                        requested.contains(mapping["source_pattern"].as_str().unwrap())
+                    })
+                    .max_by_key(|mapping| mapping["source_pattern"].as_str().unwrap().len())
+                    .unwrap_or_else(|| panic!("{requested} is not routed: {mappings:?}"));
+                assert_eq!(
+                    mapping["provider"].as_str(),
+                    Some(provider_kind.name()),
+                    "{requested}: {mapping}"
+                );
+                let served = mapping
+                    .get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|model| !model.is_empty())
+                    .unwrap_or(requested);
+                assert_eq!(served, *requested, "{requested}: {mapping}");
+            }
+        }
+    }
+
     #[test]
     fn proxy_credential_info_extracts_claude_oauth_and_api_key_headers() {
         let oauth_credentials = serde_json::json!({
@@ -16609,10 +16713,189 @@ mod tests {
         );
     }
 
-    /// Verifies AH preserves native third-party agent model defaults unless the
-    /// user explicitly provides `--model` or an agent-specific model flag.
+    /// An agent launched into its AH-managed home gets the launcher's cache
+    /// locations (`specs/Credentials-Management.md` § "Developer Caches In An
+    /// AH-Managed Home"): the launcher exports them into its own environment,
+    /// and each adapter's command inherits them — including OpenCode's and
+    /// Goose's, whose adapters used to point `XDG_CACHE_HOME` into the managed
+    /// home.
+    ///
+    /// The environment asserted is the *effective* one: the command's own
+    /// setting, else what it inherits from this process. Before the fix Claude's
+    /// was unset, so the repository dev shell built into
+    /// `$AH_HOME/agents/claude/.cache`.
     #[tokio::test]
-    async fn agent_start_does_not_invent_default_models() {
+    #[serial_test::serial(env)]
+    async fn isolated_agent_command_keeps_the_launchers_cache_dirs() {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let developer_home = tempfile::tempdir().expect("temp developer HOME");
+        let ah_home = tempfile::tempdir().expect("temp AH_HOME");
+        let work = tempfile::tempdir().expect("temp cwd");
+        let cargo_home = developer_home.path().join(".cache/ah/cargo-home");
+        let _home = EnvVarGuard::set_path("HOME", developer_home.path());
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", developer_home.path());
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _xdg_cache_home = EnvVarGuard::remove("XDG_CACHE_HOME");
+        let _cargo_home = EnvVarGuard::set_path("CARGO_HOME", &cargo_home);
+        let _rustup_home = EnvVarGuard::remove("RUSTUP_HOME");
+        let _api_key = EnvVarGuard::set("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key");
+
+        for (agent_software, agent) in [
+            (
+                AgentSoftware::Claude,
+                Box::new(ah_agents::claude()) as Box<dyn AgentExecutor>,
+            ),
+            (AgentSoftware::Opencode, Box::new(ah_agents::opencode())),
+            (AgentSoftware::Goose, Box::new(ah_agents::goose())),
+        ] {
+            let wrapper = Wrapper::parse_from([
+                "cmd",
+                "--agent",
+                agent_software.cli_arg(),
+                "--home-isolation",
+                "isolated",
+                "--working-copy",
+                "in-place",
+                "--cwd",
+                work.path().to_str().expect("utf-8 cwd"),
+                "--prompt",
+                "hello",
+                "--non-interactive",
+            ]);
+            // What `run()` does before any launch path prepares the agent.
+            wrapper.args.export_developer_cache_env();
+            let config = wrapper
+                .args
+                .build_agent_config(agent_software, &ResolvedCredentials::EnvironmentFallback)
+                .await
+                .expect("isolated config builds");
+            let managed_home =
+                AgentStartArgs::managed_agent_home_path(ah_home.path(), agent_software);
+            assert_eq!(
+                config.home_dir, managed_home,
+                "precondition: an isolated launch"
+            );
+
+            let cmd = agent.prepare_launch(config).await.expect("isolated launch prepares");
+            let effective = |key: &str| -> Option<String> {
+                match cmd.as_std().get_envs().find(|(name, _)| *name == key) {
+                    Some((_, value)) => value.map(|value| value.to_string_lossy().into_owned()),
+                    None => std::env::var(key).ok(),
+                }
+            };
+
+            assert_eq!(
+                effective("HOME").map(PathBuf::from),
+                Some(managed_home.clone()),
+                "{agent_software:?}: precondition: the agent's HOME is its managed home"
+            );
+            assert_eq!(
+                effective("XDG_CACHE_HOME").map(PathBuf::from),
+                Some(developer_home.path().join(".cache")),
+                "{agent_software:?}: the agent's cache is the launcher's $HOME/.cache, not \
+                 {}",
+                managed_home.join(".cache").display()
+            );
+            assert_eq!(
+                effective("CARGO_HOME").map(PathBuf::from),
+                Some(cargo_home.clone()),
+                "{agent_software:?}: the launcher's explicit CARGO_HOME reaches the agent"
+            );
+            assert_eq!(
+                effective("RUSTUP_HOME"),
+                None,
+                "{agent_software:?}: a location the launcher left unset is not invented"
+            );
+        }
+    }
+
+    /// The Linux sandbox builds its agent's environment from an allowlist; the
+    /// developer's tool-cache locations are on it, so a sandboxed agent in a
+    /// managed home keeps them as an unsandboxed one does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_environment_keeps_the_developers_tool_cache_locations() {
+        let parent = [
+            ("XDG_CACHE_HOME", "/home/dev/.cache"),
+            ("CARGO_HOME", "/home/dev/.cache/ah/cargo-home"),
+            ("RUSTUP_HOME", "/home/dev/.rustup"),
+            ("GOPATH", "/home/dev/go"),
+            ("CARGO_TARGET_DIR", "/home/dev/.cache/ah/cargo-target/0123"),
+        ]
+        .map(|(key, value)| (key.to_string(), value.to_string()));
+        let environment: HashMap<String, String> =
+            build_sandbox_process_environment(parent, std::iter::empty())
+                .into_iter()
+                .collect();
+        for key in ["XDG_CACHE_HOME", "CARGO_HOME", "RUSTUP_HOME", "GOPATH"] {
+            assert!(
+                environment.contains_key(key),
+                "{key} must reach the sandboxed agent"
+            );
+        }
+        assert!(
+            !environment.contains_key("CARGO_TARGET_DIR"),
+            "a path-keyed location is derived again inside, not carried"
+        );
+    }
+
+    /// Exercise launch resolution, not just the native-policy helper.
+    #[tokio::test]
+    #[serial_test::serial(custom_llm_api_env)]
+    async fn native_codex_configuration_wins_unless_ah_model_is_explicit() {
+        let _log = create_test_log("native-codex-launch-precedence");
+        use super::super::account_resolution::ResolvedCredentials;
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _codex_home = EnvVarGuard::set_path("CODEX_HOME", home.path());
+        std::fs::write(
+            home.path().join("config.toml"),
+            "model_provider = 'ollama'\nmodel = 'user-selected'\n",
+        )
+        .unwrap();
+        for explicit in [false, true] {
+            let mut args = vec!["cmd", "--agent", "codex", "--non-interactive"];
+            if explicit {
+                args.extend(["--model", "explicit-choice"]);
+            }
+            let config = Wrapper::parse_from(args)
+                .args
+                .build_agent_config(
+                    AgentSoftware::Codex,
+                    &ResolvedCredentials::EnvironmentFallback,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                config.model.as_deref(),
+                explicit.then_some("explicit-choice")
+            );
+        }
+    }
+
+    /// Every native launch without an explicit model uses the shared policy.
+    #[tokio::test]
+    #[serial_test::serial(custom_llm_api_env)]
+    async fn agent_start_uses_shared_quality_model_defaults() {
+        let _log = create_test_log("agent-start-quality-model-defaults");
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set_path("HOME", home.path());
+        let _codex_home = EnvVarGuard::set_path("CODEX_HOME", home.path());
+        let _codex_model = EnvVarGuard::remove("CODEX_MODEL");
+        let _claude_model = EnvVarGuard::remove("ANTHROPIC_MODEL");
+        let _gemini_model = EnvVarGuard::remove("GEMINI_MODEL");
+        let _copilot_model = EnvVarGuard::remove("COPILOT_MODEL");
         use super::super::account_resolution::ResolvedCredentials;
 
         #[derive(Parser)]
@@ -16643,10 +16926,81 @@ mod tests {
                 .expect("config builds");
 
             assert!(
-                config.model.is_none(),
-                "AH must not synthesize a default model for {agent_arg}"
+                config.model == ah_domain_types::model_defaults::agent_model(software),
+                "AH must select the shared default model for {agent_arg}"
             );
         }
+    }
+
+    /// Real native configuration must take precedence over the shared policy.
+    #[test]
+    #[serial_test::serial(custom_llm_api_env)]
+    fn native_model_policy_preserves_configured_provider_and_model() {
+        let _log = create_test_log("native-model-precedence");
+        let home = tempfile::tempdir().unwrap();
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let _codex_model = EnvVarGuard::remove("CODEX_MODEL");
+        let _opencode_model = EnvVarGuard::remove("OPENCODE_MODEL");
+        let _opencode_content = EnvVarGuard::remove("OPENCODE_CONFIG_CONTENT");
+        let _opencode_config = EnvVarGuard::remove("OPENCODE_CONFIG");
+        let config = AgentLaunchConfig::new(home.path())
+            .working_dir(home.path())
+            .copy_credentials(false);
+        assert_eq!(
+            ah_agents::native_policy_model(AgentSoftware::Codex, &config),
+            ah_domain_types::model_defaults::agent_model(AgentSoftware::Codex)
+        );
+        std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+        for content in [
+            "model = 'user-selected'",
+            "model_provider = 'ollama'",
+            "profile = 'custom'",
+        ] {
+            std::fs::write(home.path().join(".codex/config.toml"), content).unwrap();
+            assert_eq!(
+                ah_agents::native_policy_model(AgentSoftware::Codex, &config),
+                None
+            );
+        }
+        assert!(ah_agents::native_policy_model(AgentSoftware::Opencode, &config).is_some());
+        for (relative, content) in [
+            (
+                ".local/state/opencode/model.json",
+                r#"{"recent":[{"providerID":"anthropic","modelID":"account-choice"}]}"#,
+            ),
+            (
+                ".opencode/opencode.jsonc",
+                r#"{"model":"anthropic/account-choice"}"#,
+            ),
+        ] {
+            let path = home.path().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+            assert_eq!(
+                ah_agents::native_policy_model(AgentSoftware::Opencode, &config),
+                None,
+                "{relative}"
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+        let auth = home.path().join(".local/share/opencode/auth.json");
+        std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
+        std::fs::write(
+            &auth,
+            r#"{"anthropic":{"type":"oauth","access":"test-only"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ah_agents::native_policy_model(AgentSoftware::Opencode, &config),
+            Some(format!(
+                "anthropic/{}",
+                ah_domain_types::model_defaults::provider_model("anthropic")
+            ))
+        );
+        assert_eq!(
+            ah_agents::native_policy_model(AgentSoftware::Goose, &config),
+            None
+        );
     }
 
     /// Verifies custom LLM API launches do not depend on ambient stored credentials.

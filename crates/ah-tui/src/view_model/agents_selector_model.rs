@@ -11657,10 +11657,11 @@ impl ViewModel {
                                 software: AgentSoftware::Claude,
                                 version: "latest".to_string(),
                             },
-                            model: "sonnet".to_string(),
+                            // Resolve native configuration before the shared policy at launch.
+                            model: "default".to_string(),
                             count: 1,
                             settings: std::collections::HashMap::new(),
-                            display_name: Some("Claude Sonnet".to_string()),
+                            display_name: Some("Claude".to_string()),
                             acp_stdio_launch_command: None,
                             tier: None,
                         }] // Default model if none saved
@@ -11978,9 +11979,9 @@ impl ViewModel {
                 // Extract software and model from display name pattern
                 let (software, model) = if display_name.starts_with("Claude") {
                     let model_name = if display_name.contains("Sonnet") {
-                        "sonnet".to_string()
+                        ah_domain_types::model_defaults::identifiers::SONNET.to_string()
                     } else if display_name.contains("Opus") {
-                        "opus".to_string()
+                        ah_domain_types::model_defaults::identifiers::OPUS.to_string()
                     } else {
                         display_name.to_lowercase().replace(" ", "")
                     };

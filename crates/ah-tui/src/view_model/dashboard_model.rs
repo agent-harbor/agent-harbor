@@ -2648,107 +2648,12 @@ impl ViewModel {
         let available_repositories = vec![];
         let repository_path_to_id = std::collections::HashMap::new();
         let available_branches = vec![];
-        // Hardcoded initial models shown before async catalog load completes.
-        // Must stay in sync with RemoteAgentCatalog::default_catalog() in
-        // ah-core/src/agent_catalog.rs.
-        let available_models = vec![
-            AgentChoice {
-                agent: AgentSoftwareBuild {
-                    software: AgentSoftware::Claude,
-                    version: "latest".to_string(),
-                },
-                model: "opus".to_string(),
-                count: 1,
-                settings: std::collections::HashMap::new(),
-                display_name: Some("Claude Opus 4.6".to_string()),
-                acp_stdio_launch_command: None,
-                tier: None,
-            },
-            AgentChoice {
-                agent: AgentSoftwareBuild {
-                    software: AgentSoftware::Claude,
-                    version: "latest".to_string(),
-                },
-                model: "sonnet".to_string(),
-                count: 1,
-                settings: std::collections::HashMap::new(),
-                display_name: Some("Claude Sonnet 4.5".to_string()),
-                acp_stdio_launch_command: None,
-                tier: None,
-            },
-            AgentChoice {
-                agent: AgentSoftwareBuild {
-                    software: AgentSoftware::Claude,
-                    version: "latest".to_string(),
-                },
-                model: "haiku".to_string(),
-                count: 1,
-                settings: std::collections::HashMap::new(),
-                display_name: Some("Claude Haiku 4.5".to_string()),
-                acp_stdio_launch_command: None,
-                tier: None,
-            },
-            AgentChoice {
-                agent: AgentSoftwareBuild {
-                    software: AgentSoftware::Codex,
-                    version: "latest".to_string(),
-                },
-                model: "gpt-5.3-codex".to_string(),
-                count: 1,
-                settings: std::collections::HashMap::new(),
-                display_name: Some("GPT-5.3 Codex".to_string()),
-                acp_stdio_launch_command: None,
-                tier: None,
-            },
-            AgentChoice {
-                agent: AgentSoftwareBuild {
-                    software: AgentSoftware::Codex,
-                    version: "latest".to_string(),
-                },
-                model: "gpt-5.2-codex".to_string(),
-                count: 1,
-                settings: std::collections::HashMap::new(),
-                display_name: Some("GPT-5.2 Codex".to_string()),
-                acp_stdio_launch_command: None,
-                tier: None,
-            },
-            AgentChoice {
-                agent: AgentSoftwareBuild {
-                    software: AgentSoftware::Codex,
-                    version: "latest".to_string(),
-                },
-                model: "gpt-5.1-codex".to_string(),
-                count: 1,
-                settings: std::collections::HashMap::new(),
-                display_name: Some("GPT-5.1 Codex".to_string()),
-                acp_stdio_launch_command: None,
-                tier: None,
-            },
-            AgentChoice {
-                agent: AgentSoftwareBuild {
-                    software: AgentSoftware::Codex,
-                    version: "latest".to_string(),
-                },
-                model: "gpt-5.1-codex-mini".to_string(),
-                count: 1,
-                settings: std::collections::HashMap::new(),
-                display_name: Some("GPT-5.1 Codex Mini".to_string()),
-                acp_stdio_launch_command: None,
-                tier: None,
-            },
-            AgentChoice {
-                agent: AgentSoftwareBuild {
-                    software: AgentSoftware::Codex,
-                    version: "latest".to_string(),
-                },
-                model: "gpt-5.1".to_string(),
-                count: 1,
-                settings: std::collections::HashMap::new(),
-                display_name: Some("GPT-5.1".to_string()),
-                acp_stdio_launch_command: None,
-                tier: None,
-            },
-        ];
+        // Use the same offline policy as the asynchronously loaded catalog.
+        let available_models: Vec<AgentChoice> = ah_core::RemoteAgentCatalog::default_catalog()
+            .agents
+            .iter()
+            .map(|agent| agent.to_agent_choice())
+            .collect();
 
         // Initialize preloaded data and loading state
         let preloaded_files = vec![];
@@ -2804,10 +2709,10 @@ impl ViewModel {
                         software: AgentSoftware::Codex,
                         version: "latest".to_string(),
                     },
-                    model: "gpt-5.2-codex".to_string(),
+                    model: ah_domain_types::model_defaults::provider_model("openai"),
                     count: 1,
                     settings: std::collections::HashMap::new(),
-                    display_name: Some("GPT-5.2 Codex".to_string()),
+                    display_name: Some("Codex (quality default)".to_string()),
                     acp_stdio_launch_command: None,
                     tier: None,
                 }]
@@ -6737,10 +6642,11 @@ impl ViewModel {
                                 software: AgentSoftware::Claude,
                                 version: "latest".to_string(),
                             },
-                            model: "sonnet".to_string(),
+                            // Resolve native configuration before the shared policy at launch.
+                            model: "default".to_string(),
                             count: 1,
                             settings: std::collections::HashMap::new(),
-                            display_name: Some("Claude Sonnet".to_string()),
+                            display_name: Some("Claude".to_string()),
                             acp_stdio_launch_command: None,
                             tier: None,
                         }] // Default model if none saved
@@ -7001,9 +6907,9 @@ impl ViewModel {
                 // Extract software and model from display name pattern
                 let (software, model) = if display_name.starts_with("Claude") {
                     let model_name = if display_name.contains("Sonnet") {
-                        "sonnet".to_string()
+                        ah_domain_types::model_defaults::identifiers::SONNET.to_string()
                     } else if display_name.contains("Opus") {
-                        "opus".to_string()
+                        ah_domain_types::model_defaults::identifiers::OPUS.to_string()
                     } else {
                         display_name.to_lowercase().replace(" ", "")
                     };

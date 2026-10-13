@@ -1644,7 +1644,7 @@ name = "custom-anthropic"
 base-url = "https://api.anthropic.com"
 api-key-file = "~/.config/agent-harbor/keys/anthropic.key"
 api-style = "anthropic"
-model = "claude-3-opus-20240229"     # Optional default model
+model = "claude-fable-5-1"          # Optional explicit model override
 
 [[llm-provider]]
 name = "work-proxy"
@@ -2094,7 +2094,7 @@ allow-network = false    # Enable internet egress via slirp4netns (default: fals
 containers = false       # Allow rootless containers inside sandbox (default: false)
 vm = false               # Allow VMs inside sandbox (default: false)
 allow-kvm = false        # Expose /dev/kvm for VM acceleration (default: false)
-tmpfs-size = "256m"      # Size limit for isolated /tmp tmpfs mount (default: "256m")
+tmpfs-size = "8G"        # Size limit for isolated /tmp tmpfs mount (default: host-relative, see below)
 rw-paths = []            # Persistent carve-outs: direct host R/W; writes persist past teardown
 overlay-paths = []       # Overlay-backed caches: host reads pass through; writes are session-local and discarded at teardown
 blacklist-paths = []     # Always denied: reads and writes both fail with access-denied. Defaults include ~/.ssh, ~/.gnupg, cloud credentials (see Local-Sandboxing-on-Windows.md §5.2 + §5.3).
@@ -2103,11 +2103,11 @@ mmap-exec-allowlist = []     # Absolute paths permitted to be mmap'd executable 
 allow-escape = true          # Permit the supervisor-mediated escape hatch (M22)
 # sudo = { ... }             # Optional embedded per-session sudo broker; see the [sudo] Section
 
-  [sandbox.limits]
-  pids-max = 1024        # Maximum PIDs for fork-bomb protection
-  memory-max = "2G"      # Maximum memory limit
-  memory-high = "1G"     # Memory high watermark
-  cpu-max = "80000 100000"  # CPU quota/period (e.g., "80000 100000" for 80% of one core)
+  [sandbox.limits]         # Every key unset by default: host-relative, see below
+  pids-max = 4096        # Maximum PIDs (threads count) for fork-bomb protection
+  memory-max = "16G"     # Maximum memory limit
+  memory-high = "12G"    # Memory high watermark (no default)
+  cpu-max = "800000 100000"  # CPU quota/period: 800ms per 100ms = 8 CPUs (no default)
   io-max = ""            # I/O throttle settings (optional)
 ```
 
@@ -2122,8 +2122,43 @@ Behavior:
 - `static` mode makes the filesystem read-only with blacklists, no interactive gating
 - `--tmpfs-size` accepts size suffixes (k, m, g) or "0" to disable `/tmp` isolation entirely
 - Resource limits apply to the cgroup v2 subtree created for each sandbox session
+- Unset resource keys take the [host-relative resource defaults](#host-relative-resource-defaults)
 - `rw-paths`, `overlay-paths`, and `blacklist-paths` are compiled (along with per-platform defaults for known package caches and sensitive directories) into a per-session `PathPolicyConfig` recorded on the AgentHarborFS branch. Every VFS access consults this policy per [`AgentHarborFS-Per-process-FS-mounts.md`](AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md) and the spec §5.2 path-class table — `crates/ah-sandbox/src/path_policy_builder.rs` is the canonical compiler.
 - **`debug` defaults to `false` (security).** Enabling `debug` permits `ptrace`/debugging inside the sandbox, which is the wrong fail-state for any session that carries live credentials, a brokered egress, or hostile tool data: a prompt-injected agent could `ptrace` a sibling process, read `/proc/<pid>/mem`, or attach to the credential broker. `debug = true` is opt-in for local development only. For a **third-party BYOS grant** `debug` is a security-critical key forced to `false` after config merge and **cannot** be overridden by any scope (see [Security-critical keys and the monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor) and [Third-Party-Web-Integration.md → Third-party-grant policy floor](../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable)); a debug session with live credentials additionally requires explicit local/JIT approval, releases no BYOS material, and carries a visibly degraded security label.
+
+#### Host-relative resource defaults
+
+The resource keys (`tmpfs-size` and `[sandbox.limits]`) have no fixed default.
+A key that no layer, profile, flag or request sets is resolved when a sandbox
+is launched, against the host it runs on. This section is the only definition
+of those defaults; the CLI, REST and sandbox specs link here. Limits exist to
+protect the host and the other sessions on it, not to make an agent's build
+slower than the same build run by the developer
+([Local-Sandboxing-on-Linux § Goals](Sandboxing/Local-Sandboxing-on-Linux.md)).
+
+"The host" is measured from the launching process: its available CPUs
+(`std::thread::available_parallelism`, which applies the CPU affinity mask and
+the launcher's cgroup `cpu.max` quota) and its memory (physical memory, lowered
+to the smallest `memory.max` of the cgroups the launcher runs in).
+
+| Key           | Default                                     | Why                                                                                                                                                                                                                                                                                                                                                                          |
+| ------------- | ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cpu-max`     | none (no `cpu.max` quota)                   | A quota is not work-conserving: it throttles a build even when every other core is idle, and it caps the parallelism build tools detect. CPU is shared between sessions and the developer's own processes by cgroup v2's proportional `cpu.weight` ([cgroup-v2 § Weights](https://docs.kernel.org/admin-guide/cgroup-v2.html#weights)), which every sandbox scope has.       |
+| `memory-max`  | 80% of host memory; 2 GiB if unknown        | Memory is not work-conserving, so it needs a cap. An unknown host gets a bounded value, never an unlimited sandbox. When `memory-high` is set above this default, `memory-max` defaults to `memory-high`.                                                                                                                                                                    |
+| `memory-high` | none                                        | Sandboxes run with `memory.swap.max = 0`, so anonymous memory cannot be reclaimed; above `memory.high` the kernel throttles the cgroup's allocations ([cgroup-v2 § Memory Interface Files](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files)). A default below a parallel build's working set would stall it.                                       |
+| `pids-max`    | 256 × available CPUs, at least 1024         | `pids.max` counts threads. A parallel build runs a multi-threaded compiler or linker per CPU, so a fixed limit that fits a laptop fails a large host. It stays bounded for fork-bomb containment.                                                                                                                                                                            |
+| `io-max`      | none                                        | No I/O throttling unless configured.                                                                                                                                                                                                                                                                                                                                         |
+| `tmpfs-size`  | half of the resolved `memory-max` (≥ 1 MiB) | The kernel's own tmpfs default relative to RAM ([tmpfs](https://docs.kernel.org/filesystems/tmpfs.html)). The private `/tmp` and `/dev/shm` are charged to the sandbox's memory cgroup, so they never exceed its memory budget; the size limit turns a runaway `/tmp` into `ENOSPC` before it becomes an OOM kill. A dependency install no longer overflows a fixed 256 MiB. |
+
+An explicit value always wins, including `tmpfs-size = "0"` (no private
+`/tmp`). The resolution is
+`ah_config_types::sandbox_defaults::resolve_host_resources`, called by every
+launch path: `ah sandbox run`, `ah agent start` (and the direct launchers built
+on it), REST task creation (the executor host's capacity at task creation),
+and step 5 of the sandbox-profile reduction
+([Sandbox-Spec § Reduction at the edge](Sandboxing/Sandbox-Spec.md#reduction-at-the-edge)),
+so a profile's revision is the same on every host while the resolved
+`SandboxSpec` records the values the host produced.
 
 ### `[sudo]` Section
 
@@ -2216,7 +2251,7 @@ supported-agents = "all" # or ["codex","claude","grok","cursor"]
 # Repository-specific review agents
 [[review_agents]]
 name = "migrations"
-model = "sonnet"
+# Omit model to inherit the quality-first default.
 blocking = true
 prompt_file = ".agents/reviewers/migrations.md"
 trigger = "path:migrations/**"
@@ -2583,3 +2618,97 @@ maximum artifact age, artifact directory, generic-profile aliases, fallback
 executors) that feeds the third-party grant router. It is settable only at the
 system and org scopes, where it is pinned. See
 [Sandbox Profiles § Operator inputs to the gate](Sandbox-Profiles.md#operator-inputs-to-the-gate).
+
+## Quality-first model defaults
+
+When both AH and native agent configuration omit a model/provider choice, Agent
+Harbor selects the quality-first model from `ah-domain-types::model_defaults`. Direct launchers, ACP bridges,
+implementation supervisors, local `ah ask` queries (also used by planning and
+research), the fallback agent catalog, and proxy model mappings share this
+policy. Precedence is explicit AH model flags/configuration, then native agent
+configuration (including provider/profile choices), then this policy. Native
+choices must not be displaced by a policy `--model` argument. The `default`
+sentinel requests that precedence chain. Custom ACP commands whose
+provider is unknown retain their own policy unless an explicit model is supplied.
+Proxy model mappings only route: they name the provider for a model pattern and
+no target model, so every request reaches the provider with the model it asked
+for — a family alias (`opus`, `sonnet`), a pinned dated ID
+(`claude-sonnet-4-5-20250929`) or an older generation (`claude-3-opus-…`) alike.
+The proxy matches patterns as substrings and cannot tell an alias from a pinned
+ID that contains it, so the policy is applied when the agent is launched, never
+by rewriting a request.
+
+The source of truth is
+[`model_defaults.rs`](../crates/ah-domain-types/src/model_defaults.rs).
+Deployment overrides are inherited environment configuration:
+
+| Route                                 | Built-in model                               | Override                      |
+| ------------------------------------- | -------------------------------------------- | ----------------------------- |
+| Claude Code, including its ACP bridge | `fable` (rolling CLI alias)                  | `AH_MODEL_DEFAULT_CLAUDE`     |
+| Anthropic API/proxy                   | `claude-fable-5-1`                           | `AH_MODEL_DEFAULT_ANTHROPIC`  |
+| OpenAI/Codex                          | `gpt-6-astra`                                | `AH_MODEL_DEFAULT_OPENAI`     |
+| Google/Gemini                         | `gemini-3.1-pro-preview`                     | `AH_MODEL_DEFAULT_GOOGLE`     |
+| xAI/Grok                              | `grok-4.7`                                   | `AH_MODEL_DEFAULT_XAI`        |
+| Native Qwen                           | `qwen3.7-max`                                | `AH_MODEL_DEFAULT_QWEN`       |
+| GitHub Copilot                        | OpenAI quality default                       | `AH_MODEL_DEFAULT_GITHUB`     |
+| Cursor                                | OpenAI quality default                       | `AH_MODEL_DEFAULT_CURSOR`     |
+| OpenRouter/OpenCode                   | OpenAI quality default with `openai/` prefix | `AH_MODEL_DEFAULT_OPENROUTER` |
+
+Per-launch `--model` and agent-specific model flags override these defaults.
+Existing configured agent choices and deployment endpoint model selections remain
+explicit choices. Empty override variables are treated as unset. Provider access
+restrictions must be handled by configuring an available model, not by silently
+falling back to a cheaper model. Browser service model selectors and agents that
+do not expose model selection remain provider-owned.
+
+Verified on 2026-10-12: the host's `claude --help` advertises `fable`, `opus`, and
+`sonnet` aliases; its Codex config selects `gpt-6-astra`. Provider documentation
+identifies [GPT-6 Astra](https://developers.openai.com/api/docs/models/gpt-6-astra)
+as OpenAI's most capable model, [Claude Fable 5.1](https://platform.claude.com/docs/en/models/overview)
+for demanding reasoning and long-horizon work,
+[Gemini 3.1 Pro](https://deepmind.google/models/model-cards/gemini-3-1-pro)
+as Google's most advanced model for complex tasks. The
+[API ID](https://ai.google.dev/gemini-api/docs/models/gemini-3.1-pro-preview)
+is a preview: capability takes precedence over release stability; no requirement
+for a stable-only model has been established. This replaces the Flash default.
+xAI identifies [Grok 4.7](https://docs.x.ai/developers/models) as its flagship.
+[Copilot's model catalog](https://docs.github.com/en/copilot/reference/ai-models/supported-models)
+lists GPT-6 Astra; availability still depends on account policy.
+[Qwen3.7-Max](https://qwen.ai/blog?id=qwen3.7&locale=en) is Qwen's flagship
+agent model. A Qwen client routed through the OpenAI proxy uses that proxy
+provider's quality default.
+
+ACP emits a durable `model_selected` orchestration event for an acknowledged
+or bridge-reported selection. The daemon persists that model in session agent
+metadata; REST also recovers it from event history. Agent children do not need
+the daemon database location or credentials to publish their selection.
+
+ACP startup waits for model-selection acknowledgement before sending a prompt.
+Bridges advertising a model in `configOptions` use `session/set_config_option`;
+older bridges use `session/set_model`. The pinned Claude bridge 0.52.0 uses the
+config-option interface.
+A rejected model selection preserves the provider's error message and fails the
+session. A retryable prompt failure ends only the interactive turn; a successful
+retry clears the failure. Process exit or a non-retryable error ends the session.
+Whether a failure is retryable is read from structured fields only: ACP's request-cancelled code
+(`-32800`) or a bridge-reported `data.errorKind` of `rate_limit` or
+`server_error`. Message text never makes an error retryable, and a usage limit is
+never retryable — the session fails with the provider's message as its reason.
+An implicit policy selection may defer to a bridge returning method-not-found;
+an explicit choice cannot. Model selection has a 15-second timeout.
+The source audit test `default_model_ids_have_one_source_of_truth`
+rejects model-ID-shaped literals in production code outside the shared source,
+with explicit exceptions for test fixtures and non-model identifiers.
+
+AntiGravity uses `gemini-3.1-pro-high`, including reasoning effort, with
+`AH_MODEL_DEFAULT_ANTIGRAVITY` as its override. `agy models` on 2026-10-12
+required sign-in in the review environment; availability is therefore an
+unverified assumption based on the documented native ID format. A rejection
+must be surfaced, never silently downgraded. Goose resolves native
+`GOOSE_PROVIDER` and `GOOSE_MODEL` before applying a policy for that provider;
+unknown/custom providers retain their own model configuration.
+
+OpenCode's native config and remembered recent/favorite model selection also
+precede policy. If stored credentials identify one known provider but no model
+was selected, AH uses that provider's policy model; custom or ambiguous
+credential sets retain native resolution.

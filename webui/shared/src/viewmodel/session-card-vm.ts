@@ -207,6 +207,9 @@ export interface SessionCardViewProps {
 
   /** Current session status (enum). View layer maps this to icons/colors. */
   sessionStatus: string;
+  awaitingInput?: boolean | undefined;
+  awaitingInputSource?: string | undefined;
+  failureReason?: string | undefined;
 
   // -- Metadata row --
 
@@ -541,6 +544,9 @@ export class SessionCardVM {
       truncatedPrompt: this.truncatedPrompt,
       detailHref: this.detailHref,
       sessionStatus: this.sessionStatus,
+      awaitingInput: this.config.session.awaiting_input,
+      awaitingInputSource: this.config.session.awaiting_input_source,
+      failureReason: this.config.session.failure_reason,
       repoName: this.repoName,
       branch: this.branch,
       agentType: this.agentType,

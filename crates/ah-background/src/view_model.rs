@@ -1233,7 +1233,7 @@ impl LauncherViewModel {
             selected_browser_profile_id,
             workspace_label: String::new(),
             manager_models: default_manager_models(),
-            selected_manager_model_id: "claude-opus".to_owned(),
+            selected_manager_model_id: ah_domain_types::model_defaults::provider_model("anthropic"),
             prompt: String::new(),
             active_autocomplete: None,
             panel_stack: Vec::new(),
@@ -1301,7 +1301,8 @@ impl LauncherViewModel {
             .unwrap_or_default();
         self.advanced_options = AdvancedOptions::default();
         self.chat_options = ChatOptions::default();
-        self.selected_manager_model_id = "claude-opus".to_owned();
+        self.selected_manager_model_id =
+            ah_domain_types::model_defaults::provider_model("anthropic");
         self.prompt.clear();
         self.panel_stack.clear();
         self.panel_highlight = 0;
@@ -3183,14 +3184,13 @@ impl LauncherViewModel {
 // selection is shown but not sent with the launch.
 fn default_manager_models() -> Vec<ManagerModelDefinition> {
     [
-        ("claude-opus", "Claude Opus", "Anthropic"),
-        ("claude-sonnet", "Claude Sonnet", "Anthropic"),
-        ("gpt-codex", "GPT Codex", "OpenAI"),
-        ("gemini-pro", "Gemini Pro", "Google"),
+        ("anthropic", "Claude", "Anthropic"),
+        ("openai", "GPT", "OpenAI"),
+        ("google", "Gemini Pro", "Google"),
     ]
     .into_iter()
-    .map(|(id, name, detail)| ManagerModelDefinition {
-        id: id.to_owned(),
+    .map(|(provider, name, detail)| ManagerModelDefinition {
+        id: ah_domain_types::model_defaults::provider_model(provider),
         name: name.to_owned(),
         detail: detail.to_owned(),
     })

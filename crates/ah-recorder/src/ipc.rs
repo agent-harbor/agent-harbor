@@ -40,6 +40,8 @@ pub enum Request {
     /// Snapshot notification with tool_use_id for event correlation:
     /// (snapshot_id, label as UTF-8 bytes, tool_use_id as UTF-8 bytes)
     SnapshotWithToolUseId(SnapshotWithToolUseIdPayload),
+    /// Explicit native hook boundary: true = turn ended, false = prompt resumed.
+    Activity(bool),
 }
 
 /// Payload for snapshot notifications that include a tool_use_id for
@@ -139,6 +141,11 @@ pub enum IpcCommand {
         /// When present, enables correlation with session file events via
         /// the [`EventFusionBuffer`](crate::event_fusion::EventFusionBuffer).
         tool_use_id: Option<String>,
+        response_tx: tokio::sync::oneshot::Sender<Response>,
+    },
+    /// Forward a native hook boundary to the recorder's lifecycle stream.
+    Activity {
+        awaiting_input: bool,
         response_tx: tokio::sync::oneshot::Sender<Response>,
     },
     /// Shutdown the IPC server
@@ -335,34 +342,27 @@ async fn handle_connection(
         )
     })?;
 
-    // Extract snapshot_id, label, and optional tool_use_id from the request
-    let (snapshot_id, label, tool_use_id) = match request {
-        Request::Snapshot((snapshot_id, label_bytes)) => {
-            let label = String::from_utf8_lossy(&label_bytes).to_string();
-            (snapshot_id, label, None)
-        }
-        Request::SnapshotWithToolUseId(payload) => {
-            let label = String::from_utf8_lossy(&payload.label).to_string();
-            let tool_use_id = String::from_utf8_lossy(&payload.tool_use_id).to_string();
-            (payload.snapshot_id, label, Some(tool_use_id))
-        }
-    };
-
-    debug!(
-        "Received snapshot notification: id={}, label={:?}, tool_use_id={:?}",
-        snapshot_id, label, tool_use_id
-    );
-
-    // Send command to recorder and wait for response
     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-
-    command_tx
-        .send(IpcCommand::Snapshot {
+    let command = match request {
+        Request::Snapshot((snapshot_id, label)) => IpcCommand::Snapshot {
             snapshot_id,
-            label,
-            tool_use_id,
+            label: String::from_utf8_lossy(&label).into_owned(),
+            tool_use_id: None,
             response_tx,
-        })
+        },
+        Request::SnapshotWithToolUseId(payload) => IpcCommand::Snapshot {
+            snapshot_id: payload.snapshot_id,
+            label: String::from_utf8_lossy(&payload.label).into_owned(),
+            tool_use_id: Some(String::from_utf8_lossy(&payload.tool_use_id).into_owned()),
+            response_tx,
+        },
+        Request::Activity(awaiting_input) => IpcCommand::Activity {
+            awaiting_input,
+            response_tx,
+        },
+    };
+    command_tx
+        .send(command)
         .map_err(|_| io::Error::other("Failed to send command to recorder"))?;
 
     // Wait for recorder to process snapshot and respond
@@ -395,11 +395,17 @@ impl IpcClient {
 
     /// Send a snapshot notification (legacy)
     pub async fn notify_snapshot(&self, snapshot_id: u64, label: String) -> io::Result<Response> {
+        self.send_request(Request::snapshot(snapshot_id, label)).await
+    }
+
+    /// Send a native turn-boundary hook without creating a filesystem snapshot.
+    pub async fn notify_activity(&self, awaiting_input: bool) -> io::Result<Response> {
+        self.send_request(Request::Activity(awaiting_input)).await
+    }
+
+    async fn send_request(&self, request: Request) -> io::Result<Response> {
         let stream = ah_ipc::connect(&self.socket_path).await?;
         let mut reader = BufReader::new(stream);
-
-        // Create and encode request
-        let request = Request::snapshot(snapshot_id, label);
         let request_bytes = request.as_ssz_bytes();
         let request_len = request_bytes.len() as u32;
 

@@ -240,13 +240,24 @@ async fn query_single(
 /// `https://api.openai.com` with the caller's own key — the exact leak the
 /// proxy exists to prevent — so the provider is declared here, the same way
 /// `ah-agents/src/codex.rs` declares it for a spawned session.
+///
+/// `native` describes the configuration the dispatched CLI will read. A model
+/// is added only when the deployment named one or when that configuration
+/// leaves the choice open (specs/Configuration.md § Quality-first model
+/// defaults: "Native choices must not be displaced by a policy `--model`
+/// argument").
 fn agent_cli_invocation(
     agent_name: &str,
     question: &str,
     endpoint: Option<&AgentLlmEndpoint>,
+    native: &ah_agents::AgentLaunchConfig,
 ) -> Option<(&'static str, Vec<String>)> {
     let q = question.to_string();
-    match agent_name {
+    let model = endpoint.and_then(|endpoint| endpoint.model.clone()).or_else(|| {
+        ah_domain_types::AgentSoftware::from_str_flexible(agent_name)
+            .and_then(|agent| ah_agents::native_policy_model(agent, native))
+    });
+    let (binary, mut args) = match agent_name {
         "claude" => Some(("claude", vec!["--print".to_string(), q])),
         // Codex non-interactive one-shot is `codex exec <prompt>` (alias `e`);
         // the old top-level `codex --quiet <prompt>` was removed (codex 0.128
@@ -275,7 +286,7 @@ fn agent_cli_invocation(
             // a terminal to do and the wrong thing for a channel the caller
             // parses; JSONL is the channel GitHub provides for the latter.
             // `copilot_answer` below reads the `assistant.message` events back.
-            let mut args = vec![
+            let args = vec![
                 "--prompt".to_string(),
                 q,
                 "--allow-all-tools".to_string(),
@@ -284,14 +295,6 @@ fn agent_cli_invocation(
                 "--output-format".to_string(),
                 "json".to_string(),
             ];
-            // BYOK mode refuses to start without one; see
-            // `AgentLlmEndpoint::model`. The flag is only added when the
-            // deployment named a model, so an unproxied `ah ask` keeps
-            // Copilot's own default.
-            if let Some(model) = endpoint.and_then(|endpoint| endpoint.model.as_deref()) {
-                args.push("--model".to_string());
-                args.push(model.to_string());
-            }
             Some(("copilot", args))
         }
         "gemini" => Some(("gemini", vec!["--prompt".to_string(), q])),
@@ -303,7 +306,13 @@ fn agent_cli_invocation(
         // the binary was actually installed and run.
         "amp" => Some(("amp", vec!["--execute".to_string(), q])),
         _ => None,
+    }?;
+    if let Some(model) = model {
+        // Flags precede the positional prompt, including `codex exec`.
+        let offset = usize::from(agent_name == "codex");
+        args.splice(offset..offset, ["--model".to_string(), model]);
     }
+    Some((binary, args))
 }
 
 /// The `-c` overrides that route `codex` through `base_url`.
@@ -508,6 +517,23 @@ async fn proxied_agent_home(
     Some((dir, env))
 }
 
+/// The native configuration a dispatched CLI reads: the HOME it will run with
+/// (the developer's own unless this dispatch isolated one) and its environment.
+fn native_agent_config(env: &[(String, String)]) -> ah_agents::AgentLaunchConfig {
+    let home = env
+        .iter()
+        .rev()
+        .find(|(name, _)| name == "HOME")
+        .map(|(_, home)| std::path::PathBuf::from(home))
+        .or_else(dirs::home_dir)
+        .unwrap_or_default();
+    let mut native = ah_agents::AgentLaunchConfig::new(home);
+    // The CLI runs in this HOME directly; nothing is copied into it.
+    native.copy_credentials = false;
+    native.env_vars = env.to_vec();
+    native
+}
+
 /// Query a local agent CLI and return the result.
 async fn query_agent_cli(question: &str, agent_name: &str, config: &QueryConfig) -> ProviderResult {
     let start = std::time::Instant::now();
@@ -525,25 +551,29 @@ async fn query_agent_cli(question: &str, agent_name: &str, config: &QueryConfig)
         },
     );
 
-    let result =
-        match agent_cli_invocation(agent_name, question, config.agent_llm_endpoint.as_ref()) {
-            Some((command, args)) => {
-                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                run_agent_command(command, &arg_refs, &env, config.timeout_secs)
-                    .await
-                    .map(|output| agent_answer(agent_name, output))
-            }
-            None => {
-                return ProviderResult {
-                    provider: agent_name.to_string(),
-                    content: String::new(),
-                    model: None,
-                    duration_ms: Some(start.elapsed().as_millis() as u64),
-                    error: Some(format!("Unknown agent: {}", agent_name)),
-                    conversation_id: None,
-                };
-            }
-        };
+    let result = match agent_cli_invocation(
+        agent_name,
+        question,
+        config.agent_llm_endpoint.as_ref(),
+        &native_agent_config(&env),
+    ) {
+        Some((command, args)) => {
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_agent_command(command, &arg_refs, &env, config.timeout_secs)
+                .await
+                .map(|output| agent_answer(agent_name, output))
+        }
+        None => {
+            return ProviderResult {
+                provider: agent_name.to_string(),
+                content: String::new(),
+                model: None,
+                duration_ms: Some(start.elapsed().as_millis() as u64),
+                error: Some(format!("Unknown agent: {}", agent_name)),
+                conversation_id: None,
+            };
+        }
+    };
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
@@ -711,6 +741,21 @@ pub(crate) fn render_filename_template(
 mod tests {
     use super::*;
 
+    /// Native configuration that names no model, isolated from the developer's
+    /// own HOME and model variables.
+    fn unconfigured() -> ah_agents::AgentLaunchConfig {
+        let home = tempfile::tempdir().unwrap().keep();
+        native_agent_config(&[
+            ("HOME".to_string(), home.display().to_string()),
+            (
+                "CODEX_HOME".to_string(),
+                home.join(".codex").display().to_string(),
+            ),
+            ("CODEX_MODEL".to_string(), String::new()),
+            ("ANTHROPIC_MODEL".to_string(), String::new()),
+        ])
+    }
+
     // Regression (dogfooding a rigid `ah spec refine` round): the copilot
     // reviewer aborted every round with
     //   `gh exited with exit status 1: too many arguments. Expected 0 got 2`
@@ -719,7 +764,8 @@ mod tests {
     #[test]
     fn test_copilot_uses_standalone_cli_not_removed_gh_extension() {
         let (command, args) =
-            agent_cli_invocation("copilot", "review this bundle", None).expect("copilot must map");
+            agent_cli_invocation("copilot", "review this bundle", None, &unconfigured())
+                .expect("copilot must map");
         assert_eq!(
             command, "copilot",
             "must use the standalone copilot CLI, never `gh`"
@@ -982,29 +1028,50 @@ mod tests {
     #[test]
     fn test_agent_cli_invocation_known_and_unknown() {
         assert_eq!(
-            agent_cli_invocation("claude", "q", None).unwrap().0,
+            agent_cli_invocation("claude", "q", None, &unconfigured()).unwrap().0,
             "claude"
         );
         assert_eq!(
-            agent_cli_invocation("gemini", "q", None).unwrap().0,
+            agent_cli_invocation("gemini", "q", None, &unconfigured()).unwrap().0,
             "gemini"
         );
-        assert_eq!(agent_cli_invocation("amp", "q", None).unwrap().0, "amp");
+        assert_eq!(
+            agent_cli_invocation("amp", "q", None, &unconfigured()).unwrap().0,
+            "amp"
+        );
         // claude's one-shot is `--print <prompt>` (verified working in dogfooding).
-        let (claude_cmd, claude_args) = agent_cli_invocation("claude", "q", None).unwrap();
+        let (claude_cmd, claude_args) =
+            agent_cli_invocation("claude", "q", None, &unconfigured()).unwrap();
         assert_eq!(claude_cmd, "claude");
-        assert_eq!(claude_args, vec!["--print".to_string(), "q".to_string()]);
+        assert_eq!(
+            claude_args,
+            vec![
+                "--model".to_string(),
+                ah_domain_types::model_defaults::provider_model("claude"),
+                "--print".to_string(),
+                "q".to_string()
+            ]
+        );
         // codex's one-shot is `codex exec <prompt>`; the removed `--quiet` must
         // never return (codex 0.128 rejects it as "unexpected argument").
-        let (codex_cmd, codex_args) = agent_cli_invocation("codex", "q", None).unwrap();
+        let (codex_cmd, codex_args) =
+            agent_cli_invocation("codex", "q", None, &unconfigured()).unwrap();
         assert_eq!(codex_cmd, "codex");
-        assert_eq!(codex_args, vec!["exec".to_string(), "q".to_string()]);
+        assert_eq!(
+            codex_args,
+            vec![
+                "exec".to_string(),
+                "--model".to_string(),
+                ah_domain_types::model_defaults::provider_model("openai"),
+                "q".to_string()
+            ]
+        );
         assert!(
             !codex_args.iter().any(|a| a == "--quiet"),
             "removed codex flag"
         );
         // Unknown agents map to None (surfaced as an "Unknown agent" error).
-        assert!(agent_cli_invocation("bogus-agent", "q", None).is_none());
+        assert!(agent_cli_invocation("bogus-agent", "q", None, &unconfigured()).is_none());
     }
 
     /// A proxied `codex` dispatch declares the provider on its COMMAND LINE.
@@ -1023,8 +1090,8 @@ mod tests {
             api_key: AgentCredential::Placeholder("proxy-placeholder".to_string()),
             model: None,
         };
-        let (command, args) =
-            agent_cli_invocation("codex", "q", Some(&endpoint)).expect("codex must map");
+        let (command, args) = agent_cli_invocation("codex", "q", Some(&endpoint), &unconfigured())
+            .expect("codex must map");
         assert_eq!(command, "codex");
         assert_eq!(args.first().map(String::as_str), Some("exec"));
         assert_eq!(
@@ -1048,10 +1115,48 @@ mod tests {
             "a custom provider must name its wire API: {args:?}"
         );
 
-        // Unproxied, the argv is untouched: a developer running `ah ask` on
-        // their own machine keeps codex's own provider configuration.
-        let (_, plain) = agent_cli_invocation("codex", "q", None).unwrap();
-        assert_eq!(plain, vec!["exec".to_string(), "q".to_string()]);
+        // Unproxied dispatch keeps Codex's provider configuration and, absent a
+        // native model choice, supplies the shared quality model.
+        let (_, plain) = agent_cli_invocation("codex", "q", None, &unconfigured()).unwrap();
+        assert_eq!(
+            plain,
+            vec![
+                "exec".to_string(),
+                "--model".to_string(),
+                ah_domain_types::model_defaults::provider_model("openai"),
+                "q".to_string()
+            ]
+        );
+    }
+
+    /// A developer's own model choice survives `ah ask`: the policy model is
+    /// only a fallback (specs/Configuration.md: "Native choices must not be
+    /// displaced by a policy `--model` argument").
+    #[test]
+    fn unproxied_dispatch_leaves_native_model_choices_untouched() {
+        let native = unconfigured();
+        std::fs::create_dir_all(native.home_dir.join(".codex")).unwrap();
+        std::fs::write(
+            native.home_dir.join(".codex/config.toml"),
+            "model = \"own\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(native.home_dir.join(".claude")).unwrap();
+        std::fs::write(
+            native.home_dir.join(".claude/settings.json"),
+            r#"{"model":"own"}"#,
+        )
+        .unwrap();
+        let (_, codex) = agent_cli_invocation("codex", "q", None, &native).unwrap();
+        assert_eq!(codex, vec!["exec".to_string(), "q".to_string()]);
+        let (_, claude) = agent_cli_invocation("claude", "q", None, &native).unwrap();
+        assert_eq!(claude, vec!["--print".to_string(), "q".to_string()]);
+
+        // An environment selection is a native choice too.
+        let mut native = unconfigured();
+        native.env_vars.push(("ANTHROPIC_MODEL".to_string(), "own".to_string()));
+        let (_, claude) = agent_cli_invocation("claude", "q", None, &native).unwrap();
+        assert_eq!(claude, vec!["--print".to_string(), "q".to_string()]);
     }
 
     /// An agent this dispatch can RUN is an agent this dispatch can PIN.
@@ -1085,7 +1190,7 @@ mod tests {
         let mut with_credentials = Vec::new();
         for agent in ah_domain_types::AgentSoftware::all() {
             let name = agent.cli_arg();
-            if agent_cli_invocation(name, "q", None).is_some() {
+            if agent_cli_invocation(name, "q", None, &unconfigured()).is_some() {
                 dispatchable.push(name);
             }
             if !agent_llm_env(name, &endpoint).is_empty() {

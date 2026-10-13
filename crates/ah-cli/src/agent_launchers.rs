@@ -629,12 +629,7 @@ fn detach_summary(prompt: Option<&str>, prompt_file: Option<&Path>, agent: &str)
     };
     prompt
         .or(file_prompt.as_deref())
-        .and_then(|text| {
-            text.lines()
-                .map(|line| line.trim().trim_start_matches('#').trim())
-                .find(|line| !line.is_empty())
-                .map(shorten_title)
-        })
+        .and_then(ah_domain_types::agent::session_prompt_title)
         .unwrap_or_else(|| format!("{agent} session"))
 }
 
@@ -642,6 +637,7 @@ fn detach_summary(prompt: Option<&str>, prompt_file: Option<&Path>, agent: &str)
 const DETACH_TITLE_READ_LIMIT: u64 = 64 * 1024;
 
 /// How many characters of the first line a session title keeps.
+#[cfg(test)]
 const DETACH_TITLE_MAX_CHARS: usize = 160;
 
 fn read_title_prefix(path: &Path) -> Option<String> {
@@ -658,13 +654,6 @@ fn read_title_prefix(path: &Path) -> Option<String> {
     file.seek(SeekFrom::Start(start)).ok()?;
     read.ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-fn shorten_title(line: &str) -> String {
-    match line.char_indices().nth(DETACH_TITLE_MAX_CHARS) {
-        Some((cut, _)) => format!("{}…", &line[..cut]),
-        None => line.to_string(),
-    }
 }
 
 fn recording_task_prompt(prompt: Option<String>) -> Option<String> {

@@ -1060,7 +1060,11 @@ impl SessionStore for InMemorySessionStore {
                         devcontainer_details: None,
                     },
                     vcs: VcsInfo {
-                        repo_url: request.repo.url.as_ref().map(|u| u.to_string()),
+                        repo_url: request
+                            .repo
+                            .url
+                            .as_ref()
+                            .and_then(|url| redact_remote_url(url.as_str())),
                         branch: request.repo.branch.clone(),
                         commit: request.repo.commit.clone(),
                     },
@@ -1079,6 +1083,7 @@ impl SessionStore for InMemorySessionStore {
                     starting_point_selection,
                     starting_point_fallback_reason: None,
                     head_snapshot: None,
+                    activity: Default::default(),
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
                         events: format!("/api/v1/sessions/{}/events", session_id),
@@ -2035,7 +2040,7 @@ impl DatabaseSessionStore {
                             software: AgentSoftware::Claude,
                             version: "latest".to_string(),
                         },
-                        model: "sonnet".to_string(),
+                        model: ah_domain_types::model_defaults::provider_model("claude"),
                         count: 1,
                         settings: HashMap::new(),
                         display_name: None,
@@ -2072,6 +2077,7 @@ impl DatabaseSessionStore {
                 starting_point_selection,
                 starting_point_fallback_reason: record.starting_point_fallback_reason,
                 head_snapshot,
+                activity: Default::default(),
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{}", session_id),
                     events: format!("/api/v1/sessions/{}/events", session_id),
@@ -2905,7 +2911,11 @@ impl SessionStore for DatabaseSessionStore {
                             devcontainer_details: None,
                         },
                         vcs: VcsInfo {
-                            repo_url: request.repo.url.as_ref().map(|u| u.to_string()),
+                            repo_url: request
+                                .repo
+                                .url
+                                .as_ref()
+                                .and_then(|url| redact_remote_url(url.as_str())),
                             branch: request.repo.branch.clone(),
                             commit: request.repo.commit.clone(),
                         },
@@ -2924,6 +2934,7 @@ impl SessionStore for DatabaseSessionStore {
                         starting_point_selection,
                         starting_point_fallback_reason: None,
                         head_snapshot: None,
+                        activity: Default::default(),
                         links: SessionLinks {
                             self_link: format!("/api/v1/sessions/{}", session_id),
                             events: format!("/api/v1/sessions/{}/events", session_id),
@@ -3023,7 +3034,11 @@ impl SessionStore for DatabaseSessionStore {
                         id: 0, // Will be set by database
                         session_id: session_id.clone(),
                         prompt: request.prompt.clone(),
-                        repo_url: request.repo.url.as_ref().map(|u| u.to_string()),
+                        repo_url: request
+                            .repo
+                            .url
+                            .as_ref()
+                            .and_then(|url| redact_remote_url(url.as_str())),
                         branch: request.repo.branch.clone(),
                         commit: request.repo.commit.clone(),
                         delivery: None, // TODO: Map delivery config
@@ -5770,6 +5785,7 @@ mod tests {
                 starting_point_selection: None,
                 starting_point_fallback_reason: None,
                 head_snapshot: None,
+                activity: Default::default(),
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{session_id}"),
                     events: format!("/api/v1/sessions/{session_id}/events"),

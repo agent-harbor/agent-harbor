@@ -181,8 +181,19 @@ ah enroll daemon disable                   # stop + disable
 ah enroll daemon status                    # is the daemon running? for how long? since when?
 ah enroll daemon restart                   # forced restart (rare; hot-reload covers most cases)
 
+# Operator token minting (on a machine with a server catalog entry)
+ah executors mint-token --server <name>    # wraps POST /api/v1/executors/bootstrap-token
+                  [--executor-id <id>]     # defaults to the host's hostname
+                  [--ttl <dur>]            # seconds, or Ns/Nm/Nh; server clamps to ≤15m
+                  [--project-id <id>]
+                                           # prints the bootstrap token, fleet_url and the
+                                           # server-namespaced executor id to feed into
+                                           # `ah enroll install` on the target host
+
 # Enrollment management (any time, any frequency, data-driven)
 ah enroll install --remote-server <url>
+                  [--fleet-url <url>]      # dedicated QUIC gateway (the mint's fleet_url)
+                  [--bootstrap-token <t>]  # single-use capability; redeemed by the daemon
                   [--name <id>]
                   [--identity-provider spiffe|files|vault|exec]
                   [--identity-spiffe-socket <path>]
@@ -210,6 +221,20 @@ Behaviour notes:
 - `install` is **idempotent** keyed by `<name>`. Re-installing
   with different flags updates the entry and triggers a per-
   enrollment reconnect on the daemon side.
+- **Operator token handoff.** `ah enroll install --bootstrap-token <t>`
+  stages a short-lived, single-use enrollment capability and
+  `--fleet-url <url>` records the dedicated QUIC gateway to dial; the
+  daemon redeems the token at `POST {remote-server}/api/v1/executors/enroll`
+  and then connects with the returned SVID. The capability itself is produced
+  by `ah executors mint-token --server <name>` (§3.7), which resolves a
+  `[servers.<name>]` catalog entry and calls
+  `POST /api/v1/executors/bootstrap-token`, printing the token, the `fleet_url`
+  and the server-namespaced `executor_id` — exactly the three values `install`
+  consumes. This is the **operator** path for a shared fleet, gated on
+  `executor.admin`/`ManageExecutors`; it is deliberately distinct from the
+  daemon's automatic self-enrollment (§2.4), which mints its own token under
+  `executor.self_enroll` and needs no `ah enroll install` at all.
+  `--bootstrap-token` requires `--identity-provider spiffe`.
 - **All `enrollments.toml` mutations are atomic and lock-guarded.**
   Every writer — `ah enroll install/uninstall`, `ah enroll set-default`,
   and the cloud-VM bootstrap seeding

@@ -137,6 +137,21 @@ pub fn signal_pty_process(child_pid: u32, signal: libc::c_int) -> io::Result<Pty
     Ok(target)
 }
 
+/// Send a private supervisor control signal only to an unreaped PTY leader.
+/// The caller must own the child and serialize this operation with reaping;
+/// the unreaped child pins the PID through validation and delivery.
+pub fn signal_pty_supervisor(child_pid: u32, signal: libc::c_int) -> io::Result<()> {
+    match validated_pty_signal_target(child_pid)? {
+        PtySignalTarget::ProcessGroup(pid) => {
+            signal_pty_target(PtySignalTarget::Process(pid), signal)
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "supervisor is not the PTY session/group leader",
+        )),
+    }
+}
+
 /// Signal a previously validated PTY destination.
 ///
 /// Capturing the destination while the child is alive avoids a teardown race:

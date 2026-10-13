@@ -1,0 +1,25 @@
+#+TITLE: Existing Glossary emphasis blocks the required specification lint gate
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ 8b2235a8b plus session-review-followup working tree
+  :area: specs/Glossary.md:464, just lint-specs
+  :END:
+
+* Observed
+  During the session-review follow-up, =just lint-specs= exited 1 with two
+  MD049/emphasis-style errors at specs/Glossary.md:464:27 and :464:32:
+  "Expected: underscore; Actual: asterisk". That file was unchanged by this
+  follow-up. The complete command output is /tmp/ah-review-lint-specs.log.
+
+* Expected
+  The repository specification-editing gate should pass on the baseline.
+  specs/AGENTS.md requires: "Before committing any change to the =specs/=
+  folder, run =just lint-specs= from the project root." This is a tooling
+  policy failure, not a runtime product-spec violation.
+
+* Scope
+  Left open to keep the session activity/model fixes separate from unrelated
+  documentation cleanup. No hook or assertion was disabled.

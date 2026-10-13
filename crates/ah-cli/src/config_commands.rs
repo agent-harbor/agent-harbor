@@ -259,7 +259,20 @@ async fn set_config_value(
     }
 
     let target = config_write_path(scope, &paths)?;
-    write_config_value(&target, key, &parsed_value)?;
+    if scope == "user" {
+        // User-scope writes go through the compare-and-swap commit path
+        // (Self-Hosted-Fleet M9) so a concurrent editor's change is never lost,
+        // and they land on the path `discover_paths` resolved from
+        // `user-config-location` / `AH_USER_CONFIG_LOCATION` / `AH_HOME` (M8).
+        config_core::writer::write_config_key_cas(
+            &target,
+            key,
+            toml::Value::String(parsed_value.clone()),
+            &config_core::writer::CasOptions::default(),
+        )?;
+    } else {
+        write_config_value(&target, key, &parsed_value)?;
+    }
 
     println!(
         "Set {}={} in {} scope ({})",

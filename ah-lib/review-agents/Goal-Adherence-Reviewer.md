@@ -114,7 +114,7 @@ REPORTING RULES (Post-Fix):
 [code_review.goal_adherence]
 enabled = true
 blocking = true
-model = "sonnet"  # Use stronger model for requirements analysis
+# Omit model to use the configured quality default (specs/Configuration.md).
 # Path to milestone files
 status_file_pattern = "**/*.milestones.org"
 

@@ -2296,7 +2296,7 @@ fn build_voice_call_responder(
             .unwrap_or_else(|| "voice-call".to_string()),
         model: provider
             .and_then(|provider| provider.model.clone())
-            .unwrap_or_else(|| "claude-3-5-sonnet-20241022".to_string()),
+            .unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("anthropic")),
         system_prompt,
         messages: Vec::new(),
         assistant_end_phrases: request.assistant_end_phrases.clone().unwrap_or_else(|| {

@@ -2787,8 +2787,8 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         .get("agent")
         .or_else(|| meta.get("agent"))
         .and_then(|v| v.as_str())
-        .unwrap_or("sonnet")
-        .to_string();
+        .map(str::to_string)
+        .unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("claude"));
 
     // Harbor-specific session options live under _meta; keep root fallback for
     // backwards compatibility during the migration.
