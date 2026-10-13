@@ -16129,6 +16129,7 @@ name = "sandbox-core"
 version = "0.6.8"
 dependencies = [
  "ah-egress-broker",
+ "ah-proc-contain",
  "ah-sudo-broker",
  "anyhow",
  "ci-skip-tracker",
