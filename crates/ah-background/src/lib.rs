@@ -1755,7 +1755,9 @@ fn build_tier1_session_launcher() -> Result<Box<dyn Tier1SessionLauncher>, Strin
     )))
 }
 
-#[cfg(unix)]
+// Every platform: the PID file's directory also anchors the instance lock,
+// the activity feeds and the app-path record, which run everywhere. Only the
+// control socket (below) is Unix-only.
 fn tier1_daemon_pid_file_path() -> PathBuf {
     env::var_os("AH_DAEMON_PID_FILE")
         .filter(|path| !path.is_empty())
