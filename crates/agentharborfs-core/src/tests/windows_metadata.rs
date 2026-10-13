@@ -156,6 +156,53 @@ fn a_created_workspace_file_reports_its_copys_size() {
     assert!(!name.exists(), "the branch's, not the host's");
 }
 
+/// A file the session is still writing is listed as its copy's directory
+/// entry records it, and listing it does not bring that entry up to date —
+/// a listing is the file system's own answer for the directory
+/// (`Local-Sandboxing-on-Windows.md` § 5.8 "File size and times").
+///
+/// A directory entry records a file's size and allocation size as they were
+/// when the file system last brought it up to date. Measured 2026-10-09: on
+/// NTFS a 4-byte file created and still open lists 0 / 0 (its open 4 / 8)
+/// until a handle on it other than the writer's closes, then 4 / 8; on ReFS
+/// it lists 0 / 1024 and then 4 / 1024. So the entry is what the copy's own
+/// listing says before and after the session lists it.
+#[test]
+fn a_file_still_being_written_is_listed_as_its_copys_entry_records_it() {
+    let s = Session::new();
+    let name = s.ws("open.txt");
+    let target = s
+        .core
+        .fd_open_windows_resolve_target_with_attributes(4242, &name, O_WRONLY | O_CREAT | O_EXCL, 0)
+        .expect("create");
+    // The writer the session holds through the forwarded handle.
+    let mut writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&target.path)
+        .expect("open the copy");
+    writer.write_all(b"open").expect("write");
+    let before = host_listed(&target.path);
+    assert_eq!(
+        before.size, 0,
+        "fixture: the copy's entry lags its open while only the writer has it open"
+    );
+    assert_eq!(
+        listed(&s, s.ws.path())["open.txt"],
+        Some(before),
+        "listed as the copy's directory entry records it"
+    );
+    assert_eq!(
+        host_listed(&target.path),
+        before,
+        "listing it left the copy's directory entry as it was"
+    );
+    // Once the writer closes, the entry is up to date, and so is the listing.
+    drop(writer);
+    let after = host_listed(&target.path);
+    assert_eq!(after.size, 4, "the entry after the writer closed");
+    assert_eq!(listed(&s, s.ws.path())["open.txt"], Some(after));
+}
+
 /// A directory reports its own record too — the host directory's until it
 /// is copied up as a parent, its copy's afterwards — and an object outside
 /// the workspace reports the host's; a blacklisted one none.

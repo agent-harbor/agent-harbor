@@ -2052,7 +2052,21 @@ impl FsCore {
                 continue;
             }
 
-            let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+            // The entry's own metadata, as the listing reports it — not a
+            // `symlink_metadata` of its path. Both describe the entry without
+            // following a final link (an `lstat` relative to the directory on
+            // Unix), but on Windows `symlink_metadata` OPENS the object and
+            // closes the handle again, and NTFS brings the directory entry of a
+            // file up to date — its size and allocation size — when a handle on
+            // it closes: listing a directory made every file the session was
+            // still writing list as its open reports, where the host's listing
+            // still reports what its entry last recorded (measured 2026-10-09
+            // on NTFS: a 4-byte file created and still open lists 0 / 0 on the
+            // host, 4 / 8 in the session; `Local-Sandboxing-on-Windows.md`
+            // § 5.8 "File size and times"). It also cost an open per entry.
+            // `DirEntry::metadata` takes it from the find data on Windows:
+            // <https://doc.rust-lang.org/std/fs/struct.DirEntry.html#method.metadata>.
+            let Ok(metadata) = entry.metadata() else {
                 continue;
             };
             let attrs = Self::attributes_from_host_metadata(&metadata);

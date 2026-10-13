@@ -7943,8 +7943,10 @@ mod win {
                 })
             })
         };
-        let write_with = |name: &str, access: u32, disposition: u32, data: &[u8]| {
+        // `pause` waits between the open and the write (see `open.txt` below).
+        let write_with = |name: &str, access: u32, disposition: u32, data: &[u8], pause: u64| {
             let h = open_with(&path(name), access, disposition, FILE_ATTRIBUTE_NORMAL)?;
+            std::thread::sleep(std::time::Duration::from_millis(pause));
             let mut written = 0u32;
             // SAFETY: `data` is readable for its length; `h` is open for writing.
             let ok = unsafe {
@@ -7979,17 +7981,38 @@ mod win {
                 FILE_APPEND_DATA,
                 OPEN_EXISTING,
                 b"+app",
+                0,
             )),
         );
         print_result(
             &format!("{key}_DO_OVER"),
-            close(write_with("over.txt", GENERIC_WRITE, CREATE_ALWAYS, b"ov")),
+            close(write_with(
+                "over.txt",
+                GENERIC_WRITE,
+                CREATE_ALWAYS,
+                b"ov",
+                0,
+            )),
         );
         print_result(
             &format!("{key}_DO_CLOSED"),
-            close(write_with("closed.txt", GENERIC_WRITE, CREATE_NEW, b"new!")),
+            close(write_with(
+                "closed.txt",
+                GENERIC_WRITE,
+                CREATE_NEW,
+                b"new!",
+                0,
+            )),
         );
-        let open = write_with("open.txt", GENERIC_WRITE, CREATE_NEW, b"open");
+        // The file kept open is written a clock tick after it is created
+        // (the system time NTFS stamps files with advances in ticks of up to
+        // 15.6 ms), so its times as well as its size show whether a listing
+        // reports its directory entry as last recorded or as an open reports
+        // it. Written in the tick it was created in, the entry's times only
+        // lag where the write happens to cross a tick — on the host rarely,
+        // through the WinFsp transport often — and the comparison of a listing
+        // with the open measured that race instead of the file system.
+        let open = write_with("open.txt", GENERIC_WRITE, CREATE_NEW, b"open", 50);
         print_result(&format!("{key}_DO_OPEN"), open.map(|_| String::new()));
         for pass in [key.to_string(), format!("{key}2")] {
             for (label, name) in META_OBJECTS {
