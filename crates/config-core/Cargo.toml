@@ -15,7 +15,6 @@ ah-config-types = { workspace = true }
 anyhow = { workspace = true }
 config = "0.14"
 fs2 = { workspace = true }
-sha2 = { workspace = true }
 jsonschema = { version = "0.17", default-features = false, features = [
   "draft202012",
 ] }
@@ -23,17 +22,9 @@ schemars = { version = "0.8", features = ["preserve_order"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_path_to_error = "0.1"
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
-
-[target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.60", features = [
-  "Win32_Foundation",
-  "Win32_Storage_FileSystem",
-] }
 
 [build-dependencies]
 schemars = { version = "0.8", features = ["preserve_order"] }
@@ -43,3 +34,12 @@ serde_json = { workspace = true }
 [dev-dependencies]
 proptest = "1.6"
 tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+] }
