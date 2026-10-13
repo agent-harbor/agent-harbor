@@ -89,14 +89,31 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
 
     /// Persist a new hosted-executor assignment in the `assigned` state.
     pub async fn assign(&self, assignment: NewHostedExecutorAssignment<'_>) -> Result<()> {
+        let mut tx = self.begin_operation().await?;
+        self.assign_on(tx.as_mut(), assignment).await?;
+        tx.commit().await.map_err(Error::Database)?;
+        Ok(())
+    }
+
+    /// [`Self::assign`] on a caller-owned connection, normally the session
+    /// org's signed transaction ([`crate::Database::begin_tenant_tx`]).
+    ///
+    /// Writing the assignment in the same transaction as the session row is
+    /// what makes a hosted placement atomic: a replica never sees a `queued`
+    /// session without the executor it was placed on, and a failed assignment
+    /// leaves no session behind.
+    pub async fn assign_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        assignment: NewHostedExecutorAssignment<'_>,
+    ) -> Result<()> {
         if self.org_id.as_deref().is_some_and(|org_id| org_id != assignment.org_id) {
             return Err(Error::generic(
                 "hosted executor assignment org does not match authenticated tenant",
             ));
         }
-        let mut tx = self.begin_operation().await?;
-        let now = db_now_conn(tx.as_mut()).await.map_err(Error::Database)?;
-        let org_id_expression = if crate::db_time::conn_is_postgres(tx.as_mut()) {
+        let now = db_now_conn(&mut *conn).await.map_err(Error::Database)?;
+        let org_id_expression = if crate::db_time::conn_is_postgres(&mut *conn) {
             "CAST(? AS UUID)"
         } else {
             "?"
@@ -109,7 +126,7 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
             ) VALUES (?, {org_id_expression}, ?, ?, ?, ?, ?, 'assigned', ?, ?)
             "#,
         );
-        let sql = portable_conn(tx.as_mut(), &template);
+        let sql = portable_conn(&mut *conn, &template);
         sqlx::query(&sql)
             .bind(assignment.session_id)
             .bind(assignment.org_id)
@@ -120,10 +137,9 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
             .bind(assignment.request_payload)
             .bind(&now)
             .bind(&now)
-            .execute(tx.as_mut())
+            .execute(&mut *conn)
             .await
             .map_err(Error::Database)?;
-        tx.commit().await.map_err(Error::Database)?;
         Ok(())
     }
 
