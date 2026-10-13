@@ -200,38 +200,54 @@ a fleet is typically configured from one dotfiles repository on every OS.
 ### 3.8 A desktop workstation as the interface to the fleet
 
 One workstation — typically the operator's desktop — is where they watch and
-steer the whole fleet graphically. Its role is **Connected Servers mode**
-([Remote-Mode.md](Remote-Mode.md) §1, §3; [Auto-Daemonization.md](Auto-Daemonization.md)):
-the workstation's own local daemon holds one persistent connection per
-configured server and is the single broker for every UI surface on the
-machine — the tray/menu-bar icon (Tier 1, `ah-background`), the desktop app
-(Electron wrapping the local WebUI, [Agent-Harbor-GUI.md](Agent-Harbor-GUI.md))
-and the TUI. No UI talks to a remote server directly. For a self-hosted OSS
-fleet this requires:
+steer the whole fleet graphically. Two surfaces serve it:
 
-1. **Sign-in to an OSS server** from the workstation (§3.1), which gives the
-   daemon the fleet scope; whether the workstation also accepts remote tasks
-   is its resident-mode setting (`ah server remote-tasks`), independent of its
-   role as the interface.
-2. **The daemon brokers remote sessions into the local WebUI**: the persistent
-   upstream connections, coarse lifecycle sync and session routing table of the
-   Federated Remote Daemon milestones, surfaced in the WebUI session list with
-   an origin (server/executor) badge, and the WebUI terminal panel attaching to
-   a remote session's PTY through the daemon — the same tmux-like attach as
-   §3.5, inside the app.
-3. **Launching on a chosen executor from the WebUI**: an executor picker (and
-   `requires` features) in the launch card, using §3.4 placement.
-4. **A fleet page in the WebUI**: every enrolled executor with OS, advertised
-   features, connection health and its running sessions; the tray's
-   machine rows open it (Agent-Harbor-GUI.md "Fleet scope").
-5. **Remote notifications**: completion, needs-input and login-request events
-   of remote sessions reach the workstation's tray channel and raise OS
-   notifications, as local ones do.
-6. **Onboarding a self-hosted server** in the desktop app's first-run wizard:
-   URL plus API key (or API-key file) instead of only the hosted service.
-7. **Autostart**: Tier 1 and the daemon start at login (LaunchAgent on macOS,
-   `systemd --user` on Linux, `HKCU\…\Run` on Windows); the app opens from the
-   tray.
+- **The hub's WebUI.** Every `ah server` serves the WebUI single-page app from
+  its own origin (`ah server start` mounts it; assets embedded at build time or
+  taken from `AH_WEBUI_DIR`). Pointed at the hub, a browser — or the desktop
+  app — sees the whole fleet the hub knows: sessions on every executor, the
+  live terminal of each, launching, executors. This is the primary graphical
+  interface.
+- **The workstation's own daemon and tray** (Connected Servers mode,
+  [Remote-Mode.md](Remote-Mode.md) §3.7, [Auto-Daemonization.md](Auto-Daemonization.md)):
+  the tray's fleet feed already aggregates `[servers.*]` entries with their
+  API keys; notifications and autostart come from here.
+
+Verified on `agents` (2026-10-13, a test OSS hub with one enrolled executor,
+WebUI driven from a non-loopback browser): with an API key injected into
+requests, most pages work (sessions, activity timeline, settings, analytics,
+scheduled tasks, marketplace). What is missing:
+
+1. **Browser sign-in to an OSS hub.** The WebUI authenticates with cookies only
+   (`js-libs/rest-client/src/client.ts`), an API-key OSS hub accepts only an
+   `Authorization` header (`middleware/tenant.rs`), and the login page is
+   platform-only — a browser on another machine cannot get in. Needed: an OSS
+   sign-in that exchanges the API key for a session cookie (with CSRF), honoured
+   by the tenant middleware in single-user mode, and an OSS login screen. The
+   terminal WebSocket and the event stream then authenticate through the cookie.
+2. **Placement on enrolled executors in single-user mode** (also §3.4): the
+   enrolled-executor placement runs only for hosted deployments
+   (`handlers/tasks.rs`), `fleet.required_hosts` checks an in-memory registry
+   enrolled executors never join, so work requested for an executor runs on the
+   hub.
+3. **WebUI executor choice and display**: the new-task form sends a fixed local
+   runtime and no executor (`webui/app/src/contexts/DraftContext.tsx`); sessions
+   do not show their executor; the navbar executor count only counts enrolled
+   executors in hosted mode (`handlers/executors.rs`) and shows "No executors"
+   while the list has a healthy one.
+4. **Live terminal for executor sessions from the browser**: the terminal
+   WebSocket is opened without credentials (`TerminalPanel.tsx`); once (1) lands,
+   typing into the PTY of a session on an enrolled executor must be verified end
+   to end (hub-local sessions launched over the API showed no terminal frames —
+   to be investigated).
+5. **OSS robustness**: tasks without a repository fall back to a non-existent
+   `/tmp/workspace`; hosted-only routes (`/admin/*`, `/portal/executors`) crash or
+   show upgrade prompts in OSS instead of being hidden.
+6. **The desktop app on a hub**: the Electron app wraps a local `ah webui` only;
+   it needs a "connect to hub" setting (URL) and the self-hosted onboarding, and
+   on macOS the packaged acceptance (tray fleet scope, notifications, autostart).
+7. **Remote notifications** (completion, needs-input, login requests of
+   sessions on other executors) on the workstation — not yet verified.
 
 ## 4. Platform split
 

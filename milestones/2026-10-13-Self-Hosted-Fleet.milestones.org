@@ -88,6 +88,7 @@
 *** Deliverables
     - [ ] The OSS server takes a persistent SVID CA and token-signing key from configured paths, generating them on first start, so enrollments survive restarts and upgrades.
     - [ ] The NixOS fleet-hub module exposes the CA and key paths, BYO executors, the gateway URL, the listener binding and an API-key file as options.
+    - [ ] The hub's certificate covers the address in AH_EXECUTOR_GATEWAY_URL when listening on 0.0.0.0, so executors can enroll by IP.
     - [ ] The OSS server accepts multiple named API keys so each client can have its own.
 
 *** Verification
@@ -108,7 +109,7 @@
 
 *** Deliverables
     - [ ] Daemon-enrolled executors advertise the executor-feature catalog (os.linux, os.macos, os.windows, …) at Hello.
-    - [ ] On a SingleUser server ah agent start --executor <id> places the session on that executor; --requires <feature> places it on a matching executor; an unsatisfiable request fails listing the connected executors.
+    - [ ] On a SingleUser server ah agent start --executor <id> places the session on that executor; --requires <feature> places it on a matching executor; an unsatisfiable request fails listing the connected executors. Today the enrolled-executor placement in handlers/tasks.rs runs only for hosted deployments and fleet.required_hosts checks an in-memory registry that enrolled executors never join; ah task create --api-base-url --executor runs locally.
 
 *** Verification
     - test_name: test_single_user_executor_placement
@@ -298,29 +299,28 @@
       status: pending
 
 
-** M13: Workstation brokers remote sessions into the local WebUI
+** M13: Browser sign-in to an OSS hub
    :PROPERTIES:
    :status: planned
-   :depends_on: M1, M5
-   :complexity: large
+   :depends_on: M1
+   :complexity: medium
    :requires: os.linux
-   :external_prereqs: Federated-Remote-Daemon M1, M2, M3
    :END:
 
 *** Deliverables
-    - [ ] A workstation signed in to an OSS server (M1) lists that server's sessions in its local WebUI with an origin badge (server and executor), through the local daemon's routing table.
-    - [ ] The WebUI terminal panel attaches to a remote session's PTY through the daemon (interactive and read-only), with the same detach semantics as ah session attach.
-    - [ ] Remote-Mode milestones file and its section 6 roadmap table updated to the implemented state; the stale --remote-server option removed from CLI/webui.md.
+    - [ ] OSS sign-in exchanging the API key for a session cookie with CSRF protection, accepted by the tenant middleware in single-user mode, alongside the Authorization header.
+    - [ ] An OSS login screen in the WebUI (the current one is platform-only).
+    - [ ] The terminal WebSocket and the event stream authenticate through the cookie.
 
 *** Verification
-    - test_name: test_local_webui_lists_remote_oss_sessions
-      description: With a local daemon connected to an in-process OSS server, the local WebUI API lists the remote sessions with their origin
+    - test_name: test_oss_browser_sign_in_cookie
+      description: From a non-loopback browser, signing in with the API key yields a session cookie; API calls succeed; without it they return 401; CSRF is enforced on mutations
       status: pending
-    - test_name: test_webui_terminal_attaches_remote_session_via_daemon
-      description: The terminal WebSocket of the local WebUI repaints and drives a session running on a remote in-process executor
+    - test_name: test_terminal_ws_authenticates_with_cookie
+      description: The terminal WebSocket opened by the signed-in WebUI is accepted; one without the cookie is rejected
       status: pending
 
-** M14: Fleet page and executor choice in the WebUI
+** M14: WebUI fleet use on a single-user hub
    :PROPERTIES:
    :status: planned
    :depends_on: M4, M13
@@ -329,66 +329,79 @@
    :END:
 
 *** Deliverables
-    - [ ] WebUI fleet page: every enrolled executor with OS, advertised features, connection health and running sessions, in the OSS edition.
-    - [ ] The launch card offers an executor picker and required features, placed per M4.
-    - [ ] Tray machine rows open the fleet page for that executor.
+    - [ ] New-task form: executor picker (and required features) sent with the task; placement per M4.
+    - [ ] Sessions show their executor in the list and the session view.
+    - [ ] The navbar executor count counts enrolled executors in single-user mode.
+    - [ ] Tasks without a repository get a real scratch workspace.
+    - [ ] Hosted-only routes are hidden or guarded in OSS.
 
 *** Verification
-    - test_name: test_webui_fleet_page_oss
-      description: The fleet page lists two in-process executors with OS, features and health on a SingleUser server
-      status: pending
     - test_name: test_webui_launch_on_chosen_executor
-      description: A launch from the WebUI with an executor selected runs on that executor
+      description: A task launched from the WebUI with an executor selected runs on that enrolled executor and the session shows it
       status: pending
-    - test_name: test_tray_machine_row_opens_fleet_page
-      description: Activating a machine row in the tray feed opens the fleet page anchored at that executor
+    - test_name: test_executor_summary_counts_enrolled_single_user
+      description: The executor summary on a single-user hub counts a healthy enrolled executor
+      status: pending
+    - test_name: test_no_repo_task_gets_scratch_workspace
+      description: A task without a repository starts in a created scratch workspace
+      status: pending
+    - test_name: test_oss_hides_hosted_routes
+      description: Navigating to hosted-only routes in OSS shows a not-available page, not a crash
       status: pending
 
-** M15: Remote notifications on the workstation
+** M15: Live terminal of executor sessions in the WebUI
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M13, M14
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] From the signed-in WebUI, the terminal panel of a session running on an enrolled executor repaints the agent's TUI and accepts typing (interactive and read-only).
+    - [ ] The missing terminal frames for hub-local sessions launched over the API are explained and fixed.
+
+*** Verification
+    - test_name: test_webui_terminal_drives_executor_session
+      description: Playwright types into the terminal panel of a session on an enrolled executor and sees the agent respond
+      status: pending
+    - test_name: test_webui_terminal_hub_local_session_frames
+      description: The terminal panel of a hub-local session receives frames
+      status: pending
+
+** M16: Desktop app on a hub, notifications
    :PROPERTIES:
    :status: planned
    :depends_on: M13
    :complexity: medium
    :requires: os.linux
-   :END:
-
-*** Deliverables
-    - [ ] Completion, needs-input and login-request events of remote sessions are delivered to the workstation's tray channel and raise OS notifications like local ones.
-
-*** Verification
-    - test_name: test_remote_session_events_reach_tray_channel
-      description: A needs-input event of a session on a remote in-process executor appears as a tray feedback delivery on the workstation daemon
-      status: pending
-
-** M16: Onboarding a self-hosted server in the desktop app
-   :PROPERTIES:
-   :status: planned
-   :depends_on: M1
-   :complexity: small
-   :requires: os.linux
    :external_prereqs: Fleet-Connect M6
    :END:
 
 *** Deliverables
-    - [ ] The first-run wizard accepts a self-hosted server URL and an API key or API-key file, adds the server catalog entry and signs in (M1), and sets the resident modes.
+    - [ ] The desktop app can connect to a hub URL instead of only a local ah webui, and the first-run wizard onboards a self-hosted hub (URL plus API key or file).
+    - [ ] Completion, needs-input and login-request events of sessions on other executors reach the workstation's tray channel and OS notifications.
 
 *** Verification
-    - test_name: test_wizard_onboards_self_hosted_server
-      description: The wizard flow against an in-process OSS server ends with a catalog entry, a session and the daemon connected
+    - test_name: test_desktop_app_connects_to_hub_url
+      description: The desktop app configured with a hub URL loads the hub's WebUI signed in
+      status: pending
+    - test_name: test_remote_session_events_reach_tray_channel
+      description: A needs-input event of a session on an enrolled executor appears in the workstation's tray channel
       status: pending
 
 ** M17: macOS desktop acceptance
    :PROPERTIES:
    :status: planned
-   :depends_on: M13, M14, M15, M16
+   :depends_on: M14, M15, M16
    :complexity: medium
    :requires: os.macos
    :END:
 
 *** Deliverables
-    - [ ] On a Mac with the packaged app bundle: Tier 1 and the daemon autostart at login; the menu-bar icon shows fleet scope from an OSS server; remote notifications appear through UNUserNotificationCenter; the app opens from the tray to the fleet page and attaches to a remote session.
+    - [ ] On a Mac with the packaged app: Tier 1 and the daemon autostart at login; the menu-bar icon shows fleet scope from an OSS hub; the desktop app opens the hub's WebUI signed in; launching on a chosen executor, attaching to its terminal and receiving notifications work.
 
 *** Verification
     - test_name: macos_desktop_fleet_acceptance
-      description: Scripted and manual acceptance on a packaged build covering autostart, tray fleet scope, notifications, fleet page and remote attach
+      description: Acceptance on a packaged build covering autostart, tray fleet scope, hub WebUI sign-in, launch on an executor, terminal attach and notifications
       status: pending
