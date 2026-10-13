@@ -197,6 +197,42 @@ A session placed on executor X needs the account's credential on X:
 in [Configuration.md](Configuration.md); this campaign implements them because
 a fleet is typically configured from one dotfiles repository on every OS.
 
+### 3.8 A desktop workstation as the interface to the fleet
+
+One workstation — typically the operator's desktop — is where they watch and
+steer the whole fleet graphically. Its role is **Connected Servers mode**
+([Remote-Mode.md](Remote-Mode.md) §1, §3; [Auto-Daemonization.md](Auto-Daemonization.md)):
+the workstation's own local daemon holds one persistent connection per
+configured server and is the single broker for every UI surface on the
+machine — the tray/menu-bar icon (Tier 1, `ah-background`), the desktop app
+(Electron wrapping the local WebUI, [Agent-Harbor-GUI.md](Agent-Harbor-GUI.md))
+and the TUI. No UI talks to a remote server directly. For a self-hosted OSS
+fleet this requires:
+
+1. **Sign-in to an OSS server** from the workstation (§3.1), which gives the
+   daemon the fleet scope; whether the workstation also accepts remote tasks
+   is its resident-mode setting (`ah server remote-tasks`), independent of its
+   role as the interface.
+2. **The daemon brokers remote sessions into the local WebUI**: the persistent
+   upstream connections, coarse lifecycle sync and session routing table of the
+   Federated Remote Daemon milestones, surfaced in the WebUI session list with
+   an origin (server/executor) badge, and the WebUI terminal panel attaching to
+   a remote session's PTY through the daemon — the same tmux-like attach as
+   §3.5, inside the app.
+3. **Launching on a chosen executor from the WebUI**: an executor picker (and
+   `requires` features) in the launch card, using §3.4 placement.
+4. **A fleet page in the WebUI**: every enrolled executor with OS, advertised
+   features, connection health and its running sessions; the tray's
+   machine rows open it (Agent-Harbor-GUI.md "Fleet scope").
+5. **Remote notifications**: completion, needs-input and login-request events
+   of remote sessions reach the workstation's tray channel and raise OS
+   notifications, as local ones do.
+6. **Onboarding a self-hosted server** in the desktop app's first-run wizard:
+   URL plus API key (or API-key file) instead of only the hosted service.
+7. **Autostart**: Tier 1 and the daemon start at login (LaunchAgent on macOS,
+   `systemd --user` on Linux, `HKCU\…\Run` on Windows); the app opens from the
+   tray.
+
 ## 4. Platform split
 
 Most of the work is OS-independent and is developed and tested on Linux. Only
