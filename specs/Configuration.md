@@ -1487,6 +1487,7 @@ Session-viewer and built-in-multiplexer behavior (`SessionViewer`,
 
 - CLI flags override environment, which override repo-user, repo, user, then system scope.
 - On Windows, `~/.config` takes precedence over `%APPDATA%` only when both are present.
+- Every writer of a configuration file (`ah config set|delete`, `ah servers add|remove`, `ah onboard`, the TUI Settings Dialog, `ah extras`, …) writes atomically and **through symlinks**: when the file is a symlink (or a chain of them, as Home Manager produces), the final target is replaced and every link is kept. If the target is not writable — for example it resolves into the read-only `/nix/store` — the write fails with an error naming the link and its target; the link is never replaced by a regular file.
 - The CLI can read, write, and explain config values via `ah config`.
 - Backend selection: if `remote-server` is set (by flag/env/config), AH uses the REST API; otherwise it uses the local SQLite database.
 - Repo detection: when `--repo` is not specified, AH walks parent directories to find a VCS root among supported systems; commands requiring a repo fail with a clear error when none is found.
@@ -1545,7 +1546,8 @@ api-key = "ah_sec_..."
 
 [servers.office-2]
 url = "https://ah.office-2.corp/api"
-api-key = "ah_sec_..."
+auth_mode = "api_key"
+api_key_file = "~/.config/agent-harbor/keys/office-2.apikey"  # preferred over an inline key
 
 # Legacy backward-compatibility format (automatically aliased to [servers.<name>]):
 # [[server]]
@@ -1570,6 +1572,10 @@ name = "default"  # chosen when no other fleet is provided
 name = "container"
 type = "container"      # predefined types with their own options
 ```
+
+Catalog keys are written in `snake_case` (`auth_mode`, `api_key`, `api_key_file`, `user_id`) by `ah servers add`; the kebab-case spellings (`auth-mode`, `api-key`, `api-key-file`, `user-id`) are accepted too. `api_key_file` has the same semantics as `[[llm-provider]] api-key-file`: `~` is expanded, surrounding whitespace is trimmed, a missing or unreadable file is an error, and it takes precedence over an inline `api_key`.
+
+`ah servers add <name> <url> --api-key-file <path>` records the reference. `ah servers add <name> <url> --api-key <key>` writes the key inline into a plain config file, but when the user config is a symlink (or sits in a symlinked directory) — i.e. it is managed by dotfiles tooling and may be committed — the key is instead stored in `<config dir>/keys/<name>.apikey` (mode `0600`, directory `0700`; the directory of the link, not of its target) and referenced via `api_key_file`. `ah servers list` never prints key material.
 
 Flags and mapping:
 

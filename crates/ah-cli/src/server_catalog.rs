@@ -10,15 +10,24 @@
 //! daemon reads every enabled entry and maintains an authenticated control
 //! connection to it (`specs/Remote-Mode.md` §3).
 //!
-//! Mutations (`add` / `remove`) are written **atomically** — the new document is
-//! staged in a sibling temp file, `fsync`ed, then `rename`d over the target — so
-//! a crash or a concurrent reader never observes a truncated/torn config. The
-//! file is written `0600` because an `api_key` entry is secret credential
-//! material. After a successful mutation the running local daemon is signalled
-//! via `POST /api/v1/config/reload` with `subsystem: "servers"` so it re-reads
-//! the catalog without a restart.
+//! Mutations (`add` / `remove`) go through the shared config writer
+//! (`config_core::writer`): the new document is staged in a temp file next to
+//! the file being replaced, `fsync`ed, then `rename`d over it — so a crash or a
+//! concurrent reader never observes a truncated/torn config — and a
+//! dotfiles-managed symlink is written *through* (its target is updated, the
+//! link survives). A new file is created `0600`; an existing file keeps its
+//! mode, except that it is narrowed to owner-only when an inline `api_key` is
+//! about to be written into it.
+//!
+//! Secrets and managed configs: when the user config is a symlink (or sits in a
+//! symlinked directory) it is assumed to live in a dotfiles checkout that may
+//! be committed, so `add --api-key <key>` does **not** write the key inline. It
+//! stores the key in `<config dir>/keys/<name>.apikey` (`0600`, directory
+//! `0700`) — next to the *link*, not its target — and records `api_key_file`.
+//! After a successful mutation the running local daemon is signalled via
+//! `POST /api/v1/config/reload` with `subsystem: "servers"` so it re-reads the
+//! catalog without a restart.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -49,14 +58,20 @@ pub enum ServersCommand {
         name: String,
         /// Base URL of the remote Agent Harbor server.
         url: String,
-        /// OSS per-user API key (selects `auth_mode = "api_key"`).
-        #[arg(long = "api-key")]
+        /// OSS per-user API key (selects `auth_mode = "api_key"`). When the
+        /// user config is a dotfiles-managed symlink the key is stored in
+        /// `<config dir>/keys/<name>.apikey` instead of inline.
+        #[arg(long = "api-key", conflicts_with = "api_key_file")]
         api_key: Option<String>,
+        /// File holding the OSS per-user API key (selects `auth_mode =
+        /// "api_key"`); recorded as `api_key_file`, read at use time.
+        #[arg(long = "api-key-file", value_name = "PATH")]
+        api_key_file: Option<PathBuf>,
         /// Cooperative user identity, sent as `X-User-Id` for attribution.
         #[arg(long = "user")]
         user: Option<String>,
         /// Explicit auth mode (`api_key`, `header`, or `oauth2`). Inferred from
-        /// the presence of `--api-key` when omitted.
+        /// the presence of `--api-key` / `--api-key-file` when omitted.
         #[arg(long = "auth-mode")]
         auth_mode: Option<String>,
         /// Register the server but leave it disabled (daemon will not connect).
@@ -80,20 +95,33 @@ impl ServersArgs {
                 name,
                 url,
                 api_key,
+                api_key_file,
                 user,
                 auth_mode,
                 disabled,
             } => {
-                let auth_mode = resolve_auth_mode(auth_mode.as_deref(), api_key.is_some())?;
+                let auth_mode = resolve_auth_mode(
+                    auth_mode.as_deref(),
+                    api_key.is_some() || api_key_file.is_some(),
+                )?;
                 let entry = ServerEntry {
                     url,
                     auth_mode,
                     api_key,
+                    api_key_file: api_key_file.map(absolutize_key_file),
                     user_id: user,
                     enabled: !disabled,
                 };
                 let reload = daemon_reload_base_url(config);
-                run_add(&config_path, &name, entry, reload.as_deref()).await?;
+                let outcome = run_add(&config_path, &name, entry, reload.as_deref()).await?;
+                if let Some(key_file) = &outcome.stored_key_file {
+                    println!(
+                        "{} is a dotfiles-managed symlink, so the API key was not written into \
+                         it: stored in {} (mode 0600) and referenced as api_key_file",
+                        config_path.display(),
+                        key_file.display()
+                    );
+                }
                 println!("Added server '{name}' to {}", config_path.display());
                 Ok(())
             }
@@ -144,13 +172,26 @@ fn resolve_auth_mode(explicit: Option<&str>, has_api_key: bool) -> Result<Server
     }
 }
 
+/// What [`run_add`] did beyond writing the catalog entry.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AddOutcome {
+    /// Set when an inline `--api-key` was diverted into a key file because the
+    /// config is dotfiles-managed; the entry references it via `api_key_file`.
+    pub stored_key_file: Option<PathBuf>,
+}
+
 /// Add or replace `[servers.<name>]`, then signal the daemon reload (best-effort).
+///
+/// An inline API key is never written into a managed (symlinked) config: it is
+/// moved into `<config dir>/keys/<name>.apikey` first (see the module docs).
+/// A referenced key file must already resolve to a key, so a typo surfaces
+/// here rather than as a server that silently never authenticates.
 pub async fn run_add(
     config_path: &Path,
     name: &str,
-    entry: ServerEntry,
+    mut entry: ServerEntry,
     reload_base_url: Option<&str>,
-) -> Result<()> {
+) -> Result<AddOutcome> {
     if name.trim().is_empty() {
         bail!("server name must not be empty");
     }
@@ -160,9 +201,93 @@ pub async fn run_add(
     url::Url::parse(entry.url.trim())
         .map_err(|err| anyhow!("invalid server url '{}': {err}", entry.url))?;
 
+    let mut outcome = AddOutcome::default();
+    if entry.api_key_file.is_some() {
+        match entry
+            .resolve_api_key()
+            .map_err(|err| anyhow!("invalid server '{name}': {err}"))?
+        {
+            Some(_) => {}
+            None => bail!("invalid server '{name}': the api key file is empty"),
+        }
+    } else if entry.api_key.is_some() && config_core::writer::is_managed_path(config_path) {
+        let key = entry.api_key.take().unwrap_or_default();
+        let key_file = store_api_key_file(config_path, name, &key)?;
+        entry.api_key_file = Some(key_file.clone());
+        outcome.stored_key_file = Some(key_file);
+    }
+
     write_server_entry(config_path, name, &entry)?;
     signal_reload_best_effort(reload_base_url).await;
-    Ok(())
+    Ok(outcome)
+}
+
+/// A relative `--api-key-file` is resolved against the current directory now:
+/// the daemon reading the catalog later runs elsewhere. `~/...` is kept
+/// verbatim (it is expanded at use time) so the catalog stays portable.
+fn absolutize_key_file(path: PathBuf) -> PathBuf {
+    if path.is_absolute() || path.starts_with("~") {
+        return path;
+    }
+    std::path::absolute(&path).unwrap_or(path)
+}
+
+/// Write `key` to `<dir of config_path>/keys/<name>.apikey` (`0600`, directory
+/// created `0700`) and return the file's path.
+///
+/// The directory is the *link's* (e.g. `~/.config/agent-harbor`), never the
+/// resolved target's — the target lives in the dotfiles checkout the key must
+/// stay out of. If the link's directory is itself a symlink (GNU stow folded
+/// it into the checkout), `keys/` would land in the checkout too, so that case
+/// is refused with a pointer to `--api-key-file`.
+fn store_api_key_file(config_path: &Path, name: &str, key: &str) -> Result<PathBuf> {
+    let valid_name = !name.starts_with('.')
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'));
+    if !valid_name {
+        bail!(
+            "server name '{name}' cannot be used as a key file name; use letters, digits, \
+             '-', '_' or '.', or pass --api-key-file"
+        );
+    }
+    let dir = config_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        bail!(
+            "{} is a symlinked (dotfiles-managed) directory, so a key file stored there would \
+             land in the managed tree; write the key to a file outside it and pass \
+             --api-key-file <path>",
+            dir.display()
+        );
+    }
+    let keys_dir = dir.join("keys");
+    if !keys_dir.exists() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&keys_dir)
+            .with_context(|| format!("failed to create key directory '{}'", keys_dir.display()))?;
+    }
+    let key_file = keys_dir.join(format!("{name}.apikey"));
+    config_core::writer::write_text_atomically_with(
+        &key_file,
+        &format!("{}\n", key.trim()),
+        &config_core::writer::AtomicWriteOptions {
+            new_file_mode: Some(0o600),
+            private: true,
+        },
+    )
+    .with_context(|| format!("failed to store the API key in '{}'", key_file.display()))?;
+    Ok(key_file)
 }
 
 /// Remove `[servers.<name>]`, then signal the daemon reload (best-effort).
@@ -271,7 +396,8 @@ async fn signal_reload_best_effort(reload_base_url: Option<&str>) {
 }
 
 /// Insert/replace `[servers.<name>]` in the TOML document at `path`, preserving
-/// every other key, comment, and formatting. Writes atomically at `0600`.
+/// every other key, comment, and formatting. Writes atomically (see the
+/// module docs for the permission and symlink rules).
 fn write_server_entry(path: &Path, name: &str, entry: &ServerEntry) -> Result<()> {
     let mut doc = read_document(path)?;
 
@@ -294,13 +420,16 @@ fn write_server_entry(path: &Path, name: &str, entry: &ServerEntry) -> Result<()
     if let Some(api_key) = &entry.api_key {
         table["api_key"] = value(api_key.as_str());
     }
+    if let Some(api_key_file) = &entry.api_key_file {
+        table["api_key_file"] = value(api_key_file.to_string_lossy().as_ref());
+    }
     if let Some(user_id) = &entry.user_id {
         table["user_id"] = value(user_id.as_str());
     }
     table["enabled"] = value(entry.enabled);
     servers.insert(name, Item::Table(table));
 
-    write_document_atomic_0600(path, &doc.to_string())
+    write_catalog_document(path, &doc.to_string(), entry.api_key.is_some())
 }
 
 /// Remove `[servers.<name>]` from the document at `path`, atomically.
@@ -317,7 +446,7 @@ fn remove_server_entry(path: &Path, name: &str) -> Result<()> {
     if !removed {
         bail!("server '{name}' is not configured in {}", path.display());
     }
-    write_document_atomic_0600(path, &doc.to_string())
+    write_catalog_document(path, &doc.to_string(), false)
 }
 
 fn read_document(path: &Path) -> Result<Document> {
@@ -341,72 +470,23 @@ fn read_document(path: &Path) -> Result<Document> {
     })
 }
 
-/// Write `contents` to `path` atomically (temp file in the same directory,
-/// `fsync`, then `rename`) with `0600` permissions.
+/// Write the catalog document through the shared config writer.
 ///
-/// The temp+rename is what makes the write atomic: a reader either sees the old
-/// complete file or the new complete file, never a half-written one, and an
-/// interrupted run cannot truncate the config. `0600` because a server entry may
-/// carry a secret `api_key`.
-fn write_document_atomic_0600(path: &Path, contents: &str) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    std::fs::create_dir_all(&parent)
-        .with_context(|| format!("failed to create config directory '{}'", parent.display()))?;
-
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config.toml");
-    let temp = parent.join(format!(".{file_name}.{}.tmp", std::process::id()));
-
-    let write_result = (|| -> std::io::Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&temp)?;
-        file.write_all(contents.as_bytes())?;
-        // fsync the file so the bytes are durable before the rename publishes it.
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_result {
-        let _ = std::fs::remove_file(&temp);
-        return Err(anyhow!(
-            "failed to write config '{}': {err}",
-            temp.display()
-        ));
-    }
-
-    // On some platforms create+truncate can widen an existing temp's mode; pin
-    // it to 0600 explicitly before publishing.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if let Err(err) = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600)) {
-            let _ = std::fs::remove_file(&temp);
-            return Err(anyhow!(
-                "failed to set 0600 on config '{}': {err}",
-                temp.display()
-            ));
-        }
-    }
-
-    std::fs::rename(&temp, path).map_err(|err| {
-        let _ = std::fs::remove_file(&temp);
-        anyhow!("failed to replace config '{}': {err}", path.display())
-    })?;
-
-    // Best-effort directory fsync so the rename itself is durable.
-    #[cfg(unix)]
-    if let Ok(dir) = std::fs::File::open(&parent) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+/// A new file is created `0600` (it may come to hold a secret). An existing
+/// file keeps its mode — a config tracked in a dotfiles checkout must not have
+/// its permissions churned — unless `holds_inline_secret`, in which case it is
+/// narrowed to owner-only, since an inline `api_key` is secret credential
+/// material. (Inline keys are only ever written into unmanaged configs; see
+/// [`run_add`].)
+fn write_catalog_document(path: &Path, contents: &str, holds_inline_secret: bool) -> Result<()> {
+    config_core::writer::write_text_atomically_with(
+        path,
+        contents,
+        &config_core::writer::AtomicWriteOptions {
+            new_file_mode: Some(0o600),
+            private: holds_inline_secret,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -444,7 +524,7 @@ mod tests {
             );
             let entry = &listing["servers"][format!("server-{index}")];
             assert!(
-                entry.get("api_key").is_none(),
+                entry.get("api_key").is_none() && entry.get("api_key_file").is_none(),
                 "listing must contain metadata only"
             );
             assert_eq!(entry["url"], "https://harbor.example");
@@ -485,6 +565,7 @@ mod tests {
             url: url.to_string(),
             auth_mode: ServerAuthMode::ApiKey,
             api_key: Some(key.to_string()),
+            api_key_file: None,
             user_id: Some("alice".to_string()),
             enabled: true,
         }
@@ -606,6 +687,7 @@ mod tests {
                 url: "http://192.168.1.100:4000".to_string(),
                 auth_mode: ServerAuthMode::Header,
                 api_key: None,
+                api_key_file: None,
                 user_id: Some("alice".to_string()),
                 enabled: true,
             },
@@ -716,5 +798,222 @@ mod tests {
         }
         drop(seen);
         server.abort();
+    }
+
+    fn key_file_entry(url: &str, key_file: &Path) -> ServerEntry {
+        ServerEntry {
+            url: url.to_string(),
+            auth_mode: ServerAuthMode::ApiKey,
+            api_key: None,
+            api_key_file: Some(key_file.to_path_buf()),
+            user_id: None,
+            enabled: true,
+        }
+    }
+
+    #[cfg(unix)]
+    fn is_symlink(path: &Path) -> bool {
+        std::fs::symlink_metadata(path).unwrap().file_type().is_symlink()
+    }
+
+    /// `ah servers add --api-key-file <path>` records the reference (no inline
+    /// key), and the entry resolves the key from the file.
+    #[tokio::test]
+    async fn add_with_api_key_file_records_the_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let key_file = dir.path().join("dev.key");
+        std::fs::write(&key_file, "file-secret\n").unwrap();
+
+        let outcome = run_add(
+            &path,
+            "dev",
+            key_file_entry("https://dev.example", &key_file),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.stored_key_file, None);
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("api_key_file"), "{content}");
+        assert!(
+            !content.contains("file-secret"),
+            "the key must not be inlined"
+        );
+        let dev = load_catalog(&path).unwrap().remove("dev").unwrap();
+        assert_eq!(dev.api_key, None);
+        assert_eq!(
+            dev.resolve_api_key().unwrap().as_deref(),
+            Some("file-secret")
+        );
+        let table = format_servers_table(&load_catalog(&path).unwrap());
+        assert!(!table.contains("file-secret") && !table.contains("dev.key"));
+    }
+
+    /// A key file that does not exist (or is empty) is rejected at add time.
+    #[tokio::test]
+    async fn add_with_missing_or_empty_api_key_file_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let missing = dir.path().join("missing.key");
+        let err = run_add(
+            &path,
+            "dev",
+            key_file_entry("https://dev.example", &missing),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("missing.key"), "{err:#}");
+        let empty = dir.path().join("empty.key");
+        std::fs::write(&empty, "\n").unwrap();
+        assert!(
+            run_add(
+                &path,
+                "dev",
+                key_file_entry("https://dev.example", &empty),
+                None
+            )
+            .await
+            .is_err()
+        );
+        assert!(!path.exists(), "a rejected add must not write the config");
+    }
+
+    /// Inline `--api-key` into a dotfiles-managed (symlinked) config: the key
+    /// goes to `<link dir>/keys/<name>.apikey` (0600, dir 0700), the config
+    /// target records `api_key_file` and never the secret, and the link stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn add_inline_key_into_symlinked_config_stores_a_key_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotfiles = dir.path().join("dotfiles");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        let source = dotfiles.join("config.toml");
+        std::fs::write(&source, "# tracked in git\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let config_dir = dir.path().join("home/.config/agent-harbor");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let link = config_dir.join("config.toml");
+        std::os::unix::fs::symlink(&source, &link).unwrap();
+        let secret = "sk-inline-secret-0123456789";
+
+        let outcome = run_add(
+            &link,
+            "dev",
+            api_key_entry("https://dev.example", secret),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let key_file = config_dir.join("keys").join("dev.apikey");
+        assert_eq!(outcome.stored_key_file.as_deref(), Some(key_file.as_path()));
+        assert!(is_symlink(&link), "the config symlink must survive");
+        let content = std::fs::read_to_string(&source).unwrap();
+        assert!(
+            !content.contains(secret),
+            "secret leaked into the managed config"
+        );
+        assert!(content.contains("api_key_file") && content.contains("# tracked in git"));
+        assert_eq!(
+            mode_of(&source),
+            0o644,
+            "a managed file's mode must not change"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&key_file).unwrap(),
+            format!("{secret}\n")
+        );
+        assert_eq!(mode_of(&key_file), 0o600);
+        assert_eq!(mode_of(&config_dir.join("keys")), 0o700);
+        assert!(
+            !dotfiles.join("keys").exists(),
+            "keys must not land beside the target"
+        );
+        let dev = load_catalog(&link).unwrap().remove("dev").unwrap();
+        assert_eq!(dev.api_key, None);
+        assert_eq!(dev.resolve_api_key().unwrap().as_deref(), Some(secret));
+    }
+
+    /// A plain (non-symlink) config keeps today's inline behaviour.
+    #[tokio::test]
+    async fn add_inline_key_into_plain_config_stays_inline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let outcome = run_add(
+            &path,
+            "dev",
+            api_key_entry("https://dev.example", "inline"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.stored_key_file, None);
+        let dev = load_catalog(&path).unwrap().remove("dev").unwrap();
+        assert_eq!(dev.api_key.as_deref(), Some("inline"));
+        assert_eq!(dev.api_key_file, None);
+        assert!(!dir.path().join("keys").exists());
+    }
+
+    /// A stow-folded config directory (the directory itself is the symlink)
+    /// would put `keys/` into the checkout: refused, nothing written.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn add_inline_key_into_folded_config_dir_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("dotfiles/agent-harbor");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::write(checkout.join("config.toml"), "").unwrap();
+        let folded = dir.path().join("agent-harbor");
+        std::os::unix::fs::symlink(&checkout, &folded).unwrap();
+        let path = folded.join("config.toml");
+
+        let err = run_add(
+            &path,
+            "dev",
+            api_key_entry("https://dev.example", "s3cret"),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("--api-key-file"), "{err:#}");
+        assert!(!checkout.join("keys").exists());
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("config.toml")).unwrap(),
+            ""
+        );
+    }
+
+    /// `add`/`remove` on a plain existing config keep its mode unless an
+    /// inline secret is written (then narrowed to 0600).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn catalog_writes_keep_mode_unless_inlining_a_secret() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let header = ServerEntry {
+            url: "https://h.example".into(),
+            auth_mode: ServerAuthMode::Header,
+            api_key: None,
+            api_key_file: None,
+            user_id: None,
+            enabled: true,
+        };
+        run_add(&path, "h", header, None).await.unwrap();
+        assert_eq!(mode_of(&path), 0o644);
+        run_remove(&path, "h", None).await.unwrap();
+        assert_eq!(mode_of(&path), 0o644);
+        run_add(&path, "k", api_key_entry("https://k.example", "x"), None)
+            .await
+            .unwrap();
+        assert_eq!(mode_of(&path), 0o600);
     }
 }

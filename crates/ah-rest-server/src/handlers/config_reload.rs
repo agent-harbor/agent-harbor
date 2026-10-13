@@ -121,6 +121,12 @@ fn reload_servers(
         entry
             .validate()
             .map_err(|err| ServerError::BadRequest(format!("server '{name}': {err}")))?;
+        // A referenced `api_key_file` that cannot be read is the same class of
+        // failure as a missing inline key: surface it now, not as a server that
+        // silently never authenticates.
+        entry
+            .resolve_api_key()
+            .map_err(|err| ServerError::BadRequest(format!("server '{name}': {err}")))?;
     }
 
     // Remote-Mode M4: re-point the workstation daemon's multi-server tray
