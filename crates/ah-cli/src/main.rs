@@ -95,30 +95,6 @@ fn terminate_for_broken_stdout() -> ! {
     std::process::exit(0);
 }
 
-/// Drive `ah` from a thread whose stack we size ourselves.
-///
-/// This replaces `#[tokio::main]`, which runs `block_on` on the process main
-/// thread and therefore inherits whatever stack the platform handed that
-/// thread — 8 MiB on macOS, Linux and Windows alike. `ah server start` lands
-/// close enough to that limit for the target to decide the outcome: the
-/// daemon's `run_unified_server` future awaits
-/// `ah_rest_server::Server::with_state`, and the resulting chain of `poll`
-/// frames measures ~7.8 MiB on x86_64 Windows in a `dev` build — about 3%
-/// *under* the default, not over it. On the aarch64 macOS runners the same
-/// chain did not fit, and the spawned review-recording daemon died with
-///
-///     thread 'main' has overflowed its stack
-///     fatal runtime error: stack overflow, aborting
-///
-/// after logging "Runner started" and before it could signal readiness, which
-/// surfaced as `remote_review_projects_only_selected_provenance_into_private_child_store`
-/// (a test of the since-retired Rust `ah review` loop) failing with "daemon exited during initialisation before signalling
-/// readiness after 5 attempt(s)".
-///
-/// See `ah_core::async_entrypoint` for the bisection this is based on, its
-/// methodology, and what is and is not claimed per architecture. The runtime
-/// configuration below is exactly what `#[tokio::main]` builds, so nothing
-/// about scheduling changes; only the stack under it does.
 /// The supervisor's stderr is the agent's terminal, so an incomplete
 /// retirement goes to its own log file. Supervision has ended and lifecycle
 /// signals stay blocked, so starting the logging thread here is safe.
@@ -143,6 +119,30 @@ fn report_command_supervisor_exit(exit: &ah_proc_contain::command_supervisor::Ex
     }
 }
 
+/// Drive `ah` from a thread whose stack we size ourselves.
+///
+/// This replaces `#[tokio::main]`, which runs `block_on` on the process main
+/// thread and therefore inherits whatever stack the platform handed that
+/// thread — 8 MiB on macOS, Linux and Windows alike. `ah server start` lands
+/// close enough to that limit for the target to decide the outcome: the
+/// daemon's `run_unified_server` future awaits
+/// `ah_rest_server::Server::with_state`, and the resulting chain of `poll`
+/// frames measures ~7.8 MiB on x86_64 Windows in a `dev` build — about 3%
+/// *under* the default, not over it. On the aarch64 macOS runners the same
+/// chain did not fit, and the spawned review-recording daemon died with
+///
+///     thread 'main' has overflowed its stack
+///     fatal runtime error: stack overflow, aborting
+///
+/// after logging "Runner started" and before it could signal readiness, which
+/// surfaced as `remote_review_projects_only_selected_provenance_into_private_child_store`
+/// (a test of the since-retired Rust `ah review` loop) failing with "daemon exited during initialisation before signalling
+/// readiness after 5 attempt(s)".
+///
+/// See `ah_core::async_entrypoint` for the bisection this is based on, its
+/// methodology, and what is and is not claimed per architecture. The runtime
+/// configuration below is exactly what `#[tokio::main]` builds, so nothing
+/// about scheduling changes; only the stack under it does.
 fn main() -> Result<()> {
     #[cfg(unix)]
     if let Some(exit) = ah_proc_contain::command_supervisor::run_if_requested()? {
