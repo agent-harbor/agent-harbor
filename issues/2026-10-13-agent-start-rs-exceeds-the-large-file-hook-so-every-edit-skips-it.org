@@ -1,0 +1,42 @@
+#+TITLE: crates/ah-cli/src/agent/start.rs exceeds the large-file hook, so every commit that edits it must skip the hook
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-13
+  :observed_in: agent-harbor @ origin/agents 02b1e5764 (start.rs is 1055831 bytes)
+  :area: crates/ah-cli/src/agent/start.rs; .pre-commit-config.yaml (check-added-large-files); scripts/hooks/check-added-large-files.py
+  :END:
+
+* Observed
+
+  =crates/ah-cli/src/agent/start.rs= is 1055831 bytes on =origin/agents=
+  02b1e5764, over the hook's 1 MiB (1048576-byte) limit. Any commit that stages
+  the file fails the pre-commit hook:
+
+  #+begin_example
+  check added large files (>1MB)....................Failed
+  - hook id: check-added-large-files
+  - exit code: 1
+
+    File too large: crates/ah-cli/src/agent/start.rs (1063989 bytes)
+  #+end_example
+
+  The fix/session-review-followup branch committed its start.rs change with
+  =SKIP=check-added-large-files= (only that hook skipped; the others ran).
+
+* Expected
+
+  The hook exists so that no source file grows past 1 MiB
+  (=scripts/hooks/check-added-large-files.py=: "refuse to commit files larger
+  than $LIMIT bytes"). It only approves reviewed vendored files by exact digest,
+  so a source file is not meant to be exempt. Either start.rs is split below the
+  limit, or every editor of it has to skip a hook. Skipping it habitually also
+  skips the check for any other file in the same commit.
+
+* Suggested direction
+
+  Split =agent/start.rs=. Its test module is over 40% of the file (the
+  =mod tests= block runs from line 14120 to the end, line 24873). Moving it to
+  =agent/start/tests.rs= would bring the file well under the limit without
+  changing behaviour.

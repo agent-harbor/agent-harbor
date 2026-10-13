@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-10-12
-  :observed_in: agent-harbor @ fix/session-review-followup (after 7112a97ac)
+  :observed_in: agent-harbor @ fix/session-review-followup (after 53449c705)
   :area: crates/ah-agents/src/acp_session.rs (retryable turn handling), native PTY/passthrough recorder paths in crates/ah-tui/src/record.rs, crates/ah-rest-server/src/executor.rs
   :END:
 
@@ -29,10 +29,10 @@
     =retryable_prompt_error= holds and the session is not one-turn, the turn's
     status becomes =Paused=, no =turn_failure= is recorded, and nothing is
     published. Retryable now means ACP =-32800= or a bridge =errorKind= of
-    =rate_limit= / =server_error= (7112a97ac). A caller waiting on
+    =rate_limit= / =server_error= (53449c705). A caller waiting on
     =ah agent monitor= hears nothing until someone prompts again.
   - *Native PTY and passthrough Claude/Codex sessions, and the REST executor.*
-    Reported by the independent host review of 81e2d50f8/521a7c521 as
+    Reported by the independent host review of 1ae4ba88e/d8e336f99 as
     unchanged by this branch; not re-measured in this session.
 
 * Expected

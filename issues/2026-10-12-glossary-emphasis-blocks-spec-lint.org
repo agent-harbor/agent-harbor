@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-10-12
-  :observed_in: agent-harbor @ ab6e9407b plus session-review-followup working tree
+  :observed_in: agent-harbor @ 8b2235a8b plus session-review-followup working tree
   :area: specs/Glossary.md:464, just lint-specs
   :END:
 

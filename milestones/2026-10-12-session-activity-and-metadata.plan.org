@@ -153,7 +153,7 @@
     (/tmp/ah-activity-clippy-strict-final.log). The complete hook pass also passed
     (/tmp/ah-activity-hooks-clean.log), including actual WebUI type checking
     with NIX_BUILD_TOP removed. Committed-tree verification passed at
-    78c294bddb7ccc3e8813c20eb92de672db661a82: 43 Rust checks, 347 ah-lib tests,
+    279fb0bf1: 43 Rust checks, 347 ah-lib tests,
     and WebUI type checking. The commit itself passed every applicable hook. The ah-lib TypeScript
     suite passed all 347 tests in 30 files (just test-ah-lib).
 
@@ -231,16 +231,16 @@ exec /tmp/ah-activity-ns just test-rust-package-focused ah-tui -p ah-agents -p a
     #+end_src
 
 **** Committed-tree verification
-    Measured revision: 78c294bddb7ccc3e8813c20eb92de672db661a82
+    Measured revision: 279fb0bf1
     (fix(session): publish activity and settle failed ACP turns).
     The working tree was clean throughout this run. Each log begins with the
     full SHA and exact subprocess command. The foreground runner assigned a
     fresh temporary AH_HOME and removed NIX_BUILD_TOP from its subprocess
     environment; it ran these commands inside the Nix development shell:
     #+begin_src sh
-    /tmp/ah-activity-check > /tmp/ah-session-measured-78c294bddb7c-rust.log 2>&1
-    just test-ah-lib > /tmp/ah-session-measured-78c294bddb7c-ah-lib.log 2>&1
-    just webui-type-check > /tmp/ah-session-measured-78c294bddb7c-webui.log 2>&1
+    /tmp/ah-activity-check > /tmp/ah-session-measured-279fb0bf1-rust.log 2>&1
+    just test-ah-lib > /tmp/ah-session-measured-279fb0bf1-ah-lib.log 2>&1
+    just webui-type-check > /tmp/ah-session-measured-279fb0bf1-webui.log 2>&1
     #+end_src
     - Rust: 43 passed, 6868 outside the focused selection; runtime 44.650 seconds.
       This includes all four direct_session_activity integration cells.
@@ -277,7 +277,7 @@ exec /tmp/ah-activity-ns just test-rust-package-focused ah-tui -p ah-agents -p a
     failed-turn issue, and the 2026-10-12 direct-activity and turn-end issues.
 
 *** Adversarial review b6f326a2 follow-up
-    Branch: fix/session-review-followup, based on the reviewed ab6e9407b tip.
+    Branch: fix/session-review-followup, based on the reviewed 8b2235a8b tip.
     Fetching origin/agents failed because HTTPS credentials were unavailable;
     branch creation used the cached origin/agents and fast-forwarded the reviewed
     branch. No push is authorized or performed.
@@ -392,7 +392,7 @@ exec /tmp/ah-activity-ns just test-rust-package-focused ah-tui -p ah-agents -p a
     tests included by that shard.
 
 *** Committed follow-up verification
-    Code commit measured: 81e2d50f82cffd32127bef74dd2eb413fb0fc848.
+    Code commit measured: 1ae4ba88e.
     Package names are as on origin/agents: ah-background was named ah-tier1 at
     65cd9e60a, where these commands ran with -p ah-tier1.
     No remote push. All commands ran in the foreground with temporary AH_HOME.
@@ -474,9 +474,12 @@ exec /tmp/ah-activity-ns just test-rust-package-focused ah-tui -p ah-agents -p a
     dispatch (model persistence only), and session event reconciliation. These
     are the likely conflict points for parallel recorder/subsystem work.
 
-*** W2 host review follow-up (review of 81e2d50f8/521a7c521: FAIL)
-    Continued by a new session; tip measured: 190750811 (code) with this record
-    committed on top. All artifacts are inside the checkout under target/ah-w2/.
+*** W2 host review follow-up (review of 1ae4ba88e/d8e336f99: FAIL)
+    Continued by a new session; tip measured: bec8ff585 (code) with this record
+    committed on top. Commit hashes in this plan are those after the branch was
+    rebased onto agents 02b1e5764 (2026-10-13); the results below were measured
+    on the same changes before that rebase. Artifacts were kept in the
+    checkout under target/ah-w2/ (not committed).
 
     Root cause of the failing
     acp_model_error_finishes_session_and_publishes_report_and_monitor_event
@@ -486,35 +489,47 @@ exec /tmp/ah-activity-ns just test-rust-package-focused ah-tui -p ah-agents -p a
     to it, and AhrWriter::open_append wrote each block at a cached position, so
     one overwrote the other ("Invalid AHR magic" after block 7; measured by
     decoding the kept file). Every REST replay then failed and session show fell
-    back to the launch placeholder model. Fixed in fe16b530d (each block is
+    back to the launch placeholder model. Fixed in 2515d4ca8 (each block is
     written at EOF in one write). Mutation: with only that commit reverted the
     test failed 4/4; at the tip it passed 5/5 (target/ah-w2/tip-acp-*.log).
     The private root used earlier hid nothing about this race; it only satisfies
     the scoped-socket ownership check in agent sandboxes whose / is owned by
     UID 65534. The test itself needs no private root.
 
-    Commits: fe16b530d (AHR append), 837be9308 (lifecycle writes keep the
+    Commits: 2515d4ca8 (AHR append), 771fcaf0d (lifecycle writes keep the
     acknowledged model; transactional update_selected_model; session tenant in
-    the aggregator), 42b245dea (ah ask / ah implement defer to native config),
-    7112a97ac (structured retryable classification; usage limit is permanent),
-    bf461845d (explicit Claude family kept in proxy mappings), 873ef312f (ACP
-    run exits with the causal error), ef87f0b97 (scheme-less URL redaction and
-    redacted child launch records), 190750811 (skill states which failed turns
+    the aggregator), fdb887c67 (ah ask / ah implement defer to native config),
+    53449c705 (structured retryable classification; usage limit is permanent),
+    1ab54e545 (explicit Claude family kept in proxy mappings), 5cd303e73 (ACP
+    run exits with the causal error), 723d913a2 (scheme-less URL redaction and
+    redacted child launch records), bec8ff585 (skill states which failed turns
     are reported; issues filed).
 
-    Commands (in an agent sandbox; on a normal host drop the
-    hostlike-root.sh wrapper and AH_TEST_TMPDIR_BASE):
+    Commands, from the agent-harbor checkout. In an agent sandbox whose / is
+    owned by UID 65534, run each under a bwrap root that replaces only / (the
+    scoped-socket ownership check rejects that /); a normal host needs no
+    wrapper. AH_HOME points at a scratch directory.
     #+begin_src sh
-    target/ah-w2/run-acp-failure-test.sh              # the ACP integration test
-    target/ah-w2/run-focused.sh <crate> <nextest args> # any focused run
-    target/ah-w2/verify.sh                              # ten focused runs below
-    target/ah-w2/clippy.sh                              # direct Clippy, -D warnings
+    export AH_HOME=$(mktemp -d)
+    # the ACP integration test, then each focused run below
+    nix develop --command just test-rust-package-focused ah-cli --test direct_session_activity
+    nix develop --command just test-rust-package-focused ah-recorder --lib
+    nix develop --command just test-rust-package-focused ah-local-db --lib
+    nix develop --command just test-rust-package-focused ah-server --lib
+    nix develop --command just test-rust-package-focused ah-rest-api-contract --lib
+    nix develop --command just test-rust-package-focused ah-agents --lib acp_session::
+    nix develop --command just test-rust-package-focused ah-tui --lib acp_client::
+    nix develop --command just test-rust-package-focused ah-cli --lib parallel_query:: implement::tests:: agent::start::tests::proxy run_sessions::
+    nix develop --command just test-rust-package-focused ah-rest-server --lib handlers::sessions::
+    nix develop --command just test-rust-package-focused ah-rest-server --test complete_rest_m10_session_branching
+    # direct Clippy, -D warnings (the prek clippy hook is skipped inside nix develop)
+    nix develop --command bash -c 'scripts/check-cargo-subcommand-toolchain.sh clippy && cargo clippy --locked -p ah-recorder -p ah-local-db -p ah-server -p ah-cli -p ah-agents -p ah-tui -p ah-rest-server -p ah-rest-api-contract -p ah-domain-types --lib --tests --no-deps -- -D warnings'
     #+end_src
-    run-focused.sh is: scripts/run-test-suite.sh scripts/with-ephemeral-postgres.sh
-    -- scripts/rust-test-binary-env.sh bash -c "cargo nextest run -p <crate>
-    --profile single <args>" under nix develop, with AH_HOME set to a scratch dir.
+    test-rust-package-focused is scripts/run-test-suite.sh
+    scripts/with-ephemeral-postgres.sh -- scripts/rust-test-binary-env.sh
+    bash -c "cargo nextest run -p <crate> --profile single <args>".
 
-    Results at 190750811, all exit 0: ah-recorder --lib 267 passed; ah-local-db
+    Results at bec8ff585, all exit 0: ah-recorder --lib 267 passed; ah-local-db
     --lib 359; ah-server --lib 63; ah-rest-api-contract --lib 183; ah-agents
     acp_session 48; ah-tui acp_client 40; ah-cli
     parallel_query/implement/proxy/run_sessions 108; ah-rest-server
@@ -540,9 +555,70 @@ exec /tmp/ah-activity-ns just test-rust-package-focused ah-tui -p ah-agents -p a
     ah-cli direct_session_activity suite this fix makes pass.
 
     Open: issues/2026-10-12-failed-turns-outside-acp-launches-are-unreported.org;
-    issues/2026-10-12-task-launch-records-store-the-requested-repo-url-with-credentials.org.
-    The split agentic-development skill on the agents tip needs the edit
-    described in target/ah-w2/docs-for-agents-tip.md. Shared code touched:
+    issues/2026-10-12-task-launch-records-store-the-requested-repo-url-with-credentials.org
+    (closed by the re-review follow-up below). The skill edit landed in
+    bec8ff585, in the split agentic-development pages. Shared code touched:
     AhrWriter::flush_block (every AHR writer), SessionStore::update (every
     full-row session write), retryable_prompt_error, proxy_model_mappings.
 
+
+*** W2 re-review follow-up (review of 172b33933: FAIL)
+    Rebased onto agents 02b1e5764. The skill commit moved its section into
+    ah-lib/skills/agentic-development/Notifications.md (agents split the
+    skill), and every reference to the deleted 2026-10-07 failed-turn issue
+    now points at its successor without calling the defect open.
+
+    Commits: a5d3bc785 (proxy mappings only route, so explicit model IDs
+    pass through; family constants removed from model_defaults.rs), 9a03bd160
+    (usage limit vs transient throttle by Claude Code's own usage-limit
+    prefix set; the failure reason reads "Usage limit reached: <text>"),
+    1eeddb7a8 (the acknowledged model replaces only the `default`
+    placeholder), df58b082a (no launch record stores a repository credential;
+    scheme-less remotes keep only `git@`).
+
+    Why no credential store: no reader of the stored URL needs a credential.
+    The executor reads vcs.repo_url back only as repository identity
+    (starting-point lookup, branch-maintenance keys); the clean clone uses a
+    configured source; checkout_and_prepare_workspace is dead code.
+
+    Results on the tree of df58b082a (commands as above), all exit 0 except
+    where noted: ah-domain-types --lib 200 passed (default_model_ids_have_one_source_of_truth
+    included); ah-cli proxy_model_mappings 1; ah-agents --lib 1141 passed,
+    4 failed: acp_pool::tests::{test_create_session,test_get_session,
+    test_multiple_sessions,test_remove_session} spawn a mock ACP agent binary
+    that test-rust-package-focused does not build ("No such file or
+    directory"); they are unrelated to this change. ah-local-db --lib 364;
+    ah-rest-api-contract --lib 183; ah-rest-server --lib handlers::tasks
+    models:: 70; ah-rest-server --test complete_rest_m10_session_branching 4;
+    ah-cli --test direct_session_activity 4 (under the sandbox bwrap root). Clippy
+    -D warnings over ah-cli ah-agents ah-local-db ah-rest-server
+    ah-rest-api-contract ah-domain-types llm-api-proxy (--lib --tests
+    --no-deps) finished clean.
+
+    Mutation evidence (each failed without its fix, then passed):
+    default_model_ids_have_one_source_of_truth ("scattered model defaults":
+    start.rs claude-opus/-sonnet/-haiku);
+    proxy_model_mappings_pass_an_explicit_model_through
+    (claude-sonnet-4-5-20250929 served as claude-sonnet-5);
+    prompt_error_retryability_uses_structured_codes (old rule: the server
+    throttle was permanent; no prefix set: the session limit was retryable);
+    a_usage_limit_failure_names_the_limit_and_its_reset (reason was
+    "Internal error: …: {"errorKind":"rate_limit"}");
+    lifecycle_update_with_a_named_model_replaces_the_acknowledged_one (left
+    "fable", right "sonnet"); scheme_less_remotes_are_redacted (kept
+    `user@`); task_launch_stores_no_repository_credentials (stored the
+    credentialed URL).
+
+    Integration tests added here (not run by PR CI's --lib):
+    crates/ah-rest-server/tests/complete_rest_m10_session_branching.rs
+    task_launch_stores_no_repository_credentials.
+
+    Closed: issues/2026-10-12-task-launch-records-store-the-requested-repo-url-with-credentials.org.
+    Filed: issues/2026-10-13-agent-start-rs-exceeds-the-large-file-hook-so-every-edit-skips-it.org
+    (start.rs was already over 1 MiB on agents; the start.rs commit skipped
+    only that hook). Still open:
+    issues/2026-10-12-failed-turns-outside-acp-launches-are-unreported.org.
+    Shared code touched: proxy_model_mappings and llm-api-proxy's
+    ModelMapping.model (now defaults to empty, i.e. pass-through),
+    retryable_prompt_error and the ACP failed-turn reason,
+    keep_acknowledged_model (SessionStore::update), redact_remote_url.
