@@ -14,6 +14,7 @@
 use crate::SubcommandOverrides;
 use crate::tui::FsSnapshotsType;
 use ah_config_types::sandbox::{SandboxConfig, SandboxMode};
+use ah_config_types::sandbox_defaults::{SandboxHostCapacity, resolve_sandbox_config_for_host};
 use ah_fs_snapshots::{
     FsSnapshotProvider, PreparedWorkspace, SnapshotProviderKind, WorkingCopyMode,
 };
@@ -828,7 +829,7 @@ pub struct SandboxRunArgs {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_high: Option<String>,
 
-    /// CPU quota and period (e.g., "80000 100000" for 80% of one core)
+    /// CPU quota and period (e.g., "400000 100000" for four CPUs' worth; no quota by default)
     #[arg(long = "cpu-max")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_max: Option<String>,
@@ -1213,6 +1214,18 @@ impl SandboxRunArgs {
         effective
     }
 
+    /// The effective configuration ([`Self::build_effective_config`]) with every
+    /// unset resource key resolved against `capacity`, through the same
+    /// function every launch path uses
+    /// ([`ah_config_types::sandbox_defaults::resolve_sandbox_config_for_host`]).
+    fn resolved_config(
+        &self,
+        config: Option<&SandboxConfig>,
+        capacity: &SandboxHostCapacity,
+    ) -> SandboxConfig {
+        resolve_sandbox_config_for_host(self.build_effective_config(config), capacity)
+    }
+
     /// Execute the sandbox run command with merged configuration.
     ///
     /// Configuration is merged with precedence: CLI flags > config file > defaults
@@ -1230,13 +1243,14 @@ impl SandboxRunArgs {
             "Sandbox run starting"
         );
 
-        // Build effective configuration by merging CLI args with config file settings
-        let effective_config = self.build_effective_config(config);
+        // Build effective configuration by merging CLI args with config file
+        // settings, then resolve the resource keys nobody set against this host.
+        let effective_config = self.resolved_config(config, &SandboxHostCapacity::detect());
 
         // Validate the effective configuration
         effective_config.validate().map_err(|e| anyhow::anyhow!("{}", e))?;
 
-        // Every Linux sandbox has default PID/CPU limits, so cgroup
+        // Every Linux sandbox has default PID/memory limits, so cgroup
         // enforcement is mandatory even when the caller supplies no explicit
         // limit flags. Delegation happens before preparing a writable
         // workspace, ensuring failure is closed and side-effect free.
@@ -1386,7 +1400,10 @@ impl SandboxRunArgs {
         let blacklist: Vec<PathBuf> =
             effective_config.blacklist_paths.iter().map(PathBuf::from).collect();
         #[allow(unused_variables)]
-        let tmpfs_size = effective_config.effective_tmpfs_size().to_string();
+        let tmpfs_size = effective_config
+            .tmpfs_size
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("sandbox tmpfs-size was not resolved for this host"))?;
         #[allow(unused_variables)]
         let mmap_exec_policy = effective_config.effective_mmap_exec_policy();
         #[allow(unused_variables)]
@@ -4532,6 +4549,24 @@ pub fn create_sandbox_from_args(
     )
 }
 
+/// The cgroup limits and `/tmp` size of an `ah agent start` sandbox: the
+/// `[sandbox]` defaults resolved against `capacity`, through the same function
+/// every launch path uses. `ah agent start` does not read `[sandbox]` limits
+/// from configuration yet (Sandbox Profiles SBP-M3 moves it onto the resolved
+/// `SandboxSpec`), so every resource key takes its host-relative default.
+#[cfg(target_os = "linux")]
+fn host_default_resources(
+    delegated_cgroup_root: PathBuf,
+    capacity: &SandboxHostCapacity,
+) -> Result<(CgroupConfig, String)> {
+    let resolved = resolve_sandbox_config_for_host(SandboxConfig::default(), capacity);
+    let cgroup = cgroup_config_for_limits(delegated_cgroup_root, &resolved.effective_limits())?;
+    let tmpfs_size = resolved
+        .tmpfs_size
+        .ok_or_else(|| anyhow::anyhow!("sandbox tmpfs-size was not resolved for this host"))?;
+    Ok((cgroup, tmpfs_size))
+}
+
 /// Build the local namespace sandbox from an already-acquired delegated cgroup.
 ///
 /// `ah agent start` acquires delegation before it scrubs recorder-owned
@@ -4551,10 +4586,8 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
     working_dir: Option<&Path>,
     delegated_cgroup_root: PathBuf,
 ) -> Result<sandbox_core::Sandbox> {
-    let cgroup = cgroup_config_for_limits(
-        delegated_cgroup_root,
-        &ah_config_types::sandbox::SandboxLimits::default(),
-    )?;
+    let (cgroup, tmpfs_size) =
+        host_default_resources(delegated_cgroup_root, &SandboxHostCapacity::detect())?;
     create_sandbox(SandboxArgs {
         allow_network,
         allow_containers,
@@ -4564,7 +4597,7 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
         mount_rw,
         overlay,
         working_dir,
-        tmpfs_size: None,
+        tmpfs_size: Some(&tmpfs_size),
         cgroup,
         // `ah agent start` runs interactive agents that keep state under
         // $HOME; they use the dynamic posture (spec §5.4.1, last paragraph).
@@ -8226,6 +8259,77 @@ mod tests {
         assert_eq!(config.memory.max, Some(1024 * 1024 * 1024));
         assert_eq!(config.memory.swap_max, Some(0));
         assert_eq!(config.cpu.max.as_deref(), Some("25000 100000"));
+    }
+
+    /// The incident host (24 CPUs, 128 GiB): what the local CLI launch paths
+    /// hand sandbox-core when nothing sets a limit.
+    #[cfg(target_os = "linux")]
+    fn incident_host() -> SandboxHostCapacity {
+        SandboxHostCapacity {
+            available_cpus: Some(24),
+            physical_memory_bytes: Some(128 << 30),
+        }
+    }
+
+    /// `ah agent start` (and `ah claude` / `ah codex`, which launch through it)
+    /// gives its sandbox host-relative limits: no CPU quota — before the fix
+    /// every agent sandbox got `cpu.max = 80000 100000`, 80% of one core — and
+    /// 80% of host memory, 256 PIDs per CPU, and a `/tmp` of half the memory
+    /// budget instead of 256 MiB.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agent_start_sandbox_gets_host_relative_resource_defaults() {
+        let (cgroup, tmpfs_size) =
+            host_default_resources(PathBuf::from("/delegated"), &incident_host())
+                .expect("resolve agent sandbox resources");
+        let memory_max = (128u64 << 30) * 8 / 10;
+        assert_eq!(cgroup.cpu.max, None, "no cpu.max quota by default");
+        assert_eq!(cgroup.memory.max, Some(memory_max));
+        assert_eq!(cgroup.memory.high, None);
+        assert_eq!(cgroup.memory.swap_max, Some(0));
+        assert_eq!(cgroup.pids.max, Some(24 * 256));
+        assert_eq!(tmpfs_size, (memory_max / 2).to_string());
+    }
+
+    /// `ah sandbox run` resolves the same defaults, and explicit values — from
+    /// the configuration file or from flags — win over them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_run_resolves_host_defaults_and_keeps_explicit_values() {
+        let args = sandbox_run_args_for_test();
+        let resolved = args.resolved_config(None, &incident_host());
+        resolved.validate().expect("resolved defaults validate");
+        let cgroup =
+            cgroup_config_for_limits(PathBuf::from("/delegated"), &resolved.effective_limits())
+                .expect("translate resolved limits");
+        let (agent_cgroup, agent_tmpfs) =
+            host_default_resources(PathBuf::from("/delegated"), &incident_host())
+                .expect("resolve agent sandbox resources");
+        assert_eq!(
+            cgroup, agent_cgroup,
+            "both CLI launch paths share one default policy"
+        );
+        assert_eq!(resolved.tmpfs_size.as_deref(), Some(agent_tmpfs.as_str()));
+
+        let file = SandboxConfig {
+            tmpfs_size: Some("1g".to_string()),
+            limits: Some(ah_config_types::sandbox::SandboxLimits {
+                cpu_max: Some("400000 100000".to_string()),
+                pids_max: Some(4096),
+                ..Default::default()
+            }),
+            ..SandboxConfig::default()
+        };
+        let mut args = sandbox_run_args_for_test();
+        args.memory_max = Some("8g".to_string());
+        let resolved = args.resolved_config(Some(&file), &incident_host());
+        let cgroup =
+            cgroup_config_for_limits(PathBuf::from("/delegated"), &resolved.effective_limits())
+                .expect("translate explicit limits");
+        assert_eq!(cgroup.cpu.max.as_deref(), Some("400000 100000"));
+        assert_eq!(cgroup.pids.max, Some(4096));
+        assert_eq!(cgroup.memory.max, Some(8 << 30));
+        assert_eq!(resolved.tmpfs_size.as_deref(), Some("1g"));
     }
 
     #[cfg(target_os = "linux")]

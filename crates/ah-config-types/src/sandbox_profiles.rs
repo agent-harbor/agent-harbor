@@ -42,10 +42,10 @@ use std::sync::OnceLock;
 use ah_domain_types::canonical_json;
 use ah_domain_types::sandbox::{
     ByteSize, ConfinementProfile, CpuQuota, Digest, EgressAllowlist, EscapePolicy,
-    FilesystemPolicy, FsAccessMode, GuestOs, HostPath, HostView, ImageRef, IoThrottle, MmapExec,
-    MmapExecPolicy, NestingPolicy, NetworkMode, NetworkPolicy, ProcessPolicy, ProfileName,
-    ProfileVersion, ResourceLimits, SandboxBackend, SandboxKind, SandboxSpec, SandboxValueError,
-    SpecOrigin, ValidationRule, VmOrchestrator,
+    FilesystemPolicy, FsAccessMode, GuestOs, HostPath, HostView, ImageRef, IoThrottle,
+    MAX_BYTE_SIZE, MmapExec, MmapExecPolicy, NestingPolicy, NetworkMode, NetworkPolicy,
+    ProcessPolicy, ProfileName, ProfileVersion, ResourceLimits, SandboxBackend, SandboxKind,
+    SandboxSpec, SandboxValueError, SpecOrigin, ValidationRule, VmOrchestrator,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -56,6 +56,7 @@ use crate::policy_floor::{
     apply_policy_floor, monotonicity_is_stricter,
 };
 use crate::sandbox::{SandboxConfig, SandboxLimits};
+use crate::sandbox_defaults::{ConfiguredResources, SandboxHostCapacity, resolve_host_resources};
 
 // ---------------------------------------------------------------------------
 // Schema
@@ -709,7 +710,9 @@ struct Settings {
     rw_paths: Vec<HostPath>,
     overlay_paths: Vec<HostPath>,
     blacklist_paths: Vec<HostPath>,
-    tmpfs_size: ByteSize,
+    /// `None`: not set by any definition; resolved against the host when the
+    /// spec is built ([`crate::sandbox_defaults`]).
+    tmpfs_size: Option<ByteSize>,
     debug: bool,
     containers: bool,
     vm: bool,
@@ -731,6 +734,9 @@ impl Settings {
     /// The documented defaults (`Sandbox-Profile-Catalog.md` § Configuration
     /// representation, and the `[sandbox]` defaults of
     /// [`SandboxConfig`]'s `effective_*` accessors and [`SandboxLimits::default`]).
+    /// The resource keys (`tmpfs-size`, `limits.*`) are unset here: their
+    /// defaults are host-relative, so they are resolved when the spec is built
+    /// and a profile's revision stays the same on every host.
     fn defaults() -> Self {
         let section = SandboxConfig::default();
         let limits = SandboxLimits::default();
@@ -754,8 +760,7 @@ impl Settings {
             rw_paths: Vec::new(),
             overlay_paths: Vec::new(),
             blacklist_paths: Vec::new(),
-            tmpfs_size: ByteSize::parse(section.effective_tmpfs_size())
-                .expect("the default tmpfs size parses"),
+            tmpfs_size: None,
             debug: section.effective_debug(),
             containers: section.effective_containers(),
             vm: section.effective_vm(),
@@ -812,7 +817,7 @@ impl Settings {
             ("vm", Setting::Flag(b)) => self.vm = b,
             ("allow-kvm", Setting::Flag(b)) => self.allow_kvm = b,
             ("allow-escape", Setting::Flag(b)) => self.allow_escape = b,
-            (_, Setting::TmpfsSize(s)) => self.tmpfs_size = s,
+            (_, Setting::TmpfsSize(s)) => self.tmpfs_size = Some(s),
             (_, Setting::MmapPolicy(p)) => self.mmap_policy = p,
             (_, Setting::PidsMax(n)) => self.pids_max = Some(n),
             ("limits.memory-max", Setting::Size(s)) => self.memory_max = Some(s),
@@ -862,7 +867,9 @@ impl Settings {
         doc.insert("rw-paths".into(), paths(&self.rw_paths));
         doc.insert("overlay-paths".into(), paths(&self.overlay_paths));
         doc.insert("blacklist-paths".into(), paths(&self.blacklist_paths));
-        doc.insert("tmpfs-size".into(), json!(self.tmpfs_size.bytes()));
+        if let Some(size) = self.tmpfs_size {
+            doc.insert("tmpfs-size".into(), json!(size.bytes()));
+        }
         doc.insert("debug".into(), json!(self.debug));
         doc.insert("containers".into(), json!(self.containers));
         doc.insert("vm".into(), json!(self.vm));
@@ -1545,7 +1552,8 @@ pub enum TightenOrder {
     /// A limit: lower is stricter, unset (unlimited) is weakest.
     NumericLower,
     /// `tmpfs-size`: lower is stricter, but `0` disables `/tmp` isolation and
-    /// is therefore the weakest value.
+    /// is therefore the weakest value. Unset (the host-relative default) is
+    /// weaker than every non-zero size, like an unset limit.
     TmpfsSize,
     /// `limits.io-max`: every device the profile throttles stays throttled, each
     /// of its limits no higher; devices may be added.
@@ -1677,9 +1685,20 @@ fn is_not_wider(key: &str, order: TightenOrder, candidate: &Settings, base: &Set
             other => unreachable!("{other} is not a numeric limit"),
         },
         TightenOrder::TmpfsSize => {
-            let (c, b) = (candidate.tmpfs_size.bytes(), base.tmpfs_size.bytes());
-            // 0 disables /tmp isolation: the weakest value, allowed only over itself.
-            b == 0 || (c != 0 && c <= b)
+            let (c, b) = (
+                candidate.tmpfs_size.map(ByteSize::bytes),
+                base.tmpfs_size.map(ByteSize::bytes),
+            );
+            match (c, b) {
+                // 0 disables /tmp isolation: the weakest value, allowed only over itself.
+                (_, Some(0)) => true,
+                (Some(0), _) => false,
+                // Unset is the host-relative default, isolated but unbounded
+                // by the profile: weaker than any size.
+                (_, None) => true,
+                (None, Some(_)) => false,
+                (Some(c), Some(b)) => c <= b,
+            }
         }
         TightenOrder::IoThrottles => base.io_max.iter().all(|b| {
             candidate.io_max.iter().any(|c| {
@@ -1740,8 +1759,9 @@ pub struct FlagOverride {
     pub flag: String,
 }
 
-/// What one invocation asks for: a selection and overrides from its flags, and
-/// the session's policy (whether a third-party grant is in force).
+/// What one invocation asks for: a selection and overrides from its flags, the
+/// session's policy (whether a third-party grant is in force), and the capacity
+/// of the host the sandbox will run on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SandboxRequest {
     /// `--sandbox-profile` / `--sandbox=NAME` / `--no-sandbox` (≡ `disabled`).
@@ -1750,6 +1770,12 @@ pub struct SandboxRequest {
     pub overrides: Vec<FlagOverride>,
     /// The session policy the floor applies.
     pub session: SessionPolicy,
+    /// The host the sandbox runs on. Resource keys no definition or override
+    /// sets (`tmpfs-size`, `limits.*`) are resolved against it
+    /// ([`crate::sandbox_defaults`]). A launching command passes
+    /// [`SandboxHostCapacity::detect`]; the default is an unknown host, which
+    /// gets the bounded fallbacks.
+    pub host: SandboxHostCapacity,
 }
 
 impl Default for SandboxRequest {
@@ -1758,6 +1784,7 @@ impl Default for SandboxRequest {
             profile: None,
             overrides: Vec::new(),
             session: SessionPolicy::UNRESTRICTED,
+            host: SandboxHostCapacity::UNKNOWN,
         }
     }
 }
@@ -2040,8 +2067,33 @@ pub fn resolve_sandbox_spec(
         return Err(SandboxResolutionErrors { errors });
     }
 
-    // 5. Parse into the domain type.
-    build_spec(&profile, &settings)
+    // 5. Resolve the host-relative resource defaults, then parse into the
+    //    domain type.
+    build_spec(&profile, &settings_for_host(settings, &request.host))
+}
+
+/// Fill the resource keys nothing set from the host's capacity, through the
+/// same function every launch path uses ([`resolve_host_resources`]). A value
+/// set by a definition or override is kept.
+fn settings_for_host(mut settings: Settings, host: &SandboxHostCapacity) -> Settings {
+    let resolved = resolve_host_resources(
+        ConfiguredResources {
+            pids_max: settings.pids_max,
+            memory_max: settings.memory_max.map(ByteSize::bytes),
+            memory_high: settings.memory_high.map(ByteSize::bytes),
+            tmpfs_size: settings.tmpfs_size.map(ByteSize::bytes),
+        },
+        host,
+    );
+    // Clamped to `ByteSize`'s range (2^53 - 1 bytes, far above any host's
+    // memory), so the conversion cannot fail.
+    let size = |bytes: u64| {
+        ByteSize::from_bytes(bytes.min(MAX_BYTE_SIZE)).expect("clamped to MAX_BYTE_SIZE")
+    };
+    settings.pids_max = Some(resolved.pids_max);
+    settings.memory_max = Some(settings.memory_max.unwrap_or_else(|| size(resolved.memory_max)));
+    settings.tmpfs_size = Some(settings.tmpfs_size.unwrap_or_else(|| size(resolved.tmpfs_size)));
+    settings
 }
 
 /// `Sandbox-Profile-Catalog.md` § Resolution, "Untrusted layers cannot open what
@@ -2304,7 +2356,9 @@ fn build_spec(
             rw_paths: settings.rw_paths.clone(),
             overlay_paths: settings.overlay_paths.clone(),
             hidden_paths: settings.blacklist_paths.clone(),
-            tmpfs_size: settings.tmpfs_size,
+            tmpfs_size: settings
+                .tmpfs_size
+                .expect("settings_for_host resolves tmpfs-size before the spec is built"),
         },
         network: settings.network_policy(),
         nesting: NestingPolicy {

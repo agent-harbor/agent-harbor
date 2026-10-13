@@ -35,3 +35,7 @@ config-core = { path = "../config-core" }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# sysctlbyname("hw.memsize") for the host-relative sandbox defaults.
+libc = { workspace = true }

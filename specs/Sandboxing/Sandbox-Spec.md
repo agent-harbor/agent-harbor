@@ -149,15 +149,22 @@ The steps, in order:
    `sandbox.*` row sees the selected profile's own value attributed to the
    layer that set it, then the overrides
    ([catalog § Resolution](Sandbox-Profile-Catalog.md#resolution)).
-5. **Parse.** The result is parsed into `SandboxSpec`, or the reduction fails
-   with every validation error, each naming its key and layer.
+5. **Parse.** Resource keys that nothing set (`tmpfs-size`, `limits.*`) are
+   resolved against the request's host by the
+   [host-relative resource defaults](../Configuration.md#host-relative-resource-defaults),
+   the same function the pre-resolver launch paths use. The result is parsed
+   into `SandboxSpec`, or the reduction fails with every validation error,
+   each naming its key and layer. A profile's revision therefore does not
+   depend on the host; the spec, which records what a session ran under, does.
 
 `EffectiveConfig` is the ordered list of layer documents (after pins), each
 tagged with its scope, trust tier and file or database fragment;
 `config-core` builds it from a resolution (`Resolved::sandbox_effective_config`).
 `SandboxRequest` carries the selection flag, the override flags (each a profile
-field key, value and flag spelling) and the session policy (whether a
-third-party grant is in force).
+field key, value and flag spelling), the session policy (whether a
+third-party grant is in force) and the capacity of the host the sandbox runs on
+(`SandboxHostCapacity::detect()` on the launching host; its default is an
+unknown host, which gets the bounded fallbacks).
 
 `SandboxResolutionError` is a structured value (key, layer or flag, reason),
 rendered by the CLI as exit code `2` and by REST as a typed 4xx body. Nothing is

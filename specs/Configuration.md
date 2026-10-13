@@ -2062,7 +2062,7 @@ allow-network = false    # Enable internet egress via slirp4netns (default: fals
 containers = false       # Allow rootless containers inside sandbox (default: false)
 vm = false               # Allow VMs inside sandbox (default: false)
 allow-kvm = false        # Expose /dev/kvm for VM acceleration (default: false)
-tmpfs-size = "256m"      # Size limit for isolated /tmp tmpfs mount (default: "256m")
+tmpfs-size = "8G"        # Size limit for isolated /tmp tmpfs mount (default: host-relative, see below)
 rw-paths = []            # Persistent carve-outs: direct host R/W; writes persist past teardown
 overlay-paths = []       # Overlay-backed caches: host reads pass through; writes are session-local and discarded at teardown
 blacklist-paths = []     # Always denied: reads and writes both fail with access-denied. Defaults include ~/.ssh, ~/.gnupg, cloud credentials (see Local-Sandboxing-on-Windows.md §5.2 + §5.3).
@@ -2071,11 +2071,11 @@ mmap-exec-allowlist = []     # Absolute paths permitted to be mmap'd executable 
 allow-escape = true          # Permit the supervisor-mediated escape hatch (M22)
 # sudo = { ... }             # Optional embedded per-session sudo broker; see the [sudo] Section
 
-  [sandbox.limits]
-  pids-max = 1024        # Maximum PIDs for fork-bomb protection
-  memory-max = "2G"      # Maximum memory limit
-  memory-high = "1G"     # Memory high watermark
-  cpu-max = "80000 100000"  # CPU quota/period (e.g., "80000 100000" for 80% of one core)
+  [sandbox.limits]         # Every key unset by default: host-relative, see below
+  pids-max = 4096        # Maximum PIDs (threads count) for fork-bomb protection
+  memory-max = "16G"     # Maximum memory limit
+  memory-high = "12G"    # Memory high watermark (no default)
+  cpu-max = "800000 100000"  # CPU quota/period: 800ms per 100ms = 8 CPUs (no default)
   io-max = ""            # I/O throttle settings (optional)
 ```
 
@@ -2090,8 +2090,43 @@ Behavior:
 - `static` mode makes the filesystem read-only with blacklists, no interactive gating
 - `--tmpfs-size` accepts size suffixes (k, m, g) or "0" to disable `/tmp` isolation entirely
 - Resource limits apply to the cgroup v2 subtree created for each sandbox session
+- Unset resource keys take the [host-relative resource defaults](#host-relative-resource-defaults)
 - `rw-paths`, `overlay-paths`, and `blacklist-paths` are compiled (along with per-platform defaults for known package caches and sensitive directories) into a per-session `PathPolicyConfig` recorded on the AgentHarborFS branch. Every VFS access consults this policy per [`AgentHarborFS-Per-process-FS-mounts.md`](AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md) and the spec §5.2 path-class table — `crates/ah-sandbox/src/path_policy_builder.rs` is the canonical compiler.
 - **`debug` defaults to `false` (security).** Enabling `debug` permits `ptrace`/debugging inside the sandbox, which is the wrong fail-state for any session that carries live credentials, a brokered egress, or hostile tool data: a prompt-injected agent could `ptrace` a sibling process, read `/proc/<pid>/mem`, or attach to the credential broker. `debug = true` is opt-in for local development only. For a **third-party BYOS grant** `debug` is a security-critical key forced to `false` after config merge and **cannot** be overridden by any scope (see [Security-critical keys and the monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor) and [Third-Party-Web-Integration.md → Third-party-grant policy floor](../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable)); a debug session with live credentials additionally requires explicit local/JIT approval, releases no BYOS material, and carries a visibly degraded security label.
+
+#### Host-relative resource defaults
+
+The resource keys (`tmpfs-size` and `[sandbox.limits]`) have no fixed default.
+A key that no layer, profile, flag or request sets is resolved when a sandbox
+is launched, against the host it runs on. This section is the only definition
+of those defaults; the CLI, REST and sandbox specs link here. Limits exist to
+protect the host and the other sessions on it, not to make an agent's build
+slower than the same build run by the developer
+([Local-Sandboxing-on-Linux § Goals](Sandboxing/Local-Sandboxing-on-Linux.md)).
+
+"The host" is measured from the launching process: its available CPUs
+(`std::thread::available_parallelism`, which applies the CPU affinity mask and
+the launcher's cgroup `cpu.max` quota) and its memory (physical memory, lowered
+to the smallest `memory.max` of the cgroups the launcher runs in).
+
+| Key           | Default                                     | Why                                                                                                                                                                                                                                                                                                                                                                          |
+| ------------- | ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cpu-max`     | none (no `cpu.max` quota)                   | A quota is not work-conserving: it throttles a build even when every other core is idle, and it caps the parallelism build tools detect. CPU is shared between sessions and the developer's own processes by cgroup v2's proportional `cpu.weight` ([cgroup-v2 § Weights](https://docs.kernel.org/admin-guide/cgroup-v2.html#weights)), which every sandbox scope has.       |
+| `memory-max`  | 80% of host memory; 2 GiB if unknown        | Memory is not work-conserving, so it needs a cap. An unknown host gets a bounded value, never an unlimited sandbox. When `memory-high` is set above this default, `memory-max` defaults to `memory-high`.                                                                                                                                                                    |
+| `memory-high` | none                                        | Sandboxes run with `memory.swap.max = 0`, so anonymous memory cannot be reclaimed; above `memory.high` the kernel throttles the cgroup's allocations ([cgroup-v2 § Memory Interface Files](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files)). A default below a parallel build's working set would stall it.                                       |
+| `pids-max`    | 256 × available CPUs, at least 1024         | `pids.max` counts threads. A parallel build runs a multi-threaded compiler or linker per CPU, so a fixed limit that fits a laptop fails a large host. It stays bounded for fork-bomb containment.                                                                                                                                                                            |
+| `io-max`      | none                                        | No I/O throttling unless configured.                                                                                                                                                                                                                                                                                                                                         |
+| `tmpfs-size`  | half of the resolved `memory-max` (≥ 1 MiB) | The kernel's own tmpfs default relative to RAM ([tmpfs](https://docs.kernel.org/filesystems/tmpfs.html)). The private `/tmp` and `/dev/shm` are charged to the sandbox's memory cgroup, so they never exceed its memory budget; the size limit turns a runaway `/tmp` into `ENOSPC` before it becomes an OOM kill. A dependency install no longer overflows a fixed 256 MiB. |
+
+An explicit value always wins, including `tmpfs-size = "0"` (no private
+`/tmp`). The resolution is
+`ah_config_types::sandbox_defaults::resolve_host_resources`, called by every
+launch path: `ah sandbox run`, `ah agent start` (and the direct launchers built
+on it), REST task creation (the executor host's capacity at task creation),
+and step 5 of the sandbox-profile reduction
+([Sandbox-Spec § Reduction at the edge](Sandboxing/Sandbox-Spec.md#reduction-at-the-edge)),
+so a profile's revision is the same on every host while the resolved
+`SandboxSpec` records the values the host produced.
 
 ### `[sudo]` Section
 
