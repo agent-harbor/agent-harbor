@@ -49,32 +49,11 @@ use chrono::Utc;
 use serde_json::Value;
 
 use crate::credentials::vault_bridge;
+use crate::credentials::vault_unlock::resolve_vault_passphrase;
 
 /// Approximate lifetime stamped on a freshly minted Claude setup-token (the real
 /// expiry is embedded in the token; this metadata just drives refresh urgency).
 const CLAUDE_SETUP_TOKEN_APPROX_DAYS: i64 = 365;
-
-/// Resolve the vault passphrase: explicit flag → `AH_VAULT_PASSPHRASE` → prompt.
-fn resolve_vault_passphrase(provided: Option<String>) -> Result<String> {
-    if let Some(p) = provided {
-        return Ok(p);
-    }
-    if let Ok(v) = std::env::var("AH_VAULT_PASSPHRASE") {
-        if !v.is_empty() {
-            return Ok(v);
-        }
-    }
-    let line = prompt_line(
-        "Vault passphrase: ",
-        &mut std::io::stdin().lock(),
-        &mut std::io::stderr(),
-    )?;
-    let pass = line.trim_end_matches(['\n', '\r']).to_string();
-    if pass.is_empty() {
-        bail!("no vault passphrase provided");
-    }
-    Ok(pass)
-}
 
 /// Write `prompt` (no trailing newline) to `out`, flush it so the user sees it
 /// before we block, then read one line from `input`. The line is returned raw
@@ -261,8 +240,11 @@ pub async fn run_mint(config: &CredentialsConfig, args: MintArgs) -> Result<()> 
     validate_account_name(&args.account)
         .map_err(|e| anyhow::anyhow!("invalid account name '{}': {e}", args.account))?;
 
-    // The at-rest passphrase is needed up front when encrypting, so the user is
-    // prompted once and the same passphrase then unlocks the vault for sealing.
+    // The at-rest passphrase is needed up front when encrypting (it encrypts the
+    // registry entry itself, which an OS-keystore unlock cannot provide), so the
+    // user is prompted once and the same passphrase then unlocks the vault for
+    // sealing. Without `--encrypted` sealing goes through the shared unlock flow
+    // (OS keystore when enrolled).
     let vault_passphrase = if args.encrypted {
         Some(resolve_vault_passphrase(args.vault_passphrase.clone())?)
     } else {

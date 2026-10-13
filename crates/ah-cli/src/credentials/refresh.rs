@@ -29,6 +29,11 @@
 
 #![allow(clippy::disallowed_methods)] // CLI prints to stdout/stderr.
 
+use crate::credentials::refresh_adapter::{
+    LoginInput, RefreshMode, adapter_for_agent, service_adapter,
+};
+use crate::credentials::vault_unlock;
+use crate::credentials::web_reauth;
 use ah_agents::{
     AcquisitionOptions, claude::ClaudeAgent, codex::CodexAgent, cursor::CursorAgent,
     gemini::GeminiAgent,
@@ -42,35 +47,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use crossterm::style::Stylize;
 use serde_json::{Value, json};
-use std::io::Write;
-
-use crate::credentials::refresh_adapter::{
-    LoginInput, RefreshMode, adapter_for_agent, service_adapter,
-};
-use crate::credentials::web_reauth;
-
-/// Resolve the vault passphrase: explicit flag → `AH_VAULT_PASSPHRASE` → prompt.
-fn resolve_vault_passphrase(provided: Option<&str>) -> Result<String> {
-    if let Some(p) = provided {
-        if !p.is_empty() {
-            return Ok(p.to_string());
-        }
-    }
-    if let Ok(v) = std::env::var("AH_VAULT_PASSPHRASE") {
-        if !v.is_empty() {
-            return Ok(v);
-        }
-    }
-    eprint!("Vault passphrase: ");
-    std::io::stderr().flush()?;
-    let mut buf = String::new();
-    std::io::stdin().read_line(&mut buf)?;
-    let pass = buf.trim_end_matches(['\n', '\r']).to_string();
-    if pass.is_empty() {
-        anyhow::bail!("no vault passphrase provided");
-    }
-    Ok(pass)
-}
 
 /// Outcome of re-sealing a refreshed credential for the teams it is shared with.
 #[derive(Debug, Default, Clone)]
@@ -85,12 +61,14 @@ pub struct ReshareReport {
 /// sync (M7 [`ah_vault::Vault::seal_shared_credential_signed`]).
 ///
 /// Idempotent w.r.t. teams: a team that does not share `object_id` is skipped.
-/// Returns the per-team bumped versions. The vault must be unlockable with
-/// `vault_passphrase` (signing needs the identity Ed25519 key; unwrapping the
+/// Returns the per-team bumped versions. The vault is unlocked through the
+/// shared flow ([`vault_unlock::unlock_vault`]: `vault_passphrase` →
+/// `AH_VAULT_PASSPHRASE` → enrolled OS keystore → prompt) only when some team
+/// shares the object (signing needs the identity Ed25519 key; unwrapping the
 /// Team Key needs the identity X25519 key).
 pub fn reseal_shared(
     vault: &mut ah_vault::Vault,
-    vault_passphrase: &str,
+    vault_passphrase: Option<String>,
     account: &str,
     agent: AgentSoftware,
     plaintext: &[u8],
@@ -110,7 +88,8 @@ pub fn reseal_shared(
         return Ok(ReshareReport::default());
     }
 
-    vault.unlock(vault_passphrase).context("unlock vault for shared refresh")?;
+    vault_unlock::unlock_vault(vault, vault_passphrase)
+        .context("unlock vault for shared refresh")?;
 
     let mut report = ReshareReport::default();
     for team in shared_teams {
@@ -235,9 +214,14 @@ fn maybe_reseal_shared(
         return Ok(ReshareReport::default());
     }
 
-    let pass = resolve_vault_passphrase(vault_passphrase)?;
     let plaintext = serde_json::to_vec(fresh).context("serialize refreshed credential")?;
-    reseal_shared(&mut vault, &pass, &account.name, account.agent, &plaintext)
+    reseal_shared(
+        &mut vault,
+        vault_passphrase.map(str::to_string),
+        &account.name,
+        account.agent,
+        &plaintext,
+    )
 }
 
 /// Drive the agent-specific acquisition (reused from the reauth flow) to mint and
@@ -357,8 +341,8 @@ pub async fn refresh_service_credential_via_primitive(
             "no vault on this device (run `ah login` first); service credentials require an enrolled vault"
         );
     }
-    let pass = resolve_vault_passphrase(vault_passphrase)?;
-    vault.unlock(&pass).context("unlock vault for service refresh")?;
+    vault_unlock::unlock_vault(&mut vault, vault_passphrase.map(str::to_string))
+        .context("unlock vault for service refresh")?;
     let object_id = vault
         .seal_service_credential(name, service, &plaintext)
         .with_context(|| format!("seal refreshed service credential '{name}' for '{service}'"))?;

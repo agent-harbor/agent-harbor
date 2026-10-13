@@ -763,7 +763,10 @@ fn ah_recipe_enabled_features() -> Vec<&'static str> {
         ("cloud-whisper", cfg!(feature = "cloud-whisper")),
         ("neural-vad-onnx", cfg!(feature = "neural-vad-onnx")),
         ("voice", cfg!(feature = "voice")),
-        ("vault-os-keychain", cfg!(feature = "vault-os-keychain")),
+        // Reports whether a native OS keystore is linked, not just the Cargo
+        // feature: macOS and Windows link one unconditionally (see ah-vault's
+        // `native_keystore` cfg), so the feature alone undercounts it.
+        ("vault-os-keychain", ah_vault::NATIVE_KEYSTORE_LINKED),
         ("vault-tpm", cfg!(feature = "vault-tpm")),
         ("test-mock", cfg!(feature = "test-mock")),
     ];

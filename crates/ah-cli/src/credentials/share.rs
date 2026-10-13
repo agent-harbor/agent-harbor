@@ -27,7 +27,6 @@ use ah_credentials::{AccountRegistry, CredentialsConfig, storage::read_account_c
 use anyhow::{Context, Result};
 use crossterm::style::Stylize;
 use serde_json::json;
-use std::io::Write;
 
 use crate::config::ConfigResult;
 use crate::login::session::SessionStore;
@@ -44,27 +43,6 @@ fn open_vault(config: &CredentialsConfig) -> Result<ah_vault::Vault> {
         );
     }
     Ok(vault)
-}
-
-/// Resolve the vault passphrase: explicit flag → `AH_VAULT_PASSPHRASE` → prompt.
-fn resolve_vault_passphrase(provided: Option<String>) -> Result<String> {
-    if let Some(p) = provided {
-        return Ok(p);
-    }
-    if let Ok(v) = std::env::var("AH_VAULT_PASSPHRASE") {
-        if !v.is_empty() {
-            return Ok(v);
-        }
-    }
-    eprint!("Vault passphrase: ");
-    std::io::stderr().flush()?;
-    let mut buf = String::new();
-    std::io::stdin().read_line(&mut buf)?;
-    let pass = buf.trim_end_matches(['\n', '\r']).to_string();
-    if pass.is_empty() {
-        anyhow::bail!("no vault passphrase provided");
-    }
-    Ok(pass)
 }
 
 /// A team member's published directory entry (M15), as returned by the platform
@@ -182,8 +160,8 @@ pub async fn run_share(
     // Open + unlock the vault (signing needs the identity Ed25519 key; unwrapping
     // the Team Key needs the identity X25519 key).
     let mut vault = open_vault(credentials_config)?;
-    let pass = resolve_vault_passphrase(passphrase)?;
-    vault.unlock(&pass).context("unlock vault")?;
+    crate::credentials::vault_unlock::unlock_vault(&mut vault, passphrase)
+        .context("unlock vault")?;
 
     // The team must already exist and this user must be a member (so we can
     // unwrap the live Team Key with our identity X25519 key).

@@ -6,6 +6,7 @@
 
 use crate::config::{self, ConfigResult};
 use crate::credentials::vault_bridge;
+use crate::credentials::vault_unlock::{resolve_vault_passphrase, unlock_vault};
 use ah_agents::{
     AcquisitionOptions, CredentialAcquirer, antigravity::AntiGravityAgent, claude::ClaudeAgent,
     codex::CodexAgent, cursor::CursorAgent, gemini::GeminiAgent, grok::GrokAgent,
@@ -317,13 +318,6 @@ pub enum CredentialCommands {
         #[command(subcommand)]
         command: UnlockMethodCommands,
     },
-    /// Unlock the vault for this session via a co-enrolled backend (M5).
-    ///
-    /// With `--method auto` (default) the strongest available backend is used.
-    /// The passwordless backends (os-keychain / passkey / tpm) need no prompt;
-    /// `password` reads the passphrase from `--passphrase` / `AH_VAULT_PASSPHRASE`
-    /// / an interactive prompt.
-    ///
     /// Create (enroll) a new local vault on this device from a passphrase (M3).
     ///
     /// This is the first-device bootstrap every other credential command
@@ -339,6 +333,13 @@ pub enum CredentialCommands {
         #[arg(long)]
         device_name: Option<String>,
     },
+    /// Unlock the vault for this session via a co-enrolled backend (M5).
+    ///
+    /// With `--method auto` (default) this uses the same order as every command
+    /// that opens the vault: `--passphrase` / `AH_VAULT_PASSPHRASE` when given,
+    /// else the OS keystore when `os-keychain` is enrolled (and the preferred
+    /// method is not `password`), else an interactive passphrase prompt. An
+    /// explicit `--method` uses exactly that backend.
     Unlock {
         /// Which unlock method to use (auto|password|os-keychain|tpm|passkey).
         #[arg(long, default_value = "auto")]
@@ -567,6 +568,12 @@ pub enum UnlockMethodCommands {
     /// Enroll (or re-enroll) an additional unlock backend, or record `auto`/
     /// `password` as the preferred method. Co-enrolling `passkey` requires a
     /// non-hardware fallback (the passphrase path) to remain enrolled.
+    ///
+    /// Once `os-keychain` is enrolled, commands that open the vault unlock it
+    /// from the OS keystore (macOS Keychain, Windows Credential Manager, or the
+    /// Linux Secret Service in builds with the `vault-os-keychain` feature)
+    /// without prompting. `set password` keeps the enrollment but makes the
+    /// passphrase the preferred path again.
     Set {
         /// Method to set/enroll (auto|password|os-keychain|tpm|passkey).
         method: String,
@@ -1139,6 +1146,9 @@ async fn run_twofa_command(
         } => {
             validate_account_name(&account)
                 .map_err(|e| anyhow::anyhow!("invalid account name '{account}': {e}"))?;
+            // The 2FA factor store encrypts each factor under the passphrase
+            // itself (not the vault UMK), so an OS-keystore unlock cannot open
+            // it: the passphrase is genuinely required here.
             let passphrase = resolve_vault_passphrase(vault_passphrase)?;
             let seed = match secret {
                 Some(s) => s,
@@ -1183,6 +1193,7 @@ async fn run_twofa_command(
         } => {
             validate_account_name(&account)
                 .map_err(|e| anyhow::anyhow!("invalid account name '{account}': {e}"))?;
+            // Passphrase-encrypted factor store; see `AddTotp` above.
             let passphrase = resolve_vault_passphrase(vault_passphrase)?;
             let origin = origin.unwrap_or_else(|| format!("https://{rp_id}"));
             // Mint a fresh soft-passkey; the credential id is a random handle AH
@@ -1372,6 +1383,10 @@ fn run_unlock_method_command(
         UnlockMethodCommands::Show => {
             let cfg = vault.read_unlock_config()?;
             let methods = cfg.all_methods();
+            // The keystore probe needs a default store installed, or it always
+            // reports the OS keystore unavailable. A build without a native
+            // keystore just reports it unavailable, so the error is moot here.
+            let _ = ah_vault::ensure_keystore_installed();
             let caps = RealCapabilityProbe.probe();
             let resolved = UnlockMethod::Auto.resolve_auto(&caps);
             let privacy = OperatorPrivacyReport::of(&cfg);
@@ -1426,10 +1441,12 @@ fn run_unlock_method_command(
                     report_set(m, json, "preferred")
                 }
                 UnlockMethod::OsKeychain => {
+                    // Enrolling adds a new decryption path (the UMK wrapped under
+                    // a keystore-held key), so it requires the passphrase as
+                    // proof of the knowledge factor, never the ambient keystore.
                     let pass = resolve_vault_passphrase(passphrase)?;
                     vault.unlock(&pass)?;
-                    #[cfg(feature = "vault-os-keychain")]
-                    ah_vault::install_native_keystore()?;
+                    ah_vault::ensure_keystore_installed()?;
                     vault.enroll_os_keychain()?;
                     vault.set_preferred_unlock_method(m)?;
                     report_set(m, json, "enrolled")
@@ -1451,10 +1468,11 @@ fn run_unlock_method_command(
                 .map_err(|e| anyhow::anyhow!("invalid --method: {e}"))?;
             match m {
                 UnlockMethod::OsKeychain => {
+                    // Rotation re-wraps the UMK under a fresh keystore key; like
+                    // enrollment it requires the passphrase (see `Set`).
                     let pass = resolve_vault_passphrase(passphrase)?;
                     vault.unlock(&pass)?;
-                    #[cfg(feature = "vault-os-keychain")]
-                    ah_vault::install_native_keystore()?;
+                    ah_vault::ensure_keystore_installed()?;
                     // Re-enrolling mints a fresh RUK and re-wraps (rotation).
                     vault.enroll_os_keychain()?;
                     report_set(m, json, "rotated")
@@ -1502,6 +1520,8 @@ fn run_init_command(
             credentials_dir.display()
         );
     }
+    // Creating the vault wraps the new UMK under this passphrase: it must be
+    // supplied, there is nothing to unlock yet.
     let pass = resolve_vault_passphrase(passphrase)?;
     let device = device_name
         .unwrap_or_else(|| gethostname::gethostname().to_string_lossy().trim().to_string());
@@ -1566,6 +1586,16 @@ fn run_unlock_command(
 
     let requested =
         UnlockMethod::parse(method).map_err(|e| anyhow::anyhow!("invalid --method: {e}"))?;
+
+    // `auto` (the default) is the same flow every other vault-opening command
+    // uses: a passphrase flag/env wins, else the enrolled OS keystore, else the
+    // prompt. Probing host capabilities would pick a backend that may not be
+    // enrolled on this vault.
+    if requested == UnlockMethod::Auto {
+        let how = unlock_vault(&mut vault, passphrase)?;
+        return report_unlocked(how.method(), remember.as_deref(), json);
+    }
+
     let caps = RealCapabilityProbe.probe();
     let resolved = requested.resolve_auto(&caps);
 
@@ -1575,8 +1605,7 @@ fn run_unlock_command(
             vault.unlock(&pass)?;
         }
         UnlockMethod::OsKeychain => {
-            #[cfg(feature = "vault-os-keychain")]
-            ah_vault::install_native_keystore()?;
+            ah_vault::ensure_keystore_installed()?;
             vault.unlock_with_method(UnlockMethod::OsKeychain, None)?;
         }
         UnlockMethod::Tpm => {
@@ -1594,17 +1623,25 @@ fn run_unlock_command(
         }
     }
 
+    report_unlocked(resolved, remember.as_deref(), json)
+}
+
+fn report_unlocked(
+    method: ah_vault::UnlockMethod,
+    remember: Option<&str>,
+    json: bool,
+) -> Result<()> {
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "unlocked": true,
-                "method": resolved.as_str(),
+                "method": method.as_str(),
                 "remember": remember,
             }))?
         );
     } else {
-        println!("Vault unlocked via {}.", resolved.as_str().green());
+        println!("Vault unlocked via {}.", method.as_str().green());
     }
     Ok(())
 }
@@ -1641,6 +1678,10 @@ fn run_recovery_command(
     let mut vault = open_vault(config)?;
 
     match command {
+        // Recovery-kit export/rotation and org escrow each create a new way to
+        // decrypt the vault (a recovery key or an org key wrapping the UMK), so
+        // they require the passphrase as step-up proof rather than accepting
+        // the ambient OS-keystore unlock.
         RecoveryCommands::Export { passphrase } => {
             let pass = resolve_vault_passphrase(passphrase)?;
             vault.unlock(&pass)?;
@@ -1710,6 +1751,7 @@ fn run_recovery_command(
             passphrase,
         } => {
             let pub_bytes = parse_x25519_public(&org_public)?;
+            // Step-up passphrase: see the recovery comment above.
             let pass = resolve_vault_passphrase(passphrase)?;
             vault.unlock(&pass)?;
             vault.recovery_enable_org_escrow(&org_id, pub_bytes)?;
@@ -1981,6 +2023,9 @@ fn run_device_command(
         DeviceCommands::Revoke { id, passphrase } => {
             // Revocation rotates the UMK, which needs the passphrase to
             // re-derive the Root Unlock Key. Unlock first, then revoke.
+            // Revocation rotates the UMK and re-wraps the passphrase path under
+            // the new one, which needs the passphrase itself (an OS-keystore
+            // unlock leaves none in hand).
             let passphrase = resolve_vault_passphrase(passphrase)?;
             vault.unlock(&passphrase)?;
             vault.revoke_device(&id)?;
@@ -2005,24 +2050,6 @@ fn run_device_command(
             Ok(())
         }
     }
-}
-
-/// Resolve the vault passphrase for a revocation: explicit flag →
-/// `AH_VAULT_PASSPHRASE` → interactive prompt.
-pub(crate) fn resolve_vault_passphrase(provided: Option<String>) -> Result<String> {
-    if let Some(p) = provided {
-        return Ok(p);
-    }
-    if let Ok(v) = std::env::var("AH_VAULT_PASSPHRASE") {
-        if !v.is_empty() {
-            return Ok(v);
-        }
-    }
-    eprint!("Vault passphrase: ");
-    std::io::stderr().flush()?;
-    let mut buf = String::new();
-    std::io::stdin().read_line(&mut buf)?;
-    Ok(buf.trim_end_matches(['\n', '\r']).to_string())
 }
 
 /// Assemble a [`ServiceCredentialInput`](crate::credentials::service_credentials::ServiceCredentialInput)

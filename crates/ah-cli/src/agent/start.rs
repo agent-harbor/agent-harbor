@@ -8480,8 +8480,7 @@ impl AgentStartArgs {
                 );
             }
         }
-        let passphrase = crate::credentials::commands::resolve_vault_passphrase(None)?;
-        vault.unlock(&passphrase)?;
+        crate::credentials::vault_unlock::unlock_vault(&mut vault, None)?;
         let injection =
             crate::agent::extras_launch::inject_credentials(resolved, config, &mut vault)?;
         tracing::info!(
