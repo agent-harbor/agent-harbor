@@ -6685,15 +6685,19 @@ dependencies = [
  "ah-config-types",
  "anyhow",
  "config 0.14.1",
+ "fs2",
  "jsonschema 0.17.1",
+ "libc",
  "proptest",
  "schemars 0.8.22",
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
  "toml 0.8.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

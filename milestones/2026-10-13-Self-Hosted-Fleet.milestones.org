@@ -214,22 +214,34 @@
 
 ** M9: Compare-and-swap configuration writes (Linux)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: medium
    :requires: os.linux
    :END:
 
+   NOTE (2026-10-13): landed + independently verified. config-core/src/writer.rs
+   gains commit_patch_cas/write_config_key_cas: renameat2(RENAME_EXCHANGE) swap with
+   swap-back + patch re-application on conflict (bounded retry), a check-then-rename
+   fallback (errno EINVAL/ENOSYS/ENOTSUP/EXDEV or disable_atomic_swap), an advisory
+   .lock sidecar via fs2, and a CasReport recording CommitMethod + conflict count;
+   symlink/read-only/nix-store guards reused via prepare_write_target. The macOS
+   renamex_np(RENAME_SWAP) path is wired on the same unix branch (verified by M10);
+   the Windows ReplaceFileW backend is gated under cfg(windows) (lands with M11).
+   Both tests built and RUN GREEN on Linux (and all 11 writer-module tests pass).
+
 *** Deliverables
-    - [ ] The config writer commits through renameat2(RENAME_EXCHANGE) with swap-back and patch re-application on conflict, a check-then-rename fallback and an advisory sidecar lock, as specified in Configuration.md (Writing configuration files).
+    - [X] The config writer commits through renameat2(RENAME_EXCHANGE) with swap-back and patch re-application on conflict, a check-then-rename fallback and an advisory sidecar lock, as specified in Configuration.md (Writing configuration files).
 
 *** Verification
     - test_name: test_config_cas_detects_concurrent_writer
+      file: crates/config-core/src/writer.rs
       description: A write racing an external edit swaps back, re-applies the patch on the new base and keeps both changes
-      status: pending
+      status: passing
     - test_name: test_config_cas_fallback_without_exchange
+      file: crates/config-core/src/writer.rs
       description: On a filesystem without RENAME_EXCHANGE the check-then-rename path is used and recorded
-      status: pending
+      status: passing
 
 ** M10: macOS: compare-and-swap commit and system configuration path
    :PROPERTIES:
