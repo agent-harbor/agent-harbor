@@ -39,8 +39,11 @@ progress:
   A permanent provider error settles the session as `failed`, with the
   provider's message as its failure reason (`ah session show`,
   `ah session report`); a `--detach` launch also publishes `session.finished`.
-- **Not reported:** a retryable error (a transient rate limit, a provider server
-  error, a cancellation) in an _interactive_ session ends only that turn — the
+  A usage limit (Claude's session, weekly or Opus limit, exhausted usage
+  credits, Codex's usage limit) is permanent: the reason reads `Usage limit
+reached: …` with the provider's text, including the reset time when given.
+- **Not reported:** a retryable error (a transient rate limit such as "Server is
+  temporarily limiting requests", a provider server error, a cancellation) in an _interactive_ session ends only that turn — the
   session reads `paused` and nothing is published. Native PTY and passthrough
   Claude and Codex sessions, and sessions run by the REST executor, do not settle
   on a failed turn.

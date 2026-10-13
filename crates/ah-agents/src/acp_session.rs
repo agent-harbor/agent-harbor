@@ -116,13 +116,15 @@ const ACP_REQUEST_CANCELLED: i64 = -32800;
 
 /// Whether a failed prompt only ends the turn of an interactive session.
 ///
-/// Decided from structured fields only: ACP's request-cancelled code, or the
+/// Decided from structured fields first: ACP's request-cancelled code, or the
 /// categorical `data.errorKind` the Claude bridge forwards from the Claude
 /// Agent SDK (`rate_limit`, `server_error`). Message text is never trusted to
 /// make an error retryable ("205429 tokens" is not an HTTP 429), so unknown
 /// failures stay terminal. A usage limit is terminal even when the SDK files it
 /// under `rate_limit`: its reset is hours or days away, and the session must
 /// end with that message as its failure reason rather than wait unreported.
+/// The SDK carries no structured field that tells the two apart, so a usage
+/// limit is recognised by [`usage_limit_message`].
 fn retryable_prompt_error(value: &Value) -> bool {
     let Some(error) = value.get("error") else {
         return false;
@@ -134,11 +136,65 @@ fn retryable_prompt_error(value: &Value) -> bool {
         error.pointer("/data/errorKind").and_then(Value::as_str),
         Some("rate_limit" | "server_error")
     );
-    let usage_limit = error
-        .get("message")
-        .and_then(Value::as_str)
-        .is_some_and(|message| message.to_lowercase().contains("usage limit"));
-    transient && !usage_limit
+    transient && usage_limit_message(value).is_none()
+}
+
+/// How a usage-limit message begins, after the wrappers stripped by
+/// [`usage_limit_message`].
+///
+/// Claude Code recognises its own usage-limit notices by prefix; these are the
+/// rejection entries of that list in the CLI bundled with claude-agent-acp
+/// 0.52.0 (its warning entries — "You're close to", "Now using usage credits"
+/// — never fail a request). "You've hit your" also opens every Codex
+/// `UsageLimitReachedError` (`codex-rs/protocol/src/error.rs`). The transient
+/// throttle, "Server is temporarily limiting requests (not your usage limit)",
+/// begins with none of them.
+const USAGE_LIMIT_PREFIXES: &[&str] = &[
+    "You've hit your",
+    "You've reached your",
+    "You've used",
+    "You're out of usage credits",
+    "You're out of extra usage",
+    "Your org is out of usage",
+    "Your seat type doesn't include usage",
+    "Your seat type doesn't include extra usage",
+    "This service is disabled for your org",
+    "Your usage allocation has been disabled by your admin",
+    "Your group's usage limit is set to $0",
+    "Usage credits required for 1M context",
+];
+
+/// The provider's usage-limit message carried by a failed prompt response, or
+/// `None` when the failure is not a usage limit.
+///
+/// The Claude bridge reports a failed turn as
+/// `RequestError.internalError({errorKind}, result)`, whose message is
+/// `Internal error: <result>`; Claude Code prefixes API failures with
+/// `API Error: `. Both wrappers are stripped and the remainder must begin with
+/// one of [`USAGE_LIMIT_PREFIXES`], or be a "<model> requires usage credits"
+/// notice, whose model name varies by release.
+fn usage_limit_message(value: &Value) -> Option<&str> {
+    let message = value.pointer("/error/message")?.as_str()?.trim();
+    let message = message.strip_prefix("Internal error: ").unwrap_or(message);
+    let message = message.strip_prefix("API Error: ").unwrap_or(message);
+    let first_sentence = message.split(['.', '\u{b7}']).next().unwrap_or_default();
+    (USAGE_LIMIT_PREFIXES.iter().any(|prefix| message.starts_with(prefix))
+        || first_sentence.trim_end().ends_with(" requires usage credits"))
+    .then_some(message)
+}
+
+/// The failure reason a failed prompt settles the session with. A usage limit
+/// is named as one, with the provider's text (which carries the reset time
+/// when the provider gives one); any other failure keeps its JSON-RPC summary.
+fn prompt_failure_reason(value: &Value) -> String {
+    if let Some(limit) = usage_limit_message(value) {
+        return format!("Usage limit reached: {limit}");
+    }
+    value
+        .get("error")
+        .filter(|error| !error.is_null())
+        .and_then(|_| jsonrpc_error_summary(value))
+        .unwrap_or_else(|| "agent reported a failed turn".into())
 }
 
 fn jsonrpc_error_summary(value: &Value) -> Option<String> {
@@ -2694,8 +2750,7 @@ impl AcpAgentSession {
 
         if let Some(mut prompt_status) = prompt_status {
             if prompt_status == ah_domain_types::TaskState::Failed {
-                let message = jsonrpc_error_summary(&val)
-                    .unwrap_or_else(|| "agent reported a failed turn".into());
+                let message = prompt_failure_reason(&val);
                 {
                     let retryable = retryable_prompt_error(&val);
                     if retryable && !terminate_after_turn.load(Ordering::SeqCst) {
@@ -4156,6 +4211,13 @@ mod tests {
     /// Retryability comes from the bridge's structured fields, not from digits
     /// or words that happen to appear in a message. A usage limit is permanent
     /// for the session even when the SDK files it under `rate_limit`.
+    ///
+    /// The usage-limit messages are the real ones: Claude Code's as bundled in
+    /// claude-agent-acp 0.52.0 (its rate-limit message builder and its own
+    /// usage-limit prefix list), wrapped as the bridge sends them —
+    /// `RequestError.internalError({errorKind}, result)`, whose message is
+    /// `Internal error: <result>` — and Codex's
+    /// (`codex-rs/protocol/src/error.rs`, `UsageLimitReachedError`).
     #[test]
     fn prompt_error_retryability_uses_structured_codes() {
         let error = |code: i64, message: &str, data: Option<Value>| {
@@ -4166,15 +4228,36 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": 4, "error": error})
         };
         let kind = |kind: &str| Some(json!({"errorKind": kind}));
-        for (case, value, retryable) in [
+        let claude = |result: &str| {
+            error(
+                -32603,
+                &format!("Internal error: {result}"),
+                kind("rate_limit"),
+            )
+        };
+        let mut cases = vec![
             (
-                "rate limit",
-                error(-32603, "Rate limited", kind("rate_limit")),
+                "server throttle",
+                claude(
+                    "API Error: Server is temporarily limiting requests (not your usage limit) \u{b7} Rate limited",
+                ),
+                true,
+            ),
+            (
+                "API-key 429",
+                claude(
+                    "API Error: Request rejected (429) \u{b7} this may be a temporary capacity issue.",
+                ),
+                true,
+            ),
+            (
+                "model under load",
+                claude("Opus is experiencing high load, please use /model to switch to Sonnet"),
                 true,
             ),
             (
                 "server error",
-                error(-32603, "Overloaded", kind("server_error")),
+                error(-32603, "Internal error: Overloaded", kind("server_error")),
                 true,
             ),
             (
@@ -4212,17 +4295,81 @@ mod tests {
                 false,
             ),
             (
-                "usage limit",
+                "Codex usage limit",
                 error(
                     -32603,
-                    "You've hit your usage limit \u{b7} try again at Oct 18th",
-                    kind("rate_limit"),
+                    "Internal error: You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at Oct 18th, 2026 3:00 PM.",
+                    None,
                 ),
                 false,
             ),
-        ] {
+        ];
+        for (limit, result) in USAGE_LIMITS {
+            cases.push((limit, claude(result), false));
+        }
+        for (case, value, retryable) in cases {
             assert_eq!(retryable_prompt_error(&value), retryable, "{case}: {value}");
         }
+    }
+
+    /// Usage-limit results Claude Code produces for a rejected request, as
+    /// built by the CLI bundled in claude-agent-acp 0.52.0. Each is reported
+    /// with `errorKind: "rate_limit"` and none can succeed before its reset.
+    const USAGE_LIMITS: [(&str, &str); 8] = [
+        (
+            "session limit",
+            "You've hit your session limit \u{b7} resets 3pm (Europe/Sofia)",
+        ),
+        (
+            "weekly limit",
+            "You've hit your weekly limit \u{b7} resets Oct 18, 9am (Europe/Sofia)",
+        ),
+        (
+            "Opus limit",
+            "You've hit your Opus limit \u{b7} resets Oct 18, 9am (Europe/Sofia)",
+        ),
+        ("limit", "You've hit your limit"),
+        (
+            "out of usage credits",
+            "You're out of usage credits. /model to switch models.",
+        ),
+        (
+            "1M context credits",
+            "API Error: Usage credits required for 1M context \u{b7} run /usage-credits to turn them on, or /model to switch to standard context",
+        ),
+        (
+            "monthly spend limit",
+            "You've hit your monthly spend limit \u{b7} raise it at claude.ai/settings/usage",
+        ),
+        (
+            "model credits",
+            "Fable 5 requires usage credits. /model to switch models.",
+        ),
+    ];
+
+    /// A failed turn's reason names the usage limit, and its reset time when
+    /// the provider gives one, without the JSON-RPC wrapping around it.
+    #[test]
+    fn a_usage_limit_failure_names_the_limit_and_its_reset() {
+        let value = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "error": {
+                "code": -32603,
+                "message": format!("Internal error: {}", USAGE_LIMITS[0].1),
+                "data": {"errorKind": "rate_limit"},
+            },
+        });
+        assert_eq!(
+            prompt_failure_reason(&value),
+            "Usage limit reached: You've hit your session limit \u{b7} resets 3pm (Europe/Sofia)"
+        );
+        let other = json!({"error": {"code": -32603, "message": "Internal error: boom"}});
+        assert_eq!(prompt_failure_reason(&other), "Internal error: boom");
+        assert_eq!(
+            prompt_failure_reason(&json!({"error": null})),
+            "agent reported a failed turn"
+        );
     }
 
     #[test]
