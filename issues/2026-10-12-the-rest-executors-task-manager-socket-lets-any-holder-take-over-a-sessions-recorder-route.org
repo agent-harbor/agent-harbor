@@ -1,0 +1,47 @@
+#+TITLE: The REST executor's task-manager socket lets any holder take over a session's recorder route
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor fix/recorder-daemon-channel working tree (follow-up to the review of 6cf3770f6..425cb28da)
+  :area: crates/ah-rest-server/src/executor.rs (handle_recorder_connection)
+  :END:
+
+* Observed
+
+  Read, not run. On the REST executor's private task-manager socket (the one
+  REST-launched recorders are given), ~handle_recorder_connection~ treats both
+  the legacy raw length-prefixed session id opener and the typed
+  ~RegisterRecorderControl~ opener as the session's recorder:
+
+  #+begin_src rust
+  let mut guard = recorder_senders.lock().await;
+  guard.insert(session_id.clone(), tx);
+  #+end_src
+
+  No capability is checked and a live registration is replaced. The recorder
+  propagates the socket to its agent (~AH_TASK_MANAGER_SOCKET~), so the agent of
+  one REST-launched session can register as another session's recorder. That
+  session's ~inject_message~ / ~inject_bytes~ / runtime signals then go to the
+  agent, and the agent's ~PtyData~ is published into that session's ~/pty~ and
+  ~/terminal~ backlog.
+
+  The per-user daemon's ~task_manager_sock~ no longer allows this: there the
+  opener must carry the capability bound in the session's
+  ~recorder-control.sha256~ (~ah_core::recorder_control~). The executor socket
+  was left as it was because a dozen of its tests and the local task manager
+  still speak the raw opener.
+
+* Expected
+
+  The rule in ~specs/Auto-Daemonization.md~ § "The two-process model": "The
+  coordinator → worker direction is a session's interactive input, so only the
+  session's own recorder may carry it." The executor socket is a coordinator in
+  the same sense.
+
+* Suggested direction
+
+  Verify the typed opener's capability with ~ah_core::recorder_control::verify~
+  against the executor's recordings root (every ~ah agent record~ now binds
+  one). Then retire the raw opener and move its tests to the typed one.

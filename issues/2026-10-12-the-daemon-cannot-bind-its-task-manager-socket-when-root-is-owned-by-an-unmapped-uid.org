@@ -1,0 +1,44 @@
+#+TITLE: The daemon cannot start where `/` is owned by an unmapped uid: its task-manager socket fails closed to /dev/null
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor fix/recorder-daemon-channel working tree, in a user namespace where `stat -c '%U %u' /` prints `nobody 65534` and the user is uid 1003
+  :area: crates/ah-core/src/task_manager_wire.rs (portable_socket_path, validate_scoped_socket_directory)
+  :END:
+
+* Observed
+
+  #+begin_src sh
+  R=$(mktemp -d /tmp/ah-rdc-XXXX); mkdir -p $R/h $R/s $R/r
+  env HOME=$R AH_HOME=$R/h XDG_RUNTIME_DIR=$R/r AH_SOCKET_DIR=$R/s \
+      AH_DAEMON_DB_PATH=$R/h/daemon.sqlite AH_DAEMON_PID_FILE=$R/h/server.pid \
+      AH_DAEMON_CONTROL_SOCK=$R/h/daemon.sock ah daemon serve
+  #+end_src
+
+  #+begin_example
+  Error: binding daemon IPC listeners
+      0: binding IPC listener /dev/null/task-manager.sock
+      1: Not a directory (os error 20)
+  #+end_example
+
+  ~strace~ shows the control and ACP sockets bound under ~$R~ and the
+  task-manager socket at ~/dev/null/task-manager.sock~. The scoped-socket check
+  refuses every ancestor that is not owned by root or the current user. ~/~ is
+  owned by the overflow uid here, so ~portable_socket_path~ fails closed to
+  ~/dev/null~. In the same environment ~ah claude --detach~ logs "could not bind
+  the session fork endpoint …: scoped socket path component is not owned by root
+  or the current user: /".
+
+  Consequence measured on this branch: no test that starts a daemon can run in
+  such an environment. That includes ~crates/ah-cli/tests/recorder_daemon_channel.rs~
+  and ~daemon_rest.rs~ (each cell fails with "the fake agent never started").
+
+* Expected
+
+  Not specified. Proposed: an ancestor owned by the overflow uid (an unmapped
+  owner, which in a user namespace stands for "root outside") should be treated
+  like root. Failing that, the failure should say the socket directory was
+  refused and why. A daemon that dies binding ~/dev/null/…~ reads as a broken
+  installation.
