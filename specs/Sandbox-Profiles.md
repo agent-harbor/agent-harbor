@@ -26,8 +26,9 @@ initiative's authoritative requirements and routes to the detail specs:
 | Native local sandboxes (Linux, macOS, Windows)                     | ✓      | [`sandbox-core`](../crates/sandbox-core), [`ah-sandbox-macos`](../crates/ah-sandbox-macos), [`ah-sandbox-windows`](../crates/ah-sandbox-windows)                                                                                                                                                                                                                  |
 | `devcontainer` and `vm` kinds for agent launches                   | ✓      | `ah agent start` and the direct launchers only                                                                                                                                                                                                                                                                                                                    |
 | Kind selection consistent across commands                          | ⚠     | See [Current selection](#current-selection-per-command)                                                                                                                                                                                                                                                                                                           |
-| `[[sandbox-profile]]` config entries                               | ⚠     | Parsed, never read by a launch path                                                                                                                                                                                                                                                                                                                               |
-| Named profile catalog, `SandboxSpec`, shared flags                 | ☐      | [Planned Changes](#planned-changes)                                                                                                                                                                                                                                                                                                                               |
+| `[[sandbox-profile]]` config entries                               | ⚠     | Deprecated; read by the catalog as the keyed form with a warning                                                                                                                                                                                                                                                                                                  |
+| `SandboxSpec` domain type, profile catalog and resolver            | ✓      | [`ah-domain-types::sandbox`](../crates/ah-domain-types/src/sandbox.rs), [`ah-config-types::sandbox_profiles`](../crates/ah-config-types/src/sandbox_profiles.rs) (SBP-M1, SBP-M2); no launch path calls the resolver yet                                                                                                                                          |
+| Shared selection flags, launch paths on the resolver               | ☐      | [Planned Changes](#planned-changes)                                                                                                                                                                                                                                                                                                                               |
 | `third_party_native_minimal_v1`: artifact, gate, Linux realization | ✓      | [`conformance.rs`](../crates/ah-sandbox/src/conformance.rs), [`grant_router.rs`](../crates/ah-sandbox/src/grant_router.rs), [`sandbox-third-party-profile`](../crates/sandbox-third-party-profile). Requires **Landlock ABI 4 or later**: below it `CONNECT_TCP` cannot be restricted, so the profile refuses to establish rather than run with a weaker boundary |
 | `third_party_native_minimal_v1`: launcher routing                  | ☐      | No launcher calls `route_third_party_grant` or `establish` yet, so native routing of third-party grants is unreachable (fail-closed)                                                                                                                                                                                                                              |
 | `third_party_native_minimal_v1`: macOS and Windows                 | 🚧     | The gate is implemented for all three platforms, but no Seatbelt profile and no Hyper-V/VM container is measured yet, so neither platform can produce a conformance artifact and native third-party routing stays disabled there. That is the fail-closed behaviour the gate specifies                                                                            |
@@ -162,7 +163,7 @@ whose sets also differ per command.
 ## Named, versioned confinement profiles
 
 - `third_party_native_minimal_v1`: the **only** profile a third-party BYOS grant may use
-  for local/native execution. The generic `local`, `container`, and `disabled` profiles
+  for local/native execution. The generic `local`, `devcontainer`, and `disabled` profiles
   are **explicitly rejected** for third-party grants (they permit host-home mounts, ambient
   network, or ptrace and are therefore not a sufficient boundary for untrusted-site-driven
   prompts). This is a **named, versioned** profile with **exact per-OS implementations** and
@@ -200,7 +201,7 @@ whose sets also differ per command.
     before routing a third-party grant to native/local execution; if the artifact is absent
     or failing, **native/local routing for third-party grants is disabled on that platform**
     (the grant falls back to a stronger executor or is refused — never silently downgraded).
-    A generic `local`/`container`/`disabled` selection for a third-party grant is rejected
+    A generic `local`/`devcontainer`/`disabled` selection for a third-party grant is rejected
     unless it is aliased to a **passing** `third_party_native_minimal_v1` conformance
     artifact.
 
@@ -298,7 +299,7 @@ OS/build/profile, `result == "fail"`, expired, or stale — native/local
 routing for the third-party grant is **disabled on that platform**: the
 grant falls back to a stronger executor or is refused, never silently
 downgraded (matching the gate described above). A generic
-`local`/`container`/`disabled` selection is accepted for a third-party grant
+`local`/`devcontainer`/`disabled` selection is accepted for a third-party grant
 only when it aliases to a **passing, matching, non-stale**
 `third_party_native_minimal_v1` artifact.
 
@@ -312,10 +313,11 @@ the negative-test coverage (per `test_suite_digest`) as acceptable.
 
 ## Planned Changes
 
-- ☐ `SandboxSpec` domain type, reduction at the edge, backend admission:
+- 🚧 `SandboxSpec` domain type (✓ SBP-M1), reduction at the edge (✓ SBP-M2;
+  callers SBP-M3), backend admission (☐):
   [Sandbox Spec](Sandboxing/Sandbox-Spec.md).
-- ☐ Named profile catalog (`[sandbox-profiles.<name>]`), built-ins, database
-  fragment, editing projections:
+- 🚧 Named profile catalog (`[sandbox-profiles.<name>]`) and built-ins (✓
+  SBP-M2), database fragment and editing projections (☐):
   [Sandbox Profile Catalog](Sandboxing/Sandbox-Profile-Catalog.md).
 - ☐ One selection flag set across commands, with `local` as the default
   everywhere:
@@ -325,8 +327,8 @@ the negative-test coverage (per `test_suite_digest`) as acceptable.
 - ☐ Launchers route third-party grant sessions through `route_third_party_grant`
   and the Linux realization, with a launcher-owned `clone`-then-`exec` that gives
   the profile a PID namespace.
-- ☐ `GenericProfile` in `grant_router.rs` aligns with the kind set (`devcontainer`
-  in place of `container`; `firejail` removed).
+- ✓ `GenericProfile` in `grant_router.rs` aligns with the kind set (`devcontainer`
+  in place of `container`; `firejail` removed) (SBP-M2).
 
 Notes:
 
@@ -344,7 +346,9 @@ Notes:
 - [`crates/sandbox-core`](../crates/sandbox-core): the native Linux sandbox (namespaces, mounts, cgroups, seccomp).
 - [`crates/ah-sandbox-macos`](../crates/ah-sandbox-macos): macOS Seatbelt sandboxing profile provider.
 - [`crates/ah-sandbox-windows`](../crates/ah-sandbox-windows): Windows AppContainer, Job Object, and token-based sandboxing.
-- [`crates/ah-config-types/src/server.rs`](../crates/ah-config-types/src/server.rs): the legacy `[[sandbox-profile]]` `{name, type}` entry. It is parsed and validated but not read by any launch path (⚠); the [catalog](Sandboxing/Sandbox-Profile-Catalog.md) replaces it.
+- [`crates/ah-domain-types/src/sandbox.rs`](../crates/ah-domain-types/src/sandbox.rs): the `SandboxSpec` domain type ([Sandbox Spec](Sandboxing/Sandbox-Spec.md)).
+- [`crates/ah-config-types/src/sandbox_profiles.rs`](../crates/ah-config-types/src/sandbox_profiles.rs): the profile catalog and `resolve_sandbox_spec` ([catalog](Sandboxing/Sandbox-Profile-Catalog.md)).
+- [`crates/ah-config-types/src/server.rs`](../crates/ah-config-types/src/server.rs): the legacy `[[sandbox-profile]]` `{name, type}` entry, read by the catalog as the keyed form with a deprecation warning.
 
 ## Key Integration Tests
 

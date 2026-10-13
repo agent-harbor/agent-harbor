@@ -144,9 +144,20 @@ The steps, in order:
    [monotonic policy floor](../Configuration.md#security-critical-keys-and-the-monotonic-policy-floor)
    applies, unchanged.
    Under a third-party grant it pins `sandbox.profile` to
-   `third_party_native_minimal_v1`.
+   `third_party_native_minimal_v1`. The floor's `sandbox.profile` row is
+   evaluated during step 1, since it decides the selection; every other
+   `sandbox.*` row sees the selected profile's own value attributed to the
+   layer that set it, then the overrides
+   ([catalog § Resolution](Sandbox-Profile-Catalog.md#resolution)).
 5. **Parse.** The result is parsed into `SandboxSpec`, or the reduction fails
    with every validation error, each naming its key and layer.
+
+`EffectiveConfig` is the ordered list of layer documents (after pins), each
+tagged with its scope, trust tier and file or database fragment;
+`config-core` builds it from a resolution (`Resolved::sandbox_effective_config`).
+`SandboxRequest` carries the selection flag, the override flags (each a profile
+field key, value and flag spelling) and the session policy (whether a
+third-party grant is in force).
 
 `SandboxResolutionError` is a structured value (key, layer or flag, reason),
 rendered by the CLI as exit code `2` and by REST as a typed 4xx body. Nothing is

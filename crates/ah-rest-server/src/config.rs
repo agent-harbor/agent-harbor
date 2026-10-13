@@ -1417,6 +1417,7 @@ mod tests {
             provenance,
             conflicts: Vec::new(),
             layer_errors: Vec::new(),
+            layers: Vec::new(),
         };
         assert_eq!(
             database_values(&resolved),

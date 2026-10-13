@@ -101,12 +101,105 @@ mod schema {
         pub url: Option<String>,
     }
 
+    /// The deprecated `[[sandbox-profile]]` entry (mirrors
+    /// `ah_config_types::server::SandboxProfile`).
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "kebab-case")]
-    pub struct Sandbox {
+    pub struct LegacySandboxProfile {
         pub name: Option<String>,
         #[serde(rename = "type")]
         pub kind: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum SandboxKind {
+        Disabled,
+        Local,
+        Devcontainer,
+        Vm,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum OverridesPolicy {
+        Any,
+        TightenOnly,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum NetworkSetting {
+        None,
+        Allowlist,
+        Brokered,
+        Host,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum HostViewSetting {
+        Full,
+        System,
+        None,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum SandboxMode {
+        Dynamic,
+        Static,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum MmapExecPolicy {
+        Allow,
+        DenyWithAllowlist,
+        Deny,
+    }
+
+    /// `[sandbox.limits]` (mirrors `ah_config_types::sandbox::SandboxLimits`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct SandboxLimits {
+        pub pids_max: Option<u32>,
+        pub memory_max: Option<String>,
+        pub memory_high: Option<String>,
+        pub cpu_max: Option<String>,
+        pub io_max: Option<String>,
+    }
+
+    /// One `[sandbox-profiles.<name>]` table (mirrors
+    /// `ah_config_types::sandbox_profiles::SandboxProfileBody`: the profile-only
+    /// fields plus the `[sandbox]` key set without `profile` and `sudo`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct SandboxProfileBody {
+        pub description: Option<String>,
+        pub kind: Option<SandboxKind>,
+        pub extends: Option<String>,
+        pub overrides: Option<OverridesPolicy>,
+        pub network: Option<NetworkSetting>,
+        pub egress_allowlist: Option<Vec<String>>,
+        pub host_view: Option<HostViewSetting>,
+        pub image: Option<String>,
+        pub vm_orchestrator: Option<String>,
+        pub vm_guest_os: Option<String>,
+        pub mode: Option<SandboxMode>,
+        pub debug: Option<bool>,
+        pub allow_network: Option<bool>,
+        pub containers: Option<bool>,
+        pub vm: Option<bool>,
+        pub allow_kvm: Option<bool>,
+        pub rw_paths: Option<Vec<String>>,
+        pub overlay_paths: Option<Vec<String>>,
+        pub blacklist_paths: Option<Vec<String>>,
+        pub tmpfs_size: Option<String>,
+        pub limits: Option<SandboxLimits>,
+        pub mmap_exec_policy: Option<MmapExecPolicy>,
+        pub mmap_exec_allowlist: Option<Vec<String>>,
+        pub allow_escape: Option<bool>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -161,8 +254,10 @@ mod schema {
         pub server: Vec<Server>,
         #[serde(default)]
         pub fleet: Vec<Fleet>,
-        #[serde(default)]
-        pub sandbox: Vec<Sandbox>,
+        #[serde(default, rename = "sandbox-profile")]
+        pub sandbox_profile: Vec<LegacySandboxProfile>,
+        #[serde(rename = "sandbox-profiles")]
+        pub sandbox_profiles: Option<std::collections::BTreeMap<String, SandboxProfileBody>>,
         pub rendezvous: Option<Rendezvous>,
         pub sharing: Option<Sharing>,
         #[serde(default)]

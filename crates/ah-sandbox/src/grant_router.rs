@@ -62,45 +62,41 @@ use crate::conformance::{
 /// They are representable for the same reason [`IsolationMechanism::WindowsJobObjectOnly`]
 /// is: a selection that occurs in the field needs a name, or its refusal reads as a
 /// parse error.
+///
+/// The set is the sandbox **kind** set (`specs/Sandbox-Profiles.md` § Sandbox kinds):
+/// `devcontainer` replaced `container`, and `firejail` is gone because no kind wraps
+/// an external sandbox tool (SBP-AREQ6). SBP-M2 aligned the two.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum GenericProfile {
-    /// Local process sandbox using OS namespaces and primitives.
+    /// The platform's native sandbox.
     Local,
-    /// An OCI container.
-    Container,
-    /// A lightweight VM.
+    /// An OCI dev container.
+    Devcontainer,
+    /// A virtual machine.
     Vm,
-    /// A Linux Firejail profile.
-    Firejail,
     /// Run directly on the host.
     Disabled,
 }
 
 impl GenericProfile {
     /// Every generic profile, in declaration order.
-    pub const ALL: &'static [Self] = &[
-        Self::Local,
-        Self::Container,
-        Self::Vm,
-        Self::Firejail,
-        Self::Disabled,
-    ];
+    pub const ALL: &'static [Self] = &[Self::Local, Self::Devcontainer, Self::Vm, Self::Disabled];
 
     /// The three the spec names as explicitly rejected, transcribed from its prose
     /// rather than derived from [`Self::ALL`].
     ///
-    /// The distinction is not decorative: `vm` and `firejail` are rejected too — by the
-    /// general rule that *any* generic selection needs an alias — but only these three
-    /// are called out, and a reader of the spec should find the same three here.
-    pub const NAMED_BY_THE_SPEC: &'static [Self] = &[Self::Local, Self::Container, Self::Disabled];
+    /// The distinction is not decorative: `vm` is rejected too — by the general rule
+    /// that *any* generic selection needs an alias — but only these three are called
+    /// out, and a reader of the spec should find the same three here.
+    pub const NAMED_BY_THE_SPEC: &'static [Self] =
+        &[Self::Local, Self::Devcontainer, Self::Disabled];
 
     /// The stable identifier, as it is spelled in configuration.
     pub const fn id(self) -> &'static str {
         match self {
             Self::Local => "local",
-            Self::Container => "container",
+            Self::Devcontainer => "devcontainer",
             Self::Vm => "vm",
-            Self::Firejail => "firejail",
             Self::Disabled => "disabled",
         }
     }
@@ -1688,7 +1684,7 @@ mod tests {
     /// rather than a sample.
     #[test]
     fn every_generic_profile_is_rejected_unless_aliased_to_a_passing_artifact() {
-        assert_eq!(GenericProfile::ALL.len(), 5);
+        assert_eq!(GenericProfile::ALL.len(), 4);
         let mut swept = Vec::new();
         for generic in GenericProfile::ALL {
             swept.push(generic.id());
@@ -1765,14 +1761,11 @@ mod tests {
                 "an alias does not substitute for an artifact"
             );
         }
-        assert_eq!(
-            swept,
-            vec!["local", "container", "vm", "firejail", "disabled"]
-        );
-        // The three the spec names explicitly are a subset of the five, transcribed from
+        assert_eq!(swept, vec!["local", "devcontainer", "vm", "disabled"]);
+        // The three the spec names explicitly are a subset of the four, transcribed from
         // its prose rather than derived.
         let named: Vec<&str> = GenericProfile::NAMED_BY_THE_SPEC.iter().map(|p| p.id()).collect();
-        assert_eq!(named, vec!["local", "container", "disabled"]);
+        assert_eq!(named, vec!["local", "devcontainer", "disabled"]);
         for p in GenericProfile::NAMED_BY_THE_SPEC {
             assert!(GenericProfile::ALL.contains(p));
         }
@@ -2169,7 +2162,7 @@ mod tests {
             GateRefusal::ArtifactAbsent,
             GateRefusal::HostOsUnknown,
             GateRefusal::GenericProfileNotAliased {
-                requested: GenericProfile::Container,
+                requested: GenericProfile::Devcontainer,
             },
             GateRefusal::ResultNotPass,
             GateRefusal::Expired {

@@ -1566,6 +1566,7 @@ name = "ah-config-types"
 version = "0.6.8"
 dependencies = [
  "ah-domain-types",
+ "ah-sandbox",
  "config-core",
  "schemars 0.8.22",
  "serde",

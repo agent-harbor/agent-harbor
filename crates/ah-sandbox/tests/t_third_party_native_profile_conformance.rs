@@ -368,18 +368,18 @@ fn t_third_party_native_profile_conformance_windows() {
     //
     // The spec's alias clause is an escape hatch, and the standard's rule for escape hatches
     // is that any relaxation mechanism needs a test proving it cannot reach the controls it
-    // was not meant to relax. So: `container` aliased to the named profile, with a
+    // was not meant to relax. So: `devcontainer` aliased to the named profile, with a
     // job-object-only suite, must still be refused -- and with the MECHANISM refusal rather
     // than the alias one, which is what shows the alias re-pointed the selection and then
     // every condition still ran.
     let aliased = job_object_only.clone().aliasing(
-        GenericProfile::Container,
+        GenericProfile::Devcontainer,
         GenericProfileAlias {
             profile_version: THIRD_PARTY_PROFILE_VERSION.to_string(),
         },
     );
     let refusal = gate_native_routing(
-        &ProfileSelection::Generic(GenericProfile::Container),
+        &ProfileSelection::Generic(GenericProfile::Devcontainer),
         Some(sign(&good)),
         &aliased,
         &host_facts,
@@ -394,13 +394,13 @@ fn t_third_party_native_profile_conformance_windows() {
     // And the control: the same alias with a REAL mechanism is admitted, so the alias clause
     // is not dead.
     let aliased_real = policy_with(IsolationMechanism::WindowsHyperVContainer).aliasing(
-        GenericProfile::Container,
+        GenericProfile::Devcontainer,
         GenericProfileAlias {
             profile_version: THIRD_PARTY_PROFILE_VERSION.to_string(),
         },
     );
     gate_native_routing(
-        &ProfileSelection::Generic(GenericProfile::Container),
+        &ProfileSelection::Generic(GenericProfile::Devcontainer),
         Some(sign(&good)),
         &aliased_real,
         &host_facts,
@@ -410,7 +410,7 @@ fn t_third_party_native_profile_conformance_windows() {
     // …and unaliased it is refused by name, which is the spec's "explicitly rejected".
     for generic in [
         GenericProfile::Local,
-        GenericProfile::Container,
+        GenericProfile::Devcontainer,
         GenericProfile::Disabled,
     ] {
         let refusal = gate_native_routing(

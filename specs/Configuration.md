@@ -1415,16 +1415,17 @@ api-key = "ah_sec_..."
 name = "default"  # chosen when no other fleet is provided
 
   [[fleet.member]]
-  type = "container"   # refers to a sandbox profile by name (see [[sandbox-profile]] below)
+  type = "container"   # refers to a sandbox profile by name (see [sandbox-profiles.<name>] below)
   profile = "container"
 
   [[fleet.member]]
   type = "remote"      # special value; not a sandbox profile
   url  = "https://ah.office-1.corp/api"  # or `server = "office-1"`
 
-[[sandbox-profile]]
-name = "container"
-type = "container"      # predefined types with their own options
+[sandbox-profiles.container]
+kind = "devcontainer"   # a named sandbox profile; see Sandboxing/Sandbox-Profile-Catalog.md
+# The legacy `[[sandbox-profile]] name = "container" type = "container"` list is
+# still read, as this keyed form, with a deprecation warning.
 ```
 
 Flags and mapping:
@@ -2380,7 +2381,12 @@ org layer only. Add versioned
 
 ## Planned Changes: Named Sandbox Profiles
 
-☐ Add the keyed `[sandbox-profiles.<name>]` table: reusable, named sandbox
+🚧 The schema, catalog and resolver are implemented (SBP-M2); launch paths do
+not call the resolver yet (SBP-M3), and the `sandbox-profiles` database
+fragment is SBP-M8. Unknown keys in `[sandbox]` and `[sandbox.limits]` are now
+validation errors.
+
+Add the keyed `[sandbox-profiles.<name>]` table: reusable, named sandbox
 presets that merge field by field across every scope, including the database
 layers (as the `sandbox-profiles` fragment). `sandbox.profile` selects one; the
 `[sandbox]` section becomes per-invocation overrides applied under the profile's

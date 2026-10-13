@@ -31,6 +31,7 @@ pub mod repo;
 pub mod repositories;
 pub mod research;
 pub mod sandbox;
+pub mod sandbox_profiles;
 pub mod secret_shielding;
 pub mod server;
 pub mod session_trust;

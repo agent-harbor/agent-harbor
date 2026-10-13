@@ -28,6 +28,9 @@ toml = { workspace = true }
 utoipa = { version = "5", optional = true }
 
 [dev-dependencies]
+# Asserts the confinement profile constants match the conformance gate's
+# (`sandbox_profiles` tests); ah-sandbox may not depend on this crate.
+ah-sandbox = { workspace = true }
 config-core = { path = "../config-core" }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

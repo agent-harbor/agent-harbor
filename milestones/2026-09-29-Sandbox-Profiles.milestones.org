@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement SBP-M1 (SandboxSpec domain type in ah-domain-types, drop ah-sandbox's unused ah-core dependency, dependency-boundary test); SBP-M2 can then start.
-  :last_updated: 2026-10-09
-  :current_milestone: SBP-M1
-  :executive_summary: Re-planned 2026-10-09 on reviewed specs: SandboxSpec type, keyed profile catalog (config/DB), one CLI flag set, ah sandbox on every kind, third-party wiring. Specs approved (SBP-M0); SBP-M1 next.
+  :next_steps: SBP-M3 (shared selection/override flags on every launching command, all reducing through resolve_sandbox_spec; --print-sandbox-spec; --resolved-sandbox-spec across process boundaries) and SBP-M8 (sandbox-profiles DB fragment and REST projection) can start; WA4's execution-profile sandbox-profile field can reference the catalog and pin NormalizedProfile revisions now.
+  :last_updated: 2026-10-13
+  :current_milestone: SBP-M3
+  :executive_summary: SandboxSpec domain type with RFC 8785 digest and dependency-boundary test (SBP-M1); keyed profile catalog, built-ins and resolve_sandbox_spec through the policy floor (SBP-M2). No launch path calls the resolver yet; SBP-M3 next.
   :status: active
   :END:
 
@@ -137,7 +137,7 @@
 
 ** SBP-M2: Profile catalog and resolver
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: SBP-M0 SBP-M1
    :complexity: large
    :END:
@@ -148,49 +148,88 @@
    [[file:../specs/Sandboxing/Sandbox-Spec.md::*Reduction at the edge][Sandbox-Spec § Reduction at the edge]]. Serves SBP-AREQ1, SBP-AREQ2, SBP-AREQ4.
 
 *** Deliverables
-    - [ ] One schema type for a profile body and the =[sandbox]= section, plus the
+    - [X] One schema type for a profile body and the =[sandbox]= section, plus the
       profile-only fields; unknown keys in these tables are validation errors.
-    - [ ] =[sandbox-profiles.<name>]= in the =config-core= schema; the legacy
+    - [X] =[sandbox-profiles.<name>]= in the =config-core= schema; the legacy
       =[[sandbox-profile]]= list read as the keyed form with a deprecation warning;
       both forms for one name in one layer is an error.
-    - [ ] =specs/config.schema.expected.json= regenerated through its existing build gate.
-    - [ ] Built-ins with reserved names; =extends= (acyclic, depth ≤ 8).
-    - [ ] =SandboxProfileCatalog= and =normalize(name, scope)= with its revision digest.
-    - [ ] =resolve_sandbox_spec= in =ah-config-types=: select → look up → override
+    - [X] =specs/config.schema.expected.json= regenerated through its existing build gate.
+    - [X] Built-ins with reserved names; =extends= (acyclic, depth ≤ 8).
+    - [X] =SandboxProfileCatalog= and =normalize(name, scope)= with its revision digest.
+    - [X] =resolve_sandbox_spec= in =ah-config-types=: select → look up → override
       under the profile's =overrides= policy (reusing =policy_floor::Monotonicity=) →
       policy floor → parse, with structured =SandboxResolutionError=.
-    - [ ] =grant_router::GenericProfile= aligned with the kind set: =devcontainer=
+    - [X] =grant_router::GenericProfile= aligned with the kind set: =devcontainer=
       replaces =container=, =firejail= is removed.
+    - Delivered: =crates/ah-config-types/src/sandbox_profiles.rs= (=SandboxProfileFields=
+      flattening =SandboxConfig=, the closed =SandboxProfileBody= schema type,
+      =EffectiveConfig=, =SandboxProfileCatalog=, =NormalizedProfile=, =TIGHTEN_ORDERS=,
+      =resolve_sandbox_spec=, =SandboxResolutionError=); =#[schemars(deny_unknown_fields)]=
+      on =SandboxConfig= and =SandboxLimits= (schema-only, so REST decoding is
+      unchanged) and a non-nullable =[sandbox]= schema so a misspelled key is named;
+      =policy_floor::monotonicity_is_stricter= (=is_stricter= delegates to it);
+      =config_core::Resolved::layers= and =Resolved::sandbox_effective_config=;
+      the =config-core= build.rs schema mirror (its stale =sandbox= list is now
+      =sandbox-profile=, plus =sandbox-profiles=). Decisions written into the catalog
+      spec: the floor sees a profile's values attributed to the layer that set them
+      (a repository cannot launder a clamped =[sandbox]= relaxation through a profile
+      it defines), the floor's =sandbox.profile= row is evaluated at selection,
+      =tmpfs-size = 0= is the weakest size, =mmap-exec-allowlist= tightens to a
+      subset, =image=/=vm-*= are overridable only under =overrides = "any"=, legacy
+      =type = "container"= reads as =devcontainer=, and unknown =AH_SANDBOX_*=
+      environment keys are ignored rather than refused (in practice =config-core='s
+      environment layer has flat keys and no =[sandbox]= table; launching commands map
+      =AH_SANDBOX_*= into the request in SBP-M3, see
+      =issues/2026-10-13-ah-sandbox-profile-env-collides-with-the-legacy-sandbox-profile-list.org=).
+    - Review (2026-10-13) added: an untrusted-tier layer can neither select a
+      =disabled= profile nor make =kind=, =network= / =egress-allowlist= or =host-view=
+      wider than the profile without its contributions (the floor has no row for
+      them), and a value reached through an untrusted =extends= counts as that
+      layer's (=sandbox_untrusted_layer_widens=,
+      =untrusted_layers_cannot_disable_the_sandbox_or_open_uncovered_keys=);
+      =confinement= is carried only by the built-in itself, not inherited through
+      =extends=; =allow-network= and =network= overrides share one slot.
 
 *** Verification
     - test_name: test_profile_fields_merge_across_layers_by_key
-      description: An org DB layer defines public-intake; a workspace layer overrides only egress-allowlist; a later org change to limits reaches the workspace resolution, while the workspace allowlist stands; provenance names the layer of each field. (Planned location: crates/config-core/tests/sandbox_profiles_layers.rs.)
-      status: pending
+      description: An org DB layer defines public-intake; a workspace layer overrides only egress-allowlist; a later org change to limits reaches the workspace resolution, while the workspace allowlist stands; provenance names the layer of each field.
+      file: crates/config-core/tests/sandbox_profiles_layers.rs
+      status: passing 2026-10-13
       vacuity_guard: Asserts both layers contributed (two distinct provenance layers in the result).
       negative_control: Without the workspace layer the org allowlist is effective.
     - test_name: test_builtin_profile_names_are_reserved_in_every_layer
-      description: Defining any built-in name at any file or DB scope is a validation error naming the layer. (Planned location: crates/ah-config-types/src/sandbox_profiles.rs.)
-      status: pending
+      description: Defining any built-in name at any file or DB scope is a validation error naming the layer.
+      file: crates/ah-config-types/src/sandbox_profiles/tests.rs
+      status: passing 2026-10-13; 6 built-ins x 12 scopes
       vacuity_guard: Iterates every built-in × every scope.
+      negative_control: The same body under a new name resolves.
     - test_name: test_tighten_only_profile_refuses_each_widening_override
-      description: For every field in the catalog's tighten-only order table, a widening override (flag or [sandbox] key) is refused naming key, layer and profile, and a tightening override is applied. (Planned location: crates/ah-config-types/src/sandbox_profiles.rs.)
-      status: pending
+      description: For every field in the catalog's tighten-only order table, a widening override (flag or [sandbox] key) is refused naming key, layer and profile, and a tightening override is applied.
+      file: crates/ah-config-types/src/sandbox_profiles/tests.rs
+      status: passing 2026-10-13; 25 keys
       vacuity_guard: Asserts the case table covers every row of the spec's order table.
-      negative_control: The built-in local profile (overrides = any) accepts the same widening overrides, preserving today's behaviour.
-      falsifying_mutation: Swapping the subset check for a superset check on rw-paths turns its row red.
+      negative_control: The built-in local profile (overrides = any) accepts the same widening overrides, preserving today's behaviour (vm for image and vm-*; kind is never overridable).
+      falsifying_mutation: Swapping the subset check for a superset check on rw-paths turns its row red (demonstrated 2026-10-13).
     - test_name: test_legacy_sandbox_profile_list_translates_with_warning
-      description: [[sandbox-profile]] name/type entries resolve as keyed profiles with one deprecation warning per file; both forms for one name in one layer is an error. (Planned location: crates/ah-config-types/src/sandbox_profiles.rs.)
-      status: pending
+      description: [[sandbox-profile]] name/type entries resolve as keyed profiles with one deprecation warning per file; both forms for one name in one layer is an error.
+      file: crates/ah-config-types/src/sandbox_profiles/tests.rs
+      status: passing 2026-10-13
     - test_name: test_extends_cycles_and_excess_depth_are_rejected
-      description: A two-profile cycle, a self-extension, a nine-deep chain and an unknown parent each fail naming the chain. (Planned location: crates/ah-config-types/src/sandbox_profiles.rs.)
-      status: pending
+      description: A two-profile cycle, a self-extension, a nine-deep chain and an unknown parent each fail naming the chain.
+      file: crates/ah-config-types/src/sandbox_profiles/tests.rs
+      status: passing 2026-10-13
+      negative_control: A chain of exactly eight links resolves.
     - test_name: test_misspelled_profile_key_is_rejected
-      description: An unknown key inside [sandbox-profiles.<name>] or [sandbox] fails validation naming the key and file (cf. issues/2026-10-05-a-misspelled-configuration-key-is-silently-ignored.org). (Planned location: crates/ah-config-types/src/sandbox_profiles.rs.)
-      status: pending
+      description: An unknown key inside [sandbox-profiles.<name>] or [sandbox] fails validation naming the key and file (cf. issues/2026-10-05-a-misspelled-configuration-key-is-silently-ignored.org).
+      file: crates/ah-config-types/src/sandbox_profiles/tests.rs
+      status: passing 2026-10-13; catalog (every layer) and config-core's schema validation of a real file
+      negative_control: The correct spellings resolve, and an unknown environment-layer key is ignored.
     - test_name: test_third_party_grant_pins_profile_through_resolver
-      description: Under a third-party grant, a repo selecting local resolves to third_party_native_minimal_v1 or is refused by the floor exactly as policy_floor reports; never to local. (Planned location: crates/ah-config-types/src/sandbox_profiles.rs.)
-      status: pending
+      description: Under a third-party grant, a repo selecting local resolves to third_party_native_minimal_v1 or is refused by the floor exactly as policy_floor reports; never to local.
+      file: crates/ah-config-types/src/sandbox_profiles/tests.rs
+      status: passing 2026-10-13
       negative_control: Without a grant the same selection resolves to local.
+      falsifying_mutation: Resolving a floor-refused selection to the requested name returns a local spec under the grant and turns the test red (demonstrated 2026-10-13).
 
 *** Modules to Study & Entry Points
     - =crates/config-core/src/schema.rs=: =SchemaRoot= (=sandbox_profile=), and =build.rs= (the schema gate).

@@ -91,6 +91,10 @@ pub enum SandboxMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
+// Configuration files: an unknown `[sandbox.limits]` key is a validation error
+// (`specs/Sandboxing/Sandbox-Profile-Catalog.md`). Schema-only, so REST bodies
+// that carry this type keep serde's lenient decoding.
+#[schemars(deny_unknown_fields)]
 pub struct SandboxLimits {
     /// Maximum number of processes (PIDs) allowed in the sandbox.
     ///
@@ -169,6 +173,11 @@ impl Default for SandboxLimits {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
+// Configuration files: an unknown `[sandbox]` key is a validation error, not a
+// silently ignored setting (`specs/Sandboxing/Sandbox-Profile-Catalog.md`;
+// issues/2026-10-05-a-misspelled-configuration-key-is-silently-ignored.org).
+// Schema-only, so REST bodies that carry this type keep serde's decoding.
+#[schemars(deny_unknown_fields)]
 pub struct SandboxConfig {
     /// Sandbox operating mode.
     ///
