@@ -1,0 +1,22 @@
+#+TITLE: A sandboxed agent launch needs slirp4netns on PATH, which the Agent Harbor package does not provide
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-13
+  :observed_in: local build of agents at cb29929ac on NixOS; installed ah 0.6.7 package
+  :area: sandbox networking (user-mode networking helper), Nix packaging of `ah`
+  :END:
+
+* Observed
+
+  A default sandboxed =ah claude --branch …= launch refused to start because =slirp4netns= was
+  not on =PATH= on this NixOS host. Adding =nixpkgs#slirp4netns= to =PATH= for the shell made it
+  work.
+
+* Expected
+
+  A runtime helper the default launch path requires is a dependency of the package: the Nix
+  package should reference it by store path (or wrap =ah= with it on =PATH=), and other
+  installers should declare it. `ah health` should report it missing with the remedy before a
+  launch fails.
