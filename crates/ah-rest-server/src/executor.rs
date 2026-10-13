@@ -755,7 +755,9 @@ fn session_record_status_is_terminal(status: &str) -> bool {
 /// A task that launched a session of its own still counts every sub-session's
 /// status alongside it. Its owner has no SDK role, or is a CLI run parent whose
 /// reserved role and session id identify the task that it owns.
-fn final_task_status_from_session_records(sessions: &[SessionRecord]) -> Option<&'static str> {
+pub(crate) fn final_task_status_from_session_records(
+    sessions: &[SessionRecord],
+) -> Option<&'static str> {
     if sessions.is_empty()
         || sessions
             .iter()
@@ -1850,6 +1852,11 @@ pub struct TaskExecutor {
     /// in-memory source, so a paid Extra is refused unless a real source is
     /// injected — never an always-allow. Free Extras never consult it.
     entitlement_source: Arc<dyn ah_extras::EntitlementSource + Send + Sync>,
+    /// Whether this executor may claim and start sessions at all. False in a
+    /// hosted deployment ([`crate::hosted_placement::local_execution_allowed`]):
+    /// there every session runs on its organization's executor, and this one
+    /// claims nothing — the defence in depth behind per-path placement.
+    local_execution_allowed: bool,
     /// Observation only: production builds contain no alternate sweep path.
     #[cfg(test)]
     completion_sweep_test_probe: Option<Arc<CompletionSweepTestProbe>>,
@@ -1983,6 +1990,7 @@ impl TaskExecutor {
             // Extra (free Extras never consult it). Production overrides this with
             // the real platform HTTP client via `with_entitlement_source`.
             entitlement_source: Arc::new(ah_extras::InMemoryEntitlementSource::new()),
+            local_execution_allowed: true,
             #[cfg(test)]
             completion_sweep_test_probe: None,
         }
@@ -1998,6 +2006,28 @@ impl TaskExecutor {
     ) -> Self {
         self.entitlement_source = source;
         self
+    }
+
+    /// Forbid (`false`) or allow this executor to claim and start sessions.
+    ///
+    /// A hosted deployment builds its executor with `false`
+    /// ([`crate::hosted_placement::local_execution_allowed`]): it then polls for
+    /// nothing and [`Self::start_task`] refuses, so a `queued` session that some
+    /// path failed to place is never run on the hosted server.
+    pub fn with_local_execution_allowed(mut self, allowed: bool) -> Self {
+        self.local_execution_allowed = allowed;
+        self
+    }
+
+    /// Refuse to start (or resume) a session on this server when the
+    /// deployment runs sessions only on organizations' executors.
+    fn ensure_local_execution_allowed(&self, session_id: &str) -> anyhow::Result<()> {
+        if self.local_execution_allowed {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "this deployment runs sessions only on an organization's own executors;              the server's executor does not start session '{session_id}'"
+        )
     }
 
     /// Enable the proxy -> AHR tool-event bridge for a non-ACP agent that has
@@ -2158,6 +2188,7 @@ impl TaskExecutor {
             enable_proxy_ahr_tool_bridge: self.enable_proxy_ahr_tool_bridge,
             proxy_tool_event_buffers: Arc::clone(&self.proxy_tool_event_buffers),
             entitlement_source: Arc::clone(&self.entitlement_source),
+            local_execution_allowed: self.local_execution_allowed,
             #[cfg(test)]
             completion_sweep_test_probe: self.completion_sweep_test_probe.clone(),
         })
@@ -2463,6 +2494,7 @@ impl TaskExecutor {
         &self,
         session_id: &str,
     ) -> anyhow::Result<crate::dependencies::ResumeTaskReservation> {
+        self.ensure_local_execution_allowed(session_id)?;
         {
             let mut resuming = self
                 .resuming_tasks
@@ -3071,6 +3103,7 @@ impl TaskExecutor {
         session_id: &str,
         launch_config: &ah_core::AgentLaunchConfig,
     ) -> anyhow::Result<()> {
+        self.ensure_local_execution_allowed(session_id)?;
         // Resolved before anything is allocated: a relaunch the session's task
         // would not allow (its envelope unreadable, its slot undeclared) costs
         // nothing.
@@ -3356,7 +3389,8 @@ impl TaskExecutor {
     /// The `queued` sessions this server's local executor may claim, at most
     /// `limit` of them.
     ///
-    /// Only sessions this server runs itself are claimable. A hosted BYO
+    /// Only sessions this server runs itself are claimable, and in a hosted
+    /// deployment that is none ([`Self::with_local_execution_allowed`]). A hosted BYO
     /// session is `queued` from its creation until its background dispatch
     /// marks it `running`; claiming it in that window ran the tenant's agent on
     /// the hosted server, as the hosted delivery worker, which then failed on
@@ -3365,6 +3399,11 @@ impl TaskExecutor {
     /// not by timing. A failed placement lookup fails the poll, so nothing is
     /// claimed on a guess.
     async fn claimable_queued_sessions(&self, limit: usize) -> Result<Vec<Session>> {
+        if !self.local_execution_allowed {
+            // A hosted deployment: every session runs on its organization's
+            // executor, so nothing is claimable here, placed or not.
+            return Ok(Vec::new());
+        }
         let filter = ah_rest_api_contract::FilterQuery {
             status: None,
             agent: None,
@@ -3449,6 +3488,7 @@ impl TaskExecutor {
     /// they remain responsible for session creation, concurrency limits, and
     /// deciding how to handle returned startup failures.
     pub async fn start_task(&self, session_id: &str) -> Result<()> {
+        self.ensure_local_execution_allowed(session_id)?;
         let result = self.start_task_inner(session_id).await;
         if result.is_err() {
             self.cleanup_provisioned_workspace(session_id).await.with_context(|| {

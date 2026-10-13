@@ -1853,6 +1853,21 @@ impl DatabaseSessionStore {
     }
 
     /// Convert InternalSession to SessionRecord for database storage
+    /// The durable row [`SessionStore::insert_session_for_team`] writes for a
+    /// cached session: its derived record, bound to `task_id`, with the
+    /// session's workspace mount as its workspace path. A hosted placement
+    /// writes the same row in its own transaction
+    /// ([`crate::hosted_placement::place_session`]).
+    pub(crate) fn record_for_insert(
+        session: &InternalSession,
+        task_id: Option<String>,
+    ) -> anyhow::Result<SessionRecord> {
+        let mut record = Self::internal_session_to_record(session)?;
+        record.task_id = task_id;
+        record.workspace_path = Some(session.session.workspace.mount_path.clone());
+        Ok(record)
+    }
+
     fn internal_session_to_record(session: &InternalSession) -> anyhow::Result<SessionRecord> {
         let starting_point_selection = session.session.starting_point_selection.as_ref();
         let base_snapshot = session.session.base_snapshot.as_ref();
@@ -3106,9 +3121,7 @@ impl SessionStore for DatabaseSessionStore {
         team: Option<&ah_local_db::TeamId>,
     ) -> anyhow::Result<()> {
         let session_id = session.session.id.clone();
-        let mut record = Self::internal_session_to_record(&session)?;
-        record.task_id = task_id.clone();
-        record.workspace_path = Some(session.session.workspace.mount_path.clone());
+        let record = Self::record_for_insert(&session, task_id.clone())?;
 
         self.session_team_ids.write().await.insert(
             session_id.clone(),

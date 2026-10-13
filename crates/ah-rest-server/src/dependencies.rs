@@ -3849,7 +3849,7 @@ impl DefaultServerDependencies {
         if state.config.platform.byo_executor_enabled {
             let recovery_state = state.clone();
             let recovery = tokio::spawn(async move {
-                crate::handlers::tasks::recover_hosted_byo_jobs(recovery_state).await;
+                crate::hosted_placement::recover_jobs(recovery_state).await;
             });
             background_abort_handles.push(recovery.abort_handle());
         }
@@ -3908,7 +3908,8 @@ fn build_default_task_executor(
     .with_provider_native_image_launcher(default_provider_native_image_launcher(
         config.starting_point.as_ref(),
     ))
-    .with_source_only_delta_applier(Arc::new(crate::executor::RestSourceOnlyDeltaApplier::new()));
+    .with_source_only_delta_applier(Arc::new(crate::executor::RestSourceOnlyDeltaApplier::new()))
+    .with_local_execution_allowed(crate::hosted_placement::local_execution_allowed(config));
 
     let launch_layer4_build_service = launch_layer4_build_service_for_config(
         branch_maintenance_service,

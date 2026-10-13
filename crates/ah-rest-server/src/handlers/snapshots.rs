@@ -100,6 +100,13 @@ pub async fn create_snapshot(
     if let Some(branch_id) = request.branch_id.as_deref() {
         require_agentharborfs_branch_reference_access(&state, &tenant_ctx, branch_id)?;
     }
+    if request.workspace_path.is_none() {
+        // The `sessionId` form snapshots the SESSION's workspace path, which in
+        // a hosted deployment names a directory on its executor. (The
+        // `workspacePath` form is admitted only for a workspace the tenant
+        // registered; see `require_tenant_snapshot_workspace`.)
+        crate::hosted_placement::refuse_server_filesystem(&state.config, "A session snapshot")?;
+    }
     let snapshot = state.agentharborfs_snapshots.create_snapshot(CreateAgentHarborFsSnapshot {
         workspace_path,
         session_id: request.session_id,
@@ -286,6 +293,14 @@ async fn tenant_owns_snapshot_workspace(
     }
 
     let tenant_ctx = team_ctx.tenant();
+    if !crate::hosted_placement::local_execution_allowed(&state.config) {
+        // A hosted session's workspace path names a directory on its
+        // organization's executor, never one on this server: a session never
+        // lets a tenant snapshot a server path. Only a registered repository
+        // root does (below).
+        return tenant_owns_repository_root(state, team_ctx, include_org_level, workspace_path)
+            .await;
+    }
     let org_id = tenant_id_string(tenant_ctx);
     let sessions = state
         .session_store
@@ -348,6 +363,18 @@ async fn tenant_owns_snapshot_workspace(
         }
     }
 
+    tenant_owns_repository_root(state, team_ctx, include_org_level, workspace_path).await
+}
+
+/// Whether `workspace_path` is the root of a repository registered to the
+/// caller's organization (and team scope).
+async fn tenant_owns_repository_root(
+    state: &AppState,
+    team_ctx: &TeamContext,
+    include_org_level: bool,
+    workspace_path: &str,
+) -> ServerResult<bool> {
+    let tenant_ctx = team_ctx.tenant();
     let repo_store = RepoStore::for_database(state.db.as_ref(), tenant_ctx)
         .with_team(team_ctx.team().cloned())
         .with_org_level_access(include_org_level);

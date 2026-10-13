@@ -1195,6 +1195,116 @@ async fn handle_authenticate_with_raw(
     }))
 }
 
+/// The organization an ACP request acts in: the authenticated caller's, never
+/// one the client names.
+///
+/// `session/new` used to take `params.tenantId` first and fall back to the JWT
+/// claim, so any caller could create a session in another organization by
+/// naming it. The client's value is now ignored (and logged when it differs).
+/// A multi-tenant deployment requires an authenticated organization: an API
+/// key or an anonymous connection carries none, and there is no default
+/// organization to fall back to.
+fn authenticated_acp_org(
+    state: &AcpTransportState,
+    ctx: &AcpSessionContext,
+    client_org: Option<&str>,
+) -> ServerResult<Option<String>> {
+    let claimed = ctx.auth_claims.as_ref().and_then(|claims| claims.org_id.clone());
+    if let Some(client_org) = client_org {
+        if claimed.as_deref() != Some(client_org) {
+            warn!(
+                client_org,
+                "ignoring a client-supplied ACP tenantId: the organization comes from the \
+                 authenticated identity"
+            );
+        }
+    }
+    if claimed.is_none()
+        && state.app_state.config.deployment_mode == crate::config::DeploymentMode::MultiTenant
+    {
+        return Err(ServerError::Auth(
+            "ACP sessions in a multi-tenant deployment require an authenticated organization"
+                .to_string(),
+        ));
+    }
+    Ok(claimed)
+}
+
+/// Create the session an ACP `session/new` asks for, in the caller's
+/// authenticated organization, and return its id.
+///
+/// In a hosted deployment the session is placed on one of the organization's
+/// own executors exactly like `POST /api/v1/sessions`
+/// ([`crate::handlers::sessions::place_hosted_session`]); this server never
+/// runs it. Elsewhere the session store creates it for the local executor.
+async fn create_acp_session(
+    state: &AcpTransportState,
+    ctx: &AcpSessionContext,
+    params: Value,
+) -> ServerResult<String> {
+    let mut request = translate_create_request(params)?;
+    request.org_id = authenticated_acp_org(state, ctx, request.org_id.as_deref())?;
+    if request.project_id.is_none() {
+        request.project_id = ctx.auth_claims.as_ref().and_then(|c| c.project_id.clone());
+    }
+    let app_state = &state.app_state;
+    match crate::hosted_placement::refuse_unavailable_execution(&app_state.config)? {
+        crate::hosted_placement::SessionExecution::OrgExecutor => {
+            let org_id = request.org_id.clone().ok_or_else(|| {
+                ServerError::Auth("ACP session/new requires an authenticated organization".into())
+            })?;
+            let tenant = ah_local_db::TenantId::new(&org_id)
+                .map(ah_local_db::TenantContext::new)
+                .map_err(|err| {
+                ServerError::Auth(format!("invalid organization claim: {err}"))
+            })?;
+            let agent =
+                request.agents.first().cloned().ok_or_else(|| {
+                    ServerError::BadRequest("session/new needs an agent".to_string())
+                })?;
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let internal =
+                crate::handlers::tasks::hosted_task_session(&session_id, &request, &agent);
+            let record = crate::models::DatabaseSessionStore::record_for_insert(&internal, None)
+                .map_err(|err| {
+                    ServerError::Internal(format!("failed to create the ACP session: {err}"))
+                })?;
+            let job = crate::handlers::sessions::place_hosted_session(
+                app_state,
+                &tenant,
+                crate::handlers::sessions::HostedSessionSpec {
+                    internal,
+                    record,
+                    launch_params: Some(crate::handlers::tasks::task_launch_params(
+                        &session_id,
+                        &request,
+                        Some(&agent),
+                    )),
+                    task_id: None,
+                    // An ACP connection selects no team: the session is
+                    // org-level, placed on the organization's executors.
+                    team: None,
+                    cwd: request.workspace_path.clone(),
+                    fs_snapshots: request.working_copy_mode.clone(),
+                    owner_user: ctx.auth_claims.as_ref().map(|claims| claims.sub.clone()),
+                },
+            )
+            .await?;
+            crate::hosted_placement::spawn_jobs(app_state, &tenant, vec![job]);
+            Ok(session_id)
+        }
+        _ => {
+            let service = SessionService::new(Arc::clone(&app_state.session_store));
+            let response = service.create_session(&request).await?;
+            response
+                .session_ids
+                .first()
+                .cloned()
+                .ok_or_else(|| ServerError::Internal("session creation returned no ids".into()))
+        }
+    }
+}
+
 async fn handle_session_new(
     state: &AcpTransportState,
     ctx: &mut AcpSessionContext,
@@ -1215,20 +1325,7 @@ async fn handle_session_new(
         }));
     }
 
-    let mut request = translate_create_request(params)?;
-    if request.org_id.is_none() {
-        request.org_id = ctx.auth_claims.as_ref().and_then(|c| c.org_id.clone());
-    }
-    if request.project_id.is_none() {
-        request.project_id = ctx.auth_claims.as_ref().and_then(|c| c.project_id.clone());
-    }
-    let service = SessionService::new(Arc::clone(&state.app_state.session_store));
-    let response = service.create_session(&request).await?;
-    let session_id = response
-        .session_ids
-        .first()
-        .cloned()
-        .ok_or_else(|| ServerError::Internal("session creation returned no ids".into()))?;
+    let session_id = create_acp_session(state, ctx, params).await?;
 
     if let Some(session) = state.app_state.session_store.get_session(&session_id).await? {
         subscribe_session(ctx, &state.app_state, &session_id).await;
@@ -1293,20 +1390,7 @@ async fn handle_session_new_stdio(
         }));
     }
 
-    let mut request = translate_create_request(params)?;
-    if request.org_id.is_none() {
-        request.org_id = ctx.auth_claims.as_ref().and_then(|c| c.org_id.clone());
-    }
-    if request.project_id.is_none() {
-        request.project_id = ctx.auth_claims.as_ref().and_then(|c| c.project_id.clone());
-    }
-    let service = SessionService::new(Arc::clone(&state.app_state.session_store));
-    let response = service.create_session(&request).await?;
-    let session_id = response
-        .session_ids
-        .first()
-        .cloned()
-        .ok_or_else(|| ServerError::Internal("session creation returned no ids".into()))?;
+    let session_id = create_acp_session(state, ctx, params).await?;
 
     if let Some(session) = state.app_state.session_store.get_session(&session_id).await? {
         subscribe_session_stdio(ctx, &state.app_state, &session_id).await;
@@ -1618,11 +1702,22 @@ async fn handle_session_list(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .or_else(|| ctx.auth_claims.as_ref().and_then(|c| c.project_id.clone())),
-        org_id: params
-            .get("tenantId")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or_else(|| ctx.auth_claims.as_ref().and_then(|c| c.org_id.clone())),
+        // A multi-tenant listing is the caller's organization's, never one the
+        // client names (see `authenticated_acp_org`).
+        org_id: if state.app_state.config.deployment_mode
+            == crate::config::DeploymentMode::MultiTenant
+        {
+            Some(
+                authenticated_acp_org(state, ctx, params.get("tenantId").and_then(|v| v.as_str()))?
+                    .unwrap_or_default(),
+            )
+        } else {
+            params
+                .get("tenantId")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| ctx.auth_claims.as_ref().and_then(|c| c.org_id.clone()))
+        },
         task_id: params.get("taskId").and_then(|v| v.as_str()).map(|s| s.to_string()),
         ..FilterQuery::default()
     };

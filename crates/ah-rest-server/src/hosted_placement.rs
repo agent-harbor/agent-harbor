@@ -1,0 +1,910 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Hosted session placement: a hosted server never runs a tenant's session.
+//!
+//! A hosted deployment runs every tenant session on one of the creating
+//! organization's own executors — "a fresh VM/microVM (or equivalently strong
+//! sandbox) per session" (`platform/specs/Platform-Commercial.md`, *Hosted
+//! executor isolation is mandatory*), with the server role that "does NOT mutate
+//! user filesystems" (`specs/REST-Service/API.md`, *Single-topology
+//! architecture*). This module is the one place that decides where a hosted
+//! session runs, and the one place that runs the placed session's lifecycle, for
+//! every path that creates one:
+//!
+//! | Path                                             | Placement query                                   |
+//! | ------------------------------------------------ | ------------------------------------------------- |
+//! | `POST /api/v1/tasks` (native, `manager-harness`) | the caller's team; `agentHarbor.executorId` pins  |
+//! | `POST /api/v1/sessions`                          | the caller's team; a named task's executor first  |
+//! | `POST /api/v1/tasks/{id}/sub-sessions`, graph    | the task's team and `requires`; its executor first |
+//! | `POST /api/v1/sessions/{id}/branch` (and M12)    | the parent session's executor, and only it        |
+//! | ACP `session/new`                                | the authenticated caller's org                    |
+//!
+//! The contract is `specs/Hosted-Tenant-Isolation.md` §"Hosted session
+//! placement". Three properties hold for every path:
+//!
+//! - **Placement is atomic with the session.** The `sessions` row, its launch
+//!   parameters and its `hosted_executor_assignments` row commit in ONE signed
+//!   transaction of the session's organization ([`place_session`]). No replica
+//!   ever sees a `queued` session without the executor it was placed on, and a
+//!   failed placement leaves no session behind.
+//! - **The local executor claims nothing.** [`local_execution_allowed`] is false
+//!   in every hosted deployment; the server's `TaskExecutor` neither polls for
+//!   queued sessions nor starts one (defence in depth for any path that ever
+//!   writes an unplaced row).
+//! - **A session finalizes only itself.** A placed session's executor result
+//!   ends the SESSION. Its task is then reconciled from all of the task's
+//!   sessions by the same rule the local executor uses
+//!   ([`crate::executor::final_task_status_from_session_records`]), so a
+//!   sub-session finishing while the task's own session still runs leaves the
+//!   task running. Recovery after a restart resumes task-bound and task-less
+//!   sessions alike ([`recover_jobs`]).
+
+use crate::config::{DeploymentMode, ServerConfig};
+use crate::error::{ServerError, ServerResult};
+use crate::executor_routing::{ExecutorRoute, ExecutorSessionRouter};
+use crate::models::InternalSession;
+use crate::state::AppState;
+use ah_domain_types::executor_features::{FeatureName, RequiredFeature};
+use ah_executor_control_proto::{AgentCredentialEnv, PullRpcRequest, PullRpcResponse};
+use ah_local_db::placement::{PlacementError, PlacementScope, UnmetFeatureReason};
+use ah_local_db::{
+    CommandStore, DEFAULT_CELL_ID, ExecutorGatewayStore, ExecutorPlacementMatcher,
+    HostedExecutorAssignmentStore, NewHostedExecutorAssignment, SessionRecord, TaskId,
+    TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskStore, TeamId, TenantContext, TenantId,
+    UpdateTaskParams,
+};
+use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus};
+
+/// How a deployment runs a session that any path creates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionExecution {
+    /// The server's own executor runs it: a single-user daemon, a self-hosted
+    /// multi-tenant server without the commercial platform, and the hosted
+    /// shape's local identity fixtures.
+    Local,
+    /// The session is placed on one of the creating organization's own
+    /// executors (`platform.byo_executor_enabled` in a multi-tenant platform
+    /// deployment). The hosted server runs none of it.
+    OrgExecutor,
+    /// A real hosted deployment with no executor gateway enabled. Nothing may
+    /// run a tenant session here: the server must not, and no executor can be
+    /// reached. Session-creating paths refuse rather than leave a `queued`
+    /// session nobody will ever run.
+    Unavailable,
+}
+
+/// The execution mode of `config`'s deployment.
+pub fn session_execution(config: &ServerConfig) -> SessionExecution {
+    let platform_multi_tenant =
+        config.deployment_mode == DeploymentMode::MultiTenant && config.platform.enabled;
+    if platform_multi_tenant && config.platform.byo_executor_enabled {
+        SessionExecution::OrgExecutor
+    } else if platform_multi_tenant && !config.platform.local_identity_fixtures_enabled {
+        SessionExecution::Unavailable
+    } else {
+        SessionExecution::Local
+    }
+}
+
+/// Whether the server's own `TaskExecutor` may claim and start sessions.
+///
+/// False in every hosted deployment, whatever path wrote the session: this is
+/// the defence in depth behind per-path placement, so a path that ever writes an
+/// unplaced `queued` row leaves a session nobody runs, never one the hosted
+/// server runs.
+pub fn local_execution_allowed(config: &ServerConfig) -> bool {
+    session_execution(config) == SessionExecution::Local
+}
+
+/// Refuse to create a session a hosted deployment cannot run anywhere.
+pub fn refuse_unavailable_execution(config: &ServerConfig) -> ServerResult<SessionExecution> {
+    match session_execution(config) {
+        SessionExecution::Unavailable => Err(ServerError::ServiceUnavailable(
+            "This hosted deployment runs sessions only on an organization's own executors, \
+             and no executor gateway is enabled (platform.byo_executor_enabled is off)"
+                .to_string(),
+        )),
+        execution => Ok(execution),
+    }
+}
+
+/// Refuse to touch this server's own filesystem on a tenant's behalf.
+///
+/// The server-side AgentHarborFS routes (a session's filesystem snapshot,
+/// moment, checkpoint and seek, and `POST /api/v1/snapshots`) read or write
+/// the session's workspace path ON THIS SERVER. In a hosted deployment that
+/// path names a directory on the organization's executor, which the server
+/// never validates: reading it here snapshots whatever the hosted server holds
+/// at that path, and the snapshot's manifest and blobs hand it to the tenant.
+/// The routes refuse with `501` after authorizing the caller and before any
+/// filesystem access, until they act on the session's executor. See
+/// `issues/2026-10-10-hosted-session-snapshots-cannot-run-on-the-sessions-executor.org`.
+pub fn refuse_server_filesystem(config: &ServerConfig, operation: &str) -> ServerResult<()> {
+    if local_execution_allowed(config) {
+        return Ok(());
+    }
+    Err(ServerError::NotImplemented(format!(
+        "{operation} is not available in a hosted deployment yet: a hosted session's workspace \
+         is on its organization's executor, and the hosted server never reads or writes it"
+    )))
+}
+
+/// The REST base URL an organization's executor reaches this deployment at.
+///
+/// A placed session that calls back into the API (the manager harness's SDK
+/// calls) runs on another host, so the server's own loopback port is useless to
+/// it. The canonical front-door origin is the address every client of a hosted
+/// deployment uses (`platform.canonical_origin`, default
+/// [`ah_platform_api::front_door::DEFAULT_CANONICAL_ORIGIN`]).
+pub fn executor_api_base_url(config: &ServerConfig) -> String {
+    let origin = config
+        .platform
+        .canonical_origin
+        .clone()
+        .unwrap_or_else(|| ah_platform_api::front_door::DEFAULT_CANONICAL_ORIGIN.to_string());
+    format!("{}/api/v1", origin.trim_end_matches('/'))
+}
+
+/// What a session must be placed on.
+#[derive(Debug, Default, Clone)]
+pub struct PlacementQuery<'a> {
+    /// The team the session is placed under; `None` is org-level. The candidate
+    /// set is the org's executors that serve this team (OT5).
+    pub team: Option<&'a str>,
+    /// The ONLY executor the session may run on (`agentHarbor.executorId`, or a
+    /// branch's parent executor). Not active ⇒ the session is unplaceable.
+    pub required_executor: Option<&'a str>,
+    /// An executor to prefer when it qualifies (a sub-session's task executor,
+    /// which holds the task's workspace).
+    pub preferred_executor: Option<&'a str>,
+    /// Capabilities every candidate must advertise (the task's `requires`
+    /// conjoined with the work's own).
+    pub required_features: &'a [RequiredFeature],
+    /// The requesting principal, for owner-scoped (self-enrolled) executors.
+    pub owner_user: Option<&'a str>,
+}
+
+/// Why no executor could take a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlacementRefusal {
+    /// No executor of the organization (for the team) is connected; with
+    /// `requested`, the named executor is not.
+    NoConnectedExecutor { requested: Option<String> },
+    /// Executors are connected, but none satisfies these requirements.
+    Unmet(Vec<UnmetFeatureReason>),
+}
+
+impl PlacementRefusal {
+    /// The `409 no_matching_executor` an SDK caller reads
+    /// (`specs/Task-Orchestration-SDK.md` §"Requirements, not resources").
+    ///
+    /// A fleet with nothing connected is reported against the pseudo-feature
+    /// `executor.connected`: `unmet` names what is missing and never which
+    /// executors were considered.
+    pub fn into_no_matching_executor(self) -> ServerError {
+        match self {
+            PlacementRefusal::Unmet(unmet) => ServerError::NoMatchingExecutor { unmet },
+            PlacementRefusal::NoConnectedExecutor { .. } => ServerError::NoMatchingExecutor {
+                unmet: vec![UnmetFeatureReason {
+                    name: connected_executor_feature(),
+                    reason: "no executor in this task's fleet is connected".to_string(),
+                }],
+            },
+        }
+    }
+
+    /// The refusal a direct session request reads: `503` while nothing is
+    /// connected (the caller can retry once an executor connects, exactly as
+    /// `POST /api/v1/tasks` always answered), `409` when requirements are unmet.
+    pub fn into_unavailable(self) -> ServerError {
+        match self {
+            PlacementRefusal::Unmet(unmet) => ServerError::NoMatchingExecutor { unmet },
+            PlacementRefusal::NoConnectedExecutor { requested } => {
+                ServerError::ServiceUnavailable(match requested {
+                    Some(executor_id) => {
+                        format!(
+                            "Requested BYO executor '{executor_id}' is not active for this tenant"
+                        )
+                    }
+                    None => "No active BYO executor is connected for this tenant".to_string(),
+                })
+            }
+        }
+    }
+}
+
+fn connected_executor_feature() -> FeatureName {
+    FeatureName::new("executor.connected").expect("`executor.connected` is a canonical name")
+}
+
+fn placement_unavailable(tenant: &TenantContext, detail: String) -> ServerError {
+    tracing::error!(
+        org_id = %tenant.org_id(),
+        error = %detail,
+        "hosted placement authority is unavailable"
+    );
+    ServerError::ServiceUnavailable("Hosted executor placement is temporarily unavailable".into())
+}
+
+/// Choose the organization executor a session runs on.
+///
+/// Everything is read in the organization's signed transaction: the gateway
+/// presence resolver returns only this org's live leases bound to its own
+/// issued SVIDs, and the capability matcher reads only this org's inventory
+/// rows, so another organization's executor is never a candidate.
+pub async fn choose_executor(
+    state: &AppState,
+    tenant: &TenantContext,
+    query: &PlacementQuery<'_>,
+) -> ServerResult<Result<String, PlacementRefusal>> {
+    let org_id = tenant.org_id().as_ref();
+    let mut tx = state
+        .db
+        .begin_tenant_tx(org_id)
+        .await
+        .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
+    let mut active: Vec<String> = ExecutorGatewayStore::list_active_for_team_on(
+        &mut tx,
+        DEFAULT_CELL_ID,
+        org_id,
+        query.team,
+        chrono::Utc::now().timestamp(),
+    )
+    .await
+    .map_err(|err| placement_unavailable(tenant, err.to_string()))?
+    .into_iter()
+    .map(|gateway| gateway.executor_id)
+    .collect();
+    if let Some(required) = query.required_executor {
+        active.retain(|executor_id| executor_id == required);
+    }
+    // Fleet Connect M1 §2.4.5: a self-enrolled executor is someone's personal
+    // machine, a candidate only for its owner or for a member of a team it was
+    // widened to — the same predicate the capability matcher applies, here for
+    // connected executors that may advertise no inventory at all.
+    let mut owner_admitted = Vec::with_capacity(active.len());
+    for executor_id in active {
+        let admitted = ah_local_db::placement::owner_admits_executor_on(
+            &mut tx,
+            org_id,
+            &executor_id,
+            query.owner_user,
+        )
+        .await
+        .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
+        if admitted {
+            owner_admitted.push(executor_id);
+        }
+    }
+    let active = owner_admitted;
+    let candidates = if query.required_features.is_empty() {
+        Ok(active)
+    } else {
+        let mut scope = PlacementScope::org(org_id.to_string());
+        if let Some(user) = query.owner_user {
+            scope = scope.for_user(user.to_string());
+        }
+        let matched = ExecutorPlacementMatcher::new(state.db.pool())
+            .with_owner_scope(scope)
+            .find_candidates_on(&mut tx, query.required_features)
+            .await;
+        match matched {
+            Ok(matched) => {
+                let matched = crate::placement::drop_executors_not_accepting_placements(
+                    matched,
+                    Some(state.executor_presence.as_ref()),
+                    &crate::executor_presence::PresenceScope::for_request(
+                        state.config.deployment_mode,
+                        org_id,
+                    ),
+                )
+                .await;
+                let connected: Vec<String> = matched
+                    .into_iter()
+                    .map(|candidate| candidate.executor_id)
+                    .filter(|executor_id| active.contains(executor_id))
+                    .collect();
+                if connected.is_empty() && !active.is_empty() {
+                    // Executors are connected, and some executor advertises
+                    // every requirement, but no CONNECTED one does. Name the
+                    // requirements, never the executors.
+                    Err(PlacementRefusal::Unmet(
+                        query
+                            .required_features
+                            .iter()
+                            .map(|required| UnmetFeatureReason {
+                                name: required.name.clone(),
+                                reason: "no connected executor in this fleet satisfies it"
+                                    .to_string(),
+                            })
+                            .collect(),
+                    ))
+                } else {
+                    Ok(connected)
+                }
+            }
+            Err(PlacementError::NoMatchingExecutor { unmet }) => {
+                Err(PlacementRefusal::Unmet(unmet))
+            }
+            Err(PlacementError::StoreError(detail)) => {
+                return Err(placement_unavailable(tenant, detail));
+            }
+        }
+    };
+    tx.commit()
+        .await
+        .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
+    let candidates = match candidates {
+        Ok(candidates) => candidates,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let chosen = query
+        .preferred_executor
+        .filter(|preferred| candidates.iter().any(|candidate| candidate == preferred))
+        .map(str::to_string)
+        .or_else(|| candidates.into_iter().next());
+    Ok(chosen.ok_or_else(|| PlacementRefusal::NoConnectedExecutor {
+        requested: query.required_executor.map(str::to_string),
+    }))
+}
+
+/// The executor a session was placed on, read in its organization's signed
+/// transaction; `None` for a session with no placement.
+pub async fn placed_executor(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_id: &str,
+) -> ServerResult<Option<String>> {
+    HostedExecutorAssignmentStore::for_database(state.db.as_ref(), tenant)
+        .get(session_id)
+        .await
+        .map(|assignment| assignment.map(|assignment| assignment.executor_id))
+        .map_err(|err| placement_unavailable(tenant, err.to_string()))
+}
+
+/// The executor a task's work runs on: where its earliest placed session runs.
+///
+/// A sub-session inherits the task's workspace path, which is a path on THAT
+/// executor, so it is placed there whenever that executor qualifies.
+pub async fn task_executor(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_ids: &[String],
+) -> ServerResult<Option<String>> {
+    for session_id in session_ids {
+        if let Some(executor_id) = placed_executor(state, tenant, session_id).await? {
+            return Ok(Some(executor_id));
+        }
+    }
+    Ok(None)
+}
+
+/// The `ExecuteAgent` request a placed session's executor receives.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_agent_request(
+    session_id: &str,
+    agent: &str,
+    model: &str,
+    prompt: &str,
+    cwd: Option<String>,
+    fs_snapshots: Option<String>,
+    credential_env: Vec<AgentCredentialEnv>,
+) -> PullRpcRequest {
+    let model = model.trim();
+    PullRpcRequest::ExecuteAgent {
+        session_id: Some(session_id.to_string()),
+        agent: agent.to_string(),
+        prompt: Some(prompt.to_string()),
+        cwd,
+        model: (!model.is_empty() && model != "default").then(|| model.to_string()),
+        acp_agent_cmd: None,
+        non_interactive: true,
+        fs_snapshots,
+        credential_files: Vec::new(),
+        credential_env,
+        output_files: Vec::new(),
+    }
+}
+
+/// A session ready to be placed: everything [`place_session`] writes.
+pub struct PlacedSession {
+    /// The session as the server caches and serves it.
+    pub internal: InternalSession,
+    /// Its durable row (`status = queued`).
+    pub record: SessionRecord,
+    /// Its launch parameters, when the path records them.
+    pub launch_params: Option<TaskLaunchParamsRecord>,
+    /// The task it belongs to, if any.
+    pub task_id: Option<String>,
+    /// The team it was placed under (`None` = org-level).
+    pub team: Option<TeamId>,
+    /// The executor [`choose_executor`] chose.
+    pub executor_id: String,
+    /// What that executor is asked to run.
+    pub request: PullRpcRequest,
+}
+
+/// One placed session's execution on its executor.
+#[derive(Clone)]
+pub struct HostedByoExecutionJob {
+    session_id: String,
+    request: PullRpcRequest,
+}
+
+impl HostedByoExecutionJob {
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+}
+
+/// Persist a placed session atomically and make it visible to this replica.
+///
+/// The row, the launch parameters and the assignment are one signed
+/// transaction; then the session is cached (with its placement mark) so this
+/// replica serves its events at once. The returned job is not yet running:
+/// the caller starts it with [`spawn_jobs`] once everything else the session
+/// depends on (its task's `running` status, its parent fan-out) exists.
+pub async fn place_session(
+    state: &AppState,
+    tenant: &TenantContext,
+    placed: PlacedSession,
+) -> ServerResult<HostedByoExecutionJob> {
+    let PlacedSession {
+        internal,
+        mut record,
+        launch_params,
+        task_id,
+        team,
+        executor_id,
+        request,
+    } = placed;
+    let session_id = record.id.clone();
+    let org_id = tenant.org_id().as_ref().to_string();
+    record.task_id = task_id.clone();
+    let request_payload = serde_json::to_string(&request).map_err(|err| {
+        ServerError::Internal(format!("Failed to encode hosted executor command: {err}"))
+    })?;
+    let command_id = uuid::Uuid::new_v4().to_string();
+    let persist_failed = |what: &str, err: String| {
+        tracing::error!(session_id, executor_id, error = %err, "failed to persist {what}");
+        ServerError::Internal(format!(
+            "Failed to persist the hosted session placement: {err}"
+        ))
+    };
+
+    let mut tx = state
+        .db
+        .begin_tenant_tx(&org_id)
+        .await
+        .map_err(|err| persist_failed("hosted session", err.to_string()))?;
+    ah_local_db::SessionStore::for_database(state.db.as_ref(), tenant)
+        .with_team(team.clone())
+        .insert_on(&mut tx, &record)
+        .await
+        .map_err(|err| persist_failed("hosted session row", err.to_string()))?;
+    if let Some(mut launch_params) = launch_params {
+        launch_params.session_id = session_id.clone();
+        TaskLaunchParamsStore::for_database(state.db.as_ref(), tenant)
+            .insert_on(&mut tx, &launch_params)
+            .await
+            .map_err(|err| persist_failed("hosted launch parameters", err.to_string()))?;
+    }
+    HostedExecutorAssignmentStore::for_database(state.db.as_ref(), tenant)
+        .assign_on(
+            &mut tx,
+            NewHostedExecutorAssignment {
+                session_id: &session_id,
+                org_id: &org_id,
+                team_id: team.as_ref().map(TeamId::as_str),
+                executor_id: &executor_id,
+                executor_session_id: &session_id,
+                command_id: &command_id,
+                request_payload: &request_payload,
+            },
+        )
+        .await
+        .map_err(|err| persist_failed("hosted executor assignment", err.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|err| persist_failed("hosted session placement", err.to_string()))?;
+
+    if let Err(err) = state
+        .session_store
+        .cache_remotely_placed_session_for_team(internal, task_id, team.as_ref())
+        .await
+    {
+        // The placement is durable but this replica could not publish it.
+        // Withdraw it rather than run a session no client can follow.
+        tracing::error!(session_id, error = %err, "failed to cache placed hosted session");
+        withdraw_placement(state, tenant, &session_id).await;
+        return Err(ServerError::Internal(format!(
+            "Failed to create the hosted session: {err}"
+        )));
+    }
+    tracing::info!(
+        session_id,
+        org_id = %org_id,
+        executor_id,
+        "placed hosted session on the organization's executor"
+    );
+    Ok(HostedByoExecutionJob {
+        session_id,
+        request,
+    })
+}
+
+/// Withdraw placements a request created but will not run (a later step of the
+/// same request failed): the assignment is cancelled, so neither this replica
+/// nor a recovering one dispatches it, and the session ends `failed`.
+pub async fn withdraw_placement(state: &AppState, tenant: &TenantContext, session_id: &str) {
+    if let Err(err) = HostedExecutorAssignmentStore::for_database(state.db.as_ref(), tenant)
+        .set_status(session_id, "cancelled")
+        .await
+    {
+        tracing::error!(session_id, error = %err, "failed to withdraw hosted placement");
+    }
+    if let Err(err) = ah_local_db::SessionStore::for_database(state.db.as_ref(), tenant)
+        .update_status(session_id, "failed", Some(&chrono::Utc::now().to_rfc3339()))
+        .await
+    {
+        tracing::error!(session_id, error = %err, "failed to fail withdrawn hosted session");
+    }
+}
+
+/// Start placed sessions' executions in the background.
+pub fn spawn_jobs(state: &AppState, tenant: &TenantContext, jobs: Vec<HostedByoExecutionJob>) {
+    for job in jobs {
+        let state = state.clone();
+        let tenant = tenant.clone();
+        tokio::spawn(async move {
+            run_job(state, tenant, job).await;
+        });
+    }
+}
+
+async fn run_job(state: AppState, tenant: TenantContext, job: HostedByoExecutionJob) {
+    let session_id = job.session_id.clone();
+    execute_job(&state, job).await;
+    if let Err(err) = reconcile_task(&state, &tenant, &session_id).await {
+        tracing::error!(session_id, error = %err, "failed to reconcile hosted task outcome");
+    }
+}
+
+async fn append_log(state: &AppState, session_id: &str, level: SessionLogLevel, message: String) {
+    if message.is_empty() {
+        return;
+    }
+    if let Err(err) = state
+        .background_session_store
+        .add_session_event(
+            session_id,
+            SessionEvent::log(
+                level,
+                message,
+                None,
+                chrono::Utc::now().timestamp_millis() as u64,
+            ),
+        )
+        .await
+    {
+        tracing::warn!(session_id, error = %err, "failed to append hosted session log");
+    }
+}
+
+/// Dispatch a placed session to its executor through the durable command
+/// queue, and record the executor's result as the SESSION's outcome.
+async fn execute_job(state: &AppState, job: HostedByoExecutionJob) -> bool {
+    let assignment_store = HostedExecutorAssignmentStore::new(state.background_db.pool());
+    if let Err(err) = assignment_store.set_status(&job.session_id, "running").await {
+        tracing::error!(session_id = %job.session_id, error = %err, "failed to mark hosted assignment running");
+        return false;
+    }
+    if let Err(err) = crate::handlers::tasks::update_background_session_status(
+        state,
+        &job.session_id,
+        SessionStatus::Running,
+    )
+    .await
+    {
+        tracing::error!(session_id = %job.session_id, error = %err, "failed to mark hosted session running");
+        let _ = assignment_store.set_status(&job.session_id, "failed").await;
+        return false;
+    }
+
+    let background_router =
+        crate::executor_routing::DurableExecutorRouter::new(state.background_db.pool().clone());
+    let result = match background_router.route_session(&job.session_id).await {
+        Some(ExecutorRoute::Executor { client, .. }) => client.call(job.request).await,
+        Some(_) | None => Err(crate::executor_routing::PullClientError::Transport(
+            "durable hosted executor assignment is not routable".to_string(),
+        )),
+    };
+
+    let succeeded = match result {
+        Ok(PullRpcResponse::AgentExited(exit)) => {
+            append_log(state, &job.session_id, SessionLogLevel::Info, exit.stdout).await;
+            append_log(state, &job.session_id, SessionLogLevel::Error, exit.stderr).await;
+            exit.exit_code == 0
+        }
+        Ok(PullRpcResponse::Error(err)) => {
+            append_log(
+                state,
+                &job.session_id,
+                SessionLogLevel::Error,
+                format!("Executor returned {}: {}", err.code, err.message),
+            )
+            .await;
+            false
+        }
+        Ok(other) => {
+            append_log(
+                state,
+                &job.session_id,
+                SessionLogLevel::Error,
+                format!(
+                    "Executor returned an unexpected response to execute_agent: {:?}",
+                    std::mem::discriminant(&other)
+                ),
+            )
+            .await;
+            false
+        }
+        Err(err) => {
+            append_log(
+                state,
+                &job.session_id,
+                SessionLogLevel::Error,
+                format!("Hosted execution failed: {err}"),
+            )
+            .await;
+            false
+        }
+    };
+
+    let terminal_status = if succeeded {
+        SessionStatus::Completed
+    } else {
+        SessionStatus::Failed
+    };
+    if let Err(err) = crate::handlers::tasks::update_background_session_status(
+        state,
+        &job.session_id,
+        terminal_status,
+    )
+    .await
+    {
+        tracing::error!(session_id = %job.session_id, error = %err, "failed to persist hosted session outcome");
+    }
+    if let Err(err) = assignment_store
+        .set_status(
+            &job.session_id,
+            if succeeded { "succeeded" } else { "failed" },
+        )
+        .await
+    {
+        tracing::error!(session_id = %job.session_id, error = %err, "failed to persist hosted assignment outcome");
+    }
+    succeeded
+}
+
+/// Reconcile the task a finished placed session belongs to.
+///
+/// The task is final only once ALL of its sessions are, by the rule the local
+/// executor applies ([`crate::executor::final_task_status_from_session_records`]):
+/// a sub-session, graph node or branch finishing while the task's own session
+/// runs leaves the task running, and a task-less session has nothing to
+/// reconcile. A task already terminal (a user cancelled it) keeps its status.
+async fn reconcile_task(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    let pool = state.background_db.pool();
+    let Some(session) = ah_local_db::SessionStore::new(pool, tenant).get(session_id).await? else {
+        return Ok(());
+    };
+    let Some(task_id) = session.task_id else {
+        return Ok(());
+    };
+    let task_id = TaskId(task_id);
+    let task_store = TaskStore::new(pool, tenant);
+    let Some(task) = task_store.get(&task_id).await? else {
+        return Ok(());
+    };
+    if matches!(task.status.as_str(), "completed" | "failed" | "cancelled") {
+        return Ok(());
+    }
+    let sessions = task_store.get_sessions(&task_id).await?;
+    let Some(final_status) = crate::executor::final_task_status_from_session_records(&sessions)
+    else {
+        return Ok(());
+    };
+    task_store
+        .update(
+            &task_id,
+            &UpdateTaskParams {
+                status: Some(final_status.to_string()),
+                workspace_path: None,
+            },
+        )
+        .await?;
+    tracing::info!(task_id = %task_id.0, status = final_status, "reconciled hosted task outcome");
+    Ok(())
+}
+
+/// Resume durable hosted executions after an HTTP replica restart.
+///
+/// Every incomplete assignment is resumed, whether or not its session belongs
+/// to a task: the assignment holds the typed request and its command id, so
+/// recovery is safe on every replica (enqueue is idempotent and terminal
+/// updates converge). A session whose task was cancelled, or which itself
+/// already ended, is not dispatched again.
+pub async fn recover_jobs(state: AppState) {
+    let assignments = match HostedExecutorAssignmentStore::new(state.background_db.pool())
+        .list_incomplete()
+        .await
+    {
+        Ok(assignments) => assignments,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to load hosted recovery assignments");
+            return;
+        }
+    };
+    for assignment in assignments {
+        let tenant = match TenantId::new(&assignment.org_id) {
+            Ok(org_id) => TenantContext::new(org_id),
+            Err(err) => {
+                tracing::error!(
+                    session_id = %assignment.session_id,
+                    org_id = %assignment.org_id,
+                    error = %err,
+                    "hosted assignment has invalid tenant identity"
+                );
+                continue;
+            }
+        };
+        let pool = state.background_db.pool();
+        let session = match ah_local_db::SessionStore::new(pool, &tenant)
+            .get(&assignment.session_id)
+            .await
+        {
+            Ok(Some(session)) => session,
+            Ok(None) => {
+                tracing::warn!(session_id = %assignment.session_id, "hosted recovery session no longer exists");
+                continue;
+            }
+            Err(err) => {
+                tracing::error!(session_id = %assignment.session_id, error = %err, "failed to load hosted recovery session");
+                continue;
+            }
+        };
+        let task_cancelled = match session.task_id.as_ref() {
+            Some(task_id) => matches!(
+                TaskStore::new(pool, &tenant).get(&TaskId(task_id.clone())).await,
+                Ok(Some(task)) if task.status == "cancelled"
+            ),
+            None => false,
+        };
+        if task_cancelled || matches!(session.status.as_str(), "cancelled" | "stopped") {
+            let _ = CommandStore::new(pool).cancel(&assignment.command_id).await;
+            let _ = HostedExecutorAssignmentStore::new(pool)
+                .set_status(&assignment.session_id, "cancelled")
+                .await;
+            continue;
+        }
+        let request = match serde_json::from_str(&assignment.request_payload) {
+            Ok(request) => request,
+            Err(err) => {
+                tracing::error!(session_id = %assignment.session_id, error = %err, "hosted recovery request is invalid");
+                let _ = HostedExecutorAssignmentStore::new(pool)
+                    .set_status(&assignment.session_id, "failed")
+                    .await;
+                continue;
+            }
+        };
+        spawn_jobs(
+            &state,
+            &tenant,
+            vec![HostedByoExecutionJob {
+                session_id: assignment.session_id,
+                request,
+            }],
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PlatformConfig;
+
+    fn config(mode: DeploymentMode, enabled: bool, fixtures: bool, byo: bool) -> ServerConfig {
+        ServerConfig {
+            deployment_mode: mode,
+            platform: PlatformConfig {
+                enabled,
+                local_identity_fixtures_enabled: fixtures,
+                byo_executor_enabled: byo,
+                ..PlatformConfig::default()
+            },
+            ..ServerConfig::default()
+        }
+    }
+
+    #[test]
+    fn only_non_hosted_deployments_run_sessions_locally() {
+        use DeploymentMode::{MultiTenant, SingleUser};
+        use SessionExecution::{Local, OrgExecutor, Unavailable};
+        for (mode, enabled, fixtures, byo, expected) in [
+            (SingleUser, false, false, false, Local),
+            (MultiTenant, false, false, false, Local),
+            (MultiTenant, true, true, false, Local),
+            (MultiTenant, true, false, false, Unavailable),
+            (MultiTenant, true, false, true, OrgExecutor),
+            (MultiTenant, true, true, true, OrgExecutor),
+        ] {
+            let config = config(mode, enabled, fixtures, byo);
+            assert_eq!(
+                session_execution(&config),
+                expected,
+                "mode={mode:?} platform={enabled} fixtures={fixtures} byo={byo}"
+            );
+            assert_eq!(local_execution_allowed(&config), expected == Local);
+            assert_eq!(
+                refuse_unavailable_execution(&config).is_err(),
+                expected == Unavailable
+            );
+        }
+    }
+
+    #[test]
+    fn executor_api_base_url_is_the_front_door_origin() {
+        let mut config = ServerConfig::default();
+        assert_eq!(
+            executor_api_base_url(&config),
+            format!(
+                "{}/api/v1",
+                ah_platform_api::front_door::DEFAULT_CANONICAL_ORIGIN.trim_end_matches('/')
+            )
+        );
+        config.platform.canonical_origin = Some("https://cell.example.test/".to_string());
+        assert_eq!(
+            executor_api_base_url(&config),
+            "https://cell.example.test/api/v1"
+        );
+    }
+
+    #[test]
+    fn refusals_name_requirements_never_executors() {
+        let ServerError::NoMatchingExecutor { unmet } = (PlacementRefusal::NoConnectedExecutor {
+            requested: Some("exec-secret".to_string()),
+        })
+        .into_no_matching_executor() else {
+            panic!("a fleet with nothing connected is a no_matching_executor refusal");
+        };
+        assert_eq!(unmet.len(), 1);
+        assert_eq!(unmet[0].name.as_str(), "executor.connected");
+        assert!(!unmet[0].reason.contains("exec-secret"));
+        assert!(matches!(
+            PlacementRefusal::NoConnectedExecutor { requested: None }.into_unavailable(),
+            ServerError::ServiceUnavailable(_)
+        ));
+    }
+
+    #[test]
+    fn execute_agent_request_drops_the_default_model() {
+        let PullRpcRequest::ExecuteAgent {
+            model,
+            non_interactive,
+            session_id,
+            ..
+        } = execute_agent_request("s-1", "codex", "default", "go", None, None, Vec::new())
+        else {
+            panic!("ExecuteAgent");
+        };
+        assert_eq!(model, None);
+        assert!(non_interactive);
+        assert_eq!(session_id.as_deref(), Some("s-1"));
+    }
+}
