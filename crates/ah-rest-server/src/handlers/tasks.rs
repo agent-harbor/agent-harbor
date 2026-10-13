@@ -1056,6 +1056,14 @@ pub async fn create_task(
     // file REST API, so they must be scoped to the task workspace's `.ah/`
     // directory at the request boundary.
     if let Some(ref entries) = request.task_context_files {
+        // Registered context files are read and written in the task's
+        // workspace `.ah/` on THIS server. A hosted task's workspace is a path
+        // on its organization's executor, so a hosted deployment refuses them
+        // here, before any record exists.
+        crate::hosted_placement::refuse_server_filesystem(
+            &state.config,
+            "taskContextFiles (task context files)",
+        )?;
         let ws_path = request.workspace_path.as_deref().ok_or_else(|| {
             ServerError::BadRequest(
                 "workspace_path is required when taskContextFiles are provided".to_string(),
@@ -2486,12 +2494,13 @@ async fn task_responses_from_records(
             )
         })
         .collect::<HashMap<_, _>>();
+    let read_workspace = task_workspace_readable(state);
     let mut responses = tokio::task::spawn_blocking(move || {
         records
             .into_iter()
             .map(|task| {
                 let ids = session_ids_by_task.get(task.id.0.as_str()).cloned().unwrap_or_default();
-                task_response_from_parts(task, ids.len() as i64, ids)
+                task_response_from_parts_with(task, ids.len() as i64, ids, read_workspace)
             })
             .collect::<Vec<_>>()
     })
@@ -2624,19 +2633,39 @@ fn retain_authorized_task_session_ids(
 /// Reads loop-driver metadata from the workspace via blocking fs I/O, so the
 /// task-list endpoint calls this on a blocking thread for the whole page after
 /// fetching all session counts in one query (see `list_tasks`).
+#[cfg(test)]
 fn task_response_from_parts(
     task: ah_local_db::TaskRecord,
     session_count: i64,
     session_ids: Vec<String>,
 ) -> LongHorizonTaskResponse {
+    task_response_from_parts_with(task, session_count, session_ids, true)
+}
+
+/// Whether this server may read a task's workspace for its loop-state
+/// projections. Not in a hosted deployment: there a task's workspace is a
+/// tenant-chosen path on its executor, so the projections are absent rather
+/// than read from whatever this server holds at that path.
+fn task_workspace_readable(state: &AppState) -> bool {
+    crate::hosted_placement::local_execution_allowed(&state.config)
+}
+
+/// [`task_response_from_parts`], reading the task's workspace loop state only
+/// when `read_workspace` ([`task_workspace_readable`]).
+fn task_response_from_parts_with(
+    task: ah_local_db::TaskRecord,
+    session_count: i64,
+    session_ids: Vec<String>,
+    read_workspace: bool,
+) -> LongHorizonTaskResponse {
     let task_id = task.id.0.clone();
     let workspace_path = task.workspace_path.clone();
-    let loop_metadata = workspace_path
-        .as_deref()
+    let readable_workspace = workspace_path.as_deref().filter(|_| read_workspace);
+    let loop_metadata = readable_workspace
         .map(|workspace_path| read_loop_state_metadata(workspace_path, &task_id, &session_ids))
         .unwrap_or_default();
     let mut loop_state = loop_metadata.state_json;
-    let session_ids = task_response_session_ids(workspace_path.as_deref(), &task_id, session_ids);
+    let session_ids = task_response_session_ids(readable_workspace, &task_id, session_ids);
     let session_count = session_count.max(session_ids.len() as i64);
     merge_task_session_ids_into_loop_state(&mut loop_state, &session_ids);
     let elapsed_ms = chrono::DateTime::parse_from_rfc3339(&task.created_at).ok().map(|created| {
@@ -3833,11 +3862,15 @@ pub async fn get_task_sessions(
     )
     .await?;
 
-    let startup_session_id = task.workspace_path.as_deref().and_then(|workspace_path| {
-        let known_session_ids =
-            sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
-        read_loop_state_parent_session_id(workspace_path, &task_id, &known_session_ids)
-    });
+    let startup_session_id = task
+        .workspace_path
+        .as_deref()
+        .filter(|_| task_workspace_readable(&state))
+        .and_then(|workspace_path| {
+            let known_session_ids =
+                sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
+            read_loop_state_parent_session_id(workspace_path, &task_id, &known_session_ids)
+        });
     let total = sessions.len() as i64;
 
     let session_infos: Vec<TaskSessionInfo> = sessions
@@ -3942,7 +3975,7 @@ async fn append_loop_state_sessions_to_task_sessions(
     workspace_path: Option<&str>,
     sessions: &mut Vec<Session>,
 ) -> ServerResult<()> {
-    let Some(workspace_path) = workspace_path else {
+    let Some(workspace_path) = workspace_path.filter(|_| task_workspace_readable(state)) else {
         return Ok(());
     };
     let mut seen = sessions.iter().map(|session| session.id.clone()).collect::<BTreeSet<_>>();
@@ -4471,7 +4504,11 @@ pub async fn get_features(
 
     // Read feature-catalog.json from the task's workspace. The read is blocking
     // fs I/O, so run it on a blocking thread to keep the async worker free.
-    let features = if let Some(ws_path) = task.workspace_path.clone() {
+    // A hosted task's workspace is on its executor: the catalog is absent
+    // rather than read from this server's disk.
+    let features = if let Some(ws_path) =
+        task.workspace_path.clone().filter(|_| task_workspace_readable(&state))
+    {
         tokio::task::spawn_blocking(move || read_feature_catalog(&ws_path))
             .await
             .expect("read_feature_catalog must not panic")

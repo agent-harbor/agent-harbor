@@ -3267,13 +3267,16 @@ context; tenant-bound SDK tokens are future work.
 - `GET /api/v1/sdk` - discover SDK version, task id, and capabilities.
 - `POST /api/v1/tasks/{id}/sub-sessions` - spawn a task-scoped sub-session
   using infrastructure choices inherited from the task. In a hosted deployment
-  the sub-session (and every task-graph node) is placed on the task's fleet:
+  the sub-session is placed on the task's fleet:
   the organization's live executors serving the task's team that satisfy the
   task's and the sub-session's `requires`, preferring the executor the task
   already runs on. Nothing qualifying is `409 no_matching_executor`, before any
   session exists. A fleet with nothing connected reports `executor.connected`
   in `unmet`. The sub-session's outcome never finalizes its task; the task is
-  final once all of its sessions are.
+  final once all of its sessions are. The hosted task graph (and so
+  graph-node admission), loop state, memory and context files answer `501`:
+  they are task state the server kept at the task's workspace path, and a
+  hosted task's workspace is on its executor.
 - `GET /api/v1/tasks/{id}/loop-state` - read task loop state. The response body
   includes `stateJson` and `etag`, and the HTTP response carries the same ETag.
 - `PUT /api/v1/tasks/{id}/loop-state` - write task loop state. Requires
@@ -3597,7 +3600,7 @@ Endpoints for session history navigation, branching, and time-travel functionali
   }
   ```
 
-- `POST /api/v1/sessions/{id}/fs-snapshots` → Create a manual filesystem snapshot at current time. In a hosted deployment this route, `moments`, `checkpoint`, `seek` and `POST /api/v1/snapshots` answer `501 Not Implemented` (after authorization): a hosted session's workspace is on its executor, and the hosted server never reads or writes it ([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
+- `POST /api/v1/sessions/{id}/fs-snapshots` → Create a manual filesystem snapshot at current time. In a hosted deployment this route, `moments`, `checkpoint`, `seek` and `POST /api/v1/snapshots` answer `501 Not Implemented` (after authorization): a hosted session's workspace is on its executor, and the hosted server never reads or writes it. The same holds for the task diff, task milestones, `resolve-path`, the session file and diff routes' local git fallback, the `workspacePath` list filters, the editor stash and a sub-session's named worktree ([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
 
   Request:
 

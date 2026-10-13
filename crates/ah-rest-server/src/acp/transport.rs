@@ -136,6 +136,9 @@ pub struct AcpTransportState {
     pub idle_timeout: Duration,
     pub config: AcpConfig,
     pub app_state: AppState,
+    /// The hosted request pool, in a real-hosted deployment: the authority
+    /// for live organization membership ([`authenticated_acp_org`]).
+    pub hosted_request_pool: Option<sqlx::AnyPool>,
 }
 
 /// SDK side that keeps both typed and raw params to avoid losing Harbor-specific fields.
@@ -1204,7 +1207,12 @@ async fn handle_authenticate_with_raw(
 /// A multi-tenant deployment requires an authenticated organization: an API
 /// key or an anonymous connection carries none, and there is no default
 /// organization to fall back to.
-fn authenticated_acp_org(
+///
+/// In a real-hosted deployment the claim is re-verified against the caller's
+/// live membership on the hosted request pool, exactly as the REST tenant
+/// middleware does: a token issued before its user left the organization is
+/// refused, rather than acting in it until it expires.
+async fn authenticated_acp_org(
     state: &AcpTransportState,
     ctx: &AcpSessionContext,
     client_org: Option<&str>,
@@ -1227,6 +1235,21 @@ fn authenticated_acp_org(
                 .to_string(),
         ));
     }
+    if let (Some(pool), Some(org_id), Some(claims)) = (
+        state.hosted_request_pool.as_ref(),
+        claimed.as_deref(),
+        ctx.auth_claims.as_ref(),
+    ) {
+        ah_platform_api::middleware::get_member_role(pool, &claims.sub, org_id)
+            .await
+            .map_err(|error| {
+                warn!(org_id, error = %error, "ACP caller is not a live member of its token's organization");
+                ServerError::Forbidden(
+                    "the authenticated identity is not an active member of its organization"
+                        .to_string(),
+                )
+            })?;
+    }
     Ok(claimed)
 }
 
@@ -1243,7 +1266,7 @@ async fn create_acp_session(
     params: Value,
 ) -> ServerResult<String> {
     let mut request = translate_create_request(params)?;
-    request.org_id = authenticated_acp_org(state, ctx, request.org_id.as_deref())?;
+    request.org_id = authenticated_acp_org(state, ctx, request.org_id.as_deref()).await?;
     if request.project_id.is_none() {
         request.project_id = ctx.auth_claims.as_ref().and_then(|c| c.project_id.clone());
     }
@@ -1708,7 +1731,8 @@ async fn handle_session_list(
             == crate::config::DeploymentMode::MultiTenant
         {
             Some(
-                authenticated_acp_org(state, ctx, params.get("tenantId").and_then(|v| v.as_str()))?
+                authenticated_acp_org(state, ctx, params.get("tenantId").and_then(|v| v.as_str()))
+                    .await?
                     .unwrap_or_default(),
             )
         } else {

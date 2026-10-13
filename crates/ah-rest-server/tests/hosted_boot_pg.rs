@@ -10234,6 +10234,8 @@ async fn rest_server_vault_object_writes_are_compare_and_set_under_concurrency()
 /// One organization of a [`ByoCell`]: a user who owns it, an active team, and a
 /// live BYO executor the org enrolled.
 struct ByoTenant {
+    /// The user who owns the organization (the bearer's subject).
+    user_id: String,
     org_id: String,
     team_id: String,
     executor_id: String,
@@ -10451,6 +10453,7 @@ impl ByoCell {
             .expect("the gateway login writes the executor's inventory");
         let bearer = bearer_for_org(&user_id, &email, &org_id);
         ByoTenant {
+            user_id,
             org_id,
             team_id,
             executor_id,
@@ -10916,11 +10919,12 @@ async fn hosted_byo_post_sessions_runs_on_the_orgs_executor_never_locally() {
     cell.finish().await;
 }
 
-/// SDK sub-sessions and task-graph nodes (P1, paths 2 and 3): each is placed on
-/// the parent task's executor fleet and run there, and a sub-session's outcome
-/// does not finalize the parent task while the task's own session still runs.
+/// SDK sub-sessions (P1, path 2): placed on the parent task's executor fleet
+/// and run there, and a sub-session's outcome does not finalize the parent
+/// task while the task's own session still runs. Task-graph nodes (path 3)
+/// are refused with the hosted task graph (Batch P1 review).
 #[tokio::test(flavor = "multi_thread")]
-async fn hosted_byo_sub_sessions_and_graph_nodes_run_on_the_tasks_fleet() {
+async fn hosted_byo_sub_sessions_run_on_the_tasks_fleet_and_the_graph_is_refused() {
     let cell = ByoCell::new("p1-sub-sessions", false).await;
     let (task_id, root_id) = cell.create_task(&cell.a, "P1: the parent task").await;
     let (root_command, _) = cell.claim(&cell.a).await;
@@ -10970,7 +10974,12 @@ async fn hosted_byo_sub_sessions_and_graph_nodes_run_on_the_tasks_fleet() {
         "a sub-session's outcome finalized its parent task while the task's own session ran"
     );
 
-    // A task-graph node: admitted through the same placement.
+    // A task graph is refused in a hosted deployment, after authorization:
+    // its document is task state the server kept at the task's workspace path
+    // (`.ah/graph/graph.json`), and graph-node admission reads and writes it.
+    // A node would be placed through the same sub-session creation as above;
+    // until the graph is served from the session's executor, no node starts.
+    let sessions_before = cell.session_count().await;
     let (status, body) = cell
         .send(
             reqwest::Method::PUT,
@@ -10981,20 +10990,16 @@ async fn hosted_byo_sub_sessions_and_graph_nodes_run_on_the_tasks_fleet() {
             })),
         )
         .await;
-    assert!(status.is_success(), "put the task graph: {status} {body}");
-    let node_session = graph_node_session(&body, "p1-node")
-        .unwrap_or_else(|| panic!("the graph node was not started: {body}"));
-    let observed = cell.watch(&node_session).await;
-    assert_never_claimed_locally(&observed, "task-graph node");
-    assert_placed_on(
-        cell.assignment(&node_session).await.as_ref(),
-        &cell.a,
-        "task-graph node",
+    assert_eq!(
+        status,
+        StatusCode::NOT_IMPLEMENTED,
+        "a hosted task graph must be refused: {body}"
     );
-    let (node_command, _) = cell.claim(&cell.a).await;
-    cell.complete(&node_command, 0).await;
-    cell.wait_session(&node_session, "completed").await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        cell.session_count().await,
+        sessions_before,
+        "a refused hosted task graph started a node session"
+    );
     assert_eq!(cell.task_status(&task_id).await, "running");
 
     // The task's own session finishes: now the task is final.
@@ -11014,36 +11019,11 @@ async fn hosted_byo_sub_sessions_and_graph_nodes_run_on_the_tasks_fleet() {
     cell.finish().await;
 }
 
-/// The session a task-graph node was started as, from a graph read or write.
-fn graph_node_session(body: &serde_json::Value, node: &str) -> Option<String> {
-    fn find(value: &serde_json::Value, node: &str) -> Option<String> {
-        match value {
-            serde_json::Value::Object(map) => {
-                let is_node = map.get("id").and_then(|id| id.as_str()) == Some(node)
-                    || map.get("nodeId").and_then(|id| id.as_str()) == Some(node);
-                if is_node {
-                    if let Some(id) = map.get("sessionId").and_then(|id| id.as_str()) {
-                        return Some(id.to_string());
-                    }
-                }
-                if let Some(entry) = map.get(node) {
-                    if let Some(id) = entry.get("sessionId").and_then(|id| id.as_str()) {
-                        return Some(id.to_string());
-                    }
-                }
-                map.values().find_map(|child| find(child, node))
-            }
-            serde_json::Value::Array(items) => items.iter().find_map(|child| find(child, node)),
-            _ => None,
-        }
-    }
-    find(body, node)
-}
-
-/// `409 no_matching_executor` (P1, paths 2 and 3): a sub-session whose
-/// requirements nothing in the task's fleet satisfies, or that has no executor
-/// at all, is refused before any session exists, and a graph node in the same
-/// position fails naming the unmet feature. Nothing is left to run anywhere.
+/// `409 no_matching_executor` (P1, path 2): a sub-session whose requirements
+/// nothing in the task's fleet satisfies, or that has no executor at all, is
+/// refused before any session exists. (A hosted task graph is refused outright;
+/// see `hosted_byo_sub_sessions_run_on_the_tasks_fleet_and_the_graph_is_refused`.)
+/// Nothing is left to run anywhere.
 #[tokio::test(flavor = "multi_thread")]
 async fn hosted_byo_sub_session_without_a_qualifying_executor_is_409() {
     let cell = ByoCell::new("p1-sub-session-409", false).await;
@@ -11065,28 +11045,6 @@ async fn hosted_byo_sub_session_without_a_qualifying_executor_is_409() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"], "no_matching_executor", "{body}");
     assert_eq!(body["unmet"][0]["name"], "os.windows", "{body}");
-
-    let (status, body) = cell
-        .send(
-            reqwest::Method::PUT,
-            &format!("/api/v1/tasks/{task_id}/graph"),
-            ByoAuth::Sdk(&token),
-            Some(serde_json::json!({
-                "nodes": [{
-                    "id": "windows-node",
-                    "role": "implementation",
-                    "prompt": "P1: a Windows node",
-                    "requires": [{"feature": "os.windows"}]
-                }]
-            })),
-        )
-        .await;
-    assert!(status.is_success(), "put the task graph: {status} {body}");
-    let rendered = body.to_string();
-    assert!(
-        rendered.contains("os.windows") && rendered.contains("failed"),
-        "the unplaceable node must fail naming its unmet feature: {body}"
-    );
 
     // The task's executor goes away (its SVID is revoked): a sub-session with
     // no requirements has nowhere to run and is refused the same way.
@@ -11231,6 +11189,68 @@ async fn hosted_byo_acp_session_new_binds_the_callers_org_and_is_placed() {
     );
     cell.complete(&command, 0).await;
     cell.wait_session(&session_id, "completed").await;
+
+    // Live membership (Batch P1 review): a member removed from the
+    // organization still holds a valid, unexpired token, but no longer acts in
+    // the organization over ACP, exactly as over REST.
+    sqlx::query(
+        "UPDATE public.org_members SET status = 'removed'          WHERE org_id = $1::uuid AND user_id = $2",
+    )
+    .bind(&cell.a.org_id)
+    .bind(&cell.a.user_id)
+    .execute(&cell.admin)
+    .await
+    .expect("remove the user from its organization");
+    let sessions_before = cell.session_count().await;
+    let mut refusals = Vec::new();
+    for (id, method, params) in [
+        (
+            3,
+            "session/new",
+            serde_json::json!({"prompt": "P1: after removal", "agent": "sonnet"}),
+        ),
+        (4, "session/list", serde_json::json!({})),
+    ] {
+        socket
+            .send(WsMessage::Text(
+                serde_json::json!({"id": id, "method": method, "params": params}).to_string(),
+            ))
+            .await
+            .expect("send after removal");
+        let response = acp_response(&mut socket, id).await;
+        cell.record(format!("removed member {method} -> {response}"));
+        let refused_as_non_member = response
+            .pointer("/error/data")
+            .and_then(|data| data.as_str())
+            .is_some_and(|data| data.contains("not an active member"));
+        if !refused_as_non_member {
+            refusals.push(format!("{method} answered a removed member: {response}"));
+        }
+    }
+    let (rest_status, rest_body) = cell
+        .post(
+            "/api/v1/sessions",
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({"prompt": "P1: after removal over REST"}),
+        )
+        .await;
+    assert!(
+        rest_status == StatusCode::FORBIDDEN || rest_status == StatusCode::UNAUTHORIZED,
+        "the REST middleware is the reference for a removed member: {rest_status} {rest_body}"
+    );
+    assert!(
+        refusals.is_empty(),
+        "{}",
+        refusals.join(
+            "
+"
+        )
+    );
+    assert_eq!(
+        cell.session_count().await,
+        sessions_before,
+        "a removed member created a session over ACP"
+    );
     drop(socket);
     cell.finish().await;
 }
@@ -11916,6 +11936,217 @@ async fn hosted_byo_workspace_routes_never_touch_the_servers_filesystem() {
         )
         .await;
     cell.record(format!("feedback content PUT -> {status} {body}"));
+
+    // Hosted task state: org A writes through a hosted task whose workspace
+    // names a server path, org B reads through its own task naming the SAME
+    // path. Both are refused; the server path is never created.
+    let shared_root = tempfile::tempdir().expect("a server directory");
+    let shared_path = shared_root.path().join("p1-shared-task-state");
+    let shared = shared_path.display().to_string();
+    let mut shared_tasks = Vec::new();
+    for tenant in [&cell.a, &cell.b] {
+        let (status, body) = cell
+            .post(
+                "/api/v1/tasks",
+                ByoAuth::Member(tenant),
+                serde_json::json!({
+                    "prompt": "P1 review: hosted task state at a shared path",
+                    "repo": {"mode": "none"},
+                    "runtime": {"type": "local"},
+                    "workspace_path": shared,
+                    "output": {"format": "text", "flavor": "native"},
+                    "agents": [{
+                        "agent": {"software": "Codex", "version": "latest"},
+                        "model": "p1-model",
+                        "count": 1,
+                        "settings": {}
+                    }],
+                    "taskExecutor": {"engine": "native"}
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        shared_tasks.push(body["task_id"].as_str().expect("task id").to_string());
+    }
+    let token_a = cell.sdk_token(&cell.a, &shared_tasks[0]);
+    let token_b = cell.sdk_token(&cell.b, &shared_tasks[1]);
+    let (task_a, task_b) = (&shared_tasks[0], &shared_tasks[1]);
+    let writes = [
+        (
+            reqwest::Method::PUT,
+            format!("/api/v1/tasks/{task_a}/memory/notes.md"),
+            serde_json::json!({"content": "p1-org-a-private-memory"}),
+        ),
+        (
+            reqwest::Method::PUT,
+            format!("/api/v1/tasks/{task_a}/loop-state"),
+            serde_json::json!({"note": "p1-org-a-private-loop-state"}),
+        ),
+        (
+            reqwest::Method::PUT,
+            format!("/api/v1/tasks/{task_a}/graph"),
+            serde_json::json!({"nodes": [{"id": "p1-node", "role": "implementation", "prompt": "p1"}]}),
+        ),
+        (
+            reqwest::Method::POST,
+            format!("/api/v1/tasks/{task_a}/milestones/append"),
+            serde_json::json!({"type": "manager_note", "milestoneId": "M1", "payload": {"text": "p1-org-a-private-milestone"}}),
+        ),
+    ];
+    for (method, uri, body) in &writes {
+        let (status, response) = cell
+            .send(
+                method.clone(),
+                uri,
+                ByoAuth::Sdk(&token_a),
+                Some(body.clone()),
+            )
+            .await;
+        if status != StatusCode::NOT_IMPLEMENTED {
+            violations.push(format!("org a {method} {uri} -> {status} {response}"));
+        }
+    }
+    let reads = [
+        format!("/api/v1/tasks/{task_b}/memory/notes.md"),
+        format!("/api/v1/tasks/{task_b}/loop-state"),
+        format!("/api/v1/tasks/{task_b}/graph"),
+    ];
+    for uri in &reads {
+        let (status, response) = cell.get(uri, ByoAuth::Sdk(&token_b)).await;
+        if status != StatusCode::NOT_IMPLEMENTED || response.to_string().contains("p1-org-a") {
+            violations.push(format!("org b GET {uri} -> {status} {response}"));
+        }
+    }
+    for (tenant, task) in [(&cell.a, task_a), (&cell.b, task_b)] {
+        let (status, response) = cell
+            .get(
+                &format!("/api/v1/tasks/{task}/context-files"),
+                ByoAuth::Member(tenant),
+            )
+            .await;
+        if status != StatusCode::NOT_IMPLEMENTED {
+            violations.push(format!("context files of {task} -> {status} {response}"));
+        }
+    }
+    // A thinking assistant that persists its reports into the task's files.
+    let (status, spawned) = cell
+        .post(
+            "/api/v1/manager/thinking-assistants",
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({
+                "callId": "p1-review-call",
+                "taskId": task_a,
+                "objective": "P1 review: persist a report",
+                "contextFileName": "p1-thinking",
+                "memoryFilename": "p1-thinking.md",
+                "readOnly": false
+            }),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "spawn a thinking assistant: {spawned}"
+    );
+    let assistant = spawned["assistantId"].as_str().expect("assistant id");
+    let (status, response) = cell
+        .post(
+            &format!("/api/v1/manager/thinking-assistants/{assistant}/reports"),
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({
+                "status": "running",
+                "summary": "p1-org-a-private-report",
+                "rankedFindings": [],
+                "blockers": [],
+                "nextActions": []
+            }),
+        )
+        .await;
+    if status != StatusCode::NOT_IMPLEMENTED {
+        violations.push(format!("thinking report -> {status} {response}"));
+    }
+    if shared_path.exists() {
+        violations.push(format!(
+            "hosted task state created the tenant-chosen server path {shared}"
+        ));
+    }
+
+    // Registered context files are refused at task creation.
+    let (status, response) = cell
+        .post(
+            "/api/v1/tasks",
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({
+                "prompt": "P1 review: registered context files",
+                "repo": {"mode": "none"},
+                "runtime": {"type": "local"},
+                "workspace_path": shared,
+                "output": {"format": "text", "flavor": "native"},
+                "agents": [{
+                    "agent": {"software": "Codex", "version": "latest"},
+                    "model": "p1-model",
+                    "count": 1,
+                    "settings": {}
+                }],
+                "taskExecutor": {"engine": "native"},
+                "taskContextFiles": [{"name": "notes", "path": ".ah/notes.md"}]
+            }),
+        )
+        .await;
+    if status != StatusCode::NOT_IMPLEMENTED {
+        violations.push(format!(
+            "taskContextFiles at creation -> {status} {response}"
+        ));
+    }
+
+    // The loop-state projections of the task routes are absent, never read
+    // from whatever this server holds at the task's path.
+    let planted = tempfile::tempdir().expect("a server directory with loop state");
+    let loop_dir = planted.path().join(".ah").join("loop-state");
+    std::fs::create_dir_all(&loop_dir).expect("create planted loop state");
+    std::fs::write(
+        loop_dir.join("loop-state.json"),
+        r#"{"phase":"p1-server-only-phase","sessionIds":["p1-server-only-session"]}"#,
+    )
+    .expect("plant loop state");
+    std::fs::write(
+        loop_dir.join("feature-catalog.json"),
+        r#"[{"id":"p1","name":"p1-server-only-feature","description":"","status":"proposed","priority":"p1","complexity":"low"}]"#,
+    )
+    .expect("plant a feature catalog");
+    let (status, body) = cell
+        .post(
+            "/api/v1/tasks",
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({
+                "prompt": "P1 review: a task over a server directory with loop state",
+                "repo": {"mode": "none"},
+                "runtime": {"type": "local"},
+                "workspace_path": planted.path().display().to_string(),
+                "output": {"format": "text", "flavor": "native"},
+                "agents": [{
+                    "agent": {"software": "Codex", "version": "latest"},
+                    "model": "p1-model",
+                    "count": 1,
+                    "settings": {}
+                }],
+                "taskExecutor": {"engine": "native"}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let planted_task = body["task_id"].as_str().expect("task id").to_string();
+    for uri in [
+        "/api/v1/tasks".to_string(),
+        format!("/api/v1/tasks/{planted_task}"),
+        format!("/api/v1/tasks/{planted_task}/sessions"),
+        format!("/api/v1/tasks/{planted_task}/features"),
+    ] {
+        let (status, response) = cell.get(&uri, ByoAuth::Member(&cell.a)).await;
+        if status != StatusCode::OK || response.to_string().contains("p1-server-only") {
+            violations.push(format!("projection GET {uri} -> {status} {response}"));
+        }
+    }
 
     if checkout.path().join(".ah").exists() {
         violations.push("a hosted route wrote under the tenant-chosen server path".to_string());

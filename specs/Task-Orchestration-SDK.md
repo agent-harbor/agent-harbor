@@ -1187,13 +1187,16 @@ considered is the fleet enumeration the SDK does not grant.
 **In a hosted deployment the fleet is the organization's own executors.**
 With the BYO executor gateway enabled, "the fleet the user provisioned for
 this task" is the organization's live executors that serve the task's team.
-A sub-session or graph node is placed on one of them that satisfies the
-task's and the node's `requires`, preferring the executor the task already
-runs on: the workspace the node inherits is a path on that executor. It
-never runs on the hosted server. A fleet with nothing connected refuses
-the same way, with `executor.connected` as the unmet name. A placed node's
-outcome ends the node's session, never its task: the task is final once all
-of its sessions are
+A sub-session is placed on one of them that satisfies the task's and the
+sub-session's `requires`, preferring the executor the task already runs on:
+the workspace it inherits is a path on that executor. It never runs on the
+hosted server. A fleet with nothing connected refuses the same way, with
+`executor.connected` as the unmet name. A placed sub-session's outcome ends
+its own session, never its task: the task is final once all of its
+sessions are. The hosted task graph is refused with `501` for now: the graph
+document is task state the server kept at the task's workspace path, which in
+a hosted deployment is on the executor; a node would be placed exactly like
+a sub-session
 ([Hosted-Tenant-Isolation.md §Hosted session placement](Hosted-Tenant-Isolation.md#hosted-session-placement)).
 
 #### Where the user declares the envelope

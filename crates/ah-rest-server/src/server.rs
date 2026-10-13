@@ -506,7 +506,10 @@ impl Server {
         let state = state;
 
         let acp_gateway = match AcpGateway::bind(config.acp.clone(), state.clone()).await {
-            Ok(gateway) => gateway,
+            // A real-hosted deployment re-verifies ACP callers' live org
+            // membership on the same request pool the REST middleware uses.
+            Ok(gateway) => gateway
+                .with_hosted_request_pool(hosted_cell.as_ref().map(|cell| cell.state.pool.clone())),
             Err(error) => {
                 drop(dependency_tasks);
                 return Err(shutdown_hosted_cell_after_failure(

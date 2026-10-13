@@ -77,15 +77,17 @@
   `issues/2026-10-10-a-hosted-session-cannot-be-branched-on-its-executor.org`
   needs. The server keeps only the registry entry.
 
-  Still to review for the same class: the `workspacePath` form of
-  `POST /api/v1/snapshots`, which in a hosted deployment still admits the root
-  path of a repository the organization registered (`RepoStore` `root_path`).
-  The hosted project/repository test depends on it, and whether a tenant can
-  register an arbitrary server path as a repository root was not checked.
-  Also AgentHarborFS branch file writes on a
-  branch that names a workspace path (`handlers/branches.rs`), and imports.
-  `POST /api/v1/branches` itself allocates in the server's own storage root
-  (`workspace_path: None`).
+  Reviewed for the same class (Batch P1 review, 2026-10-12): the
+  `workspacePath` form of `POST /api/v1/snapshots` admits only the root of a
+  repository registered to the organization, and no REST, ACP or gRPC path
+  writes a `repos` row (the only writer is the local CLI's
+  `DatabaseManager::get_or_create_repo`), so a tenant cannot name a server
+  path through it. AgentHarborFS branches allocate in the server's own
+  storage root (`workspace_path: None`) and their file routes validate
+  relative paths. Imports have a separate blob-visibility defect:
+  `issues/2026-10-12-an-ahr-import-manifest-makes-any-stored-blob-readable.org`.
+  The task-state routes are
+  `issues/2026-10-12-hosted-task-state-is-not-served-from-the-sessions-executor.org`.
 
 * Related
 

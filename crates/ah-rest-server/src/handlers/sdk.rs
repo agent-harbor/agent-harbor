@@ -1775,7 +1775,7 @@ async fn graph_path(
     task_id: &str,
 ) -> ServerResult<PathBuf> {
     let task = task_record(state, tenant_ctx, task_id).await?;
-    Ok(graph_file(&task_workspace(&task, task_id)?))
+    Ok(graph_file(&task_workspace(&state.config, &task, task_id)?))
 }
 
 /// The ETag covers the PLAN, not the node states.
@@ -2145,7 +2145,7 @@ pub async fn append_milestone_entry(
     ensure_sdk_task(&sdk, &task_id)?;
     validate_milestone_entry_type(&request.entry_type)?;
     let task = task_record(&state, &tenant_ctx, &task_id).await?;
-    let workspace = task_workspace(&task, &task_id)?;
+    let workspace = task_workspace(&state.config, &task, &task_id)?;
     let entry = format_milestone_entry(&request)?;
     let appended_bytes = entry.len();
 
@@ -2985,10 +2985,22 @@ pub(crate) async fn task_record(
         .ok_or_else(|| ServerError::TaskNotFound(task_id.to_string()))
 }
 
+/// The directory a task's `.ah/` state (loop state, graph, memory,
+/// milestones) lives in: the task's workspace on THIS server.
+///
+/// In a hosted deployment that workspace is a tenant-chosen path on the
+/// organization's executor, so the server-side copy at that path is a shadow
+/// no agent writes, and two organizations naming one path shared it. The
+/// task-state routes therefore refuse with `501` there, after the caller and
+/// the task are authorized, until they read the session's real workspace on
+/// its executor
+/// (`issues/2026-10-12-hosted-task-state-is-kept-at-a-tenant-chosen-path-on-the-server.org`).
 pub(crate) fn task_workspace(
+    config: &crate::config::ServerConfig,
     task: &ah_local_db::TaskRecord,
     task_id: &str,
 ) -> ServerResult<PathBuf> {
+    crate::hosted_placement::refuse_server_filesystem(config, "Task state (`.ah/`)")?;
     let Some(workspace) = task.workspace_path.as_ref() else {
         return Err(ServerError::BadRequest(format!(
             "Task {task_id} has no workspace path configured"
@@ -3397,7 +3409,11 @@ async fn loop_state_path(
     task_id: &str,
 ) -> ServerResult<PathBuf> {
     let task = task_record(state, tenant_ctx, task_id).await?;
-    Ok(loop_state_file(&task_workspace(&task, task_id)?))
+    Ok(loop_state_file(&task_workspace(
+        &state.config,
+        &task,
+        task_id,
+    )?))
 }
 
 async fn read_loop_state_file(path: &FsPath) -> ServerResult<(Value, String)> {
@@ -3568,7 +3584,7 @@ async fn memory_dir(
     task_id: &str,
 ) -> ServerResult<PathBuf> {
     let task = task_record(state, tenant_ctx, task_id).await?;
-    Ok(task_workspace(&task, task_id)?.join(".ah").join("memory"))
+    Ok(task_workspace(&state.config, &task, task_id)?.join(".ah").join("memory"))
 }
 
 async fn memory_file_path(

@@ -23,6 +23,9 @@ pub struct AcpGateway {
     _config: AcpConfig,
     state: AppState,
     listener: Option<TcpListener>,
+    /// The hosted request pool a real-hosted deployment re-verifies live
+    /// organization membership against ([`Self::with_hosted_request_pool`]).
+    hosted_request_pool: Option<sqlx::AnyPool>,
 }
 
 /// Lightweight handle exposed to the HTTP server so tests can introspect the
@@ -47,6 +50,7 @@ impl AcpGateway {
                 _config: config,
                 state,
                 listener: None,
+                hosted_request_pool: None,
             });
         }
 
@@ -66,7 +70,18 @@ impl AcpGateway {
             _config: config,
             state,
             listener,
+            hosted_request_pool: None,
         })
+    }
+
+    /// Re-verify the authenticated identity's live organization membership on
+    /// the hosted request pool, as the REST tenant middleware does on every
+    /// request (`ah_platform_api::middleware::get_member_role`). A real-hosted
+    /// deployment passes its cell's pool; elsewhere there is no membership
+    /// authority beyond the signed token.
+    pub fn with_hosted_request_pool(mut self, pool: Option<sqlx::AnyPool>) -> Self {
+        self.hosted_request_pool = pool;
+        self
     }
 
     /// Returns the address of the bound socket when running in WebSocket mode.
@@ -96,6 +111,7 @@ impl AcpGateway {
             idle_timeout: idle,
             config: self._config.clone(),
             app_state: self.state.clone(),
+            hosted_request_pool: self.hosted_request_pool.clone(),
         };
 
         let mut tasks: JoinSet<AcpResult<()>> = JoinSet::new();
