@@ -211,6 +211,10 @@ ARGS
 
 ### ah session report
 
+The agent-written section comes first from the session's report file
+(`$AH_SESSION_REPORT_FILE`) and only then from the final-message capture below;
+see [Sub-Session-Reporting.md](../Sub-Session-Reporting.md#how-the-result-reaches-the-parent).
+
 ```text
 ah session report <ID> [OPTIONS]
 

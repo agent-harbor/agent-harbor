@@ -1,0 +1,141 @@
+# Sub-Session Reporting
+
+> **Status:** Approved for implementation (2026-10-14). Owns the relation
+> between an agent session launched **by another agent session** (a
+> _sub-session_) and the session waiting on it (its _parent_): what Agent
+> Harbor tells each side, how the sub-session's result reaches the parent, and
+> how both are tested. It adds one launch fact to
+> [Enabled-Practices § Prompt assembly](Enabled-Practices.md#prompt-assembly) and
+> one report source to [CLI/session.md § `ah session report`](CLI/session.md#ah-session-report);
+> notification semantics stay in
+> [Agent-Notification-Channel.md](Agent-Notification-Channel.md).
+
+## Why
+
+Third-party agents teach their own sub-agents to report. The recorded requests
+in `crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/` show the
+parent side — Claude Code's `Agent` tool: "When the agent is done, it will
+return a single message back to you. The result returned by the agent is not
+visible to the user", and "Trust but verify: an agent's summary describes what
+it intended to do, not necessarily what it did"; OpenCode, Gemini and Codex say
+the same in their own words — and the child is told that its final message is
+the deliverable, written for a caller who sees nothing else.
+
+A session launched with `ah claude` / `ah codex` / `ah agent start` from inside
+another session is told none of this, and Agent Harbor's channel is richer than
+one message (events, summary fields, the final report), so the agent cannot
+guess how to use it. Measured on 2026-10-12/13 while one coordinator drove about
+twenty such sub-sessions:
+
+- The agent's conclusion did not reach `ah session report` ("no worker left an
+  account") for Claude `--print`, Codex `exec` and every interactive launch; it
+  survived only in `detached-run.log`.
+- Evidence the agent cited (validation notes, patches, commit messages) was
+  written to the sandbox's private `/tmp` and was gone when the session ended.
+- Sessions finished as `succeeded` with their work uncommitted — once because a
+  blocker (no git identity, a stale submodule the managed home could not fetch)
+  was hit mid-run and never raised while the parent could have fixed it in
+  minutes, once because the agent moved a test run to the background and its
+  turn ended.
+- A session failed at a provider usage limit and `session.finished` said only
+  "failed after 1h32m"; the cause was in the log.
+- Long sessions showed no progress on any channel for 90+ minutes.
+- Every report had a different shape, and the coordinator pasted the same
+  reporting boilerplate into every task prompt.
+
+## Which launches are sub-session launches
+
+A launch is a **sub-session launch** when, at the moment the launcher assembles
+the agent's prompt (outside any sandbox), either holds:
+
+- the launching environment names a session waiting on it —
+  `AH_SUPERVISOR_SESSION_ID`, else an enclosing `AH_SESSION_ID` (the order of
+  `session_progress::resolve_recipient_session`); or
+- the session row is created with non-empty `parent_session_ids` (SDK
+  `create_sub_session`, `ah review` reviewers, ah-lib fan-outs).
+
+Every sub-session launch records its parent in `parent_session_ids`, so the
+session tree and this decision come from the same fact. "Is a sub-session" is a
+resolved launch fact, not task input; the fragment below is therefore selected
+the way any configuration-conditioned fragment is (Enabled-Practices.md: system
+text is "a function of the resolved configuration"). A fork inherits its
+parent's prompt byte for byte and is unaffected.
+
+## What the sub-session is told
+
+One fragment, `ah-lib/roles/fragments/sub-session-reporting.md`, delivered on
+the role-prompt channel: the agent's **native system or developer instruction
+channel** where it has one (Claude `--append-system-prompt`; Codex's developer
+instructions when its CLI exposes them — verify against the recorded request
+fixtures), otherwise prepended to the first user turn. In substance:
+
+1. **Your final report is your deliverable.** The session that launched you
+   reads it with `ah session report <id>`; it sees nothing else you printed.
+   Write it to `$AH_SESSION_REPORT_FILE`, and end with it as your final message
+   too.
+2. **Shape.** First line `outcome: done | partial | blocked | failed` and one
+   sentence. Then, as they apply: commits (sha and subject, branch, pushed or
+   not); what changed and why; verification — the exact commands, their
+   results and the commit they ran against; what you could **not** verify and
+   why (static-only is not verified); open items; artifact paths.
+3. **Durable artifacts only.** Anything the parent should read goes in
+   `$AH_SESSION_ARTIFACTS_DIR`, never `/tmp` — `/tmp` is private to your
+   sandbox and discarded at session end.
+4. **Blocked? Say so now.** If you cannot proceed without something the parent
+   can provide (credentials, identity, a decision, a dependency you cannot
+   fetch), raise it while you are running — a question, or `ah agent issue`
+   for a confirmed defect — and wait rather than ending. Work left uncommitted
+   is `partial`, not `done`.
+5. **Stay in the foreground.** A background job dies when your turn ends; wait
+   for long commands.
+6. **Progress.** During long work keep the session's executive summary current
+   ([Agent-Notification-Channel § Two ways a session tells its parent
+   something](Agent-Notification-Channel.md#two-ways-a-session-tells-its-parent-something-and-which-to-use));
+   do not emit events for normal progress.
+
+## What the parent is told
+
+The shared `session-capabilities` fragment (included by every role) gains the
+parent side: read a launched session's result with `ah session report <id>`
+when its `session.finished` arrives; its `outcome:` line and verification are
+claims — check the commits and re-run what matters before relying on them;
+a launched session that raises a blocker is waiting for you.
+
+## How the result reaches the parent
+
+- **Report file first.** The launcher creates `$AH_SESSION_ARTIFACTS_DIR` and
+  `$AH_SESSION_REPORT_FILE` inside it, in a location the sandbox can write and
+  that outlives the sandbox (the session's own directory under the recordings
+  root or the branch's working copy, never the private `/tmp`). When the
+  session settles, `ah session report` takes the file (bounded as today: 200
+  lines / 16 KiB) and copies it into the session record. The final-message
+  capture of [CLI/session.md § `ah session report`](CLI/session.md#ah-session-report)
+  is the fallback, used only when the file is absent — which removes the
+  dependency on scraping each agent's output format (today an interactive
+  TUI, `codex exec --json` and ACP launches are not read at all).
+- **Agent Harbor checks what it can.** At settle, AH compares the claim with
+  what it can observe and annotates the report, never silently overriding the
+  agent: uncommitted changes left in the session's working copy ("outcome says
+  done; the working copy has N uncommitted files"), a missing report file, a
+  session that ended while a background job it started was still running.
+  These annotations appear in the report under a heading of their own,
+  authored by Agent Harbor, distinct from the agent's account.
+- **The cause of a failure is named.** `session.finished` for a failed session
+  carries the causal failure reason (for example a provider usage limit and its
+  reset time) in its summary, not only the duration.
+- **Triage without opening every report.** The `outcome:` line is surfaced in
+  `session.finished`'s summary, `ah session list` and the WebUI.
+
+## Tests
+
+- Proxy capture records the **child's** first request as well as the parent's,
+  so the vendors' own sub-agent prompts are fixtures, and AH's injected
+  fragment can be asserted on the wire.
+- For each supported agent: a sub-session launch carries the fragment exactly
+  once on the expected channel; a top-level launch and a fork do not.
+- A scripted sub-session that writes `$AH_SESSION_REPORT_FILE` yields that
+  report from `ah session report` under every launch mode — headless
+  (`claude --print`, `codex exec`), an interactive TUI, and ACP.
+- A sub-session that ends with uncommitted changes, or without a report file,
+  gets the corresponding Agent Harbor annotation; one that fails at a provider
+  limit names it in `session.finished`.
