@@ -12,10 +12,16 @@
 //!
 //! The attacker here is the real recorder (`ah agent record`) — the program
 //! that sends a valid `RegisterRecorderControl` with a fresh capability —
-//! started inside the real `ah sandbox --mode dynamic`, naming a victim
-//! session. The control is the same command outside the sandbox. Both
-//! connect to a listener of the test's own, which decides each registration
-//! with `ah_core::recorder_control::authorize`, as every task manager does.
+//! started inside the real `ah sandbox --mode dynamic --no-escape` and inside
+//! a plain `ah sandbox` (the default posture), naming a victim session. The
+//! control is the same command outside the sandbox. All connect to a listener
+//! of the test's own, which decides each registration with
+//! `ah_core::recorder_control::authorize`, as every task manager does.
+//!
+//! The W1 host review of 68cdafdf8 found the sandboxed half never ran: inside
+//! the sandbox `/` reads as owned by the overflow uid, and the recorder could
+//! not allocate its socket endpoint
+//! (`ah_core::task_manager_wire`'s scoped-socket ownership check).
 #![cfg(target_os = "linux")]
 
 use std::io::Write as _;
@@ -50,14 +56,29 @@ async fn next_recorder_registration(
     }
 }
 
-/// `ah agent record` for [`VICTIM`] against `socket`, inside
-/// `ah sandbox --mode dynamic` when `sandboxed`.
-fn recorder(socket: &Path, home: &Path, sandboxed: bool) -> tokio::process::Command {
+/// Where the recorder runs.
+#[derive(Clone, Copy, Debug)]
+enum Posture {
+    Host,
+    /// `ah sandbox --mode dynamic --no-escape`.
+    DynamicNoEscape,
+    /// A plain `ah sandbox`.
+    Default,
+}
+
+/// `ah agent record` for [`VICTIM`] against `socket`, in `posture`.
+fn recorder(socket: &Path, home: &Path, posture: Posture) -> tokio::process::Command {
     let ah = assert_cmd::cargo::cargo_bin("ah");
     let mut command = tokio::process::Command::new(&ah);
-    if sandboxed {
+    let sandbox_flags: Option<&[&str]> = match posture {
+        Posture::Host => None,
+        Posture::DynamicNoEscape => Some(&["--mode", "dynamic", "--no-escape"]),
+        Posture::Default => Some(&[]),
+    };
+    if let Some(flags) = sandbox_flags {
         command
-            .args(["sandbox", "--mode", "dynamic", "--no-escape"])
+            .arg("sandbox")
+            .args(flags)
             .args(["--fs-snapshots", "disable", "--"])
             .arg(&ah);
     }
@@ -67,11 +88,7 @@ fn recorder(socket: &Path, home: &Path, sandboxed: bool) -> tokio::process::Comm
         .arg("--task-manager-socket")
         .arg(socket)
         .arg("-o")
-        .arg(home.join(if sandboxed {
-            "sandboxed.ahr"
-        } else {
-            "host.ahr"
-        }))
+        .arg(home.join(format!("{posture:?}.ahr")))
         .args(["--", "sh", "-c", "sleep 30"])
         .current_dir(home)
         .env("AH_HOME", home.join("ah-home"))
@@ -128,7 +145,7 @@ async fn registration_from(
 }
 
 #[tokio::test]
-async fn a_recorder_in_a_dynamic_posture_sandbox_cannot_register_as_a_sessions_recorder() {
+async fn a_recorder_in_a_sandbox_cannot_register_as_a_sessions_recorder() {
     let log_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("recorder-control-sandbox");
     std::fs::create_dir_all(&log_dir).unwrap();
     let log_path = log_dir.join(format!("run-{}.log", std::process::id()));
@@ -146,7 +163,9 @@ async fn a_recorder_in_a_dynamic_posture_sandbox_cannot_register_as_a_sessions_r
     let _ = writeln!(log, "socket {}", socket.display());
 
     // The control: the same recorder, unsandboxed, is authorised.
-    let child = recorder(&socket, home.path(), false).spawn().expect("spawn ah agent record");
+    let child = recorder(&socket, home.path(), Posture::Host)
+        .spawn()
+        .expect("spawn ah agent record");
     let (session, decision) = registration_from(&mut listener, child, &mut log, "host").await;
     let _ = writeln!(log, "host registration for {session}: {decision:?}");
     assert_eq!(session, VICTIM);
@@ -156,17 +175,21 @@ async fn a_recorder_in_a_dynamic_posture_sandbox_cannot_register_as_a_sessions_r
         log_path.display()
     );
 
-    // The attacker: the recorder inside the dynamic-posture sandbox.
-    let child = recorder(&socket, home.path(), true).spawn().expect("spawn ah sandbox");
-    let (session, decision) = registration_from(&mut listener, child, &mut log, "sandboxed").await;
-    let _ = writeln!(log, "sandboxed registration for {session}: {decision:?}");
-    assert_eq!(session, VICTIM);
-    let refusal = decision.expect_err(&format!(
-        "a recorder inside `ah sandbox --mode dynamic` must never be authorised (log {})",
-        log_path.display()
-    ));
-    assert!(
-        refusal.to_string().contains("sandboxed"),
-        "refused for the namespace, not for anything else: {refusal}"
-    );
+    // The attacker: the recorder inside a sandbox, in the posture `ah agent
+    // start` uses and in the default one.
+    for posture in [Posture::DynamicNoEscape, Posture::Default] {
+        let label = format!("{posture:?}");
+        let child = recorder(&socket, home.path(), posture).spawn().expect("spawn ah sandbox");
+        let (session, decision) = registration_from(&mut listener, child, &mut log, &label).await;
+        let _ = writeln!(log, "{label} registration for {session}: {decision:?}");
+        assert_eq!(session, VICTIM);
+        let refusal = decision.expect_err(&format!(
+            "a recorder inside the {label} sandbox must never be authorised (log {})",
+            log_path.display()
+        ));
+        assert!(
+            refusal.to_string().contains("sandboxed"),
+            "{label}: refused for the namespace, not for anything else: {refusal}"
+        );
+    }
 }

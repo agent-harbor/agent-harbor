@@ -922,7 +922,7 @@ fn validate_scoped_socket_directory(
     }
 
     let owner = metadata.uid();
-    if owner != 0 && owner != effective_uid {
+    if owner != 0 && owner != effective_uid && !owner_is_unmapped_in_this_user_namespace(owner) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
@@ -944,6 +944,71 @@ fn validate_scoped_socket_directory(
     }
 
     Ok(metadata)
+}
+
+/// Whether `owner`, as `stat` reports it in this process's user namespace,
+/// stands for a uid the namespace does not map.
+///
+/// The kernel reports every unmapped owner as the overflow uid
+/// (`/proc/sys/kernel/overflowuid`, normally 65534). Every Agent Harbor
+/// sandbox maps exactly the caller's uid (`ah sandbox`: `uid_map = "<uid>
+/// <uid> 1"`), so inside one `/`, `/run`, `/var/tmp` and every other
+/// host-root-owned ancestor of a socket directory read as owned by the
+/// overflow uid, and refusing them refuses every socket path.
+///
+/// Treating such an owner like root is safe for what the ownership check is
+/// for — that nobody but root and this user can rename or replace a path
+/// component between validation and use: no process in this namespace can
+/// act as an unmapped uid (it can only take uids the map names, and the
+/// sandbox runs with `NO_NEW_PRIVS`, so not through a setuid binary either).
+/// The owner can only act from outside the namespace, where the same check
+/// applies to the host's own processes. The one owner this cannot tell apart
+/// from host root is another *host* user owning an ancestor of this user's
+/// socket directory, which the caller's host-side launch would already have
+/// refused. Outside a user namespace the overflow uid is mapped — the
+/// initial map is `0 0 4294967295` — so a directory really owned by `nobody`
+/// is still refused there. Fails closed when the map cannot be read.
+#[cfg(unix)]
+fn owner_is_unmapped_in_this_user_namespace(owner: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let overflow_uid = std::fs::read_to_string("/proc/sys/kernel/overflowuid")
+            .ok()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .unwrap_or(65534);
+        match std::fs::read_to_string("/proc/self/uid_map") {
+            Ok(uid_map) => owner_is_unmapped(owner, &uid_map, overflow_uid),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = owner;
+        false
+    }
+}
+
+/// [`owner_is_unmapped_in_this_user_namespace`] for a given `uid_map`
+/// (`/proc/self/uid_map`: `<inside> <outside> <count>` per line).
+#[cfg(unix)]
+fn owner_is_unmapped(owner: u32, uid_map: &str, overflow_uid: u32) -> bool {
+    if owner != overflow_uid {
+        return false;
+    }
+    let mut ranges = Vec::new();
+    for line in uid_map.lines().filter(|line| !line.trim().is_empty()) {
+        let fields: Vec<u64> =
+            line.split_whitespace().filter_map(|field| field.parse().ok()).collect();
+        let [inside, _outside, count] = fields[..] else {
+            // A map this process cannot read is not evidence of anything.
+            return false;
+        };
+        ranges.push((inside, count));
+    }
+    !ranges.is_empty()
+        && !ranges
+            .iter()
+            .any(|(inside, count)| (*inside..inside + count).contains(&u64::from(owner)))
 }
 
 #[cfg(unix)]
@@ -1274,6 +1339,99 @@ mod tests {
     use std::sync::{LazyLock, Mutex};
 
     static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+    /// The overflow uid stands for an unmapped owner only in a user namespace
+    /// that does not map it.
+    #[cfg(unix)]
+    #[test]
+    fn only_an_unmapped_overflow_owner_counts_as_root() {
+        // An Agent Harbor sandbox: only the caller's uid is mapped.
+        assert!(owner_is_unmapped(
+            65534,
+            "      1003       1003          1\n",
+            65534
+        ));
+        // The initial namespace maps every uid: `nobody` owns its directories.
+        assert!(!owner_is_unmapped(
+            65534,
+            "         0          0 4294967295\n",
+            65534
+        ));
+        // A subordinate map that covers the overflow uid.
+        assert!(!owner_is_unmapped(65534, "0 100000 65536\n", 65534));
+        // Any other owner is what `stat` says it is.
+        assert!(!owner_is_unmapped(1004, "1003 1003 1\n", 65534));
+        // A map that cannot be read proves nothing.
+        assert!(!owner_is_unmapped(65534, "", 65534));
+        assert!(!owner_is_unmapped(65534, "1003 1003\n", 65534));
+    }
+
+    /// Inside a user namespace that maps only this user — the shape of every
+    /// Agent Harbor sandbox — `/` reads as owned by the overflow uid, and a
+    /// socket base below it must still validate (it failed closed to
+    /// `/dev/null` before: the daemon could not bind its task-manager socket
+    /// and a sandboxed recorder could not allocate its endpoint).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_socket_base_validates_in_a_user_namespace_that_maps_only_this_user() {
+        use std::os::unix::process::CommandExt as _;
+        const CHILD: &str = "AH_TEST_SCOPED_SOCKET_BASE_IN_USER_NAMESPACE";
+        if let Some(base) = std::env::var_os(CHILD) {
+            // The re-executed copy, inside the namespace.
+            let root_owner = std::fs::metadata("/").expect("stat /").uid();
+            let own = unsafe { libc::geteuid() };
+            let _ = writeln!(std::io::stdout(), "ROOT-OWNER {root_owner} EUID {own}");
+            assert!(
+                root_owner != 0 && root_owner != own,
+                "`/` must read as owned by an unmapped uid here"
+            );
+            let result = validate_scoped_socket_base_unix(std::path::Path::new(&base));
+            let _ = writeln!(std::io::stdout(), "VALIDATION {result:?}");
+            std::process::exit(if result.is_ok() { 0 } else { 3 });
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().join("sockets");
+        let uid = unsafe { libc::geteuid() };
+        let uid_map = format!("{uid} {uid} 1");
+        let uid_map_path = c"/proc/self/uid_map";
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args([
+                "--exact",
+                "task_manager_wire::tests::a_socket_base_validates_in_a_user_namespace_that_maps_only_this_user",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, &base);
+        // SAFETY: only system calls on data prepared before the fork.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::unshare(libc::CLONE_NEWUSER) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let fd = libc::open(uid_map_path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let written = libc::write(fd, uid_map.as_ptr().cast(), uid_map.len());
+                libc::close(fd);
+                if written != uid_map.len() as isize {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = command.output().expect("re-execute the test in a user namespace");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "the socket base must validate inside the namespace ({:?}):\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.contains("VALIDATION Ok"), "{stdout}");
+    }
 
     struct WireFailureLog {
         file: std::fs::File,
