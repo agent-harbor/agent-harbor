@@ -547,3 +547,118 @@ finally:
     log.write_all(&output.stderr).unwrap();
     assert!(output.status.success(), "log={}", path.display());
 }
+
+/// A command that cannot be started is named, and the supervisor exits as a
+/// shell would: 127 when it is not found, 126 when it is not executable.
+#[test]
+fn command_supervisor_names_a_command_it_cannot_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let not_executable = temp.path().join("not-executable");
+    std::fs::write(&not_executable, "#!/bin/sh\nexit 0\n").unwrap();
+    for (program, expected) in [
+        (
+            std::ffi::OsString::from("ah-test-no-such-program-for-the-supervisor"),
+            127,
+        ),
+        (not_executable.into_os_string(), 126),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ah-plugin-host-fixture"))
+            .arg(ah_proc_contain::command_supervisor::ARGUMENT)
+            .arg(&program)
+            .arg("argument")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(expected),
+            "{program:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains(&*program.to_string_lossy()),
+            "the diagnostic names {program:?}: {stderr}"
+        );
+    }
+}
+
+/// `si_pid` is the sender's claim for a queued signal (`rt_sigqueueinfo`,
+/// `si_code` SI_QUEUE): any process may queue a TERM naming the
+/// supervisor's parent. Only a `kill(2)` from the parent (SI_USER), whose
+/// `si_pid` the kernel fills in, may retire the tree.
+#[test]
+fn command_supervisor_ignores_a_queued_signal_that_claims_the_parent() {
+    let mut supervisor = Command::new(env!("CARGO_BIN_EXE_ah-plugin-host-fixture"))
+        .arg(ah_proc_contain::command_supervisor::ARGUMENT)
+        .args(["sleep", "60"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let supervisor_pid = supervisor.id() as i32;
+    let me = std::process::id() as i32;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // The supervisor defers its lifecycle signals before it starts the
+        // command: once the command runs, it is listening.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::fs::read_to_string(format!(
+            "/proc/{supervisor_pid}/task/{supervisor_pid}/children"
+        ))
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+        {
+            assert!(Instant::now() < deadline, "supervisor readiness");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The forger is a separate process: a queued signal from the parent
+        // itself would not be a forgery.
+        let forger = unsafe { libc::fork() };
+        assert!(forger >= 0);
+        if forger == 0 {
+            unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                info.si_signo = libc::SIGTERM;
+                info.si_code = libc::SI_QUEUE;
+                // si_pid and si_uid follow the three leading ints.
+                let fields = (&mut info as *mut libc::siginfo_t).cast::<i32>();
+                *fields.add(4) = me;
+                *fields.add(5) = libc::getuid() as i32;
+                let sent = libc::syscall(
+                    libc::SYS_rt_sigqueueinfo,
+                    supervisor_pid,
+                    libc::SIGTERM,
+                    &info,
+                );
+                libc::_exit(if sent == 0 { 0 } else { 1 });
+            }
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(forger, &mut status, 0) }, forger);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "the forged signal was queued"
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            supervisor.try_wait().unwrap().is_none(),
+            "a queued TERM claiming the parent retired the tree"
+        );
+        unsafe { libc::kill(supervisor_pid, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = supervisor.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "the parent's TERM was refused");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(143));
+    }));
+    let _ = supervisor.kill();
+    let _ = supervisor.wait();
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}

@@ -97,10 +97,14 @@ impl DeferredSignals {
                 Err(error)
             };
         }
+        // `si_pid` is only the kernel's word for kill(2) (SI_USER); a queued
+        // signal (rt_sigqueueinfo, SI_QUEUE) carries whatever its sender
+        // claims. A terminal hangup is the kernel's own (SI_KERNEL).
         let sender = unsafe { info.si_pid() };
         Ok(
             if signal != libc::SIGCHLD
-                && (sender == parent || (signal == libc::SIGHUP && info.si_code == libc::SI_KERNEL))
+                && ((info.si_code == libc::SI_USER && sender == parent)
+                    || (signal == libc::SIGHUP && info.si_code == libc::SI_KERNEL))
             {
                 signal
             } else {
@@ -140,6 +144,9 @@ impl Drop for DeferredSignals {
     }
 }
 
+/// `SI_USER` in Darwin's `<sys/signal.h>` (not in `libc` for Apple targets).
+#[cfg(target_os = "macos")]
+const MAC_SI_USER: i32 = 0x10001;
 #[cfg(target_os = "macos")]
 static MAC_PARENT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 #[cfg(target_os = "macos")]
@@ -148,8 +155,11 @@ static MAC_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::
 extern "C" fn mac_signal(signal: i32, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
     use std::sync::atomic::Ordering;
     let info = unsafe { &*info };
+    // Darwin has no sigqueue: every si_pid is the kernel's. Still accept only
+    // what kill(2) reports (si_code 0 or SI_USER), never a queued code.
     if signal != libc::SIGCHLD
-        && (info.si_pid == MAC_PARENT.load(Ordering::Relaxed)
+        && ((matches!(info.si_code, 0 | MAC_SI_USER)
+            && info.si_pid == MAC_PARENT.load(Ordering::Relaxed))
             || (signal == libc::SIGHUP && info.si_pid == 0))
     {
         if signal == libc::SIGUSR1 {
@@ -166,7 +176,8 @@ pub struct Exit {
     /// Process exit code for the supervisor. A signal-killed command reports
     /// `128 + signal` (TERM = 143, KILL = 137); normal exits retain their code.
     /// This deliberately replaces portable-pty's generic signal exit code of 1.
-    /// A root that never exited within the retirement budget reports 1.
+    /// A root that never exited within the retirement budget reports 1; a
+    /// command that could not be started reports 127 (not found) or 126.
     pub code: i32,
     /// [`RetirementState::TimedOut`] lists remembered descendants not proven
     /// exited when the post-KILL budget expired. It is never [`RetirementState::Pending`].
@@ -203,6 +214,26 @@ fn exit_code(status: i32) -> i32 {
         libc::WEXITSTATUS(status)
     } else {
         128 + libc::WTERMSIG(status)
+    }
+}
+
+/// A command that could not be started: named on the agent's terminal, with
+/// a shell's status — 127 when it does not exist, 126 when it exists but
+/// cannot be executed (POSIX "Command Search and Execution").
+fn not_started(program: &OsString, error: &io::Error) -> Exit {
+    use std::io::Write;
+    let _ = writeln!(
+        io::stderr(),
+        "ah: cannot run {}: {error}",
+        program.to_string_lossy()
+    );
+    Exit {
+        code: if error.kind() == io::ErrorKind::NotFound {
+            127
+        } else {
+            126
+        },
+        retirement: RetirementState::Complete,
     }
 }
 
@@ -262,7 +293,10 @@ fn supervise(args: Vec<OsString>) -> io::Result<Exit> {
             restore_mask()
         });
     }
-    let root = command.spawn()?.id() as libc::pid_t;
+    let root = match command.spawn() {
+        Ok(child) => child.id() as libc::pid_t,
+        Err(error) => return Ok(not_started(program, &error)),
+    };
     let mut root_status = None;
     let mut force_at = None;
     let mut abandon_at = None;
