@@ -41,6 +41,13 @@ pub struct CacheEntry {
     pub bytes: u64,
 }
 
+/// Entries below a managed home's `.cache` that hold Agent Harbor's own data
+/// rather than build output, relative to `.cache`. The Git snapshot provider
+/// keeps its shadow repositories in `ah/git-shadows` (`ah-fs-snapshots`
+/// `git.rs`), and the session database may still reference them, so they are
+/// never suggested for removal; `ah branch rm` reclaims them with their branch.
+const AH_DATA_UNDER_CACHE: &[&str] = &["ah/git-shadows"];
+
 /// A toolchain directory present in a managed home.
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolchainDir {
@@ -50,6 +57,11 @@ pub struct ToolchainDir {
     /// written: launches set `XDG_CACHE_HOME` to the developer's.
     pub still_written: bool,
     pub largest: Vec<CacheEntry>,
+    /// The entries a user may remove to reclaim the space: every measured
+    /// entry of a directory launches no longer write, except Agent Harbor's
+    /// own data ([`AH_DATA_UNDER_CACHE`]). Empty while launches still write
+    /// the directory.
+    pub reclaimable: Vec<CacheEntry>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -127,13 +139,26 @@ fn inventory_with(
             let mut entries = measure_entries(&dir, measure);
             let bytes = entries.iter().map(|entry| entry.bytes).sum();
             entries.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+            let still_written = dir != home.join(".cache");
+            let reclaimable = if still_written {
+                Vec::new()
+            } else {
+                entries
+                    .iter()
+                    .filter(|entry| {
+                        !AH_DATA_UNDER_CACHE.iter().any(|kept| entry.path.starts_with(kept))
+                    })
+                    .cloned()
+                    .collect()
+            };
             entries.truncate(top);
             total_bytes += bytes;
             dirs.push(ToolchainDir {
-                still_written: dir != home.join(".cache"),
+                still_written,
                 path: dir,
                 bytes,
                 largest: entries,
+                reclaimable,
             });
         }
         if !dirs.is_empty() {
@@ -243,6 +268,12 @@ fn allocated(meta: &std::fs::Metadata) -> u64 {
     meta.len()
 }
 
+/// `value` as one POSIX shell word: single-quoted, with each embedded single
+/// quote closed, escaped and reopened.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 fn human(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut value = bytes as f64;
@@ -300,9 +331,12 @@ pub fn render(report: &AgentHomeCachesReport) -> String {
                     human(entry.bytes)
                 );
             }
-            if !dir.still_written && dir.bytes > 0 {
-                reclaimable.push(dir.path.clone());
-            }
+            reclaimable.extend(
+                dir.reclaimable
+                    .iter()
+                    .filter(|entry| entry.bytes > 0)
+                    .map(|entry| dir.path.join(&entry.path)),
+            );
         }
     }
     let _ = writeln!(out, "Total: {}", human(report.total_bytes));
@@ -311,12 +345,15 @@ pub fn render(report: &AgentHomeCachesReport) -> String {
             out,
             "\nAgent launches now use the developer's {XDG_CACHE_HOME} \
              (specs/Credentials-Management.md § \"Developer Caches In An AH-Managed Home\"), so \
-             the managed homes' .cache directories hold only build outputs and caches from \
-             earlier launches; agent credentials and configuration are not stored there. To \
-             reclaim the space, end the agent sessions started before the change and run:"
+             what earlier launches left in the managed homes' .cache directories is build \
+             output and tool caches; agent credentials and configuration are not stored there. \
+             {} is Agent Harbor's own snapshot data and is not listed: `ah branch rm` reclaims \
+             it with its branch. To reclaim the space, end the agent sessions started before \
+             the change and run:",
+            AH_DATA_UNDER_CACHE.join(", ")
         );
         for path in reclaimable {
-            let _ = writeln!(out, "  rm -rf '{}'", path.display());
+            let _ = writeln!(out, "  rm -rf {}", shell_quote(&path.display().to_string()));
         }
     }
     out
@@ -383,8 +420,15 @@ mod tests {
 
         let text = render(&report);
         assert!(
-            text.contains(&format!("rm -rf '{}'", claude.join(".cache").display())),
+            text.contains(&format!(
+                "rm -rf '{}'",
+                claude.join(".cache/ah/cargo-target").display()
+            )),
             "{text}"
+        );
+        assert!(
+            !text.contains(&format!("rm -rf '{}'\n", claude.join(".cache").display())),
+            "the whole .cache is never suggested: {text}"
         );
         assert!(
             !text.contains(".cargo'"),
@@ -394,6 +438,44 @@ mod tests {
             claude.join(".cache/ah/cargo-target/aaaa/big").exists(),
             "nothing is deleted"
         );
+    }
+
+    #[test]
+    fn agent_harbor_snapshot_data_is_never_suggested_for_removal() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let agents = root.path().join("agents");
+        let cache = agents.join("claude/.cache");
+        write_noise(&cache.join("ah/cargo-target/aaaa/big"), 1 << 20);
+        write_noise(&cache.join("ah/git-shadows/repo-1/HEAD"), 64 << 10);
+        let report = inventory(&agents, 5).expect("inventory");
+        let text = render(&report);
+        assert!(
+            text.contains(&format!(
+                "rm -rf '{}'",
+                cache.join("ah/cargo-target").display()
+            )),
+            "{text}"
+        );
+        assert!(
+            !text.contains(&format!(
+                "rm -rf '{}'",
+                cache.join("ah/git-shadows").display()
+            )),
+            "the Git snapshot provider's shadow repositories are Agent Harbor data: {text}"
+        );
+        assert!(
+            report.homes[0].dirs[0]
+                .largest
+                .iter()
+                .any(|e| e.path == Path::new("ah/git-shadows")),
+            "still measured and listed, only not suggested: {report:?}"
+        );
+    }
+
+    #[test]
+    fn suggested_paths_are_quoted_as_one_shell_word() {
+        assert_eq!(shell_quote("/a/b"), "'/a/b'");
+        assert_eq!(shell_quote("/it's"), "'/it'\\''s'");
     }
 
     #[test]

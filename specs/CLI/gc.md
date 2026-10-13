@@ -79,10 +79,14 @@ DESCRIPTION
 
   Agent launches keep the developer's cache locations
   (Credentials-Management.md § "Developer Caches In An AH-Managed Home"), so a
-  managed home's `.cache` holds only output from earlier launches. The report
-  ends with the `rm -rf` commands that would reclaim those `.cache`
-  directories. The command itself deletes nothing: removing them is the
-  user's decision. Directories that launches still write (`.cargo`, `.rustup`,
+  managed home's `.cache` is no longer written by agent launches. It still
+  holds build output and tool caches from earlier launches, and also Agent
+  Harbor's own data: the Git snapshot provider's shadow repositories under
+  `ah/git-shadows`, which the session database may still reference and
+  `ah branch rm` reclaims with their branch. The report ends with one
+  `rm -rf` command per reclaimable entry of those `.cache` directories,
+  never the directory itself and never `ah/git-shadows`. The command itself
+  deletes nothing: removing them is the user's decision. Directories that launches still write (`.cargo`, `.rustup`,
   … when the launcher leaves the corresponding variable unset) are listed
   but never suggested for removal.
 
