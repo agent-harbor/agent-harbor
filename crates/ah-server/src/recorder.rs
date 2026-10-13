@@ -2849,12 +2849,12 @@ mod tests {
         let store = Arc::new(ah_rest_server::models::DatabaseSessionStore::new(
             Arc::clone(&db),
         ));
-        let executor = ah_rest_server::executor::TaskExecutor::new(db, store, None);
+        let executor = Arc::new(ah_rest_server::executor::TaskExecutor::new(db, store, None));
         executor
             .publish_terminal_frame("s", TaskManagerMessage::PtyData(b"session".to_vec()))
             .await;
         let stream = ah_rest_server::pty_stream::PtyStream::open(
-            &executor,
+            executor.clone(),
             "s".into(),
             Some(recording),
             true,
@@ -2903,6 +2903,7 @@ mod tests {
         let mut follower = hub.subscribe_from_floor("ended").await.receiver;
         hub.record("ended", TaskManagerMessage::PtyExit(0)).await;
         hub.recorder_detached("ended").await;
+        hub.recorder_attached("live").await;
         hub.record("live", TaskManagerMessage::PtyData(b"still here".to_vec())).await;
 
         hub.sweep_at_for_tests(

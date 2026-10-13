@@ -263,11 +263,17 @@ impl TaskSocketHub {
         let mut sessions = self.lock();
         // A session whose stream ended goes entirely once the retention has
         // passed; dropping its broadcaster ends every live follower's stream.
+        // So does one no recorder ever attached to — a follower subscribed to
+        // a session that never streamed — once nobody follows it any more.
         sessions.retain(|_, terminal| match terminal.ended_at {
             Some(ended) => {
                 terminal.recorder_attached || now.duration_since(ended) < HUB_ENDED_RETENTION
             }
-            None => true,
+            None => {
+                terminal.recorder_attached
+                    || terminal.sender.receiver_count() > 0
+                    || now.duration_since(terminal.last_frame_at) < HUB_ENDED_RETENTION
+            }
         });
         // A live session nobody follows keeps its position but not its frames
         // — when it has a position: without one, the frames are the only
@@ -503,6 +509,7 @@ mod tests {
         hub.record("ended", TaskManagerMessage::PtyExit(0)).await;
         hub.recorder_detached("ended").await;
 
+        hub.recorder_attached("idle").await;
         hub.record("idle", TaskManagerMessage::BacklogFloor(7)).await;
         hub.record("idle", TaskManagerMessage::PtyData(b"quiet".to_vec())).await;
 
@@ -532,5 +539,20 @@ mod tests {
         let idle = hub.subscribe_from_floor("idle").await;
         assert!(idle.backlog.is_empty(), "an idle backlog is dropped");
         assert_eq!(idle.floor, Some(12), "but its stream position is kept");
+    }
+
+    /// Subscribing to a session creates its entry, so that a follower that
+    /// arrives before the recorder still gets the stream. If the recorder
+    /// never comes and the follower leaves, the entry must not stay forever.
+    #[tokio::test]
+    async fn a_session_that_never_streamed_is_evicted_once_unfollowed() {
+        let hub = TaskSocketHub::new();
+        let follower = hub.subscribe_from_floor("never-streamed").await;
+        let now = Instant::now();
+        hub.sweep(now + HUB_ENDED_RETENTION + Duration::from_secs(1));
+        assert_eq!(hub.session_count(), 1, "a followed session is kept");
+        drop(follower);
+        hub.sweep(now + HUB_ENDED_RETENTION + Duration::from_secs(1));
+        assert_eq!(hub.session_count(), 0, "an unfollowed one is evicted");
     }
 }

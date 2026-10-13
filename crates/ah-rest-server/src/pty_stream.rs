@@ -11,12 +11,13 @@
 //! byte offset.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_recorder::AhrEvent;
 use futures::Stream;
 use tokio::sync::broadcast::error::RecvError;
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// Largest `PtyData` frame [`stream_recorded_terminal`] coalesces recorded
 /// output into. Recorders write one `Data` record per PTY read (often a few
@@ -143,6 +144,9 @@ pub struct PtyStream {
     cursor: Option<u64>,
     emitted: u64,
     done: bool,
+    /// Where to take a fresh subscription when this follower fell behind
+    /// the live stream.
+    resubscribe: Option<Arc<dyn crate::dependencies::TaskController>>,
 }
 
 impl PtyStream {
@@ -153,8 +157,13 @@ impl PtyStream {
     /// may be a partial backlog with no live output ever to follow. Otherwise
     /// the recording (in front of the in-memory backlog's floor) is joined to
     /// the backlog and the live stream.
+    ///
+    /// A follower slower than the live stream (it is still being served the
+    /// recording, or its client reads slowly) is not dropped when it falls
+    /// behind: it takes a fresh subscription from `controller` and is served
+    /// what it missed from the in-memory backlog and the recording.
     pub async fn open(
-        controller: &dyn crate::dependencies::TaskController,
+        controller: Arc<dyn crate::dependencies::TaskController>,
         session_id: String,
         recording: Option<PathBuf>,
         ended: bool,
@@ -165,7 +174,9 @@ impl PtyStream {
         // Subscribing takes the backlog and the live receiver atomically, so
         // nothing recorded meanwhile is in both or in neither.
         let subscription = controller.subscribe_pty_from_floor(&session_id).await?;
-        Ok(Self::live(session_id, recording, subscription))
+        let mut stream = Self::live(session_id, recording, subscription);
+        stream.resubscribe = Some(controller);
+        Ok(stream)
     }
 
     /// The whole recording, then the end of the stream.
@@ -183,6 +194,7 @@ impl PtyStream {
             cursor: None,
             emitted: 0,
             done: false,
+            resubscribe: None,
         }
     }
 
@@ -201,6 +213,7 @@ impl PtyStream {
             cursor: subscription.floor,
             emitted: 0,
             done: false,
+            resubscribe: None,
         };
         // The recording is the backlog in front of the in-memory one — all of
         // it when the in-memory one is empty.
@@ -284,6 +297,15 @@ impl PtyStream {
                         match receiver.recv().await {
                             Ok(frame) => frame,
                             Err(RecvError::Lagged(skipped)) => {
+                                if self.resume_after_lag().await {
+                                    debug!(
+                                        session_id = %self.session_id,
+                                        skipped,
+                                        "PTY follower fell behind; resuming from the backlog \
+                                         and the recording"
+                                    );
+                                    continue;
+                                }
                                 warn!(
                                     session_id = %self.session_id,
                                     skipped,
@@ -326,6 +348,30 @@ impl PtyStream {
         }
     }
 
+    /// Replace a lagged live receiver with a fresh subscription. Possible only
+    /// when offsets are known: the new backlog is then joined to what was
+    /// already sent exactly as the first one was (bytes below `emitted` are
+    /// cut, a gap in front of the new floor is read from the recording).
+    async fn resume_after_lag(&mut self) -> bool {
+        let Some(controller) = self.resubscribe.clone() else {
+            return false;
+        };
+        if self.cursor.is_none() {
+            return false;
+        }
+        let Ok(subscription) = controller.subscribe_pty_from_floor(&self.session_id).await else {
+            return false;
+        };
+        let Some(floor) = subscription.floor else {
+            return false;
+        };
+        self.backlog = subscription.backlog.into();
+        self.receiver = Some(subscription.receiver);
+        self.cursor = Some(floor);
+        self.start_fill(floor);
+        true
+    }
+
     /// Send the part of `bytes` (starting at PTY offset `start`) not sent yet.
     fn emit_data(&mut self, start: u64, bytes: Vec<u8>) -> Option<TaskManagerMessage> {
         let end = start + bytes.len() as u64;
@@ -340,5 +386,66 @@ impl PtyStream {
         let skip = (self.emitted - start) as usize;
         self.emitted = end;
         Some(TaskManagerMessage::PtyData(bytes[skip..].to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A follower that cannot keep up with a busy session (here: it reads
+    /// nothing while more frames are recorded than the live queue holds) is
+    /// served every byte anyway, from the in-memory backlog it resubscribes
+    /// to, instead of being dropped at the first `Lagged`.
+    #[tokio::test]
+    async fn a_follower_that_falls_behind_is_resumed_not_dropped() {
+        let db = Arc::new(ah_local_db::Database::open_in_memory().await.unwrap());
+        let store = Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = Arc::new(crate::executor::TaskExecutor::new(db, store, None));
+        executor
+            .publish_terminal_frame("busy", TaskManagerMessage::BacklogFloor(0))
+            .await;
+        let stream = PtyStream::open(
+            executor.clone() as Arc<dyn crate::dependencies::TaskController>,
+            "busy".into(),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        // More frames than the live queue (512) holds, fewer than the
+        // backlog (1024) keeps.
+        let mut sent = Vec::new();
+        for index in 0..800u32 {
+            let chunk = format!("{index},").into_bytes();
+            sent.extend_from_slice(&chunk);
+            executor
+                .publish_terminal_frame("busy", TaskManagerMessage::PtyData(chunk))
+                .await;
+        }
+        executor.publish_terminal_frame("busy", TaskManagerMessage::PtyExit(0)).await;
+
+        let frames: Vec<_> = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            futures::StreamExt::collect::<Vec<_>>(stream.into_frames()),
+        )
+        .await
+        .expect("the stream ends at the exit");
+        let received: Vec<u8> = frames
+            .iter()
+            .filter_map(|frame| match frame {
+                TaskManagerMessage::PtyData(bytes) => Some(bytes.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(
+            String::from_utf8_lossy(&received),
+            String::from_utf8_lossy(&sent),
+            "every byte, once, in order"
+        );
+        assert_eq!(frames.last(), Some(&TaskManagerMessage::PtyExit(0)));
     }
 }

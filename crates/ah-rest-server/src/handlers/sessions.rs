@@ -9834,7 +9834,7 @@ pub async fn stream_session_pty(
     };
 
     let stream = crate::pty_stream::PtyStream::open(
-        controller.as_ref(),
+        Arc::clone(controller),
         session_id,
         recording,
         session_has_ended(&session.session.status),
