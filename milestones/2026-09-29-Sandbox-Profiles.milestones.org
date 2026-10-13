@@ -70,7 +70,7 @@
 
 ** SBP-M1: SandboxSpec domain type and dependency boundary
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
@@ -79,33 +79,50 @@
    [[file:../specs/Sandboxing/Sandbox-Spec.md::*Dependency boundary][§ Dependency boundary]]. Serves SBP-AREQ5.
 
 *** Deliverables
-    - [ ] =ah-domain-types::sandbox=: =SandboxSpec= and its parts, with parsing
+    - [X] =ah-domain-types::sandbox=: =SandboxSpec= and its parts, with parsing
       constructors for =ByteSize=, =CpuQuota=, =HostPattern=, =Cidr=, =EgressAllowlist=
       (host names through sandbox-core's validator semantics, without a sandbox-core
       dependency) and per-field validation errors.
-    - [ ] Versioned JSON serialization (=schema_version=) and an RFC 8785 canonical
+    - [X] Versioned JSON serialization (=schema_version=) and an RFC 8785 canonical
       digest.
-    - [ ] Remove the unused =ah-core= dependency from =crates/ah-sandbox/Cargo.toml=.
-    - [ ] Rename =ah_sandbox::SandboxConfig= (an exec request) to
+    - [X] Remove the unused =ah-core= dependency from =crates/ah-sandbox/Cargo.toml=.
+    - [X] Rename =ah_sandbox::SandboxConfig= (an exec request) to
       =SandboxExecRequest=, so the name =SandboxConfig= stays with the configuration type.
-    - [ ] A workspace test enforcing the dependency boundary from =cargo metadata=.
+    - [X] A workspace test enforcing the dependency boundary from =cargo metadata=.
+    - Delivered: =crates/ah-domain-types/src/sandbox.rs= (=SandboxSpec=, its parts, the
+      parsing constructors, =ResourceLimits::new= enforcing =memory_high <= memory_max=,
+      the =schema_version= 1 JSON form whose parser reports every error with its field,
+      =SandboxSpec::digest=), =crates/ah-domain-types/src/canonical_json.rs= (RFC 8785,
+      including UTF-16 key order and ECMAScript number rendering with ties to even),
+      =crates/ah-domain-types/tests/dependency_boundary.rs=. =ah-core= reaches
+      =config-core= directly, not only through =ah-credentials=, so the falsifying
+      mutation names =ah-sandbox -> ah-core -> config-core=; Sandbox-Spec § Dependency
+      boundary is corrected accordingly (and says the test enforces only the
+      linkage rule; the use rule is verified when launch paths consume the spec).
+      Review (2026-10-13): an =io.max= entry whose limits are all =max= now
+      round-trips through the JSON form
+      (=io_throttles_round_trip_through_the_json_form=).
 
 *** Verification
     - test_name: test_sandbox_spec_rejects_each_invalid_field
-      description: A table of invalid inputs (non-RFC-1123 host, malformed CIDR, memory-high above memory-max, zero CPU quota or period, image on a local backend, unknown size suffix) each fails with an error naming its field. (Planned location: crates/ah-domain-types/src/sandbox.rs.)
-      status: pending
+      description: A table of invalid inputs (non-RFC-1123 host, malformed CIDR, memory-high above memory-max, zero CPU quota or period, image on a local backend, unknown size suffix) each fails with an error naming its field.
+      file: crates/ah-domain-types/src/sandbox/tests.rs
+      status: passing 2026-10-13; 11 rows, each exactly one error naming its field and rule
       vacuity_guard: Asserts the table has one row per validation rule in Sandbox-Spec, and each row's error names that row's field.
       negative_control: A fully populated valid fixture parses, and each row differs from it in one field only.
-      falsifying_mutation: Removing the memory-high <= memory-max check turns its row red.
+      falsifying_mutation: Removing the memory-high <= memory-max check turns its row red (demonstrated 2026-10-13).
     - test_name: test_sandbox_spec_canonical_digest_is_stable_and_discriminating
-      description: The digest is invariant under JSON key order and whitespace, matches RFC 8785 for the published test vectors, and changes when any single field changes. (Planned location: crates/ah-domain-types/src/sandbox.rs.)
-      status: pending
+      description: The digest is invariant under JSON key order and whitespace, matches RFC 8785 for the published test vectors, and changes when any single field changes.
+      file: crates/ah-domain-types/src/sandbox/tests.rs
+      status: passing 2026-10-13; RFC 8785 §3.2.2 and §3.2.3 samples and all 24 Appendix B number vectors
       vacuity_guard: Iterates every top-level field; asserts the number of distinct digests equals the number of variants plus one.
     - test_name: test_sandbox_crates_have_no_configuration_dependency
-      description: From cargo metadata, no sandbox crate (sandbox-*, ah-sandbox*, sandbox-third-party-profile) and not ah-domain-types reach config-core or ah-config-types transitively. (Planned location: crates/ah-domain-types/tests/dependency_boundary.rs.)
-      status: pending
+      description: From cargo metadata, no sandbox crate (sandbox-*, ah-sandbox*, sandbox-third-party-profile) and not ah-domain-types reach config-core or ah-config-types transitively.
+      file: crates/ah-domain-types/tests/dependency_boundary.rs
+      status: passing 2026-10-13
+      vacuity_guard: Asserts the selection holds ah-domain-types, ah-sandbox, ah-sandbox-macos, ah-sandbox-windows, sandbox-core and sandbox-third-party-profile, and at least 10 crates.
       negative_control: The same walk does find config-core from ah-cli, proving the walk can detect a path.
-      falsifying_mutation: Re-adding ah-core to ah-sandbox's dependencies turns the test red, naming the path through ah-credentials.
+      falsifying_mutation: Re-adding ah-core to ah-sandbox's dependencies turns the test red, naming the path ah-sandbox -> ah-core -> config-core (ah-core depends on config-core directly; demonstrated 2026-10-13).
 
 *** Modules to Study & Entry Points
     - =crates/ah-config-types/src/sandbox.rs=: =SandboxConfig=, =SandboxLimits=, =MmapExecPolicy= (the configuration shape the domain type must cover).

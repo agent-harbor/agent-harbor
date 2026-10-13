@@ -13,6 +13,7 @@
 pub mod active_proxy;
 pub mod agent;
 pub mod browser_profile;
+pub mod canonical_json;
 pub mod cli;
 pub mod command_diagnostics;
 pub mod convergence;
@@ -31,6 +32,7 @@ pub mod mcp;
 pub mod multi_os;
 pub mod remote_view;
 pub mod repository;
+pub mod sandbox;
 pub mod scheduled_task;
 pub mod session;
 pub mod session_event;

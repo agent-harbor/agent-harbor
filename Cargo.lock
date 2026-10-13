@@ -3282,7 +3282,6 @@ name = "ah-sandbox"
 version = "0.6.8"
 dependencies = [
  "agentharborfs-core",
- "ah-core",
  "anyhow",
  "async-trait",
  "chrono",
