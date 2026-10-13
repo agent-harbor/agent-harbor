@@ -42,15 +42,18 @@ pub struct CacheEntry {
 }
 
 /// The entries below a managed home's `.cache`, relative to it, that the
-/// report suggests removing: the repository dev shell's build output and
-/// Cargo home (`nix/devshell.nix`), which a build recreates. This is an
-/// allow-list on purpose. The same `.cache` also holds Agent Harbor's own
+/// report suggests removing: the repository dev shell's build output
+/// (`nix/devshell.nix`'s `CARGO_TARGET_DIR`), which a build recreates. This is
+/// an allow-list on purpose. The dev shell's Cargo home (`ah/cargo-home`) is
+/// left out: besides its registry and git caches it is a complete
+/// `CARGO_HOME`, which can hold `credentials.toml` (after `cargo login`),
+/// `config.toml` and `cargo install`ed binaries. The same `.cache` also holds Agent Harbor's own
 /// state, which must never be suggested: the Git snapshot provider's shadow
 /// repositories and live session worktrees (`ah/git-shadows`,
 /// `ah/git-worktrees`, `ah-fs-snapshots` `git.rs`), AgentHarborFS backing
 /// stores and live FUSE mount points (`agent-harbor/agentharborfs-*`), VM
 /// snapshot metadata (`ah-vm/…`), and whatever a future provider adds there.
-const REBUILDABLE_BUILD_CACHES: &[&str] = &["ah/cargo-target", "ah/cargo-home"];
+const REBUILDABLE_BUILD_CACHES: &[&str] = &["ah/cargo-target"];
 
 /// Whether `entry` (relative to `.cache`) is, or lies inside, an allow-listed
 /// build cache. An entry that is an *ancestor* of one (`ah`, when `.cache/ah`
@@ -355,8 +358,9 @@ pub fn render(report: &AgentHomeCachesReport) -> String {
              the build caches earlier launches left in the managed homes are no longer used. \
              Only those are suggested ({}); everything else under .cache is listed for \
              information only, because it may be Agent Harbor's own state (snapshot \
-             repositories, live session worktrees, AgentHarborFS stores and mount points) that \
-             `ah branch rm` reclaims with its branch. To reclaim the build caches, end the agent \
+             repositories, live session worktrees, AgentHarborFS stores and mount points, which \
+             `ah branch rm` reclaims with their branch; VM snapshot metadata, which is kept per \
+             VM). To reclaim the build caches, end the agent \
              sessions started before the change and run:",
             REBUILDABLE_BUILD_CACHES.join(", ")
         );
@@ -473,10 +477,7 @@ mod tests {
             .collect();
         assert_eq!(
             suggested,
-            vec![
-                format!("'{}'", cache.join("ah/cargo-target").display()),
-                format!("'{}'", cache.join("ah/cargo-home").display()),
-            ],
+            vec![format!("'{}'", cache.join("ah/cargo-target").display())],
             "{text}"
         );
         assert!(

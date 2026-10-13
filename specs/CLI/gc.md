@@ -81,13 +81,15 @@ DESCRIPTION
   (Credentials-Management.md § "Developer Caches In An AH-Managed Home"), so a
   managed home's `.cache` no longer receives build caches. The report ends with
   one `rm -rf` command per entry of an allow-list of rebuildable build caches
-  (`ah/cargo-target`, `ah/cargo-home` — the repository dev shell's build output
-  and Cargo home) and nothing else: the same `.cache` also holds Agent Harbor's
-  own state — the Git snapshot provider's shadow repositories and live session
-  worktrees (`ah/git-shadows`, `ah/git-worktrees`), AgentHarborFS backing
-  stores and mount points (`agent-harbor/agentharborfs-*`), VM snapshot
-  metadata — which is listed with its size but never suggested; `ah branch rm`
-  reclaims it with its branch. The command itself deletes nothing: removing
+  (`ah/cargo-target`, the repository dev shell's build output) and nothing
+  else. The dev shell's Cargo home (`ah/cargo-home`) is a complete
+  `CARGO_HOME` that can hold `credentials.toml` and installed binaries, so it is
+  only listed. The same `.cache` also holds Agent Harbor's own state, listed
+  with its size but never suggested: the Git snapshot provider's shadow
+  repositories and live session worktrees (`ah/git-shadows`,
+  `ah/git-worktrees`) and AgentHarborFS backing stores and mount points
+  (`agent-harbor/agentharborfs-*`), which `ah branch rm` reclaims with their
+  branch, and VM snapshot metadata, which is kept per VM. The command itself deletes nothing: removing
   anything is the user's decision. Directories that launches still write
   (`.cargo`, `.rustup`, … when the launcher leaves the corresponding variable
   unset) are listed but never suggested for removal.
