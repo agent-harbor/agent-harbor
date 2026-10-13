@@ -299,28 +299,29 @@
       status: pending
 
 
-** M13: Browser sign-in to an OSS hub
+** M13: Workstation daemon federated with an OSS hub
    :PROPERTIES:
    :status: planned
-   :depends_on: M1
-   :complexity: medium
+   :depends_on: M1, M5
+   :complexity: large
    :requires: os.linux
+   :external_prereqs: Federated-Remote-Daemon M1, M2, M3
    :END:
 
 *** Deliverables
-    - [ ] OSS sign-in exchanging the API key for a session cookie with CSRF protection, accepted by the tenant middleware in single-user mode, alongside the Authorization header.
-    - [ ] An OSS login screen in the WebUI (the current one is platform-only).
-    - [ ] The terminal WebSocket and the event stream authenticate through the cookie.
+    - [ ] Federated-Remote-Daemon M1-M3 implemented (persistent upstream connection per [servers.*] entry, coarse lifecycle sync with on-demand elevation, session routing table with brokered view/attach/prompt/stop/diff), and their milestones file updated.
+    - [ ] The upstream connection authenticates to an OSS hub with the catalog entry's session (M1) or API key (api_key_file).
+    - [ ] The Remote-Mode milestones file and its section 6 roadmap table reflect what is implemented; the stale --remote-server option is removed from CLI/webui.md.
 
 *** Verification
-    - test_name: test_oss_browser_sign_in_cookie
-      description: From a non-loopback browser, signing in with the API key yields a session cookie; API calls succeed; without it they return 401; CSRF is enforced on mutations
+    - test_name: test_workstation_daemon_syncs_oss_fleet_sessions
+      description: A local daemon connected to an in-process OSS hub lists a session running on an enrolled executor, with its origin, and tracks its status changes
       status: pending
-    - test_name: test_terminal_ws_authenticates_with_cookie
-      description: The terminal WebSocket opened by the signed-in WebUI is accepted; one without the cookie is rejected
+    - test_name: test_session_attach_brokered_through_local_daemon
+      description: ah session attach and stop for a fleet session, with no --server, are routed by the local daemon to the hub and drive the remote PTY
       status: pending
 
-** M14: WebUI fleet use on a single-user hub
+** M14: Launching on the fleet from the workstation
    :PROPERTIES:
    :status: planned
    :depends_on: M4, M13
@@ -329,15 +330,15 @@
    :END:
 
 *** Deliverables
-    - [ ] New-task form: executor picker (and required features) sent with the task; placement per M4.
-    - [ ] Sessions show their executor in the list and the session view.
-    - [ ] The navbar executor count counts enrolled executors in single-user mode.
+    - [ ] A task started on the workstation (CLI, TUI, local WebUI) with a fleet target is created on the hub through the local daemon and placed per M4 (executor or required features).
+    - [ ] The local WebUI new-task form offers the fleet target, an executor picker and required features; sessions show their server and executor.
+    - [ ] The hub's executor summary counts enrolled executors in single-user mode.
     - [ ] Tasks without a repository get a real scratch workspace.
-    - [ ] Hosted-only routes are hidden or guarded in OSS.
+    - [ ] Hosted-only WebUI routes are hidden or guarded in OSS.
 
 *** Verification
-    - test_name: test_webui_launch_on_chosen_executor
-      description: A task launched from the WebUI with an executor selected runs on that enrolled executor and the session shows it
+    - test_name: test_workstation_launches_on_chosen_fleet_executor
+      description: A task launched from the workstation's local WebUI with an executor selected runs on that enrolled executor of the hub and appears with its origin
       status: pending
     - test_name: test_executor_summary_counts_enrolled_single_user
       description: The executor summary on a single-user hub counts a healthy enrolled executor
@@ -349,27 +350,27 @@
       description: Navigating to hosted-only routes in OSS shows a not-available page, not a crash
       status: pending
 
-** M15: Live terminal of executor sessions in the WebUI
+** M15: Fleet sessions in the local WebUI
    :PROPERTIES:
    :status: planned
-   :depends_on: M13, M14
+   :depends_on: M13
    :complexity: medium
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] From the signed-in WebUI, the terminal panel of a session running on an enrolled executor repaints the agent's TUI and accepts typing (interactive and read-only).
-    - [ ] The missing terminal frames for hub-local sessions launched over the API are explained and fixed.
+    - [ ] The local WebUI session list merges fleet sessions with origin badges, from the daemon's lifecycle index.
+    - [ ] The local WebUI terminal panel attaches to a fleet session's PTY through the daemon (interactive and read-only), raising the session to its full stream while open.
 
 *** Verification
-    - test_name: test_webui_terminal_drives_executor_session
-      description: Playwright types into the terminal panel of a session on an enrolled executor and sees the agent respond
+    - test_name: test_local_webui_lists_fleet_sessions
+      description: The local WebUI API of a federated daemon lists sessions from the hub with server and executor origin
       status: pending
-    - test_name: test_webui_terminal_hub_local_session_frames
-      description: The terminal panel of a hub-local session receives frames
+    - test_name: test_local_webui_terminal_drives_fleet_session
+      description: Playwright types into the local WebUI terminal panel of a session on an enrolled executor and sees the agent respond
       status: pending
 
-** M16: Desktop app on a hub, notifications
+** M16: Notifications and first-run setup for a self-hosted hub
    :PROPERTIES:
    :status: planned
    :depends_on: M13
@@ -379,15 +380,15 @@
    :END:
 
 *** Deliverables
-    - [ ] The desktop app can connect to a hub URL instead of only a local ah webui, and the first-run wizard onboards a self-hosted hub (URL plus API key or file).
-    - [ ] Completion, needs-input and login-request events of sessions on other executors reach the workstation's tray channel and OS notifications.
+    - [ ] Completion, needs-input and login-request events of fleet sessions reach the workstation's tray channel and OS notifications.
+    - [ ] The desktop app's first-run wizard adds a self-hosted hub (URL plus API key or file), signs in (M1) and sets the resident modes.
 
 *** Verification
-    - test_name: test_desktop_app_connects_to_hub_url
-      description: The desktop app configured with a hub URL loads the hub's WebUI signed in
+    - test_name: test_fleet_session_events_reach_tray_channel
+      description: A needs-input event of a session on an enrolled executor appears in the federated workstation's tray channel
       status: pending
-    - test_name: test_remote_session_events_reach_tray_channel
-      description: A needs-input event of a session on an enrolled executor appears in the workstation's tray channel
+    - test_name: test_wizard_onboards_self_hosted_hub
+      description: The wizard against an in-process OSS hub ends with a catalog entry, a session and a connected federated daemon
       status: pending
 
 ** M17: macOS desktop acceptance
@@ -399,9 +400,25 @@
    :END:
 
 *** Deliverables
-    - [ ] On a Mac with the packaged app: Tier 1 and the daemon autostart at login; the menu-bar icon shows fleet scope from an OSS hub; the desktop app opens the hub's WebUI signed in; launching on a chosen executor, attaching to its terminal and receiving notifications work.
+    - [ ] On a Mac with the packaged app: Tier 1 and the daemon autostart at login, federated with an OSS hub; the menu-bar icon shows fleet scope; the desktop app lists fleet sessions, launches on a chosen executor, attaches to its terminal; notifications arrive.
 
 *** Verification
     - test_name: macos_desktop_fleet_acceptance
-      description: Acceptance on a packaged build covering autostart, tray fleet scope, hub WebUI sign-in, launch on an executor, terminal attach and notifications
+      description: Acceptance on a packaged build covering autostart, federation, tray fleet scope, launching on an executor, terminal attach and notifications
+      status: pending
+
+** M18: Browser sign-in to the hub's WebUI (optional)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] OSS sign-in exchanging the API key for a session cookie with CSRF protection, honoured by the tenant middleware in single-user mode; an OSS login screen; terminal WebSocket and event stream authenticate through the cookie.
+
+*** Verification
+    - test_name: test_oss_browser_sign_in_cookie
+      description: From a non-loopback browser, signing in with the API key yields a session cookie; API calls and the terminal WebSocket succeed; without it they return 401; CSRF is enforced on mutations
       status: pending
