@@ -5,12 +5,12 @@
   :next_steps: M1 OSS login, M2 operator-token ergonomics
   :last_updated: 2026-10-13
   :current_milestone: M1
-  :executive_summary: Let one person enroll every machine they own as an executor of a self-hosted OSS Agent Harbor server (through ah login, or the operator path on headless machines), start and steer coding-agent sessions on any executor from any machine with tmux/psmux observability through ah session attach, and run them with credentials synced through the blind vault relay.
+  :executive_summary: Let one person enroll every machine they own as an executor of a self-hosted OSS Agent Harbor server (through ah login, or the operator path on headless machines), start and steer coding-agent sessions on any executor from any machine, attached to and driven from the user's terminal multiplexer through ah session attach, and run them with credentials synced through the blind vault relay.
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: ah login enrolls executors against an OSS (API-key) server; a durable OSS hub identity; session placement on chosen executors of a SingleUser server; session commands that authenticate to OSS servers; a multiplexer window per remote session; credentials available on every executor without plaintext on the server; a consistent user-config location and lossless configuration writes on every OS.
+  :initiative_goals: ah login enrolls executors against an OSS (API-key) server; a durable OSS hub identity; session placement on chosen executors of a SingleUser server; session commands that authenticate to OSS servers; remote sessions attached to and driven from any supported terminal multiplexer through ah session attach; credentials available on every executor without plaintext on the server; a consistent user-config location and lossless configuration writes on every OS.
   :related_specs: [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]], [[file:../specs/Credential-Threat-Model.md][Credential-Threat-Model.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/CLI/login.md][CLI/login.md]], [[file:../specs/Remote-Mode.md][Remote-Mode.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]]
   :END:
 
@@ -138,7 +138,7 @@
       description: Each session command addressed with --server <name> reaches the catalog URL with the catalog credentials
       status: pending
 
-** M6: tmux observability for remote sessions
+** M6: Attach placement in the user's multiplexer
    :PROPERTIES:
    :status: planned
    :depends_on: M5
@@ -147,20 +147,24 @@
    :END:
 
 *** Deliverables
-    - [ ] ah session attach <id> --tmux [--tmux-target <session>:<window>] reuses or creates a tmux window named after the session and attaches inside it.
-    - [ ] ah agent start … --attach-in-tmux [--tmux-window <name>] starts the session and opens its window.
-    - [ ] ah session tmux-sync [--server <name>] opens a window for every running session that has none.
-    - [ ] Detach never stops the session; re-running reattaches; the attach reconnects across hub restarts.
+    - [ ] ah session attach --split <none|horizontal|vertical|auto> [--title] [--multiplexer] opens the attach through the multiplexer backend using the dashboard session launcher's SplitMode placement algorithm; an existing window/pane attached to the session is focused instead of duplicated.
+    - [ ] ah session attach --running [--executor <ID>] [--server] opens a placement for every running session without one (idempotent; --split defaults to none).
+    - [ ] ah agent start --attach [--split] starts a session and attaches to it.
+    - [ ] Detaching never stops the session; attaching clients reconnect across server restarts.
+    - [ ] specs/CLI/session.md and the agent-start CLI spec document the flags; the difference between attach (PTY) and logs/watch (text feed) is stated there.
 
 *** Verification
-    - test_name: test_attach_tmux_creates_and_reuses_window
-      description: In a scratch tmux server, the first attach creates the named window and a second invocation reuses it
+    - test_name: test_attach_split_none_opens_and_reuses_window
+      description: Against an in-process OSS server, attach --split none opens a window named after the session running an authenticated attach that repaints the agent TUI and accepts input; a second invocation focuses it
       status: pending
-    - test_name: test_tmux_attach_survives_detach_and_hub_restart
-      description: Closing the window leaves the session running; after a hub restart the attach reconnects and shows new output
+    - test_name: test_attach_split_modes_each_backend
+      description: --split horizontal, vertical and auto place the attach as a pane, for each multiplexer backend available on the test host
       status: pending
-    - test_name: test_session_tmux_sync_opens_missing_windows
-      description: tmux-sync opens exactly one window per running session without a window
+    - test_name: test_attach_running_is_idempotent
+      description: attach --running opens one placement per running session; a second run opens placements only for sessions started since
+      status: pending
+    - test_name: test_attach_survives_detach_and_server_restart
+      description: Closing the window leaves the session running; after a server restart a reopened or still-open attach shows new output
       status: pending
 
 ** M7: Credentials on every executor
@@ -253,13 +257,13 @@
    :END:
 
 *** Deliverables
-    - [ ] ah session attach --tmux and tmux-sync drive psmux windows on Windows.
+    - [ ] ah session attach --split and --running work on Windows under psmux (through the tmux backend) and under Windows Terminal (through its backend).
     - [ ] ah login enrollment with daemon autostart (HKCU Run) and remote-task acceptance works on Windows.
     - [ ] ReplaceFileW backend for the compare-and-swap configuration commit.
 
 *** Verification
-    - test_name: test_attach_psmux_creates_and_reuses_window
-      description: On Windows, the first attach creates the named psmux window and a second invocation reuses it
+    - test_name: test_attach_placement_on_windows_multiplexers
+      description: On Windows, attach --split none opens and reuses a window under psmux and under Windows Terminal
       status: pending
     - test_name: test_config_cas_replacefile_on_ntfs
       description: The racing-writer configuration test passes on NTFS through ReplaceFileW
@@ -273,7 +277,7 @@
    :END:
 
 *** Deliverables
-    - [ ] A scripted acceptance run (just recipe) that, against any OSS hub, enrolls an executor per OS through ah login, starts a session with a synced issued-token account on each, attaches in a multiplexer window, prompts, stops, and checks recovery after an executor restart and a hub restart.
+    - [ ] A scripted acceptance run (just recipe) that, against any OSS hub, enrolls an executor per OS through ah login, starts a session with a synced issued-token account on each, attaches to it through ah session attach --split none, prompts, stops, and checks recovery after an executor restart and a hub restart.
     - [ ] specs/Self-Hosted-Fleet.md lists the validated commands; docs for self-hosting operators describe the flow end to end.
 
 *** Verification

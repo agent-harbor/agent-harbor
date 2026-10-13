@@ -18,10 +18,11 @@ The product must let them:
    path for machines a person signs in to, and through the operator path (§2.3)
    for headless machines nobody signs in to;
 2. **start, watch, steer and stop coding-agent sessions on any executor from
-   any machine** with `ah` commands, with every session **observable in tmux**:
-   `ah session attach` drives the session's PTY inside an ordinary tmux (or
-   psmux) window, so the terminal multiplexer a developer already lives in
-   shows everything the fleet is running;
+   any machine** with `ah` commands, with every session **observable in the
+   user's terminal multiplexer**: `ah session attach` drives the session's PTY
+   inside an ordinary pane of whichever multiplexer the user works in (tmux,
+   Zellij, WezTerm, Kitty, iTerm2, Windows Terminal, …), so it shows everything
+   the fleet is running;
 3. run those sessions with the operator's **credentials synced through the
    server's blind vault relay** ([Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md)),
    the server never holding plaintext.
@@ -53,8 +54,11 @@ Verified against `agents` @ `2a4b8d9a1` (2026-10-13):
 5. **Session commands cannot authenticate to an OSS server.** The
    `session attach` WebSocket sends no `Authorization` header; session
    commands do not resolve `[servers.<name>]` catalog entries.
-6. **No tmux integration.** Attach works in a raw terminal, but nothing opens
-   or reuses a multiplexer window per session.
+6. **Attach has no multiplexer placement.** `ah session attach` drives the
+   session's PTY in the current terminal only; nothing opens it in a new
+   multiplexer window or pane, reuses an existing one, or restores one per
+   running session. (`ah session watch` places panes, but they stream logs,
+   which cannot show or drive a full-screen agent TUI.)
 7. **Credentials do not reach a second device.** Enrolling a device into an
    existing vault, daemon-side materialization of pulled objects, launching
    encrypted-at-rest accounts and deletion tombstones are missing.
@@ -118,27 +122,60 @@ Daemon-enrolled executors advertise the executor-feature catalog
 `--requires <feature>` on any executor advertising the feature; an
 unsatisfiable request fails listing the connected executors.
 
-### 3.5 Session commands and tmux observability
+### 3.5 Session commands, attach, and multiplexer placement
 
-Every session command (`agent start`, `session list|view|attach|prompt|stop`)
+Every session command (`agent start`, `session list|view|attach|logs|watch|prompt|stop`)
 accepts `--server <NAME|URL>`, resolves catalog entries and authenticates with
 the entry's session or API key, including the attach WebSocket.
 
+**Attach is the primary way to observe and drive a session.** Agent Harbor
+runs the third-party agent under a PTY it controls, so `ah session attach`
+connects to that PTY from outside, like a tmux client attaching to a session:
+the agent's own full-screen TUI is repainted in the attaching terminal and
+keystrokes go to the agent. This is a different thing from
+`ah session logs --follow` / `ah session watch`, which stream a read-only text
+feed; a log viewer cannot show or drive a full-screen TUI. Attaching works for
+sessions on any executor of any server the client can authenticate to;
+several clients may attach to one session (Session-Sharing terminal join);
+`--read-only` attaches without input.
+
+**Placement in the user's multiplexer** reuses the existing multiplexer layer
+([TUI-Multiplexers-Overview.md](Terminal-Multiplexers/TUI-Multiplexers-Overview.md))
+and the same `SplitMode` → placement algorithm the TUI dashboard's session
+launcher uses, so no multiplexer is special-cased:
+
 ```
-ah session attach <id> --tmux [--tmux-target <session>:<window>]
-ah agent start --server <name> --executor <id> … --attach-in-tmux [--tmux-window <name>]
-ah session tmux-sync [--server <name>]
+ah session attach <SESSION_ID> [--server <NAME|URL>] [--read-only]
+                  [--split <none|horizontal|vertical|auto>]
+                  [--title <TITLE>] [--multiplexer <MULTIPLEXER>]
+ah session attach --running [--executor <ID>] [--server <NAME|URL>]
+                  [--split <MODE>] [--multiplexer <MULTIPLEXER>]
+ah agent start … --attach [--split <MODE>]
 ```
 
-- `--tmux` runs the attach inside a tmux/psmux window: it reuses a window
-  already attached to that session, otherwise creates one named after the
-  session (`ah:<short-id>` unless given), in the current multiplexer session or
-  the target.
-- Detaching (the attach detach key, or closing the window) never stops the
-  session; re-running reattaches; the attach reconnects across server restarts.
-- Several viewers may attach to one session (Session-Sharing terminal join).
-- `tmux-sync` opens a window for every running session of the user that has
-  none.
+- **Without `--split`** the attach runs in the current terminal (today's
+  behaviour). Running it inside any multiplexer pane is already a complete
+  integration.
+- **With `--split`** the attach is opened through the multiplexer backend
+  (`--multiplexer`, else `terminal-multiplexer`, else the multiplexer the
+  command runs in): `none` opens it in a new full window named after the
+  session (`--title` overrides), the natural choice for full-screen agent
+  TUIs; `horizontal`/`vertical`/`auto` split the current window. If a window or
+  pane already attaches to that session (found through the AH adapter's title
+  hints and the low-level `list_windows`/`list_panes`), it is focused instead
+  of duplicated.
+- **`--running`** opens a placement for every running session of the user
+  (optionally on one executor) that has none yet — idempotent, so it restores
+  "one window per running session" after a reboot. `--split` defaults to
+  `none` here.
+- **`ah agent start --attach`** starts the session and attaches to it, in the
+  current terminal or, with `--split`, through the multiplexer.
+- **Lifetime:** detaching (detach key, closing the window, killing the
+  attaching client) never stops the session; attaching clients reconnect across
+  server restarts.
+- On Windows, psmux implements the tmux command set and is expected to work
+  through the tmux backend (verified by the Windows milestone); Windows
+  Terminal uses its own backend.
 
 ### 3.6 Credentials on every executor
 
@@ -165,11 +202,11 @@ a fleet is typically configured from one dotfiles repository on every OS.
 Most of the work is OS-independent and is developed and tested on Linux. Only
 these parts need a specific OS:
 
-| Part                                                                                                | Needs   |
-| --------------------------------------------------------------------------------------------------- | ------- |
-| `renamex_np(RENAME_SWAP)` config commit; `/Library/Application Support` system-config path          | macOS   |
-| Daemon autostart via LaunchAgent; Keychain-backed vault unlock                                      | macOS   |
-| psmux window handling for `--tmux`; daemon autostart via `HKCU\…\Run`; `ReplaceFileW` config commit | Windows |
+| Part                                                                                                                                      | Needs   |
+| ----------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `renamex_np(RENAME_SWAP)` config commit; `/Library/Application Support` system-config path                                                | macOS   |
+| Daemon autostart via LaunchAgent; Keychain-backed vault unlock                                                                            | macOS   |
+| `session attach --split` under psmux (tmux backend) and Windows Terminal; daemon autostart via `HKCU\…\Run`; `ReplaceFileW` config commit | Windows |
 
 ## 5. Related tracks
 
