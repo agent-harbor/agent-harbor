@@ -29,6 +29,45 @@
 //! `sessionId`. It serves no client capabilities (`fs`, `terminal`), and it
 //! cancels every permission request: a fork answers a question, and nothing
 //! about answering one authorises it to act.
+//!
+//! ## When a turn's reply is complete
+//!
+//! ACP ends a prompt turn with the `session/prompt` response, and every
+//! `session/update` of the turn precedes it on the wire
+//! (<https://agentclientprotocol.com/protocol/prompt-turn>: the lifecycle sends
+//! updates throughout the turn and the response last, and a cancelled turn
+//! "MUST" send its pending updates "before responding to the `session/prompt`
+//! request"). For a conforming agent the reply is therefore exactly the
+//! `agent_message_chunk` updates queued when the response arrives.
+//!
+//! opencode before 1.18.14 does not conform (1.14.31, the version the Agent
+//! Harbor dev shell pins, included). Its ACP adapter relays text deltas from a
+//! separate event-stream loop that fetches the whole message over its local
+//! HTTP server before forwarding each delta, while `prompt` returns as soon as
+//! its own HTTP prompt call does, without waiting for that loop
+//! (`packages/opencode/src/acp/agent.ts` at tag `v1.14.31`:
+//! `runEventSubscription` / the `"message.part.delta"` case of `handleEvent`,
+//! and `prompt`; at `v1.17.9` the same split is `prompt` in `src/acp/service.ts`
+//! and `handlePartDelta` in `src/acp/event.ts`). The tail of an answer can then
+//! reach the client after the response: in a traced failing run of
+//! `e2e_agent_fork_acp_capability_probe`, the deltas `F` and `OR` of a fork's
+//! `FORK-ANSWER-oc` preceded the response and `K` followed it. Release
+//! `v1.18.14` fixed the ordering: `prompt` runs inside `runUntilIdle`
+//! (`src/acp/event.ts`), which answers only once the same loop has handled the
+//! session's `session.status` idle event, queued after the turn's deltas.
+//!
+//! In the affected releases no message from opencode marks the end of a
+//! reply's deltas, and nothing an ACP client can send is ordered after them:
+//! the loop forwards only model-driven events (text and reasoning deltas, tool
+//! parts, permission requests), the `usage_update` is sent by `prompt` itself,
+//! and the history replays of `session/load` and `session/fork` are sent by
+//! their request handlers, not by the loop. So for those releases the host
+//! keeps collecting the session's updates after the response until the
+//! session has been silent for [`OUT_OF_BAND_SETTLE_QUIET`] (see
+//! [`late_update_quiet_window`]). Conforming agents, and opencode from
+//! 1.18.14, keep the exact rule, with no added latency. The limit of the
+//! mitigation is recorded in `specs/3rd-Party-Agents/OpenCode.md`, "Turn
+//! Completion Over ACP".
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -38,6 +77,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 use tokio::process::Command;
+use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::time::Instant;
 
 use super::jsonrpc::{Dialect, JsonRpcPeer, METHOD_NOT_FOUND, PeerError, RpcError};
 use super::{ForkPointError, TurnOutcome, drain_matching};
@@ -46,6 +87,74 @@ use crate::agent_init::AcpAgentCapabilities;
 /// The session ID the fork probe asks to fork. It names no session, so an
 /// agent that serves `session/fork` refuses it without creating anything.
 pub const FORK_PROBE_SESSION_ID: &str = "ah-fork-capability-probe-nonexistent-session";
+
+/// How long a session must stay silent after its `session/prompt` response
+/// before the reply of an agent that relays updates out of band (opencode, see
+/// the module documentation) is taken as complete.
+///
+/// opencode forwards each delta after one round trip to its local HTTP server;
+/// the largest gap between two deltas of one reply measured across fifteen runs
+/// of `e2e_agent_fork_acp_capability_probe` was 86 ms. One second leaves an
+/// order of magnitude of headroom for a loaded host, and is paid once per turn
+/// and only by such agents.
+pub const OUT_OF_BAND_SETTLE_QUIET: Duration = Duration::from_secs(1);
+
+/// The `agentInfo.name` opencode reports in its `initialize` response
+/// (`packages/opencode/src/acp/agent.ts`, `initialize`, at tag `v1.14.31`; the
+/// same name at `v1.19.0`).
+const OPENCODE_AGENT_NAME: &str = "OpenCode";
+
+/// The first opencode release whose `session/prompt` response follows the
+/// turn's updates: `runUntilIdle` in `packages/opencode/src/acp/event.ts` is
+/// present at tag `v1.18.14` and absent at `v1.18.13`.
+const OPENCODE_IN_ORDER_SINCE: (u64, u64, u64) = (1, 18, 14);
+
+/// For an agent whose `session/update`s can follow its `session/prompt`
+/// response, how long the host waits for the session to fall silent after the
+/// response; `None` for an agent that orders its updates before the response,
+/// as ACP requires.
+///
+/// Keyed on `agentInfo` because the defect is in the adapter's code, not in
+/// anything it advertises: opencode releases before
+/// [`OPENCODE_IN_ORDER_SINCE`] are waited for (see the module documentation).
+/// An opencode whose version is not a plain `MAJOR.MINOR.PATCH` release is
+/// waited for too, since a source build reports `local` and a pre-release may
+/// predate the fix: the wait costs only latency, where a missed tail costs the
+/// answer.
+pub fn late_update_quiet_window(
+    agent_name: Option<&str>,
+    agent_version: Option<&str>,
+) -> Option<Duration> {
+    if agent_name != Some(OPENCODE_AGENT_NAME) {
+        return None;
+    }
+    match agent_version.and_then(release_version) {
+        Some(version) if version >= OPENCODE_IN_ORDER_SINCE => None,
+        _ => Some(OUT_OF_BAND_SETTLE_QUIET),
+    }
+}
+
+/// `version` as `(major, minor, patch)` when it is a plain release number such
+/// as `1.14.31` (a leading `v` allowed), and `None` for anything else,
+/// pre-releases and build metadata included.
+fn release_version(version: &str) -> Option<(u64, u64, u64)> {
+    let numbers = version
+        .strip_prefix('v')
+        .unwrap_or(version)
+        .split('.')
+        .map(|part| {
+            // `u64::from_str` accepts a leading `+`; a release number does not.
+            if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            part.parse::<u64>().ok()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    match numbers[..] {
+        [major, minor, patch] => Some((major, minor, patch)),
+        _ => None,
+    }
+}
 
 /// How to launch the agent an [`AcpForkHost`] drives.
 #[derive(Debug, Clone)]
@@ -100,6 +209,8 @@ pub struct AcpForkHost {
     agent_name: Option<String>,
     agent_version: Option<String>,
     request_timeout: Duration,
+    /// See [`late_update_quiet_window`]; a field so a test can lengthen it.
+    late_update_quiet: Option<Duration>,
     turns: Arc<std::sync::Mutex<HashMap<String, SessionTurns>>>,
 }
 
@@ -149,12 +260,15 @@ impl AcpForkHost {
             .pointer("/agentInfo/version")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let late_update_quiet =
+            late_update_quiet_window(agent_name.as_deref(), agent_version.as_deref());
         Ok(Self {
             peer,
             capabilities,
             agent_name,
             agent_version,
             request_timeout: config.request_timeout,
+            late_update_quiet,
             turns: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
     }
@@ -233,20 +347,13 @@ impl AcpForkHost {
         // Every update the agent sent before its response is already queued:
         // the peer reads stdout in order and broadcasts notifications before
         // it completes the response that follows them.
-        let chunks = drain_matching(&mut updates, |message| {
-            if message.get("method").and_then(Value::as_str) != Some("session/update") {
-                return None;
-            }
-            let params = message.get("params")?;
-            if params.get("sessionId").and_then(Value::as_str) != Some(session_id) {
-                return None;
-            }
-            let update = params.get("update")?;
-            if update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk") {
-                return None;
-            }
-            update.pointer("/content/text").and_then(Value::as_str).map(str::to_string)
+        let mut chunks = drain_matching(&mut updates, |message| {
+            agent_message_text(message, session_id).map(str::to_string)
         })?;
+        if let Some(quiet) = self.late_update_quiet {
+            let cap = Instant::now() + self.request_timeout;
+            chunks.extend(collect_late_agent_text(&mut updates, session_id, quiet, cap).await?);
+        }
         Ok(TurnOutcome {
             text: chunks.concat(),
             stop_reason: result.get("stopReason").and_then(Value::as_str).map(str::to_string),
@@ -379,6 +486,65 @@ pub async fn probe_acp_session_fork(
     }
 }
 
+/// The text of `message` when it is an `agent_message_chunk` update of
+/// `session_id`.
+fn agent_message_text<'a>(message: &'a Value, session_id: &str) -> Option<&'a str> {
+    let update = session_update_of(message, session_id)?;
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk") {
+        return None;
+    }
+    update.pointer("/content/text").and_then(Value::as_str)
+}
+
+/// The `update` of `message` when it is a `session/update` of `session_id`.
+fn session_update_of<'a>(message: &'a Value, session_id: &str) -> Option<&'a Value> {
+    if message.get("method").and_then(Value::as_str) != Some("session/update") {
+        return None;
+    }
+    let params = message.get("params")?;
+    if params.get("sessionId").and_then(Value::as_str) != Some(session_id) {
+        return None;
+    }
+    params.get("update")
+}
+
+/// The reply text of `session_id` that arrives after its `session/prompt`
+/// response, from an agent that relays updates out of band (see the module
+/// documentation): every `agent_message_chunk` of the session until the
+/// session has sent nothing for `quiet`, or until `cap`.
+///
+/// Any update of the session restarts the quiet window, since the agent's
+/// relay forwards a turn's updates of every kind in one ordered stream; other
+/// sessions' updates do not, because they say nothing about this session's
+/// backlog.
+async fn collect_late_agent_text(
+    updates: &mut broadcast::Receiver<Value>,
+    session_id: &str,
+    quiet: Duration,
+    cap: Instant,
+) -> Result<Vec<String>> {
+    let mut chunks = Vec::new();
+    let mut silent_until = (Instant::now() + quiet).min(cap);
+    loop {
+        let message = match tokio::time::timeout_at(silent_until, updates.recv()).await {
+            Err(_elapsed) => return Ok(chunks),
+            Ok(Ok(message)) => message,
+            // The agent exited: nothing more can arrive.
+            Ok(Err(RecvError::Closed)) => return Ok(chunks),
+            Ok(Err(RecvError::Lagged(skipped))) => {
+                bail!("lost {skipped} agent notifications while collecting a reply")
+            }
+        };
+        if session_update_of(&message, session_id).is_none() {
+            continue;
+        }
+        silent_until = (Instant::now() + quiet).min(cap);
+        if let Some(text) = agent_message_text(&message, session_id) {
+            chunks.push(text.to_string());
+        }
+    }
+}
+
 /// The host's answer to requests the agent sends it.
 fn answer_agent_request(method: &str, _params: &Value) -> Result<Value, RpcError> {
     match method {
@@ -397,4 +563,184 @@ fn unix_seconds(time: SystemTime) -> i64 {
     time.duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    //! The reply-collection rule of [`AcpForkHost::prompt`].
+    //!
+    //! Why a scripted agent instead of opencode: the defect these tests guard
+    //! is a race inside opencode (see the module documentation) that a real
+    //! opencode loses only some of the time, so it cannot show deterministically
+    //! that the host survives it. The scripted agent is a real child process on
+    //! real stdio, driven through the production [`JsonRpcPeer`]; it only fixes
+    //! the wire order to the one opencode produces when it loses the race: part
+    //! of the reply, then the `session/prompt` response, then, later, the rest.
+    //! `e2e_agent_fork_acp_capability_probe` covers opencode itself.
+
+    use super::*;
+
+    /// A bash ACP agent reporting `agentInfo` `$AGENT_NAME` / `$AGENT_VERSION`,
+    /// whose every prompt turn answers `PARENT-` before its response and
+    /// `ANSWER-3` after it, preceded by an update of another session.
+    ///
+    /// With `$TAIL` `delayed` the tail follows the response by 200 ms, which an
+    /// agent the host waits for must be given. With `$TAIL` `on-next-request`
+    /// it is held until the client's next request, so it reaches the client
+    /// strictly after `prompt` has returned: a test of the exact rule then
+    /// depends on no timing at all.
+    const SCRIPTED_AGENT: &str = r#"
+tail_pending=0
+chunk() {
+  printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$1" "$2"
+}
+send_tail() {
+  chunk other 'NOT-THIS-SESSION'
+  chunk parent 'ANSWER-3'
+}
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  if [ "$tail_pending" = 1 ]; then
+    send_tail
+    tail_pending=0
+  fi
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"%s","version":"%s"}}}\n' "$id" "$AGENT_NAME" "$AGENT_VERSION" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"parent"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      chunk parent 'PARENT-'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      if [ "$TAIL" = delayed ]; then
+        sleep 0.2
+        send_tail
+      else
+        tail_pending=1
+      fi ;;
+  esac
+done
+"#;
+
+    /// How [`SCRIPTED_AGENT`] sends the tail of its reply.
+    #[derive(Clone, Copy)]
+    enum Tail {
+        Delayed,
+        OnNextRequest,
+    }
+
+    async fn scripted_host(
+        agent_name: &str,
+        agent_version: &str,
+        tail: Tail,
+    ) -> Result<(AcpForkHost, tempfile::TempDir)> {
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("agent.sh");
+        std::fs::write(&script, SCRIPTED_AGENT)?;
+        let tail = match tail {
+            Tail::Delayed => "delayed",
+            Tail::OnNextRequest => "on-next-request",
+        };
+        let host = AcpForkHost::start(AcpHostConfig {
+            program: PathBuf::from("bash"),
+            args: vec![script.display().to_string()],
+            env: vec![
+                ("AGENT_NAME".to_string(), agent_name.to_string()),
+                ("AGENT_VERSION".to_string(), agent_version.to_string()),
+                ("TAIL".to_string(), tail.to_string()),
+            ],
+            env_remove: Vec::new(),
+            working_dir: dir.path().to_path_buf(),
+            stderr_log: Some(dir.path().join("stderr.log")),
+            request_timeout: Duration::from_secs(30),
+        })
+        .await?;
+        Ok((host, dir))
+    }
+
+    /// Shut the host down and check that [`SCRIPTED_AGENT`] left on its own:
+    /// its read loop ends at stdin EOF, so it exits 0 long before the grace,
+    /// and is never the one killed when the grace runs out.
+    async fn shut_down_cleanly(host: &AcpForkHost) -> Result<()> {
+        let status = host.shutdown(Duration::from_secs(30)).await?;
+        let status = status.context("the scripted agent had already been reaped")?;
+        assert!(
+            status.success(),
+            "the scripted agent did not exit cleanly: {status:?}"
+        );
+        Ok(())
+    }
+
+    /// Regression: opencode's reply used to be cut at the `session/prompt`
+    /// response (`PARENT-` instead of `PARENT-ANSWER-3` in
+    /// `e2e_agent_fork_acp_capability_probe`).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_reply_text_streamed_after_the_prompt_response_is_kept() -> Result<()> {
+        // 1.14.31 is the version the dev shell pins.
+        let (mut host, _dir) = scripted_host("OpenCode", "1.14.31", Tail::Delayed).await?;
+        assert_eq!(host.late_update_quiet, Some(OUT_OF_BAND_SETTLE_QUIET));
+        // Far longer than the scripted 200 ms gap, so a slow host cannot make
+        // the test pass or fail by timing; the production window is asserted
+        // above.
+        host.late_update_quiet = Some(Duration::from_secs(3));
+        let session = host.new_session(Path::new("/")).await?;
+        let outcome = host.prompt(&session, "PARENT-TURN-3").await?;
+        assert_eq!(outcome.text, "PARENT-ANSWER-3");
+        assert_eq!(outcome.stop_reason.as_deref(), Some("end_turn"));
+        shut_down_cleanly(&host).await?;
+        Ok(())
+    }
+
+    /// An agent that conforms to ACP, and an opencode release with the
+    /// ordering fixed, get the exact rule: the reply is what preceded the
+    /// response, and the host does not wait after it. The tail is held until
+    /// after `prompt` returns, so the text cannot depend on how fast the host
+    /// drains its queue.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_conforming_agents_reply_ends_at_the_prompt_response() -> Result<()> {
+        for (name, version) in [("goose", "1.9.0"), ("OpenCode", "1.18.14")] {
+            let (host, _dir) = scripted_host(name, version, Tail::OnNextRequest).await?;
+            assert_eq!(host.late_update_quiet, None, "{name} {version}");
+            let session = host.new_session(Path::new("/")).await?;
+            let outcome = host.prompt(&session, "PARENT-TURN-3").await?;
+            assert_eq!(outcome.text, "PARENT-", "{name} {version}");
+            shut_down_cleanly(&host).await?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_opencode_releases_before_the_ordering_fix_are_waited_for() {
+        let waited = Some(OUT_OF_BAND_SETTLE_QUIET);
+        for (name, version, expected) in [
+            // The pinned version, and the last release before the fix.
+            (Some("OpenCode"), Some("1.14.31"), waited),
+            (Some("OpenCode"), Some("1.18.13"), waited),
+            (Some("OpenCode"), Some("v1.17.9"), waited),
+            // Versions that cannot be placed relative to the fix.
+            (Some("OpenCode"), Some("local"), waited),
+            (Some("OpenCode"), Some("1.18.14-beta.1"), waited),
+            (Some("OpenCode"), Some("1.18"), waited),
+            (Some("OpenCode"), Some("1.+18.14"), waited),
+            (Some("OpenCode"), None, waited),
+            // The fix and later.
+            (Some("OpenCode"), Some("1.18.14"), None),
+            (Some("OpenCode"), Some("1.19.0"), None),
+            (Some("OpenCode"), Some("2.0.0"), None),
+            // Other agents, whatever their version.
+            (Some("opencode"), Some("1.14.31"), None),
+            (Some("goose"), Some("1.14.31"), None),
+            (Some("claude-code-acp"), None, None),
+            (Some("codex-acp"), None, None),
+            (None, Some("1.14.31"), None),
+        ] {
+            assert_eq!(
+                late_update_quiet_window(name, version),
+                expected,
+                "{name:?} {version:?}"
+            );
+        }
+    }
 }
