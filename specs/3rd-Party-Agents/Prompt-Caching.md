@@ -2,8 +2,9 @@
 
 <!-- cspell:words llms -->
 
-> **Status:** Survey, fetched 2026-10-09. Provider terms and agent prompt layouts
-> change between releases; every claim names its source so it can be rechecked.
+> **Status:** Survey, fetched 2026-10-09; provider sections and the lifetime table
+> rechecked 2026-10-13. Provider terms and agent prompt layouts change between
+> releases; every claim names its source so it can be rechecked.
 > Claims marked _(unverified)_ could not be confirmed against a current primary
 > source.
 
@@ -15,7 +16,10 @@ that happens depends on two things outside Agent Harbor's control: how each
 provider caches, and what each agent puts at the front of its requests. This
 document records both, and lists what breaks prefix identity, so that
 [cost and cache accounting](../LLM-Request-Capture.md#planned-changes-cost-and-cache-accounting)
-can explain a miss and the per-agent fork tests can be kept honest.
+can explain a miss and the per-agent fork tests can be kept honest. The
+[lifetime table](#cache-lifetime-by-surface) tells
+[Inbox Prioritization](../Inbox-Prioritization.md) how long each session's cache
+stays warm and what letting it go cold costs.
 
 ## Providers
 
@@ -30,12 +34,17 @@ Source: <https://platform.claude.com/docs/en/build-with-claude/prompt-caching>.
   web-search settings invalidates the system and/or message caches.
 - Lookup at a breakpoint checks earlier block boundaries only about **20 blocks**
   back for a previous entry.
-- Minimum cacheable prefix depends on the model: 512 tokens on the newest models,
+- Minimum cacheable prefix depends on the model: 512 tokens on every 5.x model,
   up to 4096 on older ones. A shorter prefix silently does not cache.
 - Lifetime: **5 minutes** by default, refreshed at no cost on each hit; `"ttl": "1h"`
-  optional. Longer-TTL breakpoints must precede shorter ones.
+  optional. Longer-TTL breakpoints must precede shorter ones. The lifetime is counted
+  from the **start** of the request that last read or wrote the entry, so a long
+  streamed response uses up part of it.
 - Price relative to base input: 5-minute write **1.25×**, 1-hour write **2×**, read
-  **0.1×** (lower on some newest models).
+  **0.1×**; reads are **0.05×** on Opus 5.5 and Sonnet 5.5 and **0.025×** on Fable 5.1
+  and Mythos 5.1 (<https://platform.claude.com/docs/en/about-claude/pricing>).
+- Usage splits writes by lifetime tier but not reads, so a pure hit does not reveal
+  which tier the entry has.
 - Usage: `cache_creation_input_tokens`, `cache_read_input_tokens`,
   `cache_creation.ephemeral_5m_input_tokens`, `cache_creation.ephemeral_1h_input_tokens`;
   `input_tokens` counts only the tokens after the last breakpoint.
@@ -50,14 +59,24 @@ Source: <https://developers.openai.com/api/docs/guides/prompt-caching>.
 
 - Caching is automatic above a minimum prompt length (1,024 tokens on current
   models).
-- Current models: lifetime set by `prompt_cache_options.ttl` (`"30m"`, measured from
-  the last write or reuse); writes **1.25×**, reads **0.1×**.
-- Earlier models: `prompt_cache_retention` `"in_memory"` (minutes of inactivity,
-  up to about an hour) or `"24h"`; writes free. `prompt_cache_key` is a routing hint.
+- GPT-5.6 and later: lifetime set by `prompt_cache_options.ttl`, whose only value is
+  `"30m"`, measured from the last write or reuse and documented as a minimum ("may
+  retain it longer"); writes **1.25×**, reads **0.1×** (**0.05×** on GPT-6.1 Sol).
+  Routing is automatic: `prompt_cache_key` is no longer needed for hits and serves to
+  separate cache accounting.
+- Earlier models: `prompt_cache_retention`, now **deprecated**, takes `"in_memory"`
+  (5 to 10 minutes of inactivity, at most an hour) or `"24h"` (typically about 30
+  minutes, at most 24 hours); writes free. GPT-5.5 accepts only `"24h"`; an
+  organization without Zero Data Retention defaults to `"24h"` on every model that
+  supports it. `prompt_cache_key` is a routing hint.
 - Usage: Responses `usage.input_tokens_details.cached_tokens` and `cache_write_tokens`;
-  Chat Completions `usage.prompt_tokens_details.cached_tokens` _(unverified)_.
+  Chat Completions `usage.prompt_tokens_details.cached_tokens` and
+  `cache_write_tokens` (openai-python `src/openai/types/completion_usage.py`).
 - Never shared across organizations. ChatGPT-plan traffic through Codex returns
-  `cached_tokens`; plan-side retention is undocumented.
+  `cached_tokens` but reports `cache_write_tokens: 0` even on writes
+  ([OpenAI Active-Proxy evidence](../../docs/research/Active-Proxy/OpenAI.md)); the
+  plan backend's retention is undocumented, and Codex credits charge no cache write
+  (<https://learn.chatgpt.com/docs/pricing>).
 
 ### Google Gemini
 
@@ -65,16 +84,99 @@ Sources: <https://ai.google.dev/gemini-api/docs/caching>,
 <https://ai.google.dev/gemini-api/docs/pricing>.
 
 - Implicit caching is on by default for 2.5 and later models; minimum 2,048–4,096
-  tokens by model. Usage: `cachedContentTokenCount`.
+  tokens by model (6,144 for implicit hits on some 3.x models on Vertex). Usage:
+  `cachedContentTokenCount`. Google publishes **no lifetime** for implicit caching.
 - Explicit `CachedContent` carries an hourly storage price per million tokens;
-  cached input is about 10% of base input. Default TTL of one hour _(unverified)_.
+  cached input is 10% of base input on 2.5 and later. The TTL defaults to one hour,
+  is set by the client, and is not extended by reads; the cache object reports its
+  `expireTime`
+  (<https://ai.google.dev/gemini-api/docs/generate-content/caching>).
+
+## Cache Lifetime by Surface
+
+What a session pays for its next turn depends on whether its cached prefix is still
+alive when the turn starts. This table gives, for every surface an Agent Harbor
+session can run on, how long the prefix stays usable after the last request, what a
+cold resume costs relative to a warm one, and how an observer can tell.
+[Inbox Prioritization](../Inbox-Prioritization.md#cache-warmth) consumes it. The
+evidence, with a source for every row, is in the
+[prompt-cache lifetime dossiers](../../docs/research/Prompt-Cache-Lifetimes/README.md)
+(researched 2026-10-13, documentation and source only).
+
+Costs are multiples of the model's base input price for the whole prefix: the cold
+figure is a full rewrite (base input plus any write surcharge), the warm figure a
+full read. "Sliding" means each request that reads the prefix restarts its lifetime.
+Unless a row says otherwise, the lifetime runs from the **start** of the last
+request, because the provider refreshes the entry when it processes the prompt.
+
+The **timer class** says how far a deadline can be trusted:
+
+- **exact** — the lifetime is documented, or the provider reports the expiry; the
+  deadline is computed.
+- **estimated** — a typical or minimum lifetime is documented, or one follows from
+  documented rules; the deadline is shown as approximate.
+- **learned** — no lifetime is published; start from a default and fit it from
+  observed hits against idle gaps.
+- **capacity** — entries are evicted when space runs out, not after a time.
+- **neutral** — what the user pays does not depend on timing (request, task or seat
+  billing); only latency differs.
+
+| Surface                                                         | Lifetime, and who sets it                                                                                                                         | Cold / warm                                      | Class                 |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ | --------------------- |
+| Claude API; Claude on Bedrock and Vertex                        | 5 min (default) or 1 h, per breakpoint, by the client; sliding                                                                                    | 1.25× (5 min) or 2× (1 h) / 0.1× (0.05×, 0.025×) | exact                 |
+| Claude Code, subscription within plan                           | Main conversation 1 h; subagents, forks, workflows and compaction 5 min; overridable by environment or settings                                   | 2× / read rate, in plan usage                    | exact                 |
+| Claude Code, API key, cloud provider, or plan usage credits     | 5 min unless the user opts into 1 h                                                                                                               | 1.25× / read rate                                | exact                 |
+| OpenAI API and Azure, GPT-5.6 and later                         | At least 30 min from the last write or reuse; provider-set                                                                                        | 1.25× / 0.1× (0.05× on GPT-6.1 Sol)              | exact (a floor)       |
+| OpenAI API, older models with `24h` retention                   | Typically about 30 min, at most 24 h                                                                                                              | 1× / 0.1× (gpt-4.1: 0.25×)                       | estimated             |
+| OpenAI `in_memory` retention; Azure GPT-5.4 and older (default) | 5 to 10 min of inactivity, at most 1 h                                                                                                            | 1× / 0.1–0.5×                                    | estimated             |
+| Codex on a ChatGPT plan                                         | Undocumented; observed 3 to 6 min, not the API's 30 (2026-10-14, gpt-6-luna); routing to the holding machine is best-effort                       | 1× / 0.1× in credits (0.05× on GPT-6.1 Sol)      | learned               |
+| xAI                                                             | Undocumented; entries "can be evicted at any time"; `x-grok-conv-id` or `prompt_cache_key` routes to the holding server                           | 1× / 0.15–0.25×                                  | learned               |
+| Groq (gpt-oss models only)                                      | 2 h without use                                                                                                                                   | 1× / 0.5×                                        | exact                 |
+| Gemini API and Vertex, implicit caching                         | Undocumented ("a few minutes" per a Google DeepMind engineer)                                                                                     | 1× / 0.1×                                        | learned               |
+| Gemini API and Vertex, explicit `CachedContent`                 | Client TTL (default 1 h); fixed, not extended by reads; reported as `expireTime`                                                                  | 1× plus hourly storage / 0.1×                    | exact                 |
+| Antigravity, Gemini models                                      | Quota is drawn down at API-price ratios that include cache reads, but Gemini Flash requests almost never hit (1 of 19 in a 2026-10-14 experiment) | about 10× in quota (assumed)                     | learned (cold so far) |
+| Antigravity, Claude models                                      | As the Claude API; resumes hit                                                                                                                    | as Claude                                        | learned               |
+| Gemini CLI on a Google login; Jules                             | Quota counts requests or tasks                                                                                                                    | —                                                | neutral               |
+| DeepSeek                                                        | Cleared "within a few hours to a few days" of disuse                                                                                              | 1× / 0.02–0.033×                                 | estimated (hours)     |
+| Alibaba Model Studio, explicit `cache_control` (Qwen Code)      | 5 min, sliding                                                                                                                                    | 1.25× / 0.1×                                     | exact                 |
+| Alibaba Model Studio, implicit                                  | No fixed period                                                                                                                                   | 1× / 0.2×                                        | learned               |
+| Alibaba Coding Plan                                             | Quota counts model calls                                                                                                                          | —                                                | neutral               |
+| Kimi K3                                                         | 5 min (default) or 1 h, chosen by the client and locked at first write; sliding                                                                   | 1× (5 min) or 2× (1 h) / 0.1×                    | exact                 |
+| Kimi K2; Kimi Code plans                                        | Undocumented                                                                                                                                      | about 6× (K2 API); plan discount unknown         | learned               |
+| Z.ai GLM API and credit plans                                   | Undocumented                                                                                                                                      | about 5× (API), about 4× (credits)               | learned               |
+| Z.ai legacy prompt plans                                        | Quota counts prompts                                                                                                                              | —                                                | neutral               |
+| MiniMax, explicit `cache_control`                               | 5 min, sliding                                                                                                                                    | 1.25× / 0.1–0.2×                                 | exact                 |
+| MiniMax, passive caching                                        | "Adjusted based on system load"                                                                                                                   | 1× / 0.2×                                        | learned               |
+| Mistral                                                         | Undocumented                                                                                                                                      | 1× / 0.1×                                        | learned               |
+| OpenRouter                                                      | The upstream's lifetime, capped at 10 min of inactivity when several upstreams serve the model and `provider.order` is unset                      | the upstream's                                   | as upstream, capped   |
+| GitHub Copilot, AI credits                                      | 1 h of inactivity (24 h for OpenAI models); GitHub-set                                                                                            | about 25× on Claude models                       | exact                 |
+| GitHub Copilot, legacy premium requests                         | Quota counts prompts                                                                                                                              | —                                                | neutral               |
+| Cursor                                                          | Provider defaults (5 min on Claude, 30 min on GPT-5.6); cache usage not visible on the live wire                                                  | 25× on Claude, 10× on GPT-5.4                    | exact, unconfirmed    |
+| Amp credits; OpenHands provider                                 | The upstream's; the TTL Amp requests is unknown (assume 5 min)                                                                                    | the upstream's                                   | estimated             |
+| Bedrock, Amazon Nova                                            | 5 min, sliding; at most 20K tokens cacheable                                                                                                      | 1× / 0.1× (unverified)                           | exact                 |
+| Ollama                                                          | Until the model unloads: `keep_alive`, 5 min after the last request by default                                                                    | latency only                                     | exact (latency)       |
+| llama.cpp server, vLLM, LM Studio                               | Until displaced by other prompts                                                                                                                  | latency only, 10–200× time to first token        | capacity              |
+
+Two consequences shape every use of this table:
+
+- **There is no intermediate price tier.** A request either reads the prefix at the
+  cache rate or rewrites it. A Claude Code subscriber who replies after 2 minutes
+  pays the same as one who replies after 55; at about 60 minutes the next turn costs
+  40 times as much on Opus 5.5. A two-step decay exists only where one request mixes
+  lifetimes, for example a client that marks its system prompt for 1 hour and the
+  rolling conversation for 5 minutes.
+- **The stake is the absolute difference, not the ratio.** The saving from a warm
+  reply is the prefix size times the base input price times the difference between
+  the cold and warm multipliers. For a 150k-token prefix it ranges from about $1.15 on
+  Opus 5.5 with a 1-hour cache, through about $0.27 on Gemini 3.1 Pro or Kimi K3, to
+  under $0.05 on MiniMax or DeepSeek Flash.
 
 ## Agents
 
 | Agent       | Cache control                                                                                                                                                                                                                                                                                        | Dynamic content in the cached prefix                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Source                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Claude Code | Breakpoints on the identity line, the main system prompt and the last message block (from the second turn, also the preceding assistant reply). TTL settable: `CLAUDE_CODE_PROMPT_CACHE_TTL`, `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` (v2.1.242+); 1 h by default on subscriptions within plan usage | Version 2.1.142: end of the main system prompt holds the environment section (working directory, Git repo flag, platform, shell, OS version, model) and **Git status** (branch, user, changes); first message: skills list, **today's date**, CLAUDE.md. Version 2.1.280: the environment section, model, skills list and **today's date** move to a `role: "system"` entry of `messages`, placed right after the first user message and kept there on later turns; the first user message carries **Git status** and CLAUDE.md. Billing header carries the version | Recorded request `crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/claude-code/2.1.142/request.json`; 2.1.280: two-turn `claude -p` capture against a local endpoint, 2026-10-11, not yet committed (EP15 in the Enabled Practices plan commits it); system-role entry: `a_prompt_between_placeholder_reads_a_system_role_message_last` in `crates/llm-api-proxy/src/scenario/mod.rs`; <https://code.claude.com/docs/en/prompt-caching> |
-| Codex       | Automatic (OpenAI); `prompt_cache_key` = session/thread ID unless overridden; sets no retention                                                                                                                                                                                                      | Environment context: working directory, shell, **date**, timezone, permissions, AGENTS.md. Instruction item ID derived from the **thread ID**                                                                                                                                                                                                                                                                                                                                                                                                                       | `third-party/codex/codex-rs/core/src/client.rs:638-651, 966-997`; `core/src/session/world_state.rs:266-286`                                                                                                                                                                                                                                                                                                                                        |
+| Codex       | Automatic (OpenAI); `prompt_cache_key` = session/thread ID unless overridden; sets no retention                                                                                                                                                                                                      | Environment context: working directory, shell, **date**, timezone, permissions, AGENTS.md. Instruction item ID derived from the **thread ID**                                                                                                                                                                                                                                                                                                                                                                                                                       | `third-party/codex/codex-rs/core/src/client.rs:646-668`; `core/src/session/world_state.rs:266-286`                                                                                                                                                                                                                                                                                                                                                 |
 | Gemini CLI  | Implicit only                                                                                                                                                                                                                                                                                        | First message: **date**, OS, temp directory, optional folder tree, memory; system instruction varies with sandbox and Git presence                                                                                                                                                                                                                                                                                                                                                                                                                                  | `third-party/gemini-cli/packages/core/src/utils/environmentContext.ts:50-110`; `prompts/promptProvider.ts:237-250`                                                                                                                                                                                                                                                                                                                                 |
 | goose       | Breakpoints on system, last tool, last two user messages; `cache_ttl` configurable (`"1h"`)                                                                                                                                                                                                          | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | `third-party/goose/crates/goose-provider-types/src/formats/anthropic.rs:126-134, 525-600`                                                                                                                                                                                                                                                                                                                                                          |
 | opencode    | Breakpoints on system, last tool, last two messages; always 5 minutes (vendored Go version)                                                                                                                                                                                                          | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | `third-party/opencode/internal/llm/provider/anthropic.go:60-193`                                                                                                                                                                                                                                                                                                                                                                                   |
@@ -193,3 +295,9 @@ date) is not exercised by the fork tests, which run within one day.
 The per-agent fork tests assert prefix reproduction against each supported agent
 version; when one fails, this document is updated with the new prefix-breaker
 before the test is adjusted.
+
+The [lifetime table](#cache-lifetime-by-surface) is mirrored by the surface catalog
+of [Inbox Prioritization](../Inbox-Prioritization.md#surface-identification); a
+change to one is made to both. A `learned` or `estimated` row moves to `exact` only
+on a controlled experiment, recorded in the
+[lifetime dossiers](../../docs/research/Prompt-Cache-Lifetimes/README.md).
