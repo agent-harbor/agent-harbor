@@ -68,7 +68,7 @@ a simple, task-focused design with two main areas:
     - The modal shows one task at a time, starting with the task that was clicked (or the most urgent)
     - **Context panel**: Recent agent activity for the task (last ~10 activity events) so the user can understand what the agent was doing before requesting input
     - **Input form**: The feedback request (question, options, confirmation) with media attachments
-    - **Navigation**: "← Prev" and "Next →" buttons to cycle through all tasks requiring input, sorted by urgency (blocked first, then feedback requests, each group sorted by creation time)
+    - **Navigation**: "← Prev" and "Next →" buttons to cycle through all tasks requiring input, sorted by urgency (blocked first, then feedback requests, each group sorted by creation time). ☐ Proposed: the order and "Next" come from the next-item selector, which weighs session priority and prompt-cache warmth ([Inbox Prioritization](Inbox-Prioritization.md#next-item-selector))
     - **Quick nav to full details**: A "View full task details" link that navigates to the TaskDetails page for deeper investigation
     - **Progress indicator**: "2 of 5 tasks need input" with dots showing position
   - **Dismissal**:
@@ -1040,7 +1040,7 @@ tenant's `ScheduledTask` rows.
 
 | Column             | Description                                                                       |
 | ------------------ | --------------------------------------------------------------------------------- |
-| Status badge       | `●` Enabled (green) / `⏸` Paused (gray) / `✕` Disabled (red).                     |
+| Status badge       | `●` Enabled (green) / `⏸` Paused (gray) / `✕` Disabled (red).                    |
 | Name               | The scheduled task's name; clickable, navigates to the detail page.               |
 | Schedule echo      | Canonical echo of the schedule (`Cron 0 * * * * UTC`, `Interval PT2H UTC`, etc.). |
 | Timezone           | IANA timezone string.                                                             |

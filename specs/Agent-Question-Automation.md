@@ -291,7 +291,9 @@ auto-answered at all. The [`AutonomyCurve`](Manager-Agent.md#autonomy-bias)
 refinement**: even when a category is enabled, the curve may still **defer early** (answer only
 after a configured elapsed time). A category **not** in `--auto-answer` is never auto-answered
 regardless of the curve. The two compose: `--auto-answer` opens the door; the curve decides
-_when_ to walk through it.
+_when_ to walk through it. ☐ A proposed timing mode also evaluates the decision shortly before
+the session's prompt cache expires
+([Inbox Prioritization → Cost-Aware Auto-Answer Timing](Inbox-Prioritization.md#cost-aware-auto-answer-timing)).
 
 ## Human Fallback: Inline Card + Inbox-on-Stop
 
