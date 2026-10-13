@@ -67,6 +67,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[path = "common/bounded_command.rs"]
 mod bounded_command;
 
+/// Every bash probe is handed to MSYS2 bash as a file: a `bash -c` script
+/// longer than the MSYS2 runtime's command-line glob buffer arrives cut short.
+#[path = "common/bash_script.rs"]
+mod bash_script;
+use bash_script::BashScript;
+
 /// Path to the `ah.exe` integration tests should drive. Cargo populates
 /// `CARGO_BIN_EXE_ah` automatically for integration tests in the
 /// ah-cli crate (the test sees the same binary nextest just built),
@@ -377,8 +383,9 @@ fn assert_network_posture_matches_probe(bash_cmd: &str, network: SandboxNetwork)
     }
 }
 
-/// Run `ah sandbox --fs-snapshots <provider> -- bash -c '<cmd>'` and
-/// return (exit_code, stdout, stderr). Inherits `AGENTHARBORFS_CONTROL_PATH`.
+/// Run `ah sandbox --fs-snapshots <provider> -- bash <file holding cmd>`
+/// ([`BashScript`]) and return (exit_code, stdout, stderr). Inherits
+/// `AGENTHARBORFS_CONTROL_PATH`.
 ///
 /// `extra_env` is applied on top; every caller goes through this so the
 /// argv/`current_dir` shape stays in one place.
@@ -393,10 +400,12 @@ fn run_sandbox_with_env(
 ) -> (i32, String, String) {
     assert_network_posture_matches_probe(bash_cmd, network);
     let bash = resolve_test_bash();
+    let script_file = BashScript::new(bash_cmd);
     let mut cmd = Command::new(ah);
     cmd.args(["sandbox", "--fs-snapshots", provider]);
     cmd.args(network.cli_args());
-    cmd.args(["--", &bash, "-c", bash_cmd])
+    cmd.arg("--")
+        .args(script_file.argv(&bash))
         .env("AGENTHARBORFS_CONTROL_PATH", control_path)
         .current_dir(cwd);
     for (k, v) in extra_env {
@@ -682,6 +691,57 @@ fn network_posture_guard_flags_remote_probes_and_ignores_local_ones() {
         ["--allow-network", "true"]
     );
     assert!(SandboxNetwork::Isolated.cli_args().is_empty());
+}
+
+/// **A probe script far longer than the MSYS2 runtime's command-line glob
+/// buffer runs to its end** ([`BashScript`]).
+///
+/// The MSYS2 runtime cuts an argument that holds a quote or a wildcard at
+/// 8186 characters when a native program starts bash, so a `bash -c`
+/// script that long never ran whole: the attributes probe of
+/// [`e2e_windows_sandbox_files_report_and_keep_their_attributes`] is 9617
+/// characters with the suite's temp root on `C:` and stopped parsing
+/// (agent-harbor-pm
+/// `issues/2026-10-09-the-attributes-e2e-script-does-not-parse-with-the-temp-root-on-c.md`).
+/// This runs the shape those probes have — many single-quoted Windows paths,
+/// three times the buffer — the way every probe in this file now runs, and
+/// requires every statement to have run. Passed as `bash -c <script>`, the
+/// same script fails to parse (`unexpected EOF while looking for matching`)
+/// and prints nothing.
+///
+/// Needs only MSYS2 bash; no sandbox.
+#[test]
+fn a_bash_probe_longer_than_the_msys2_glob_buffer_runs_to_its_end() {
+    const STATEMENTS: usize = 300;
+    // A statement as the probes write one: a quoted Windows path argument.
+    let mut script = String::from("n=0; ");
+    for i in 0..STATEMENTS {
+        script.push_str(&format!(
+            "set -- {}; n=$((n + 1)); ",
+            bash_single_quote(&format!(
+                r"C:\Users\someone\AppData\Local\Temp\ah-test-tmp\run-{i}\.tmpXXXX\at\file.txt"
+            ))
+        ));
+    }
+    script.push_str("echo \"SCRIPT_DONE $n\"");
+    assert!(
+        script.len() > 3 * 8192,
+        "the script must exceed the MSYS2 glob buffer (8192) to test anything: {} characters",
+        script.len()
+    );
+
+    let file = BashScript::new(&script);
+    let mut cmd = Command::new(resolve_test_bash());
+    cmd.arg(file.file_arg());
+    let output = bounded_command::output_bounded(cmd);
+    assert_eq!(
+        (output.status_code, output.stdout.trim()),
+        (Some(0), format!("SCRIPT_DONE {STATEMENTS}").as_str()),
+        "a {}-character script handed to bash as {} did not run to its end; stderr: {}",
+        script.len(),
+        file.path().display(),
+        output.stderr
+    );
 }
 
 /// **Regression gate for the shim-log-directory placement.**
@@ -7180,11 +7240,13 @@ fn e2e_windows_sandbox_interpose_volume_device_spellings_do_not_escape() {
             secret = secret_host.to_string_lossy().replace('\\', "/"),
         );
 
+        let script_file = BashScript::new(&bash_cmd);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", "agentharborfs-interpose"])
             .arg("--blacklist")
             .arg(blacklist.path())
-            .args(["--", &bash, "-c", &bash_cmd])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", safety_net)
             .current_dir(ws_path);
@@ -7406,13 +7468,15 @@ fn e2e_windows_sandbox_interpose_drive_alias_and_junction_cannot_escape() {
             carveout = carveout.path().to_string_lossy().replace('\\', "/"),
         );
 
+        let script_file = BashScript::new(&bash_cmd);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", "agentharborfs-interpose"])
             .arg("--blacklist")
             .arg(blacklist.path())
             .arg("--mount-rw")
             .arg(carveout.path())
-            .args(["--", &bash, "-c", &bash_cmd])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", safety_net)
             .current_dir(ws_path);
@@ -7711,11 +7775,13 @@ fn e2e_windows_sandbox_interpose_short_name_spellings_classify_like_long_ones() 
 
     let ah = ah_binary_path();
     let bash = resolve_test_bash();
+    let script_file = BashScript::new(&bash_cmd);
     let mut cmd = Command::new(&ah);
     cmd.args(["sandbox", "--fs-snapshots", "agentharborfs-interpose"])
         .arg("--blacklist")
         .arg(&secret)
-        .args(["--", &bash, "-c", &bash_cmd])
+        .arg("--")
+        .args(script_file.argv(&bash))
         .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
         .env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", "0")
         .current_dir(&workspace);
@@ -9865,13 +9931,15 @@ fn run_drive_alias_session(
         ws_b_bash = q(&path_for_bash(&fixture.workspace.path().join("b"))),
     );
 
+    let script_file = BashScript::new(&script);
     let mut cmd = Command::new(&ah);
     cmd.args(["sandbox", "--fs-snapshots", session.provider])
         .arg("--mount-rw")
         .arg(fixture.carveout.path())
         .arg("--blacklist")
         .arg(fixture.blacklist.path())
-        .args(["--", &bash, "-c", &script])
+        .arg("--")
+        .args(script_file.argv(&bash))
         .env("AGENTHARBORFS_CONTROL_PATH", session.control_path)
         .current_dir(fixture.workspace.path());
     if let Some(net) = session.safety_net {
@@ -10256,9 +10324,11 @@ fn e2e_windows_sandbox_drive_aliases_are_refused_without_the_device_map() {
         y = letters[1],
         ws_a = bash_single_quote(&format!(r"{ws}\a")),
     );
+    let script_file = BashScript::new(&script);
     let mut cmd = Command::new(&ah);
     cmd.args(["sandbox", "--fs-snapshots", "agentharborfs-interpose"])
-        .args(["--", &bash, "-c", &script])
+        .arg("--")
+        .args(script_file.argv(&bash))
         .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
         .env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", "0")
         .current_dir(fixture.workspace.path());
@@ -10495,13 +10565,15 @@ fn e2e_windows_sandbox_redirected_drives_report_their_host_volume() {
             "P={probe}; {script}echo VOLUME_PROBE_DONE",
             probe = bash_single_quote(&path_for_bash(&probe))
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(fixture.carveout.path())
             .arg("--blacklist")
             .arg(fixture.blacklist.path())
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(fixture.workspace.path());
         if let Some(net) = safety_net {
@@ -10837,6 +10909,7 @@ fn e2e_windows_sandbox_file_identity_is_the_objects() {
             ws_hla = q(&ws_dir.join("hl-a.txt")),
             ws_sub3 = q(&ws_dir.join("sub").join("three.txt")),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
@@ -10844,7 +10917,8 @@ fn e2e_windows_sandbox_file_identity_is_the_objects() {
         if let Some(c2) = &carveout2 {
             cmd.arg("--mount-rw").arg(c2.path());
         }
-        cmd.args(["--", &bash, "-c", &script])
+        cmd.arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -11169,18 +11243,12 @@ fn e2e_windows_sandbox_a_passed_handle_reports_its_owners_identity() {
             one = q(&one),
             new = q(&new),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
-        cmd.args([
-            "sandbox",
-            "--fs-snapshots",
-            provider,
-            "--",
-            &bash,
-            "-c",
-            &script,
-        ])
-        .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
-        .current_dir(workspace.path());
+        cmd.args(["sandbox", "--fs-snapshots", provider, "--"])
+            .args(script_file.argv(&bash))
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
         if let Some(net) = safety_net {
             cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
         }
@@ -11374,9 +11442,11 @@ fn e2e_windows_sandbox_a_link_opened_as_itself_is_the_link_in_every_process_it_i
             tdir = q("tdir"),
             items = items.join(" "),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -11616,18 +11686,12 @@ fn e2e_windows_sandbox_a_handle_given_up_leaves_nothing_at_its_value() {
             dir = bash_single_quote(&workspace.path().to_string_lossy()),
             other = bash_single_quote(&other.to_string_lossy()),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
-        cmd.args([
-            "sandbox",
-            "--fs-snapshots",
-            provider,
-            "--",
-            &bash,
-            "-c",
-            &script,
-        ])
-        .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
-        .current_dir(workspace.path());
+        cmd.args(["sandbox", "--fs-snapshots", provider, "--"])
+            .args(script_file.argv(&bash))
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
         if let Some(net) = safety_net {
             cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
         }
@@ -11906,18 +11970,12 @@ fn e2e_windows_sandbox_a_delete_pending_on_a_passed_handle_completes_at_its_last
             probe = bash_single_quote(&path_for_bash(&probe)),
             dir = bash_single_quote(&workspace.path().to_string_lossy()),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
-        cmd.args([
-            "sandbox",
-            "--fs-snapshots",
-            provider,
-            "--",
-            &bash,
-            "-c",
-            &script,
-        ])
-        .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
-        .current_dir(workspace.path());
+        cmd.args(["sandbox", "--fs-snapshots", provider, "--"])
+            .args(script_file.argv(&bash))
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
         if let Some(net) = safety_net {
             cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
         }
@@ -12278,12 +12336,14 @@ fn delete_pending_reads_as_on_the_host(test: &str, place: DeletePendingPlace) {
             probe = bash_single_quote(&path_for_bash(&probe)),
             dir = bash_single_quote(&objects.to_string_lossy()),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider]);
         if place == DeletePendingPlace::Carveout {
             cmd.arg("--mount-rw").arg(carveout.path());
         }
-        cmd.args(["--", &bash, "-c", &script])
+        cmd.arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -12725,9 +12785,11 @@ fn e2e_windows_sandbox_a_link_already_in_the_workspace_is_followed_in_the_branch
             sub4 = q(r"sub\four.txt"),
             ids = identity_args.join(" "),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -13043,9 +13105,11 @@ fn e2e_windows_sandbox_a_workspace_directory_is_removed_only_when_empty() {
             "P={probe}; {calls}echo RMDIR_PROBE_DONE",
             probe = bash_single_quote(&path_for_bash(&probe)),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -13295,8 +13359,9 @@ fn e2e_windows_sandbox_a_removed_workspace_object_stays_removed() {
     let host_copy = tempfile::tempdir().expect("host copy");
     let host_rd = host_copy.path().join("rd");
     make_tree(&host_rd);
+    let script_file = BashScript::new(&script(&probe, &host_rd));
     let mut cmd = Command::new(&bash);
-    cmd.args(["-c", &script(&probe, &host_rd)]);
+    cmd.arg(script_file.file_arg());
     let host_output = bounded_command::output_bounded(cmd);
     assert!(
         host_output.stdout.contains("REMOVED_PROBE_DONE"),
@@ -13351,9 +13416,11 @@ fn e2e_windows_sandbox_a_removed_workspace_object_stays_removed() {
         let workspace = fresh_git_workspace();
         let rd = workspace.path().join("rd");
         make_tree(&rd);
+        let script_file = BashScript::new(&script(&probe, &rd));
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
-            .args(["--", &bash, "-c", &script(&probe, &rd)])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -13602,8 +13669,9 @@ fn e2e_windows_sandbox_a_name_taken_from_the_workspace_is_a_new_object() {
     let host_copy = tempfile::tempdir().expect("host copy");
     let host_rd = host_copy.path().join("rd");
     make_tree(&host_rd);
+    let script_file = BashScript::new(&script(&probe, &host_rd));
     let mut cmd = Command::new(&bash);
-    cmd.args(["-c", &script(&probe, &host_rd)]);
+    cmd.arg(script_file.file_arg());
     let host_output = bounded_command::output_bounded(cmd);
     assert!(
         host_output.stdout.contains("TAKEN_PROBE_DONE"),
@@ -13669,9 +13737,11 @@ fn e2e_windows_sandbox_a_name_taken_from_the_workspace_is_a_new_object() {
         let workspace = fresh_git_workspace();
         let rd = workspace.path().join("rd");
         make_tree(&rd);
+        let script_file = BashScript::new(&script(&probe, &rd));
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
-            .args(["--", &bash, "-c", &script(&probe, &rd)])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -13947,9 +14017,11 @@ fn e2e_windows_sandbox_a_missing_path_is_told_from_a_missing_name() {
             "P={probe}; {calls}echo MISSING_PROBE_DONE",
             probe = bash_single_quote(&path_for_bash(&probe)),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -14116,13 +14188,15 @@ fn e2e_windows_sandbox_roots_on_two_drives_run_like_one() {
             ro_w = q(&format!(r"{ro}\w.txt")),
             ws_file = q(&format!(r"{ws}\from_sandbox.txt")),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(fixture.carveout.path())
             .arg("--blacklist")
             .arg(fixture.blacklist.path())
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(fixture.workspace.path());
         if provider == "agentharborfs-interpose" {
@@ -14484,11 +14558,13 @@ fn e2e_windows_sandbox_replacing_a_file_behaves_as_on_the_host() {
         }
         script.push_str("echo REPLACE_PROBE_DONE");
 
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(carveout.path())
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -14741,11 +14817,13 @@ fn e2e_windows_sandbox_an_open_reports_what_it_did_as_on_the_host() {
         }
         script.push_str("echo OPEN_PROBE_DONE");
 
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(carveout.path())
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -14933,9 +15011,11 @@ fn e2e_windows_sandbox_a_crt_open_is_the_open_it_makes_on_the_host() {
             bash_single_quote(&path_for_bash(&probe)),
             bash_single_quote(&dir.to_string_lossy()),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -15132,9 +15212,11 @@ fn e2e_windows_sandbox_a_createfile2_open_does_what_its_parameters_ask() {
             bash_single_quote(&path_for_bash(&probe)),
             bash_single_quote(&dir.to_string_lossy()),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -15503,11 +15585,13 @@ fn e2e_windows_sandbox_files_report_and_keep_their_attributes() {
         }
         script.push_str("echo ATTR_PROBE_DONE");
 
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(carveout.path())
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -15710,11 +15794,13 @@ fn e2e_windows_sandbox_an_overlay_cache_open_behaves_as_on_the_host() {
         }
         script.push_str("; echo OPEN_PROBE_DONE");
 
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--overlay")
             .arg(cache.path())
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -16112,11 +16198,13 @@ fn e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does() {
             items =
                 session_items.iter().map(|i| bash_single_quote(i)).collect::<Vec<_>>().join(" "),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(carveout.path())
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -16612,9 +16700,11 @@ fn e2e_windows_sandbox_a_directory_is_listed_when_read_not_when_opened() {
             inner = q(&ws.join("deep").join("inner")),
             root = q(root),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(root);
         if let Some(net) = safety_net {
@@ -17095,11 +17185,13 @@ fn rename_matrix_against_the_host(test: &str, outside: bool) {
             script.push_str(&format!("\"$P\" run {key} {} {} cross; ", q(src), q(dst)));
         }
         script.push_str("echo RENAME_PROBE_DONE");
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(carveout.path())
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -17680,11 +17772,13 @@ fn e2e_windows_sandbox_listings_report_what_an_open_reports() {
             bash_single_quote(&ws_dots.join("made").to_string_lossy()),
             dots_args.iter().map(|a| bash_single_quote(a)).collect::<Vec<_>>().join(" "),
         );
+        let script_file = BashScript::new(&script);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(carveout.path())
-            .args(["--", &bash, "-c", &script])
+            .arg("--")
+            .args(script_file.argv(&bash))
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
         if let Some(net) = safety_net {
@@ -17920,11 +18014,14 @@ fn e2e_windows_sandbox_session_leaves_the_host_workspace_root_untouched() {
                 ready = bash_single_quote(&path_for_bash(&ready)),
                 go = bash_single_quote(&path_for_bash(&go)),
             );
+            // Joined below, before this guard of the script file goes.
+            let script_file = BashScript::new(&script);
             let mut cmd = Command::new(&ah);
             cmd.args(["sandbox", "--fs-snapshots", provider])
                 .arg("--mount-rw")
                 .arg(signals.path())
-                .args(["--", &bash, "-c", &script])
+                .arg("--")
+                .args(script_file.argv(&bash))
                 .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
                 .current_dir(ws);
             if let Some(net) = safety_net {
