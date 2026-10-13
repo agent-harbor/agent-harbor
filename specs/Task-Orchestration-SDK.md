@@ -1,7 +1,7 @@
 ---
 title: Task Orchestration SDK
 status: Draft
-last_updated: 2026-10-09
+last_updated: 2026-10-12
 ---
 
 # Task Orchestration SDK
@@ -486,6 +486,12 @@ Snapshot, fleet, sandbox etc. are inherited from the source session.
 Backs the WebUI's click-to-branch and edit-to-branch features but
 also lets the Manager fork its own execution (e.g. "try two
 implementation strategies in parallel from the same review point").
+
+In a hosted deployment the inherited fleet is the source session's
+executor: the branch runs there, where the snapshot lives, and never on
+the hosted server. The executor protocol cannot yet fork a workspace at a
+snapshot, so a hosted `branchSession` is refused with `501` until it can
+([Hosted-Tenant-Isolation.md §Branches](Hosted-Tenant-Isolation.md#branches-decided-placement-not-yet-implemented)).
 
 #### `subscribeEvents`
 
@@ -1177,6 +1183,18 @@ expressible. The Manager reads it as data, on the node's own state:
 `unmet` names the FEATURE and never the executor. Knowing that no host
 advertises `os.windows` is actionable; knowing which hosts were
 considered is the fleet enumeration the SDK does not grant.
+
+**In a hosted deployment the fleet is the organization's own executors.**
+With the BYO executor gateway enabled, "the fleet the user provisioned for
+this task" is the organization's live executors that serve the task's team.
+A sub-session or graph node is placed on one of them that satisfies the
+task's and the node's `requires`, preferring the executor the task already
+runs on: the workspace the node inherits is a path on that executor. It
+never runs on the hosted server. A fleet with nothing connected refuses
+the same way, with `executor.connected` as the unmet name. A placed node's
+outcome ends the node's session, never its task: the task is final once all
+of its sessions are
+([Hosted-Tenant-Isolation.md §Hosted session placement](Hosted-Tenant-Isolation.md#hosted-session-placement)).
 
 #### Where the user declares the envelope
 

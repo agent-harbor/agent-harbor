@@ -1,7 +1,7 @@
 ---
 title: Long-Horizon Task Execution
 status: Draft
-last_updated: 2026-10-09
+last_updated: 2026-10-12
 ---
 
 # Long-Horizon Task Execution
@@ -52,6 +52,21 @@ The Agent Harbor API provides **general-purpose features** for agentic coding. I
 The Rust layer provides these primitives through the REST API and persists them in SQLite. It does **not** contain loop-specific concepts like iteration counts, execution strategies, or phase tracking.
 
 ### TypeScript Loop Driver (Orchestration)
+
+> **Superseded (2026-10-10).** The in-server loop driver — the
+> `taskExecutor.engine: "agent-harbor"` engine, which runs
+> `packages/loop-driver` inside the REST server process — is superseded.
+> What it did lives in the workflow commands (`ah implement`, `ah plan`,
+> `ah spec`, `ah research`, `ah review`) and the `ah-lib` workflow library
+> (`ah-lib/workflows/`, `ah-lib/loops/`), which drive the same REST and SDK
+> surface from outside the server. It is not ported to executors: a hosted
+> deployment refuses the engine with `400`
+> ([Hosted-Tenant-Isolation.md §Engines](Hosted-Tenant-Isolation.md#engines)),
+> because it would run a tenant's orchestration on the hosted server. Local
+> deployments still accept it — `ah task`'s loop-driver request and
+> `ah plan refine`'s effective engine still select it — and removing it
+> there is a separate decision. The rest of this section describes that engine
+> as built.
 
 The TypeScript layer is **higher-level execution logic** that orchestrates agent sessions using the Agent Harbor platform. It can be modified freely for each task:
 

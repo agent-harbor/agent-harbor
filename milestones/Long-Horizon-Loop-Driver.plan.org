@@ -13,6 +13,14 @@
   :related_specs: [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]], [[file:../specs/ACP.extensions.md][ACP.extensions.md]]
   :END:
 
+  *Superseded (2026-10-10).* The in-server TypeScript loop driver (the
+  =agent-harbor= task executor engine) is superseded by the workflow commands
+  (=ah implement=, =ah plan=, =ah spec=, =ah research=, =ah review=) and the
+  =ah-lib= workflow library; a hosted deployment refuses the engine (see
+  [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md §TypeScript Loop Driver]]
+  and [[file:../specs/Hosted-Tenant-Isolation.md][Hosted-Tenant-Isolation.md §Engines]]).
+  This plan records how it was built; it is not current work.
+
   The Long-Horizon Loop Driver is the orchestration component that executes the
   5-step loop described in Long-Horizon-Task-Execution.md:
 
