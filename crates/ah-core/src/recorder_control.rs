@@ -33,6 +33,11 @@
 //!   manager, and only in memory. It keeps two recorders from displacing each
 //!   other; it is not what keeps agents out.
 //!
+//! The converse — a recorder connecting to a listener a sandboxed agent bound
+//! at the task manager's path — is refused by the recorder
+//! (`ah_ipc::connect_trusted`), and [`authorize_steering`] applies this rule
+//! to the recorder's own follower socket.
+//!
 //! Threat model. Processes running unsandboxed as the same user — an agent
 //! launched with `--no-sandbox`, or one started on the host by a service a
 //! sandbox can still reach (every posture hides the host's session bus,
@@ -161,33 +166,41 @@ pub fn authorize(
     let Some(capability) = RecorderControlCapability::from_bytes(presented) else {
         return Err(Refusal::new("the registration carries no valid capability"));
     };
-    match peer.sandbox_attestation() {
-        SandboxAttestation::Unsandboxed => {}
-        SandboxAttestation::Sandboxed(reason) => {
-            return Err(Refusal::new(format!(
-                "a sandboxed process cannot be a session's recorder: {reason}"
-            )));
-        }
-        #[cfg(windows)]
-        SandboxAttestation::Unknown(reason) => {
-            tracing::debug!(
-                %session_id,
-                %reason,
-                "recorder-control peer not attested: Windows has no attestation"
-            );
-        }
-        #[cfg(not(windows))]
-        SandboxAttestation::Unknown(reason) => {
-            return Err(Refusal::new(format!(
-                "the connecting process could not be attested to run outside every sandbox: \
-                 {reason}"
-            )));
-        }
-    }
+    require_unsandboxed(peer, "be a session's recorder")?;
     Ok(RecorderControlClaim {
         session_id: session_id.to_string(),
         owner_digest: capability.digest_hex(),
     })
+}
+
+/// Decide whether `peer`, connected to a recorder's follower session socket,
+/// may steer the session through it: `InjectInput`, `Signal`, `PtyResize` and
+/// `DeliverQuestionAnswer`. The same rule as [`authorize`]: only a process the
+/// kernel attests runs outside every sandbox. A sandboxed agent's path name
+/// for that socket (`AH_CMDTRACE_SESSION_SOCKET`) proves nothing.
+pub fn authorize_steering(peer: &PeerProcess) -> Result<(), Refusal> {
+    require_unsandboxed(peer, "steer a session")
+}
+
+fn require_unsandboxed(peer: &PeerProcess, what: &str) -> Result<(), Refusal> {
+    match peer.sandbox_attestation() {
+        SandboxAttestation::Unsandboxed => Ok(()),
+        SandboxAttestation::Sandboxed(reason) => Err(Refusal::new(format!(
+            "a sandboxed process cannot {what}: {reason}"
+        ))),
+        #[cfg(windows)]
+        SandboxAttestation::Unknown(reason) => {
+            tracing::debug!(
+                %reason,
+                "peer not attested to {what}: Windows has no attestation"
+            );
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        SandboxAttestation::Unknown(reason) => Err(Refusal::new(format!(
+            "the connecting process could not be attested to run outside every sandbox: {reason}"
+        ))),
+    }
 }
 
 #[cfg(test)]

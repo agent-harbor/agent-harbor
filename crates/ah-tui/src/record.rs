@@ -4706,10 +4706,13 @@ async fn setup_session_socket(
                     }
                     continue;
                 }
-                accepted = listener.accept() => accepted,
+                accepted = listener.accept_with_peer() => accepted,
             };
             match accepted {
-                Ok(stream) => {
+                Ok((stream, peer)) => {
+                    // Anyone who can reach the socket may follow the output;
+                    // only an unsandboxed process may steer the session.
+                    let steering = ah_core::recorder_control::authorize_steering(&peer);
                     let session_socket = session_socket_main.clone();
                     let inject_tx = inject_tx.clone();
                     let signal_tx = signal_tx.clone();
@@ -4794,6 +4797,19 @@ async fn setup_session_socket(
                                 }
                                 message = TaskManagerMessage::read_from(&mut reader) => message,
                             };
+                            if let (
+                                Ok(
+                                    TaskManagerMessage::InjectInput(_)
+                                    | TaskManagerMessage::Signal(_)
+                                    | TaskManagerMessage::PtyResize(_)
+                                    | TaskManagerMessage::DeliverQuestionAnswer(_),
+                                ),
+                                Err(refusal),
+                            ) = (&message, &steering)
+                            {
+                                warn!(%refusal, "Ignoring a session-socket control frame from a sandboxed follower");
+                                continue;
+                            }
                             match message {
                                 Ok(TaskManagerMessage::InjectInput(bytes)) => {
                                     let _ = inject_tx.send(bytes);
@@ -11276,6 +11292,83 @@ mod session_socket_tests {
             .open(&log_path)
             .and_then(|mut log| std::io::Write::write_all(&mut log, b"result=ok\n"))
             .expect("append descriptor-pressure test result");
+    }
+
+    /// W1 host review of 68cdafdf8, item 4: the follower socket obeyed
+    /// `InjectInput` / `Signal` / `DeliverQuestionAnswer` from any process
+    /// that reached it. A sandboxed connector (a new user and PID namespace,
+    /// as every sandbox runs its workload) is ignored; the same frames from
+    /// this — unsandboxed — process still steer the session.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_sandboxed_follower_cannot_steer_the_session() {
+        let dir = tempdir().expect("tmpdir");
+        let socket_path = dir.path().join("session.sock");
+        let (inject_tx, mut inject_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (signal_tx, mut signal_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resize_tx, mut resize_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (answer_tx, mut answer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_session_socket, mut server) =
+            setup_session_socket(&socket_path, inject_tx, signal_tx, resize_tx, answer_tx)
+                .await
+                .expect("session socket");
+
+        let steer = |input: &[u8]| {
+            let mut frames =
+                TaskManagerMessage::InjectInput(input.to_vec()).to_length_prefixed_bytes();
+            frames.extend(TaskManagerMessage::Signal(15).to_length_prefixed_bytes());
+            frames.extend(TaskManagerMessage::PtyResize((100, 40)).to_length_prefixed_bytes());
+            frames.extend(
+                TaskManagerMessage::DeliverQuestionAnswer(input.to_vec())
+                    .to_length_prefixed_bytes(),
+            );
+            frames
+        };
+        let sandboxed =
+            ah_ipc::peer::nested_namespace_peer::spawn(&socket_path, &steer(b"sandboxed"))
+                .expect("fork the sandboxed follower");
+        // Give the sandboxed frames time to arrive first.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // The unsandboxed control.
+        let mut host = ipc_connect(&socket_path).await.expect("connect");
+        host.write_all(&steer(b"host")).await.expect("steer");
+
+        let injected = timeout(Duration::from_secs(10), inject_rx.recv()).await.expect("input");
+        assert_eq!(
+            injected.as_deref(),
+            Some(&b"host"[..]),
+            "only the unsandboxed input arrives"
+        );
+        let answer = timeout(Duration::from_secs(10), answer_rx.recv()).await.expect("answer");
+        assert_eq!(answer.as_deref(), Some(&b"host"[..]));
+        assert_eq!(
+            timeout(Duration::from_secs(10), signal_rx.recv()).await.expect("signal"),
+            Some(15)
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(10), resize_rx.recv()).await.expect("resize"),
+            Some((100, 40))
+        );
+        drop(host);
+        drop(sandboxed);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            inject_rx.try_recv().is_err(),
+            "sandboxed input reached the agent"
+        );
+        assert!(
+            answer_rx.try_recv().is_err(),
+            "sandboxed answer reached the agent"
+        );
+        assert!(
+            signal_rx.try_recv().is_err(),
+            "sandboxed signal reached the agent"
+        );
+        assert!(
+            resize_rx.try_recv().is_err(),
+            "sandboxed resize reached the agent"
+        );
+        server.shutdown().await;
     }
 
     /// A command-only client writes a control frame and closes without reading

@@ -444,6 +444,28 @@ before any other frame:
   capability reconnecting replaces it. A refused recorder retries with backoff.
 - **A raw session-id opener is an event producer**, never a recorder.
 
+The rule runs the other way too. A sandboxed agent can bind a socket wherever
+its sandbox lets it write, so a client that sends a listener secrets or output,
+or acts on its answers, first asks the kernel who is listening: for a connected
+socket `SO_PEERCRED` and `SO_PEERPIDFD` name the process that called
+`listen(2)`. The recorder's control connection, the structured-prompt
+subscription, the CLI's daemon control connection and `ah session
+attach`/`view` connect only to a listener that runs as their user and in no
+sandbox nested below them (on Linux: the same test as above when the
+listener's pid is visible; a listener whose pid is not visible runs in an
+enclosing PID namespace, which is how a sandboxed client sees the daemon that
+runs its sandbox). Anything else gets a closed connection and nothing more. On
+top of that, the directory of every Agent Harbor socket an agent is handed is
+read-only inside its sandbox, in every posture, so it cannot bind a listener in
+the socket's place
+([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+§5.4.1).
+
+A recorder's follower socket (the session socket, `AH_CMDTRACE_SESSION_SOCKET`)
+applies the first rule to steering: `InjectInput`, `Signal`, `PtyResize` and
+`DeliverQuestionAnswer` are obeyed only from a connection the kernel attests
+unsandboxed; a sandboxed connection may follow the output and nothing more.
+
 Terminal frames (`PtyData`, `PtyResize`, `PtyExit`) reach a session's followers
 only from its authorised control connection, never from an event producer's
 connection. After a daemon restart the recorder reconnects, announces with

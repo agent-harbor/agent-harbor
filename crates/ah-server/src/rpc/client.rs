@@ -750,7 +750,7 @@ pub async fn open_session_socket_tunnel_via_daemon(
     session_id: &str,
     execution_id: &str,
 ) -> std::result::Result<BoxedIpcStream, String> {
-    let mut stream = ah_ipc::connect(control_sock_path).await.map_err(|e| {
+    let mut stream = ah_ipc::connect_trusted(control_sock_path).await.map_err(|e| {
         format!(
             "connect daemon control socket {}: {e}",
             control_sock_path.display()

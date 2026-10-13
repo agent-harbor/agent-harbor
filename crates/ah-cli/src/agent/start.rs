@@ -10779,7 +10779,7 @@ impl AgentStartArgs {
             // visible while there is not yet a consumer capable of dispatching a
             // frame through `session.send_prompt`.
             let prompt_socket = async {
-                let mut prompt_socket = ipc_connect(socket_path)
+                let mut prompt_socket = ah_core::task_manager_ipc::connect_trusted(socket_path)
                     .await
                     .context("connect structured-prompt subscriber socket")?;
                 write_prompt_subscriber_registration(&mut prompt_socket, &session_id)

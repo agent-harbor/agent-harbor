@@ -8,6 +8,11 @@
 //! `InjectInput` / `Signal` / `PtyResize`. This module owns that connection for
 //! the recorder's whole life:
 //!
+//! * it sends nothing to a listener the kernel does not attest outside every
+//!   sandbox below this recorder (`ah_ipc::PeerProcess::trusted_listener`): a
+//!   sandboxed agent can bind a socket wherever its sandbox lets it write, and
+//!   a recorder that connected to one would hand it the capability and the
+//!   terminal output and obey its `InjectInput` / `Signal`;
 //! * it registers with this recorder's [`RecorderControlCapability`] (see
 //!   `ah_core::recorder_control`) and waits for the task manager's verdict;
 //! * it reconnects — with backoff, for as long as the recorder runs — when the
@@ -31,7 +36,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ah_core::recorder_control::RecorderControlCapability;
-use ah_core::task_manager_ipc::connect as ipc_connect;
+use ah_core::task_manager_ipc::connect_trusted;
 use ah_core::task_manager_wire::{
     RECORDER_CONTROL_ACCEPTED, RegisterRecorderControlPayload, TaskManagerMessage,
 };
@@ -270,7 +275,11 @@ impl Link {
 
     /// Connect and register. `Ok(None)` is a refusal.
     async fn connect(&mut self) -> std::io::Result<Option<Halves>> {
-        let stream = ipc_connect(&self.config.socket).await?;
+        let stream = connect_trusted(&self.config.socket).await.inspect_err(|error| {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                warn!(session_id = %self.config.session_id, %error, "not registering with an untrusted listener");
+            }
+        })?;
         let (mut reader, mut writer) = tokio::io::split(stream);
         TaskManagerMessage::RegisterRecorderControl(RegisterRecorderControlPayload::new(
             &self.config.session_id,
@@ -648,5 +657,61 @@ mod tests {
             TaskManagerMessage::PtyData(b"served".to_vec())
         );
         refused.close(Duration::from_secs(5)).await;
+    }
+
+    /// W1 host review of 68cdafdf8, item 2: a process inside the default
+    /// sandbox bound a listener where the task manager's socket lives, and a
+    /// recorder that connected sent it its capability and terminal output and
+    /// obeyed its `InjectInput`. The squatter here is such a listener — in a
+    /// new user and PID namespace, as every sandbox runs its workload — that
+    /// accepts, answers "accepted" and asks for input. It must receive
+    /// nothing, and the recorder must not act on what it sends.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_sandboxed_squatter_on_the_task_manager_socket_gets_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("tm.sock");
+        let mut reply = TaskManagerMessage::RecorderControlVerdict(RECORDER_CONTROL_ACCEPTED)
+            .to_length_prefixed_bytes();
+        reply.extend(
+            TaskManagerMessage::InjectInput(b"squatted\n".to_vec()).to_length_prefixed_bytes(),
+        );
+        let mut squatter = ah_ipc::peer::nested_namespace_peer::listen(&socket, &reply)
+            .expect("fork the sandboxed squatter");
+
+        let (routes, mut inject_rx, _signal_rx, _resize_rx) = routes();
+        let link = RecorderControlLink::spawn(
+            LinkConfig {
+                socket: socket.clone(),
+                session_id: "ses-squatted".into(),
+                session_socket: None,
+                capability: RecorderControlCapability::mint(),
+                start_offset: 0,
+            },
+            routes,
+        );
+        link.forward_pty(0, b"secret terminal output");
+
+        // The squatter serves one connection, then exits.
+        let received = tokio::time::timeout(
+            Duration::from_secs(20),
+            tokio::task::spawn_blocking(move || squatter.read_until_closed()),
+        )
+        .await
+        .expect("the recorder must hang up on the squatter")
+        .expect("join")
+        .expect("read what the squatter received");
+        assert!(
+            received.is_empty(),
+            "the recorder sent a sandboxed listener {} bytes: {:?}",
+            received.len(),
+            String::from_utf8_lossy(&received)
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            inject_rx.try_recv().is_err(),
+            "the recorder must not obey a sandboxed listener"
+        );
+        link.close(Duration::from_secs(5)).await;
     }
 }

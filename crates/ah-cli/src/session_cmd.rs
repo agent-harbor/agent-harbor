@@ -2620,9 +2620,9 @@ pub async fn resolve_session_view_stream_within(
     let socket_error = match socket_path {
         Ok(socket_path) => {
             let stream =
-                ah_core::task_manager_ipc::connect(&socket_path).await.with_context(|| {
-                    format!("connecting to session socket {}", socket_path.display())
-                })?;
+                ah_core::task_manager_ipc::connect_trusted(&socket_path).await.with_context(
+                    || format!("connecting to session socket {}", socket_path.display()),
+                )?;
             return Ok((stream, crate::show_execution::PredictionTransport::Local));
         }
         Err(error) => error,

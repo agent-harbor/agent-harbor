@@ -30,6 +30,13 @@
 //! * **macOS.** The peer is unsandboxed when it runs as this user and the
 //!   kernel reports no Seatbelt profile for it (`sandbox_check`).
 //! * **Windows** and unknown peers: [`SandboxAttestation::Unknown`].
+//!
+//! The same account answers the converse question for a client:
+//! [`PeerProcess::trusted_listener`] — may this process trust the *listener*
+//! it connected to? A sandboxed process can bind a socket wherever its
+//! sandbox lets it write, including a path an unsandboxed client is about to
+//! connect to. For a connected client socket the kernel reports the process
+//! that called `listen(2)`.
 
 /// The kernel's account of a connected peer. See the module documentation.
 pub struct PeerProcess {
@@ -107,6 +114,55 @@ impl PeerProcess {
             Inner::Unknown => None,
             #[cfg(unix)]
             Inner::Unix { pid, .. } => *pid,
+        }
+    }
+
+    /// Whether this process may trust the peer as the listener it connected
+    /// to: `Err` (with the reason) when the listener runs as another user or
+    /// inside a sandbox nested below this process.
+    ///
+    /// On Linux a listener whose pid this PID namespace cannot see runs in an
+    /// enclosing PID namespace (every process in a nested one is visible from
+    /// here), so it is not inside a sandbox below this process: that is the
+    /// case of a sandboxed client reaching the daemon that runs its sandbox.
+    /// A visible listener must pass [`Self::sandbox_attestation`]. macOS
+    /// requires an unsandboxed listener. Windows cannot tell (see
+    /// `issues/2026-10-13-windows-cannot-attest-a-recorder-control-peer.org`)
+    /// and accepts; elsewhere a listener the kernel did not describe is
+    /// refused.
+    pub fn trusted_listener(&self) -> Result<(), String> {
+        match &self.inner {
+            #[cfg(windows)]
+            Inner::Unknown => Ok(()),
+            #[cfg(not(windows))]
+            Inner::Unknown => Err("the connection carries no kernel peer credentials".to_string()),
+            #[cfg(target_os = "linux")]
+            Inner::Unix { uid, pid, pidfd } => {
+                // SAFETY: geteuid cannot fail.
+                let own_uid = unsafe { libc::geteuid() };
+                if *uid != own_uid {
+                    return Err(format!(
+                        "the listener runs as uid {uid}, not as this process's uid {own_uid}"
+                    ));
+                }
+                if pid.is_none_or(|pid| pid <= 0) {
+                    return Ok(());
+                }
+                match linux::attest(*uid, *pid, pidfd.as_ref()) {
+                    SandboxAttestation::Unsandboxed => Ok(()),
+                    SandboxAttestation::Sandboxed(reason) | SandboxAttestation::Unknown(reason) => {
+                        Err(reason)
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            #[cfg(unix)]
+            Inner::Unix { .. } => match self.sandbox_attestation() {
+                SandboxAttestation::Unsandboxed => Ok(()),
+                SandboxAttestation::Sandboxed(reason) | SandboxAttestation::Unknown(reason) => {
+                    Err(reason)
+                }
+            },
         }
     }
 
@@ -364,6 +420,46 @@ pub mod nested_namespace_peer {
     /// `opener`, and copies everything it then reads into a pipe this process
     /// reads with [`NestedNamespacePeer::read_until_closed`].
     pub fn spawn(socket: &Path, opener: &[u8]) -> io::Result<NestedNamespacePeer> {
+        fork_nested(socket, opener, Role::Connect)
+    }
+
+    /// Exit codes of the peer when a step fails: 10 `unshare`, 11 `fork`,
+    /// 12 `socket`, 15 `bind`, 16 `listen`, 17 `accept`.
+    ///
+    /// Like [`spawn`], but the grandchild *listens* at `socket` (which must
+    /// not exist), accepts one connection, writes `reply` to it and copies
+    /// everything the connecting process sends into the pipe
+    /// [`NestedNamespacePeer::read_until_closed`] reads: a sandboxed process
+    /// squatting the path a client is about to connect to. Returns once the
+    /// socket is bound.
+    pub fn listen(socket: &Path, reply: &[u8]) -> io::Result<NestedNamespacePeer> {
+        let mut peer = fork_nested(socket, reply, Role::Listen)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !socket.exists() {
+            if std::time::Instant::now() > deadline {
+                let status = std::mem::replace(&mut peer.pid, 0);
+                // SAFETY: our own child.
+                unsafe {
+                    libc::kill(status, libc::SIGKILL);
+                    libc::waitpid(status, std::ptr::null_mut(), 0);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the nested listener never bound its socket",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(peer)
+    }
+
+    #[derive(Clone, Copy)]
+    enum Role {
+        Connect,
+        Listen,
+    }
+
+    fn fork_nested(socket: &Path, payload: &[u8], role: Role) -> io::Result<NestedNamespacePeer> {
         let path = CString::new(socket.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in socket path"))?;
         // SAFETY: zeroed sockaddr_un is a valid value.
@@ -379,7 +475,7 @@ pub mod nested_namespace_peer {
         for (slot, byte) in addr.sun_path.iter_mut().zip(bytes) {
             *slot = *byte as libc::c_char;
         }
-        let opener = opener.to_vec();
+        let opener = payload.to_vec();
 
         let mut pipe: [RawFd; 2] = [-1, -1];
         // SAFETY: `pipe` has room for two fds.
@@ -402,7 +498,7 @@ pub mod nested_namespace_peer {
         }
         if pid == 0 {
             // SAFETY: see above.
-            unsafe { child(&addr, &opener, read_end, write_end) }
+            unsafe { child(&addr, &opener, role, read_end, write_end) }
         }
         // SAFETY: the parent keeps only the read end.
         unsafe { libc::close(write_end) };
@@ -416,6 +512,7 @@ pub mod nested_namespace_peer {
     unsafe fn child(
         addr: &libc::sockaddr_un,
         opener: &[u8],
+        role: Role,
         read_end: RawFd,
         write_end: RawFd,
     ) -> ! {
@@ -441,26 +538,50 @@ pub mod nested_namespace_peer {
             }
             // The new PID namespace's init.
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            let mut fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
             if fd < 0 {
                 libc::_exit(12);
             }
-            if libc::connect(
-                fd,
-                (addr as *const libc::sockaddr_un).cast(),
-                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
-            ) != 0
-            {
-                libc::_exit(13);
+            let addr_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+            match role {
+                Role::Connect => {
+                    if libc::connect(fd, (addr as *const libc::sockaddr_un).cast(), addr_len) != 0 {
+                        libc::_exit(13);
+                    }
+                }
+                Role::Listen => {
+                    if libc::bind(fd, (addr as *const libc::sockaddr_un).cast(), addr_len) != 0 {
+                        libc::_exit(15);
+                    }
+                    if libc::listen(fd, 1) != 0 {
+                        libc::_exit(16);
+                    }
+                    let connection = libc::accept4(
+                        fd,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        libc::SOCK_CLOEXEC,
+                    );
+                    if connection < 0 {
+                        libc::_exit(17);
+                    }
+                    libc::close(fd);
+                    fd = connection;
+                }
             }
             let mut written = 0;
             while written < opener.len() {
-                let n = libc::write(
+                let n = libc::send(
                     fd,
                     opener[written..].as_ptr().cast(),
                     opener.len() - written,
+                    libc::MSG_NOSIGNAL,
                 );
                 if n <= 0 {
+                    if matches!(role, Role::Listen) {
+                        // The client hung up; what it sent is still to read.
+                        break;
+                    }
                     libc::_exit(14);
                 }
                 written += n as usize;
@@ -516,5 +637,43 @@ mod tests {
             PeerProcess::unknown().sandbox_attestation(),
             SandboxAttestation::Unknown(_)
         ));
+    }
+
+    /// A client trusts a listener of its own namespace, and not one a
+    /// sandboxed process bound at the path it connects to.
+    #[tokio::test]
+    async fn a_listener_in_a_nested_pid_namespace_is_not_trusted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let path = dir.path().join("ours.sock");
+        let _listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let client = tokio::net::UnixStream::connect(&path).await.expect("connect");
+        assert_eq!(
+            PeerProcess::of_unix_stream(&client).trusted_listener(),
+            Ok(())
+        );
+        assert!(crate::connect_trusted(&path).await.is_ok());
+
+        let path = dir.path().join("squatted.sock");
+        let mut squatter =
+            nested_namespace_peer::listen(&path, b"reply").expect("fork the nested listener");
+        let error = match crate::connect_trusted(&path).await {
+            Ok(_) => panic!("a listener in a nested PID namespace must not be trusted"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("nested PID namespace"),
+            "{error}"
+        );
+        let received = tokio::task::spawn_blocking(move || squatter.read_until_closed())
+            .await
+            .expect("join")
+            .expect("read the squatter's capture");
+        assert!(received.is_empty(), "nothing reaches the squatter");
     }
 }

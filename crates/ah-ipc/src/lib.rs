@@ -109,6 +109,29 @@ pub async fn connect(path: &Path) -> io::Result<BoxedIpcStream> {
     }
 }
 
+/// [`connect`], refusing a listener this process must not trust (see
+/// [`PeerProcess::trusted_listener`]) before anything is written to it: a
+/// sandboxed process that bound the path first gets a closed connection and
+/// nothing else. For clients that send the listener secrets or output, or act
+/// on what it answers.
+pub async fn connect_trusted(path: &Path) -> io::Result<BoxedIpcStream> {
+    #[cfg(unix)]
+    {
+        let stream = UnixStream::connect(path).await?;
+        if let Err(reason) = PeerProcess::of_unix_stream(&stream).trusted_listener() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing the listener at {}: {reason}", path.display()),
+            ));
+        }
+        Ok(Box::new(stream))
+    }
+    #[cfg(windows)]
+    {
+        connect(path).await
+    }
+}
+
 #[cfg(windows)]
 pub fn to_pipe_name(path: &Path) -> String {
     let raw = path.to_string_lossy().to_string();
