@@ -23,27 +23,50 @@ harness's own baseline comparison rejects the second. Examples of the new
 failures: `unlink/00.t` subtests 14-16, 18-20, 36-45, 59-66, 84-87, 90-93;
 `chown/00.t` across most of its range.
 
-## Cause
+## Cause — NOT yet established
 
-The ephemeral guests are **unprivileged, id-mapped containers**
-(`volatile.idmap.current` maps nsid 0 to host uid 1000000). Inside them,
-container-root is not host-root, and `/dev/fuse` itself shows as
-`65534:65534`. pjdfstest's `chown` and `unlink` files assert POSIX ownership
-and sticky-bit behaviour that depends on real uid/gid semantics, so they
-legitimately behave differently there. These are **environment divergence, not
-regressions**, and the baseline — recorded on a privileged host — cannot
-adjudicate them.
+**The earlier claim in this document was unsupported and is withdrawn.** It said
+the ephemeral guests are unprivileged id-mapped containers, so "ownership
+behaves differently" and the `chown`/`unlink` failures follow. Probing both
+container kinds directly does not support that:
 
-That leaves the suite with two requirements that no available runner class
-satisfies together:
+| probe (as root inside)     | unprivileged GARM guest | privileged container |
+| -------------------------- | ----------------------- | -------------------- |
+| `chown 12345:12345`        | works                   | works                |
+| `chown 1000001:1000001`    | works                   | works                |
+| `mknod` a character device | works                   | works                |
+| `CapEff`                   | `000001ffffffffff`      | `000001fcfdfcffff`   |
 
-| requirement              | bare-metal runners            | ephemeral Incus guests          |
-| ------------------------ | ----------------------------- | ------------------------------- |
-| mount FUSE               | **no** (ProtectSystem=strict) | yes                             |
-| real POSIX uid semantics | yes                           | **no** (unprivileged, idmapped) |
+The unprivileged guest's root is _not_ obviously weaker here — it chowns to
+arbitrary uids, and its effective capability set is actually **fuller** than the
+privileged container's, because Incus drops a few capabilities (e.g.
+`CAP_SYS_MODULE`, `CAP_SYS_TIME`) from privileged instances. So id-mapping is
+not a demonstrated explanation, and making the guests privileged cannot be
+assumed to fix these two files.
 
-The FUSE half is documented in
-`issues/2026-10-12-fuse-mounts-are-impossible-inside-the-systemd-runners-sandbox.md`.
+What is known: the same suite, same 237 files / 8784 tests, produces
+baseline-matching results on the bare-metal host and extra failures in
+`chown/00.t` and `unlink/00.t` on an ephemeral guest. The differing variable has
+**not** been isolated. Untested candidates, roughly in order of suspicion:
+
+- The FUSE server runs as the unprivileged `runner` while the tests run as root
+  through `sudo`, so every ownership change has to be performed by an
+  unprivileged server against its HostFs backstore. (The local run has the same
+  shape, which argues against it — but the backstores differ.)
+- The backstore's own filesystem differs: the container's ZFS rootfs or its
+  tmpfs `/tmp`, versus whatever `/tmp` is on the bare-metal host.
+- `security.syscalls.intercept.mknod` / `.setxattr`, which the GARM guests set
+  and a bare-metal host does not, changing what the backstore sees.
+- A different host kernel: CI run 38239196741 was served by a guest on a
+  different machine than the one the local comparison ran on.
+
+Diagnosing this is now cheap: the capture and upload steps run with
+`if: always()`, so a dispatch run keeps `logs/pjdfstest-full-*/` including the
+per-file output and `summary.json`. Running just `chown/00.t` and `unlink/00.t`
+via `PJDFSTEST_SUDO_TESTS` on both runner classes would isolate it.
+
+**Until that is done, no infrastructure change should be made on the strength of
+this document.**
 
 ## Also fixed while establishing this
 
@@ -68,45 +91,63 @@ cleaner place:
 red on every pull request while this is unresolved. `fuse-harness` is
 unaffected and passes on the ephemeral runners.
 
-## Recommended resolution
+## Recommended next step: diagnose before changing anything
 
-**Add `CAP_DAC_READ_SEARCH` to the bare-metal runners' bounding set, and move
-pjdfstest back there.** One token of host configuration:
+The honest state is that `chown/00.t` and `unlink/00.t` diverge between the two
+runner classes and **the reason is unknown**. Run those two files alone on each
+class (`PJDFSTEST_SUDO_TESTS`, dispatch-only workflow, logs now captured on
+failure) and compare. Everything below is contingent on what that shows.
+
+### If it turns out the bare-metal class is the right home
+
+The one thing stopping those runners from mounting FUSE is a stripped
+capability, and the fix is a single token of host configuration:
 
 ```diff
 -CapabilityBoundingSet=CAP_SYS_ADMIN
 +CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
 ```
 
-Those runners already have the real uid semantics this suite needs; the only
-thing they lacked was the ability to mount FUSE, and that turned out to be a
-capability the sandbox stripped rather than anything about filesystem
-protection. Every other hardening property stays, `ProtectSystem=strict`
-included. Measured in
+That is isolated and measured — see
 [2026-10-12-fuse-mounts-are-impossible-inside-the-systemd-runners-sandbox](2026-10-12-fuse-mounts-are-impossible-inside-the-systemd-runners-sandbox.md).
+Those runners also hold the baseline's own provenance, since it was recorded on
+a privileged host.
 
-### The durable answer, if the systemd runners are decommissioned
+### On making the ephemeral guests privileged
 
-Run pjdfstest in a **KVM guest on the ephemeral runners**. A real kernel gives
-real uid semantics, and FUSE works inside it. This was the original design:
-`git log` shows this workflow was written for
-`runs-on: [self-hosted, nixos, x86-64-v3, microvm]` and only moved to
-`bare-metal` because no runner served the `microvm` label — not because a VM
-was the wrong shape. The ephemeral guests can host one today: `/dev/kvm` is
-present as `crw-rw-rw-` (the GARM instance config passes it explicitly with
-`mode: "0666"`), the `runner` user can open it, `qemu-system-x86_64` is already
-in the image, and the host CPU exposes `vmx`. The repo also already ships VM
-tooling (`vm-harness`, `nix/vm-recipes/`, `.ah/vm-recipe-linux.toml`).
+Worth recording because it was measured, and because the obvious objection to it
+does not apply here: these CI workloads are our own code, so the point of the
+ephemeral runners is resource containment, not defence against the payload.
+Privileged instances keep that containment intact — verified on a privileged
+instance of the same image with `limits.memory=4096MiB`:
 
-Costs more to build than one token, so it is the second step, not the first.
+| property                        | result                                  |
+| ------------------------------- | --------------------------------------- |
+| `memory.max`                    | 4 GiB, as configured                    |
+| allocating 8 GiB against it     | killed, exit 137 — contained            |
+| `nproc` / `cpu.max`             | limited to the configured 4             |
+| root filesystem                 | own ZFS dataset, dies with the instance |
+| FUSE mount as the `runner` user | mounts                                  |
+| `uid_map`                       | `0 0 4294967295` (identity)             |
+
+So it is a cheap option with no containment cost. **But it should not be done
+for pjdfstest's sake**, because the probes above give no reason to think it
+would change those two files — and FUSE already works on the _unprivileged_
+guests, which is where `fuse-harness` passes today. There is currently no
+established problem that privileged instances solve.
 
 ### Rejected
 
-- **Privileged ephemeral guests** (`security.privileged=true`). It would work,
-  but it gives untrusted CI workloads effective host root, and it is no longer
-  necessary now that the bare-metal fix is a single capability.
-- **A second baseline for the unprivileged environment.** Cheapest, and the
-  worst of the three: it would bake the unprivileged container's ownership
-  behaviour into an expectation, so a genuine permission bug in our FUSE
-  implementation could land green on that leg. Catching exactly that is why
-  pjdfstest exists.
+- **A second baseline for the unprivileged environment.** Cheapest, and still
+  the worst option: it would bake whatever the container does into an
+  expectation, so a genuine permission bug in our FUSE implementation could land
+  green on that leg. Catching exactly that is why pjdfstest exists. This holds
+  regardless of what the diagnosis above finds.
+
+### Noted, no longer a blocker
+
+An earlier draft rejected privileged ephemeral instances on the grounds that
+they hand untrusted CI workloads host root. That reasoning does not apply: the
+code under test is our own, and the ephemeral runners exist to contain disk and
+memory, which privileged instances still do (measured above). The option is
+rejected now only for lack of a problem it solves.

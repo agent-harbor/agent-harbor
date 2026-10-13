@@ -150,18 +150,21 @@ jobs:
 
   # MANUAL ONLY (`workflow_dispatch`), unlike `fuse-harness` above.
   #
-  # pjdfstest has no runner class it can pass on today. It needs FUSE *and*
-  # real POSIX ownership semantics, and the two available classes each supply
-  # only one: the bare-metal runners have real uids but cannot mount FUSE (their
-  # bounding set strips the DAC bypass fusermount3 needs), while the ephemeral
-  # guests mount FUSE but are unprivileged and id-mapped, so ownership behaves
-  # differently.
+  # pjdfstest does not pass on either runner class today, for two different
+  # reasons, and only the first is understood.
   #
-  # Measured on an ephemeral runner: the suite ran all 237 files / 8784 tests,
-  # but `chown/00.t` and `unlink/00.t` failed hundreds of subtests that pass on
-  # bare metal and are absent from specs/AgentHarborFS/pjdfstest.baseline.json
-  # — which was recorded on a privileged host. Those are environment
-  # divergence, not regressions, and the baseline cannot adjudicate them.
+  # The bare-metal runners cannot mount FUSE at all: their sandbox sets
+  # `CapabilityBoundingSet=CAP_SYS_ADMIN`, which strips the DAC bypass the
+  # setuid fusermount3 needs. Isolated and measured; one token of host config
+  # (`CAP_DAC_READ_SEARCH`) fixes it.
+  #
+  # On an ephemeral runner the suite runs — all 237 files / 8784 tests — but
+  # `chown/00.t` and `unlink/00.t` fail subtests that pass on bare metal and are
+  # absent from specs/AgentHarborFS/pjdfstest.baseline.json. **Why is not
+  # established.** An earlier version of this comment blamed the guests being
+  # unprivileged and id-mapped; probing both container kinds does not support
+  # that (the unprivileged guest chowns to arbitrary uids and holds a fuller
+  # capability set than a privileged one), so that explanation is withdrawn.
   #
   # So it stays dispatch-only rather than reporting red on every pull request.
   # See issues/2026-10-12-pjdfstest-has-no-runner-class-it-can-pass-on.md.
