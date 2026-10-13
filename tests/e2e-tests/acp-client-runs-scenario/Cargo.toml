@@ -41,7 +41,13 @@ ah-proc-contain = { workspace = true }
 # are nightly-only behind `windows_by_handle`. See `windows_file_identity` in
 # `src/native_tui_harness.rs`.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.60", features = ["Win32_Storage_FileSystem"] }
+# `Win32_System_Threading`: the agent-fork test's process liveness check
+# (`process_is_gone`, the Windows analogue of `kill(pid, 0)`).
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Threading",
+] }
 
 [[test]]
 name = "assertions"
