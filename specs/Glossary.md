@@ -400,6 +400,12 @@ agentic` sits inside.
 - **Code**: `[sandbox-profiles.<name>]` (`ah_config_types::sandbox_profiles`); deprecated `[[sandbox-profile]]` / `ah_config_types::server::SandboxProfile`; `SandboxProfileId` is a profile name.
 - **Notes**: _Do not confuse with_ an execution profile, which references a sandbox profile. See [Sandbox Profile Catalog](Sandboxing/Sandbox-Profile-Catalog.md).
 
+**Execution Profile**
+
+- **Definition**: A named description of how one run executes — workspace, projects and repositories, sandbox profile, agent and model, capabilities, credential references, network, executor requirements, budget, runtime limit and delivery — shared by every launch path. Grants are intersected across layers; a published revision is immutable and bindings pin it.
+- **Code**: `[execution-profiles.<name>]` (`ah_config_types::execution_profiles`); `ah-execution-profiles` (resolution, normalization, narrowing, revisions, preview).
+- **Notes**: _Do not confuse with_ a sandbox profile, which it references, or with `ah_domain_types::session_supervision::TargetExecutionProfile`. See [Execution-Profiles.md](Execution-Profiles.md).
+
 **Sandbox Spec**
 
 - **Definition**: The resolved, validated description one execution runs under, produced from flags, configuration and a profile. The only sandbox input backends and the execution core accept.

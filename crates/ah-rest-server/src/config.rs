@@ -868,6 +868,15 @@ pub struct ExecutionConfig {
     /// under the real multi-tenant auth + grantee-resolver path. `None` (the
     /// default) leaves tenant requests untouched.
     pub acp_stdio_launch_command_override: Option<AcpLaunchCommand>,
+
+    /// The project materializer preparer directory (`cache/`, `state/`) whose
+    /// recorded resolution snapshots execution profile previews plan from
+    /// (`specs/Execution-Profiles.md` § "API and WebUI"). `None`: a
+    /// single-tenant server uses this user's directory
+    /// (`ah_core::project_materializer_dir`), which `ah workspace materialize`
+    /// records into; a multi-tenant server has none, and previews report the
+    /// closure as unavailable.
+    pub project_materializer_dir: Option<PathBuf>,
 }
 
 impl Default for ExecutionConfig {
@@ -884,6 +893,7 @@ impl Default for ExecutionConfig {
             agent_env_overrides: Vec::new(),
             expected_events_socket_path: None,
             acp_stdio_launch_command_override: None,
+            project_materializer_dir: None,
         }
     }
 }

@@ -113,6 +113,18 @@ pub struct SchemaRoot {
     pub sandbox_profiles: Option<
         std::collections::BTreeMap<String, ah_config_types::sandbox_profiles::SandboxProfileBody>,
     >,
+    /// Named execution profiles (`[execution-profiles.<name>]`): how one run
+    /// executes, shared by every launch path. Merged field by field across
+    /// layers by `ah-execution-profiles` (grants intersected, never unioned).
+    /// There is no `concurrency` key: overlap belongs to the caller. See
+    /// `specs/Execution-Profiles.md`.
+    #[serde(default, rename = "execution-profiles")]
+    pub execution_profiles: Option<
+        std::collections::BTreeMap<
+            String,
+            ah_config_types::execution_profiles::ExecutionProfileBody,
+        >,
+    >,
     /// Deprecated: the legacy `[[sandbox-profile]]` list (`name`, `type`), read
     /// by the catalog as `[sandbox-profiles.<name>] kind = <type>` with a
     /// deprecation warning naming the file.

@@ -298,6 +298,16 @@ commit, `depends_on`, credential reference and reasons — `project`, `selected`
 capabilities. `materialize` returns each repository's path and commit, the
 dependency links, and `git-head` evidence (`HEAD` and its tree) per repository.
 
+✓ The preparer records every snapshot it resolves under its state directory
+(`snapshots/`, indexed by materializer and source repository and revision, and
+by materializer and the commit the source resolved to). A pure
+[execution profile preview](Execution-Profiles.md#pure-preview) plans from the
+latest recorded snapshot instead of calling `resolve`, which fetches: locally by
+the checkout and `HEAD` (what `ah workspace materialize` resolves), on a server
+by the enrolled commit. A recorded snapshot is verified against its content
+address when it is read. Recording is the preparer's own write, so the
+conformance suite's "`resolve` writes only to the cache" check excludes it.
+
 **Isolation of each operation.** `describe` and `plan` run in the Linux session
 sandbox (`sandbox_core::SessionSandbox`): an isolated network in which only
 `localhost` resolves, a read-only host view, and an empty scratch directory as the

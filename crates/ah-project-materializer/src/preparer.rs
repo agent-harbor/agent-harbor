@@ -30,6 +30,7 @@ use crate::protocol::{
     PROTOCOL_VERSION, Plan, PlanParams, ResolutionSnapshot, ResolveParams, ResolveResult,
     SourceSpec, current_platform,
 };
+use crate::snapshots::SnapshotStore;
 use crate::validate::{DestinationState, PlanAuthorization, check_destination, validate_plan};
 use crate::verify::{compare_result, inspect_layout};
 use std::collections::BTreeSet;
@@ -44,6 +45,39 @@ pub struct PreparerDirs {
     pub state_dir: PathBuf,
 }
 
+/// A side effect the preparer performs, reported to an [`EffectObserver`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreparerEffect {
+    /// `resolve` ran: it fetches from repository remotes into the cache.
+    Resolve,
+    /// `materialize` ran: it clones repositories into a staging directory.
+    Materialize,
+}
+
+/// Receives the preparer's side effects, so a server can count them
+/// (`specs/Execution-Profiles.md` § "API and WebUI": a pure preview must
+/// fetch and clone nothing). The pure operations, `describe` and `plan`, are
+/// not reported.
+#[derive(Clone)]
+pub struct EffectObserver(std::sync::Arc<dyn Fn(PreparerEffect) + Send + Sync>);
+
+impl EffectObserver {
+    /// An observer calling `observe` for every effect.
+    pub fn new(observe: impl Fn(PreparerEffect) + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(observe))
+    }
+
+    fn report(&self, effect: PreparerEffect) {
+        (self.0)(effect);
+    }
+}
+
+impl std::fmt::Debug for EffectObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EffectObserver")
+    }
+}
+
 /// Preparer policy.
 #[derive(Clone, Debug)]
 pub struct PreparerOptions {
@@ -54,6 +88,8 @@ pub struct PreparerOptions {
     pub fall_back_to_unconfined: bool,
     /// Capabilities this preparer grants.
     pub granted_capabilities: BTreeSet<String>,
+    /// Receives every side effect (`resolve`, `materialize`).
+    pub observer: Option<EffectObserver>,
 }
 
 impl Default for PreparerOptions {
@@ -62,6 +98,7 @@ impl Default for PreparerOptions {
             isolation: crate::client::default_isolation(),
             fall_back_to_unconfined: false,
             granted_capabilities: capability::default_granted(),
+            observer: None,
         }
     }
 }
@@ -150,6 +187,17 @@ impl ProjectMaterializerPreparer {
     /// The client.
     pub fn client(&self) -> &ProjectMaterializerClient {
         &self.client
+    }
+
+    fn report(&self, effect: PreparerEffect) {
+        if let Some(observer) = &self.options.observer {
+            observer.report(effect);
+        }
+    }
+
+    /// The directories this preparer owns.
+    pub fn dirs(&self) -> &PreparerDirs {
+        &self.dirs
     }
 
     /// The materializer's cache directory.
@@ -249,6 +297,7 @@ impl ProjectMaterializerPreparer {
             source: source.clone(),
             cache_dir: cache.display().to_string(),
         };
+        self.report(PreparerEffect::Resolve);
         let invoked: Invoked<ResolveResult> = self
             .client
             .invoke(
@@ -260,6 +309,14 @@ impl ProjectMaterializerPreparer {
             .await?;
         let snapshot = invoked.result.snapshot;
         check_snapshot(&snapshot)?;
+        // Recorded for pure previews, which plan from the latest resolved
+        // snapshot instead of fetching. Recording is a cache of a result that
+        // already succeeded, so a failure to record is reported, not fatal.
+        if let Err(error) =
+            SnapshotStore::new(&self.dirs.state_dir).record(&self.client.descriptor().id, &snapshot)
+        {
+            tracing::warn!(%error, "cannot record the resolution snapshot for previews");
+        }
         Ok(snapshot)
     }
 
@@ -406,6 +463,7 @@ impl ProjectMaterializerPreparer {
             staging: staging.clone(),
         }))?;
 
+        self.report(PreparerEffect::Materialize);
         let outcome = self.run_materialize(authorized, key, &staging, cancel).await;
         let result = match outcome {
             Ok(result) => result,

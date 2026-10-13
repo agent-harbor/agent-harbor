@@ -15,6 +15,7 @@ pub mod branch;
 pub mod bundles;
 pub mod command_execution;
 pub mod credential_storage;
+pub mod execution_profiles;
 pub mod experimental;
 pub mod extensions;
 pub use extensions as extras;

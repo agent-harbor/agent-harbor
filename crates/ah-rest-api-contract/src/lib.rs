@@ -11,6 +11,7 @@ pub mod channels;
 pub mod cross_agent_messaging;
 pub mod domain;
 pub mod error;
+pub mod execution_profiles;
 pub mod fleet;
 pub mod link_map;
 pub mod org;
@@ -31,6 +32,7 @@ pub use channels::*;
 pub use cross_agent_messaging::*;
 pub use domain::*;
 pub use error::*;
+pub use execution_profiles::*;
 pub use fleet::*;
 pub use link_map::{
     LinkResolution, LinkSpan, LinkTarget, ResolvePathRequest, ResolvePathResponse, SPAN_ACTIVITY,
@@ -199,6 +201,22 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             WorkspaceConfiguration,
             SessionConfiguration,
             SessionInfoResponse,
+            FieldOrigin,
+            DiagnosticSeverity,
+            DiagnosticCode,
+            FieldDiagnostic,
+            ExecutionProfilePreviewRequest,
+            PinnedSandboxProfile,
+            PreviewWorkspace,
+            ClosureSource,
+            ClosureRepository,
+            ClosureCredential,
+            PreviewClosure,
+            PreviewExecutorRequirements,
+            PreviewConnections,
+            ExecutionProfilePreview,
+            PublishExecutionProfileRequest,
+            ExecutionProfileRevision,
             FleetInfo,
             FollowerInfo,
             SessionEndpoints,

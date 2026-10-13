@@ -247,11 +247,9 @@ fn default_source(cwd: &Path, config: &ConfigResult) -> anyhow::Result<SourceSpe
 }
 
 /// Where the preparer keeps its cache and durable state on this machine.
-fn preparer_dirs() -> anyhow::Result<PreparerDirs> {
-    let base = ah_core::resolve_effective_local_data_dir()
-        .context("no local data directory for the materializer cache")?
-        .join("agent-harbor")
-        .join("project-materializers");
+pub(crate) fn preparer_dirs() -> anyhow::Result<PreparerDirs> {
+    let base = ah_core::project_materializer_dir()
+        .context("no local data directory for the materializer cache")?;
     Ok(PreparerDirs {
         cache_dir: base.join("cache"),
         state_dir: base.join("state"),

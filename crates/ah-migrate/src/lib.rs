@@ -346,13 +346,27 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   gets SELECT (the chain head and the rate-limit count) and INSERT, and
 ///   never UPDATE or DELETE.
 ///
+/// * `execution_profile_revisions`, `execution_profile_bindings`,
+///   `execution_profile_binding_revisions`: published execution profile
+///   revisions and the bindings that pin them (Execution-Profiles.md
+///   "Configuration and revisions"). `ExecutionProfileRevisions` publishes
+///   (insert-if-absent), reads, creates a binding with its first revision and
+///   appends a binding revision, each in the owning org's signed tenant
+///   transaction. Revisions and binding revisions are immutable history (an
+///   UPDATE/DELETE trigger refuses any writer) and nothing deletes a binding,
+///   so the request role gets SELECT and INSERT only. Their text keys have no
+///   sequence.
+///
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 8] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 11] = [
     ("cloud_image_intents", "SELECT"),
     ("drafts", "SELECT, INSERT, UPDATE, DELETE"),
     ("events", "SELECT"),
+    ("execution_profile_binding_revisions", "SELECT, INSERT"),
+    ("execution_profile_bindings", "SELECT, INSERT"),
+    ("execution_profile_revisions", "SELECT, INSERT"),
     ("fs_snapshots", "SELECT, INSERT"),
     ("image_gc_reconciliation_runs", "SELECT"),
     ("login_requests", "SELECT, INSERT, UPDATE"),

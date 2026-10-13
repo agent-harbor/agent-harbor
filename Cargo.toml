@@ -112,6 +112,9 @@ members = [
   "crates/ah-enroll-config",
   # Tier-3 macOS EndpointSecurity AUTH_EXEC observer (SBI macOS SIP-off M3)
   "crates/ah-es-observer",
+  # Shared execution profiles: resolution, normalization, narrowing, revisions
+  # and pure preview (Execution-Profiles.md)
+  "crates/ah-execution-profiles",
   # Executor-resident pull-RPC protocol (M15 — Executor-Enrollment)
   "crates/ah-executor-control-proto",
   "crates/ah-executor-features",
@@ -463,6 +466,7 @@ ah-domain-types = { path = "./crates/ah-domain-types" }
 ah-egress-broker = { path = "./crates/ah-egress-broker" }
 ah-enroll-config = { path = "./crates/ah-enroll-config" }
 ah-es-observer = { path = "./crates/ah-es-observer" }
+ah-execution-profiles = { path = "./crates/ah-execution-profiles" }
 ah-executor-control-proto = { path = "./crates/ah-executor-control-proto" }
 ah-executor-features = { path = "./crates/ah-executor-features" }
 ah-extensions = { path = "./crates/ah-extensions" }

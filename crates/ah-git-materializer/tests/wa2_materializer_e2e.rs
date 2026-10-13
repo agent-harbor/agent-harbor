@@ -537,9 +537,15 @@ async fn e2e_wa2_materialize_result_must_match_authorized_plan() {
     };
     let projects = vec!["web".to_string()];
 
-    // resolve writes only inside the preparer cache.
+    // resolve writes only inside the preparer cache. The preparer records the
+    // snapshot it resolved under its state directory (for pure previews,
+    // WA4); that write is the preparer's, not the materializer's, and is
+    // checked below.
     let watched = [ws.fixture.base.clone(), ws.work.path().to_path_buf()];
-    let excluded = [dirs.cache_dir.clone()];
+    let excluded = [dirs.cache_dir.clone(), dirs.state_dir.join("snapshots")];
+    // The preparer's state directory exists wherever a preparer runs; only
+    // its snapshot record is written by `resolve`.
+    std::fs::create_dir_all(&dirs.state_dir).expect("state directory");
     let fingerprint_all = || {
         let mut all = BTreeMap::new();
         for root in &watched {
@@ -560,6 +566,20 @@ async fn e2e_wa2_materialize_result_must_match_authorized_plan() {
         cached.len() > 3,
         "vacuity: resolve wrote inside the cache ({} entries)",
         cached.len()
+    );
+    // The only other write is the preparer's record of the snapshot, which a
+    // pure preview plans from without fetching.
+    let resolved_source = source(&ws);
+    assert_eq!(
+        ah_project_materializer::snapshots::SnapshotStore::new(&dirs.state_dir)
+            .latest(
+                "plain-git",
+                &resolved_source.repository,
+                &resolved_source.revision,
+            )
+            .expect("read the snapshot record"),
+        Some(snapshot.clone()),
+        "resolve records the snapshot it resolved"
     );
     // Vacuity of the probe: a write in a watched tree is seen.
     std::fs::write(ws.fixture.root.join("probe.txt"), "x").expect("probe");

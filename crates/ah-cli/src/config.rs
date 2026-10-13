@@ -370,6 +370,10 @@ pub struct ConfigResult {
     pub clamped_keys: crate::security_floor::ClampedConsumerKeys,
     /// What the substitution changed in `config.sandbox`.
     pub sandbox_clamp: crate::security_floor::SandboxClampReport,
+    /// Every layer of this resolution, lowest precedence first, with its scope,
+    /// trust tier and origin: the input of the catalogs that merge named
+    /// entries across layers (`[sandbox-profiles]`, `[execution-profiles]`).
+    pub effective: ah_config_types::sandbox_profiles::EffectiveConfig,
     /// The workspace this resolution ran in and its configuration source — the
     /// one `.agents/workspace.toml` merged at the workspace-file scope, or why
     /// none was. `None` outside any workspace. Reported by `ah config --explain`
@@ -637,6 +641,10 @@ fn resolve_layers(
         report
     };
 
+    // The layers themselves, for the catalogs that merge named entries across
+    // them (sandbox profiles, execution profiles), taken before `resolved` is
+    // consumed.
+    let effective = resolved.sandbox_effective_config();
     Ok(ConfigResult {
         config,
         provenance: resolved.provenance,
@@ -649,6 +657,7 @@ fn resolve_layers(
         sandbox_clamp,
         workspace,
         db_workspace: None,
+        effective,
     })
 }
 

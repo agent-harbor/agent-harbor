@@ -362,6 +362,11 @@ agentharborfs = { workspace = true }
 
 # Agent Harbor core (for LocalTaskManager and RestTaskManager)
 ah-core = { workspace = true }
+# WA4: execution profile resolution, the materializer that records the
+# workspace source a preview plans from, and the multi-repository fixture.
+ah-execution-profiles = { workspace = true }
+ah-project-materializer = { workspace = true }
+ah-repo = { workspace = true }
 
 # Scenario format support
 ah-config-types = { workspace = true }
@@ -516,6 +521,11 @@ harness = true
 [[test]]
 name = "session_recording_e2e"
 path = "tests/session_recording_e2e.rs"
+harness = true
+
+[[test]]
+name = "wa4_execution_profile_preview_e2e"
+path = "tests/wa4_execution_profile_preview_e2e.rs"
 harness = true
 
 [[test]]

@@ -32,6 +32,7 @@ dependencies = [
  "ah-core",
  "ah-domain-types",
  "ah-egress-broker",
+ "ah-execution-profiles",
  "ah-extensions",
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
@@ -42,7 +43,9 @@ dependencies = [
  "ah-manager-agent",
  "ah-mux-core",
  "ah-proc-contain",
+ "ah-project-materializer",
  "ah-recorder",
+ "ah-repo",
  "ah-rest-api-contract",
  "ah-rest-client",
  "ah-rest-server",
@@ -1190,6 +1193,7 @@ dependencies = [
  "ah-domain-types",
  "ah-egress-broker",
  "ah-enroll-config",
+ "ah-execution-profiles",
  "ah-executor-control-proto",
  "ah-executor-features",
  "ah-extensions",
@@ -1912,6 +1916,27 @@ dependencies = [
  "ah-cmdtrace-allowlist",
  "ah-command-trace-proto",
  "cc",
+]
+
+[[package]]
+name = "ah-execution-profiles"
+version = "0.6.8"
+dependencies = [
+ "ah-config-types",
+ "ah-domain-types",
+ "ah-local-db",
+ "ah-project-materializer",
+ "ah-rest-api-contract",
+ "async-trait",
+ "config-core",
+ "jsonschema 0.29.1",
+ "proptest",
+ "schemars 0.8.22",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -3142,6 +3167,7 @@ dependencies = [
  "ah-device-id",
  "ah-domain-types",
  "ah-egress-broker",
+ "ah-execution-profiles",
  "ah-executor-control-proto",
  "ah-extensions",
  "ah-followerd",
@@ -3160,6 +3186,7 @@ dependencies = [
  "ah-platform-api",
  "ah-plugin-protocol",
  "ah-proc-contain",
+ "ah-project-materializer",
  "ah-recorder",
  "ah-repo",
  "ah-rest-api-contract",

@@ -2351,6 +2351,91 @@
         },
         "additionalProperties": false
       },
+      "ClosureCredential": {
+        "type": "object",
+        "description": "A credential reference the materialization needs.",
+        "required": [
+          "reference",
+          "repositories"
+        ],
+        "properties": {
+          "reference": {
+            "type": "string",
+            "description": "The reference (never a secret)."
+          },
+          "repositories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The repositories it fetches."
+          }
+        }
+      },
+      "ClosureRepository": {
+        "type": "object",
+        "description": "One repository of the dependency closure.",
+        "required": [
+          "id",
+          "path",
+          "url",
+          "commit",
+          "reasons",
+          "inGrant"
+        ],
+        "properties": {
+          "commit": {
+            "type": "string",
+            "description": "The pinned commit."
+          },
+          "id": {
+            "type": "string",
+            "description": "Stable repository ID."
+          },
+          "inGrant": {
+            "type": "boolean",
+            "description": "Whether the repository grant covers it. A repository outside the grant\nis also an `closure-outside-grant` diagnostic."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path relative to the materialization root."
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Why it is in the closure (`member of project frontend`, `dependency\nof web`, `selected`)."
+          },
+          "url": {
+            "type": "string",
+            "description": "Where it is fetched from."
+          }
+        }
+      },
+      "ClosureSource": {
+        "type": "object",
+        "description": "The workspace source revision a closure was planned from.",
+        "required": [
+          "repository",
+          "revision",
+          "commit"
+        ],
+        "properties": {
+          "commit": {
+            "type": "string",
+            "description": "The commit it resolved to."
+          },
+          "repository": {
+            "type": "string",
+            "description": "Repository URL or path."
+          },
+          "revision": {
+            "type": "string",
+            "description": "The requested revision."
+          }
+        }
+      },
       "Concurrency": {
         "type": "object",
         "description": "Bounded process concurrency. Cross-session sharing is not expressible.",
@@ -3765,6 +3850,38 @@
           }
         }
       },
+      "DiagnosticCode": {
+        "type": "string",
+        "description": "What a diagnostic is about. Stable kebab-case codes.",
+        "enum": [
+          "schema-violation",
+          "unknown-capability",
+          "invalid-value",
+          "exclusive-fields",
+          "ambiguous-field",
+          "unknown-profile",
+          "unknown-revision",
+          "unknown-sandbox-profile",
+          "unknown-workspace",
+          "budget-unit-mismatch",
+          "network-narrowed-to-none",
+          "widens-parent",
+          "exceeds-parent-budget",
+          "exceeds-parent-runtime",
+          "credential-not-interchangeable",
+          "refused-for-tenant",
+          "closure-unavailable",
+          "closure-outside-grant"
+        ]
+      },
+      "DiagnosticSeverity": {
+        "type": "string",
+        "description": "How serious a diagnostic is.",
+        "enum": [
+          "error",
+          "warning"
+        ]
+      },
       "DismissSuggestionRequest": {
         "type": "object",
         "description": "Request body for `POST /suggestions/{sid}/dismiss`.",
@@ -4398,6 +4515,194 @@
           }
         },
         "additionalProperties": false
+      },
+      "ExecutionProfilePreview": {
+        "type": "object",
+        "description": "The answer of `POST /api/v1/execution-profiles/preview`.",
+        "required": [
+          "fields",
+          "origins",
+          "executorRequirements",
+          "requiredConnections",
+          "diagnostics",
+          "launchable"
+        ],
+        "properties": {
+          "closure": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PreviewClosure",
+                "description": "The dependency closure (absent with a `closure-unavailable` diagnostic\nwhen it cannot be planned without side effects)."
+              }
+            ]
+          },
+          "diagnostics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FieldDiagnostic"
+            },
+            "description": "Field-level diagnostics."
+          },
+          "executorRequirements": {
+            "$ref": "#/components/schemas/PreviewExecutorRequirements",
+            "description": "Executor requirements."
+          },
+          "fields": {
+            "type": "object",
+            "description": "The resolved fields, in profile spelling."
+          },
+          "launchable": {
+            "type": "boolean",
+            "description": "Whether the contract has no error diagnostic."
+          },
+          "origins": {
+            "type": "object",
+            "description": "Every resolved field's origins (several for grants and narrowed\nfields, which every contributing layer constrains).",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/FieldOrigin"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previewed profile, if one was named."
+          },
+          "requiredConnections": {
+            "$ref": "#/components/schemas/PreviewConnections",
+            "description": "Connections and credentials the run needs."
+          },
+          "revision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The revision the profile would be published as (live configuration),\nor the revision previewed. Absent when the profile does not resolve."
+          },
+          "sandbox": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PinnedSandboxProfile",
+                "description": "The sandbox profile the contract pins."
+              }
+            ]
+          },
+          "workspace": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PreviewWorkspace",
+                "description": "The workspace the contract names."
+              }
+            ]
+          }
+        }
+      },
+      "ExecutionProfilePreviewRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/execution-profiles/preview`.",
+        "properties": {
+          "launch": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CreateTaskRequest",
+                "description": "An inline launch, normalized to an anonymous profile; a field it sets\nthat the profile also sets without an override is ambiguous."
+              }
+            ]
+          },
+          "overrides": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Explicit overrides of the profile, under the profile merge rules."
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The profile to preview, by name. Omitted: preview the anonymous profile\nof `launch` alone."
+          },
+          "revision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Preview this published revision instead of the profile's live\nconfiguration."
+          },
+          "workspace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The workspace whose configuration scope the profile resolves in, by\n`ws_` identity or name within the caller's team."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ExecutionProfileRevision": {
+        "type": "object",
+        "description": "An immutable published profile revision.",
+        "required": [
+          "revision",
+          "name",
+          "schemaVersion",
+          "document",
+          "publishedBy",
+          "publishedAt",
+          "created"
+        ],
+        "properties": {
+          "created": {
+            "type": "boolean",
+            "description": "Whether this request stored it (`false`: an identical revision already\nexisted, and it is returned unchanged)."
+          },
+          "document": {
+            "type": "object",
+            "description": "The normalized definition: workspace identity, pinned sandbox profile\nrevision, sorted grants, canonical runtime."
+          },
+          "name": {
+            "type": "string",
+            "description": "The profile name it was published from."
+          },
+          "publishedAt": {
+            "type": "string",
+            "description": "When it was first published (RFC 3339)."
+          },
+          "publishedBy": {
+            "type": "string",
+            "description": "Who published it first."
+          },
+          "revision": {
+            "type": "string",
+            "description": "`sha256:` of the RFC 8785 canonical JSON of `document`."
+          },
+          "schemaVersion": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The profile schema version.",
+            "minimum": 0
+          }
+        }
       },
       "Executor": {
         "type": "object",
@@ -5866,6 +6171,183 @@
           "information",
           "custom_form"
         ]
+      },
+      "FieldDiagnostic": {
+        "type": "object",
+        "description": "One field-level diagnostic.",
+        "required": [
+          "field",
+          "code",
+          "severity",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/DiagnosticCode",
+            "description": "What it is about."
+          },
+          "field": {
+            "type": "string",
+            "description": "The profile field (`repositories`, `executor.required-hosts`, …)."
+          },
+          "message": {
+            "type": "string",
+            "description": "A human explanation. Never quotes a secret: profiles carry credential\nreferences, not values."
+          },
+          "origins": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FieldOrigin"
+            },
+            "description": "Every origin involved (both sides of an ambiguity, every layer of a\nconflict)."
+          },
+          "severity": {
+            "$ref": "#/components/schemas/DiagnosticSeverity",
+            "description": "How serious it is."
+          }
+        }
+      },
+      "FieldOrigin": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "A configuration layer: its scope tag (`user`, `db-team`, …), the trust\ntier of the loaded layer and where it came from (a file path or a\ndatabase fragment).",
+            "required": [
+              "scope",
+              "tier",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "layer"
+                ]
+              },
+              "scope": {
+                "type": "string",
+                "description": "The scope tag."
+              },
+              "source": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The file or fragment."
+              },
+              "tier": {
+                "type": "string",
+                "description": "`configured`, `invoking-user` or `untrusted`."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A published profile revision.",
+            "required": [
+              "revision",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "revision"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "The revision digest."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A binding's execution overrides.",
+            "required": [
+              "binding",
+              "kind"
+            ],
+            "properties": {
+              "binding": {
+                "type": "string",
+                "description": "The binding."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "binding"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "An explicit per-launch override.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "override"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "An inline launch field.",
+            "required": [
+              "field",
+              "kind"
+            ],
+            "properties": {
+              "field": {
+                "type": "string",
+                "description": "The request field it was normalized from\n(`CreateTaskRequest.sandbox`, `ScheduledTask.timeout_secs`, …)."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "inline"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Inherited from the parent contract (child sessions).",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "parent"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The schema default.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "default"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Where a resolved field's value came from."
       },
       "FilterQuery": {
         "type": "object",
@@ -7945,6 +8427,29 @@
           }
         }
       },
+      "PinnedSandboxProfile": {
+        "type": "object",
+        "description": "The sandbox profile a contract pins.",
+        "required": [
+          "name",
+          "revision",
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "The sandbox kind."
+          },
+          "name": {
+            "type": "string",
+            "description": "The catalog name."
+          },
+          "revision": {
+            "type": "string",
+            "description": "The normalized revision (`sha256:…`)."
+          }
+        }
+      },
       "PipelineStage": {
         "type": "object",
         "description": "Pipeline stage information for shell command pipelines.\nNote: This struct doesn't derive SSZ because it's stored as JSON bytes.",
@@ -7990,6 +8495,147 @@
           "macos-x86_64",
           "macos-aarch64"
         ]
+      },
+      "PreviewClosure": {
+        "type": "object",
+        "description": "The dependency closure the workspace's project materializer planned.",
+        "required": [
+          "materializer",
+          "snapshotId",
+          "source",
+          "planIsolation",
+          "projects",
+          "repositories",
+          "requiredCredentials",
+          "requiredCapabilities"
+        ],
+        "properties": {
+          "materializer": {
+            "type": "string",
+            "description": "The materializer."
+          },
+          "planIsolation": {
+            "type": "string",
+            "description": "How `plan` was isolated (`sandbox` or `unconfined`)."
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The requested projects."
+          },
+          "repositories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ClosureRepository"
+            },
+            "description": "The closure."
+          },
+          "requiredCapabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Capabilities the materialization needs."
+          },
+          "requiredCredentials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ClosureCredential"
+            },
+            "description": "Credentials the materialization needs."
+          },
+          "snapshotId": {
+            "type": "string",
+            "description": "The resolution snapshot the plan was made from."
+          },
+          "source": {
+            "$ref": "#/components/schemas/ClosureSource",
+            "description": "The workspace source revision of that snapshot."
+          }
+        }
+      },
+      "PreviewConnections": {
+        "type": "object",
+        "description": "Connections the run needs.",
+        "required": [
+          "credentialRefs",
+          "capabilities",
+          "materializationCredentials"
+        ],
+        "properties": {
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Connector capabilities the run requests."
+          },
+          "credentialRefs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Credential references released to the run."
+          },
+          "materializationCredentials": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Credential references the materialization needs."
+          }
+        }
+      },
+      "PreviewExecutorRequirements": {
+        "type": "object",
+        "description": "Executor requirements of the resolved contract.",
+        "required": [
+          "requires",
+          "requiredHosts"
+        ],
+        "properties": {
+          "requiredHosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Executors the work must run on."
+          },
+          "requires": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Executor features every executor running the work must advertise."
+          },
+          "sandboxKind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The sandbox kind the executor must host, when a sandbox profile is\npinned."
+          }
+        }
+      },
+      "PreviewWorkspace": {
+        "type": "object",
+        "description": "The workspace a contract names.",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The `ws_<ULID>` identity."
+          },
+          "name": {
+            "type": "string",
+            "description": "The name within its team."
+          }
+        }
       },
       "ProblemDetails": {
         "type": "object",
@@ -8080,6 +8726,20 @@
             "description": "The AH user this delivery is on behalf of. Must match the caller's own\nidentity or a capability grant the caller holds."
           }
         }
+      },
+      "PublishExecutionProfileRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/execution-profiles/{name}/publish`.",
+        "properties": {
+          "workspace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The workspace whose configuration scope the profile resolves in."
+          }
+        },
+        "additionalProperties": false
       },
       "PublishExtraRequest": {
         "type": "object",

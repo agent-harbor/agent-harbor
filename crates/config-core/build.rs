@@ -202,6 +202,105 @@ mod schema {
         pub allow_escape: Option<bool>,
     }
 
+    /// One `[execution-profiles.<name>]` table (mirrors
+    /// `ah_config_types::execution_profiles::ExecutionProfileBody`). Nested
+    /// objects whose full shape lives in another crate (`sandbox`, `sudo`,
+    /// `secret-shielding`, `agents`, the REST-spelled objects) are recorded as
+    /// objects here; the real schema in `config-core::schema` checks them. No
+    /// `concurrency` key: overlap belongs to the caller.
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct ExecutionProfileBody {
+        pub description: Option<String>,
+        pub workspace: Option<String>,
+        pub snapshot_preference: Option<Vec<String>>,
+        pub projects: Option<Vec<String>>,
+        pub repositories: Option<Vec<String>>,
+        pub repository_source: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+        pub workspace_path: Option<String>,
+        pub sandbox_profile: Option<String>,
+        pub sandbox: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+        pub sudo: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+        pub secret_shielding: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+        pub starting_point: Option<String>,
+        pub working_copy_mode: Option<String>,
+        pub agent: Option<String>,
+        pub model: Option<String>,
+        pub agents: Option<Vec<std::collections::BTreeMap<String, serde_json::Value>>>,
+        pub task_executor: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+        pub extras: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+        pub auto_answer: Option<Vec<String>>,
+        pub workspace_template: Option<String>,
+        pub capabilities: Option<Vec<String>>,
+        pub credential_refs: Option<Vec<String>>,
+        pub tools: Option<ProfileTools>,
+        pub network: Option<ProfileNetwork>,
+        pub allow_lower_tier_sandbox: Option<bool>,
+        pub allow_wildcard_egress: Option<bool>,
+        pub runtime: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+        pub executor: Option<ProfileExecutor>,
+        pub budget: Option<ProfileBudget>,
+        pub max_runtime: Option<String>,
+        pub delivery: Option<ProfileDelivery>,
+        pub sub_sessions: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct ProfileTools {
+        pub adapter_installs: Option<Vec<String>>,
+        pub per_adapter: Option<std::collections::BTreeMap<String, Vec<String>>>,
+        pub network_agnostic: Option<Vec<String>>,
+        pub external_mcp: Option<Vec<String>>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct ProfileNetwork {
+        pub mode: NetworkSetting,
+        pub allowlist: Option<Vec<String>>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct ProfileExecutor {
+        pub requires: Option<Vec<serde_json::Value>>,
+        pub required_hosts: Option<Vec<String>>,
+        pub optional_hosts: Option<Vec<String>>,
+        pub fleet: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "lowercase")]
+    pub enum ProfileBudgetUnit {
+        Tokens,
+        Usd,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    pub struct ProfileBudget {
+        pub unit: Option<ProfileBudgetUnit>,
+        pub total: f64,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum ProfileDeliveryMode {
+        MetadataCommits,
+        NotifyOnly,
+        Pr,
+        Branch,
+        Patch,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct ProfileDelivery {
+        pub mode: Option<ProfileDeliveryMode>,
+        pub target_branch: Option<String>,
+    }
+
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "kebab-case")]
     pub struct Rendezvous {
@@ -258,6 +357,8 @@ mod schema {
         pub sandbox_profile: Vec<LegacySandboxProfile>,
         #[serde(rename = "sandbox-profiles")]
         pub sandbox_profiles: Option<std::collections::BTreeMap<String, SandboxProfileBody>>,
+        #[serde(rename = "execution-profiles")]
+        pub execution_profiles: Option<std::collections::BTreeMap<String, ExecutionProfileBody>>,
         pub rendezvous: Option<Rendezvous>,
         pub sharing: Option<Sharing>,
         #[serde(default)]

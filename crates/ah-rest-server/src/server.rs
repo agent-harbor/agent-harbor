@@ -1684,6 +1684,19 @@ impl Server {
                 put(handlers::workspaces::enroll_workspace)
                     .delete(handlers::workspaces::unenroll_workspace),
             )
+            // Execution profiles (WA4): pure preview, publication, revisions
+            .route(
+                "/execution-profiles/preview",
+                post(handlers::execution_profiles::preview_execution_profile),
+            )
+            .route(
+                "/execution-profiles/:name/publish",
+                post(handlers::execution_profiles::publish_execution_profile),
+            )
+            .route(
+                "/execution-profile-revisions/:revision",
+                get(handlers::execution_profiles::get_execution_profile_revision),
+            )
             // Drafts
             .route("/drafts", get(handlers::drafts::list_drafts))
             .route("/drafts", post(handlers::drafts::create_draft))
@@ -2870,6 +2883,13 @@ impl Server {
     /// subscribes here; see [`crate::workspace_events`].
     pub fn workspace_events(&self) -> std::sync::Arc<crate::workspace_events::WorkspaceEvents> {
         self.pending_state.workspace_events.clone()
+    }
+
+    /// The instance's side-effect counters (task creation, clones, process
+    /// starts, credential release, subscriptions); see
+    /// [`crate::side_effects`].
+    pub fn side_effects(&self) -> std::sync::Arc<crate::side_effects::SideEffectCounters> {
+        self.pending_state.side_effects.clone()
     }
 }
 

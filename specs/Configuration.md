@@ -1187,6 +1187,38 @@ registered, and `ah workspace materialize` reports it with the offending scopes.
 entry with that ID replaces it. Extensions contribute materializers through
 `[[project_materializers]]` parts ([Extensions](Extensions.md)).
 
+### `[execution-profiles.<name>]` Sections
+
+Shared [execution profiles](Execution-Profiles.md): how one run executes —
+workspace, projects and repositories, sandbox profile, agent and model,
+capabilities, credential references, network, executor requirements, budget,
+`max-runtime` and delivery (`ExecutionProfileBody`,
+`crates/ah-config-types/src/execution_profiles.rs`).
+
+```toml
+[execution-profiles.issue-triage]
+workspace = "product-workspace"          # name within the team, or the ws_ identity
+projects = ["frontend"]
+repositories = ["frontend", "shared"]    # grant: intersected across layers
+sandbox-profile = "restricted-container"
+agent = "claude"
+model = "sonnet"
+capabilities = ["issues.read", "issues.comment"]
+credential-refs = ["issue-tracker-bot"]
+budget = { unit = "usd", total = 5.0 }
+max-runtime = "30m"
+```
+
+The full field list, each field's merge rule (grants intersected, limits
+narrowed, executor requirements accumulated, the rest replaced) and the
+capability vocabulary are in
+[Execution Profiles § Implemented](Execution-Profiles.md#profile-schema). A
+profile is merged field by field across every layer that defines it,
+including the `execution-profiles` fragment of the database layers. There is
+no `concurrency` key: overlap is owned by whatever starts the run, and a
+profile that sets one fails its layer's validation. `ah execution-profile
+preview` shows the resolved fields and the layer each came from.
+
 ### `[repositories]` Section
 
 Multi-repository discovery/catalog configuration
@@ -2524,8 +2556,9 @@ merges the session's team and workspace layers for the Extensions consumed at
 launch and for `GET /api/v1/sessions/{id}/configuration`, and the client's
 `load_config` merges the DB workspace layer of an enrolled workspace. Plugin
 tenancy and `resolve_session_org_context` are per organization and select the
-org layer only. Add versioned
-`[execution-profiles]` using this resolver for every task-launch source. See
+org layer only. ✓ Versioned `[execution-profiles]` resolve through this
+resolver (WA4, [`[execution-profiles.<name>]`](#execution-profilesname-sections));
+every task-launch source adopts them in WA5. See
 [Workspace Repositories](Workspace-Repositories.md#configuration-source-and-precedence) and
 [Execution Profiles](Execution-Profiles.md).
 

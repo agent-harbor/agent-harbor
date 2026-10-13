@@ -44,6 +44,7 @@ pub mod editor;
 pub mod editor_mux;
 pub mod enroll;
 pub mod exec_cmd;
+pub mod execution_profile_cmd;
 pub mod executor;
 pub mod extras;
 pub mod extras_resolve;
@@ -464,6 +465,10 @@ pub enum Commands {
     Voice(voice::VoiceArgs),
     /// Workspace management commands (list, show, create)
     Workspace(workspace_cmd::WorkspaceArgs),
+    /// Shared execution profiles: pure preview, publication, revisions
+    /// (`specs/Execution-Profiles.md`).
+    #[command(name = "execution-profile")]
+    ExecutionProfile(execution_profile_cmd::ExecutionProfileArgs),
     /// Desktop automation commands (accessibility tree, actions, OCR, …)
     #[command(name = "desktop")]
     Desktop(use_cmd::desktop::DesktopArgs),
@@ -780,6 +785,7 @@ impl Cli {
             Some(Commands::Vm(_)) => {}
             Some(Commands::Voice(_)) => {}
             Some(Commands::Workspace(_)) => {}
+            Some(Commands::ExecutionProfile(_)) => {}
             Some(Commands::Desktop(_)) => {}
             Some(Commands::Claude(_)) => {}
             Some(Commands::Codex(_)) => {}

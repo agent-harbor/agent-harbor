@@ -13,6 +13,11 @@
 //! binary. Teams, team roles and organization memberships are real rows; the
 //! server resolves every request's team and role live from them.
 //!
+//! The same hosted server also carries WA4's team and tenant scoping of
+//! execution profile publication and published revisions
+//! (`e2e_wa4_hosted_publication_and_revisions_are_team_scoped`), which needs
+//! exactly these real teams, roles and organizations.
+//!
 //! The `ah` binary runs with `HOME`, the XDG directories and `AH_HOME` pointed
 //! into the test (one directory per simulated machine) and every inherited
 //! `AH_*` variable removed, so no developer configuration or state is read or
@@ -2092,5 +2097,222 @@ async fn e2e_wa1_unreachable_server_does_not_stall_every_command() {
             && revoked_warning.contains("not in force"),
         "a kept answer is not used once this machine's enrollment is revoked:\n\
          {revoked_after}\n{revoked_warning}"
+    );
+}
+
+/// Store `profiles` as the organization-level `execution-profiles`
+/// configuration fragment of `org_id`, as the database owner (the
+/// configuration API has no generic fragment write; the server reads the
+/// fragment exactly as it reads one written through it).
+async fn set_org_execution_profiles(
+    server: &HostedServer,
+    org_id: &str,
+    profiles: serde_json::Value,
+) {
+    let document = serde_json::json!({ "execution-profiles": profiles });
+    sqlx::query(
+        "INSERT INTO config_fragments \
+           (org_id, scope, scope_key, fragment_name, document, enforced, version, updated_by, \
+            updated_at) \
+         VALUES ($1, 'org', '', 'execution-profiles', CAST($2 AS jsonb), '[]'::jsonb, 1, \
+                 'wa4-test', '2026-10-13T00:00:00Z')",
+    )
+    .bind(org_id)
+    .bind(document.to_string())
+    .execute(&server.seed)
+    .await
+    .unwrap_or_else(|error| panic!("store the execution profiles of {org_id}: {error}"));
+}
+
+/// WA4 on the real hosted server: execution profile publication and published
+/// revisions are scoped to the caller's organization and team
+/// (`specs/Execution-Profiles.md` § "Published revisions and bindings";
+/// `specs/REST-Service/API.md` § "Execution Profiles").
+///
+/// A team member without `ManageTeamResources` cannot publish (403) and stores
+/// nothing; a member who holds it publishes. Another team of the same
+/// organization and another organization cannot read the revision (404) or
+/// preview it (an `unknown-revision` diagnostic, no field of it), although its
+/// address is known to them; publishing the identical definition there stores
+/// a separate revision (201, not "already published"), so a digest reveals
+/// nothing across teams or tenants. The preview reports credential
+/// references, never a credential.
+///
+/// Vacuity guard: the revision row is asserted to exist (as the database
+/// owner) before the refusals are checked, so a 404 hides a real row.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_wa4_hosted_publication_and_revisions_are_team_scoped() {
+    use ah_rest_api_contract::{
+        DiagnosticCode, ExecutionProfilePreviewRequest, PublishExecutionProfileRequest,
+    };
+
+    let _log = FailureLog::new(
+        "wa1-catalog",
+        "e2e_wa4_hosted_publication_and_revisions_are_team_scoped",
+    );
+    let server = HostedServer::start(&log_dir()).await;
+    let org = server.create_org("profiles-org").await;
+    let other_org = server.create_org("profiles-other-org").await;
+    let team_a = server.create_team(&org, "team-a").await;
+    let team_b = server.create_team(&org, "team-b").await;
+    let team_c = server.create_team(&other_org, "team-c").await;
+    let alice = server.member("alice", &org, &team_a, "member").await;
+    let anna = server.member("anna", &org, &team_a, "viewer").await;
+    let bob = server.member("bob", &org, &team_b, "member").await;
+    let carol = server.member("carol", &other_org, &team_c, "member").await;
+    let profile = serde_json::json!({ "triage": {
+        "agent": "claude",
+        "model": "sonnet",
+        "capabilities": ["issues.read"],
+        "credential-refs": ["tracker-bot"],
+        "max-runtime": "30m",
+    } });
+    set_org_execution_profiles(&server, &org, profile.clone()).await;
+    set_org_execution_profiles(&server, &other_org, profile).await;
+    let rows = |org_id: String| {
+        let seed = server.seed.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT team_key || ':' || revision FROM execution_profile_revisions \
+                 WHERE org_id = $1 ORDER BY team_key",
+            )
+            .bind(org_id)
+            .fetch_all(&seed)
+            .await
+            .expect("read the stored revisions")
+        }
+    };
+    let publish = PublishExecutionProfileRequest::default();
+
+    let refused = server
+        .client(&anna)
+        .publish_execution_profile("triage", &publish)
+        .await
+        .expect_err("a viewer cannot publish");
+    let after_refusal = rows(org.clone()).await;
+    let published = server
+        .client(&alice)
+        .publish_execution_profile("triage", &publish)
+        .await
+        .expect("a member publishes");
+    let stored = rows(org.clone()).await;
+    let read_by_viewer = server
+        .client(&anna)
+        .get_execution_profile_revision(&published.revision)
+        .await
+        .expect("a member of the owning team reads it");
+    let read_by_other_team = server
+        .client(&bob)
+        .get_execution_profile_revision(&published.revision)
+        .await
+        .expect_err("another team must not read it");
+    let read_by_other_org = server
+        .client(&carol)
+        .get_execution_profile_revision(&published.revision)
+        .await
+        .expect_err("another organization must not read it");
+    let pinned = |revision: &str| ExecutionProfilePreviewRequest {
+        revision: Some(revision.to_string()),
+        ..ExecutionProfilePreviewRequest::default()
+    };
+    let previewed_by_owner = server
+        .client(&alice)
+        .preview_execution_profile(&pinned(&published.revision))
+        .await
+        .expect("the owning team previews it");
+    let previewed_by_other_org = server
+        .client(&carol)
+        .preview_execution_profile(&pinned(&published.revision))
+        .await
+        .expect("a preview of an unknown revision answers with diagnostics");
+    let published_by_other_team = server
+        .client(&bob)
+        .publish_execution_profile("triage", &publish)
+        .await
+        .expect("another team publishes the same definition");
+    let published_by_other_org = server
+        .client(&carol)
+        .publish_execution_profile("triage", &publish)
+        .await
+        .expect("another organization publishes the same definition");
+    let stored_after = rows(org.clone()).await;
+    let other_org_rows = rows(other_org.clone()).await;
+    server.stop().await;
+
+    assert_eq!(refusal_status(&refused), 403, "{refused}");
+    assert!(
+        after_refusal.is_empty(),
+        "a refused publication stores nothing: {after_refusal:?}"
+    );
+    assert!(published.created, "{published:?}");
+    assert_eq!(
+        stored,
+        vec![format!("{team_a}:{}", published.revision)],
+        "vacuity: the revision row exists, owned by team A"
+    );
+    assert_eq!(read_by_viewer.document, published.document);
+    assert_eq!(
+        refusal_status(&read_by_other_team),
+        404,
+        "{read_by_other_team}"
+    );
+    assert_eq!(
+        refusal_status(&read_by_other_org),
+        404,
+        "{read_by_other_org}"
+    );
+    assert!(
+        !read_by_other_org.to_string().contains("tracker-bot"),
+        "a refusal leaks nothing of the revision: {read_by_other_org}"
+    );
+
+    assert_eq!(
+        previewed_by_owner.revision.as_deref(),
+        Some(published.revision.as_str())
+    );
+    assert_eq!(
+        previewed_by_owner.fields["max-runtime"],
+        serde_json::json!("30m")
+    );
+    assert_eq!(
+        previewed_by_owner.required_connections.credential_refs,
+        vec!["tracker-bot".to_string()],
+        "the preview names credential references"
+    );
+    let owner_preview = serde_json::to_string(&previewed_by_owner).expect("serialize");
+    assert!(
+        !owner_preview.contains("apiKey") && !owner_preview.contains("secret"),
+        "the preview carries no credential: {owner_preview}"
+    );
+    assert!(!previewed_by_other_org.launchable);
+    assert!(
+        previewed_by_other_org
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::UnknownRevision),
+        "{:?}",
+        previewed_by_other_org.diagnostics
+    );
+    assert!(
+        previewed_by_other_org.fields.get("max-runtime").is_none()
+            && previewed_by_other_org.required_connections.credential_refs.is_empty(),
+        "nothing of another organization's revision is previewed: {previewed_by_other_org:?}"
+    );
+
+    assert!(
+        published_by_other_team.created && published_by_other_org.created,
+        "the same definition is a new revision in another team and another organization"
+    );
+    assert_eq!(published_by_other_team.revision, published.revision);
+    assert_eq!(published_by_other_org.revision, published.revision);
+    let mut expected = vec![
+        format!("{team_a}:{}", published.revision),
+        format!("{team_b}:{}", published.revision),
+    ];
+    expected.sort();
+    assert_eq!(stored_after, expected, "one row per team");
+    assert_eq!(
+        other_org_rows,
+        vec![format!("{team_c}:{}", published.revision)]
     );
 }

@@ -31,6 +31,7 @@ pub mod preparer;
 pub mod protocol;
 pub mod registry;
 pub mod schema;
+pub mod snapshots;
 pub mod validate;
 pub mod verify;
 
@@ -38,6 +39,7 @@ pub use client::{CancelToken, Isolation, ProjectMaterializerClient};
 pub use error::ProjectMaterializerError;
 pub use invocation::InvocationKey;
 pub use preparer::{
-    AuthorizedPlan, Materialized, PreparerDirs, PreparerOptions, ProjectMaterializerPreparer,
+    AuthorizedPlan, EffectObserver, Materialized, PreparerDirs, PreparerEffect, PreparerOptions,
+    ProjectMaterializerPreparer,
 };
 pub use registry::{ProjectMaterializerDescriptor, ProjectMaterializerRegistry};

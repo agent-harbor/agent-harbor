@@ -2103,6 +2103,44 @@ impl RestClient {
         self.get(&format!("/api/v1/workspaces/{workspace_id}/configuration")).await
     }
 
+    /// Preview a launch's execution contract
+    /// (`POST /api/v1/execution-profiles/preview`). Pure: the server clones,
+    /// runs, releases and creates nothing.
+    pub async fn preview_execution_profile(
+        &self,
+        request: &ah_rest_api_contract::ExecutionProfilePreviewRequest,
+    ) -> RestClientResult<ah_rest_api_contract::ExecutionProfilePreview> {
+        self.post("/api/v1/execution-profiles/preview", request).await
+    }
+
+    /// Publish profile `name` as an immutable revision of the caller's team.
+    pub async fn publish_execution_profile(
+        &self,
+        name: &str,
+        request: &ah_rest_api_contract::PublishExecutionProfileRequest,
+    ) -> RestClientResult<ah_rest_api_contract::ExecutionProfileRevision> {
+        self.post(
+            &format!(
+                "/api/v1/execution-profiles/{}/publish",
+                encode_path_segment(name)
+            ),
+            request,
+        )
+        .await
+    }
+
+    /// Read a published execution profile revision of the caller's team.
+    pub async fn get_execution_profile_revision(
+        &self,
+        revision: &str,
+    ) -> RestClientResult<ah_rest_api_contract::ExecutionProfileRevision> {
+        self.get(&format!(
+            "/api/v1/execution-profile-revisions/{}",
+            encode_path_segment(revision)
+        ))
+        .await
+    }
+
     /// Read the database configuration session `session_id` resolves.
     pub async fn get_session_configuration(
         &self,

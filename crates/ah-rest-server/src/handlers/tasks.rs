@@ -1347,6 +1347,7 @@ pub async fn create_task(
         tracing::error!(error = %e, task_id = %task_id, "Failed to create task record");
         ServerError::Internal(format!("Failed to create task: {}", e))
     })?;
+    state.side_effects.record(crate::side_effects::SideEffect::TaskCreation);
     crate::feedback_channels::record_task_origin(&state, &tenant_ctx, &task_id, &task_origin)
         .await?;
     // The launcher flags every sub-session of this task runs with, stored on
@@ -2089,6 +2090,8 @@ pub async fn create_task(
                     );
                     ServerError::Internal(format!("Failed to register parent session: {}", e))
                 })?;
+            // The parent now receives this session's events.
+            state.side_effects.record(crate::side_effects::SideEffect::Subscription);
         }
         tracing::info!(
             task_id = %task_id,

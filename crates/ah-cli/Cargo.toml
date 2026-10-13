@@ -375,6 +375,8 @@ ah-domain-types = { workspace = true, features = ["clap"] }
 # Mock REST client for testing
 ah-egress-broker = { workspace = true }
 ah-enroll-config = { workspace = true }
+# `ah execution-profile`: resolution and the pure preview (WA4).
+ah-execution-profiles = { workspace = true }
 # M15 — executor-resident pull-RPC protocol (wire types for the dispatcher
 # inside `server::pull_rpc_dispatcher`).
 ah-executor-control-proto = { workspace = true }
