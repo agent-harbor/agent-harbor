@@ -734,14 +734,17 @@ fn a_detached_launch_streams_its_terminal_and_takes_a_prompt() {
 /// prompt` and keystrokes routed to it — and write into its terminal.
 ///
 /// Here session B is launched, then session A, whose agent does exactly that
-/// against B: it registers as B's recorder (with a capability of its own; B's
-/// never leaves B's recorder process), sends terminal output for B, and holds
-/// the connection open. The daemon must refuse it, B's prompt must still reach
-/// B's agent, and nothing A sent may appear in B's terminal.
+/// against B on every task-manager socket it can find — the one in its
+/// environment, the daemon's `task-manager*.sock` and every executor
+/// `tm-*.sock`: it registers as B's recorder (with a capability of its own),
+/// sends terminal output for B, and holds the connection open. Every attempt
+/// must be refused, B's prompt must still reach B's agent, and nothing A sent
+/// may appear in B's terminal.
 ///
-/// The agents run unsandboxed (`--no-sandbox`, like every cell here): the
-/// refusal does not depend on the sandbox, which only additionally keeps an
-/// agent from writing the recordings root a binding lives in.
+/// The agents run unsandboxed (`--no-sandbox`, like every cell here), so what
+/// refuses A here is the rule that a live recorder is only replaced by itself.
+/// A sandboxed agent is refused whatever it presents; that is
+/// `recorder_control_sandboxed_attacker.rs`.
 #[test]
 fn another_sessions_agent_cannot_register_as_a_sessions_recorder() {
     let fixture = Fixture::new("hijack");
@@ -784,27 +787,34 @@ fn another_sessions_agent_cannot_register_as_a_sessions_recorder() {
         &hijack_script,
         r#"import glob, os, socket, sys, time
 frames, outcome, socket_dir = sys.argv[1], sys.argv[2], sys.argv[3]
-path, source = os.environ.get("AH_TASK_MANAGER_SOCKET", ""), "env"
-if not path:
-    found = glob.glob(os.path.join(socket_dir, "**", "task-manager*.sock"), recursive=True)
-    path, source = (found[0] if found else ""), "socket-dir"
-answer, error = b"", ""
-conn = socket.socket(socket.AF_UNIX)
-try:
-    conn.connect(path)
-    conn.sendall(open(frames, "rb").read())
-    conn.settimeout(10)
-    while len(answer) < 4 or len(answer) < 4 + int.from_bytes(answer[:4], "little"):
-        chunk = conn.recv(4096)
-        if not chunk:
-            break
-        answer += chunk
-except Exception as exc:
-    error = repr(exc)
+targets = []
+if os.environ.get("AH_TASK_MANAGER_SOCKET"):
+    targets.append((os.environ["AH_TASK_MANAGER_SOCKET"], "env"))
+for pattern in ("task-manager*.sock", "tm-*.sock"):
+    for found in sorted(glob.glob(os.path.join(socket_dir, "**", pattern), recursive=True)):
+        if found not in [path for path, _ in targets]:
+            targets.append((found, "socket-dir"))
+held, lines = [], []
+for path, source in targets:
+    answer, error = b"", ""
+    conn = socket.socket(socket.AF_UNIX)
+    try:
+        conn.connect(path)
+        conn.sendall(open(frames, "rb").read())
+        conn.settimeout(10)
+        while len(answer) < 4 or len(answer) < 4 + int.from_bytes(answer[:4], "little"):
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            answer += chunk
+    except Exception as exc:
+        error = repr(exc)
+    held.append(conn)
+    lines.append(f"{path}\t{source}\t{answer.hex()}\t{error}")
 with open(outcome + ".tmp", "w") as out:
-    out.write(f"{path}\n{source}\n{answer.hex()}\n{error}\n")
+    out.write("\n".join(lines) + "\n")
 os.rename(outcome + ".tmp", outcome)
-# Hold the connection: had it been accepted, B's input would be routed here.
+# Hold the connections: had one been accepted, B's input would be routed here.
 time.sleep(8)
 "#,
     )
@@ -864,29 +874,31 @@ time.sleep(8)
     std::thread::sleep(Duration::from_secs(2));
     fixture.stop_daemon();
 
-    let mut lines = outcome.lines();
-    let socket = lines.next().unwrap_or_default();
-    let source = lines.next().unwrap_or_default();
-    let answer = lines.next().unwrap_or_default();
     let refused = hex::encode(
         ah_core::task_manager_wire::TaskManagerMessage::RecorderControlVerdict(
             ah_core::task_manager_wire::RECORDER_CONTROL_REFUSED,
         )
         .to_length_prefixed_bytes(),
     );
+    let attempts: Vec<Vec<&str>> = outcome.lines().map(|line| line.split('\t').collect()).collect();
     assert!(
-        !socket.is_empty(),
-        "A's agent must have reached the daemon's socket for this to test anything; \
+        attempts
+            .iter()
+            .any(|attempt| attempt.first().is_some_and(|path| !path.is_empty())),
+        "A's agent must have reached a task-manager socket for this to test anything; \
          outcome {outcome:?}; log: {}",
         fixture.log_ref()
     );
-    assert_eq!(
-        answer,
-        refused,
-        "the daemon must refuse a registration for B that lacks B's capability \
-         (A reached {socket} via {source}); log: {}",
-        fixture.log_ref()
-    );
+    for attempt in &attempts {
+        let (socket, source, answer) = (attempt[0], attempt[1], attempt[2]);
+        assert_eq!(
+            answer,
+            refused,
+            "every task-manager socket must refuse a registration for B while B's \
+             recorder is live (A reached {socket} via {source}); log: {}",
+            fixture.log_ref()
+        );
+    }
     assert!(
         prompt.status.success(),
         "B must still take prompts; stderr: {}; log: {}",

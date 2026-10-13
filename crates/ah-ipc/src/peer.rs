@@ -1,0 +1,520 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Who is on the other end of an accepted connection, as the kernel recorded
+//! it when the peer called `connect(2)` — never what the peer says about
+//! itself.
+//!
+//! A sandboxed process can name any session, present any bytes and write any
+//! file its sandbox posture lets it write (a dynamic-posture Linux sandbox
+//! leaves `$HOME` writable). What it cannot change is the namespace it runs
+//! in. [`PeerProcess::sandbox_attestation`] answers the one question that
+//! rests on that: does the peer run outside every sandbox this user's Agent
+//! Harbor processes start?
+//!
+//! * **Linux.** Every Agent Harbor sandbox puts its workload in a new user
+//!   *and* PID namespace (`sandbox-core`, `NamespaceConfig { user_ns: true,
+//!   pid_ns: true, .. }`), and a process can never leave its PID namespace.
+//!   The peer is unsandboxed when it runs as this process's user in this
+//!   process's PID namespace: its `NSpid` chain in `/proc/<pid>/status` is as
+//!   long as this process's own. The pid comes from `SO_PEERCRED`, which the
+//!   kernel translates into this namespace (`0` when the peer is not visible
+//!   from it). The `/proc` entry is read through a pidfd taken at accept
+//!   (`SO_PEERPIDFD`, Linux ≥ 6.5; `pidfd_open` before that), and the answer
+//!   only counts if that pidfd's process is still alive after the read: a
+//!   living process's pid cannot have been handed to another one.
+//!   `/proc/<pid>/status` is readable even for a non-dumpable peer. A
+//!   confinement that creates no PID namespace for the process it runs is not
+//!   seen by this check; `sandbox-third-party-profile` is one (its first
+//!   process stays in the parent PID namespace), and no launcher uses it.
+//! * **macOS.** The peer is unsandboxed when it runs as this user and the
+//!   kernel reports no Seatbelt profile for it (`sandbox_check`).
+//! * **Windows** and unknown peers: [`SandboxAttestation::Unknown`].
+
+/// The kernel's account of a connected peer. See the module documentation.
+pub struct PeerProcess {
+    inner: Inner,
+}
+
+enum Inner {
+    Unknown,
+    #[cfg(unix)]
+    Unix {
+        uid: u32,
+        pid: Option<i32>,
+        #[cfg(target_os = "linux")]
+        pidfd: Option<std::os::fd::OwnedFd>,
+    },
+}
+
+/// Whether a peer runs outside every sandbox. See [`PeerProcess::sandbox_attestation`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SandboxAttestation {
+    /// The peer runs as this user, outside every sandbox.
+    Unsandboxed,
+    /// The peer runs inside a sandbox, or as another user. Carries why.
+    Sandboxed(String),
+    /// This platform, kernel or connection cannot tell. Carries why.
+    Unknown(String),
+}
+
+impl std::fmt::Debug for PeerProcess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.inner {
+            Inner::Unknown => f.write_str("PeerProcess(unknown)"),
+            #[cfg(unix)]
+            Inner::Unix { uid, pid, .. } => {
+                f.debug_struct("PeerProcess").field("uid", uid).field("pid", pid).finish()
+            }
+        }
+    }
+}
+
+impl PeerProcess {
+    /// A peer nothing is known about: a connection that did not come from a
+    /// socket (an in-memory pipe), or a platform without peer credentials. It
+    /// is never attested as unsandboxed.
+    pub fn unknown() -> Self {
+        Self {
+            inner: Inner::Unknown,
+        }
+    }
+
+    /// The peer of a connected Unix-domain socket.
+    #[cfg(unix)]
+    pub fn of_unix_stream(stream: &tokio::net::UnixStream) -> Self {
+        use std::os::fd::AsRawFd as _;
+        let Ok(cred) = stream.peer_cred() else {
+            return Self::unknown();
+        };
+        #[cfg(target_os = "linux")]
+        let pidfd = linux::peer_pidfd(stream.as_raw_fd(), cred.pid());
+        #[cfg(not(target_os = "linux"))]
+        let _ = stream.as_raw_fd();
+        Self {
+            inner: Inner::Unix {
+                uid: cred.uid(),
+                pid: cred.pid(),
+                #[cfg(target_os = "linux")]
+                pidfd,
+            },
+        }
+    }
+
+    /// The peer's process id in this process's PID namespace, when known.
+    pub fn pid(&self) -> Option<i32> {
+        match &self.inner {
+            Inner::Unknown => None,
+            #[cfg(unix)]
+            Inner::Unix { pid, .. } => *pid,
+        }
+    }
+
+    /// Whether the peer runs outside every sandbox. See the module
+    /// documentation for what that is measured by on each platform.
+    pub fn sandbox_attestation(&self) -> SandboxAttestation {
+        match &self.inner {
+            Inner::Unknown => SandboxAttestation::Unknown(
+                "the connection carries no kernel peer credentials".to_string(),
+            ),
+            #[cfg(target_os = "linux")]
+            Inner::Unix { uid, pid, pidfd } => linux::attest(*uid, *pid, pidfd.as_ref()),
+            #[cfg(target_os = "macos")]
+            Inner::Unix { uid, pid } => macos::attest(*uid, *pid),
+            #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+            Inner::Unix { .. } => SandboxAttestation::Unknown(
+                "peer sandbox attestation is not implemented on this platform".to_string(),
+            ),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::SandboxAttestation;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+
+    /// `SO_PEERPIDFD` (Linux 6.5); not every libc release names it yet.
+    const SO_PEERPIDFD: libc::c_int = 77;
+
+    pub(super) fn peer_pidfd(socket: RawFd, pid: Option<i32>) -> Option<OwnedFd> {
+        let mut fd: libc::c_int = -1;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `fd` and `len` are valid for writes of the sizes given.
+        let rc = unsafe {
+            libc::getsockopt(
+                socket,
+                libc::SOL_SOCKET,
+                SO_PEERPIDFD,
+                (&mut fd as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        if rc == 0 && fd >= 0 {
+            // SAFETY: the kernel just handed us this descriptor.
+            return Some(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+        // Older kernels: open one for the pid `SO_PEERCRED` reported. The pid
+        // could in principle have been reused in between; `SO_PEERPIDFD`
+        // closes that window where it exists.
+        let pid = pid.filter(|pid| *pid > 0)?;
+        // SAFETY: pidfd_open takes a pid and flags and returns a new fd or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        let fd = RawFd::try_from(fd).ok().filter(|fd| *fd >= 0)?;
+        // SAFETY: as above.
+        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn pidfd_alive(pidfd: &OwnedFd) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd.as_raw_fd(),
+                0,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        rc == 0
+    }
+
+    /// Length of the `NSpid:` chain in a `/proc/<pid>/status`: how many PID
+    /// namespaces, from this `/proc`'s down, the process is nested in.
+    fn nspid_depth(status: &str) -> Option<usize> {
+        let line = status.lines().find_map(|line| line.strip_prefix("NSpid:"))?;
+        let depth = line.split_whitespace().count();
+        (depth > 0).then_some(depth)
+    }
+
+    pub(super) fn attest(
+        uid: u32,
+        pid: Option<i32>,
+        pidfd: Option<&OwnedFd>,
+    ) -> SandboxAttestation {
+        // SAFETY: geteuid cannot fail.
+        let own_uid = unsafe { libc::geteuid() };
+        if uid != own_uid {
+            return SandboxAttestation::Sandboxed(format!(
+                "the peer runs as uid {uid}, not as this process's uid {own_uid}"
+            ));
+        }
+        let Some(pid) = pid.filter(|pid| *pid > 0) else {
+            return SandboxAttestation::Sandboxed(
+                "the peer is not visible from this PID namespace".to_string(),
+            );
+        };
+        let Some(pidfd) = pidfd else {
+            return SandboxAttestation::Unknown("no pidfd could be taken for the peer".to_string());
+        };
+        // `/proc` must be this namespace's, or a pid from SO_PEERCRED would
+        // name some other process in it.
+        // SAFETY: getpid cannot fail.
+        let own_pid = unsafe { libc::getpid() };
+        let proc_is_ours = std::fs::read_link("/proc/self")
+            .ok()
+            .and_then(|link| link.to_str()?.parse::<i32>().ok())
+            == Some(own_pid);
+        if !proc_is_ours {
+            return SandboxAttestation::Unknown(
+                "/proc is not mounted for this process's PID namespace".to_string(),
+            );
+        }
+        let own = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .as_deref()
+            .and_then(nspid_depth);
+        let peer = std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .ok()
+            .as_deref()
+            .and_then(nspid_depth);
+        // What was just read describes the peer only if the peer is still the
+        // process holding that pid.
+        if !pidfd_alive(pidfd) {
+            return SandboxAttestation::Unknown(
+                "the peer exited before it could be attested".to_string(),
+            );
+        }
+        match (own, peer) {
+            (Some(own), Some(peer)) if own == peer => SandboxAttestation::Unsandboxed,
+            (Some(own), Some(peer)) => SandboxAttestation::Sandboxed(format!(
+                "the peer runs in a nested PID namespace ({peer} levels deep, this process {own})"
+            )),
+            _ => SandboxAttestation::Unknown(
+                "the PID namespace nesting of the peer could not be read".to_string(),
+            ),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::nspid_depth;
+
+        #[test]
+        fn nspid_depth_counts_the_namespace_chain() {
+            assert_eq!(nspid_depth("Name:\tx\nNSpid:\t42\n"), Some(1));
+            assert_eq!(nspid_depth("NSpid:\t4242\t1\nNStgid:\t4242\t1\n"), Some(2));
+            assert_eq!(nspid_depth("Name:\tx\n"), None);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::SandboxAttestation;
+
+    unsafe extern "C" {
+        /// libsystem_sandbox: non-zero when `pid` runs under a Seatbelt
+        /// profile (with a null operation and `SANDBOX_FILTER_NONE`).
+        fn sandbox_check(
+            pid: libc::pid_t,
+            operation: *const libc::c_char,
+            filter_type: libc::c_int,
+            ...
+        ) -> libc::c_int;
+    }
+
+    pub(super) fn attest(uid: u32, pid: Option<i32>) -> SandboxAttestation {
+        // SAFETY: geteuid cannot fail.
+        let own_uid = unsafe { libc::geteuid() };
+        if uid != own_uid {
+            return SandboxAttestation::Sandboxed(format!(
+                "the peer runs as uid {uid}, not as this process's uid {own_uid}"
+            ));
+        }
+        let Some(pid) = pid.filter(|pid| *pid > 0) else {
+            return SandboxAttestation::Unknown("the peer's pid is unknown".to_string());
+        };
+        // SAFETY: a null operation with SANDBOX_FILTER_NONE (0) takes no
+        // further arguments.
+        let sandboxed = unsafe { sandbox_check(pid, std::ptr::null(), 0) };
+        if sandboxed == 0 {
+            SandboxAttestation::Unsandboxed
+        } else {
+            SandboxAttestation::Sandboxed("the peer runs under a Seatbelt profile".to_string())
+        }
+    }
+}
+
+/// A process inside a new user and PID namespace — the shape of every Agent
+/// Harbor Linux sandbox — connected to a socket, for tests of what such a
+/// process can and cannot do through it.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod nested_namespace_peer {
+    use std::ffi::CString;
+    use std::io::{self, Read as _};
+    use std::os::fd::{FromRawFd as _, RawFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Path;
+
+    /// The forked peer. Dropping it kills it.
+    pub struct NestedNamespacePeer {
+        pid: libc::pid_t,
+        output: Option<std::fs::File>,
+    }
+
+    impl NestedNamespacePeer {
+        /// Everything the peer read from its connection, until the other end
+        /// closed it. Blocking.
+        pub fn read_until_closed(&mut self) -> io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            if let Some(mut output) = self.output.take() {
+                output.read_to_end(&mut bytes)?;
+            }
+            Ok(bytes)
+        }
+
+        /// How the peer ended: `0` when it connected and wrote its opener,
+        /// non-zero (see [`spawn`]) when it could not.
+        pub fn wait(mut self) -> io::Result<i32> {
+            self.output.take();
+            let mut status = 0;
+            // SAFETY: waits for our own child.
+            let rc = unsafe { libc::waitpid(self.pid, &mut status, 0) };
+            self.pid = 0;
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status)
+            } else {
+                -1
+            })
+        }
+    }
+
+    impl Drop for NestedNamespacePeer {
+        fn drop(&mut self) {
+            if self.pid > 0 {
+                // SAFETY: our own child; its child dies with it (PDEATHSIG).
+                unsafe {
+                    libc::kill(self.pid, libc::SIGKILL);
+                    libc::waitpid(self.pid, std::ptr::null_mut(), 0);
+                }
+            }
+        }
+    }
+
+    /// Exit codes of the peer when a step fails: 10 `unshare`, 11 `fork`,
+    /// 12 `socket`, 13 `connect`, 14 `write`.
+    ///
+    /// Fork a child that enters a new user and PID namespace, and a grandchild
+    /// — the new namespace's init — that connects to `socket`, writes
+    /// `opener`, and copies everything it then reads into a pipe this process
+    /// reads with [`NestedNamespacePeer::read_until_closed`].
+    pub fn spawn(socket: &Path, opener: &[u8]) -> io::Result<NestedNamespacePeer> {
+        let path = CString::new(socket.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in socket path"))?;
+        // SAFETY: zeroed sockaddr_un is a valid value.
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let bytes = path.as_bytes_with_nul();
+        if bytes.len() > addr.sun_path.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "socket path too long",
+            ));
+        }
+        for (slot, byte) in addr.sun_path.iter_mut().zip(bytes) {
+            *slot = *byte as libc::c_char;
+        }
+        let opener = opener.to_vec();
+
+        let mut pipe: [RawFd; 2] = [-1, -1];
+        // SAFETY: `pipe` has room for two fds.
+        if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let [read_end, write_end] = pipe;
+
+        // SAFETY: the child only makes async-signal-safe system calls on data
+        // prepared above, then `_exit`s.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            let error = io::Error::last_os_error();
+            // SAFETY: closing our own fds.
+            unsafe {
+                libc::close(read_end);
+                libc::close(write_end);
+            }
+            return Err(error);
+        }
+        if pid == 0 {
+            // SAFETY: see above.
+            unsafe { child(&addr, &opener, read_end, write_end) }
+        }
+        // SAFETY: the parent keeps only the read end.
+        unsafe { libc::close(write_end) };
+        Ok(NestedNamespacePeer {
+            pid,
+            // SAFETY: we own `read_end`.
+            output: Some(unsafe { std::fs::File::from_raw_fd(read_end) }),
+        })
+    }
+
+    unsafe fn child(
+        addr: &libc::sockaddr_un,
+        opener: &[u8],
+        read_end: RawFd,
+        write_end: RawFd,
+    ) -> ! {
+        unsafe {
+            libc::close(read_end);
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWPID) != 0 {
+                libc::_exit(10);
+            }
+            let inner = libc::fork();
+            if inner < 0 {
+                libc::_exit(11);
+            }
+            if inner > 0 {
+                libc::close(write_end);
+                let mut status = 0;
+                libc::waitpid(inner, &mut status, 0);
+                libc::_exit(if libc::WIFEXITED(status) {
+                    libc::WEXITSTATUS(status)
+                } else {
+                    1
+                });
+            }
+            // The new PID namespace's init.
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            if fd < 0 {
+                libc::_exit(12);
+            }
+            if libc::connect(
+                fd,
+                (addr as *const libc::sockaddr_un).cast(),
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            ) != 0
+            {
+                libc::_exit(13);
+            }
+            let mut written = 0;
+            while written < opener.len() {
+                let n = libc::write(
+                    fd,
+                    opener[written..].as_ptr().cast(),
+                    opener.len() - written,
+                );
+                if n <= 0 {
+                    libc::_exit(14);
+                }
+                written += n as usize;
+            }
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+                if n <= 0 {
+                    break;
+                }
+                libc::write(write_end, buf.as_ptr().cast(), n as usize);
+            }
+            libc::_exit(0);
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn this_process_is_unsandboxed_and_a_nested_pid_namespace_is_not() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peer.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+
+        // A peer in this process's own namespaces.
+        let _client = tokio::net::UnixStream::connect(&path).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        let peer = PeerProcess::of_unix_stream(&server);
+        assert_eq!(peer.pid(), Some(std::process::id() as i32));
+        assert_eq!(peer.sandbox_attestation(), SandboxAttestation::Unsandboxed);
+
+        // A peer in a new user + PID namespace, as every sandbox runs its
+        // workload.
+        let nested = nested_namespace_peer::spawn(&path, b"x").expect("fork the nested peer");
+        let (server, _) = listener.accept().await.expect("accept the nested peer");
+        let peer = PeerProcess::of_unix_stream(&server);
+        assert!(
+            matches!(peer.sandbox_attestation(), SandboxAttestation::Sandboxed(_)),
+            "a process in a nested PID namespace must not attest as unsandboxed: {:?}",
+            peer.sandbox_attestation()
+        );
+        drop(server);
+        assert_eq!(
+            nested.wait().expect("wait"),
+            0,
+            "the nested peer must have connected"
+        );
+
+        assert!(matches!(
+            PeerProcess::unknown().sandbox_attestation(),
+            SandboxAttestation::Unknown(_)
+        ));
+    }
+}

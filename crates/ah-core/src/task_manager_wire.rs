@@ -212,11 +212,13 @@ pub enum TaskManagerMessage {
     /// and from [`Self::RegisterPromptSubscriber`]. Appended last to keep every
     /// prior SSZ union selector stable.
     ///
-    /// The payload carries the session's
-    /// [`crate::recorder_control::RecorderControlCapability`]: the task manager
-    /// answers with [`Self::RecorderControlVerdict`] and serves the connection
-    /// only when the capability matches the session's binding. Naming a
-    /// session id is not enough — every agent can reach this socket.
+    /// Naming a session id is not enough — every agent can reach this socket.
+    /// The task manager answers with [`Self::RecorderControlVerdict`] and
+    /// serves the connection only when the kernel attests that the connecting
+    /// process runs outside every sandbox and the session has no live recorder
+    /// of another identity; the payload's
+    /// [`crate::recorder_control::RecorderControlCapability`] is that identity
+    /// (see [`crate::recorder_control`]).
     ///
     /// After an accepted verdict the recorder sends [`Self::BacklogFloor`]
     /// with the PTY byte offset of the next `PtyData` it forwards, and again
@@ -226,22 +228,27 @@ pub enum TaskManagerMessage {
     RegisterRecorderControl(RegisterRecorderControlPayload),
     /// Task manager → PTY recorder: the answer to a
     /// [`Self::RegisterRecorderControl`] opener —
-    /// [`RECORDER_CONTROL_ACCEPTED`] or [`RECORDER_CONTROL_REFUSED`]. A refused
-    /// connection is closed after it; the recorder must not retry with the same
-    /// capability, which will be refused again. Appended last to keep every
-    /// prior SSZ union selector stable.
+    /// [`RECORDER_CONTROL_ACCEPTED`] or [`RECORDER_CONTROL_REFUSED`]. It is the
+    /// first frame the task manager sends on the connection, so no input can
+    /// reach the recorder before it. A refused connection is closed after it; a
+    /// recorder may retry later (with backoff), since a live recorder of
+    /// another identity that held the session may since have gone. Appended
+    /// last to keep every prior SSZ union selector stable.
     RecorderControlVerdict(u8),
 }
 
 /// [`TaskManagerMessage::RecorderControlVerdict`]: the registration was
 /// authorised and the connection is the session's recorder control route.
 pub const RECORDER_CONTROL_ACCEPTED: u8 = 1;
-/// [`TaskManagerMessage::RecorderControlVerdict`]: the capability did not
-/// match the session's binding (or the session has none).
+/// [`TaskManagerMessage::RecorderControlVerdict`]: the registration was
+/// refused — the connecting process is not attested to run outside every
+/// sandbox, or another live recorder holds the session.
 pub const RECORDER_CONTROL_REFUSED: u8 = 0;
 
 /// Payload for [`TaskManagerMessage::RegisterRecorderControl`].
-#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+///
+/// `Debug` never prints the capability.
+#[derive(Clone, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct RegisterRecorderControlPayload {
     /// UTF-8 session id bytes.
     pub session_id: Vec<u8>,
@@ -251,6 +258,22 @@ pub struct RegisterRecorderControlPayload {
     pub session_socket: Vec<u8>,
     /// The session's [`crate::recorder_control::RecorderControlCapability`].
     pub capability: Vec<u8>,
+}
+
+impl std::fmt::Debug for RegisterRecorderControlPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisterRecorderControlPayload")
+            .field("session_id", &String::from_utf8_lossy(&self.session_id))
+            .field(
+                "session_socket",
+                &String::from_utf8_lossy(&self.session_socket),
+            )
+            .field(
+                "capability",
+                &format_args!("<{} bytes redacted>", self.capability.len()),
+            )
+            .finish()
+    }
 }
 
 impl RegisterRecorderControlPayload {
@@ -1368,6 +1391,17 @@ mod tests {
         let payload = RegisterRecorderControlPayload::new("ses-1", None, &capability);
         assert_eq!(payload.session_socket_path(), None);
         assert_eq!(payload.capability, capability.as_bytes());
+        // Frames are logged with `{:?}`; the capability must never be.
+        let printed = format!(
+            "{:?}",
+            TaskManagerMessage::RegisterRecorderControl(payload.clone())
+        );
+        assert!(
+            !printed.contains(&format!("{:?}", capability.as_bytes()))
+                && !printed.contains(&hex::encode(capability.as_bytes())),
+            "the capability leaked into Debug output: {printed}"
+        );
+        assert!(printed.contains("ses-1"), "{printed}");
     }
 
     /// The publication barrier must be announced *in band* and strictly after

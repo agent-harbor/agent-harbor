@@ -2210,17 +2210,19 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             path = %tm_pre.socket_path.display(),
             "daemon recording aggregator listening"
         );
-        handlers.push(ah_server::lifecycle::BoundListenerWithHandler::new(
-            tm_pre,
-            move |stream| {
-                let agg = aggregator.clone();
-                async move {
-                    if let Err(err) = agg.handle_connection(stream).await {
-                        warn!(?err, "task_manager_sock session ended with error");
+        handlers.push(
+            ah_server::lifecycle::BoundListenerWithHandler::new_with_peer(
+                tm_pre,
+                move |stream, peer| {
+                    let agg = aggregator.clone();
+                    async move {
+                        if let Err(err) = agg.handle_connection_from(stream, peer).await {
+                            warn!(?err, "task_manager_sock session ended with error");
+                        }
                     }
-                }
-            },
-        ));
+                },
+            ),
+        );
     }
 
     // Phase 3: spawn the accept loop as a background tokio task BEFORE

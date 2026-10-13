@@ -8,12 +8,14 @@
 //! `InjectInput` / `Signal` / `PtyResize`. This module owns that connection for
 //! the recorder's whole life:
 //!
-//! * it registers with the session's [`RecorderControlCapability`] (see
-//!   `ah_core::recorder_control`) and waits for the task manager's verdict. A
-//!   refusal is final: the capability will not start matching later;
+//! * it registers with this recorder's [`RecorderControlCapability`] (see
+//!   `ah_core::recorder_control`) and waits for the task manager's verdict;
 //! * it reconnects — with backoff, for as long as the recorder runs — when the
 //!   connection is lost, so a session outlives a daemon restart and can still be
-//!   streamed and steered from the new daemon;
+//!   streamed and steered from the new daemon. A refusal is retried the same
+//!   way: the live recorder of another identity that held the session may go;
+//! * frames that must not be lost (the child's `ExitStatus`) wait for the next
+//!   connection when there is none;
 //! * after every (re)registration it announces with `BacklogFloor` the PTY byte
 //!   offset of the next `PtyData` and resends the most recent output it kept
 //!   ([`RING_BYTES`]), which covers what the recorder may not have flushed to
@@ -75,8 +77,14 @@ pub struct LinkConfig {
 }
 
 enum Command {
-    Pty { offset: u64, data: Vec<u8> },
+    Pty {
+        offset: u64,
+        data: Vec<u8>,
+    },
+    /// May be dropped while there is no connection (a resize).
     Frame(Box<TaskManagerMessage>),
+    /// Delivered on this or a later connection.
+    Reliable(Box<TaskManagerMessage>),
     Close(oneshot::Sender<()>),
 }
 
@@ -109,9 +117,10 @@ impl RecorderControlLink {
         let _ = self.commands.try_send(Command::Frame(Box::new(frame)));
     }
 
-    /// Queue a frame that must not be dropped (the child's `ExitStatus`).
+    /// Queue a frame that must not be dropped (the child's `ExitStatus`): it
+    /// waits for the next connection if there is none.
     pub async fn send_frame(&self, frame: TaskManagerMessage) {
-        let _ = self.commands.send(Command::Frame(Box::new(frame))).await;
+        let _ = self.commands.send(Command::Reliable(Box::new(frame))).await;
     }
 
     /// Deliver what is queued (within `timeout`) and close the connection.
@@ -169,6 +178,10 @@ struct Link {
     ring: Ring,
     /// PTY offset just past the last output received from the recorder.
     next_offset: u64,
+    /// [`Command::Reliable`] frames not yet written to a connection.
+    pending: VecDeque<TaskManagerMessage>,
+    /// Whether a refusal was already logged.
+    refused_before: bool,
 }
 
 enum Outcome {
@@ -185,6 +198,8 @@ async fn run(config: LinkConfig, routes: InboundRoutes, commands: mpsc::Receiver
         routes,
         commands,
         ring: Ring::default(),
+        pending: VecDeque::new(),
+        refused_before: false,
     };
     let mut backoff = RECONNECT_MIN;
     let mut connected_before = false;
@@ -209,10 +224,8 @@ async fn run(config: LinkConfig, routes: InboundRoutes, commands: mpsc::Receiver
                 }
             }
             Ok(None) => {
-                // Refused: the capability will never match. Stop forwarding,
-                // but keep draining so the recorder never blocks on the queue.
-                link.drain_until_closed().await;
-                return;
+                // Refused. Another live recorder held the session; it may go,
+                // so try again after the backoff like any failed connect.
             }
             Err(error) => {
                 debug!(
@@ -231,6 +244,7 @@ async fn run(config: LinkConfig, routes: InboundRoutes, commands: mpsc::Receiver
                 command = link.commands.recv() => match command {
                     Some(Command::Pty { offset, data }) => link.remember(offset, &data),
                     Some(Command::Frame(_)) => {}
+                    Some(Command::Reliable(frame)) => link.pending.push_back(*frame),
                     Some(Command::Close(done)) => {
                         let _ = done.send(());
                         return;
@@ -279,11 +293,13 @@ impl Link {
                 Ok(Some((reader, writer)))
             }
             TaskManagerMessage::RecorderControlVerdict(_) => {
-                warn!(
-                    session_id = %self.config.session_id,
-                    "the task manager refused this recorder's control registration; the \
-                     session cannot be streamed or steered through it"
-                );
+                if !std::mem::replace(&mut self.refused_before, true) {
+                    warn!(
+                        session_id = %self.config.session_id,
+                        "the task manager refused this recorder's control registration; \
+                         retrying with backoff"
+                    );
+                }
                 Ok(None)
             }
             other => Err(std::io::Error::new(
@@ -331,6 +347,12 @@ impl Link {
             }
             sent_up_to = offset + chunk.len() as u64;
         }
+        while let Some(frame) = self.pending.pop_front() {
+            if frame.write_to(writer).await.is_err() {
+                self.pending.push_front(frame);
+                return Outcome::Lost;
+            }
+        }
 
         loop {
             let command = tokio::select! {
@@ -350,6 +372,13 @@ impl Link {
                     TaskManagerMessage::PtyData(data)
                 }
                 Some(Command::Frame(frame)) => *frame,
+                Some(Command::Reliable(frame)) => {
+                    if frame.write_to(writer).await.is_err() {
+                        self.pending.push_back(*frame);
+                        return Outcome::Lost;
+                    }
+                    continue;
+                }
                 Some(Command::Close(done)) => {
                     let _ = done.send(());
                     return Outcome::Closed;
@@ -358,16 +387,6 @@ impl Link {
             };
             if frame.write_to(writer).await.is_err() {
                 return Outcome::Lost;
-            }
-        }
-    }
-
-    /// After a refusal: swallow commands until the recorder closes the link.
-    async fn drain_until_closed(&mut self) {
-        while let Some(command) = self.commands.recv().await {
-            if let Command::Close(done) = command {
-                let _ = done.send(());
-                return;
             }
         }
     }
@@ -509,12 +528,13 @@ mod tests {
             TaskManagerMessage::PtyData(b"before-".to_vec())
         );
 
-        // The daemon goes away. Output produced meanwhile is kept.
+        // The daemon goes away. Output produced meanwhile is kept, and so is
+        // the child's exit status, which must reach the next daemon.
         drop(first);
         drop(listener);
         let _ = std::fs::remove_file(&socket);
-        tokio::time::sleep(Duration::from_millis(200)).await;
         link.forward_pty(7, b"during-");
+        link.send_frame(TaskManagerMessage::ExitStatus(3)).await;
 
         let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket).expect("rebind");
         let (mut second, payload) =
@@ -537,6 +557,11 @@ mod tests {
             next_frame(&mut second).await,
             TaskManagerMessage::PtyData(b"during-".to_vec())
         );
+        assert_eq!(
+            next_frame(&mut second).await,
+            TaskManagerMessage::ExitStatus(3),
+            "an exit status queued while disconnected must survive the reconnect"
+        );
         link.forward_pty(14, b"after");
         assert_eq!(
             next_frame(&mut second).await,
@@ -557,9 +582,10 @@ mod tests {
     }
 
     /// A gap in the forwarded output (frames the queue dropped) is announced
-    /// with a new floor; a refusal stops the link for good.
+    /// with a new floor; a refused recorder tries again and is served once
+    /// accepted.
     #[tokio::test]
-    async fn gaps_are_announced_and_a_refusal_is_final() {
+    async fn gaps_are_announced_and_a_refused_recorder_retries() {
         let dir = tempfile::tempdir().expect("tempdir");
         let socket = dir.path().join("tm.sock");
         let (routes, _inject_rx, _signal_rx, _resize_rx) = routes();
@@ -605,9 +631,22 @@ mod tests {
             },
             routes,
         );
-        let (_stream, _) = accept_registration(&mut listener, RECORDER_CONTROL_REFUSED).await;
-        let retried = tokio::time::timeout(Duration::from_millis(800), listener.accept()).await;
-        assert!(retried.is_err(), "a refused recorder must not retry");
+        let (_stream, first) = accept_registration(&mut listener, RECORDER_CONTROL_REFUSED).await;
+        let (mut stream, retry) =
+            accept_registration(&mut listener, RECORDER_CONTROL_ACCEPTED).await;
+        assert_eq!(
+            retry.capability, first.capability,
+            "the same recorder retries"
+        );
+        assert_eq!(
+            next_frame(&mut stream).await,
+            TaskManagerMessage::BacklogFloor(0)
+        );
+        refused.forward_pty(0, b"served");
+        assert_eq!(
+            next_frame(&mut stream).await,
+            TaskManagerMessage::PtyData(b"served".to_vec())
+        );
         refused.close(Duration::from_secs(5)).await;
     }
 }

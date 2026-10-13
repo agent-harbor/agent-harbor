@@ -422,22 +422,24 @@ pub trait TaskController: Send + Sync {
     /// [`Self::inject_message`], [`Self::inject_bytes`] and
     /// [`Self::inject_resize`] reach a CLI-launched session's PTY.
     ///
-    /// `sender` carries frames back to the recorder; `session_socket` is the
-    /// recorder's follower socket when it serves one. `owner_digest` is the
-    /// digest of the capability the aggregator verified the recorder against
-    /// (`ah_core::recorder_control`): a live registration is only ever
-    /// replaced by the same owner reconnecting, never by another one, and an
-    /// error here makes the aggregator refuse the connection. A controller with
-    /// no terminal registry refuses, and the aggregator keeps the connection
-    /// open for its terminal frames regardless.
+    /// `claim` is what `ah_core::recorder_control::authorize` made of the
+    /// registration — only a process attested to run outside every sandbox
+    /// gets one. `sender` carries frames back to the recorder; on success the
+    /// accepted verdict has been queued on it ahead of anything else.
+    /// `session_socket` is the recorder's follower socket when it serves one.
+    /// A live registration is only ever replaced by the same owner
+    /// reconnecting, never by another one; a refusal here makes the aggregator
+    /// refuse the connection. A controller with no terminal registry refuses.
     async fn attach_recorder_control(
         &self,
-        session_id: &str,
+        claim: &ah_core::recorder_control::RecorderControlClaim,
         _sender: tokio::sync::mpsc::UnboundedSender<TaskManagerMessage>,
         _session_socket: Option<PathBuf>,
-        _owner_digest: &str,
-    ) -> anyhow::Result<()> {
-        anyhow::bail!("this controller cannot adopt the recorder of session {session_id}")
+    ) -> Result<(), ah_core::recorder_control::Refusal> {
+        Err(ah_core::recorder_control::Refusal::new(format!(
+            "this controller cannot adopt the recorder of session {}",
+            claim.session_id()
+        )))
     }
 
     /// Undo [`Self::attach_recorder_control`] if `sender` is still the
@@ -614,19 +616,11 @@ impl TaskController for TaskExecutor {
 
     async fn attach_recorder_control(
         &self,
-        session_id: &str,
+        claim: &ah_core::recorder_control::RecorderControlClaim,
         sender: tokio::sync::mpsc::UnboundedSender<TaskManagerMessage>,
         session_socket: Option<PathBuf>,
-        owner_digest: &str,
-    ) -> anyhow::Result<()> {
-        TaskExecutor::attach_recorder_control(
-            self,
-            session_id,
-            sender,
-            session_socket,
-            owner_digest,
-        )
-        .await
+    ) -> Result<(), ah_core::recorder_control::Refusal> {
+        TaskExecutor::attach_recorder_control(self, claim, sender, session_socket).await
     }
 
     async fn detach_recorder_control(

@@ -65,8 +65,15 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
     }
 }
 
+/// Session id → digest of its registered recorder's capability.
+type RecorderOwners = Arc<Mutex<HashMap<String, String>>>;
+
 enum TaskManagerConnectionRegistration {
-    Recorder(String),
+    /// A PTY recorder's control opener, with the capability it presented.
+    Recorder {
+        session_id: String,
+        capability: Vec<u8>,
+    },
     EventRunner {
         session_id: String,
         advertise_terminal_publication: bool,
@@ -1381,6 +1388,9 @@ pub struct GenericLocalTaskManager {
     status_watchers: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<TaskState>>>>,
     /// Channels for sending control/input messages back to recorders
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+    /// Identity (`ah_core::recorder_control` capability digest) of each
+    /// session's registered recorder, so a live one is only replaced by itself.
+    recorder_owners: RecorderOwners,
     /// Per-session list of "prompt subscriber" senders. The launcher
     /// (`ah tui acp-client`) opens a side connection with a `prompt:`
     /// session-id prefix to request SendPrompt forwarding without
@@ -1754,6 +1764,7 @@ impl GenericLocalTaskManager {
         let event_senders = Arc::new(Mutex::new(HashMap::new()));
         let status_watchers = Arc::new(Mutex::new(HashMap::new()));
         let recorder_senders = Arc::new(Mutex::new(HashMap::new()));
+        let recorder_owners = RecorderOwners::default();
         let prompt_subscribers = PromptSubscriberRegistry::new();
         let stop_requested_sessions = Arc::new(Mutex::new(HashSet::new()));
         let accept_loop_running = Arc::new(Mutex::new(false));
@@ -1769,6 +1780,7 @@ impl GenericLocalTaskManager {
             event_senders,
             status_watchers,
             recorder_senders,
+            recorder_owners,
             prompt_subscribers,
             stop_requested_sessions,
             accept_loop_running,
@@ -2119,6 +2131,7 @@ impl GenericLocalTaskManager {
         let event_senders = Arc::clone(&self.event_senders);
         let status_watchers = Arc::clone(&self.status_watchers);
         let recorder_senders = Arc::clone(&self.recorder_senders);
+        let recorder_owners = Arc::clone(&self.recorder_owners);
         let prompt_subscribers = self.prompt_subscribers.clone();
         let stop_requested_sessions = Arc::clone(&self.stop_requested_sessions);
         let accept_loop_running = Arc::clone(&self.accept_loop_running);
@@ -2130,6 +2143,7 @@ impl GenericLocalTaskManager {
                 event_senders,
                 status_watchers,
                 recorder_senders,
+                recorder_owners,
                 prompt_subscribers,
                 stop_requested_sessions,
                 accept_loop_running,
@@ -2147,11 +2161,13 @@ impl GenericLocalTaskManager {
     }
 
     /// Run the accept loop that handles all incoming recorder connections
+    #[allow(clippy::too_many_arguments)]
     async fn run_accept_loop(
         shared_listener: Arc<TokioMutex<Option<TaskManagerListener>>>,
         event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<SessionEvent>>>>,
         status_watchers: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<TaskState>>>>,
         recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+        recorder_owners: RecorderOwners,
         prompt_subscribers: PromptSubscriberRegistry,
         stop_requested_sessions: Arc<Mutex<HashSet<String>>>,
         accept_loop_running: Arc<Mutex<bool>>,
@@ -2163,28 +2179,31 @@ impl GenericLocalTaskManager {
             let listener_opt = {
                 let mut guard = shared_listener.lock().await;
                 match guard.as_mut() {
-                    Some(listener) => Some(listener.accept().await),
+                    Some(listener) => Some(listener.accept_with_peer().await),
                     None => None,
                 }
             };
 
             match listener_opt {
-                Some(Ok(stream)) => {
+                Some(Ok((stream, peer))) => {
                     tracing::debug!("Accepted recorder connection");
 
                     // Clone the event_senders for the connection handler
                     let event_senders = Arc::clone(&event_senders);
                     let status_watchers = Arc::clone(&status_watchers);
                     let recorder_senders = Arc::clone(&recorder_senders);
+                    let recorder_owners = Arc::clone(&recorder_owners);
                     let prompt_subscribers = prompt_subscribers.clone();
                     let stop_requested_sessions = Arc::clone(&stop_requested_sessions);
 
                     // Handle this connection concurrently by spawning a new task
                     tokio::spawn(Self::handle_recorder_connection(
                         stream,
+                        peer,
                         event_senders,
                         status_watchers,
                         recorder_senders,
+                        recorder_owners,
                         prompt_subscribers,
                         stop_requested_sessions,
                     ));
@@ -2236,9 +2255,9 @@ impl GenericLocalTaskManager {
         recorder_senders: &Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
         session_id: &str,
         identity: &mpsc::WeakUnboundedSender<TaskManagerMessage>,
-    ) {
+    ) -> bool {
         let Some(identity) = identity.upgrade() else {
-            return;
+            return false;
         };
         let mut guard = recorder_senders.lock().unwrap();
         let is_current =
@@ -2246,6 +2265,7 @@ impl GenericLocalTaskManager {
         if is_current {
             guard.remove(session_id);
         }
+        is_current
     }
 
     fn recorder_sender_is_current(
@@ -2263,12 +2283,17 @@ impl GenericLocalTaskManager {
             .is_some_and(|current| current.same_channel(&identity))
     }
 
-    /// Handle a single recorder connection
+    /// Handle a single recorder connection. `peer` is the kernel's account of
+    /// the connecting process: only one attested to run outside every sandbox
+    /// may register as a session's recorder (`crate::recorder_control`).
+    #[allow(clippy::too_many_arguments)]
     async fn handle_recorder_connection(
         mut stream: BoxedIpcStream,
+        peer: ah_ipc::PeerProcess,
         event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<SessionEvent>>>>,
         status_watchers: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<TaskState>>>>,
         recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+        recorder_owners: RecorderOwners,
         prompt_subscribers: PromptSubscriberRegistry,
         stop_requested_sessions: Arc<Mutex<HashSet<String>>>,
     ) {
@@ -2364,19 +2389,35 @@ impl GenericLocalTaskManager {
             return;
         }
 
-        let (session_id, accepts_recorder_control, advertise_terminal_publication) =
-            match registration {
-                TaskManagerConnectionRegistration::Recorder(session_id) => {
-                    (session_id, true, false)
+        let (session_id, recorder_claim, advertise_terminal_publication) = match registration {
+            TaskManagerConnectionRegistration::Recorder {
+                session_id,
+                capability,
+            } => match crate::recorder_control::authorize(&peer, &session_id, &capability) {
+                Ok(claim) => (session_id, Some(claim), false),
+                Err(refusal) => {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        reason = %refusal,
+                        "refusing a recorder-control registration"
+                    );
+                    let _ = TaskManagerMessage::RecorderControlVerdict(
+                        crate::task_manager_wire::RECORDER_CONTROL_REFUSED,
+                    )
+                    .write_to(&mut stream)
+                    .await;
+                    return;
                 }
-                TaskManagerConnectionRegistration::EventRunner {
-                    session_id,
-                    advertise_terminal_publication,
-                } => (session_id, false, advertise_terminal_publication),
-                TaskManagerConnectionRegistration::PromptSubscriber(_) => {
-                    unreachable!("prompt subscriber returned above")
-                }
-            };
+            },
+            TaskManagerConnectionRegistration::EventRunner {
+                session_id,
+                advertise_terminal_publication,
+            } => (session_id, None, advertise_terminal_publication),
+            TaskManagerConnectionRegistration::PromptSubscriber(_) => {
+                unreachable!("prompt subscriber returned above")
+            }
+        };
+        let accepts_recorder_control = recorder_claim.is_some();
 
         tracing::debug!(
             session_id = %session_id,
@@ -2392,18 +2433,42 @@ impl GenericLocalTaskManager {
         // their own connection, without replacing the recorder control sender.
         let (tx, mut rx) = mpsc::unbounded_channel::<TaskManagerMessage>();
         let terminal_status_sender = tx.clone();
-        let recorder_sender_identity = if accepts_recorder_control {
+        let recorder_sender_identity = if let Some(claim) = recorder_claim.as_ref() {
             let identity = tx.downgrade();
-            {
+            let registered = {
                 let mut senders = recorder_senders.lock().unwrap();
-                if let Some(_old) = senders.insert(session_id.clone(), tx) {
-                    tracing::debug!(
-                        "Replacing existing recorder sender for session {} (recorder reconnect)",
-                        session_id
-                    );
+                let mut owners = recorder_owners.lock().unwrap();
+                let live_owner = senders
+                    .get(&session_id)
+                    .filter(|live| !live.is_closed())
+                    .map(|_| owners.get(&session_id).map(String::as_str).unwrap_or_default());
+                if claim.may_replace(live_owner) {
+                    // The verdict is queued ahead of anything the sender can
+                    // carry once it is reachable through the map.
+                    let _ = tx.send(TaskManagerMessage::RecorderControlVerdict(
+                        crate::task_manager_wire::RECORDER_CONTROL_ACCEPTED,
+                    ));
+                    senders.insert(session_id.clone(), tx);
+                    owners.insert(session_id.clone(), claim.owner_digest().to_string());
+                    true
+                } else {
+                    false
                 }
+            };
+            if !registered {
+                tracing::warn!(
+                    session_id = %session_id,
+                    "refusing a recorder-control registration: a live recorder of another \
+                     identity holds the session"
+                );
+                let mut stream = reader.unsplit(writer);
+                let _ = TaskManagerMessage::RecorderControlVerdict(
+                    crate::task_manager_wire::RECORDER_CONTROL_REFUSED,
+                )
+                .write_to(&mut stream)
+                .await;
+                return;
             }
-
             Some(identity)
         } else {
             drop(tx);
@@ -3151,7 +3216,9 @@ impl GenericLocalTaskManager {
         // A superseded recorder connection must never remove the control
         // sender installed by a newer reconnect.
         if let Some(identity) = recorder_sender_identity.as_ref() {
-            Self::remove_recorder_sender_if_current(&recorder_senders, &session_id, identity);
+            if Self::remove_recorder_sender_if_current(&recorder_senders, &session_id, identity) {
+                recorder_owners.lock().unwrap().remove(&session_id);
+            }
         }
         drop(terminal_status_sender);
         let _ = writer_handle.await;
@@ -3161,8 +3228,8 @@ impl GenericLocalTaskManager {
 
     /// Read and classify the opening task-manager socket registration.
     ///
-    /// Accept both the legacy raw UTF-8 recorder payload and current typed
-    /// event-runner registrations. Prompt subscribers must use their dedicated
+    /// Accept the legacy raw UTF-8 session id (an event producer), typed
+    /// event-runner registrations and the recorder-control opener. Prompt subscribers must use their dedicated
     /// typed opener so an ordinary session id can never be confused with a
     /// capability registration.
     async fn read_connection_registration(
@@ -3212,20 +3279,30 @@ impl GenericLocalTaskManager {
                     session_id,
                 ))
             }
-            // The PTY recorder's typed control opener: the same registration
-            // as the legacy raw-id opener below. This manager allocates the
+            // The PTY recorder's control opener. This manager allocates the
             // session socket itself, so the announced one is not needed.
             Ok(TaskManagerMessage::RegisterRecorderControl(payload)) => {
                 String::from_utf8(payload.session_id)
-                    .map(TaskManagerConnectionRegistration::Recorder)
+                    .map(|session_id| TaskManagerConnectionRegistration::Recorder {
+                        session_id,
+                        capability: payload.capability,
+                    })
                     .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in session ID: {}", e))
             }
             Ok(other) => anyhow::bail!(
                 "recorder opening frame must register a session, got {}",
                 task_manager_message_debug_name(&other)
             ),
+            // The legacy raw session id: an event producer. It names a
+            // session and proves nothing, so it is never a recorder-control
+            // registration (`crate::recorder_control`).
             Err(_) => String::from_utf8(open_buf)
-                .map(TaskManagerConnectionRegistration::Recorder)
+                .map(
+                    |session_id| TaskManagerConnectionRegistration::EventRunner {
+                        session_id,
+                        advertise_terminal_publication: false,
+                    },
+                )
                 .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in session ID: {}", e)),
         }
     }
@@ -4236,6 +4313,192 @@ mod tests {
         );
     }
 
+    /// The local task manager's socket is handed to agents too. Only an
+    /// unsandboxed process may register as a session's recorder, a live one
+    /// is displaced by nobody else, and a raw session-id opener is an event
+    /// producer, never a recorder.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn only_an_unsandboxed_recorder_registers_and_a_live_one_is_kept() {
+        use super::{
+            GenericLocalTaskManager, PromptSubscriberRegistry, RecorderOwners, TaskManagerListener,
+        };
+        use std::collections::{HashMap, HashSet};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::sync::mpsc;
+        let mut log = TestLog::new("only_an_unsandboxed_recorder_registers");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tm.sock");
+        let mut listener = TaskManagerListener::bind(&path).expect("bind");
+        let session_id = "ses-local-owner".to_string();
+        let (events_tx, _events_rx) =
+            tokio::sync::broadcast::channel::<crate::task_manager::SessionEvent>(16);
+        let event_senders = Arc::new(Mutex::new(HashMap::from([(session_id.clone(), events_tx)])));
+        let recorder_senders: Arc<
+            Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>,
+        > = Arc::new(Mutex::new(HashMap::new()));
+        let owners = RecorderOwners::default();
+        // Each accepted connection's handler, in accept order.
+        let (handlers_tx, mut handlers) = mpsc::unbounded_channel();
+        {
+            let event_senders = Arc::clone(&event_senders);
+            let recorder_senders = Arc::clone(&recorder_senders);
+            let owners = Arc::clone(&owners);
+            tokio::spawn(async move {
+                while let Ok((stream, peer)) = listener.accept_with_peer().await {
+                    let handler =
+                        tokio::spawn(GenericLocalTaskManager::handle_recorder_connection(
+                            stream,
+                            peer,
+                            Arc::clone(&event_senders),
+                            Arc::new(Mutex::new(HashMap::new())),
+                            Arc::clone(&recorder_senders),
+                            Arc::clone(&owners),
+                            PromptSubscriberRegistry::new(),
+                            Arc::new(Mutex::new(HashSet::new())),
+                        ));
+                    if handlers_tx.send(handler).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        // The session's recorder: its verdict is the first frame it reads.
+        let mut owner = crate::task_manager_ipc::connect(&path).await.expect("connect");
+        write_recorder_control_opener(&mut owner, &session_id).await;
+        handlers.recv().await.expect("accept loop");
+        let verdict = TaskManagerMessage::read_from(&mut owner).await.expect("verdict");
+        let _ = writeln!(log.file, "owner verdict: {verdict:?}");
+        assert_eq!(
+            verdict,
+            TaskManagerMessage::RecorderControlVerdict(
+                crate::task_manager_wire::RECORDER_CONTROL_ACCEPTED
+            )
+        );
+        let registered =
+            recorder_senders.lock().unwrap().get(&session_id).cloned().expect("registered");
+
+        // Another unsandboxed process with another capability.
+        let mut other = crate::task_manager_ipc::connect(&path).await.expect("connect");
+        write_recorder_control_opener(&mut other, &session_id).await;
+        handlers.recv().await.expect("accept loop");
+        let verdict = TaskManagerMessage::read_from(&mut other).await.expect("verdict");
+        let _ = writeln!(log.file, "other verdict: {verdict:?}");
+        assert_eq!(
+            verdict,
+            TaskManagerMessage::RecorderControlVerdict(
+                crate::task_manager_wire::RECORDER_CONTROL_REFUSED
+            ),
+            "a live recorder of another identity must keep the session"
+        );
+
+        // A raw session-id opener.
+        let mut raw = crate::task_manager_ipc::connect(&path).await.expect("connect");
+        raw.write_all(&(session_id.len() as u32).to_le_bytes()).await.expect("len");
+        raw.write_all(session_id.as_bytes()).await.expect("id");
+        let raw_handler = handlers.recv().await.expect("accept loop");
+
+        // A process in a new user + PID namespace, as every sandbox runs.
+        let mut opener = Vec::new();
+        write_recorder_control_opener(&mut opener, &session_id).await;
+        let mut nested =
+            ah_ipc::peer::nested_namespace_peer::spawn(&path, &opener).expect("nested peer");
+        let nested_handler = handlers.recv().await.expect("accept loop");
+        let nested_read = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || nested.read_until_closed().expect("read")),
+        )
+        .await
+        .expect("a refused connection must be closed")
+        .expect("join");
+        let _ = writeln!(log.file, "nested peer read {nested_read:?}");
+        let mut expected = Vec::new();
+        TaskManagerMessage::RecorderControlVerdict(
+            crate::task_manager_wire::RECORDER_CONTROL_REFUSED,
+        )
+        .write_to(&mut expected)
+        .await
+        .expect("encode");
+        assert_eq!(
+            nested_read, expected,
+            "a sandboxed process must read exactly one refusal"
+        );
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), nested_handler).await;
+
+        // Nor may it claim a session no recorder holds.
+        let mut unclaimed_opener = Vec::new();
+        write_recorder_control_opener(&mut unclaimed_opener, "ses-local-unclaimed").await;
+        let mut nested = ah_ipc::peer::nested_namespace_peer::spawn(&path, &unclaimed_opener)
+            .expect("nested peer");
+        let unclaimed_handler = handlers.recv().await.expect("accept loop");
+        let unclaimed_read = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || nested.read_until_closed().expect("read")),
+        )
+        .await
+        .expect("a refused connection must be closed")
+        .expect("join");
+        let _ = writeln!(
+            log.file,
+            "nested peer, unclaimed session, read {unclaimed_read:?}"
+        );
+        assert_eq!(
+            unclaimed_read, expected,
+            "a sandboxed process must not claim a session no recorder holds"
+        );
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), unclaimed_handler).await;
+        assert!(
+            !recorder_senders.lock().unwrap().contains_key("ses-local-unclaimed"),
+            "no route was handed to the sandboxed process"
+        );
+
+        drop(raw);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), raw_handler).await;
+        let current = recorder_senders
+            .lock()
+            .unwrap()
+            .get(&session_id)
+            .cloned()
+            .expect("still registered");
+        assert!(
+            current.same_channel(&registered),
+            "nothing may have displaced the session's own recorder"
+        );
+        assert_eq!(owners.lock().unwrap().len(), 1);
+    }
+
+    /// A connection whose peer is this test process (unsandboxed), as a real
+    /// recorder's would be: only such a peer may register recorder control.
+    #[cfg(unix)]
+    fn attested_socket_pair() -> (
+        tokio::net::UnixStream,
+        ah_ipc::PeerProcess,
+        tokio::net::UnixStream,
+    ) {
+        let (client, server) = tokio::net::UnixStream::pair().expect("socketpair");
+        let peer = ah_ipc::PeerProcess::of_unix_stream(&server);
+        (server, peer, client)
+    }
+
+    /// Open `stream` as `session_id`'s recorder-control connection.
+    #[cfg(unix)]
+    async fn write_recorder_control_opener(
+        stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+        session_id: &str,
+    ) {
+        TaskManagerMessage::RegisterRecorderControl(
+            crate::task_manager_wire::RegisterRecorderControlPayload::new(
+                session_id,
+                None,
+                &crate::recorder_control::RecorderControlCapability::mint(),
+            ),
+        )
+        .write_to(stream)
+        .await
+        .expect("write the recorder-control opener");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn task_workspace_rollback_executes_exact_production_cleanup_command() {
@@ -4608,9 +4871,11 @@ mod tests {
 
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
+            ah_ipc::PeerProcess::unknown(),
             std::sync::Arc::clone(&event_senders),
             std::sync::Arc::clone(&status_watchers),
             std::sync::Arc::clone(&recorder_senders),
+            Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
         ));
@@ -4669,9 +4934,11 @@ mod tests {
 
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
+            ah_ipc::PeerProcess::unknown(),
             std::sync::Arc::clone(&event_senders),
             std::sync::Arc::clone(&status_watchers),
             std::sync::Arc::clone(&recorder_senders),
+            Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
         ));
@@ -4730,9 +4997,11 @@ mod tests {
 
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
+            ah_ipc::PeerProcess::unknown(),
             event_senders,
             status_watchers,
             recorder_senders,
+            Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         ));
@@ -4845,9 +5114,11 @@ mod tests {
 
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
+            ah_ipc::PeerProcess::unknown(),
             event_senders,
             status_watchers,
             recorder_senders,
+            Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         ));
@@ -4965,9 +5236,11 @@ mod tests {
 
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
+            ah_ipc::PeerProcess::unknown(),
             std::sync::Arc::clone(&event_senders),
             std::sync::Arc::clone(&status_watchers),
             std::sync::Arc::clone(&recorder_senders),
+            Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         ));
@@ -5094,9 +5367,11 @@ mod tests {
         let (server, mut client) = tokio::io::duplex(8192);
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
+            ah_ipc::PeerProcess::unknown(),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            Default::default(),
             manager.prompt_subscribers.clone(),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         ));
@@ -5191,9 +5466,11 @@ mod tests {
         let session_id = "prompt-subscriber-eof";
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
+            ah_ipc::PeerProcess::unknown(),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            Default::default(),
             registry.clone(),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         ));
@@ -5250,9 +5527,11 @@ mod tests {
 
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
+            ah_ipc::PeerProcess::unknown(),
             std::sync::Arc::clone(&event_senders),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             std::sync::Arc::clone(&recorder_senders),
+            Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
         ));
@@ -5313,9 +5592,11 @@ mod tests {
 
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
+            ah_ipc::PeerProcess::unknown(),
             std::sync::Arc::clone(&event_senders),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             std::sync::Arc::clone(&recorder_senders),
+            Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
         ));
@@ -5371,11 +5652,12 @@ mod tests {
     /// TaskState::Failed AND log via tracing.
     /// See: 3 agents died silently on 2026-02-10 — the socket closed but no
     /// death event was written to the structured log.
+    #[cfg(unix)]
     #[tokio::test]
     async fn recorder_disconnect_without_exit_marks_failed() {
         let mut log = TestLog::new("recorder_disconnect_without_exit_marks_failed");
 
-        let (server, mut client) = tokio::io::duplex(4096);
+        let (server, peer, mut client) = attested_socket_pair();
 
         let session_id = "test-disconnect-no-exit".to_string();
         let (tx, mut rx) = tokio::sync::broadcast::channel::<crate::task_manager::SessionEvent>(16);
@@ -5390,9 +5672,11 @@ mod tests {
 
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
+            peer,
             std::sync::Arc::clone(&event_senders),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             std::sync::Arc::clone(&recorder_senders),
+            Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
         ));
@@ -5400,11 +5684,7 @@ mod tests {
         // Send session ID only, then immediately close the socket.
         // This simulates a recorder process being killed before it can send
         // PtyExit or ExitStatus.
-        client
-            .write_all(&(session_id.len() as u32).to_le_bytes())
-            .await
-            .expect("write len");
-        client.write_all(session_id.as_bytes()).await.expect("write id");
+        write_recorder_control_opener(&mut client, &session_id).await;
         drop(client);
 
         let mut final_state = None;
@@ -5510,9 +5790,11 @@ mod tests {
         let registry = crate::structured_prompt::PromptSubscriberRegistry::new();
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
+            ah_ipc::PeerProcess::unknown(),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            Default::default(),
             registry.clone(),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         ));
@@ -5617,11 +5899,12 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn recorder_disconnect_marks_session_failed() {
         let mut log = TestLog::new("recorder_disconnect_marks_session_failed");
 
-        let (server, mut client) = tokio::io::duplex(4096);
+        let (server, peer, mut client) = attested_socket_pair();
 
         let session_id = "test-session-3".to_string();
         let (tx, mut rx) = tokio::sync::broadcast::channel::<crate::task_manager::SessionEvent>(16);
@@ -5641,18 +5924,16 @@ mod tests {
 
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
+            peer,
             std::sync::Arc::clone(&event_senders),
             std::sync::Arc::clone(&status_watchers),
             std::sync::Arc::clone(&recorder_senders),
+            Default::default(),
             crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
         ));
 
-        client
-            .write_all(&(session_id.len() as u32).to_le_bytes())
-            .await
-            .expect("write len");
-        client.write_all(session_id.as_bytes()).await.expect("write id");
+        write_recorder_control_opener(&mut client, &session_id).await;
         drop(client);
 
         let mut final_state = None;

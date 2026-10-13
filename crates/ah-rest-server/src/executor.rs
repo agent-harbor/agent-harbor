@@ -2400,10 +2400,9 @@ impl TaskExecutor {
 
         *running = true;
 
-        let recorder_senders = Arc::clone(&self.recorder_senders);
+        let routes = self.recorder_routes();
         let prompt_subscribers = self.prompt_subscribers.clone();
         let accept_loop_running = Arc::clone(&self.accept_loop_running);
-        let hub_root = Arc::clone(&self.task_socket_hub);
         let session_store = Arc::clone(&self.session_store) as Arc<dyn SessionStore>;
         let listener_root = Arc::clone(&listener);
         // M8c: the durable event-append-store pool so the recorder (gateway)
@@ -2430,14 +2429,13 @@ impl TaskExecutor {
 
                 let accept_result = {
                     let mut listener = listener_root.lock().await;
-                    listener.accept().await
+                    listener.accept_with_peer().await
                 };
                 match accept_result {
-                    Ok(stream) => {
+                    Ok((stream, peer)) => {
                         info!("Task manager socket: accepted new recorder connection");
-                        let recorder_senders = Arc::clone(&recorder_senders);
+                        let routes = routes.clone();
                         let prompt_subscribers = prompt_subscribers.clone();
-                        let hub = Arc::clone(&hub_root);
                         let store = Arc::clone(&session_store);
                         let append_pool = append_pool.clone();
                         let spool_policy = RecorderSpoolPolicy {
@@ -2449,9 +2447,9 @@ impl TaskExecutor {
                         tokio::spawn(async move {
                             if let Err(e) = handle_recorder_connection(
                                 stream,
-                                recorder_senders,
+                                peer,
+                                routes,
                                 prompt_subscribers,
-                                hub,
                                 store,
                                 Some(append_pool),
                                 Some(spool_policy),
@@ -3244,102 +3242,42 @@ impl TaskExecutor {
         Ok(())
     }
 
-    /// Adopt a PTY recorder's control connection that connected to a listener
-    /// this executor does not own — the per-user daemon's recording
-    /// aggregator, which read its `RegisterRecorderControl` opener and verified
-    /// its capability — so `inject_message` / `inject_bytes` / `inject_resize`
-    /// / runtime signals reach it exactly as they reach a recorder this
-    /// executor launched.
-    ///
-    /// A live registration is replaced only by the same owner (`owner_digest`,
-    /// the verified capability's digest) reconnecting. A live recorder of any
-    /// other identity — including one on this executor's own socket — keeps
-    /// the session, and this is an error the aggregator turns into a refusal.
-    /// `session_socket`, when announced, becomes the fallback route unless this
-    /// executor allocated the session's socket itself; it is withdrawn again by
-    /// [`Self::detach_recorder_control`].
-    pub async fn attach_recorder_control(
-        &self,
-        session_id: &str,
-        sender: mpsc::UnboundedSender<TaskManagerMessage>,
-        session_socket: Option<PathBuf>,
-        owner_digest: &str,
-    ) -> anyhow::Result<()> {
-        let mut senders = self.recorder_senders.lock().await;
-        let mut attachments = self.recorder_control_attachments.lock().await;
-        if senders.get(session_id).is_some_and(|live| !live.is_closed()) {
-            let same_owner = attachments
-                .get(session_id)
-                .is_some_and(|attachment| attachment.owner_digest == owner_digest);
-            if !same_owner {
-                anyhow::bail!(
-                    "session {session_id} already has a live recorder of another identity"
-                );
-            }
+    /// Every route a recorder is registered under, sharing this executor's
+    /// state.
+    fn recorder_routes(&self) -> RecorderRoutes {
+        RecorderRoutes {
+            senders: Arc::clone(&self.recorder_senders),
+            attachments: Arc::clone(&self.recorder_control_attachments),
+            session_socket_paths: Arc::clone(&self.session_socket_paths),
+            hub: Arc::clone(&self.task_socket_hub),
         }
-        senders.insert(session_id.to_string(), sender.clone());
-
-        let mut announced_socket = None;
-        if let Some(path) = session_socket {
-            let mut paths = self.session_socket_paths.lock().await;
-            let previous_announcement =
-                attachments.get(session_id).and_then(|a| a.session_socket.as_ref());
-            let allocated_here = paths
-                .get(session_id)
-                .is_some_and(|current| Some(current) != previous_announcement);
-            if !allocated_here {
-                paths.insert(session_id.to_string(), path.clone());
-                announced_socket = Some(path);
-            }
-        }
-        attachments.insert(
-            session_id.to_string(),
-            RecorderControlAttachment {
-                owner_digest: owner_digest.to_string(),
-                sender: sender.downgrade(),
-                session_socket: announced_socket,
-            },
-        );
-        drop(attachments);
-        drop(senders);
-        self.task_socket_hub.recorder_attached(session_id).await;
-        Ok(())
     }
 
-    /// Undo [`Self::attach_recorder_control`] — but only if `sender` is still
-    /// the registered one, so a recorder that already reconnected is not
-    /// unregistered by its predecessor's late cleanup. The session socket the
-    /// recorder announced goes with it: a path left behind would be the
-    /// fallback route for a socket some later process may own.
+    /// Adopt a PTY recorder's control connection that connected to a listener
+    /// this executor does not own — the per-user daemon's recording
+    /// aggregator, which read its `RegisterRecorderControl` opener and
+    /// authorised it (`ah_core::recorder_control::authorize`) — so
+    /// `inject_message` / `inject_bytes` / `inject_resize` / runtime signals
+    /// reach it exactly as they reach a recorder on this executor's own socket.
+    /// Both go through [`RecorderRoutes::attach`]; see it for the rules. On
+    /// success the accepted verdict has been queued on `sender`, ahead of
+    /// anything else.
+    pub async fn attach_recorder_control(
+        &self,
+        claim: &ah_core::recorder_control::RecorderControlClaim,
+        sender: mpsc::UnboundedSender<TaskManagerMessage>,
+        session_socket: Option<PathBuf>,
+    ) -> Result<(), ah_core::recorder_control::Refusal> {
+        self.recorder_routes().attach(claim, sender, session_socket).await
+    }
+
+    /// Undo [`Self::attach_recorder_control`]; see [`RecorderRoutes::detach`].
     pub async fn detach_recorder_control(
         &self,
         session_id: &str,
         sender: &mpsc::UnboundedSender<TaskManagerMessage>,
     ) {
-        let mut senders = self.recorder_senders.lock().await;
-        let mut attachments = self.recorder_control_attachments.lock().await;
-        if senders.get(session_id).is_some_and(|current| current.same_channel(sender)) {
-            senders.remove(session_id);
-        }
-        let ours = attachments.get(session_id).is_some_and(|attachment| {
-            attachment
-                .sender
-                .upgrade()
-                .is_some_and(|registered| registered.same_channel(sender))
-        });
-        if !ours {
-            return;
-        }
-        let attachment = attachments.remove(session_id);
-        if let Some(path) = attachment.and_then(|attachment| attachment.session_socket) {
-            let mut paths = self.session_socket_paths.lock().await;
-            if paths.get(session_id) == Some(&path) {
-                paths.remove(session_id);
-            }
-        }
-        drop(attachments);
-        drop(senders);
-        self.task_socket_hub.recorder_detached(session_id).await;
+        self.recorder_routes().detach(session_id, sender).await;
     }
 
     /// Fan a recorder's terminal frame (`PtyData` / `PtyResize` / `PtyExit` /
@@ -7133,7 +7071,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
 
 /// One [`TaskExecutor::attach_recorder_control`] registration.
 struct RecorderControlAttachment {
-    /// Digest of the capability the aggregator verified.
+    /// Digest of the registered recorder's capability: its identity.
     owner_digest: String,
     /// The registered sender, to recognise this registration on detach.
     sender: mpsc::WeakUnboundedSender<TaskManagerMessage>,
@@ -7141,17 +7079,145 @@ struct RecorderControlAttachment {
     session_socket: Option<PathBuf>,
 }
 
-async fn remove_recorder_sender_if_current(
-    recorder_senders: &Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
-    session_id: &str,
-    identity: &mpsc::WeakUnboundedSender<TaskManagerMessage>,
-) {
-    let Some(identity) = identity.upgrade() else {
-        return;
-    };
-    let mut guard = recorder_senders.lock().await;
-    if guard.get(session_id).is_some_and(|current| current.same_channel(&identity)) {
-        guard.remove(session_id);
+/// Answer a `RegisterRecorderControl` with a refusal and close the connection.
+pub async fn refuse_recorder_control<S>(stream: &mut S)
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    let _ = TaskManagerMessage::RecorderControlVerdict(
+        ah_core::task_manager_wire::RECORDER_CONTROL_REFUSED,
+    )
+    .write_to(stream)
+    .await;
+    let _ = tokio::io::AsyncWriteExt::shutdown(stream).await;
+}
+
+/// The recorder routes of one executor, and the only code that registers a
+/// recorder in them: this executor's own task-manager socket
+/// ([`handle_recorder_connection`]) and the daemon's aggregator
+/// ([`TaskExecutor::attach_recorder_control`]) both call [`Self::attach`].
+#[derive(Clone)]
+struct RecorderRoutes {
+    /// The route `inject_*` and runtime signals use, per session.
+    senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+    /// Who registered each sender, and what it added.
+    attachments: Arc<Mutex<HashMap<String, RecorderControlAttachment>>>,
+    session_socket_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
+    hub: Arc<crate::task_socket::TaskSocketHub>,
+}
+
+impl RecorderRoutes {
+    /// Register `sender` as `claim`'s session's recorder route.
+    ///
+    /// A claim is only ever made by `ah_core::recorder_control::authorize`, so
+    /// nothing reaches this map from a sandboxed process. A live registration
+    /// is replaced only by the same owner (the claim's capability digest)
+    /// reconnecting; a live recorder of any other identity keeps the session
+    /// and this is a refusal. The accepted verdict is queued on `sender`
+    /// before the sender becomes reachable, so no input can precede it.
+    /// `session_socket`, when announced, becomes the fallback route unless
+    /// the executor allocated the session's socket itself; [`Self::detach`]
+    /// withdraws it again.
+    async fn attach(
+        &self,
+        claim: &ah_core::recorder_control::RecorderControlClaim,
+        sender: mpsc::UnboundedSender<TaskManagerMessage>,
+        session_socket: Option<PathBuf>,
+    ) -> Result<(), ah_core::recorder_control::Refusal> {
+        let session_id = claim.session_id();
+        let mut senders = self.senders.lock().await;
+        let mut attachments = self.attachments.lock().await;
+        let live_owner = senders.get(session_id).filter(|live| !live.is_closed()).map(|_| {
+            attachments
+                .get(session_id)
+                .map(|attachment| attachment.owner_digest.as_str())
+                .unwrap_or_default()
+        });
+        if !claim.may_replace(live_owner) {
+            return Err(ah_core::recorder_control::Refusal::new(format!(
+                "session {session_id} already has a live recorder of another identity"
+            )));
+        }
+        sender
+            .send(TaskManagerMessage::RecorderControlVerdict(
+                ah_core::task_manager_wire::RECORDER_CONTROL_ACCEPTED,
+            ))
+            .map_err(|_| {
+                ah_core::recorder_control::Refusal::new("the recorder's connection already closed")
+            })?;
+        senders.insert(session_id.to_string(), sender.clone());
+
+        let mut announced_socket = None;
+        if let Some(path) = session_socket {
+            let mut paths = self.session_socket_paths.lock().await;
+            let previous_announcement =
+                attachments.get(session_id).and_then(|a| a.session_socket.as_ref());
+            let allocated_here = paths
+                .get(session_id)
+                .is_some_and(|current| Some(current) != previous_announcement);
+            if !allocated_here {
+                paths.insert(session_id.to_string(), path.clone());
+                announced_socket = Some(path);
+            }
+        }
+        attachments.insert(
+            session_id.to_string(),
+            RecorderControlAttachment {
+                owner_digest: claim.owner_digest().to_string(),
+                sender: sender.downgrade(),
+                session_socket: announced_socket,
+            },
+        );
+        drop(attachments);
+        drop(senders);
+        self.hub.recorder_attached(session_id).await;
+        Ok(())
+    }
+
+    /// Undo [`Self::attach`] — but only if `sender` is still the registered
+    /// one, so a recorder that already reconnected is not unregistered by its
+    /// predecessor's late cleanup. The session socket the recorder announced
+    /// goes with it: a path left behind would be the fallback route for a
+    /// socket some later process may own.
+    async fn detach(&self, session_id: &str, sender: &mpsc::UnboundedSender<TaskManagerMessage>) {
+        let mut senders = self.senders.lock().await;
+        let mut attachments = self.attachments.lock().await;
+        if senders.get(session_id).is_some_and(|current| current.same_channel(sender)) {
+            senders.remove(session_id);
+        }
+        let ours = attachments.get(session_id).is_some_and(|attachment| {
+            attachment
+                .sender
+                .upgrade()
+                .is_some_and(|registered| registered.same_channel(sender))
+        });
+        if !ours {
+            return;
+        }
+        let attachment = attachments.remove(session_id);
+        if let Some(path) = attachment.and_then(|attachment| attachment.session_socket) {
+            let mut paths = self.session_socket_paths.lock().await;
+            if paths.get(session_id) == Some(&path) {
+                paths.remove(session_id);
+            }
+        }
+        drop(attachments);
+        drop(senders);
+        self.hub.recorder_detached(session_id).await;
+    }
+
+    /// Routes over `senders` and `hub` with nothing else registered.
+    #[cfg(test)]
+    fn for_tests(
+        senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+        hub: Arc<crate::task_socket::TaskSocketHub>,
+    ) -> Self {
+        Self {
+            senders,
+            attachments: Arc::new(Mutex::new(HashMap::new())),
+            session_socket_paths: Arc::new(Mutex::new(HashMap::new())),
+            hub,
+        }
     }
 }
 
@@ -7411,16 +7477,21 @@ async fn serve_registered_prompt_subscriber(
 // `TaskSocketHub` (PtyData/PtyResize/CommandChunk/PtyExit). The M13b
 // DaemonSessionClient migration applies to PRODUCERS that write into a
 // task_manager_sock, not to consumers like this one.
+/// Serve one connection to this executor's task-manager socket. `peer` is the
+/// kernel's account of the connecting process: only one attested to run
+/// outside every sandbox may register as a session's recorder
+/// (`ah_core::recorder_control`), and only through [`RecorderRoutes::attach`].
 async fn handle_recorder_connection(
     stream: BoxedIpcStream,
-    recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+    peer: ah_ipc::PeerProcess,
+    routes: RecorderRoutes,
     prompt_subscribers: PromptSubscriberRegistry,
-    hub: Arc<crate::task_socket::TaskSocketHub>,
     session_store: Arc<dyn SessionStore>,
     append_pool: Option<sqlx::AnyPool>,
     spool_policy: Option<RecorderSpoolPolicy>,
 ) -> anyhow::Result<()> {
     let mut stream = stream;
+    let hub = Arc::clone(&routes.hub);
     // Read the opening registration frame. Older in-process task managers used
     // a raw length-prefixed UTF-8 session id; daemon-mediated recorders now use
     // a length-prefixed `TaskManagerMessage::{RegisterSession, RegisterRunner}`.
@@ -7443,49 +7514,47 @@ async fn handle_recorder_connection(
             TASK_MANAGER_REGISTRATION_TIMEOUT.as_secs()
         )
     })??;
-    let (
-        session_id,
-        is_prompt_subscriber,
-        accepts_recorder_control,
-        advertise_terminal_publication,
-        typed_recorder_control,
-    ) = match <TaskManagerMessage as ssz::Decode>::from_ssz_bytes(&open_buf) {
-        Ok(TaskManagerMessage::RegisterSession(payload)) => (
-            String::from_utf8(payload.session_id)?,
-            false,
-            false,
-            false,
-            false,
-        ),
-        Ok(TaskManagerMessage::RegisterRunner(payload)) => (
-            String::from_utf8(payload.session_id)?,
-            false,
-            false,
-            true,
-            false,
-        ),
-        Ok(TaskManagerMessage::RegisterPromptSubscriber(session_id)) => {
-            (String::from_utf8(session_id)?, true, false, false, false)
-        }
-        // The PTY recorder's typed control opener — the same registration as
-        // the legacy raw-id opener below, and as unauthenticated as it on this
-        // private socket (see
-        // issues/2026-10-12-the-rest-executors-task-manager-socket-lets-any-holder-take-over-a-sessions-recorder-route.org).
-        // This executor allocated the session socket for every recorder it
-        // launches, so the announced one adds nothing here.
-        Ok(TaskManagerMessage::RegisterRecorderControl(payload)) => (
-            String::from_utf8(payload.session_id)?,
-            false,
-            true,
-            false,
-            true,
-        ),
-        Ok(other) => anyhow::bail!(
-            "task manager socket opening frame must register a session, got {}",
-            task_manager_message_debug_name(&other)
-        ),
-        Err(_) => (String::from_utf8(open_buf)?, false, true, false, false),
-    };
+    let (session_id, is_prompt_subscriber, recorder_registration, advertise_terminal_publication) =
+        match <TaskManagerMessage as ssz::Decode>::from_ssz_bytes(&open_buf) {
+            Ok(TaskManagerMessage::RegisterSession(payload)) => {
+                (String::from_utf8(payload.session_id)?, false, None, false)
+            }
+            Ok(TaskManagerMessage::RegisterRunner(payload)) => {
+                (String::from_utf8(payload.session_id)?, false, None, true)
+            }
+            Ok(TaskManagerMessage::RegisterPromptSubscriber(session_id)) => {
+                (String::from_utf8(session_id)?, true, None, false)
+            }
+            // The PTY recorder's control opener. It is authorised exactly as
+            // on the daemon's socket: this socket is handed to agents too.
+            Ok(TaskManagerMessage::RegisterRecorderControl(payload)) => {
+                let session_socket = payload.session_socket_path();
+                let session_id = String::from_utf8(payload.session_id)?;
+                match ah_core::recorder_control::authorize(&peer, &session_id, &payload.capability)
+                {
+                    Ok(claim) => (session_id, false, Some((claim, session_socket)), false),
+                    Err(refusal) => {
+                        warn!(
+                            %session_id,
+                            reason = %refusal,
+                            "Task manager socket: refusing a recorder-control registration"
+                        );
+                        refuse_recorder_control(&mut stream).await;
+                        anyhow::bail!(
+                            "RegisterRecorderControl for session {session_id} refused: {refusal}"
+                        );
+                    }
+                }
+            }
+            Ok(other) => anyhow::bail!(
+                "task manager socket opening frame must register a session, got {}",
+                task_manager_message_debug_name(&other)
+            ),
+            // The legacy raw session id: an event producer. It names a session
+            // and proves nothing, so it never becomes a recorder route.
+            Err(_) => (String::from_utf8(open_buf)?, false, None, false),
+        };
+    let accepts_recorder_control = recorder_registration.is_some();
 
     // ACP launchers use a dedicated typed registration whose reader turns
     // `SendPrompt` into `session.send_prompt`. It must never replace the
@@ -7569,17 +7638,27 @@ async fn handle_recorder_connection(
     // sender merely because they publish events for the same session.
     let (tx, mut rx) = mpsc::unbounded_channel::<TaskManagerMessage>();
     let terminal_status_sender = tx.clone();
-    let recorder_sender_identity = if accepts_recorder_control {
-        let identity = tx.downgrade();
-        let mut guard = recorder_senders.lock().await;
-        guard.insert(session_id.clone(), tx);
-        Some(identity)
-    } else {
-        drop(tx);
-        None
+    let recorder_sender_identity = match recorder_registration {
+        Some((claim, session_socket)) => {
+            if let Err(refusal) = routes.attach(&claim, tx.clone(), session_socket).await {
+                warn!(
+                    %session_id,
+                    reason = %refusal,
+                    "Task manager socket: refusing a recorder-control registration"
+                );
+                let mut stream = reader.unsplit(writer);
+                refuse_recorder_control(&mut stream).await;
+                anyhow::bail!(
+                    "RegisterRecorderControl for session {session_id} refused: {refusal}"
+                );
+            }
+            Some(tx.downgrade())
+        }
+        None => None,
     };
+    drop(tx);
 
-    let cleanup_senders = Arc::clone(&recorder_senders);
+    let cleanup_routes = routes.clone();
     let cleanup_id = session_id.clone();
     let cleanup_identity = recorder_sender_identity.clone();
     let writer_task = tokio::spawn(async move {
@@ -7588,21 +7667,12 @@ async fn handle_recorder_connection(
                 break;
             }
         }
-        if let Some(identity) = cleanup_identity.as_ref() {
-            remove_recorder_sender_if_current(&cleanup_senders, &cleanup_id, identity).await;
+        if let Some(sender) = cleanup_identity.as_ref().and_then(|identity| identity.upgrade()) {
+            cleanup_routes.detach(&cleanup_id, &sender).await;
         }
     });
     if advertise_terminal_publication {
         let _ = terminal_status_sender.send(TaskManagerMessage::TerminalStatusPublished(0));
-    }
-    // A typed recorder-control opener waits for its verdict before it streams.
-    if typed_recorder_control {
-        let _ = terminal_status_sender.send(TaskManagerMessage::RecorderControlVerdict(
-            ah_core::task_manager_wire::RECORDER_CONTROL_ACCEPTED,
-        ));
-    }
-    if accepts_recorder_control {
-        hub.recorder_attached(&session_id).await;
     }
 
     // A terminal-looking event can describe a failed ACP turn while the agent
@@ -8043,9 +8113,8 @@ async fn handle_recorder_connection(
         }
     }
 
-    if let Some(identity) = recorder_sender_identity.as_ref() {
-        remove_recorder_sender_if_current(&recorder_senders, &session_id, identity).await;
-        hub.recorder_detached(&session_id).await;
+    if recorder_sender_identity.is_some() {
+        routes.detach(&session_id, &terminal_status_sender).await;
     }
 
     drop(terminal_status_sender);
@@ -11419,9 +11488,9 @@ mod tests {
         let store_clone = Arc::clone(&store) as Arc<dyn SessionStore>;
         let handle = tokio::spawn(handle_recorder_connection(
             Box::new(server),
-            Arc::clone(&recorder_senders),
+            ah_ipc::PeerProcess::unknown(),
+            RecorderRoutes::for_tests(Arc::clone(&recorder_senders), hub),
             PromptSubscriberRegistry::new(),
-            hub,
             store_clone,
             None,
             None,
@@ -11546,9 +11615,9 @@ mod tests {
         let store_clone = Arc::clone(&store) as Arc<dyn SessionStore>;
         let handle = tokio::spawn(handle_recorder_connection(
             Box::new(server),
-            Arc::clone(&recorder_senders),
+            ah_ipc::PeerProcess::unknown(),
+            RecorderRoutes::for_tests(Arc::clone(&recorder_senders), hub),
             PromptSubscriberRegistry::new(),
-            hub,
             store_clone,
             None,
             None,
@@ -11736,9 +11805,9 @@ mod tests {
         let store_clone = Arc::clone(&store) as Arc<dyn SessionStore>;
         let handle = tokio::spawn(handle_recorder_connection(
             Box::new(server),
-            Arc::clone(&recorder_senders),
+            ah_ipc::PeerProcess::unknown(),
+            RecorderRoutes::for_tests(Arc::clone(&recorder_senders), hub),
             PromptSubscriberRegistry::new(),
-            hub,
             store_clone,
             None,
             None,
@@ -11934,9 +12003,9 @@ mod tests {
         let store_clone = Arc::clone(&store) as Arc<dyn SessionStore>;
         let handle = tokio::spawn(handle_recorder_connection(
             Box::new(server),
-            Arc::clone(&recorder_senders),
+            ah_ipc::PeerProcess::unknown(),
+            RecorderRoutes::for_tests(Arc::clone(&recorder_senders), hub),
             PromptSubscriberRegistry::new(),
-            hub,
             store_clone,
             None,
             None,
@@ -12453,9 +12522,14 @@ mod tests {
     ) -> anyhow::Result<BoxedIpcStream> {
         executor.ensure_task_manager_listener().await?;
         let mut stream = ipc_connect(&executor.task_manager_socket_path).await?;
-        let id_bytes = session_id.as_bytes();
-        stream.write_all(&(id_bytes.len() as u32).to_le_bytes()).await?;
-        stream.write_all(id_bytes).await?;
+        let verdict = open_recorder_control(&mut stream, session_id).await?;
+        anyhow::ensure!(
+            verdict
+                == TaskManagerMessage::RecorderControlVerdict(
+                    ah_core::task_manager_wire::RECORDER_CONTROL_ACCEPTED
+                ),
+            "the recorder was refused: {verdict:?}"
+        );
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         loop {
@@ -13243,10 +13317,7 @@ mod tests {
         let session_clone = session_id.clone();
         tokio::spawn(async move {
             let mut stream = ipc_connect(&socket_path).await.unwrap();
-            let id_bytes = session_clone.as_bytes();
-            let mut frame = (id_bytes.len() as u32).to_le_bytes().to_vec();
-            frame.extend_from_slice(id_bytes);
-            stream.write_all(&frame).await.unwrap();
+            open_recorder_control(&mut stream, &session_clone).await.unwrap();
 
             let msg = TaskManagerMessage::read_from(&mut stream).await.unwrap();
             let _ = msg_tx.send(msg);
@@ -13318,8 +13389,7 @@ mod tests {
         let (frame_tx, frame_rx) = oneshot::channel::<TaskManagerMessage>();
         let recorder = tokio::spawn(async move {
             let mut stream = ipc_connect(&socket_path).await?;
-            stream.write_all(&(recorder_session_id.len() as u32).to_le_bytes()).await?;
-            stream.write_all(recorder_session_id.as_bytes()).await?;
+            open_recorder_control(&mut stream, &recorder_session_id).await?;
             let frame = TaskManagerMessage::read_from(&mut stream).await?;
             let _ = frame_tx.send(frame);
             anyhow::Ok(())
@@ -13454,8 +13524,7 @@ mod tests {
         let (message_tx, mut message_rx) = tokio::sync::mpsc::unbounded_channel();
         let recorder = tokio::spawn(async move {
             let mut stream = ipc_connect(&socket_path).await?;
-            stream.write_all(&(recorder_session_id.len() as u32).to_le_bytes()).await?;
-            stream.write_all(recorder_session_id.as_bytes()).await?;
+            open_recorder_control(&mut stream, &recorder_session_id).await?;
             while let Ok(message) = TaskManagerMessage::read_from(&mut stream).await {
                 if message_tx.send(message).is_err() {
                     break;
@@ -13610,7 +13679,8 @@ mod tests {
     /// pre-hardening ad-hoc prompt handshake.
     #[tokio::test]
     async fn legacy_prompt_prefixed_session_id_is_not_a_prompt_subscriber() -> anyhow::Result<()> {
-        let mut log = ExecutorFailureLog::new("legacy-prompt-prefix-remains-recorder-registration");
+        let mut log =
+            ExecutorFailureLog::new("legacy-prompt-prefix-is-neither-prompt-nor-recorder");
         let db = Arc::new(Database::open_in_memory().await?);
         let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let recorder_senders = Arc::new(Mutex::new(HashMap::new()));
@@ -13619,9 +13689,9 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(1024);
         let handler = tokio::spawn(handle_recorder_connection(
             Box::new(server),
-            Arc::clone(&recorder_senders),
+            ah_ipc::PeerProcess::unknown(),
+            RecorderRoutes::for_tests(Arc::clone(&recorder_senders), hub),
             prompt_subscribers.clone(),
-            hub,
             store,
             None,
             None,
@@ -13630,16 +13700,9 @@ mod tests {
         let ordinary_session_id = "prompt:ordinary-recorder";
         client.write_all(&(ordinary_session_id.len() as u32).to_le_bytes()).await?;
         client.write_all(ordinary_session_id.as_bytes()).await?;
-        timeout(Duration::from_secs(1), async {
-            loop {
-                if recorder_senders.lock().await.contains_key(ordinary_session_id) {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("legacy recorder registration timeout");
+        // The handler is done with the opener once the connection ends.
+        drop(client);
+        timeout(Duration::from_secs(5), handler).await???;
         let prompt_ready = prompt_subscribers.is_ready("ordinary-recorder").await;
         let recorder_registered = recorder_senders.lock().await.contains_key(ordinary_session_id);
         let _ = writeln!(
@@ -13647,13 +13710,14 @@ mod tests {
             "recorder_registered={recorder_registered} prompt_ready={prompt_ready}"
         );
 
-        assert!(recorder_registered);
+        assert!(
+            !recorder_registered,
+            "a raw session id is an event producer, never a recorder route"
+        );
         assert!(
             !prompt_ready,
             "a raw recorder id must not register prompt capability"
         );
-        drop(client);
-        handler.await??;
         Ok(())
     }
 
@@ -13666,9 +13730,12 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(256);
         let handler = tokio::spawn(handle_recorder_connection(
             Box::new(server),
-            Arc::new(Mutex::new(HashMap::new())),
+            ah_ipc::PeerProcess::unknown(),
+            RecorderRoutes::for_tests(
+                Arc::new(Mutex::new(HashMap::new())),
+                Arc::new(crate::task_socket::TaskSocketHub::new()),
+            ),
             prompt_subscribers.clone(),
-            Arc::new(crate::task_socket::TaskSocketHub::new()),
             store,
             None,
             None,
@@ -13699,9 +13766,12 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(32);
         let handler = tokio::spawn(handle_recorder_connection(
             Box::new(server),
-            Arc::new(Mutex::new(HashMap::new())),
+            ah_ipc::PeerProcess::unknown(),
+            RecorderRoutes::for_tests(
+                Arc::new(Mutex::new(HashMap::new())),
+                Arc::new(crate::task_socket::TaskSocketHub::new()),
+            ),
             PromptSubscriberRegistry::new(),
-            Arc::new(crate::task_socket::TaskSocketHub::new()),
             store,
             None,
             None,
@@ -13736,9 +13806,12 @@ mod tests {
         let (client, server) = tokio::io::duplex(32);
         let handler = tokio::spawn(handle_recorder_connection(
             Box::new(server),
-            Arc::new(Mutex::new(HashMap::new())),
+            ah_ipc::PeerProcess::unknown(),
+            RecorderRoutes::for_tests(
+                Arc::new(Mutex::new(HashMap::new())),
+                Arc::new(crate::task_socket::TaskSocketHub::new()),
+            ),
             PromptSubscriberRegistry::new(),
-            Arc::new(crate::task_socket::TaskSocketHub::new()),
             store,
             None,
             None,
@@ -13767,9 +13840,12 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(64);
         let handler = tokio::spawn(handle_recorder_connection(
             Box::new(server),
-            Arc::new(Mutex::new(HashMap::new())),
+            ah_ipc::PeerProcess::unknown(),
+            RecorderRoutes::for_tests(
+                Arc::new(Mutex::new(HashMap::new())),
+                Arc::new(crate::task_socket::TaskSocketHub::new()),
+            ),
             PromptSubscriberRegistry::new(),
-            Arc::new(crate::task_socket::TaskSocketHub::new()),
             store,
             None,
             None,
@@ -13801,9 +13877,12 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(64);
         let handler = tokio::spawn(handle_recorder_connection(
             Box::new(server),
-            Arc::new(Mutex::new(HashMap::new())),
+            ah_ipc::PeerProcess::unknown(),
+            RecorderRoutes::for_tests(
+                Arc::new(Mutex::new(HashMap::new())),
+                Arc::new(crate::task_socket::TaskSocketHub::new()),
+            ),
             prompt_subscribers.clone(),
-            Arc::new(crate::task_socket::TaskSocketHub::new()),
             store,
             None,
             None,
@@ -14161,15 +14240,24 @@ mod tests {
         let mut log = ExecutorFailureLog::new("recorder-sender-cleanup-preserves-replacement");
         let mut result_log = ExecutorResultLog::new(&log);
         let senders = Arc::new(Mutex::new(HashMap::new()));
+        let routes = RecorderRoutes::for_tests(
+            Arc::clone(&senders),
+            Arc::new(crate::task_socket::TaskSocketHub::new()),
+        );
+        let capability = ah_core::recorder_control::RecorderControlCapability::mint();
+        let claim = test_claim("session", &capability);
         let (old_sender, mut old_receiver) = mpsc::unbounded_channel();
-        let old_identity = old_sender.downgrade();
-        senders.lock().await.insert("session".to_string(), old_sender);
+        routes.attach(&claim, old_sender.clone(), None).await?;
+        let _ = old_receiver.recv().await;
 
+        // The same recorder reconnects before its old connection is cleaned up.
         let (replacement_sender, mut replacement_receiver) = mpsc::unbounded_channel();
         let replacement_identity = replacement_sender.downgrade();
-        senders.lock().await.insert("session".to_string(), replacement_sender);
+        routes.attach(&claim, replacement_sender.clone(), None).await?;
+        let _ = replacement_receiver.recv().await;
 
-        remove_recorder_sender_if_current(&senders, "session", &old_identity).await;
+        routes.detach("session", &old_sender).await;
+        drop(old_sender);
         let replacement_retained = senders.lock().await.get("session").is_some_and(|current| {
             replacement_identity
                 .upgrade()
@@ -14201,7 +14289,7 @@ mod tests {
             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
         ));
 
-        remove_recorder_sender_if_current(&senders, "session", &replacement_identity).await;
+        routes.detach("session", &replacement_sender).await;
         assert!(
             senders.lock().await.is_empty(),
             "the current connection must remove its own sender"
@@ -14223,18 +14311,22 @@ mod tests {
         let prompt_subscribers = PromptSubscriberRegistry::new();
         let hub = Arc::new(crate::task_socket::TaskSocketHub::new());
 
-        let (mut recorder, recorder_server) = tokio::io::duplex(1024);
+        let (mut recorder, recorder_server, peer) = attested_test_pair();
         let recorder_handler = tokio::spawn(handle_recorder_connection(
-            Box::new(recorder_server),
-            Arc::clone(&senders),
+            recorder_server,
+            peer,
+            RecorderRoutes::for_tests(Arc::clone(&senders), Arc::clone(&hub)),
             prompt_subscribers.clone(),
-            Arc::clone(&hub),
             store.clone(),
             None,
             None,
         ));
-        recorder.write_all(&(session_id.len() as u32).to_le_bytes()).await?;
-        recorder.write_all(session_id.as_bytes()).await?;
+        assert_eq!(
+            open_recorder_control(&mut recorder, &session_id).await?,
+            TaskManagerMessage::RecorderControlVerdict(
+                ah_core::task_manager_wire::RECORDER_CONTROL_ACCEPTED
+            )
+        );
         timeout(Duration::from_secs(1), async {
             while !senders.lock().await.contains_key(&session_id) {
                 tokio::task::yield_now().await;
@@ -14248,9 +14340,9 @@ mod tests {
         let (mut runner, runner_server) = tokio::io::duplex(1024);
         let runner_handler = tokio::spawn(handle_recorder_connection(
             Box::new(runner_server),
-            Arc::clone(&senders),
+            ah_ipc::PeerProcess::unknown(),
+            RecorderRoutes::for_tests(Arc::clone(&senders), hub),
             prompt_subscribers,
-            hub,
             store,
             None,
             None,
@@ -14337,9 +14429,12 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(1024);
         let handler = tokio::spawn(handle_recorder_connection(
             Box::new(server),
-            Arc::clone(&senders),
+            ah_ipc::PeerProcess::unknown(),
+            RecorderRoutes::for_tests(
+                Arc::clone(&senders),
+                Arc::new(crate::task_socket::TaskSocketHub::new()),
+            ),
             PromptSubscriberRegistry::new(),
-            Arc::new(crate::task_socket::TaskSocketHub::new()),
             store.clone(),
             None,
             None,
@@ -14420,9 +14515,12 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(1024);
         let handler = tokio::spawn(handle_recorder_connection(
             Box::new(server),
-            Arc::new(Mutex::new(HashMap::new())),
+            ah_ipc::PeerProcess::unknown(),
+            RecorderRoutes::for_tests(
+                Arc::new(Mutex::new(HashMap::new())),
+                Arc::new(crate::task_socket::TaskSocketHub::new()),
+            ),
             PromptSubscriberRegistry::new(),
-            Arc::new(crate::task_socket::TaskSocketHub::new()),
             store.clone(),
             None,
             None,
@@ -14565,9 +14663,12 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(1024);
         let handler = tokio::spawn(handle_recorder_connection(
             Box::new(server),
-            Arc::new(Mutex::new(HashMap::new())),
+            ah_ipc::PeerProcess::unknown(),
+            RecorderRoutes::for_tests(
+                Arc::new(Mutex::new(HashMap::new())),
+                Arc::new(crate::task_socket::TaskSocketHub::new()),
+            ),
             PromptSubscriberRegistry::new(),
-            Arc::new(crate::task_socket::TaskSocketHub::new()),
             store.clone(),
             None,
             None,
@@ -14655,17 +14756,23 @@ mod tests {
 
         // Recorder simulation that sends PTY bytes and a resize
         let mut stream = ipc_connect(&socket_path).await?;
-        let id_bytes = session_id.as_bytes();
-        let mut frame = (id_bytes.len() as u32).to_le_bytes().to_vec();
-        frame.extend_from_slice(id_bytes);
-        stream.write_all(&frame).await?;
+        open_recorder_control(&mut stream, &session_id).await?;
 
         TaskManagerMessage::PtyData(b"hello".to_vec()).write_to(&mut stream).await?;
         TaskManagerMessage::PtyResize((80, 24)).write_to(&mut stream).await?;
-        tokio::time::sleep(Duration::from_millis(50)).await;
 
         // Subscribe after initial messages to capture backlog
-        let (backlog, mut rx) = executor.subscribe_pty(&session_id).await?;
+        let backlog = timeout(Duration::from_secs(5), async {
+            loop {
+                let (backlog, _) = executor.subscribe_pty(&session_id).await.unwrap();
+                if backlog.len() >= 2 {
+                    break backlog;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let (_, mut rx) = executor.subscribe_pty(&session_id).await?;
         assert_eq!(backlog.len(), 2);
         assert!(matches!(
             backlog[0],
@@ -14690,6 +14797,204 @@ mod tests {
             std::env::remove_var("AH_SOCKET_DIR");
         }
 
+        Ok(())
+    }
+
+    /// A claim made the way every listener makes one, for this (unsandboxed)
+    /// test process.
+    fn test_claim(
+        session_id: &str,
+        capability: &ah_core::recorder_control::RecorderControlCapability,
+    ) -> ah_core::recorder_control::RecorderControlClaim {
+        #[cfg(unix)]
+        let peer = {
+            let (_client, server) = tokio::net::UnixStream::pair().expect("socketpair");
+            ah_ipc::PeerProcess::of_unix_stream(&server)
+        };
+        #[cfg(not(unix))]
+        let peer = ah_ipc::PeerProcess::unknown();
+        ah_core::recorder_control::authorize(&peer, session_id, capability.as_bytes())
+            .expect("this test process is unsandboxed")
+    }
+
+    /// A connection to hand `handle_recorder_connection` directly whose peer
+    /// is this (unsandboxed) test process, as a real recorder's would be:
+    /// `(client, server, peer)`.
+    fn attested_test_pair() -> (BoxedIpcStream, BoxedIpcStream, ah_ipc::PeerProcess) {
+        #[cfg(unix)]
+        {
+            let (client, server) = tokio::net::UnixStream::pair().expect("socketpair");
+            let peer = ah_ipc::PeerProcess::of_unix_stream(&server);
+            (Box::new(client), Box::new(server), peer)
+        }
+        #[cfg(not(unix))]
+        {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            (
+                Box::new(client),
+                Box::new(server),
+                ah_ipc::PeerProcess::unknown(),
+            )
+        }
+    }
+
+    /// Open `stream` as `session_id`'s recorder-control connection with a
+    /// fresh capability and return the verdict.
+    async fn open_recorder_control(
+        stream: &mut BoxedIpcStream,
+        session_id: &str,
+    ) -> anyhow::Result<TaskManagerMessage> {
+        TaskManagerMessage::RegisterRecorderControl(
+            ah_core::task_manager_wire::RegisterRecorderControlPayload::new(
+                session_id,
+                None,
+                &ah_core::recorder_control::RecorderControlCapability::mint(),
+            ),
+        )
+        .write_to(stream)
+        .await?;
+        Ok(timeout(
+            Duration::from_secs(5),
+            TaskManagerMessage::read_from(stream),
+        )
+        .await??)
+    }
+
+    /// W1 review blocker at f94ee6778: this executor's own task-manager socket
+    /// — `tm-<pid>-<id>.sock`, handed to every REST-launched agent as
+    /// `AH_TASK_MANAGER_SOCKET`, and the controller the daemon routes
+    /// CLI-launched sessions through — registered whatever connected to it as
+    /// the named session's recorder, overwriting the route the daemon had
+    /// verified. The reviewer's proof: a raw opener naming the session, then
+    /// `inject_message`, and the intruder received the prompt.
+    ///
+    /// Every way in is tried against a session whose recorder the daemon
+    /// registered: the raw opener, a sandboxed process (a new user + PID
+    /// namespace) with the typed opener, and an unsandboxed process with
+    /// another capability. The session's input keeps reaching its own
+    /// recorder.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn the_executor_socket_cannot_take_a_sessions_recorder_route() -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new("executor-socket-recorder-route");
+        let socket_dir = tempfile::tempdir()?;
+        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        executor.ensure_task_manager_listener().await?;
+        let socket = executor.task_manager_socket_path.clone();
+        let _ = writeln!(log.file, "executor socket: {}", socket.display());
+        assert!(
+            socket
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("tm-")),
+            "the socket under test is the tm-*.sock agents are handed"
+        );
+        let session_id = "cli-session-owned-by-the-daemon";
+        let accepted = TaskManagerMessage::RecorderControlVerdict(
+            ah_core::task_manager_wire::RECORDER_CONTROL_ACCEPTED,
+        );
+        let refused = TaskManagerMessage::RecorderControlVerdict(
+            ah_core::task_manager_wire::RECORDER_CONTROL_REFUSED,
+        );
+
+        // The session's recorder, registered as the daemon's aggregator does.
+        let owner = ah_core::recorder_control::RecorderControlCapability::mint();
+        let (sender, mut recorder) = mpsc::unbounded_channel::<TaskManagerMessage>();
+        executor
+            .attach_recorder_control(&test_claim(session_id, &owner), sender, None)
+            .await?;
+        assert_eq!(recorder.recv().await, Some(accepted));
+
+        // 1. The raw opener. It is served as an event producer; once its
+        //    producer drained and the executor closed the connection, the
+        //    opener has been fully handled.
+        let mut raw = ipc_connect(&socket).await?;
+        raw.write_all(&(session_id.len() as u32).to_le_bytes()).await?;
+        raw.write_all(session_id.as_bytes()).await?;
+        raw.write_all(
+            &TaskManagerMessage::ProducerDrained(
+                ah_core::task_manager_wire::PRODUCER_DRAINED_VERSION_CURRENT,
+            )
+            .to_length_prefixed_bytes(),
+        )
+        .await?;
+        let mut raw_read = Vec::new();
+        timeout(Duration::from_secs(5), raw.read_to_end(&mut raw_read)).await??;
+        let _ = writeln!(log.file, "raw opener read {raw_read:?}");
+
+        // 2. A sandboxed process with the typed opener.
+        let mut opener = Vec::new();
+        TaskManagerMessage::RegisterRecorderControl(
+            ah_core::task_manager_wire::RegisterRecorderControlPayload::new(
+                session_id,
+                None,
+                &ah_core::recorder_control::RecorderControlCapability::mint(),
+            ),
+        )
+        .write_to(&mut opener)
+        .await?;
+        let mut sandboxed = ah_ipc::peer::nested_namespace_peer::spawn(&socket, &opener)?;
+        let sandboxed_read = timeout(
+            Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || sandboxed.read_until_closed()),
+        )
+        .await???;
+        let _ = writeln!(log.file, "sandboxed process read {sandboxed_read:?}");
+        let mut refusal = Vec::new();
+        refused.write_to(&mut refusal).await?;
+        assert_eq!(
+            sandboxed_read, refusal,
+            "a sandboxed process must read exactly one refusal"
+        );
+
+        // 3. An unsandboxed process with another capability, while the
+        //    session's recorder is live.
+        let mut other = ipc_connect(&socket).await?;
+        let verdict = open_recorder_control(&mut other, session_id).await?;
+        let _ = writeln!(log.file, "other identity verdict {verdict:?}");
+        assert_eq!(verdict, refused);
+
+        executor.inject_message(session_id, "secret-prompt").await?;
+        assert_eq!(
+            timeout(Duration::from_secs(5), recorder.recv()).await?,
+            Some(TaskManagerMessage::InjectInput(b"secret-prompt\n".to_vec())),
+            "the session's input must keep reaching its own recorder"
+        );
+
+        // 4. A sandboxed process claiming a session no recorder holds.
+        let unclaimed = "rest-session-without-a-recorder";
+        let mut opener = Vec::new();
+        TaskManagerMessage::RegisterRecorderControl(
+            ah_core::task_manager_wire::RegisterRecorderControlPayload::new(
+                unclaimed,
+                None,
+                &ah_core::recorder_control::RecorderControlCapability::mint(),
+            ),
+        )
+        .write_to(&mut opener)
+        .await?;
+        let mut sandboxed = ah_ipc::peer::nested_namespace_peer::spawn(&socket, &opener)?;
+        let sandboxed_read = timeout(
+            Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || sandboxed.read_until_closed()),
+        )
+        .await???;
+        let _ = writeln!(
+            log.file,
+            "sandboxed process, unclaimed session, read {sandboxed_read:?}"
+        );
+        assert_eq!(
+            sandboxed_read, refusal,
+            "a sandboxed process must not claim a session no recorder holds"
+        );
+        assert!(
+            executor.inject_message(unclaimed, "nobody").await.is_err(),
+            "no route was handed to the sandboxed process"
+        );
         Ok(())
     }
 
@@ -14727,16 +15032,25 @@ mod tests {
             );
         }
 
+        let owner_a = ah_core::recorder_control::RecorderControlCapability::mint();
+        let owner_b = ah_core::recorder_control::RecorderControlCapability::mint();
+        let accepted = TaskManagerMessage::RecorderControlVerdict(
+            ah_core::task_manager_wire::RECORDER_CONTROL_ACCEPTED,
+        );
         let (sender, mut recorder) = mpsc::unbounded_channel::<TaskManagerMessage>();
         let announced = PathBuf::from("/tmp/ah-test-owner-a.sock");
         executor
             .attach_recorder_control(
-                session_id,
+                &test_claim(session_id, &owner_a),
                 sender.clone(),
                 Some(announced.clone()),
-                "owner-a",
             )
             .await?;
+        assert_eq!(
+            recorder.recv().await,
+            Some(accepted.clone()),
+            "the verdict is the first frame"
+        );
         executor.inject_message(session_id, "steer").await?;
         executor.inject_bytes(session_id, b"raw").await?;
         executor.inject_resize(session_id, 100, 30).await?;
@@ -14759,10 +15073,9 @@ mod tests {
         let (intruder, mut intruder_rx) = mpsc::unbounded_channel::<TaskManagerMessage>();
         let refused = executor
             .attach_recorder_control(
-                session_id,
+                &test_claim(session_id, &owner_b),
                 intruder.clone(),
                 Some(PathBuf::from("/tmp/ah-test-intruder.sock")),
-                "owner-b",
             )
             .await;
         assert!(
@@ -14788,14 +15101,14 @@ mod tests {
         let (successor, mut successor_rx) = mpsc::unbounded_channel::<TaskManagerMessage>();
         executor
             .attach_recorder_control(
-                session_id,
+                &test_claim(session_id, &owner_a),
                 successor.clone(),
                 Some(announced.clone()),
-                "owner-a",
             )
             .await?;
         executor.detach_recorder_control(session_id, &sender).await;
         executor.inject_bytes(session_id, b"after").await?;
+        assert_eq!(successor_rx.recv().await, Some(accepted));
         assert_eq!(
             successor_rx.recv().await,
             Some(TaskManagerMessage::InjectInput(b"after".to_vec()))
@@ -14845,21 +15158,16 @@ mod tests {
         executor.ensure_task_manager_listener().await?;
         let socket_path = executor.task_manager_socket_path.clone();
 
-        // Recorder simulation that captures injected bytes
+        // Recorder simulation that captures injected bytes. Once its verdict
+        // is read, it is the session's route.
+        let mut stream = ipc_connect(&socket_path).await?;
+        open_recorder_control(&mut stream, &session_id).await?;
         let (msg_tx, msg_rx) = tokio::sync::oneshot::channel();
-        let session_clone = session_id.clone();
         tokio::spawn(async move {
-            let mut stream = ipc_connect(&socket_path).await.unwrap();
-            let id_bytes = session_clone.as_bytes();
-            let mut frame = (id_bytes.len() as u32).to_le_bytes().to_vec();
-            frame.extend_from_slice(id_bytes);
-            stream.write_all(&frame).await.unwrap();
-
             let msg = TaskManagerMessage::read_from(&mut stream).await.unwrap();
             let _ = msg_tx.send(msg);
         });
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
         executor.inject_bytes(&session_id, b"raw").await?;
 
         let received = timeout(Duration::from_secs(1), msg_rx).await??;

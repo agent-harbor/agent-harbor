@@ -2349,6 +2349,7 @@ name = "ah-ipc"
 version = "0.6.9"
 dependencies = [
  "libc",
+ "tempfile",
  "tokio",
  "windows-sys 0.60.2",
 ]

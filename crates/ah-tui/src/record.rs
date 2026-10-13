@@ -6200,53 +6200,40 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     }
 
     // The recorder's control connection: terminal frames to the task manager,
-    // `InjectInput` / `Signal` / `PtyResize` back. It is bound to a capability
-    // minted here, in this process, before the agent exists — the agent shares
-    // this socket (`AH_TASK_MANAGER_SOCKET` above) and must not be able to
-    // register as this or any other session's recorder (see
-    // `ah_core::recorder_control`). The link reconnects after a daemon restart.
-    let control_link: Option<crate::recorder_control_link::RecorderControlLink> = match (
-        args.task_manager_socket.as_ref(),
-        args.session_id.as_ref(),
-    ) {
-        (Some(task_manager_socket), Some(session_id)) => {
-            let capability = ah_core::recorder_control::RecorderControlCapability::mint();
-            let recordings_dir = ah_server::recorder::default_recordings_dir();
-            match ah_core::recorder_control::bind(&recordings_dir, session_id, &capability) {
-                Ok(outcome) => {
-                    debug!(?outcome, session_id = %session_id, "bound the recorder-control capability")
-                }
-                Err(error) => warn!(
-                    session_id = %session_id,
-                    error = %error,
-                    "could not bind this recorder's control capability; the daemon will \
-                     refuse its control connection"
-                ),
+    // `InjectInput` / `Signal` / `PtyResize` back. The agent shares this socket
+    // (`AH_TASK_MANAGER_SOCKET` above) but cannot register on it: the task
+    // manager only accepts a process the kernel attests runs outside every
+    // sandbox, which this recorder does and its agent does not (see
+    // `ah_core::recorder_control`). The capability minted here identifies this
+    // recorder across the link's reconnects, e.g. after a daemon restart.
+    let control_link: Option<crate::recorder_control_link::RecorderControlLink> =
+        match (args.task_manager_socket.as_ref(), args.session_id.as_ref()) {
+            (Some(task_manager_socket), Some(session_id)) => {
+                let capability = ah_core::recorder_control::RecorderControlCapability::mint();
+                Some(crate::recorder_control_link::RecorderControlLink::spawn(
+                    crate::recorder_control_link::LinkConfig {
+                        socket: PathBuf::from(task_manager_socket),
+                        session_id: session_id.clone(),
+                        session_socket: args.session_socket.as_ref().map(PathBuf::from),
+                        capability,
+                        start_offset: 0,
+                    },
+                    crate::recorder_control_link::InboundRoutes {
+                        inject: tm_inject_tx.clone(),
+                        signal: tm_signal_tx.clone(),
+                        resize: session_resize_tx.clone(),
+                    },
+                ))
             }
-            Some(crate::recorder_control_link::RecorderControlLink::spawn(
-                crate::recorder_control_link::LinkConfig {
-                    socket: PathBuf::from(task_manager_socket),
-                    session_id: session_id.clone(),
-                    session_socket: args.session_socket.as_ref().map(PathBuf::from),
-                    capability,
-                    start_offset: 0,
-                },
-                crate::recorder_control_link::InboundRoutes {
-                    inject: tm_inject_tx.clone(),
-                    signal: tm_signal_tx.clone(),
-                    resize: session_resize_tx.clone(),
-                },
-            ))
-        }
-        (Some(_), None) => {
-            warn!("no session id: this recorder cannot register a control connection");
-            None
-        }
-        (None, _) => {
-            debug!("No task manager socket requested");
-            None
-        }
-    };
+            (Some(_), None) => {
+                warn!("no session id: this recorder cannot register a control connection");
+                None
+            }
+            (None, _) => {
+                debug!("No task manager socket requested");
+                None
+            }
+        };
 
     // AHR-Event-Fusion spec hooks_available policy:
     //   - hooks available → shim snapshots suppressed (hooks are more precise)
