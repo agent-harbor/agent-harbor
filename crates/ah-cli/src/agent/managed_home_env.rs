@@ -41,7 +41,7 @@
 //! environment, which allows these variables), so no adapter can be missed.
 //! Adapters must therefore not point `XDG_CACHE_HOME` into the managed home.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sandbox_core::policy::{DEFAULT_TOOL_CACHE_DIRS, is_normalized_absolute};
 
@@ -87,6 +87,19 @@ pub fn export_developer_cache_env() {
     for (key, value) in developer_cache_env(|var| std::env::var(var).ok()) {
         std::env::set_var(key, value);
     }
+}
+
+/// Toolchain directories an agent family's managed home can still hold: the
+/// sandbox's default tool-cache fallbacks relative to `HOME`.
+///
+/// Before the rule above, `.cache` received every build an agent ran. The
+/// others still fill when the launcher leaves the corresponding variable unset
+/// (see the module documentation). `ah gc agent-home-caches` reports them.
+pub fn managed_home_toolchain_dirs(agent_home: &Path) -> Vec<PathBuf> {
+    DEFAULT_TOOL_CACHE_DIRS
+        .iter()
+        .map(|(_, fallback)| agent_home.join(fallback))
+        .collect()
 }
 
 #[cfg(test)]

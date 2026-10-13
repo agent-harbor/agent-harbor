@@ -615,7 +615,8 @@ developer's environment unchanged.
 
 What remains under the managed home: tool caches whose location no environment variable names
 (`~/.npm`, `~/.gradle`, …), and `~/.cargo`/`~/.rustup` when the launcher leaves their variables
-unset. See `issues/2026-10-13-home-relative-tool-caches-still-follow-the-managed-agent-home.org`.
+unset. `ah gc agent-home-caches` ([CLI/gc.md](CLI/gc.md)) reports these directories, and the
+`.cache` that earlier launches filled. It deletes nothing; reclaiming them is the user's decision.
 
 Implementation: [`crates/ah-cli/src/agent/managed_home_env.rs`](../crates/ah-cli/src/agent/managed_home_env.rs);
 tests in [`crates/ah-cli/tests/agent_launch_developer_caches.rs`](../crates/ah-cli/tests/agent_launch_developer_caches.rs).

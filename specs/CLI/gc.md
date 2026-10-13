@@ -64,6 +64,34 @@ ah gc starting-points --json
 ah gc starting-points --known-repos https://github.com/org/repo1.git,https://github.com/org/repo2.git
 ```
 
+### ah gc agent-home-caches
+
+```text
+ah gc agent-home-caches [OPTIONS]
+
+DESCRIPTION
+  Report the toolchain caches held inside AH-managed agent homes
+  ($AH_HOME/agents/<agent>/): `.cache` and the other default tool-cache
+  directories (`.cargo`, `.rustup`, `go`, `.npm`, `.yarn`, `.bun`,
+  `.pnpm-store`, `.gradle`, `.m2`) that exist there. Each directory is listed with its
+  disk usage and its largest entries two levels deep (for example
+  `ah/cargo-target`); hard-linked files are counted once.
+
+  Agent launches keep the developer's cache locations
+  (Credentials-Management.md § "Developer Caches In An AH-Managed Home"), so a
+  managed home's `.cache` holds only output from earlier launches. The report
+  ends with the `rm -rf` commands that would reclaim those `.cache`
+  directories. The command itself deletes nothing: removing them is the
+  user's decision. Directories that launches still write (`.cargo`, `.rustup`,
+  … when the launcher leaves the corresponding variable unset) are listed
+  but never suggested for removal.
+
+OPTIONS
+  --top <N>   How many of the largest entries to list per directory
+              (default: 5).
+  --json      Output the report as JSON.
+```
+
 ---
 
 [← Back to CLI Overview](README.md)

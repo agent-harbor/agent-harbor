@@ -43,6 +43,8 @@
 //! ah gc --starting-points --known-repos https://github.com/org/repo1.git,https://github.com/org/repo2.git
 //! ```
 
+pub mod agent_home_caches;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
@@ -1424,6 +1426,13 @@ pub enum GcCommands {
     /// when no expired instance remains, 3 otherwise.
     #[command(name = "cloud-vms")]
     CloudVms(GcCloudVmsArgs),
+    /// Report toolchain caches held inside AH-managed agent homes.
+    ///
+    /// Measures `.cache` and the other tool-cache directories under
+    /// `$AH_HOME/agents/<agent>/` and prints what a user would run to reclaim
+    /// them. Report only: it deletes nothing.
+    #[command(name = "agent-home-caches")]
+    AgentHomeCaches(agent_home_caches::GcAgentHomeCachesArgs),
 }
 
 /// Arguments for `ah gc cloud-vms`.
@@ -1684,6 +1693,7 @@ impl GcArgs {
             GcCommands::ZfsSnapshots(args) => args.run().await,
             GcCommands::Resources(args) => args.run().await,
             GcCommands::CloudVms(args) => args.run().await,
+            GcCommands::AgentHomeCaches(args) => args.run().await,
         }
     }
 }
