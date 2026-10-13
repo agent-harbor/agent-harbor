@@ -7597,41 +7597,35 @@ impl AgentStartArgs {
         }
     }
 
+    /// Routing patterns for the proxy session: which requests go to the
+    /// session's provider. The proxy matches a pattern as a case-insensitive
+    /// substring of the requested model, so a pattern cannot tell a family
+    /// alias from a pinned ID that contains it (`sonnet` is inside
+    /// `claude-sonnet-4-5-20250929`). The mappings therefore name no target
+    /// model and every request keeps the model it asked for: an explicit model
+    /// outranks the quality-first policy, and the policy is applied when the
+    /// agent is launched, not by the proxy (specs/Configuration.md §
+    /// Quality-first model defaults).
     fn proxy_model_mappings(provider_kind: ProxyProviderKind) -> Vec<serde_json::Value> {
-        use ah_domain_types::model_defaults::{
-            ANTHROPIC_HAIKU, ANTHROPIC_OPUS, ANTHROPIC_SONNET, CLAUDE, identifiers,
-        };
+        use ah_domain_types::model_defaults::identifiers;
         let provider = provider_kind.name();
-        let default = ah_domain_types::model_defaults::provider_model(provider);
-        let patterns: Vec<(&str, String)> = match provider_kind {
-            ProxyProviderKind::OpenAi => vec![("gpt", default.clone()), ("qwen", default)],
-            // An explicit family keeps its family; only the generic names take
-            // the flagship. The proxy prefers the longest matching pattern, so
-            // `claude-<family>` outranks `claude` for full model IDs.
-            ProxyProviderKind::Anthropic => {
-                let mut patterns = vec![("claude", default.clone()), (CLAUDE, default)];
-                for (family, prefixed, model) in [
-                    (identifiers::OPUS, "claude-opus", ANTHROPIC_OPUS),
-                    (identifiers::SONNET, "claude-sonnet", ANTHROPIC_SONNET),
-                    (identifiers::HAIKU, "claude-haiku", ANTHROPIC_HAIKU),
-                ] {
-                    patterns.push((family, model.to_string()));
-                    patterns.push((prefixed, model.to_string()));
-                }
-                patterns
-            }
-            ProxyProviderKind::Google => vec![("gemini", default)],
-            ProxyProviderKind::GitHub => vec![("copilot", default)],
-            ProxyProviderKind::Cursor => vec![("cursor", default.clone()), ("gpt", default)],
-            ProxyProviderKind::OpenRouter => vec![("gpt", default)],
+        let patterns: &[&str] = match provider_kind {
+            ProxyProviderKind::OpenAi => &["gpt", "qwen"],
+            ProxyProviderKind::Anthropic => &[
+                "claude",
+                identifiers::FABLE,
+                identifiers::OPUS,
+                identifiers::SONNET,
+                identifiers::HAIKU,
+            ],
+            ProxyProviderKind::Google => &["gemini"],
+            ProxyProviderKind::GitHub => &["copilot"],
+            ProxyProviderKind::Cursor => &["cursor", "gpt"],
+            ProxyProviderKind::OpenRouter => &["gpt"],
         };
         patterns
-            .into_iter()
-            .map(|(pattern, model)| {
-                json!({
-                    "source_pattern": pattern, "provider": provider, "model": model
-                })
-            })
+            .iter()
+            .map(|pattern| json!({ "source_pattern": pattern, "provider": provider }))
             .collect()
     }
 
@@ -16049,43 +16043,54 @@ mod tests {
         );
     }
 
-    /// An explicitly requested Claude family keeps its family through the
-    /// proxy; only generic names take the flagship default. The proxy picks the
-    /// longest matching `source_pattern` (llm-api-proxy routing), so that is
-    /// how each requested name is resolved here.
+    /// The proxy routes a request by the longest `source_pattern` contained in
+    /// its model (llm-api-proxy routing). Every requested model — a pinned
+    /// dated ID, an older generation, or a family alias — must reach its
+    /// provider unchanged: a mapping that names a target model would replace an
+    /// explicit choice, which specs/Configuration.md § Quality-first model
+    /// defaults ranks above the policy.
     #[test]
-    fn proxy_model_mappings_keep_an_explicit_claude_family() {
-        use ah_domain_types::model_defaults as defaults;
-        let mappings = AgentStartArgs::proxy_model_mappings(ProxyProviderKind::Anthropic);
-        let target = |requested: &str| {
-            mappings
-                .iter()
-                .filter(|mapping| requested.contains(mapping["source_pattern"].as_str().unwrap()))
-                .max_by_key(|mapping| mapping["source_pattern"].as_str().unwrap().len())
-                .and_then(|mapping| mapping["model"].as_str())
-                .map(str::to_string)
-        };
-        let flagship = defaults::provider_model("anthropic");
-        for (requested, expected) in [
-            ("sonnet", defaults::ANTHROPIC_SONNET.to_string()),
+    fn proxy_model_mappings_pass_an_explicit_model_through() {
+        for (provider_kind, requested_models) in [
             (
-                "claude-sonnet-4-5-20250929",
-                defaults::ANTHROPIC_SONNET.to_string(),
+                ProxyProviderKind::Anthropic,
+                &[
+                    "claude-sonnet-4-5-20250929",
+                    "claude-3-opus-20240229",
+                    "claude-3-5-sonnet-20241022",
+                    "claude-haiku-4-5-20251001",
+                    "sonnet",
+                    "opus",
+                    "fable",
+                ][..],
             ),
-            ("haiku", defaults::ANTHROPIC_HAIKU.to_string()),
             (
-                "claude-haiku-4-5-20251001",
-                defaults::ANTHROPIC_HAIKU.to_string(),
+                ProxyProviderKind::OpenAi,
+                &["gpt-5.1-codex", "gpt-4o", "qwen3-coder"][..],
             ),
-            ("opus", defaults::ANTHROPIC_OPUS.to_string()),
-            ("fable", flagship.clone()),
-            ("claude", flagship.clone()),
+            (ProxyProviderKind::Google, &["gemini-2.5-flash"][..]),
         ] {
-            assert_eq!(
-                target(requested),
-                Some(expected),
-                "{requested}: {mappings:?}"
-            );
+            let mappings = AgentStartArgs::proxy_model_mappings(provider_kind);
+            for requested in requested_models {
+                let mapping = mappings
+                    .iter()
+                    .filter(|mapping| {
+                        requested.contains(mapping["source_pattern"].as_str().unwrap())
+                    })
+                    .max_by_key(|mapping| mapping["source_pattern"].as_str().unwrap().len())
+                    .unwrap_or_else(|| panic!("{requested} is not routed: {mappings:?}"));
+                assert_eq!(
+                    mapping["provider"].as_str(),
+                    Some(provider_kind.name()),
+                    "{requested}: {mapping}"
+                );
+                let served = mapping
+                    .get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|model| !model.is_empty())
+                    .unwrap_or(requested);
+                assert_eq!(served, *requested, "{requested}: {mapping}");
+            }
         }
     }
 

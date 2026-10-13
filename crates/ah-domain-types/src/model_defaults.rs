@@ -15,13 +15,6 @@ pub const OPENAI: &str = "gpt-6-astra";
 pub const ANTHROPIC: &str = "claude-fable-5-1";
 /// Native Claude Code rolling alias.
 pub const CLAUDE: &str = "fable";
-/// Anthropic API models for an explicitly requested family. Naming a family is
-/// a choice, so it is never replaced by the flagship default.
-pub const ANTHROPIC_OPUS: &str = "claude-opus-5-5";
-/// See [`ANTHROPIC_OPUS`].
-pub const ANTHROPIC_SONNET: &str = "claude-sonnet-5";
-/// See [`ANTHROPIC_OPUS`].
-pub const ANTHROPIC_HAIKU: &str = "claude-haiku-4-5-20251001";
 /// Google's most capable general coding model (preview is intentional).
 pub const GOOGLE: &str = "gemini-3.1-pro-preview";
 /// AntiGravity CLI IDs include reasoning effort; API IDs are not interchangeable.

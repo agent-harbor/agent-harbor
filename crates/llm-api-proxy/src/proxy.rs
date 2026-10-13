@@ -913,7 +913,10 @@ pub struct ModelMapping {
     pub source_pattern: String,
     /// Target provider name
     pub provider: String,
-    /// Target model name to use
+    /// Target model this mapping declares. Empty (or absent on the wire) means
+    /// the requested model passes through unchanged. Routing reads only
+    /// `source_pattern` and `provider`; the proxy does not rewrite the model.
+    #[serde(default)]
     pub model: String,
 }
 
