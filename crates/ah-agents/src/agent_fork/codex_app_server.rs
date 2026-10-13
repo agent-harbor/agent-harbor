@@ -143,7 +143,7 @@ impl CodexAppServerHost {
         )
         .await
         .context("Codex app-server initialize")?;
-        peer.notify("initialized", json!({}))
+        peer.notify("initialized", json!({}), config.request_timeout)
             .await
             .context("Codex app-server initialized")?;
         Ok(Self {
