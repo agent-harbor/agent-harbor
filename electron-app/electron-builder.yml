@@ -265,6 +265,23 @@ win:
       to: cli/ah.exe
       filter:
         - '**/*'
+    # ONNX Runtime, loaded by ah.exe at run time for semantic search (`ort`
+    # load-dynamic: linking it statically made ah.exe die before `main` on
+    # CPUs without BMI2). Placed beside ah.exe by
+    # scripts/provision-onnxruntime-windows.py, with Microsoft's MIT license
+    # and the third-party notices it requires.
+    - from: ../target/x86_64-pc-windows-msvc/release/onnxruntime.dll
+      to: cli/onnxruntime.dll
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-pc-windows-msvc/release/onnxruntime-LICENSE.txt
+      to: cli/onnxruntime-LICENSE.txt
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-pc-windows-msvc/release/onnxruntime-ThirdPartyNotices.txt
+      to: cli/onnxruntime-ThirdPartyNotices.txt
+      filter:
+        - '**/*'
     # Resident Tier-1 launcher: owns the tray icon and launcher hotkeys;
     # the app starts it (src/main/background-process.ts).
     - from: ../target/x86_64-pc-windows-msvc/release/ah-background.exe
@@ -273,6 +290,18 @@ win:
         - '**/*'
     - from: ../target/aarch64-pc-windows-msvc/release/ah.exe
       to: cli/ah.exe
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-pc-windows-msvc/release/onnxruntime.dll
+      to: cli/onnxruntime.dll
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-pc-windows-msvc/release/onnxruntime-LICENSE.txt
+      to: cli/onnxruntime-LICENSE.txt
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-pc-windows-msvc/release/onnxruntime-ThirdPartyNotices.txt
+      to: cli/onnxruntime-ThirdPartyNotices.txt
       filter:
         - '**/*'
     - from: ../target/aarch64-pc-windows-msvc/release/ah-background.exe
