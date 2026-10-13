@@ -1714,12 +1714,32 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
     // The fleet is asked ONLY when local missed. `resolve_attach` guarantees
     // it would not consult the callback on a local hit; not making the call at
     // all is the same guarantee enforced where the call actually happens.
-    let fleet_has_it = if local_socket.is_some() {
-        false
+    //
+    // With no server configured, "here" still includes this machine's daemon.
+    // A session launched directly from a terminal (`ah claude`, …) has no
+    // session socket for the local probe to find: its recorder reports to the
+    // daemon instead (`specs/Auto-Daemonization.md` § "The two-process model"),
+    // and the daemon serves the terminal on the same WebSocket a fleet attach
+    // uses (`specs/REST-Service/API.md` § "Attach Session Terminal": "the
+    // single endpoint behind both `ah session attach` … and the WebUI").
+    // Without this step such a session was "No session … here or in your
+    // fleet" on the very machine running it.
+    let mut via_local_daemon = false;
+    let (server, fleet_has_it) = if local_socket.is_some() {
+        (server, false)
     } else {
         match &server {
-            Some(origin) => session_exists_in_fleet(config, &args, origin).await,
-            None => false,
+            Some(origin) => {
+                let has_it = session_exists_in_fleet(config, &args, origin).await;
+                (server, has_it)
+            }
+            None => match local_daemon_origin_holding(config, &args).await {
+                Some(origin) => {
+                    via_local_daemon = true;
+                    (Some(origin), true)
+                }
+                None => (None, false),
+            },
         }
     };
 
@@ -1773,8 +1793,13 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
                 prediction_mode,
                 prediction_threshold,
                 // A fleet attach crosses a network, which is exactly the case
-                // predictive echo exists for.
-                crate::show_execution::PredictionTransport::RemoteViaDaemon,
+                // predictive echo exists for. This machine's own daemon does
+                // not.
+                if via_local_daemon {
+                    crate::show_execution::PredictionTransport::Local
+                } else {
+                    crate::show_execution::PredictionTransport::RemoteViaDaemon
+                },
             )
             .await?
         }
@@ -1835,6 +1860,16 @@ async fn session_exists_in_fleet(config: &Config, args: &SessionAttachArgs, orig
         return false;
     };
     target.rest_client().get_session(&args.session_id).await.is_ok()
+}
+
+/// The origin of this machine's daemon when it holds `args.session_id`.
+///
+/// Observer mode: an attach must not start a daemon just to learn that it
+/// knows nothing. `None` when no daemon is running or it has no such session.
+async fn local_daemon_origin_holding(config: &Config, args: &SessionAttachArgs) -> Option<String> {
+    let target = args.rest.client_or_observe_local_daemon(config).await.ok()?;
+    target.rest_client().get_session(&args.session_id).await.ok()?;
+    Some(target.base_url().as_str().trim_end_matches('/').to_string())
 }
 
 /// Dispatch `ah session join <TARGET>` — the liberal front door to attaching to
@@ -2358,23 +2393,49 @@ async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<(
     let daemon_socket = args.daemon_socket.clone();
     let prediction_mode = args.predict;
     let prediction_threshold = std::time::Duration::from_millis(args.predict_threshold_ms);
+    // The local daemon is the last route to the session's terminal: a session
+    // launched directly from a terminal has no session socket to discover.
+    let terminal_server = Some(target.base_url().as_str().trim_end_matches('/').to_string());
+    // The follower reports whether it reached the session BEFORE the viewer
+    // starts. Otherwise a failure was only a log line and the viewer opened
+    // over a terminal that would never receive a byte — indistinguishable from
+    // a session that is merely quiet.
+    let (connected_tx, connected_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
     let bridge = std::thread::Builder::new()
         .name("ah-session-view-follower".to_string())
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => rt,
                 Err(e) => {
-                    tracing::error!(error = %e, "session view: failed to build follower runtime");
+                    let _ = connected_tx.send(Err(anyhow::anyhow!(
+                        "failed to build follower runtime: {e}"
+                    )));
                     return;
                 }
             };
             rt.block_on(async move {
-                if let Err(e) = run_session_view_follower(
-                    session_id,
+                let resolved = resolve_session_view_stream(
+                    &session_id,
                     session_socket,
-                    execution_id,
+                    execution_id.as_deref(),
                     remote_via_daemon,
                     daemon_socket,
+                    terminal_server,
+                )
+                .await;
+                let (stream, transport) = match resolved {
+                    Ok(resolved) => {
+                        let _ = connected_tx.send(Ok(()));
+                        resolved
+                    }
+                    Err(error) => {
+                        let _ = connected_tx.send(Err(error));
+                        return;
+                    }
+                };
+                if let Err(e) = follow_session_view_stream(
+                    stream,
+                    transport,
                     prediction_mode,
                     prediction_threshold,
                     pty_tx,
@@ -2388,6 +2449,20 @@ async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<(
             });
         })
         .context("spawning session-view follower thread")?;
+    match connected_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            let _ = bridge.join();
+            return Err(error.context(format!("cannot view session {}", args.session_id)));
+        }
+        Err(_) => {
+            let _ = bridge.join();
+            bail!(
+                "cannot view session {}: the follower exited before connecting",
+                args.session_id
+            );
+        }
+    }
 
     let deps = ah_tui::agent_session_loop::build_follower_session_view_deps(
         client,
@@ -2419,22 +2494,56 @@ pub async fn run_session_view_follower(
     prediction_mode: crate::show_execution::PredictionMode,
     prediction_threshold: std::time::Duration,
     pty_tx: crossbeam_channel::Sender<Vec<u8>>,
-    mut keystroke_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    keystroke_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     // Session-Sharing M14: forwards the recorder-advertised backlog floor (the
     // recording-byte offset of the earliest replayed backlog byte) to the viewer
     // loop, which raises its pre-backlog seek floor to it.
     backlog_floor_tx: crossbeam_channel::Sender<u64>,
 ) -> Result<()> {
-    use crate::show_execution::{FollowerOptions, FollowerStdio, run_follower_with_options};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (stream, transport) = resolve_session_view_stream(
+        &session_id,
+        session_socket,
+        execution_id.as_deref(),
+        remote_via_daemon,
+        daemon_socket,
+        None,
+    )
+    .await?;
+    follow_session_view_stream(
+        stream,
+        transport,
+        prediction_mode,
+        prediction_threshold,
+        pty_tx,
+        keystroke_rx,
+        backlog_floor_tx,
+    )
+    .await
+}
 
-    // Resolve the byte stream. Both branches yield a `BoxedIpcStream`
-    // (`AsyncRead + AsyncWrite + Unpin + Send + 'static`) so the follower runs
-    // unchanged over either transport.
-    let (stream, transport) = if remote_via_daemon {
-        let execution = execution_id
-            .as_deref()
-            .context("--remote-via-daemon requires --id <EXECUTION_ID>")?;
+/// Resolve the follower-protocol byte stream `ah session view` reads.
+///
+/// In order: `--remote-via-daemon`'s tunnel; an explicit `--session-socket`;
+/// a recorder session socket discovered on this machine; and, when
+/// `terminal_server` names a REST origin, that server's
+/// `WS /sessions/{id}/terminal?framing=binary` — "the session-socket follower
+/// protocol verbatim" (`specs/REST-Service/API.md` § "Attach Session
+/// Terminal"). The last is what reaches a session launched directly from a
+/// terminal, whose recorder serves no session socket and reports to the local
+/// daemon instead. Every failure is returned, naming each route tried.
+pub async fn resolve_session_view_stream(
+    session_id: &str,
+    session_socket: Option<PathBuf>,
+    execution_id: Option<&str>,
+    remote_via_daemon: bool,
+    daemon_socket: Option<PathBuf>,
+    terminal_server: Option<String>,
+) -> Result<(
+    ah_core::task_manager_ipc::BoxedIpcStream,
+    crate::show_execution::PredictionTransport,
+)> {
+    if remote_via_daemon {
+        let execution = execution_id.context("--remote-via-daemon requires --id <EXECUTION_ID>")?;
         let daemon_sock = if let Some(p) = daemon_socket {
             p
         } else if let Ok(env) = std::env::var("AH_DAEMON_SOCKET") {
@@ -2446,25 +2555,70 @@ pub async fn run_session_view_follower(
         };
         let stream = ah_server::rpc::client::open_session_socket_tunnel_via_daemon(
             &daemon_sock,
-            &session_id,
+            session_id,
             execution,
         )
         .await
         .map_err(|e| anyhow::anyhow!("opening session-socket tunnel via daemon: {e}"))?;
-        (
+        return Ok((
             stream,
             crate::show_execution::PredictionTransport::RemoteViaDaemon,
-        )
-    } else {
-        let socket_path = match session_socket {
-            Some(p) => p,
-            None => discover_session_socket(&session_id, execution_id.as_deref())?,
-        };
-        let stream = ah_core::task_manager_ipc::connect(&socket_path)
-            .await
-            .with_context(|| format!("connecting to session socket {}", socket_path.display()))?;
-        (stream, crate::show_execution::PredictionTransport::Local)
+        ));
+    }
+
+    let socket_path = match session_socket {
+        Some(p) => Ok(p),
+        None => discover_session_socket(session_id, execution_id),
     };
+    let socket_error = match socket_path {
+        Ok(socket_path) => {
+            let stream =
+                ah_core::task_manager_ipc::connect(&socket_path).await.with_context(|| {
+                    format!("connecting to session socket {}", socket_path.display())
+                })?;
+            return Ok((stream, crate::show_execution::PredictionTransport::Local));
+        }
+        Err(error) => error,
+    };
+
+    let Some(server) = terminal_server else {
+        return Err(socket_error);
+    };
+    let (cols, rows) = crate::session_attach_terminal::current_viewport();
+    let stream = crate::session_attach::connect(crate::session_attach::AttachRequest {
+        server: server.clone(),
+        session_id: session_id.to_string(),
+        read_only: false,
+        backlog: None,
+        cols,
+        rows,
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "session {session_id} has no session socket on this machine ({socket_error:#}), \
+             and {server} could not attach its terminal"
+        )
+    })?;
+    Ok((
+        Box::new(stream) as ah_core::task_manager_ipc::BoxedIpcStream,
+        crate::show_execution::PredictionTransport::Local,
+    ))
+}
+
+/// Drive the in-process follower over `stream`, bridging its PTY output onto
+/// `pty_tx` and its keystroke input from `keystroke_rx`.
+pub async fn follow_session_view_stream(
+    stream: ah_core::task_manager_ipc::BoxedIpcStream,
+    transport: crate::show_execution::PredictionTransport,
+    prediction_mode: crate::show_execution::PredictionMode,
+    prediction_threshold: std::time::Duration,
+    pty_tx: crossbeam_channel::Sender<Vec<u8>>,
+    mut keystroke_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    backlog_floor_tx: crossbeam_channel::Sender<u64>,
+) -> Result<()> {
+    use crate::show_execution::{FollowerOptions, FollowerStdio, run_follower_with_options};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // Two in-memory pipes stand in for process stdio: the follower reads its
     // "stdin" from `follower_stdin` (fed by keystrokes) and writes its "stdout"

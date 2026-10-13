@@ -157,6 +157,13 @@ DESCRIPTION
 
     1. A session on this machine        → attaches directly over the recorder's
                                           local session socket (no network).
+                                          A session launched directly from a
+                                          terminal (`ah claude`, …) serves no
+                                          session socket; its recorder reports
+                                          to this machine's daemon, so with no
+                                          server configured the attach goes
+                                          through that daemon's terminal
+                                          WebSocket instead (loopback only).
     2. A session on any machine in your → the server you are signed in to
        fleet                              mediates: it opens a terminal stream
                                           over that executor's enrollment
@@ -614,6 +621,15 @@ Transport selection:
   `$AH_DAEMON_SOCKET` or `--daemon-socket`). The daemon resolves the
   session-socket path and bridges bytes; the cross-machine executor leg (QUIC)
   remains a documented stub.
+- **Daemon terminal WebSocket (fallback).** When no session socket is given or
+  discovered, the follower connects to the REST server `ah session view` already
+  talks to (the local daemon by default) at
+  `WS /api/v1/sessions/{id}/terminal?framing=binary`, which carries the same
+  follower protocol verbatim. This is the route to a session launched directly
+  from a terminal, whose recorder serves no session socket.
+
+If no transport reaches the session, `ah session view` exits with an error that
+names each route it tried, before opening the viewer.
 
 `--predict`/`--predict-threshold-ms` control predictive local echo, exactly as
 for `ah show-sandbox-execution`.

@@ -50,12 +50,16 @@ pub struct ViewerConfig {
 pub(crate) fn default_autocomplete_dependencies() -> Arc<AutocompleteDependencies> {
     let settings = Settings::from_config().unwrap_or_else(|_| Settings::default());
 
-    let repo = ah_repo::VcsRepo::new(".")
-        .or_else(|_| ah_repo::VcsRepo::new("/tmp"))
-        .unwrap_or_else(|_| panic!("Failed to create fallback VcsRepo"));
-
-    let deps = AutocompleteDependencies::from_vcs_repo(repo, settings)
-        .unwrap_or_else(|err| panic!("Failed to create autocomplete dependencies: {err}"));
+    // A viewer outside any repository (`ah session view` run from `~`) still
+    // views the session: repository-backed suggestions are a convenience, not
+    // a precondition, so their absence must not be a panic.
+    let deps = ah_repo::VcsRepo::new(".")
+        .ok()
+        .and_then(|repo| AutocompleteDependencies::from_vcs_repo(repo, settings.clone()).ok())
+        .unwrap_or_else(|| {
+            debug!("viewer is not inside a repository; autocomplete has no workspace files");
+            AutocompleteDependencies::without_repository(settings)
+        });
 
     Arc::new(deps)
 }

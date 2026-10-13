@@ -1,0 +1,34 @@
+#+TITLE: An ended session's WebUI terminal tab answers 409 though the server holds its recording
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor fix/recorder-daemon-channel working tree on 65cd9e60a
+  :area: webui/app/src/components/task-details/TerminalPanel.tsx, crates/ah-rest-server/src/handlers/sessions.rs (stream_session_terminal, gate_attach_permission)
+  :END:
+
+* Observed
+
+  `GET /api/v1/sessions/{id}/pty` for an ended CLI-launched session now replays
+  the terminal from the session's `recording.ahr` and ends
+  (`crates/ah-cli/tests/daemon_rest.rs`,
+  `agent_record_terminal_reaches_daemon_pty_stream_live_and_after_restart`).
+  The WebUI terminal panel does not use `/pty`: it opens
+  `WS /api/v1/sessions/{id}/terminal`, which `gate_attach_permission` refuses
+  for an ended session with `409`, so the tab shows nothing for exactly the
+  sessions whose whole terminal is on disk.
+
+* Expected
+
+  The 409 is specified: `specs/REST-Service/API.md` § "Attach Session
+  Terminal" lists "`409 no_live_execution` (the session has ended; use the
+  recording replay endpoints)". The spec therefore expects the client to fall
+  back to a replay endpoint; the panel does not.
+
+* Suggested direction
+
+  Have `TerminalPanel` treat `409 no_live_execution` as "render the recorded
+  terminal" — from `/pty` (which now ends after the recorded backlog) or the
+  recording RPCs — rather than as a dead socket. Changing the WebSocket to
+  serve a replay would contradict the spec text quoted above.
