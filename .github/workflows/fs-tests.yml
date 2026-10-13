@@ -159,12 +159,16 @@ jobs:
   # (`CAP_DAC_READ_SEARCH`) fixes it.
   #
   # On an ephemeral runner the suite runs — all 237 files / 8784 tests — but
-  # `chown/00.t` and `unlink/00.t` fail subtests that pass on bare metal and are
-  # absent from specs/AgentHarborFS/pjdfstest.baseline.json. **Why is not
-  # established.** An earlier version of this comment blamed the guests being
-  # unprivileged and id-mapped; probing both container kinds does not support
-  # that (the unprivileged guest chowns to arbitrary uids and holds a fuller
-  # capability set than a privileged one), so that explanation is withdrawn.
+  # ~33 programs fail against the baseline. The cause is one root failure with a
+  # large cascade: pjdfstest creates device nodes as fixtures, and Incus's
+  # `security.syscalls.intercept.mknod` only permits a whitelist of safe devices
+  # (null, zero, full, random, urandom, tty). `mknod c 1 2` is refused with
+  # EPERM, and every later assertion against the node that was never created
+  # reports ENOENT — 337 mknod EPERMs and 1127 ENOENTs out of 1817 failures.
+  #
+  # Making the instances privileged fixes it (measured: arbitrary mknod works
+  # there, and memory/cpu/disk containment is unaffected), which is the
+  # recommendation in the issue below. Until that lands, this stays manual.
   #
   # So it stays dispatch-only rather than reporting red on every pull request.
   # See issues/2026-10-12-pjdfstest-has-no-runner-class-it-can-pass-on.md.
