@@ -11,6 +11,7 @@
 //! that double-forks between observations can escape discovery. This is the
 //! documented snapshot-containment limitation, not evidence of full isolation.
 
+use crate::deferral::DeferredSignals;
 use crate::retirement::{RetirementState, Subreaper};
 use crate::walk::{Guard, Walker, start_time};
 use std::{
@@ -23,152 +24,6 @@ use std::{
 
 /// Private re-exec mode, handled before the application's runtime starts.
 pub const ARGUMENT: &str = "__ah-supervise-command-tree";
-
-/// Block lifecycle signals in the calling thread until explicitly consumed or
-/// the guard is dropped. Acquire before spawning threads or children. Restore
-/// the inherited mask in a child's pre_exec hook with [`Self::child_restore_hook`].
-/// On drop pending signals are delivered according to the original mask.
-pub struct DeferredSignals {
-    #[cfg(target_os = "linux")]
-    set: libc::sigset_t,
-    previous: libc::sigset_t,
-    thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
-}
-
-impl DeferredSignals {
-    /// Defer TERM, HUP, USR1 and CHLD for a dedicated session launcher.
-    pub fn new() -> io::Result<Self> {
-        unsafe {
-            let mut set = std::mem::zeroed();
-            let mut previous = std::mem::zeroed();
-            libc::sigemptyset(&mut set);
-            for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGUSR1, libc::SIGCHLD] {
-                libc::sigaddset(&mut set, signal);
-            }
-            let error = libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut previous);
-            if error != 0 {
-                return Err(io::Error::from_raw_os_error(error));
-            }
-            Ok(Self {
-                #[cfg(target_os = "linux")]
-                set,
-                previous,
-                thread_bound: std::marker::PhantomData,
-            })
-        }
-    }
-
-    /// Restore the mask saved before deferral on this thread.
-    pub fn restore(&self) -> io::Result<()> {
-        self.child_restore_hook()()
-    }
-
-    /// An owned, async-signal-safe hook for `CommandExt::pre_exec`. Unlike the
-    /// thread-bound guard, the copied mask can be moved into a spawn closure.
-    pub fn child_restore_hook(
-        &self,
-    ) -> impl FnMut() -> io::Result<()> + Send + Sync + 'static + use<> {
-        let previous = self.previous;
-        move || {
-            let error = unsafe {
-                libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut())
-            };
-            if error == 0 {
-                Ok(())
-            } else {
-                Err(io::Error::from_raw_os_error(error))
-            }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn wait(&self, timeout: Duration, parent: i32) -> io::Result<i32> {
-        let timeout = libc::timespec {
-            tv_sec: timeout.as_secs() as _,
-            tv_nsec: timeout.subsec_nanos() as _,
-        };
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let signal = unsafe { libc::sigtimedwait(&self.set, &mut info, &timeout) };
-        if signal == -1 {
-            let error = io::Error::last_os_error();
-            return if matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) {
-                Ok(0)
-            } else {
-                Err(error)
-            };
-        }
-        // `si_pid` is only the kernel's word for kill(2) (SI_USER); a queued
-        // signal (rt_sigqueueinfo, SI_QUEUE) carries whatever its sender
-        // claims. A terminal hangup is the kernel's own (SI_KERNEL).
-        let sender = unsafe { info.si_pid() };
-        Ok(
-            if signal != libc::SIGCHLD
-                && ((info.si_code == libc::SI_USER && sender == parent)
-                    || (signal == libc::SIGHUP && info.si_code == libc::SI_KERNEL))
-            {
-                signal
-            } else {
-                0
-            },
-        )
-    }
-
-    #[cfg(target_os = "macos")]
-    fn wait(&self, timeout: Duration, _parent: i32) -> io::Result<i32> {
-        let timeout = libc::timespec {
-            tv_sec: timeout.as_secs() as _,
-            tv_nsec: timeout.subsec_nanos() as _,
-        };
-        // Darwin has no sigtimedwait. pselect atomically restores the mask
-        // while asleep; SA_SIGINFO authenticates the delivered signal.
-        let result = unsafe {
-            libc::pselect(
-                0,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &timeout,
-                &self.previous,
-            )
-        };
-        if result == -1 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(MAC_SIGNAL.swap(0, std::sync::atomic::Ordering::Relaxed))
-    }
-}
-
-impl Drop for DeferredSignals {
-    fn drop(&mut self) {
-        let _ = self.restore();
-    }
-}
-
-/// `SI_USER` in Darwin's `<sys/signal.h>` (not in `libc` for Apple targets).
-#[cfg(target_os = "macos")]
-const MAC_SI_USER: i32 = 0x10001;
-#[cfg(target_os = "macos")]
-static MAC_PARENT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-#[cfg(target_os = "macos")]
-static MAC_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-#[cfg(target_os = "macos")]
-extern "C" fn mac_signal(signal: i32, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
-    use std::sync::atomic::Ordering;
-    let info = unsafe { &*info };
-    // Darwin has no sigqueue: every si_pid is the kernel's. Still accept only
-    // what kill(2) reports (si_code 0 or SI_USER), never a queued code.
-    if signal != libc::SIGCHLD
-        && ((matches!(info.si_code, 0 | MAC_SI_USER)
-            && info.si_pid == MAC_PARENT.load(Ordering::Relaxed))
-            || (signal == libc::SIGHUP && info.si_pid == 0))
-    {
-        if signal == libc::SIGUSR1 {
-            MAC_SIGNAL.store(signal, Ordering::Relaxed);
-        } else {
-            let _ = MAC_SIGNAL.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
-        }
-    }
-}
 
 /// How a supervised command ended.
 #[derive(Debug, PartialEq, Eq)]
@@ -242,6 +97,11 @@ fn supervise(args: Vec<OsString>) -> io::Result<Exit> {
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing supervised command"))?;
     let parent = unsafe { libc::getppid() };
+    // An inherited SIG_IGN would auto-reap the root and lose its status; it
+    // is reset before deferral, so SIGCHLD is deferred (and so wakes us).
+    if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
     // This is a private process which exits immediately after returning. Keep
     // signals blocked through return so late requests cannot replace its code.
     let signals = std::mem::ManuallyDrop::new(DeferredSignals::new()?);
@@ -254,24 +114,6 @@ fn supervise(args: Vec<OsString>) -> io::Result<Exit> {
     }
     let mut walker = Walker::with_capacity(64);
     unsafe {
-        #[cfg(target_os = "macos")]
-        {
-            MAC_PARENT.store(parent, std::sync::atomic::Ordering::Relaxed);
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = mac_signal as *const () as usize;
-            action.sa_flags = libc::SA_SIGINFO;
-            libc::sigemptyset(&mut action.sa_mask);
-            for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGUSR1, libc::SIGCHLD] {
-                if libc::sigaction(signal, &action, std::ptr::null_mut()) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-        }
-        // An inherited SIG_IGN would auto-reap the root and lose its status.
-        #[cfg(target_os = "linux")]
-        if libc::signal(libc::SIGCHLD, libc::SIG_DFL) == libc::SIG_ERR {
-            return Err(io::Error::last_os_error());
-        }
         // The agent keeps the original foreground group and terminal job
         // control. Ctrl-C/QUIT go to it, never authorize tree teardown here.
         for signal in [libc::SIGINT, libc::SIGQUIT] {
@@ -378,7 +220,7 @@ fn supervise(args: Vec<OsString>) -> io::Result<Exit> {
         if let Some(at) = abandon_at {
             timeout = timeout.min(at.saturating_duration_since(Instant::now()));
         }
-        signal = signals.wait(timeout, parent)?;
+        signal = signals.wait_from(timeout, parent)?;
         #[cfg(target_os = "macos")]
         if force_at.is_none() {
             walker.remember(&mut guard);

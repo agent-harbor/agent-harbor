@@ -3,29 +3,42 @@
 
 //! Session-local adoption and bounded teardown primitives.
 //!
-//! Use [`Subreaper::acquire`] in a dedicated single-threaded session launcher
-//! before spawning. Arm a [`Guard`] at the launcher PID and start time, then
-//! use [`Walker::remember_where`] to select descendants (for example by mount
-//! namespace). Use a fresh guard per selection; do not mix remembered members
-//! from unrelated predicates. [`Retirement::step`] sends TERM, optionally CONT for stopped
-//! jobs, then KILL after the grace deadline. Call it on child exits or at
+//! Use [`Subreaper::acquire`] in a dedicated session launcher before
+//! spawning. Arm a [`Guard`] at the launcher PID and start time, then let a
+//! [`Retirement`] select descendants with a predicate on each [`Entry`] (for
+//! example by mount namespace). Use a fresh guard per selection; do not mix
+//! remembered members from unrelated predicates. [`Retirement::step`] sends
+//! TERM (or the signal given to [`Retirement::with_signal`]), optionally CONT
+//! for stopped jobs, to every selected member once — and to a member that
+//! appears during the grace period once it is orphaned — then KILL after the
+//! grace deadline, or at once after [`Retirement::hurry`]. Call it on child events or at
 //! [`Retirement::next_deadline`], and reap children separately with waitpid.
 //! [`RetirementState::TimedOut`] is an incomplete retirement, not proof of
 //! absence. Unknown or hidden processes must not be reported as dead.
 //!
-//! [`crate::command_supervisor::DeferredSignals`] can defer termination while
-//! the launcher tears down resources. These process-wide operations belong in
-//! a dedicated launcher, never a multi-session daemon. Darwin cannot adopt
-//! orphans: descendants double-forking between snapshots may escape.
+//! [`crate::deferral`] holds termination signals back while the launcher
+//! tears down resources. These process-wide operations belong in a dedicated
+//! launcher, never a multi-session daemon. Darwin cannot adopt orphans:
+//! descendants double-forking between snapshots may escape.
 
-use crate::walk::{Guard, Walker};
+use crate::walk::{Entry, Guard, Walker};
 use std::{
     io,
     time::{Duration, Instant},
 };
 
-/// Restores the previous Linux subreaper setting on drop. On Darwin this is
-/// a no-op: callers must retain the documented snapshot-containment limit.
+/// How often a forced retirement kills again what is still there.
+const KILL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Makes processes orphaned below this one re-parent to it instead of `init`
+/// (Linux `PR_SET_CHILD_SUBREAPER`), through `setsid`, double forks and
+/// nested namespaces, so they stay descendants a [`Retirement`] can find; see
+/// <https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html>.
+/// It must be acquired before the session starts: a process is re-parented
+/// when its parent dies, and one re-parented to `init` can no longer be told
+/// apart from anybody else's. The previous setting returns on drop. On
+/// Darwin this is a no-op: callers must retain the documented
+/// snapshot-containment limit.
 pub struct Subreaper {
     #[cfg(target_os = "linux")]
     previous: libc::c_int,
@@ -58,13 +71,22 @@ impl Drop for Subreaper {
     }
 }
 
-/// A bounded TERM → optional CONT → KILL schedule. Deadlines never slide.
+/// A bounded TERM → optional CONT → KILL schedule. Deadlines never slide
+/// later; [`Retirement::hurry`] only brings them forward.
 pub struct Retirement {
     force_at: Instant,
     abandon_at: Instant,
+    kill_budget: Duration,
     next: Instant,
-    started: bool,
+    signal: libc::c_int,
     resume: bool,
+    hurried: bool,
+    /// Whether the first step (which asks every member) has run.
+    started: bool,
+    /// Per member (by index): whether it was sent the graceful signal.
+    asked: Vec<bool>,
+    terminated: Vec<i32>,
+    killed: Vec<i32>,
 }
 
 /// Outcome of one teardown step. Callers own reaping and status propagation.
@@ -80,21 +102,109 @@ pub enum RetirementState {
 }
 
 impl Retirement {
-    /// Begin a schedule, with an independently bounded post-KILL budget.
+    /// Begin a schedule — `SIGTERM`, `grace`, then `SIGKILL` — with an
+    /// independently bounded post-KILL budget. With `resume`, `SIGCONT`
+    /// follows the graceful signal, so a stopped process (a background job
+    /// that read the terminal, a Ctrl-Z'd one) can act on it, as systemd's
+    /// stop does.
     pub fn new(grace: Duration, kill_budget: Duration, resume: bool) -> Self {
         let now = Instant::now();
         Self {
             force_at: now + grace,
             abandon_at: now + grace + kill_budget,
+            kill_budget,
             next: now,
-            started: false,
+            signal: libc::SIGTERM,
             resume,
+            hurried: false,
+            started: false,
+            asked: Vec::new(),
+            terminated: Vec::new(),
+            killed: Vec::new(),
         }
+    }
+
+    /// Ask with `signal` instead of `SIGTERM` (a terminal hangup passes its
+    /// `SIGHUP` on).
+    pub fn with_signal(mut self, signal: libc::c_int) -> Self {
+        self.signal = signal;
+        self
+    }
+
+    /// End the grace period now: the next step kills, and the post-KILL
+    /// budget starts now (if that is sooner). Members not yet asked are not
+    /// asked any more.
+    pub fn hurry(&mut self) {
+        self.hurried = true;
+        let now = Instant::now();
+        if now < self.force_at {
+            self.force_at = now;
+            self.abandon_at = self.abandon_at.min(now + self.kill_budget);
+        }
+        self.next = now;
+    }
+
+    /// Whether [`Self::hurry`] was called.
+    pub fn hurried(&self) -> bool {
+        self.hurried
+    }
+
+    /// Whether the grace period is over (steps kill now).
+    pub fn forcing(&self) -> bool {
+        Instant::now() >= self.force_at
     }
 
     /// Next time the caller should step even without a child event.
     pub fn next_deadline(&self) -> Instant {
         self.next
+    }
+
+    /// The PIDs sent the graceful signal so far.
+    pub fn terminated(&self) -> &[i32] {
+        &self.terminated
+    }
+
+    /// The PIDs sent `SIGKILL` so far (each once).
+    pub fn killed(&self) -> &[i32] {
+        &self.killed
+    }
+
+    /// Send the graceful signal (then `SIGCONT`) to the members not asked yet:
+    /// on the first step every member; later, a member only once its parent
+    /// is the anchor. A process started during the grace by a member that is
+    /// still alive — a clean-up command its `SIGTERM` trap runs — is that
+    /// member's business until the grace ends; one that has lost its parent
+    /// (adopted by the anchor, a subreaper) has nobody else to ask it.
+    fn ask(&mut self, guard: &mut Guard, include: &mut impl FnMut(&Entry) -> bool) {
+        self.asked.resize(guard.member_count(), false);
+        let (first, anchor) = (!self.started, guard.anchor());
+        let (asked, terminated) = (&mut self.asked, &mut self.terminated);
+        let mut newly = Vec::new();
+        guard.signal_members_marked(
+            self.signal,
+            true,
+            |index, entry| {
+                !asked.get(index).copied().unwrap_or(true)
+                    && (first || entry.ppid() == anchor)
+                    && include(entry)
+            },
+            |index, pid| {
+                newly.push(index);
+                terminated.push(pid);
+            },
+        );
+        for index in &newly {
+            if let Some(slot) = asked.get_mut(*index) {
+                *slot = true;
+            }
+        }
+        if self.resume && !newly.is_empty() {
+            guard.signal_members_matching(
+                libc::SIGCONT,
+                |index, entry| newly.contains(&index) && include(entry),
+                |_, _| {},
+            );
+        }
     }
 
     /// Advance teardown, revalidating ancestry and the predicate at each signal.
@@ -105,29 +215,39 @@ impl Retirement {
         &mut self,
         walker: &mut Walker,
         guard: &mut Guard,
-        mut include: impl FnMut(i32) -> bool,
+        mut include: impl FnMut(&Entry) -> bool,
     ) -> RetirementState {
         let now = Instant::now();
         if now >= self.abandon_at {
             return RetirementState::TimedOut(guard.survivors());
         }
         walker.remember_where(guard, &mut include);
+        let forcing = now >= self.force_at;
+        self.next = if forcing {
+            (now + KILL_INTERVAL).min(self.abandon_at)
+        } else {
+            self.force_at
+        };
         if guard.armed() && guard.members_complete() && guard.members_have_exited() {
             return RetirementState::Complete;
         }
-        if !self.started {
-            guard.signal_members_where(libc::SIGTERM, &mut include);
-            if self.resume {
-                guard.signal_members_where(libc::SIGCONT, &mut include);
-            }
-            self.started = true;
+        if !forcing {
+            self.ask(guard, &mut include);
         }
-        if now >= self.force_at {
-            walker.kill_tree_where(guard, &mut include);
-            guard.signal_members_where(libc::SIGKILL, &mut include);
-            self.next = (now + Duration::from_millis(100)).min(self.abandon_at);
-        } else {
-            self.next = self.force_at;
+        self.started = true;
+        if forcing {
+            let killed = &mut self.killed;
+            let mut note = |pid| {
+                if !killed.contains(&pid) {
+                    killed.push(pid);
+                }
+            };
+            walker.kill_tree_where(guard, &mut include, &mut note);
+            guard.signal_members_matching(
+                libc::SIGKILL,
+                |_, entry| include(entry),
+                |_, pid| note(pid),
+            );
         }
         RetirementState::Pending
     }
@@ -188,7 +308,8 @@ mod tests {
                 let mut walker = Walker::with_capacity(64);
                 let mut retirement =
                     Retirement::new(Duration::from_secs(2), Duration::from_secs(1), true);
-                let state = retirement.step(&mut walker, &mut guard, |candidate| candidate == pid);
+                let state =
+                    retirement.step(&mut walker, &mut guard, |candidate| candidate.pid() == pid);
                 ensure!(
                     log,
                     state == RetirementState::Pending,
@@ -212,7 +333,8 @@ mod tests {
                     neighbor.0.try_wait().map_err(|e| e.to_string())?.is_none(),
                     "excluded neighbor alive"
                 );
-                let state = retirement.step(&mut walker, &mut guard, |candidate| candidate == pid);
+                let state =
+                    retirement.step(&mut walker, &mut guard, |candidate| candidate.pid() == pid);
                 ensure!(
                     log,
                     state == RetirementState::Complete,
@@ -245,7 +367,7 @@ mod tests {
                     Guard::new(me, start_time(me).ok_or("caller identity")?).ok_or("guard")?;
                 let mut walker = Walker::with_capacity(64);
                 let mut retirement = Retirement::new(Duration::ZERO, Duration::from_secs(1), true);
-                retirement.step(&mut walker, &mut guard, |candidate| candidate == pid);
+                retirement.step(&mut walker, &mut guard, |candidate| candidate.pid() == pid);
                 let deadline = Instant::now() + Duration::from_secs(1);
                 let status = loop {
                     if let Some(status) = child.0.try_wait().map_err(|e| e.to_string())? {
@@ -267,6 +389,109 @@ mod tests {
                 Ok(())
             },
         );
+    }
+
+    /// The graceful signal of a retirement is marked as one of a stop sent to
+    /// every member (`walk::TREE_SIGNAL`), so a forwarding launcher in the
+    /// tree does not pass a second copy on to its child.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retirement_marks_its_graceful_signal_as_tree_wide() {
+        logged("retirement_marks_its_graceful_signal_as_tree_wide", |log| {
+            let mut ready = [0; 2];
+            let mut report = [0; 2];
+            // SAFETY: pipe2 into valid arrays.
+            unsafe {
+                ensure!(
+                    log,
+                    libc::pipe2(ready.as_mut_ptr(), libc::O_CLOEXEC) == 0,
+                    "pipe"
+                );
+                ensure!(
+                    log,
+                    libc::pipe2(report.as_mut_ptr(), libc::O_CLOEXEC) == 0,
+                    "pipe"
+                );
+            }
+            // SAFETY: the child makes async-signal-safe calls only.
+            let pid = unsafe { libc::fork() };
+            ensure!(log, pid >= 0, "fork");
+            if pid == 0 {
+                // SAFETY: async-signal-safe calls on prepared data.
+                unsafe {
+                    let mut set: libc::sigset_t = std::mem::zeroed();
+                    libc::sigemptyset(&mut set);
+                    libc::sigaddset(&mut set, libc::SIGTERM);
+                    libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                    libc::write(ready[1], b"r".as_ptr().cast(), 1);
+                    let mut info: libc::siginfo_t = std::mem::zeroed();
+                    libc::sigwaitinfo(&set, &mut info);
+                    let fields: [usize; 3] = [
+                        info.si_code as usize,
+                        info.si_pid() as usize,
+                        info.si_value().sival_ptr as usize,
+                    ];
+                    libc::write(
+                        report[1],
+                        fields.as_ptr().cast(),
+                        std::mem::size_of_val(&fields),
+                    );
+                    libc::_exit(0);
+                }
+            }
+            let mut fields = [0usize; 3];
+            // SAFETY: reads into valid buffers from our pipes.
+            unsafe {
+                libc::close(ready[1]);
+                libc::close(report[1]);
+                let mut byte = [0u8; 1];
+                ensure!(
+                    log,
+                    libc::read(ready[0], byte.as_mut_ptr().cast(), 1) == 1,
+                    "child ready"
+                );
+            }
+            let me = std::process::id() as i32;
+            let mut guard =
+                Guard::new(me, start_time(me).ok_or("caller identity")?).ok_or("guard")?;
+            let mut walker = Walker::with_capacity(64);
+            let mut retirement =
+                Retirement::new(Duration::from_secs(5), Duration::from_secs(1), false);
+            let state = retirement.step(&mut walker, &mut guard, |entry| entry.pid() == pid);
+            log.line(format!(
+                "step: {state:?}, terminated: {:?}",
+                retirement.terminated()
+            ));
+            // SAFETY: as above; then reap our own child.
+            let read = unsafe {
+                let read = libc::read(
+                    report[0],
+                    fields.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&fields),
+                );
+                libc::close(ready[0]);
+                libc::close(report[0]);
+                libc::waitpid(pid, std::ptr::null_mut(), 0);
+                read
+            };
+            ensure!(
+                log,
+                read == std::mem::size_of_val(&fields) as isize,
+                "child reported: {read}"
+            );
+            log.line(format!(
+                "si_code={} si_pid={} si_value={:#x}",
+                fields[0] as i32, fields[1], fields[2]
+            ));
+            ensure!(log, fields[0] as i32 == libc::SI_QUEUE, "queued");
+            ensure!(log, fields[1] as i32 == me, "sent by this process");
+            ensure!(
+                log,
+                fields[2] == crate::walk::TREE_SIGNAL,
+                "marked tree-wide"
+            );
+            Ok(())
+        });
     }
 
     #[cfg(target_os = "linux")]
@@ -307,8 +532,8 @@ mod tests {
                     ensure!(log, active == original, "subreaper restored");
                     let mut before: libc::sigset_t = std::mem::zeroed();
                     libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut before);
-                    let signals = crate::command_supervisor::DeferredSignals::new()
-                        .map_err(|e| e.to_string())?;
+                    let signals =
+                        crate::deferral::DeferredSignals::new().map_err(|e| e.to_string())?;
                     libc::raise(libc::SIGTERM);
                     let mut pending: libc::sigset_t = std::mem::zeroed();
                     libc::sigpending(&mut pending);

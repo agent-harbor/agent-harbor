@@ -220,6 +220,32 @@ impl Entry {
     pub fn pid(&self) -> i32 {
         self.pid
     }
+
+    /// The parent's PID, as listed (`0` for an entry made by
+    /// [`Entry::identified`] of a process that could not be read).
+    pub fn ppid(&self) -> i32 {
+        self.ppid
+    }
+
+    /// The start time: with the PID, the process's identity.
+    pub fn start(&self) -> u64 {
+        self.start
+    }
+
+    /// `pid`'s entry as it reads now, if it is still the process that
+    /// started at `start` (and has not exited).
+    fn current(pid: i32, start: u64) -> Option<Self> {
+        match probe(pid) {
+            Probe::Live(stat) if stat.start == start && !stat.zombie => Some(Self {
+                pid,
+                ppid: stat.ppid,
+                start,
+                zombie: false,
+                marked: false,
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Why the guard refused a signal (or could not deliver it).
@@ -445,6 +471,40 @@ impl Guard {
     /// Send `signal` to `entry` if the guard admits it.
     #[cfg(target_os = "linux")]
     pub fn send(&mut self, entry: &Entry, signal: libc::c_int) -> Result<(), Refusal> {
+        self.send_with(entry, signal, None)
+    }
+
+    /// [`Guard::send`], marked as one signal of a stop sent to every member of
+    /// the tree individually (see [`TREE_SIGNAL`]): a process that passes
+    /// the signals it receives on to its child need not, as that child is
+    /// sent its own.
+    #[cfg(target_os = "linux")]
+    pub fn send_to_tree(&mut self, entry: &Entry, signal: libc::c_int) -> Result<(), Refusal> {
+        // SAFETY: plain syscalls.
+        let (me, uid) = unsafe { (libc::getpid(), libc::getuid()) };
+        let mut info = TreeSiginfo {
+            signo: signal,
+            errno: 0,
+            code: libc::SI_QUEUE,
+            #[cfg(target_pointer_width = "64")]
+            pad: 0,
+            pid: me,
+            uid,
+            value: TREE_SIGNAL as *mut libc::c_void,
+            rest: [0; TREE_SIGINFO_REST],
+        };
+        let info = (&mut info as *mut TreeSiginfo).cast::<libc::siginfo_t>();
+        self.send_with(entry, signal, Some(info))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn send_with(
+        &mut self,
+        entry: &Entry,
+        signal: libc::c_int,
+        info: Option<*mut libc::siginfo_t>,
+    ) -> Result<(), Refusal> {
+        let info = info.unwrap_or(std::ptr::null_mut());
         if entry.pid <= 1 {
             return Err(Refusal::Reserved);
         }
@@ -455,9 +515,15 @@ impl Guard {
                 if *libc::__errno_location() != libc::ENOSYS {
                     return Err(Refusal::Gone);
                 }
-                // Kernels before 5.3: the same checks, then a plain kill.
+                // Kernels before 5.3: the same checks, then a plain kill
+                // (or its queued form, for a marked signal).
                 self.admit(entry)?;
-                return if libc::kill(entry.pid, signal) == 0 {
+                let sent = if info.is_null() {
+                    libc::kill(entry.pid, signal)
+                } else {
+                    libc::syscall(libc::SYS_rt_sigqueueinfo, entry.pid, signal, info) as libc::c_int
+                };
+                return if sent == 0 {
                     Ok(())
                 } else {
                     Err(Refusal::Gone)
@@ -466,14 +532,7 @@ impl Guard {
             let pidfd = libc::c_int::try_from(pidfd).unwrap_or(-1);
             // The pidfd pins the process: what is checked is what is signalled.
             let sent = self.admit(entry).and_then(|()| {
-                if libc::syscall(
-                    libc::SYS_pidfd_send_signal,
-                    pidfd,
-                    signal,
-                    std::ptr::null::<libc::siginfo_t>(),
-                    0,
-                ) == 0
-                {
+                if libc::syscall(libc::SYS_pidfd_send_signal, pidfd, signal, info, 0) == 0 {
                     Ok(())
                 } else {
                     Err(Refusal::Gone)
@@ -482,6 +541,12 @@ impl Guard {
             libc::close(pidfd);
             sent
         }
+    }
+
+    /// [`Guard::send`]: Darwin has no queued signals to mark it with.
+    #[cfg(target_os = "macos")]
+    pub fn send_to_tree(&mut self, entry: &Entry, signal: libc::c_int) -> Result<(), Refusal> {
+        self.send(entry, signal)
     }
 
     /// Send `signal` to `entry` if the guard admits it.
@@ -507,15 +572,66 @@ impl Guard {
     pub fn signal_members_where(
         &mut self,
         signal: libc::c_int,
-        mut include: impl FnMut(i32) -> bool,
+        mut include: impl FnMut(&Entry) -> bool,
+    ) -> usize {
+        self.signal_members_matching(signal, |_, entry| include(entry), |_, _| {})
+    }
+
+    /// How many members are remembered. Members are only ever added (until
+    /// the guard is armed again), so this is also the index the next one
+    /// will have: see [`Guard::signal_members_matching`].
+    pub fn member_count(&self) -> usize {
+        self.members.len()
+    }
+
+    /// The remembered members' identities (PID, start time), in the order
+    /// they were proven.
+    pub fn members(&self) -> &[(i32, u64)] {
+        &self.members
+    }
+
+    /// Send `signal` to each remembered member `include` takes, given its
+    /// index (members are numbered in the order they were proven; see
+    /// [`Guard::member_count`]) and its entry as it reads now — a member that
+    /// has exited is skipped. Calls `sent` with the index and PID of each
+    /// member signalled. Returns how many were.
+    pub fn signal_members_matching(
+        &mut self,
+        signal: libc::c_int,
+        include: impl FnMut(usize, &Entry) -> bool,
+        sent: impl FnMut(usize, i32),
+    ) -> usize {
+        self.signal_members_marked(signal, false, include, sent)
+    }
+
+    /// [`Guard::signal_members_matching`]; with `tree`, each signal is marked
+    /// as part of a stop sent to every member ([`Guard::send_to_tree`]).
+    pub fn signal_members_marked(
+        &mut self,
+        signal: libc::c_int,
+        tree: bool,
+        mut include: impl FnMut(usize, &Entry) -> bool,
+        mut sent: impl FnMut(usize, i32),
     ) -> usize {
         let mut signalled = 0usize;
         for index in 0..self.members.len() {
             let Some((pid, start)) = self.members.get(index).copied() else {
                 break;
             };
-            if include(pid) && self.send(&Entry::identified(pid, start), signal).is_ok() {
+            let Some(entry) = Entry::current(pid, start) else {
+                continue;
+            };
+            if !include(index, &entry) {
+                continue;
+            }
+            let delivered = if tree {
+                self.send_to_tree(&entry, signal)
+            } else {
+                self.send(&entry, signal)
+            };
+            if delivered.is_ok() {
                 signalled = signalled.saturating_add(1);
+                sent(index, pid);
             }
         }
         signalled
@@ -650,6 +766,45 @@ impl Guard {
     }
 }
 
+/// The `si_value` of a signal sent with [`Guard::send_to_tree`] (its
+/// `si_code` is `SI_QUEUE`, and `si_pid` the sender's, as the kernel requires
+/// of a queued signal): "AHTR". A process that forwards the termination
+/// signals it receives to its child — `sandbox-core`'s launcher — does not
+/// forward one so marked, because whoever sent it sends the same signal to
+/// every process of the tree, that child included. Linux only: Darwin has no
+/// queued signals.
+pub const TREE_SIGNAL: usize = 0x4148_5452;
+
+/// A `siginfo_t` as a queued signal's sender fills it in
+/// (`rt_sigqueueinfo(2)`): the common header, then `_rt`'s `si_pid`,
+/// `si_uid` and `si_value` (8-byte aligned on 64-bit targets).
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct TreeSiginfo {
+    signo: libc::c_int,
+    errno: libc::c_int,
+    code: libc::c_int,
+    #[cfg(target_pointer_width = "64")]
+    pad: libc::c_int,
+    pid: libc::pid_t,
+    uid: libc::uid_t,
+    value: *mut libc::c_void,
+    rest: [u8; TREE_SIGINFO_REST],
+}
+
+#[cfg(target_os = "linux")]
+const TREE_SIGINFO_REST: usize = std::mem::size_of::<libc::siginfo_t>()
+    - 5 * std::mem::size_of::<libc::c_int>()
+    - std::mem::size_of::<*mut libc::c_void>()
+    - if cfg!(target_pointer_width = "64") {
+        4
+    } else {
+        0
+    };
+
+#[cfg(target_os = "linux")]
+const _: () = assert!(std::mem::size_of::<TreeSiginfo>() == std::mem::size_of::<libc::siginfo_t>());
+
 /// What `waitid` says about the process `id` names (`P_PID`: a PID;
 /// `P_PIDFD`: a pidfd) as a child of the calling process.
 #[cfg(target_os = "linux")]
@@ -735,16 +890,18 @@ impl Walker {
     /// a buffer that cannot grow) kills what it can; whether anything is left
     /// is for [`Walker::verify_dead`] to prove.
     pub fn kill_tree(&mut self, guard: &mut Guard) -> usize {
-        self.kill_tree_where(guard, |_| true)
+        self.kill_tree_where(guard, |_| true, |_| {})
     }
 
     /// Stop and kill only eligible descendants, using the same guarded,
-    /// bounded-pass walk as [`Self::kill_tree`]. Rechecks eligibility at every
-    /// signal. The predicate must be nonblocking and stable during retirement.
+    /// bounded-pass walk as [`Self::kill_tree`], calling `killed` with each
+    /// PID killed. Rechecks eligibility at every signal. The predicate must
+    /// be nonblocking and stable during retirement.
     pub fn kill_tree_where(
         &mut self,
         guard: &mut Guard,
-        mut include: impl FnMut(i32) -> bool,
+        mut include: impl FnMut(&Entry) -> bool,
+        mut killed_pid: impl FnMut(i32),
     ) -> usize {
         self.signalled.clear();
         if !guard.armed() {
@@ -764,8 +921,9 @@ impl Walker {
             let Some(entry) = self.signalled.get(index).copied() else {
                 break;
             };
-            if include(entry.pid) && guard.send(&entry, libc::SIGKILL).is_ok() {
+            if include(&entry) && guard.send(&entry, libc::SIGKILL).is_ok() {
                 killed = killed.saturating_add(1);
+                killed_pid(entry.pid);
             }
         }
         killed
@@ -784,14 +942,14 @@ impl Walker {
         &mut self,
         guard: &mut Guard,
         signal: libc::c_int,
-        include: &mut impl FnMut(i32) -> bool,
+        include: &mut impl FnMut(&Entry) -> bool,
     ) -> usize {
         let mut reached = 0usize;
         for index in 0..self.entries.len() {
             let Some(entry) = self.entries.get(index).copied() else {
                 break;
             };
-            if !entry.marked || entry.zombie || self.was_signalled(&entry) || !include(entry.pid) {
+            if !entry.marked || entry.zombie || self.was_signalled(&entry) || !include(&entry) {
                 continue;
             }
             if !room_for_one(&mut self.signalled, self.limit) {
@@ -819,7 +977,7 @@ impl Walker {
     pub fn remember_where(
         &mut self,
         guard: &mut Guard,
-        mut include: impl FnMut(i32) -> bool,
+        mut include: impl FnMut(&Entry) -> bool,
     ) -> usize {
         if !guard.armed() {
             return 0;
@@ -838,7 +996,7 @@ impl Walker {
             let Some(entry) = self.entries.get(index).copied() else {
                 break;
             };
-            if entry.marked && !entry.zombie && include(entry.pid) && guard.admit(&entry).is_ok() {
+            if entry.marked && !entry.zombie && include(&entry) && guard.admit(&entry).is_ok() {
                 remembered = remembered.saturating_add(1);
             }
         }
@@ -852,7 +1010,10 @@ impl Walker {
     }
 
     /// The live descendants of `root` right now (a fresh allocation: not for
-    /// the reaper's allocation-bounded paths).
+    /// the reaper's allocation-bounded paths), in PID order. A process whose
+    /// main thread has exited while another thread runs is live (see
+    /// [`living_task`]); the children of an exited, unreaped process are
+    /// still descendants.
     pub fn descendants(&mut self, root: i32) -> Vec<Entry> {
         if self.list() == Listing::Unavailable {
             return Vec::new();
@@ -1340,7 +1501,7 @@ pub(crate) fn mount_restricts(line: &[u8], truncated: bool) -> bool {
 /// the kernel has no such file (`CONFIG_PROC_CHILDREN` unset) or the task
 /// list cannot be read.
 #[cfg(target_os = "linux")]
-fn for_each_listed_child(each: &mut dyn FnMut(i32)) -> bool {
+pub(crate) fn for_each_listed_child(each: &mut dyn FnMut(i32)) -> bool {
     // SAFETY: NUL-terminated literal path.
     let tasks = unsafe {
         libc::open(
@@ -1588,11 +1749,178 @@ pub fn probe(pid: i32) -> Probe {
     }
     let read = usize::try_from(read).unwrap_or(0).min(buffer.len());
     match buffer.get(..read).and_then(parse_stat) {
+        // A zombie leader whose other threads run is a running process.
+        Some(stat) if stat.zombie && living_task(pid).is_some() => Probe::Live(Stat {
+            zombie: false,
+            ..stat
+        }),
         Some(stat) => Probe::Live(stat),
         // An empty read: the process was reaped between open and read.
         None if read == 0 => Probe::Gone,
         None => Probe::Unknown,
     }
+}
+
+/// A path under `/proc` built without allocating (see the module docs).
+#[cfg(target_os = "linux")]
+struct ProcPath {
+    bytes: [u8; 64],
+    length: usize,
+    overflow: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl ProcPath {
+    fn new() -> Self {
+        Self {
+            bytes: [0; 64],
+            length: 0,
+            overflow: false,
+        }
+    }
+
+    fn text(mut self, text: &[u8]) -> Self {
+        for byte in text {
+            match self.bytes.get_mut(self.length) {
+                Some(slot) => {
+                    *slot = *byte;
+                    self.length += 1;
+                }
+                None => self.overflow = true,
+            }
+        }
+        self
+    }
+
+    fn number(self, value: i32) -> Self {
+        let mut digits = [0u8; 12];
+        let mut count = 0usize;
+        let mut value = u32::try_from(value).unwrap_or(0);
+        loop {
+            if let (Some(slot), Ok(digit)) = (digits.get_mut(count), u8::try_from(value % 10)) {
+                *slot = b'0' + digit;
+                count += 1;
+            }
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        digits.get_mut(..count).unwrap_or_default().reverse();
+        self.text(digits.get(..count).unwrap_or_default())
+    }
+
+    /// The NUL-terminated path, or `None` if it did not fit.
+    fn finish(mut self) -> Option<([u8; 64], usize)> {
+        self = self.text(b"\0");
+        (!self.overflow).then_some((self.bytes, self.length))
+    }
+}
+
+/// Open a [`ProcPath`] read-only; `-1` when it did not fit or cannot be opened.
+#[cfg(target_os = "linux")]
+fn open_proc(path: ProcPath, flags: libc::c_int) -> libc::c_int {
+    let Some((bytes, _)) = path.finish() else {
+        return -1;
+    };
+    // SAFETY: a NUL-terminated path in a local buffer.
+    unsafe { libc::open(bytes.as_ptr().cast(), flags | libc::O_CLOEXEC) }
+}
+
+/// A thread of process `pid` that has not exited: `pid` itself while its
+/// main thread runs. A process whose main thread has exited (it called
+/// `pthread_exit`, or the `exit` system call) while other threads run is
+/// still running — `/proc/<pid>/stat` shows the zombie leader (`Z`), but the
+/// process holds everything a process holds, its mount namespace included,
+/// and can be signalled — so one of those threads is returned; its
+/// namespaces are read through `/proc/<pid>/task/<tid>/`. `None` once every
+/// thread has exited, or when the threads cannot be read. Allocates nothing.
+#[cfg(target_os = "linux")]
+pub fn living_task(pid: i32) -> Option<i32> {
+    let task_alive = |tid: i32| {
+        let fd = open_proc(
+            ProcPath::new()
+                .text(b"/proc/")
+                .number(pid)
+                .text(b"/task/")
+                .number(tid)
+                .text(b"/stat"),
+            libc::O_RDONLY,
+        );
+        if fd < 0 {
+            return false;
+        }
+        let mut buffer = [0u8; 1024];
+        // SAFETY: valid buffer; owned fd.
+        let read = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+        // SAFETY: owned fd.
+        unsafe { libc::close(fd) };
+        let read = usize::try_from(read).unwrap_or(0).min(buffer.len());
+        buffer
+            .get(..read)
+            .and_then(parse_state)
+            .is_some_and(|state| !matches!(state, b'Z' | b'X' | b'x'))
+    };
+    if task_alive(pid) {
+        return Some(pid);
+    }
+    let tasks = open_proc(
+        ProcPath::new().text(b"/proc/").number(pid).text(b"/task"),
+        libc::O_RDONLY | libc::O_DIRECTORY,
+    );
+    if tasks < 0 {
+        return None;
+    }
+    let mut found = None;
+    let mut buffer = [0u8; 4096];
+    'tasks: loop {
+        // SAFETY: the buffer is valid for its length.
+        let read = unsafe {
+            libc::syscall(
+                libc::SYS_getdents64,
+                tasks,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+            )
+        };
+        if read <= 0 {
+            break;
+        }
+        let read = usize::try_from(read).unwrap_or(0).min(buffer.len());
+        // linux_dirent64, as in `Walker::list`.
+        let mut offset = 0usize;
+        while offset.saturating_add(19) < read {
+            let reclen = match (buffer.get(offset + 16), buffer.get(offset + 17)) {
+                (Some(low), Some(high)) => usize::from(u16::from_ne_bytes([*low, *high])),
+                _ => break,
+            };
+            if reclen == 0 {
+                break;
+            }
+            let end = offset.saturating_add(reclen).min(read);
+            if let Some(tid) = buffer.get(offset + 19..end).and_then(parse_pid) {
+                if tid != pid && task_alive(tid) {
+                    found = Some(tid);
+                    break 'tasks;
+                }
+            }
+            offset = offset.saturating_add(reclen);
+        }
+    }
+    // SAFETY: owned fd.
+    unsafe { libc::close(tasks) };
+    found
+}
+
+/// The state letter (field 3) of a `/proc/<pid>/stat` line.
+#[cfg(target_os = "linux")]
+fn parse_state(line: &[u8]) -> Option<u8> {
+    let close = line.iter().rposition(|byte| *byte == b')')?;
+    line.get(close + 1..)?
+        .split(|byte| *byte == b' ')
+        .find(|t| !t.is_empty())?
+        .first()
+        .copied()
 }
 
 /// Parse a `/proc/<pid>/stat` line: `pid (comm) state ppid … starttime …`.

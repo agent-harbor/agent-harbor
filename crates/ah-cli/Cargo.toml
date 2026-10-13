@@ -411,8 +411,11 @@ ah-native-root = { workspace = true }
 # session-record resolver that scopes a session id to its own organization).
 ah-notification-routing = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
-ah-project-materializer = { workspace = true }
+# The private command-supervisor re-exec handled in `main` (Unix), and on Linux
+# `process_tree`: stopping what an agent leaves in its branch view
+# (`branch_context::leftovers`).
 ah-proc-contain = { workspace = true }
+ah-project-materializer = { workspace = true }
 ah-recorder = { workspace = true }
 # SSH-Remote-Sessions (`ah task --remote`): SSH transport + remote-session
 # orchestrator (M4).

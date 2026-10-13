@@ -12,36 +12,42 @@
 //!
 //! An [`OrphanReaper`] reaps them, without taking anything else's child:
 //!
-//! - a child is a candidate only if the caller's selection takes it while it
-//!   is **alive** (an exited one can no longer say which mount namespace it
-//!   was in), and it is pinned with a pidfd then;
+//! - an exited child is reaped only if the caller's selection takes it *as a
+//!   zombie*. An exited process no longer says which mount namespace it was
+//!   in, but it still has its credentials — so its user namespace
+//!   ([`Descendant::user_namespace`], what
+//!   [`outside_user_namespace`](super::outside_user_namespace) selects) — and its process group. A thread's children are no evidence:
+//!   when a thread exits, the kernel re-parents its children to another
+//!   thread of the process (`find_new_reaper` in `kernel/exit.c`), so the
+//!   children of an idle tokio blocking thread that ended look exactly like
+//!   adopted orphans;
 //! - nothing is reaped until the caller has named, with
 //!   [`OrphanReaper::own_child`], the child it waits for itself; that one,
 //!   and any other it names, is never reaped;
-//! - a candidate is reaped through its pidfd (`waitid(P_PIDFD)`, Linux 5.4),
-//!   so it is exactly the process that was selected.
+//! - each pass first asks the kernel whether any child has exited at all
+//!   (`waitid(P_ALL, WEXITED | WNOHANG | WNOWAIT)`, which reaps nothing), and
+//!   only then lists this process's children (zombies included) the way the
+//!   walker finds hidden children for [`crate::walk::Walker::kill_children`]
+//!   — `/proc/self/task/*/children`, not a scan of all of `/proc` — and
+//!   reaps each selected zombie by PID (a child's PID cannot be recycled
+//!   before its parent reaps it). An orphan that exited before any pass saw
+//!   it alive is reaped like any other.
 //!
-//! An orphan that exits before a pass has seen it alive is not reaped (it
-//! cannot be told apart from a child the launcher forked itself); it is
-//! `init`'s once the launcher exits. A pass every [`REAP_INTERVAL`] keeps
-//! that to orphans that lived less than one interval.
+//! On a kernel without `/proc/<pid>/task/<tid>/children`
+//! (`CONFIG_PROC_CHILDREN` unset) nothing is reaped, with one warning: the
+//! orphans are `init`'s once the launcher exits.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use super::Descendant;
-use super::proc_table::{self, Entry};
-use crate::linux::pidfd::{PidFd, PidFdError};
+use crate::walk;
 
 /// How often a reaper looks for exited orphans.
 pub const REAP_INTERVAL: Duration = Duration::from_secs(1);
-
-/// At most this many living orphans are pinned (one pidfd each); more are
-/// left to `init`, so the reaper can never exhaust the file descriptors.
-const MAX_PINNED: usize = 512;
 
 /// Selection of the orphans to reap; see [`OrphanReaper::start`].
 type Select = Box<dyn Fn(&Descendant) -> bool + Send>;
@@ -63,8 +69,10 @@ pub struct OrphanReaper {
 }
 
 impl OrphanReaper {
-    /// Start reaping the children of this process that `select` takes while
-    /// they are alive, every `interval`.
+    /// Start reaping, every `interval`, the exited children of this process
+    /// that `select` takes. `select` sees each as the zombie it is: its
+    /// process group and user namespace can be read, its mount namespace
+    /// cannot.
     pub fn start(
         select: impl Fn(&Descendant) -> bool + Send + 'static,
         interval: Duration,
@@ -118,10 +126,9 @@ impl Drop for OrphanReaper {
 }
 
 fn run(shared: &Shared, select: &Select, interval: Duration) {
-    let mut pinned: HashMap<i32, PidFd> = HashMap::new();
-    let mut warned_full = false;
+    let mut warned = false;
     loop {
-        pass(shared, select, &mut pinned, &mut warned_full);
+        pass(shared, select, &mut warned);
         let stop = shared.stop.lock().unwrap_or_else(PoisonError::into_inner);
         let (stop, _) = shared
             .wake
@@ -133,102 +140,66 @@ fn run(shared: &Shared, select: &Select, interval: Duration) {
     }
 }
 
-fn pass(
-    shared: &Shared,
-    select: &Select,
-    pinned: &mut HashMap<i32, PidFd>,
-    warned_full: &mut bool,
-) {
-    let me = std::process::id() as i32;
-    for child in proc_table::process_table().into_iter().filter(|entry| entry.parent == me) {
-        if pinned.contains_key(&child.pid) || child.exited() {
-            continue;
-        }
-        if pinned.len() >= MAX_PINNED {
-            if !*warned_full {
-                *warned_full = true;
-                tracing::warn!(
-                    limit = MAX_PINNED,
-                    "too many orphans to track; the rest are reaped when this process exits"
-                );
-            }
-            break;
-        }
-        if let Some(pidfd) = pin_selected(&child, select) {
-            pinned.insert(child.pid, pidfd);
-        }
-    }
-
+fn pass(shared: &Shared, select: &Select, warned: &mut bool) {
     let own = shared.own.lock().unwrap_or_else(PoisonError::into_inner);
-    if own.is_empty() {
+    if own.is_empty() || !a_child_has_exited() {
         return;
     }
-    pinned.retain(|pid, pidfd| {
-        if own.contains(pid) {
-            return false;
+    let mut children = Vec::new();
+    if !walk::for_each_listed_child(&mut |pid| children.push(pid)) {
+        if !*warned {
+            *warned = true;
+            tracing::warn!(
+                "this kernel does not list a process's children (CONFIG_PROC_CHILDREN): the \
+                 orphans the session leaves behind are reaped when this process exits"
+            );
         }
-        if !matches!(pidfd.has_exited(), Ok(true)) {
-            return true;
-        }
-        match reap(pidfd) {
-            Reaped::Yes => {
-                shared.reaped.fetch_add(1, Ordering::SeqCst);
-                tracing::debug!(pid = *pid, "reaped an adopted orphan");
-                false
-            }
-            Reaped::NotYet => true,
-            Reaped::NotOurs => false,
-        }
-    });
-}
-
-/// A pidfd for `child` if `select` takes it, and it is still the process the
-/// table listed once the pidfd is open.
-fn pin_selected(child: &Entry, select: &Select) -> Option<PidFd> {
-    let descendant = Descendant::from_entry(child, child.pid);
-    if !select(&descendant) {
-        return None;
+        return;
     }
-    let pidfd = match PidFd::open(child.pid as u32) {
-        Ok(pidfd) => pidfd,
-        Err(PidFdError::NotSupported) => return None,
-        Err(_) => return None,
-    };
-    let still = proc_table::read_entry(child.pid)?;
-    (still.start_time == child.start_time && still.parent == child.parent).then_some(pidfd)
+    for pid in children {
+        if own.contains(&pid) {
+            continue;
+        }
+        let Some(stat) = walk::read_stat(pid).filter(|stat| stat.zombie) else {
+            continue;
+        };
+        if !select(&Descendant::exited(pid, &stat)) {
+            continue;
+        }
+        if reap(pid) {
+            shared.reaped.fetch_add(1, Ordering::SeqCst);
+            tracing::debug!(pid, "reaped an adopted orphan");
+        }
+    }
 }
 
-enum Reaped {
-    Yes,
-    NotYet,
-    NotOurs,
-}
-
-/// Reap exactly the process `pidfd` refers to, if it has exited.
-fn reap(pidfd: &PidFd) -> Reaped {
-    // SAFETY: a zeroed siginfo is valid output space for waitid(2); the fd
-    // is a live pidfd owned by the caller.
-    let (result, info) = unsafe {
+/// Whether any child of this process has exited and is waiting to be reaped.
+/// Reaps nothing (`WNOWAIT`).
+fn a_child_has_exited() -> bool {
+    // SAFETY: a zeroed siginfo is valid output space for waitid(2).
+    unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
-        let result = libc::waitid(
-            libc::P_PIDFD,
-            pidfd.as_raw_fd() as libc::id_t,
+        libc::waitid(
+            libc::P_ALL,
+            0,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ) == 0
+            && info.si_pid() != 0
+    }
+}
+
+/// Reap the child `pid` if it has exited; whether it was reaped.
+fn reap(pid: i32) -> bool {
+    // SAFETY: a zeroed siginfo is valid output space for waitid(2).
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
             &mut info,
             libc::WEXITED | libc::WNOHANG,
-        );
-        (result, info)
-    };
-    if result == 0 {
-        // SAFETY: waitid filled `info` (si_pid stays 0 when nothing was
-        // waitable yet under WNOHANG).
-        return if unsafe { info.si_pid() } == 0 {
-            Reaped::NotYet
-        } else {
-            Reaped::Yes
-        };
+        ) == 0
+            && info.si_pid() != 0
     }
-    // ECHILD: no longer our child (re-parented, or reaped by whoever owns
-    // it); EINVAL: a kernel without P_PIDFD (before 5.4), where the orphan is
-    // left to `init`.
-    Reaped::NotOurs
 }
