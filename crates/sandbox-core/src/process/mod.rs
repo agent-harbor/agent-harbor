@@ -2356,7 +2356,7 @@ impl ProcessManager {
         // interpose runtime) are carried across it, so a workspace under /tmp
         // no longer costs the sandbox its private /tmp (agent-harbor#589).
         if self.private_tmp_enabled() {
-            self.mount_private_tmp_carrying_mounts(child_env)?;
+            self.mount_private_tmp_carrying_mounts(&plan, child_env)?;
         } else {
             debug!("Private /tmp disabled (tmpfs_size=0); host /tmp stays visible");
         }
@@ -2368,7 +2368,7 @@ impl ProcessManager {
         // The minimal /dev replaces the host's before /dev/shm is mounted
         // in it (a tmpfs on /dev would cover an earlier /dev/shm).
         if self.launch_options.minimal_dev {
-            self.mount_minimal_dev()?;
+            self.mount_minimal_dev(&plan)?;
         }
         self.mount_private_dev_shm(&plan)?;
         let mounted_overlays = self.mount_ephemeral_overlays(&plan)?;
@@ -2630,11 +2630,13 @@ impl ProcessManager {
             self.install_hosts_only_resolution(hosts_file)?;
         }
 
-        // Static mode: hide blacklisted paths and the host session IPC
-        // directories (user bus, ssh-agent, ...), then seal the whole tree
-        // read-only and re-open exactly the planned writable areas. Dynamic
-        // mode seals only its configured read-only paths. This must be the
-        // last mount step: anything mounted after sealing would be writable.
+        // Hide the host session IPC directories (user bus, ssh-agent, ...;
+        // every posture) and blacklisted paths (static mode). Static mode then
+        // seals the whole tree read-only and re-opens exactly the planned
+        // writable areas; dynamic mode seals only its configured read-only
+        // paths. Agent Harbor's endpoint directories are sealed in both. This
+        // must be the last mount step: anything mounted after sealing would
+        // be writable.
         self.hide_planned_paths(&plan, &mounted_overlays)?;
         self.apply_sealing(&plan, &mounted_overlays)?;
 
@@ -3966,6 +3968,7 @@ mod tests {
             blacklist_paths: Vec::new(),
             session_state_dir: None,
             static_mode: false,
+            ipc_endpoint_dirs: Vec::new(),
         };
         let refused = |manager: ProcessManager| matches!(manager.prepare_launch(), Err(Error::Config(m)) if m.contains("pinned bind"));
         assert!(refused(with_ns().with_pinned_bind(&pinned)));

@@ -49,6 +49,11 @@ pub struct FilesystemConfig {
     pub session_state_dir: Option<String>,
     /// Whether to use static mode (blacklist + overlays) vs dynamic mode
     pub static_mode: bool,
+    /// Directories holding Agent Harbor endpoints the workload must be able
+    /// to connect to. Carried into the sandbox and sealed read-only in every
+    /// posture; see [`policy::WritePlan::ipc_endpoint_dirs`].
+    #[serde(default)]
+    pub ipc_endpoint_dirs: Vec<String>,
 }
 
 #[cfg(target_os = "linux")]
@@ -77,6 +82,7 @@ impl Default for FilesystemConfig {
             ],
             session_state_dir: None,
             static_mode: false,
+            ipc_endpoint_dirs: Vec::new(),
         }
     }
 }

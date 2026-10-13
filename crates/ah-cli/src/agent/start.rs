@@ -6096,13 +6096,23 @@ impl AgentStartArgs {
                 tracing::debug!("Linux sandbox: creating sandbox configuration");
 
                 // Collect additional paths that need to be bind-mounted into the sandbox.
-                // This includes the task manager socket directory so the sandboxed agent
-                // can communicate back to the REST server's task manager listener.
+                let mut extended_mount_rw: Vec<PathBuf> = self.mount_rw.clone();
+                // The directories of the Agent Harbor endpoints the agent
+                // connects to: the task manager's socket (so the sandboxed
+                // agent can send its events back), the command-trace and
+                // session sockets, and the two endpoints bound below. The
+                // sandbox hides the host's session runtime directory, where
+                // they normally live, in every posture, and carries each of
+                // these across **read-only**: the agent can connect to the
+                // sockets, but cannot bind a listener of its own in their
+                // place for an unsandboxed client to reach
+                // (specs/Sandboxing/Local-Sandboxing-on-Linux.md §5.4.1).
                 //
-                // The socket path can come from either:
+                // The task-manager socket path can come from either:
                 // - CLI argument: --task-manager-socket
                 // - Environment variable: AH_TASK_MANAGER_SOCKET (set by ah agent record)
-                let mut extended_mount_rw: Vec<PathBuf> = self.mount_rw.clone();
+                let mut ipc_endpoint_dirs: Vec<PathBuf> =
+                    crate::sandbox::ah_endpoint_dirs_from_env();
                 let socket_path_opt = self
                     .task_manager_socket
                     .clone()
@@ -6112,9 +6122,9 @@ impl AgentStartArgs {
                         if socket_dir.exists() {
                             tracing::info!(
                                 socket_dir = %socket_dir.display(),
-                                "Linux sandbox: adding task manager socket directory to bind mounts"
+                                "Linux sandbox: carrying the task manager socket directory read-only"
                             );
-                            extended_mount_rw.push(socket_dir.to_path_buf());
+                            ipc_endpoint_dirs.push(socket_dir.to_path_buf());
                         }
                     }
                 }
@@ -6135,8 +6145,8 @@ impl AgentStartArgs {
                 // default-denied anyway. So this process — which is outside the
                 // sandbox, still holds the supervisor's coordinates, and lives
                 // exactly as long as the launch — binds an endpoint that can do
-                // one thing, and the socket's private directory is bind-mounted
-                // in the way the task-manager socket's is just above.
+                // one thing, and the socket's private directory is carried
+                // read-only in the way the task-manager socket's is just above.
                 //
                 // The pair is read from this process's environment rather than
                 // threaded from `run()`'s start because neither name is in
@@ -6188,24 +6198,15 @@ impl AgentStartArgs {
                 // to the plain spawn would make it a second copy of the
                 // unsandboxed cell. Deleting the re-add kills it.
                 //
-                // The bind mount below is NOT measured, and saying so here is
-                // the point: removing it, removing it together with the
-                // task-manager socket's mount, and removing only that one all
-                // leave the suite green. This arm's sandbox is always the
-                // *dynamic* posture — `create_sandbox_from_args_with_cgroup_root`
-                // hardcodes `static_mode: false` — where a `mount_rw` entry is
-                // a self-bind of a path to itself and nothing is sealed, so
-                // binding an already-visible directory changes nothing.
-                // `mount_rw` re-opens paths in *static* mode, which this call
-                // site cannot select. What the mount is actually for is the
-                // private `/tmp`: `mount_private_tmp_carrying_mounts` clones
-                // bind targets under `/tmp` across the tmpfs it mounts there,
-                // so the line is load bearing exactly when the socket directory
-                // lands under the host `/tmp` — the production fallback with
-                // `XDG_RUNTIME_DIR` unset. A fixture cannot reach that case and
-                // repoint `AH_SOCKET_DIR` to isolate its own daemon at the same
-                // time, so it is kept, documented and unpinned rather than
-                // claimed.
+                // The endpoint directories below are carried into the
+                // sandbox: every posture hides the host's session runtime
+                // directory (`$XDG_RUNTIME_DIR`, where these sockets live by
+                // default) and mounts a private `/tmp` (the fallback when
+                // `XDG_RUNTIME_DIR` is unset), and the sandbox clones each
+                // endpoint directory across those covering mounts, then seals
+                // it read-only. A fixture that repoints `AH_SOCKET_DIR` to
+                // isolate its own daemon puts the socket outside both, so the
+                // carrying is not what `session_forks_itself.rs` measures.
                 let session_fork_endpoint = if inherited_session_fork_socket.is_some() {
                     // Already have one from the launcher that owns this launch.
                     // Forwarded rather than replaced: it is scoped to the same
@@ -6249,19 +6250,19 @@ impl AgentStartArgs {
                 if let Some(endpoint) = supervisor_notify_endpoint.as_ref() {
                     tracing::info!(
                         socket_dir = %endpoint.socket_dir().display(),
-                        "Linux sandbox: adding the supervisor notification endpoint's directory \
-                         to bind mounts"
+                        "Linux sandbox: carrying the supervisor notification endpoint's \
+                         directory read-only"
                     );
-                    extended_mount_rw.push(endpoint.socket_dir().to_path_buf());
+                    ipc_endpoint_dirs.push(endpoint.socket_dir().to_path_buf());
                 }
                 if let Some(socket) = session_fork_socket.as_ref() {
                     if let Some(dir) = socket.parent() {
                         tracing::info!(
                             socket_dir = %dir.display(),
-                            "Linux sandbox: adding the session fork endpoint's directory to \
-                             bind mounts"
+                            "Linux sandbox: carrying the session fork endpoint's directory \
+                             read-only"
                         );
-                        extended_mount_rw.push(dir.to_path_buf());
+                        ipc_endpoint_dirs.push(dir.to_path_buf());
                     }
                 }
                 // Inside a path-preserving branch view, the branch's working
@@ -6312,6 +6313,7 @@ impl AgentStartArgs {
                     &extended_mount_rw,
                     &self.overlay,
                     Some(&config.working_dir),
+                    &ipc_endpoint_dirs,
                     delegated_cgroup_root,
                 )?;
 
@@ -6404,9 +6406,9 @@ impl AgentStartArgs {
                 // `ah review` launch by default — has no route to its own
                 // timeline at all, which is the measured defect
                 // `crate::session_fork` records. THIS is the line
-                // `session_forks_itself.rs`'s sandboxed cell kills; the bind
-                // mount above is a second, unmeasured half that matters only
-                // for a socket under the host `/tmp` (see its own comment).
+                // `session_forks_itself.rs`'s sandboxed cell kills; carrying
+                // the endpoint's directory above is the other half (see its
+                // own comment).
                 env_vars.retain(|(key, _)| key != crate::session_fork::ENV_SESSION_FORK_SOCKET);
                 if let Some(socket) = session_fork_socket.as_ref() {
                     env_vars.push((

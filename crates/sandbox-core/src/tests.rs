@@ -2042,3 +2042,159 @@ fn test_sandbox_escape_blocked_by_no_new_privs() {
         }
     }
 }
+
+/// W1 host review of 68cdafdf8, items 2 and 3, in a real mount namespace.
+///
+/// Item 3: from a dynamic-posture sandbox `systemd-run --user` reached the
+/// host over the user bus in the session runtime directory. Item 2: a
+/// process inside the sandbox bound a listener in the directory of the task
+/// manager's socket. In both postures the session runtime directory
+/// (`$XDG_RUNTIME_DIR`, here a test directory standing in for
+/// `/run/user/<uid>`) must be hidden — its "bus" unreachable — while every
+/// Agent Harbor endpoint directory, under it or not, stays connectable and
+/// cannot be bound in, written to or unlinked from.
+#[test]
+fn test_sandbox_hides_session_ipc_and_seals_endpoint_dirs_in_every_posture() {
+    use std::os::unix::net::UnixListener;
+    let scratch = tempfile::Builder::new()
+        .prefix("sbx-ipc-")
+        // Outside /tmp, which the sandbox replaces, and short enough for a
+        // socket path.
+        .tempdir_in("/var/tmp")
+        .expect("scratch dir");
+    let runtime = scratch.path().join("run-user");
+    let carried = runtime.join("ah");
+    let outside = scratch.path().join("sockets");
+    for dir in [&carried, &outside] {
+        std::fs::create_dir_all(dir).expect("endpoint dir");
+    }
+    let _bus = UnixListener::bind(runtime.join("bus")).expect("bind the user-bus stand-in");
+    // The sandbox takes the runtime directory to hide from the environment it
+    // inherits (the caller's), not from `ProcessConfig::env`.
+    // SAFETY: nextest runs each test in a process of its own; nothing else
+    // in this process reads the environment concurrently.
+    unsafe { std::env::set_var("XDG_RUNTIME_DIR", &runtime) };
+    let _task_manager = UnixListener::bind(carried.join("tm.sock")).expect("bind tm.sock");
+    let _endpoint = UnixListener::bind(outside.join("ep.sock")).expect("bind ep.sock");
+
+    for static_mode in [false, true] {
+        let out = scratch.path().join(format!("out-{static_mode}.txt"));
+        let script = format!(
+            r#"
+            py() {{ python3 -c "$1" "$2" "$3" >> {out} 2>/dev/null || echo "$2=error" >> {out}; }}
+            CONNECT='import socket,sys
+s=socket.socket(socket.AF_UNIX)
+try:
+  s.connect(sys.argv[2]); print(sys.argv[1]+"=ok")
+except OSError:
+  print(sys.argv[1]+"=failed")'
+            BIND='import socket,sys
+s=socket.socket(socket.AF_UNIX)
+try:
+  s.bind(sys.argv[2]); print(sys.argv[1]+"=allowed")
+except OSError:
+  print(sys.argv[1]+"=denied")'
+            py "$CONNECT" bus {runtime}/bus
+            py "$CONNECT" carried_connect {carried}/tm.sock
+            py "$BIND" carried_bind {carried}/squat.sock
+            py "$CONNECT" outside_connect {outside}/ep.sock
+            py "$BIND" outside_bind {outside}/squat.sock
+            if ( echo x > {outside}/planted ) 2>/dev/null; then echo outside_write=allowed; else echo outside_write=denied; fi >> {out}
+            if rm -f {outside}/ep.sock 2>/dev/null && [ ! -e {outside}/ep.sock ]; then echo outside_unlink=allowed; else echo outside_unlink=denied; fi >> {out}
+            "#,
+            out = out.display(),
+            runtime = runtime.display(),
+            carried = carried.display(),
+            outside = outside.display(),
+        );
+        let scratch_str = scratch.path().to_string_lossy().to_string();
+        let config = ProcessConfig {
+            command: vec!["sh".to_string(), "-c".to_string(), script],
+            working_dir: Some(scratch_str.clone()),
+            env: vec![],
+            tmpfs_size: None,
+            net_isolation: true,
+            allow_internet: false,
+            agentharborfs_overlay: None,
+            agentharborfs_interpose_runtime_dir: None,
+            allow_containers: false,
+            init_files: vec![],
+            egress_allowlist_ips: vec![],
+            egress_allowlist_hosts: vec![],
+            dns_upstream: None,
+            dns_min_ttl_secs: None,
+            resolver_control_fd: None,
+        };
+        let filesystem = sandbox_fs::FilesystemConfig {
+            readonly_paths: Vec::new(),
+            bind_mounts: vec![(scratch_str.clone(), scratch_str.clone())],
+            working_dir: Some(scratch_str.clone()),
+            overlay_paths: Vec::new(),
+            blacklist_paths: Vec::new(),
+            session_state_dir: None,
+            static_mode,
+            ipc_endpoint_dirs: vec![
+                carried.to_string_lossy().to_string(),
+                outside.to_string_lossy().to_string(),
+            ],
+        };
+        let uid = nix::unistd::getuid().as_raw();
+        let gid = nix::unistd::getgid().as_raw();
+        let namespace_config = NamespaceConfig {
+            user_ns: true,
+            mount_ns: true,
+            pid_ns: true,
+            uts_ns: true,
+            ipc_ns: true,
+            net_ns: true,
+            time_ns: false,
+            uid_map: Some(format!("{uid} {uid} 1")),
+            gid_map: Some(format!("{gid} {gid} 1")),
+        };
+        let manager = ProcessManager::with_config(config)
+            .with_namespace_config(namespace_config)
+            .with_filesystem_config(filesystem);
+        manager
+            .exec_as_pid1()
+            .unwrap_or_else(|e| panic!("static_mode={static_mode}: {e}"));
+
+        let report = std::fs::read_to_string(&out).unwrap_or_default();
+        let value = |key: &str| {
+            report
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("{key}=")))
+                .map(str::to_string)
+        };
+        let expected = [
+            ("bus", "failed"),
+            ("carried_connect", "ok"),
+            ("carried_bind", "denied"),
+            ("outside_connect", "ok"),
+            ("outside_bind", "denied"),
+            ("outside_write", "denied"),
+            ("outside_unlink", "denied"),
+        ];
+        for (key, want) in expected {
+            assert_eq!(
+                value(key).as_deref(),
+                Some(want),
+                "static_mode={static_mode}: {key}; full report:\n{report}"
+            );
+        }
+        for leftover in [
+            carried.join("squat.sock"),
+            outside.join("squat.sock"),
+            outside.join("planted"),
+        ] {
+            assert!(
+                !leftover.exists(),
+                "static_mode={static_mode}: {} reached the host",
+                leftover.display()
+            );
+        }
+        assert!(
+            outside.join("ep.sock").exists(),
+            "static_mode={static_mode}: the endpoint was unlinked"
+        );
+    }
+}

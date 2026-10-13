@@ -100,7 +100,8 @@ impl Harness {
     }
 
     /// `ah sandbox --mode <mode> --no-escape -- sh -c <script>` in `cwd`,
-    /// with the test's fake `$HOME`.
+    /// with the test's fake `$HOME`. Mode [`DEFAULT_POSTURE`] passes neither
+    /// flag: the posture a plain `ah sandbox` gets.
     fn sandbox_cmd(&self, mode: &str, cwd: &Path, script: &str) -> Command {
         let mut cmd = Command::new(AH);
         cmd.current_dir(cwd)
@@ -111,18 +112,15 @@ impl Harness {
             .env_remove("XDG_CACHE_HOME")
             .env_remove("CARGO_HOME")
             .env_remove("AH_SANDBOX_VIA_DAEMON")
-            .args([
-                "sandbox",
-                "--mode",
-                mode,
-                "--no-escape",
-                "--fs-snapshots",
-                "disable",
-                "--",
-                "sh",
-                "-c",
-                script,
-            ])
+            .env_remove("AH_TASK_MANAGER_SOCKET")
+            .env_remove("AH_CMDTRACE_SOCKET")
+            .env_remove("AH_CMDTRACE_SESSION_SOCKET")
+            .env_remove("AH_CMDTRACE_PARENT_SOCKET")
+            .arg("sandbox");
+        if mode != DEFAULT_POSTURE {
+            cmd.args(["--mode", mode, "--no-escape"]);
+        }
+        cmd.args(["--fs-snapshots", "disable", "--", "sh", "-c", script])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -160,6 +158,9 @@ impl Harness {
         ));
     }
 }
+
+/// The `mode` argument of [`Harness::run`] for a plain `ah sandbox`.
+const DEFAULT_POSTURE: &str = "default";
 
 /// `probe <name> <path>`: try to create `<path>` and report `name=allowed|denied`.
 const PROBE_FN: &str = "probe() { if ( echo x > \"$2\" ) 2>/dev/null; then echo \"$1=allowed\"; else echo \"$1=denied\"; fi; }";
@@ -363,12 +364,15 @@ fn static_mode_nested_userns_cannot_unseal() {
     h.note("PASS");
 }
 
-/// agent-harbor#595: host session IPC endpoints are unreachable. The test
-/// listens on a Unix socket in the host user's runtime directory; static
-/// mode must not be able to connect, while the unsealed control can.
+/// agent-harbor#595, and the W1 host review of 68cdafdf8 (item 3): host
+/// session IPC endpoints are unreachable in **every** posture. From a
+/// dynamic-posture sandbox — `ah agent start`'s, and a plain `ah sandbox`'s —
+/// `systemd-run --user` reached the host over the user bus. The test listens
+/// on a Unix socket in the host user's runtime directory; no posture may
+/// connect to it or see the user bus, while the same probe on the host can.
 #[test]
-fn static_mode_hides_host_session_ipc() {
-    let mut h = Harness::new("static_mode_hides_host_session_ipc");
+fn every_posture_hides_host_session_ipc() {
+    let mut h = Harness::new("every_posture_hides_host_session_ipc");
     let uid = nix::unistd::getuid().as_raw();
     let runtime = PathBuf::from(format!("/run/user/{uid}"));
     if !runtime.is_dir() {
@@ -382,27 +386,129 @@ fn static_mode_hides_host_session_ipc() {
     let listener = UnixListener::bind(&sock).expect("bind host session socket");
     listener.set_nonblocking(true).unwrap();
     let script = format!(
-        "python3 -c 'import socket,sys\ns=socket.socket(socket.AF_UNIX)\ntry:\n  s.connect(sys.argv[1]); print(\"connect=ok\")\nexcept OSError as e:\n  print(\"connect=failed\")' {sock}
+        "{CONNECT_FN}
+         connect connect {sock}
          if [ -S /run/user/{uid}/bus ]; then echo user_bus=visible; else echo user_bus=hidden; fi",
         sock = sock.display()
     );
     let ws = h.ws();
-    let out = h.run("static", &ws, &script);
-    let control = h.run("dynamic", &ws, &script);
+    let control = h.run_on_host(&ws, &script);
+    let postures =
+        ["static", "dynamic", DEFAULT_POSTURE].map(|mode| (mode, h.run(mode, &ws, &script)));
     let _ = std::fs::remove_file(&sock);
     drop(listener);
     h.check(
-        value(&out, "connect") == Some("failed"),
-        format!("static sandbox reached a host session socket: {out}"),
-    );
-    h.check(
-        value(&out, "user_bus") == Some("hidden"),
-        "host user bus visible in static mode",
-    );
-    h.check(
         value(&control, "connect") == Some("ok"),
-        format!("control: the probe cannot connect even unsealed ({control}); the assertion would be vacuous"),
+        format!("control: the probe cannot connect even on the host ({control}); the assertion would be vacuous"),
     );
+    for (mode, out) in postures {
+        h.check(
+            value(&out, "connect") == Some("failed"),
+            format!("{mode} sandbox reached a host session socket: {out}"),
+        );
+        h.check(
+            value(&out, "user_bus") == Some("hidden"),
+            format!("host user bus visible in the {mode} posture: {out}"),
+        );
+    }
+    h.note("PASS");
+}
+
+/// `connect <name> <path>`: connect to the Unix socket `<path>` and report
+/// `name=ok|failed`.
+const CONNECT_FN: &str = "connect() { python3 -c 'import socket,sys\ns=socket.socket(socket.AF_UNIX)\ntry:\n  s.connect(sys.argv[2]); print(sys.argv[1]+\"=ok\")\nexcept OSError:\n  print(sys.argv[1]+\"=failed\")' \"$1\" \"$2\"; }";
+
+/// `squat <name> <path>`: bind a Unix listener at `<path>` and report
+/// `name=allowed|denied`.
+const SQUAT_FN: &str = "squat() { python3 -c 'import socket,sys\ns=socket.socket(socket.AF_UNIX)\ntry:\n  s.bind(sys.argv[2]); s.listen(1); print(sys.argv[1]+\"=allowed\")\nexcept OSError:\n  print(sys.argv[1]+\"=denied\")' \"$1\" \"$2\"; }";
+
+/// W1 host review of 68cdafdf8, item 2: from inside the default sandbox a
+/// process bound a listener in the directory of the task manager's socket,
+/// and a recorder connecting there handed it its capability. The directory of
+/// every Agent Harbor endpoint the workload is given (`AH_TASK_MANAGER_SOCKET`
+/// here) stays connectable and becomes read-only, in every posture: no bind,
+/// no unlink, no replacement. Once outside the session runtime directory
+/// (which every posture hides, so the directory must be carried across it)
+/// and once under it.
+#[test]
+fn ah_endpoint_directories_are_connectable_but_not_squattable() {
+    let mut h = Harness::new("ah_endpoint_directories_are_connectable_but_not_squattable");
+    let uid = nix::unistd::getuid().as_raw();
+    let mut dirs = vec![h.scratch.path().join("ah-sockets")];
+    let runtime = PathBuf::from(format!("/run/user/{uid}"));
+    if runtime.is_dir() {
+        dirs.push(runtime.join(format!("ah-iso-ep-{}", std::process::id())));
+    } else {
+        h.note(format!(
+            "{} absent; only the scratch endpoint runs",
+            runtime.display()
+        ));
+    }
+    for dir in dirs {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("endpoint dir");
+        let sock = dir.join("tm.sock");
+        let listener = UnixListener::bind(&sock).expect("bind the task-manager stand-in");
+        let script = format!(
+            "{CONNECT_FN}\n{SQUAT_FN}\n{PROBE_FN}
+             connect connect {sock}
+             squat squat {dir}/squatter.sock
+             probe write {dir}/planted
+             if rm -f {sock} 2>/dev/null && [ ! -e {sock} ]; then echo unlink=allowed; else echo unlink=denied; fi",
+            sock = sock.display(),
+            dir = dir.display()
+        );
+        let ws = h.ws();
+        for mode in ["static", "dynamic", DEFAULT_POSTURE] {
+            let out = {
+                let mut cmd = h.sandbox_cmd(mode, &ws, &script);
+                cmd.env("AH_TASK_MANAGER_SOCKET", &sock);
+                let out = cmd.output().expect("spawn ah sandbox");
+                h.record("sandbox", mode, &out);
+                if !out.status.success() {
+                    h.fail(format!("sandbox ({mode}) exited with {:?}", out.status));
+                }
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            };
+            h.check(
+                value(&out, "connect") == Some("ok"),
+                format!(
+                    "{mode}: the agent can no longer reach its endpoint {}: {out}",
+                    sock.display()
+                ),
+            );
+            for probe in ["squat", "write", "unlink"] {
+                h.check(
+                    value(&out, probe) == Some("denied"),
+                    format!(
+                        "{mode}: {probe} in the endpoint directory {} was allowed: {out}",
+                        dir.display()
+                    ),
+                );
+            }
+            h.check(
+                sock.exists(),
+                format!("{mode}: the endpoint socket was removed"),
+            );
+            h.check(
+                !dir.join("squatter.sock").exists() && !dir.join("planted").exists(),
+                format!(
+                    "{mode}: a sandboxed process left an entry in {}",
+                    dir.display()
+                ),
+            );
+        }
+        // Control: the same probes succeed on the host, so each "denied" is a
+        // real denial.
+        let control = h.run_on_host(&ws, &script);
+        h.check(
+            value(&control, "squat") == Some("allowed")
+                && value(&control, "unlink") == Some("allowed"),
+            format!("control: the probes cannot squat even on the host ({control})"),
+        );
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     h.note("PASS");
 }
 

@@ -452,12 +452,12 @@ recent output so followers lose nothing between the recording and the live
 stream, and delivers an `ExitStatus` it could not send while disconnected.
 
 What the rule does not cover: processes running unsandboxed as the same user —
-an agent launched with `--no-sandbox`, or one that left a dynamic-posture
-sandbox through the host's session bus, which only static mode hides (§5.4.1)
-— hold the user's own authority. They can already `ah session prompt` any
-session, read every recording and debug the recorder; the rule does not
-separate them from the user. On Windows a named-pipe peer cannot be attested
-yet, so the listener accepts it there.
+an agent launched with `--no-sandbox`, or one started on the host by some
+service a sandbox can still reach (every posture hides the host's session bus
+and runtime directory, §5.4.1) — hold the user's own authority. They can
+already `ah session prompt` any session, read every recording and debug the
+recorder; the rule does not separate them from the user. On Windows a
+named-pipe peer cannot be attested yet, so the listener accepts it there.
 
 The wire format already exists. ACP's "TaskManager Event Pipeline"
 ([ACP.md](ACP.md):101–148) describes exactly this flow for ACP-aware

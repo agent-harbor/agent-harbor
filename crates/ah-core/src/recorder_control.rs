@@ -34,9 +34,10 @@
 //!   other; it is not what keeps agents out.
 //!
 //! Threat model. Processes running unsandboxed as the same user — an agent
-//! launched with `--no-sandbox`, or one that left a dynamic-posture sandbox
-//! through the host's session bus, which only static mode hides (§5.4.1) —
-//! hold the user's own authority: they may `ah session prompt` any session,
+//! launched with `--no-sandbox`, or one started on the host by a service a
+//! sandbox can still reach (every posture hides the host's session bus,
+//! `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.1) — hold the user's
+//! own authority: they may `ah session prompt` any session,
 //! read every recording and debug the recorder itself. This rule does not
 //! separate them from the user, and does not try to. On Windows the task
 //! manager cannot attest a named-pipe peer (see

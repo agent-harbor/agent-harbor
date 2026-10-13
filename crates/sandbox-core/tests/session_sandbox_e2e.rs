@@ -1753,6 +1753,7 @@ async fn low_level_launch(
         blacklist_paths: vec![string(hidden)],
         session_state_dir: None,
         static_mode: true,
+        ipc_endpoint_dirs: Vec::new(),
     };
     log.note(format!(
         "supervisor cwd={:?} PWD={:?} hidden={hidden:?} binds={binds:?} \

@@ -635,6 +635,7 @@ fn a_setup_warning_reaches_the_supervisors_subscriber() {
         blacklist_paths: Vec::new(),
         session_state_dir: None,
         static_mode: true,
+        ipc_endpoint_dirs: Vec::new(),
     });
     let output = multi_thread_runtime().block_on(async {
         tokio::time::timeout(LAUNCH_BOUND, async {
@@ -780,6 +781,7 @@ fn no_setup_descriptor_reaches_the_workload() {
         blacklist_paths: Vec::new(),
         session_state_dir: None,
         static_mode: false,
+        ipc_endpoint_dirs: Vec::new(),
     })
     .with_pinned_bind(&pinned);
     let status = manager.exec_as_pid1_status().expect("run the workload");

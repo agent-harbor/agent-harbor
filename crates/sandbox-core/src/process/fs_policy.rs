@@ -134,6 +134,7 @@ impl ProcessManager {
                 .iter()
                 .map(PathBuf::from)
                 .collect(),
+            ipc_endpoint_dirs: fs.ipc_endpoint_dirs.iter().map(PathBuf::from).collect(),
         };
         policy::plan_write_policy(&inputs)
             .map_err(|e| Error::Execution(format!("invalid sandbox filesystem policy: {e}")))
@@ -171,8 +172,13 @@ impl ProcessManager {
     /// (workspace, snapshot mounts, AgentHarborFS branch view, interpose
     /// runtime) at their paths. Replaces the old "skip `/tmp` isolation when a
     /// bind target is under `/tmp`" behaviour (agent-harbor#589).
-    pub(super) fn mount_private_tmp_carrying_mounts(&self, child_env: &mut ChildEnv) -> Result<()> {
+    pub(super) fn mount_private_tmp_carrying_mounts(
+        &self,
+        plan: &WritePlan,
+        child_env: &mut ChildEnv,
+    ) -> Result<()> {
         let mut carry = self.sandbox_mount_targets();
+        carry.extend(plan.ipc_endpoint_dirs.iter().cloned());
         if let Some(rt) = self.config.agentharborfs_interpose_runtime_dir.as_deref() {
             let rt = PathBuf::from(rt);
             if rt.starts_with("/tmp") && rt != Path::new("/tmp") {
@@ -212,8 +218,9 @@ impl ProcessManager {
         }
         // A workspace below /dev/shm (test harnesses use it as a fast
         // scratch area) stays at its path, as it does below /tmp.
-        let carried =
-            self.clone_mounts_under(Path::new("/dev/shm"), &self.sandbox_mount_targets())?;
+        let mut carry = self.sandbox_mount_targets();
+        carry.extend(plan.ipc_endpoint_dirs.iter().cloned());
+        let carried = self.clone_mounts_under(Path::new("/dev/shm"), &carry)?;
         let options = format!("size={},mode=1777", self.tmpfs_size());
         mount_api::mount_tmpfs(Path::new("/dev/shm"), &options)
             .map_err(|e| fs_err("mount private /dev/shm", e))?;
@@ -233,7 +240,7 @@ impl ProcessManager {
     /// instance has no `gid=` option because the host's `tty` group is
     /// generally not mapped into the user namespace.
     /// See <https://docs.kernel.org/filesystems/devpts.html>.
-    pub(super) fn mount_minimal_dev(&self) -> Result<()> {
+    pub(super) fn mount_minimal_dev(&self, plan: &WritePlan) -> Result<()> {
         /// The devices `bwrap --dev` provides (it also has `console`, which a
         /// session without a terminal does not need).
         const DEVICES: &[&str] = &["null", "zero", "full", "random", "urandom", "tty"];
@@ -255,7 +262,9 @@ impl ProcessManager {
                 .map_err(|e| fail(format!("clone {}: {e}", host.display())))?;
             devices.push((host, tree));
         }
-        let carried = self.clone_mounts_under(dev, &self.sandbox_mount_targets())?;
+        let mut carry = self.sandbox_mount_targets();
+        carry.extend(plan.ipc_endpoint_dirs.iter().cloned());
+        let carried = self.clone_mounts_under(dev, &carry)?;
 
         mount_api::mount_tmpfs(dev, "size=64k,mode=0755")
             .map_err(|e| fail(format!("mount tmpfs: {e}")))?;
@@ -340,8 +349,9 @@ impl ProcessManager {
         Self::reattach(carried)
     }
 
-    /// Static mode: hide blacklisted paths and the host session IPC
-    /// directories, keeping the sandbox's own mounts and endpoints reachable.
+    /// Hide blacklisted paths (static mode) and the host session IPC
+    /// directories (every posture), keeping the sandbox's own mounts and
+    /// endpoints reachable.
     pub(super) fn hide_planned_paths(
         &self,
         plan: &WritePlan,
@@ -356,6 +366,13 @@ impl ProcessManager {
             self.hide_carrying(path, "0755", &carry)?;
             info!(path = %path.display(), "blacklisted path hidden");
         }
+        for dir in &plan.skipped_ipc_endpoint_dirs {
+            warn!(
+                dir = %dir.display(),
+                "Agent Harbor endpoint directory not carried into the sandbox: it would \
+                 re-expose or seal a protected path"
+            );
+        }
         carry.extend(plan.preserved_ipc_paths.iter().cloned());
         for dir in &plan.hidden_ipc_dirs {
             // 0755: the sandbox user must be able to traverse to a carried endpoint
@@ -367,12 +384,37 @@ impl ProcessManager {
     }
 
     /// Seal the tree (static mode) or the configured read-only paths (dynamic
-    /// mode). Must run after every other mount of the sandbox setup.
+    /// mode), then the Agent Harbor endpoint directories (every posture).
+    /// Must run after every other mount of the sandbox setup.
     pub(super) fn apply_sealing(
         &self,
         plan: &WritePlan,
         mounted_overlays: &[PathBuf],
     ) -> Result<()> {
+        self.seal_tree(plan, mounted_overlays)?;
+        // Last: re-opening a writable area is recursive, and an endpoint
+        // directory carried below one (the private `/tmp`) must not be
+        // re-opened with it. Fail closed: a squattable endpoint directory is
+        // the defect this prevents.
+        for dir in &plan.ipc_endpoint_dirs {
+            if !dir.is_dir() {
+                debug!(dir = %dir.display(), "endpoint directory absent; nothing to seal");
+                continue;
+            }
+            mount_api::bind_onto_itself(dir)
+                .and_then(|()| mount_api::set_readonly_recursive(dir, true))
+                .map_err(|e| {
+                    fs_err(
+                        &format!("seal endpoint directory {} read-only", dir.display()),
+                        e,
+                    )
+                })?;
+            debug!(dir = %dir.display(), "Agent Harbor endpoint directory sealed read-only");
+        }
+        Ok(())
+    }
+
+    fn seal_tree(&self, plan: &WritePlan, mounted_overlays: &[PathBuf]) -> Result<()> {
         if plan.seal_root {
             mount_api::set_readonly_recursive(Path::new("/"), true)
                 .map_err(|e| fs_err("seal the sandbox mount tree read-only", e))?;

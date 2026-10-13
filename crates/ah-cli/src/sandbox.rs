@@ -1962,6 +1962,7 @@ impl SandboxRunArgs {
                 cgroup: cgroup_config,
                 static_mode: effective_config.effective_mode() == SandboxMode::Static,
                 blacklist: &blacklist,
+                ipc_endpoint_dirs: &ah_endpoint_dirs_from_env(),
             })?
             .with_process_config({
                 // Build sandbox context file so `ah agent fs snapshot` inside the
@@ -4551,6 +4552,38 @@ pub struct SandboxArgs<'a> {
     pub static_mode: bool,
     /// Paths hidden inside the sandbox in static mode (`--blacklist`).
     pub blacklist: &'a [PathBuf],
+    /// Directories of the Agent Harbor endpoints the workload connects to
+    /// (see [`ah_endpoint_dirs_from_env`]): carried into the sandbox and
+    /// sealed read-only in every posture.
+    pub ipc_endpoint_dirs: &'a [PathBuf],
+}
+
+/// Environment variables naming an Agent Harbor socket a sandboxed workload
+/// connects to — the task manager's, the command-trace server's and the
+/// recorder's session socket.
+#[cfg(target_os = "linux")]
+pub(crate) const AH_ENDPOINT_ENV_VARS: &[&str] = &[
+    "AH_TASK_MANAGER_SOCKET",
+    "AH_CMDTRACE_SOCKET",
+    "AH_CMDTRACE_SESSION_SOCKET",
+    "AH_CMDTRACE_PARENT_SOCKET",
+];
+
+/// The directories of the endpoints [`AH_ENDPOINT_ENV_VARS`] name in this
+/// process's environment.
+///
+/// `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.1: every posture
+/// hides the host session runtime directory, where these sockets normally
+/// live, and an endpoint's directory is carried across read-only, so the
+/// workload can connect to the socket but never bind one in its place.
+#[cfg(target_os = "linux")]
+pub(crate) fn ah_endpoint_dirs_from_env() -> Vec<PathBuf> {
+    AH_ENDPOINT_ENV_VARS
+        .iter()
+        .filter_map(std::env::var_os)
+        .filter_map(|socket| PathBuf::from(socket).parent().map(Path::to_path_buf))
+        .filter(|dir| dir.is_absolute())
+        .collect()
 }
 
 // New API with single config struct to reduce argument count
@@ -4677,6 +4710,9 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
         fs_config.overlay_paths.push(path.to_string_lossy().to_string());
     }
 
+    fs_config.ipc_endpoint_dirs =
+        args.ipc_endpoint_dirs.iter().map(|p| p.to_string_lossy().to_string()).collect();
+
     // Static mode seals $HOME read-only. Keep toolchains working by giving
     // their well-known cache directories an ephemeral copy-on-write overlay:
     // host contents stay readable, writes are discarded at exit and never
@@ -4724,6 +4760,7 @@ pub fn create_sandbox_from_args(
         mount_rw,
         overlay,
         working_dir,
+        &ah_endpoint_dirs_from_env(),
         acquire_delegated_cgroup_root()?,
     )
 }
@@ -4763,6 +4800,7 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
     mount_rw: &[PathBuf],
     overlay: &[PathBuf],
     working_dir: Option<&Path>,
+    ipc_endpoint_dirs: &[PathBuf],
     delegated_cgroup_root: PathBuf,
 ) -> Result<sandbox_core::Sandbox> {
     let (cgroup, tmpfs_size) =
@@ -4782,6 +4820,7 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
         // $HOME; they use the dynamic posture (spec §5.4.1, last paragraph).
         static_mode: false,
         blacklist: &[],
+        ipc_endpoint_dirs,
     })
 }
 
