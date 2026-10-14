@@ -1571,7 +1571,7 @@
       # API keys, usage statistics, and audit logs in multi-tenant deployments.
       #
       # ── KNOWN BLOCKER, measured, not an oversight ────────────────────────────
-      # `cargoLock = workspaceCargoLock` vendors exactly the crates the PRODUCT
+      # The shared `workspaceCargoLock` vendors exactly the crates the PRODUCT
       # lock names, and `ah-admin-api` is the first overlaid platform crate that
       # needs registry dependencies the product lock no longer carries. When the
       # crate left `crates/`, `Cargo.lock` lost `utoipa`, `utoipa-gen`,

@@ -393,6 +393,13 @@ def exercise(
             "PATH", "LANG", "LC_ALL", "LC_CTYPE", "NIX_REMOTE",
             "NIX_SSL_CERT_FILE", "SSL_CERT_FILE", "http_proxy",
             "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+            # macOS CoreFoundation injects __CF_USER_TEXT_ENCODING into every
+            # child process; nothing in this repository sets or forwards it.
+            # Without it this contract cannot pass on a Mac at all -- it reports
+            # "inherited credential/config variables" for a locale hint that
+            # carries no credential and says nothing about the policy under
+            # test, and that failure masks the real assertions behind it.
+            "__CF_USER_TEXT_ENCODING",
         }
         for index, call in enumerate(calls):
             require(
