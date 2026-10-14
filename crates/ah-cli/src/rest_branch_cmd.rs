@@ -3971,7 +3971,7 @@ mod tests {
         let result = branch.view();
         let log = artifacts.join(format!("w6h-legacy-{}.log", uuid::Uuid::new_v4()));
         std::fs::write(&log, format!("{result:?}")).unwrap();
-        let view = result.expect(&format!("{}", log.display()));
+        let view = result.unwrap_or_else(|_| panic!("{}", log.display()));
         assert_eq!(view.provider_path(), clone);
         assert_eq!(view.working_directory(&clone).unwrap(), clone);
     }
