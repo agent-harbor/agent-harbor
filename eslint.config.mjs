@@ -76,6 +76,10 @@ export default defineConfig(
             'webui/shared/src/lib/*.test.ts',
             'webui/shared/src/viewmodel/*.test.ts',
             'apps/*/.storybook/*.{js,jsx,ts,tsx}',
+            // PostCSS configs sit outside every tsconfig `include`, so without
+            // this `just website-lint` fails on the config file itself before it
+            // ever reaches the site sources.
+            'apps/*/postcss.config.mjs',
             'scripts/*.ts',
             'scripts/extractors/*.ts',
             'scripts/cloud-agents/*.ts',
