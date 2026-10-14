@@ -184,7 +184,7 @@ ah enroll daemon restart                   # forced restart (rare; hot-reload co
 # Operator token minting (on a machine with a server catalog entry)
 ah executors mint-token --server <name>    # wraps POST /api/v1/executors/bootstrap-token
                   [--executor-id <id>]     # defaults to the host's hostname
-                  [--ttl <dur>]            # seconds, or Ns/Nm/Nh; server clamps to ≤15m
+                  [--ttl <dur>]            # seconds, or Ns/Nm/Nh; 1-15m (default 10m)
                   [--project-id <id>]
                                            # prints the bootstrap token, fleet_url and the
                                            # server-namespaced executor id to feed into
@@ -228,9 +228,9 @@ Behaviour notes:
   and then connects with the returned SVID. The capability itself is produced
   by `ah executors mint-token --server <name>` (§3.7), which resolves a
   `[servers.<name>]` catalog entry and calls
-  `POST /api/v1/executors/bootstrap-token`, printing the token, the `fleet_url`
-  and the server-namespaced `executor_id` — exactly the three values `install`
-  consumes. This is the **operator** path for a shared fleet, gated on
+  `POST /api/v1/executors/bootstrap-token`, printing the token, the `fleet_url` and the server-namespaced
+  `executor_id`, together with a ready-to-paste `ah enroll install` line that
+  carries the server URL, `--fleet-url` and `--bootstrap-token`. This is the **operator** path for a shared fleet, gated on
   `executor.admin`/`ManageExecutors`; it is deliberately distinct from the
   daemon's automatic self-enrollment (§2.4), which mints its own token under
   `executor.self_enroll` and needs no `ah enroll install` at all.

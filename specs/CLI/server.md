@@ -696,7 +696,8 @@ OPTIONS
                        fleet row rather than creating a second one.
   --ttl <DURATION>     Capability lifetime: a plain number of seconds or an
                        `Ns`/`Nm`/`Nh` suffix (e.g. `600`, `10m`, `15m`). The
-                       server clamps it to its own ≤15-minute budget.
+                       server accepts 1 to 15 minutes (60-900 s) and rejects
+                       anything outside that window; 10 minutes when omitted.
   --project-id <ID>    Optional project scope recorded on the capability.
 
   Accepts the global `--json` flag; the JSON form emits `executor_id`,

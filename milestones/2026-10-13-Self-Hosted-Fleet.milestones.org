@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 operator-token ergonomics; desktop interface M13-M17 after the session commands
+  :next_steps: M3 durable OSS hub identity; desktop interface M13-M17 after the session commands
   :last_updated: 2026-10-14
-  :current_milestone: M2
+  :current_milestone: M3
   :executive_summary: Let one person enroll every machine they own as an executor of a self-hosted OSS Agent Harbor server (through ah login, or the operator path on headless machines), start and steer coding-agent sessions on any executor from any machine, attached to and driven from the user's terminal multiplexer through ah session attach, and run them with credentials synced through the blind vault relay.
   :END:
 
@@ -97,17 +97,6 @@
    :requires: os.linux
    :END:
 
-   NOTE (2026-10-14): landed + independently verified. ah-cli gains
-   =ah executors mint-token --server <name> [--executor-id <id>] [--ttl <dur>]=
-   (crates/ah-cli/src/executor/mint_token.rs): resolves the [servers.<name>] catalog
-   entry (ApiKey via resolve_api_key, bearer-session fallback), POSTs
-   /api/v1/executors/bootstrap-token, prints bootstrap_token/fleet_url/executor_id/
-   expires_at_unix + a ready-to-paste =ah enroll install= line (--json for structured).
-   =ah executor(s)= alias added. Docs updated (CLI/server.md, Executor-Enrollment.md
-   §2.3). The acceptance test spawns a real SingleUser hub (REST + fleet QUIC), mints
-   via the real CLI, redeems through real =ah enroll install=, and asserts the
-   server's issued_svids/executor_gateways rows (real mTLS enroll) — RUN GREEN.
-
 *** Deliverables
     - [X] ah executors mint-token --server <name> [--executor-id <id>] [--ttl <dur>] wraps POST /api/v1/executors/bootstrap-token.
     - [X] CLI/server.md and Executor-Enrollment.md §2.3 document ah enroll install --bootstrap-token and --fleet-url.
@@ -117,6 +106,26 @@
       file: crates/ah-cli/tests/executors_mint_token_m2.rs
       description: A minted token redeems through ah enroll install against an in-process SingleUser hub and the executor connects
       status: passing
+
+*** Implementation Details
+    - mint-token resolves --server through the [servers.<name>] catalog: an api_key/api_key_file
+      entry authenticates with ApiKey (ServerEntry::resolve_api_key), any other entry with the
+      bearer session ah login stored for its URL; a raw URL falls through to login::resolve_server.
+    - --ttl accepts seconds or an Ns/Nm/Nh suffix; the server accepts 60-900 s and rejects
+      anything else (it does not clamp), defaulting to 600 s.
+    - The human output prints the token, fleet_url, the server-namespaced executor_id, the expiry
+      and a ready-to-paste ah enroll install line; --json emits the same four fields.
+    - ah executors is an alias of ah executor.
+    - The acceptance test runs a real ah server start (REST + fleet QUIC, ApiKey-authenticated),
+      the real CLI and the real enrollment daemon, and asserts the server's issued_svids and
+      executor_gateways rows, so the executor's mTLS connection is proven from the server side.
+
+*** Key Source Files
+    - crates/ah-cli/src/executor/mint_token.rs - MintTokenArgs::run, resolve_target, parse_ttl_seconds
+    - crates/ah-cli/src/executor/mod.rs - ExecutorCommands::MintToken dispatch
+    - crates/ah-cli/tests/executors_mint_token_m2.rs - test_executors_mint_token_then_enroll_install
+    - specs/CLI/server.md - ah executors mint-token, ah enroll install --bootstrap-token/--fleet-url
+    - specs/Executor-Enrollment.md - §2.3 operator token handoff
 
 ** M3: Durable OSS hub identity
    :PROPERTIES:
@@ -129,6 +138,7 @@
 *** Deliverables
     - [ ] The OSS server takes a persistent SVID CA and token-signing key from configured paths, generating them on first start, so enrollments survive restarts and upgrades.
     - [ ] The NixOS fleet-hub module exposes the CA and key paths, BYO executors, the gateway URL, the listener binding and an API-key file as options.
+    - [ ] The NixOS enrollment-daemon module accepts a bootstrap token from a file, so headless hosts enroll declaratively (Self-Hosted-Fleet.md §3.2).
     - [ ] The hub's certificate covers the address in AH_EXECUTOR_GATEWAY_URL when listening on 0.0.0.0, so executors can enroll by IP.
     - [ ] The OSS server accepts multiple named API keys so each client can have its own.
 
@@ -255,16 +265,6 @@
       file: crates/ah-tui/tests/settings_dialog_tests.rs
       description: Saving from the Settings dialog keeps [servers.*] and other keys it does not manage
       status: passing
-
-** M9: Compare-and-swap configuration writes (Linux)
-   :PROPERTIES:
-   :status: completed
-   :depends_on: M0
-   :complexity: medium
-   :requires: os.linux
-   :END:
-
-   NOTE (2026-10-13): landed + independently verified. config-core/src/writer.rs
     - test_name: test_settings_dialog_user_scope_saves_to_resolved_path
       file: crates/ah-tui/tests/settings_dialog_tests.rs
       description: A User-scope save lands in the resolved user file and keeps [servers.*]; nothing is written at a per-platform path
@@ -310,6 +310,16 @@
     - crates/ah-cli/src/config_commands.rs - render_user_config_location, set_config_value
     - crates/ah-core/src/onboard/config.rs - user_config_path
     - crates/ah-tui/src/view_model/settings_dialog.rs - ConfigurationScope::config_path, save_to_scope, owned_edits, owned_removals
+
+** M9: Compare-and-swap configuration writes (Linux)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   NOTE (2026-10-13): landed + independently verified. config-core/src/writer.rs
    gains commit_patch_cas/write_config_key_cas: renameat2(RENAME_EXCHANGE) swap with
    swap-back + patch re-application on conflict (bounded retry), a check-then-rename
    fallback (errno EINVAL/ENOSYS/ENOTSUP/EXDEV or disable_atomic_swap), an advisory
@@ -333,6 +343,9 @@
       description: On a filesystem without RENAME_EXCHANGE the check-then-rename path is used and recorded
       status: passing
 
+*** Outstanding Tasks
+    - [ ] Route the remaining writers through the compare-and-swap commit, as Configuration.md (Writing configuration files) requires of every writer: only ah config set at user scope and the TUI Settings dialog's User scope use it; ah servers add/remove, onboarding (persist_selections and the ah onboard keys), ah server remote-tasks, the always-on toggle, ah extras, ah config --delete and the non-user scopes still use the non-CAS atomic writer. The patch is a toml::Value round-trip, so comments and formatting are not preserved yet either.
+
 ** M10: macOS: compare-and-swap commit and system configuration path
    :PROPERTIES:
    :status: planned
@@ -343,9 +356,6 @@
 
 *** Deliverables
     - [ ] renamex_np(RENAME_SWAP) backend for the config writer on APFS.
-*** Outstanding Tasks
-    - [ ] Route the remaining writers through the compare-and-swap commit, as Configuration.md (Writing configuration files) requires of every writer: only ah config set at user scope and the TUI Settings dialog's User scope use it; ah servers add/remove, onboarding (persist_selections and the ah onboard keys), ah server remote-tasks, the always-on toggle, ah extras, ah config --delete and the non-user scopes still use the non-CAS atomic writer. The patch is a toml::Value round-trip, so comments and formatting are not preserved yet either.
-
     - [ ] user-config-location read from /Library/Application Support/agent-harbor/config.toml on macOS (end-to-end check of M8).
 
 *** Verification
