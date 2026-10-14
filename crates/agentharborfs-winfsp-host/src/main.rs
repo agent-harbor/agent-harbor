@@ -105,8 +105,11 @@ struct Args {
     /// Backstore mode.  Default: `hostfs` (writes spill to the
     /// directory passed via `--backstore-root`, enabling the
     /// reflink/block-clone fast path on ReFS).  `in-memory` keeps
-    /// upper-layer state in RAM only.
-    #[arg(long, value_parser = ["hostfs", "in-memory"])]
+    /// upper-layer state in RAM only.  `persistent`: a store at
+    /// `--backstore-root` (default: the workspace's backstore root) whose
+    /// snapshots and branches the next host on the same root reopens
+    /// (`specs/AgentHarborFS/AgentHarborFS-Persistence.md`).
+    #[arg(long, value_parser = ["hostfs", "in-memory", "persistent"])]
     backstore: Option<String>,
 
     /// Backstore root directory.  Default:
@@ -5068,7 +5071,9 @@ impl FileSystemContext for AgentHarborFsWinFsp {
 /// (`issues/2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size.md`).
 #[cfg(target_os = "windows")]
 fn store_volume_space(config: &agentharborfs_core::FsConfig, bytes_held: u64) -> (u64, u64) {
-    if let agentharborfs_core::BackstoreMode::HostFs { root, .. } = &config.backstore {
+    if let agentharborfs_core::BackstoreMode::HostFs { root, .. }
+    | agentharborfs_core::BackstoreMode::Persistent { root } = &config.backstore
+    {
         if let Some(space) = host_disk_space(root) {
             return space;
         }
@@ -5219,6 +5224,13 @@ fn build_config_from_cli(
     match backstore_mode {
         "in-memory" => {
             config.backstore = agentharborfs_core::BackstoreMode::InMemory;
+        }
+        "persistent" => {
+            let root = args
+                .backstore_root
+                .clone()
+                .unwrap_or_else(|| agentharborfs_core::config::default_backstore_root(&workspace));
+            config.backstore = agentharborfs_core::BackstoreMode::Persistent { root };
         }
         "hostfs" => {
             let root = match args.backstore_root.clone() {

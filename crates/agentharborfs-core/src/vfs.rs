@@ -745,8 +745,15 @@ fn make_dir_all(path: &Path) -> io::Result<()> {
 impl FsCore {
     /// Create a new FsCore instance with the given configuration
     pub fn new(config: FsConfig) -> FsResult<Self> {
+        if matches!(
+            config.backstore,
+            crate::config::BackstoreMode::Persistent { .. }
+        ) {
+            return Self::open_persistent(config);
+        }
         // Initialize storage backend based on backstore configuration
         let storage: Arc<dyn StorageBackend> = match &config.backstore {
+            crate::config::BackstoreMode::Persistent { .. } => unreachable!("handled above"),
             crate::config::BackstoreMode::InMemory => Arc::new(
                 crate::storage::InMemoryBackend::with_capacity(config.memory.max_bytes_in_memory),
             ),
@@ -871,8 +878,10 @@ impl FsCore {
     /// and immediately on `fsync`, on snapshot and branch operations, and
     /// when the core is dropped.
     pub fn open_persistent(config: FsConfig) -> FsResult<Self> {
-        let crate::config::BackstoreMode::HostFs { root, .. } = &config.backstore else {
-            return Err(FsError::InvalidArgument);
+        let root = match &config.backstore {
+            crate::config::BackstoreMode::HostFs { root, .. }
+            | crate::config::BackstoreMode::Persistent { root } => root,
+            _ => return Err(FsError::InvalidArgument),
         };
         // Interpose sessions still keep file content in a path-mirrored
         // directory rather than in the store's blobs.
@@ -6722,6 +6731,25 @@ impl FsCore {
         self.branch_create_from_snapshot(snapshot, name)
     }
 
+    /// Delete the implicit snapshot a removed branch was created from
+    /// (`branch_create_from_current`) once no branch is created from it any
+    /// more. The branch it was taken of keeps its state: a persistent store
+    /// folds the snapshot's delta back into it.
+    fn release_implicit_snapshot(&self, parent: Option<SnapshotId>) {
+        let Some(snapshot) = parent else {
+            return;
+        };
+        let implicit = self.snapshots.lock().unwrap().get(&snapshot).is_some_and(|s| s.implicit);
+        if !implicit {
+            return;
+        }
+        if let Err(error) = self.snapshot_delete(snapshot) {
+            if !matches!(error, FsError::Busy) {
+                warn!(%snapshot, ?error, "could not delete an implicit snapshot");
+            }
+        }
+    }
+
     /// Return the root node ID of the given branch.
     pub fn branch_root_node_id(&self, branch_id: BranchId) -> FsResult<u64> {
         let branches = self.branches.lock().unwrap();
@@ -6817,9 +6845,10 @@ impl FsCore {
             persistence.lock_store().delete_branch(branch_id)?;
         }
         let mut branches = self.branches.lock().unwrap();
-        branches.remove(&branch_id);
+        let parent = branches.remove(&branch_id).and_then(|b| b.parent_snapshot);
         drop(branches);
         self.nodes.lock().unwrap().drop_table(branch_id);
+        self.release_implicit_snapshot(parent);
         let bytes_reclaimed = 0u64;
 
         debug!(
@@ -7114,7 +7143,9 @@ impl FsCore {
         self.remove_exclusive_interpose_backstore_paths(exclusive_interpose_paths);
 
         // Finally remove the branch entry.
-        self.branches.lock().unwrap().remove(&branch_id);
+        let parent =
+            self.branches.lock().unwrap().remove(&branch_id).and_then(|b| b.parent_snapshot);
+        self.release_implicit_snapshot(parent);
 
         debug!(?branch_id, "drop_branch_with_hook complete");
 

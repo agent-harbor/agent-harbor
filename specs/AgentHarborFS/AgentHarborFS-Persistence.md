@@ -216,6 +216,26 @@ lower, or from a branch whose content was built inside it.
   applies only to **scratch** cores, which are explicitly non-persistent
   (in-memory, or a disposable directory removed when its owner is gone).
 
+## Which hosts serve persistent stores
+
+- `BackstoreMode::Persistent { root }` names a store; `FsCore::new` opens it
+  (creating it if needed), so any host that builds its core from a
+  configuration gets persistence from the configuration alone.
+- The FUSE hosts (`agentharborfs-fuse-host`, `agentharborfs-fuse`) serve a
+  persistent store by default (`--backstore persistent`), at
+  `--backstore-root` or the workspace's backstore root; `--backstore hostfs`
+  and `in-memory` remain scratch modes.
+- `ah-fs-snapshots-daemon` turns a disk (`HostFs`) backstore request into a
+  persistent store, so a host it restarts reopens every snapshot and branch;
+  in-memory and tmpfs (RamDisk) requests stay scratch.
+- The REST snapshot service keeps one persistent store per workspace under
+  its storage root (`stores/<hash of the workspace path>`).
+- The WinFsp host offers `--backstore persistent`; its default stays the
+  leased scratch backstore until the Windows half is verified on a Windows
+  host (AH9.5).
+- Interpose sessions are refused until their content moves into the
+  store's blobs (see [Transports](#transports)).
+
 ## Backstore modes
 
 - **Persistent** (a store directory): the mode of this document.
