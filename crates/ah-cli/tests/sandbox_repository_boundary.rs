@@ -942,3 +942,112 @@ fn w6f_snapshot_view_whole_workspace_is_writable() {
 fn w6f_inherited_branch_cli_preserves_launch_cwd() {
     whole_workspace_is_writable(WorkspaceMode::InheritedCli);
 }
+
+/// Host-only CLI regression: allocate from a member cwd, then inherit the
+/// branch into a static sandbox. No provider or namespace is mocked.
+#[test]
+fn w6g_member_created_branch_static_workspace_commits() {
+    member_created_branch_static_workspace_commits(false);
+}
+
+#[test]
+fn w6g_member_create_exec_static_workspace_commits() {
+    member_created_branch_static_workspace_commits(true);
+}
+
+fn member_created_branch_static_workspace_commits(create_exec: bool) {
+    let fixture = tempfile::Builder::new().prefix("w6g-").tempdir_in(fixture_dir()).unwrap();
+    let (mut log, log_path) = test_log("w6g-member-created");
+    let ws = fixture.path().join("ws");
+    init_repository(&ws, &mut log);
+    fs::write(ws.join(".repro-workspace.toml"), "").unwrap();
+    repo_tool_workspace(&ws, &mut log);
+    let nested = ws.join("x/nested");
+    init_repository(&nested, &mut log);
+    let cwd = ws.join("x/sub");
+    fs::create_dir_all(&cwd).unwrap();
+    let home = fixture.path().join("ah-home");
+    fs::create_dir_all(&home).unwrap();
+    let ah = Path::new(env!("CARGO_BIN_EXE_ah"));
+    let command = || {
+        let mut cmd = Command::new(ah);
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("AH_BRANCH_") {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.env("AH_HOME", &home)
+            .env("AH_CACHE_HOME", home.join("cache"))
+            .env_remove("AH_SNAPSHOT_PROVIDER")
+            .env_remove("AH_SNAPSHOT_CLEANUP_TOKEN")
+            .env_remove("AH_REMOTE_SERVER")
+            .env_remove("AH_REST_BASE_URL")
+            .env_remove("AH_API_BASE_URL");
+        cmd
+    };
+    let mut script = format!(
+        "test \"$AH_BRANCH_PATH\" = '{}'; test \"$PWD\" = '{}'; ",
+        ws.display(),
+        cwd.display()
+    );
+    for repo in [&ws, &ws.join("y"), &ws.join("x"), &nested] {
+        script.push_str(&format!(
+            "printf changed > '{0}/w6g'; git -C '{0}' add w6g; git -C '{0}' -c core.hooksPath=/dev/null commit -qm w6g; test \"$(git -C '{0}' log -1 --format=%s)\" = w6g; ", repo.display()));
+    }
+    let name = format!("w6g-{}", uuid::Uuid::new_v4());
+    let mut launch = command();
+    if create_exec {
+        launch.current_dir(&cwd).args([
+            "branch",
+            "create",
+            "--fs-snapshots",
+            "zfs",
+            "--working-copy",
+            "cow-overlay",
+            "--name",
+            &name,
+            "--exec",
+        ]);
+    } else {
+        let created = command()
+            .current_dir(&cwd)
+            .args([
+                "branch",
+                "create",
+                "--json",
+                "--fs-snapshots",
+                "zfs",
+                "--working-copy",
+                "cow-overlay",
+                "--name",
+                &name,
+            ])
+            .output()
+            .unwrap();
+        writeln!(log, "create: {created:?}").unwrap();
+        assert!(created.status.success(), "create: {}", log_path.display());
+        launch.args(["branch", "exec", &name, "--"]);
+    }
+    let output = launch
+        .arg(ah)
+        .args(["sandbox", "--mode", "static", "--", "sh", "-ec", &script])
+        .output()
+        .unwrap();
+    writeln!(log, "exec: {output:?}").unwrap();
+    let deleted = command().args(["branch", "delete", &name]).output().unwrap();
+    writeln!(log, "delete: {deleted:?}").unwrap();
+    assert!(
+        output.status.success(),
+        "static probe: {}",
+        log_path.display()
+    );
+    assert!(deleted.status.success(), "delete: {}", log_path.display());
+    for repo in [&ws, &ws.join("y"), &ws.join("x"), &nested] {
+        assert!(
+            !repo.join("w6g").exists(),
+            "branch write reached source: {}",
+            log_path.display()
+        );
+        assert_eq!(git(repo, &["log", "-1", "--format=%s"], &mut log), "host");
+    }
+}

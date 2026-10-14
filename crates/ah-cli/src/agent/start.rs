@@ -5446,7 +5446,7 @@ impl AgentStartArgs {
         let attached_branch = match self.branch.clone() {
             Some(branch) => {
                 let attached = crate::rest_branch_cmd::attach_to_branch(&branch).await?;
-                self.cwd = Some(attached.view.visible_path().to_path_buf());
+                self.cwd = Some(attached.working_directory.clone());
                 Some(attached)
             }
             None => None,

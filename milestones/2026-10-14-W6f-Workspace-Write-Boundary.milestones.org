@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Obtain host ZFS and inherited-CLI verification with trusted daemon ownership and memory-controller delegation, then complete adversarial review.
+  :next_steps: Complete W6g member-created CLI verification on the coordinator host, then adversarial review.
   :last_updated: 2026-10-15
   :current_milestone: M0
   :END:
@@ -26,7 +26,7 @@
 *** Deliverables
     - [X] State the workspace boundary once in the sandbox specification.
     - [X] Replace Git ownership checks with a workspace boundary independent of Git pointers.
-    - [ ] Verify static in-place, inherited branch, and real ZFS behavior.
+    - [X] Verify static in-place, inherited branch, and real ZFS behavior (coordinator host review).
     - [X] Prove regression tests by mutation and prepare the change for review.
 
 *** Verification
@@ -36,7 +36,8 @@
       status: passing
     - test_name: w6f_zfs_whole_workspace_is_writable
       description: Exercise the real ZFS and sandbox path without modifying source repositories.
-      status: pending
+      file: crates/ah-cli/tests/sandbox_repository_boundary.rs
+      status: passing
     - test_name: w6f_verified_branch_root_overrides_nearer_workspace_marker
       description: Prefer the verified branch root over a nearer marker and retain cwd.
       file: crates/ah-cli/tests/sandbox_repository_boundary.rs
@@ -47,7 +48,21 @@
       file: crates/ah-cli/tests/sandbox_repository_boundary.rs
       status: passing
     - test_name: w6f_inherited_branch_cli_preserves_launch_cwd
-      description: Execute the complete CLI inside an inherited branch; currently blocked by missing memory-controller delegation.
+      description: Execute the complete CLI inside an inherited branch and preserve cwd.
+      file: crates/ah-cli/tests/sandbox_repository_boundary.rs
+      status: passing
+
+    - test_name: w6g_member_branch_view_covers_workspace
+      description: Catalog views export the native workspace root, preserve member cwd, reject cwd outside the view, and retain other providers' boundaries.
+      file: crates/ah-cli/src/rest_branch_cmd.rs
+      status: passing
+    - test_name: w6g_member_created_branch_static_workspace_commits
+      description: Create from a member subdirectory, then branch exec into a static sandbox and commit in manifest, sibling, member and nested repositories without modifying the source.
+      file: crates/ah-cli/tests/sandbox_repository_boundary.rs
+      status: pending
+    - test_name: w6g_member_create_exec_static_workspace_commits
+      description: Exercise the same commits and cwd assertions through branch create --exec.
+      file: crates/ah-cli/tests/sandbox_repository_boundary.rs
       status: pending
 
 *** Implementation Details
@@ -60,12 +75,39 @@
     Evidence and the
     final session report live under =target/ah-w6f/=.
 
+    W6g follow-up:
+    The coordinator reports the W6f host suite passing on 065411b1e, including
+    real ZFS and inherited-CLI coverage, with the old narrowing mutation failing
+    15/20. The rebased starting point for this follow-up is b3bbbfafb.
+    W6g covers branches created below a member repository; their exported
+    identity must name the workspace while the process retains its launch cwd.
+    The static CLI runs remain assigned to the coordinator because this sandbox
+    lacks the memory controller. That does not block implementation or unit
+    mutation verification.
+
+    Library verification: 40 branch-command and branch-context tests passed.
+    Replacing the shared workspace planner with =plan_branch_view= makes
+    =w6g_member_branch_view_covers_workspace= fail (0 passed, 1 failed), as
+    does the unmodified baseline. The fix is restored. Evidence:
+    =target/ah-w6f/w6g-fixed-lib-retry.log= and
+    =target/ah-w6f/w6g-mutation.log=; the mutation patch is beside them.
+
+    The restored library suite passes 40/40. Both W6g CLI regressions compile
+    with =just test-rust-package-focused ah-cli --test sandbox_repository_boundary --no-run=;
+    compilation is not a static-posture runtime verdict. These integration
+    tests are outside the current =cargo nextest --lib= PR CI selection.
+    Host command:
+    =just test-rust-package-focused ah-cli --test sandbox_repository_boundary w6g_=
+    The shared planner and launcher now separate root identity from cwd;
+    =agent/start.rs= has one consumer-line change to retain that cwd on attach.
+
 *** Key Source Files
     - crates/ah-core/src/repository_isolation.rs
     - crates/ah-cli/src/sandbox.rs
     - crates/ah-cli/src/agent/start.rs
     - crates/ah-cli/src/branch_context.rs
+    - crates/ah-cli/src/rest_branch_cmd.rs
     - crates/ah-cli/tests/sandbox_repository_boundary.rs
 
 *** Outstanding Tasks
-    - [ ] Complete real ZFS and inherited-CLI verification on a host with the required delegation.
+    - [ ] Run W6g member-created branch CLI regressions on the coordinator host.

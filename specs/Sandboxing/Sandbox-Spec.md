@@ -308,4 +308,5 @@ Git metadata must come from the same snapshot as its worktree. Git pointer files
 `commondir`, object stores, and alternates outside the workspace must never
 expand the writable boundary: refuse them or leave them unbound. Metadata
 inside the workspace needs no per-repository ownership check. Outside the
-workspace, the existing posture rules and explicit operator carve-outs apply.
+workspace, the existing posture rules and explicit operator carve-outs apply;
+dynamic posture seals nothing in place.

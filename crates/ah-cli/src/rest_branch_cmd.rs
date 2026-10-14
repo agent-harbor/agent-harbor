@@ -38,7 +38,7 @@ use crate::agent::workspace::{
 };
 use crate::branch_context::{
     BranchContext, BranchView, SpawnFailure, apply_branch_env, default_interactive_shell,
-    plan_branch_view, run_in_branch,
+    plan_workspace_branch_view, run_in_branch,
 };
 use crate::config::{Config, ConfigResult};
 use crate::rest_cli::{
@@ -1127,7 +1127,8 @@ impl RestBranchCreateArgs {
         if !self.exec.is_empty() {
             let argv: Vec<std::ffi::OsString> =
                 self.exec.iter().map(std::ffi::OsString::from).collect();
-            let view = plan_branch_view(&output.exec_path, &source_dir, &output.provider);
+            let view =
+                plan_workspace_branch_view(&output.exec_path, &source_dir, &output.provider)?;
             let ctx = BranchContext {
                 branch_id: &branch_id,
                 branch_path: Some(view.visible_path()),
@@ -1135,7 +1136,7 @@ impl RestBranchCreateArgs {
                 provider: &output.provider,
                 task_id: output.task_branch.as_deref().or(self.task_id.as_deref()),
             };
-            return launch_in_branch(ctx, &view, &argv).await;
+            return launch_in_branch(ctx, &view, &output.exec_path, &argv).await;
         }
 
         emit_branch_create_output(&output, json, self.name.as_deref())
@@ -1978,8 +1979,8 @@ struct EnterableBranch {
 
 impl EnterableBranch {
     /// How to present this branch's working copy to the command.
-    fn view(&self) -> BranchView {
-        plan_branch_view(
+    fn view(&self) -> Result<BranchView> {
+        plan_workspace_branch_view(
             Path::new(&self.workspace.exec_path),
             Path::new(&self.workspace.source_path),
             &self.workspace.provider,
@@ -2273,9 +2274,10 @@ fn refuse_json(json: bool, verb: &str) -> Result<()> {
 async fn launch_in_branch(
     ctx: BranchContext<'_>,
     view: &BranchView,
+    exec_cwd: &Path,
     argv: &[std::ffi::OsString],
 ) -> Result<()> {
-    match run_in_branch(&ctx, view, argv).await {
+    match run_in_branch(&ctx, view, exec_cwd, argv).await {
         Ok(never) => match never {},
         Err(error) => match error.downcast::<SpawnFailure>() {
             // The command could not be started. Report it the way a shell does
@@ -2361,7 +2363,7 @@ async fn prepare_branch_launch(
     }
 
     note_branch_activity(&catalog, &intents, &branch).await;
-    let view = branch.view();
+    let view = branch.view()?;
     // Nothing must hold the database open across the launch: the process is
     // about to be replaced by the command (or to wait for it for hours). The
     // borrow of `db` ends here, which is what lets `close` consume it.
@@ -2390,7 +2392,7 @@ async fn prepare_branch_launch(
 /// it names really is the branch's working copy.
 ///
 /// What is returned is the branch's view: where its working copy is
-/// **visible** (the launcher's working directory) and, for a `cow-overlay`
+/// **visible** (the workspace root) and, for a `cow-overlay`
 /// clone, the provider path it is bound from. The launcher enters that view
 /// itself (`AgentStartArgs::settle_launch_workspace`), the way
 /// `ah branch exec <BRANCH> -- ah <agent>` would, so the agent sees the branch
@@ -2415,6 +2417,7 @@ pub async fn attach_to_branch(branch: &str) -> Result<AttachedBranch> {
     crate::branch_context::export_branch_env(&ctx);
     Ok(AttachedBranch {
         branch_id: workspace.branch_id.clone(),
+        working_directory: view.working_directory(Path::new(&workspace.exec_path))?,
         view,
     })
 }
@@ -2424,6 +2427,8 @@ pub async fn attach_to_branch(branch: &str) -> Result<AttachedBranch> {
 pub struct AttachedBranch {
     /// The branch id, exported as `AH_BRANCH_ID`.
     pub branch_id: String,
+    /// The recorded launch cwd, mapped into the visible workspace.
+    pub working_directory: PathBuf,
     /// How the branch's working copy is presented.
     pub view: BranchView,
 }
@@ -2440,7 +2445,7 @@ impl BranchExecArgs {
             provider: &workspace.provider,
             task_id: workspace.task_branch.as_deref(),
         };
-        launch_in_branch(ctx, &view, &self.command).await
+        launch_in_branch(ctx, &view, Path::new(&workspace.exec_path), &self.command).await
     }
 }
 
@@ -2483,7 +2488,7 @@ async fn enter_branch(
         provider: &workspace.provider,
         task_id: workspace.task_branch.as_deref(),
     };
-    launch_in_branch(ctx, view, &argv).await
+    launch_in_branch(ctx, view, Path::new(&workspace.exec_path), &argv).await
 }
 
 /// Bare `ah branch`: pick one of this host's branches and enter it.
@@ -3787,6 +3792,68 @@ mod tests {
         ));
         assert!(!looks_like_branch_id("branch-of-my-own"));
         validate_branch_name("branch-of-my-own").expect("a non-uuid `branch-` name is fine");
+    }
+
+    /// A catalog row keeps the launch cwd, but inherited sandbox identity must
+    /// cover the complete workspace. Real directories exercise root detection.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn w6g_member_branch_view_covers_workspace() {
+        let artifacts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-w6f");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        let fixture = tempfile::tempdir_in(&artifacts).unwrap();
+        let source = fixture.path().join("ws");
+        let clone = fixture.path().join("clone");
+        std::fs::create_dir_all(source.join("x/sub")).unwrap();
+        std::fs::create_dir_all(clone.join("x/sub")).unwrap();
+        std::fs::write(source.join(".repro-workspace.toml"), "").unwrap();
+        let source = source.canonicalize().unwrap();
+        let clone = clone.canonicalize().unwrap();
+        for provider in ["zfs", "btrfs", "git", "agentharborfs", "disable"] {
+            let mut row = workspace("w6g", None);
+            row.source_path = source.join("x/sub").to_str().unwrap().into();
+            row.exec_path = clone.join("x/sub").to_str().unwrap().into();
+            row.provider = provider.into();
+            let branch = EnterableBranch {
+                workspace: row,
+                has_ledger_row: false,
+            };
+            let view = branch.view().unwrap();
+            let log = artifacts.join(format!("w6g-view-{}.log", uuid::Uuid::new_v4()));
+            std::fs::write(&log, format!("{view:?}\n")).unwrap();
+            let native = matches!(provider, "zfs" | "btrfs");
+            let visible_cwd = if provider == "git" {
+                clone.join("x/sub")
+            } else {
+                source.join("x/sub")
+            };
+            assert_eq!(
+                view.working_directory(&clone.join("x/sub")).unwrap(),
+                visible_cwd
+            );
+            assert!(view.working_directory(fixture.path()).is_err());
+            assert_eq!(
+                view.working_directory(view.provider_path()).unwrap().as_os_str(),
+                view.visible_path().as_os_str(),
+                "root cwd must preserve its spelling for PWD"
+            );
+            assert_eq!(
+                view.provider_path(),
+                if native {
+                    clone.clone()
+                } else {
+                    clone.join("x/sub")
+                },
+                "log={}",
+                log.display()
+            );
+            assert_eq!(
+                view.visible_path(),
+                if native { source.clone() } else { visible_cwd },
+                "log={}",
+                log.display()
+            );
+        }
     }
 
     fn workspace(branch_id: &str, name: Option<&str>) -> BranchWorkspace {
