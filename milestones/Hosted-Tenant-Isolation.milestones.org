@@ -837,8 +837,10 @@
       milestones, resolve-path, the session file/diff git-worktree fallback,
       the =workspacePath= list filters, the editor stash, a sub-session's named
       worktree); semantic search admits only a registered repository root;
-      hosted feedback content lives in the server's per-organization store
-      (Batch P1 review).
+      hosted feedback content lives in the server's per-organization store;
+      the session store records no hosted session's Git inspection (upstream
+      `session_git` ran Git and `update-ref` at the session's path on the
+      server) (Batch P1 review).
     - [X] Hosted task state (SDK loop state, graph, memory, milestone append,
       context files and =taskContextFiles=, persisted thinking reports) was kept
       at the task's tenant-chosen workspace path on the server, and two

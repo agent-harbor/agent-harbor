@@ -11753,6 +11753,20 @@ fn git_index_bytes(dir: &std::path::Path) -> Vec<u8> {
     std::fs::read(dir.join(".git").join("index")).expect("read the checkout's index")
 }
 
+/// Every ref of `dir`'s checkout, which a server-side session Git inspection
+/// (`session_git`, which pins its endpoints with `git update-ref`) must not
+/// touch.
+fn git_refs(dir: &std::path::Path) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["for-each-ref", "--format=%(refname) %(objectname)"])
+        .output()
+        .expect("list the checkout's refs");
+    assert!(output.status.success(), "git for-each-ref: {output:?}");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 /// Review of Batch P1: the task- and session-workspace routes outside the
 /// snapshot family never read or write the hosted server's own filesystem at a
 /// tenant-chosen path. Each route below did, at a hosted task's or session's
@@ -11769,6 +11783,7 @@ async fn hosted_byo_workspace_routes_never_touch_the_servers_filesystem() {
     let server_path = checkout.path().display().to_string();
     let encoded_path = urlencoding::encode(&server_path).into_owned();
     let index_before = git_index_bytes(checkout.path());
+    let refs_before = git_refs(checkout.path());
     let leaked = |body: &serde_json::Value| {
         let text = body.to_string();
         text.contains("p1-server-only") || text.contains("server-secret.txt")
@@ -12153,6 +12168,20 @@ async fn hosted_byo_workspace_routes_never_touch_the_servers_filesystem() {
     }
     if git_index_bytes(checkout.path()) != index_before {
         violations.push("a hosted route rewrote the server checkout's git index".to_string());
+    }
+    // The task's placed session is dispatched and marked `running`, the status
+    // update where the session store records a session's Git inspection. In a
+    // hosted deployment that never runs Git in the tenant-chosen server path.
+    cell.wait_session(&session_id, "running").await;
+    if git_refs(checkout.path()) != refs_before {
+        violations.push(format!(
+            "a hosted session's Git inspection wrote refs into the server checkout: {}",
+            git_refs(checkout.path())
+        ));
+    }
+    if checkout.path().join(".ah").exists() {
+        violations
+            .push("a hosted session's Git inspection wrote under the server path".to_string());
     }
     cell.finish().await;
     assert!(

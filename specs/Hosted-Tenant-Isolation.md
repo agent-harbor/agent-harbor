@@ -738,6 +738,12 @@ workspace path as a server directory. In a hosted deployment these refuse with
 - the editor stash, and a sub-session's named worktree
   (`workspace: { path }`), which ran git there.
 
+The session store does not record a hosted session's Git inspection either
+(`session_git`): at every status change it ran Git in the session's
+workspace path on the server and pinned the captured commits there with
+`git update-ref`, so a hosted session placed over a server checkout wrote
+refs and objects into it.
+
 Semantic search admits only a registered repository root, as
 `POST /api/v1/snapshots` does. Feedback content for a hosted task is kept in
 the server's own per-organization store, never under the task's workspace

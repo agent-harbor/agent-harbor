@@ -1660,6 +1660,12 @@ pub struct DatabaseSessionStore {
     ahr_event_writers: Option<Arc<AhrEventWriterRegistry>>,
     /// Controls whether the REST store mirrors session events into SQLite.
     event_storage_policy: EventStoragePolicy,
+    /// Whether this store records a session's Git inspection by running Git
+    /// in the session's workspace on THIS server ([`crate::session_git`]).
+    /// False in a hosted deployment, where a session's workspace is a
+    /// tenant-chosen path on its organization's executor and the server never
+    /// reads or writes it ([`Self::with_server_workspace_inspection`]).
+    server_workspace_inspection: bool,
 }
 
 impl DatabaseSessionStore {
@@ -1708,6 +1714,7 @@ impl DatabaseSessionStore {
             parent_registry: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             ahr_event_writers: None,
             event_storage_policy: EventStoragePolicy::default(),
+            server_workspace_inspection: true,
         }
     }
 
@@ -1759,6 +1766,7 @@ impl DatabaseSessionStore {
             parent_registry: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             ahr_event_writers: Some(ahr_event_writers),
             event_storage_policy,
+            server_workspace_inspection: true,
         }
     }
 
@@ -1787,6 +1795,25 @@ impl DatabaseSessionStore {
             parent_registry: Arc::clone(&self.parent_registry),
             ahr_event_writers: self.ahr_event_writers.clone(),
             event_storage_policy: self.event_storage_policy,
+            server_workspace_inspection: self.server_workspace_inspection,
+        }
+    }
+
+    /// Allow (`true`) or forbid this store to inspect a session's workspace on
+    /// this server ([`crate::session_git::record_session`]). A hosted
+    /// deployment builds its stores with
+    /// [`crate::hosted_placement::local_execution_allowed`], so it never runs
+    /// Git (or writes refs) at a tenant-chosen path on the server.
+    pub fn with_server_workspace_inspection(mut self, allowed: bool) -> Self {
+        self.server_workspace_inspection = allowed;
+        self
+    }
+
+    /// Record `session`'s Git inspection, unless this store may not inspect a
+    /// workspace on this server.
+    async fn record_session_git(&self, session: &ah_rest_api_contract::Session) {
+        if self.server_workspace_inspection {
+            crate::session_git::record_session(self, session).await;
         }
     }
 
@@ -3066,7 +3093,7 @@ impl SessionStore for DatabaseSessionStore {
                         starting_point_fallback_reason: None,
                     };
                     session_store.insert(&session_record).await?;
-                    crate::session_git::record_session(self, &internal_session.session).await;
+                    self.record_session_git(&internal_session.session).await;
 
                     let task_launch_params = TaskLaunchParamsRecord {
                         id: 0, // Will be set by database
@@ -3150,7 +3177,7 @@ impl SessionStore for DatabaseSessionStore {
         let session_store = self.db_session_store(&tenant).with_team(team.cloned());
         let task_store = self.db_task_store(&tenant);
         session_store.insert(&record).await?;
-        crate::session_git::record_session(self, &session.session).await;
+        self.record_session_git(&session.session).await;
 
         if let Some(mut launch_params) = launch_params {
             launch_params.session_id = session_id;
@@ -3362,7 +3389,7 @@ impl SessionStore for DatabaseSessionStore {
         let tenant = self.tenant_context_for_session_record(session_id, Some(&snapshot)).await?;
         let mut terminal = snapshot.session;
         terminal.status = status.clone();
-        crate::session_git::record_session(self, &terminal).await;
+        self.record_session_git(&terminal).await;
         let ended_at = Utc::now();
         let changed = self
             .db_session_store(&tenant)
@@ -3393,7 +3420,7 @@ impl SessionStore for DatabaseSessionStore {
         if self.deleted_sessions.read().await.contains(session_id) {
             return Ok(());
         }
-        crate::session_git::record_session(self, &session.session).await;
+        self.record_session_git(&session.session).await;
         let mut stamped = session.clone();
         stamped.touch();
         let session = &stamped;

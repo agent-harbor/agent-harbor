@@ -3252,17 +3252,21 @@ impl DefaultServerDependencies {
         });
 
         let session_store = match (real_hosted, ahr_event_writers.as_ref()) {
-            (true, Some(writers)) => Arc::new(DatabaseSessionStore::with_ahr_writers_request(
-                Arc::clone(&db),
-                Arc::clone(writers),
-            )),
-            (true, None) => Arc::new(DatabaseSessionStore::new_request(Arc::clone(&db))),
-            (false, Some(writers)) => Arc::new(DatabaseSessionStore::with_ahr_writers(
-                Arc::clone(&db),
-                Arc::clone(writers),
-            )),
-            (false, None) => Arc::new(DatabaseSessionStore::new(Arc::clone(&db))),
+            (true, Some(writers)) => {
+                DatabaseSessionStore::with_ahr_writers_request(Arc::clone(&db), Arc::clone(writers))
+            }
+            (true, None) => DatabaseSessionStore::new_request(Arc::clone(&db)),
+            (false, Some(writers)) => {
+                DatabaseSessionStore::with_ahr_writers(Arc::clone(&db), Arc::clone(writers))
+            }
+            (false, None) => DatabaseSessionStore::new(Arc::clone(&db)),
         };
+        // A hosted deployment never runs Git in a session's workspace on this
+        // server: the path is the tenant's, on its executor. The background
+        // store below shares this setting.
+        let session_store = Arc::new(session_store.with_server_workspace_inspection(
+            crate::hosted_placement::local_execution_allowed(&config),
+        ));
 
         // Both the maintenance builder and the executor's launch-time Layer-4
         // service can spawn `ah vm starting-point`. Never propagate the
