@@ -1454,10 +1454,19 @@ impl SandboxRunArgs {
             return Err(anyhow::anyhow!("No command specified to run in sandbox"));
         }
 
-        let launch_path = std::env::current_dir()
-            .context("Failed to get current working directory")?
-            .canonicalize()
-            .context("Failed to resolve launch directory")?;
+        // `dunce::canonicalize`, not `Path::canonicalize`: on Windows the
+        // latter answers in the verbatim `\\?\D:\…` spelling, and the session's
+        // path policy (§ 5.2, `PathPolicyBuilder::workspace`) is compiled from
+        // this path while every path a sandboxed program names is an ordinary
+        // `D:\…` one — so nothing classified as the workspace and every write
+        // to it was refused `ERROR_ACCESS_DENIED` (from 2026-10-14, db3ad1c98).
+        // `dunce` resolves identically and drops the prefix whenever the
+        // result is still a valid ordinary Win32 path; elsewhere it is
+        // `std::fs::canonicalize`.
+        let launch_path = dunce::canonicalize(
+            std::env::current_dir().context("Failed to get current working directory")?,
+        )
+        .context("Failed to resolve launch directory")?;
         // A ZFS or Btrfs snapshot covers the repository boundary (worktree
         // plus Git metadata); every other provider, and the binds, the launch
         // directory, which stays the cwd.
