@@ -18,3 +18,16 @@
 
   FS-Snapshots path preservation / Local-Sandboxing-on-Linux §1: the sandboxed command runs where
   it was launched; the branch root is the snapshot boundary, not the working directory.
+
+* Update 2026-10-15 (W6f)
+
+  =fix/sandbox-writes-the-whole-workspace= preserves the launch cwd when it
+  is already inside the branch, and exports a native agent rerun's workspace
+  root separately from its cwd. The namespace boundary and rerun handoff
+  tests pass. The complete CLI regression
+  =w6f_inherited_branch_cli_preserves_launch_cwd= cannot execute inside the
+  current outer sandbox: its nested delegation lacks the required memory
+  controller. Keep this issue open until that test passes with host
+  delegation; do not treat the setup failure as verification of the fix.
+  Evidence: =target/ah-w6f/workspace-tests-final.log= and
+  =target/ah-w6f/startup-tests.log=.
