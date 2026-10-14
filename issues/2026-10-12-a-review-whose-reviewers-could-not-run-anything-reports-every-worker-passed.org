@@ -45,6 +45,13 @@
   is told to use. A coordinator that trusts the report lands a change with a
   known race in it.
 
+  Follow-up supplied by the coordinator: in-place run =f51f6f4c= had four
+  reviewers. The first reviewer returned =fail= and the other three were
+  cancelled. Nevertheless the report said "every worker passed, but the run's
+  own review setup step did not", and =session.finished= said "review setup
+  failed". These observations distinguish a reviewer verdict from an actual
+  setup failure; cancelled peers must survive in the run's report too.
+
 * Expected
 
   =specs/CLI/review.md= § "WHAT A RUN REPORTS ABOUT ITSELF": =ah session report
