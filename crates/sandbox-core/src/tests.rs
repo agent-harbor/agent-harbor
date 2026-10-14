@@ -2076,6 +2076,16 @@ fn test_sandbox_hides_session_ipc_and_seals_endpoint_dirs_in_every_posture() {
     unsafe { std::env::set_var("XDG_RUNTIME_DIR", &runtime) };
     let _task_manager = UnixListener::bind(carried.join("tm.sock")).expect("bind tm.sock");
     let _endpoint = UnixListener::bind(outside.join("ep.sock")).expect("bind ep.sock");
+    // Host review round 3 of 397298971: the task-manager socket's directory
+    // holds every session's scoped endpoint directories; only this launch's
+    // own stays reachable.
+    let own = carried.join("fork-own");
+    let foreign = carried.join("rec-other");
+    for dir in [&own, &foreign] {
+        std::fs::create_dir_all(dir).expect("scoped endpoint dir");
+    }
+    let _own = UnixListener::bind(own.join("fork.sock")).expect("bind fork.sock");
+    let _foreign = UnixListener::bind(foreign.join("recorder.sock")).expect("bind recorder.sock");
 
     for static_mode in [false, true] {
         let out = scratch.path().join(format!("out-{static_mode}.txt"));
@@ -2098,6 +2108,8 @@ except OSError:
             py "$CONNECT" carried_connect {carried}/tm.sock
             py "$BIND" carried_bind {carried}/squat.sock
             py "$CONNECT" outside_connect {outside}/ep.sock
+            py "$CONNECT" own_session_connect {own}/fork.sock
+            py "$CONNECT" other_session_connect {foreign}/recorder.sock
             py "$BIND" outside_bind {outside}/squat.sock
             if ( echo x > {outside}/planted ) 2>/dev/null; then echo outside_write=allowed; else echo outside_write=denied; fi >> {out}
             if rm -f {outside}/ep.sock 2>/dev/null && [ ! -e {outside}/ep.sock ]; then echo outside_unlink=allowed; else echo outside_unlink=denied; fi >> {out}
@@ -2106,6 +2118,8 @@ except OSError:
             runtime = runtime.display(),
             carried = carried.display(),
             outside = outside.display(),
+            own = own.display(),
+            foreign = foreign.display(),
         );
         let scratch_str = scratch.path().to_string_lossy().to_string();
         let config = ProcessConfig {
@@ -2136,6 +2150,7 @@ except OSError:
             ipc_endpoint_dirs: vec![
                 carried.to_string_lossy().to_string(),
                 outside.to_string_lossy().to_string(),
+                own.to_string_lossy().to_string(),
             ],
         };
         let uid = nix::unistd::getuid().as_raw();
@@ -2173,6 +2188,8 @@ except OSError:
             ("outside_bind", "denied"),
             ("outside_write", "denied"),
             ("outside_unlink", "denied"),
+            ("own_session_connect", "ok"),
+            ("other_session_connect", "failed"),
         ];
         for (key, want) in expected {
             assert_eq!(

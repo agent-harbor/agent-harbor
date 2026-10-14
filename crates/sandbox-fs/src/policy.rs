@@ -188,6 +188,20 @@ impl WritePlan {
         self.writable.iter().any(|w| path.starts_with(w))
     }
 
+    /// Whether `subdir`, a subdirectory found in one of the carried
+    /// [`Self::ipc_endpoint_dirs`], is hidden in the sandbox: it is, unless
+    /// it is (or contains) an endpoint directory or preserved endpoint of
+    /// this launch. The shared directory of the task-manager socket holds
+    /// every session's own scoped endpoint directories (`rec-*`, `trace-*`,
+    /// `fork-*`, ...); a sandbox reaches only its own.
+    pub fn hides_endpoint_subdir(&self, subdir: &Path) -> bool {
+        !self
+            .ipc_endpoint_dirs
+            .iter()
+            .chain(&self.preserved_ipc_paths)
+            .any(|kept| kept.starts_with(subdir))
+    }
+
     /// The areas to re-open after sealing, given the overlays that actually
     /// mounted. A planned overlay that failed to mount is dropped: re-opening
     /// its path would make the **host** directory writable instead of an
@@ -661,6 +675,34 @@ mod tests {
             for dir in &plan.ipc_endpoint_dirs {
                 assert!(!plan.writable.contains(dir), "{}", dir.display());
             }
+        }
+    }
+
+    /// W1 host review round 3 of 397298971: other sessions' `fork-*`,
+    /// `rec-*` and `trace-*` endpoint directories were reachable in the
+    /// carried task-manager socket directory. Only this launch's own endpoint
+    /// directories (and what leads to them) stay.
+    #[test]
+    fn only_this_launchs_endpoint_subdirectories_stay() {
+        let inputs = PolicyInputs {
+            ipc_endpoint_dirs: vec![
+                p("/run/user/1000/ah"),
+                p("/run/user/1000/ah/fork-own"),
+                p("/run/user/1000/ah/nested/rec-own"),
+            ],
+            ..static_inputs()
+        };
+        let plan = plan_write_policy(&inputs).unwrap();
+        for own in ["/run/user/1000/ah/fork-own", "/run/user/1000/ah/nested"] {
+            assert!(!plan.hides_endpoint_subdir(Path::new(own)), "{own}");
+        }
+        for foreign in [
+            "/run/user/1000/ah/fork-other",
+            "/run/user/1000/ah/rec-other",
+            "/run/user/1000/ah/trace-other",
+            "/run/user/1000/ah/fork-own-not",
+        ] {
+            assert!(plan.hides_endpoint_subdir(Path::new(foreign)), "{foreign}");
         }
     }
 

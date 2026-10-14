@@ -1,0 +1,40 @@
+#+TITLE: A session started after a sandbox shows its endpoint directories inside that sandbox
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-14
+  :observed_in: agent-harbor fix/recorder-daemon-channel (W1 host review round 3 of 397298971, warning 3), read from the source
+  :area: crates/sandbox-core/src/process/fs_policy.rs (hide_planned_paths), crates/sandbox-fs/src/policy.rs (WritePlan::hides_endpoint_subdir)
+  :END:
+
+* Observed
+
+  An ~ah agent start~ sandbox carries the task-manager socket's directory
+  (~$XDG_RUNTIME_DIR/ah~), which holds every session's scoped endpoint
+  directories (~rec-*~, ~trace-*~, ~fork-*~, ~notify-*~, ~sup-*~). Since the
+  round-3 fix the sandbox hides every subdirectory that is not one of its own
+  endpoint directories — but only those present when the sandbox is set up.
+  The carried directory is a bind of the host's, so a session started later
+  creates its ~rec-*~ / ~trace-*~ / ~fork-*~ directory in plain view of every
+  sandbox already running, whose agent can then connect to that session's
+  recorder IPC, command-trace and fork sockets.
+
+* Expected
+
+  specs/Sandboxing/Local-Sandboxing-on-Linux.md §5.4.1: "Inside a carried
+  endpoint directory only this launch's own endpoint directories stay" — for
+  the sandbox's whole life, not only at launch.
+
+* Suggested direction
+
+  Do not carry the shared directory itself: give the sandbox a private,
+  sealed directory at its path that holds only binds of the
+  ~task-manager.sock~ socket file and of this session's scoped directories.
+  The open question is the task manager restarting: a bind of the socket
+  file keeps the old inode, so a re-created ~task-manager.sock~ would be
+  unreachable until the next launch. Alternatively, move every session's
+  scoped directories out of the task-manager socket's directory (per-session
+  base), so carrying that directory never shows another session's.
+  Related: issues/2026-10-14-any-agent-can-write-events-into-another-session.org
+  (the shared task-manager socket itself accepts events for any session).

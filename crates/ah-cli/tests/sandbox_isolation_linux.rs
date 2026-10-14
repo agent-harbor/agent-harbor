@@ -116,6 +116,8 @@ impl Harness {
             .env_remove("AH_CMDTRACE_SOCKET")
             .env_remove("AH_CMDTRACE_SESSION_SOCKET")
             .env_remove("AH_CMDTRACE_PARENT_SOCKET")
+            .env_remove("AH_RECORDER_IPC_SOCKET")
+            .env_remove("AH_NOTIFICATION_SOCKET")
             .arg("sandbox");
         if mode != DEFAULT_POSTURE {
             cmd.args(["--mode", mode, "--no-escape"]);

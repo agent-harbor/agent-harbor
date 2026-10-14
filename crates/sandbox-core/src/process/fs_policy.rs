@@ -411,6 +411,24 @@ impl ProcessManager {
             // mount across instead of re-exposing what it hid.
             carry.push(dir.clone());
         }
+        // Inside a carried endpoint directory, only this launch's own
+        // endpoint directories stay: the task-manager socket's directory
+        // holds every session's scoped ones.
+        for dir in &plan.ipc_endpoint_dirs {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let subdir = entry.path();
+                if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    && plan.hides_endpoint_subdir(&subdir)
+                {
+                    mount_api::mount_tmpfs(&subdir, "size=4k,mode=0755")
+                        .map_err(|e| fs_err("hide another session's endpoint directory", e))?;
+                    debug!(dir = %subdir.display(), "foreign endpoint directory hidden");
+                }
+            }
+        }
         Ok(())
     }
 

@@ -4567,6 +4567,10 @@ pub(crate) const AH_ENDPOINT_ENV_VARS: &[&str] = &[
     "AH_CMDTRACE_SOCKET",
     "AH_CMDTRACE_SESSION_SOCKET",
     "AH_CMDTRACE_PARENT_SOCKET",
+    // The session's own scoped endpoints next to the task-manager socket:
+    // only the endpoint directories named here stay visible in its directory.
+    "AH_RECORDER_IPC_SOCKET",
+    "AH_NOTIFICATION_SOCKET",
 ];
 
 /// The directories of the endpoints [`AH_ENDPOINT_ENV_VARS`] name in this
