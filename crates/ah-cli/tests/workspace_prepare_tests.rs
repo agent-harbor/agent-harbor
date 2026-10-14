@@ -13,7 +13,7 @@
 //! - JSON output format
 //! - Error handling for non-git directories and invalid branch names
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use tempfile::TempDir;
@@ -876,8 +876,26 @@ fn test_workspace_prepare_unavailable_provider_does_not_hang() {
 fn a_git_provider_branch_does_not_need_a_repository_boundary() {
     let temp_repo = create_temp_git_repo();
     let repo_path = temp_repo.path().canonicalize().unwrap();
-    let git_dir_home =
-        tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("Git directory elsewhere");
+    // The temporary directory and the Cargo target directory can share a home
+    // directory (`~/.aht-*`, `~/.cache/ah/cargo-target`); place the Git
+    // directory under a top-level directory the repository is not in.
+    let first = |path: &Path| path.components().nth(1).map(|c| c.as_os_str().to_owned());
+    let git_dir_home = [
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
+        PathBuf::from("/var/tmp"),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/dev/shm"),
+    ]
+    .into_iter()
+    .filter_map(|parent| parent.canonicalize().ok())
+    .filter(|parent| first(parent) != first(&repo_path))
+    .find_map(|parent| tempfile::tempdir_in(parent).ok())
+    .unwrap_or_else(|| {
+        panic!(
+            "no writable directory outside the tree of {}",
+            repo_path.display()
+        )
+    });
     let git_dir = git_dir_home.path().canonicalize().unwrap().join("repo.git");
     assert_eq!(
         repo_path
