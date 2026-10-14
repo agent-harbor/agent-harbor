@@ -942,6 +942,12 @@ mod settlement {
     async fn launcher_exports_the_settlers_path_and_records_parentage() {
         let session = Session::launched("unified-launch-settle", "claude", None).await;
         let root = session.home.join("custom-recordings");
+        // The exported paths are canonical; a configured root may be an alias,
+        // as temporary directories are on some platforms. Both must name the
+        // same report, regardless of their pathname spelling.
+        let storage = session.home.join("recordings-storage");
+        std::fs::create_dir_all(&storage).unwrap();
+        std::os::unix::fs::symlink(&storage, &root).unwrap();
         let _environment = Environment::set(&[
             ("AH_RECORDINGS_DIR", Some(root.as_os_str())),
             (
@@ -969,7 +975,10 @@ mod settlement {
             PathBuf::from(&env[ah_core::session_report_file::SESSION_ARTIFACTS_DIR_ENV]);
         assert_eq!(
             report,
-            ah_core::session_report_file::session_report_file(&session.id).unwrap()
+            ah_core::session_report_file::session_report_file(&session.id)
+                .unwrap()
+                .canonicalize()
+                .unwrap()
         );
         assert_eq!(report.parent(), Some(artifacts.as_path()));
         assert_eq!(std::fs::read_to_string(&report).unwrap(), "");
