@@ -2346,19 +2346,17 @@ function TaskDetailsPageInner() {
                     {/* Remounted when the session ends while it is shown: the
                         live socket is replaced by the recording playback. */}
                     <Show when={terminalRecordingUrl() ? 'recording' : 'live'} keyed>
-                      {() => (
-                        <TerminalPanel
-                          sessionId={focusedSessionId()!}
-                          wsUrl={terminalWsUrl()}
-                          recordingUrl={terminalRecordingUrl()}
-                          readOnly={terminalReadOnly()}
-                          initialCols={terminalGrid().cols}
-                          initialRows={terminalGrid().rows}
-                          onGrid={grid => setTerminalGrid(grid)}
-                          spans={terminalLinkSpans()}
-                          onOpenFileLink={handleOpenFileLink}
-                        />
-                      )}
+                      <TerminalPanel
+                        sessionId={focusedSessionId()!}
+                        wsUrl={terminalWsUrl()}
+                        recordingUrl={terminalRecordingUrl()}
+                        readOnly={terminalReadOnly()}
+                        initialCols={terminalGrid().cols}
+                        initialRows={terminalGrid().rows}
+                        onGrid={grid => setTerminalGrid(grid)}
+                        spans={terminalLinkSpans()}
+                        onOpenFileLink={handleOpenFileLink}
+                      />
                     </Show>
                   </div>
                 </Show>
