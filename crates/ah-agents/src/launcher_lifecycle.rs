@@ -21,12 +21,15 @@
 //! process with the agent re-arms the signal on the exec'ing thread, right
 //! before `execve` ([`die_with_launcher_across_exec`]).
 
+// Only Unix adopts a launcher; elsewhere there is nothing to record.
+#[cfg(unix)]
 use std::sync::atomic::{AtomicI32, Ordering};
 
 /// The launcher's PID, handed to its re-run inside a branch view.
 pub const DIE_WITH_LAUNCHER_ENV: &str = "AH_INTERNAL_DIE_WITH_LAUNCHER";
 
 /// The launcher this process must die with, once adopted. `0`: none.
+#[cfg(unix)]
 static LAUNCHER: AtomicI32 = AtomicI32::new(0);
 
 /// Adopt (and remove) [`DIE_WITH_LAUNCHER_ENV`]. Honoured only when the named
