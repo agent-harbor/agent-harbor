@@ -39,7 +39,7 @@ use crate::dialect::portable;
 
 /// The columns every read selects, in the order [`row_to_workspace`] expects.
 const SELECT_COLUMNS: &str = "branch_id, name, exec_path, source_path, provider, working_copy, \
-     cleanup_token, task_branch, created_at, last_entered_at, deleted_at";
+     cleanup_token, task_branch, created_at, last_entered_at, deleted_at, workspace_root";
 
 /// One recorded branch working copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,14 +49,14 @@ pub struct BranchWorkspace {
     pub branch_id: String,
     /// The `--name` the branch was created with, if any.
     pub name: Option<String>,
-    /// Absolute path of the branch's working copy — where a command entering the
-    /// branch runs, exported as `AH_BRANCH_PATH`.
+    /// Absolute launch cwd in the provider's working copy. The branch view maps
+    /// this cwd independently of the workspace root exported as `AH_BRANCH_PATH`.
     pub exec_path: String,
-    /// Absolute path of the source repository the branch was made from. For a
-    /// CoW-overlay branch this differs from `exec_path`, and it is what the
-    /// branch view is bound over so the command sees the branch at the path the
-    /// repository normally occupies.
+    /// Absolute source launch cwd. For a CoW-overlay branch this differs from
+    /// `exec_path`; the view preserves its location below `workspace_root`.
     pub source_path: String,
+    /// Absolute source workspace boundary resolved at creation; absent on legacy branches.
+    pub workspace_root: Option<String>,
     /// The snapshot provider that created the working copy (`git`, `zfs`,
     /// `btrfs`, `agentharborfs`, `none`).
     pub provider: String,
@@ -104,6 +104,8 @@ pub struct NewBranchWorkspace<'a> {
     pub exec_path: &'a str,
     /// Absolute source repository path.
     pub source_path: &'a str,
+    /// Workspace boundary resolved at creation.
+    pub workspace_root: Option<&'a str>,
     /// Snapshot provider.
     pub provider: &'a str,
     /// Working-copy isolation mode.
@@ -126,6 +128,7 @@ fn row_to_workspace(row: &sqlx::any::AnyRow) -> Result<BranchWorkspace> {
         name: row.try_get("name")?,
         exec_path: row.try_get("exec_path")?,
         source_path: row.try_get("source_path")?,
+        workspace_root: row.try_get("workspace_root")?,
         provider: row.try_get("provider")?,
         working_copy: row.try_get("working_copy")?,
         cleanup_token: row.try_get("cleanup_token")?,
@@ -173,8 +176,8 @@ impl<'a> BranchWorkspaceStore<'a> {
             self.pool,
             "INSERT INTO branch_workspaces \
                 (branch_id, name, exec_path, source_path, provider, working_copy, \
-                 cleanup_token, task_branch, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 cleanup_token, task_branch, created_at, workspace_root) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .await?;
         let result = sqlx::query(&sql)
@@ -187,6 +190,7 @@ impl<'a> BranchWorkspaceStore<'a> {
             .bind(new.cleanup_token)
             .bind(new.task_branch)
             .bind(&now)
+            .bind(new.workspace_root)
             .execute(self.pool)
             .await;
         if let Err(error) = result {
@@ -207,6 +211,7 @@ impl<'a> BranchWorkspaceStore<'a> {
             name: new.name.map(str::to_string),
             exec_path: new.exec_path.to_string(),
             source_path: new.source_path.to_string(),
+            workspace_root: new.workspace_root.map(str::to_string),
             provider: new.provider.to_string(),
             working_copy: new.working_copy.to_string(),
             cleanup_token: new.cleanup_token.map(str::to_string),
@@ -321,6 +326,7 @@ mod tests {
             name,
             exec_path: "/tmp/ah-zfs-clones/clone/repo",
             source_path: "/srv/repo",
+            workspace_root: None,
             provider: "zfs",
             working_copy: "cow-overlay",
             cleanup_token: Some("zfs:ah_1_2"),

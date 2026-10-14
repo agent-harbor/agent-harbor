@@ -38,7 +38,7 @@ use crate::agent::workspace::{
 };
 use crate::branch_context::{
     BranchContext, BranchView, SpawnFailure, apply_branch_env, default_interactive_shell,
-    plan_workspace_branch_view, run_in_branch,
+    run_in_branch,
 };
 use crate::config::{Config, ConfigResult};
 use crate::rest_cli::{
@@ -953,6 +953,9 @@ impl RestBranchCreateArgs {
             None => std::env::current_dir().context("Failed to get current directory")?,
         };
 
+        let source_dir = dunce::canonicalize(&source_dir)
+            .with_context(|| format!("resolve branch source {}", source_dir.display()))?;
+
         // Resolve the two lifecycle hooks with trust-tiering. Flag/env overrides
         // are explicit at invocation and therefore trusted; config-file hooks are
         // gated on their introducing scope.
@@ -1019,6 +1022,11 @@ impl RestBranchCreateArgs {
             run_branch_hook("pre-create", &resolved.hook, &source_dir, &ctx, &hook_shell)
                 .context("branch pre-create hook failed; nothing allocated")?;
         }
+
+        // Freeze the boundary after pre-create can establish workspace markers,
+        // and before allocation or post-create can change the source again.
+        let workspace_root = ah_core::repository_isolation::workspace_root(&source_dir)
+            .with_context(|| format!("resolve workspace root for {}", source_dir.display()))?;
 
         // --- allocation ---
         let (mut output, owns_zfs_workspace) = if uses_agentharborfs {
@@ -1106,9 +1114,14 @@ impl RestBranchCreateArgs {
         // those would fill the catalog with rows for directories that are about
         // to disappear.
         if !session_owned {
-            if let Err(error) =
-                record_branch_workspace(&branch_id, self.name.as_deref(), &source_dir, &output)
-                    .await
+            if let Err(error) = record_branch_workspace(
+                &branch_id,
+                self.name.as_deref(),
+                &source_dir,
+                &workspace_root,
+                &output,
+            )
+            .await
             {
                 // Same shape as a failed post-create: the branch exists, the
                 // user cannot address it, so discharge the obligation instead of
@@ -1127,8 +1140,12 @@ impl RestBranchCreateArgs {
         if !self.exec.is_empty() {
             let argv: Vec<std::ffi::OsString> =
                 self.exec.iter().map(std::ffi::OsString::from).collect();
-            let view =
-                plan_workspace_branch_view(&output.exec_path, &source_dir, &output.provider)?;
+            let view = crate::branch_context::plan_recorded_workspace_branch_view(
+                &output.exec_path,
+                &source_dir,
+                &output.provider,
+                Some(&workspace_root),
+            )?;
             let ctx = BranchContext {
                 branch_id: &branch_id,
                 branch_path: Some(view.visible_path()),
@@ -1980,10 +1997,11 @@ struct EnterableBranch {
 impl EnterableBranch {
     /// How to present this branch's working copy to the command.
     fn view(&self) -> Result<BranchView> {
-        plan_workspace_branch_view(
+        crate::branch_context::plan_recorded_workspace_branch_view(
             Path::new(&self.workspace.exec_path),
             Path::new(&self.workspace.source_path),
             &self.workspace.provider,
+            self.workspace.workspace_root.as_deref().map(Path::new),
         )
     }
 }
@@ -2210,9 +2228,11 @@ async fn record_branch_workspace(
     branch_id: &str,
     name: Option<&str>,
     source_dir: &Path,
+    workspace_root: &Path,
     output: &WorkspacePrepareOutput,
 ) -> Result<()> {
     let source_path = absolute_utf8_path(source_dir, "--cwd")?;
+    let workspace_root = absolute_utf8_path(workspace_root, "workspace root")?;
     let exec_path = absolute_utf8_path(&output.exec_path, "the prepared workspace path")?;
     let db = crate::agent::branch::open_branch_intent_db().await?;
     let catalog = BranchWorkspaceStore::new(db.pool());
@@ -2222,6 +2242,7 @@ async fn record_branch_workspace(
             name,
             exec_path: &exec_path,
             source_path: &source_path,
+            workspace_root: Some(&workspace_root),
             provider: &output.provider,
             working_copy: &output.working_copy,
             cleanup_token: output.cleanup_token.as_deref().filter(|token| !token.is_empty()),
@@ -3831,7 +3852,9 @@ mod tests {
                 view.working_directory(&clone.join("x/sub")).unwrap(),
                 visible_cwd
             );
-            assert!(view.working_directory(fixture.path()).is_err());
+            let error = view.working_directory(fixture.path()).unwrap_err().to_string();
+            assert!(error.contains(&fixture.path().display().to_string()));
+            assert!(error.contains(&view.provider_path().display().to_string()));
             assert_eq!(
                 view.working_directory(view.provider_path()).unwrap().as_os_str(),
                 view.visible_path().as_os_str(),
@@ -3856,12 +3879,110 @@ mod tests {
         }
     }
 
+    /// Real filesystem and SQL catalog; only provider allocation is omitted.
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn w6h_recorded_root_survives_source_changes() {
+        let artifacts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-w6f");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        let fixture = tempfile::tempdir_in(&artifacts).unwrap();
+        let source = fixture.path().join("ws");
+        let clone = fixture.path().join("clone");
+        std::fs::create_dir_all(source.join("x/sub")).unwrap();
+        std::fs::create_dir_all(clone.join("x/sub")).unwrap();
+        std::fs::write(source.join(".repro-workspace.toml"), "").unwrap();
+        let source = source.canonicalize().unwrap();
+        let clone = clone.canonicalize().unwrap();
+        let source_cwd = source.join("x/sub");
+        let exec_cwd = clone.join("x/sub");
+        let root = ah_core::repository_isolation::workspace_root(&source_cwd).unwrap();
+        let db = ah_local_db::Database::open_in_memory().await.unwrap();
+        let catalog = BranchWorkspaceStore::new(db.pool());
+        catalog
+            .record(&NewBranchWorkspace {
+                branch_id: "w6h",
+                name: None,
+                exec_path: exec_cwd.to_str().unwrap(),
+                source_path: source_cwd.to_str().unwrap(),
+                workspace_root: root.to_str(),
+                provider: "zfs",
+                working_copy: "cow-overlay",
+                cleanup_token: None,
+                task_branch: None,
+            })
+            .await
+            .unwrap();
+        let log = artifacts.join(format!("w6h-recorded-{}.log", uuid::Uuid::new_v4()));
+        std::fs::write(&log, "saved branch root\n").unwrap();
+        for change in ["nearer marker", "removed cwd", "removed workspace"] {
+            match change {
+                "nearer marker" => {
+                    std::fs::write(source.join("x/.repro-workspace.toml"), "").unwrap()
+                }
+                "removed cwd" => std::fs::remove_dir_all(&source_cwd).unwrap(),
+                _ => std::fs::remove_dir_all(&source).unwrap(),
+            }
+            let row = catalog.get("w6h").await.unwrap().unwrap();
+            assert_eq!(row.workspace_root.as_deref(), source.to_str());
+            let view = EnterableBranch {
+                workspace: row,
+                has_ledger_row: false,
+            }
+            .view()
+            .unwrap();
+            append_test_log(&log, format!("{change}: {view:?}"));
+            assert_eq!(view.provider_path(), clone, "{}", log.display());
+            assert_eq!(
+                view.visible_path(),
+                if source.is_dir() { &source } else { &clone },
+                "{}",
+                log.display()
+            );
+            assert_eq!(
+                view.working_directory(&exec_cwd).unwrap(),
+                if source.is_dir() {
+                    source_cwd.clone()
+                } else {
+                    exec_cwd.clone()
+                },
+                "{}",
+                log.display()
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn w6h_legacy_branch_with_missing_source_uses_clone() {
+        let artifacts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-w6f");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        let fixture = tempfile::tempdir_in(&artifacts).unwrap();
+        let source = fixture.path().join("removed");
+        let clone = fixture.path().join("clone");
+        std::fs::create_dir_all(&clone).unwrap();
+        let clone = clone.canonicalize().unwrap();
+        let mut row = workspace("legacy", None);
+        row.source_path = source.to_str().unwrap().into();
+        row.exec_path = clone.to_str().unwrap().into();
+        let branch = EnterableBranch {
+            workspace: row,
+            has_ledger_row: false,
+        };
+        let result = branch.view();
+        let log = artifacts.join(format!("w6h-legacy-{}.log", uuid::Uuid::new_v4()));
+        std::fs::write(&log, format!("{result:?}")).unwrap();
+        let view = result.expect(&format!("{}", log.display()));
+        assert_eq!(view.provider_path(), clone);
+        assert_eq!(view.working_directory(&clone).unwrap(), clone);
+    }
+
     fn workspace(branch_id: &str, name: Option<&str>) -> BranchWorkspace {
         BranchWorkspace {
             branch_id: branch_id.to_string(),
             name: name.map(str::to_string),
             exec_path: "/tmp/ah-zfs-clones/clone/repo".to_string(),
             source_path: "/srv/repo".to_string(),
+            workspace_root: None,
             provider: "zfs".to_string(),
             working_copy: "cow-overlay".to_string(),
             cleanup_token: Some("zfs:ah_1_2".to_string()),
@@ -4144,6 +4265,7 @@ mod tests {
                     name,
                     exec_path: &exec_path,
                     source_path: "/srv/repo",
+                    workspace_root: None,
                     provider: "git",
                     working_copy: "worktree",
                     cleanup_token: None,

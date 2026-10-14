@@ -304,6 +304,14 @@ root: the directory the branch was created from. In place (including
 workspace marker or manifest, as repro detects it; only outside a workspace
 is the Git toplevel the fallback (or the launch directory outside Git).
 
+`ah branch create` resolves and records the workspace root once. Every later
+entry, including `exec`, `enter`, `create --exec`, `agent start --branch`, and
+nested sandboxes, uses that recorded boundary. Adding or removing a marker in
+the live source cannot change it, and deleting the source cannot prevent entry
+into the surviving clone. Legacy records without a root derive it when possible;
+if the source no longer resolves, they warn with the source path and run at the
+recorded working-copy path inside the clone. Path-resolution errors name the path.
+
 Git metadata must come from the same snapshot as its worktree. Git pointer files,
 `commondir`, object stores, and alternates outside the workspace must never
 expand the writable boundary: refuse them or leave them unbound. Metadata

@@ -861,8 +861,7 @@ fn whole_workspace_is_writable(mode: WorkspaceMode) {
             .tempdir_in(fixture_dir())
             .unwrap();
         let identity = ah_cli::branch_context::directory_identity(&ws).unwrap();
-        let daemon_socket = std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
-            .unwrap_or_else(|_| "/run/agentharborfsd/ah-fs-snapshots-daemon".into());
+        let daemon_socket = daemon_socket();
         let mut env = vec![
             ("AH_HOME", ah_home.path().to_str().unwrap()),
             ("HOME", home.to_str().unwrap()),
@@ -969,22 +968,7 @@ fn member_created_branch_static_workspace_commits(create_exec: bool) {
     let home = fixture.path().join("ah-home");
     fs::create_dir_all(&home).unwrap();
     let ah = Path::new(env!("CARGO_BIN_EXE_ah"));
-    let command = || {
-        let mut cmd = Command::new(ah);
-        for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("AH_BRANCH_") {
-                cmd.env_remove(key);
-            }
-        }
-        cmd.env("AH_HOME", &home)
-            .env("AH_CACHE_HOME", home.join("cache"))
-            .env_remove("AH_SNAPSHOT_PROVIDER")
-            .env_remove("AH_SNAPSHOT_CLEANUP_TOKEN")
-            .env_remove("AH_REMOTE_SERVER")
-            .env_remove("AH_REST_BASE_URL")
-            .env_remove("AH_API_BASE_URL");
-        cmd
-    };
+    let command = || branch_command(&home);
     let mut script = format!(
         "test \"$AH_BRANCH_PATH\" = '{}'; test \"$PWD\" = '{}'; ",
         ws.display(),
@@ -1050,4 +1034,114 @@ fn member_created_branch_static_workspace_commits(create_exec: bool) {
         );
         assert_eq!(git(repo, &["log", "-1", "--format=%s"], &mut log), "host");
     }
+}
+
+fn branch_command(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ah"));
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("AH_BRANCH_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon_socket())
+        .env("AH_HOME", home)
+        .env("AH_CACHE_HOME", home.join("cache"))
+        .env_remove("AH_SNAPSHOT_PROVIDER")
+        .env_remove("AH_SNAPSHOT_CLEANUP_TOKEN")
+        .env_remove("AH_REMOTE_SERVER")
+        .env_remove("AH_REST_BASE_URL")
+        .env_remove("AH_API_BASE_URL");
+    cmd
+}
+
+#[test]
+fn w6h_branch_command_has_daemon_socket() {
+    let command = branch_command(Path::new("unused-test-home"));
+    let expected = std::env::var_os("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
+        .unwrap_or_else(|| "/run/agentharborfsd/ah-fs-snapshots-daemon".into());
+    let (mut log, path) = test_log("w6h-socket");
+    writeln!(log, "{command:?}").unwrap();
+    assert_eq!(
+        command
+            .get_envs()
+            .find(|(key, _)| *key == "AH_FS_SNAPSHOTS_DAEMON_SOCKET")
+            .and_then(|(_, value)| value),
+        Some(expected.as_os_str()),
+        "{}",
+        path.display()
+    );
+}
+
+/// Real persistent ZFS branch, entered in fresh CLI processes after the live
+/// source changes. No provider, catalog, or namespace is mocked.
+#[test]
+fn w6h_saved_branch_survives_source_changes() {
+    let (mut log, path) = test_log("w6h-saved-branch");
+    let fixture = tempfile::Builder::new()
+        .prefix("w6h-")
+        .tempdir_in(path.parent().unwrap())
+        .unwrap();
+    let ws = fixture.path().join("ws");
+    init_repository(&ws, &mut log);
+    fs::write(ws.join(".repro-workspace.toml"), "").unwrap();
+    let ws = ws.canonicalize().unwrap();
+    let cwd = ws.join("x/sub");
+    fs::create_dir_all(&cwd).unwrap();
+    let home = fixture.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let name = format!("w6h-{}", uuid::Uuid::new_v4());
+    let created = branch_command(&home)
+        .current_dir(&cwd)
+        .args([
+            "branch",
+            "create",
+            "--fs-snapshots",
+            "zfs",
+            "--working-copy",
+            "cow-overlay",
+            "--name",
+            &name,
+        ])
+        .output()
+        .unwrap();
+    writeln!(log, "create: {created:?}").unwrap();
+    assert!(created.status.success(), "{}", path.display());
+    fs::write(ws.join("x/.repro-workspace.toml"), "").unwrap();
+    let script = format!(
+        "test \"$AH_BRANCH_PATH\" = '{}'; test \"$PWD\" = '{}'; printf recovered",
+        ws.display(),
+        cwd.display()
+    );
+    let marker = branch_command(&home)
+        .args(["branch", "exec", &name, "--", "sh", "-ec", &script])
+        .output()
+        .unwrap();
+    writeln!(log, "marker added: {marker:?}").unwrap();
+    fs::remove_dir_all(&cwd).unwrap();
+    let mut results = vec![marker];
+    for verb in ["exec", "enter"] {
+        let output = branch_command(&home)
+            .args(["branch", verb, &name, "--", "sh", "-ec", &script])
+            .output()
+            .unwrap();
+        writeln!(log, "removed source {verb}: {output:?}").unwrap();
+        results.push(output);
+    }
+    let deleted = branch_command(&home).args(["branch", "delete", &name]).output().unwrap();
+    writeln!(log, "delete: {deleted:?}").unwrap();
+    for output in results {
+        assert!(output.status.success(), "{}", path.display());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "recovered",
+            "{}",
+            path.display()
+        );
+    }
+    assert!(deleted.status.success(), "{}", path.display());
+}
+
+fn daemon_socket() -> String {
+    std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
+        .unwrap_or_else(|_| "/run/agentharborfsd/ah-fs-snapshots-daemon".into())
 }

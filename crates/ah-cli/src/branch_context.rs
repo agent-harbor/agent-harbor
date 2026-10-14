@@ -362,9 +362,13 @@ impl BranchView {
     /// Map the recorded provider cwd into this root view without narrowing the
     /// branch identity inherited by nested sandboxes.
     pub fn working_directory(&self, exec_cwd: &Path) -> Result<PathBuf> {
-        let relative = exec_cwd
-            .strip_prefix(self.provider_path())
-            .context("branch launch cwd is outside its workspace view")?;
+        let relative = exec_cwd.strip_prefix(self.provider_path()).with_context(|| {
+            format!(
+                "branch launch cwd {} is outside workspace view {}",
+                exec_cwd.display(),
+                self.provider_path().display()
+            )
+        })?;
         if relative.as_os_str().is_empty() {
             Ok(self.visible_path().to_path_buf())
         } else {
@@ -418,21 +422,62 @@ pub fn plan_workspace_branch_view(
     source_cwd: &Path,
     provider: &str,
 ) -> Result<BranchView> {
+    plan_recorded_workspace_branch_view(exec_cwd, source_cwd, provider, None)
+}
+
+/// Plan a saved branch without consulting live workspace markers. Legacy rows
+/// can still be recovered at the provider path if their source has disappeared.
+pub fn plan_recorded_workspace_branch_view(
+    exec_cwd: &Path,
+    source_cwd: &Path,
+    provider: &str,
+    recorded_root: Option<&Path>,
+) -> Result<BranchView> {
     // WorkspacePrepare expands only native Linux snapshots to the workspace.
     // Other providers still return a view prepared at the launch directory.
     if !cfg!(target_os = "linux") || !matches!(provider, "zfs" | "btrfs") {
         return Ok(plan_branch_view(exec_cwd, source_cwd, provider));
     }
-    let source_cwd = source_cwd.canonicalize().context("resolve launch cwd")?;
-    let source_root = ah_core::repository_isolation::workspace_root(&source_cwd)?;
-    let relative = source_cwd.strip_prefix(&source_root)?;
-    let exec_root = exec_cwd
-        .ancestors()
-        .nth(relative.components().count())
-        .context("snapshot does not contain the launch cwd below its workspace root")?;
+    let (source_cwd, source_root) = match recorded_root {
+        Some(root) => (source_cwd.to_path_buf(), root.to_path_buf()),
+        None => match source_cwd.canonicalize() {
+            Ok(cwd) => {
+                let root = ah_core::repository_isolation::workspace_root(&cwd)
+                    .with_context(|| format!("resolve workspace root for {}", cwd.display()))?;
+                (cwd, root)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "Cannot resolve legacy branch source {}: {}; using clone {}",
+                    source_cwd.display(),
+                    error,
+                    exec_cwd.display()
+                );
+                return Ok(BranchView::AtProviderPath(exec_cwd.to_path_buf()));
+            }
+        },
+    };
+    let relative = source_cwd.strip_prefix(&source_root).with_context(|| {
+        format!(
+            "branch source {} is outside recorded workspace {}",
+            source_cwd.display(),
+            source_root.display()
+        )
+    })?;
+    let exec_root = exec_cwd.ancestors().nth(relative.components().count()).with_context(|| {
+        format!(
+            "snapshot {} does not contain launch cwd {} below workspace {}",
+            exec_cwd.display(),
+            source_cwd.display(),
+            source_root.display()
+        )
+    })?;
     anyhow::ensure!(
         exec_root.join(relative) == exec_cwd,
-        "snapshot launch cwd does not match the workspace layout"
+        "snapshot launch cwd {} does not match source {} below workspace {}",
+        exec_cwd.display(),
+        source_cwd.display(),
+        source_root.display()
     );
     Ok(plan_branch_view(exec_root, &source_root, provider))
 }

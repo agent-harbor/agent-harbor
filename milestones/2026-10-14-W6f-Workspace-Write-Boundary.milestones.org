@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Complete W6g member-created CLI verification on the coordinator host, then adversarial review.
+  :next_steps: Complete W6h saved-branch CLI verification on the coordinator host, then adversarial review.
   :last_updated: 2026-10-15
   :current_milestone: M0
   :END:
@@ -59,9 +59,26 @@
     - test_name: w6g_member_created_branch_static_workspace_commits
       description: Create from a member subdirectory, then branch exec into a static sandbox and commit in manifest, sibling, member and nested repositories without modifying the source.
       file: crates/ah-cli/tests/sandbox_repository_boundary.rs
-      status: pending
+      status: passing
     - test_name: w6g_member_create_exec_static_workspace_commits
       description: Exercise the same commits and cwd assertions through branch create --exec.
+      file: crates/ah-cli/tests/sandbox_repository_boundary.rs
+      status: passing
+
+    - test_name: w6h_recorded_root_survives_source_changes
+      description: Persist the root through SQL, add a nearer marker, remove the source cwd and workspace, and retain the clone root and cwd.
+      file: crates/ah-cli/src/rest_branch_cmd.rs
+      status: passing
+    - test_name: w6h_legacy_branch_with_missing_source_uses_clone
+      description: A legacy locator without a root recovers at the clone when its source is missing.
+      file: crates/ah-cli/src/rest_branch_cmd.rs
+      status: passing
+    - test_name: w6h_branch_command_has_daemon_socket
+      description: The shared CLI command explicitly uses the configured or system snapshot-daemon socket.
+      file: crates/ah-cli/tests/sandbox_repository_boundary.rs
+      status: passing
+    - test_name: w6h_saved_branch_survives_source_changes
+      description: Create a real ZFS branch, add a source marker, remove the source cwd, then exec and enter the surviving clone.
       file: crates/ah-cli/tests/sandbox_repository_boundary.rs
       status: pending
 
@@ -101,6 +118,28 @@
     The shared planner and launcher now separate root identity from cwd;
     =agent/start.rs= has one consumer-line change to retain that cwd on attach.
 
+    W6h follow-up:
+    The coordinator reports fb3fcfa22 passing the W6g host runs and CLI
+    mutation. W6h records the workspace root at creation, independently of
+    the launch cwd, so later marker changes and source deletion cannot change
+    a saved branch's boundary. Legacy records derive it when possible and
+    warn with the source path before falling back to the clone when not.
+    The nullable catalog field has matching SQLite and PostgreSQL migrations.
+    The shared CLI test command now sets the same daemon socket default as W6f.
+
+    Root mutation evidence: restoring live-source lookup fails both new library
+    regressions (0 passed, 2 failed): missing source returns ENOENT; a nearer
+    marker narrows the root to =clone/x=. See
+    =target/ah-w6f/w6h-root-mutation-retry.log= and the adjacent mutation patch.
+
+    Restored verification: 26 branch-command, 16 branch-context, 4 catalog,
+    4 migration-policy tests (including PostgreSQL), and the socket regression
+    pass. Removing the command's socket setting fails the socket test (0 passed,
+    1 failed); the fix is restored. Logs and reproducible patches are under
+    =target/ah-w6f/w6h-*=. The host CLI regression compiles with the socket test;
+    its ZFS runtime verdict remains assigned to the coordinator. Both new CLI
+    tests are integration tests outside the current PR CI library selection.
+
 *** Key Source Files
     - crates/ah-core/src/repository_isolation.rs
     - crates/ah-cli/src/sandbox.rs
@@ -110,4 +149,7 @@
     - crates/ah-cli/tests/sandbox_repository_boundary.rs
 
 *** Outstanding Tasks
-    - [ ] Run W6g member-created branch CLI regressions on the coordinator host.
+    - [X] Run W6g member-created branch CLI regressions on the coordinator host.
+    - [ ] Run =w6h_saved_branch_survives_source_changes= on the coordinator host.
+      This is an integration test in =crates/ah-cli/tests/sandbox_repository_boundary.rs=,
+      outside the current =cargo nextest --lib= PR CI selection.
