@@ -1359,9 +1359,13 @@ impl SandboxRunArgs {
                     view.provider_path().display()
                 ),
             }
-            std::env::set_current_dir(&branch_path).with_context(|| {
-                format!("Failed to chdir into branch view {}", branch_path.display())
-            })?;
+            // A nested launch keeps its cwd inside the branch. Only a launch
+            // from outside the branch enters at the branch root.
+            if !std::env::current_dir()?.starts_with(&branch_path) {
+                std::env::set_current_dir(&branch_path).with_context(|| {
+                    format!("Failed to chdir into branch view {}", branch_path.display())
+                })?;
+            }
             // The branch view already provides isolation; disabling nested
             // snapshotting makes `prepare_writable_workspace` return the branch
             // path in-place with a no-op cleanup token.
@@ -1467,9 +1471,8 @@ impl SandboxRunArgs {
             std::env::current_dir().context("Failed to get current working directory")?,
         )
         .context("Failed to resolve launch directory")?;
-        // A ZFS or Btrfs snapshot covers the repository boundary (worktree
-        // plus Git metadata); every other provider, and the binds, the launch
-        // directory, which stays the cwd.
+        // Snapshot the workspace; preserve the independent launch cwd.
+        // Git pointers cannot expand the workspace into unrelated host paths.
         #[cfg(target_os = "linux")]
         let repository_isolation =
             ah_core::repository_isolation::RepositoryIsolation::discover(&launch_path);
@@ -1478,7 +1481,14 @@ impl SandboxRunArgs {
             repository_isolation.as_ref().ok().map(|isolation| isolation.root.clone());
         #[cfg(not(target_os = "linux"))]
         let native_source: Option<PathBuf> = None;
-        let workspace_path = launch_path.clone();
+        // Branch context was validated above. Its creation root is the
+        // workspace even when a member declares a nearer workspace marker.
+        let workspace_path = match crate::branch_context::inherited_branch_view()
+            .filter(|view| launch_path.starts_with(view.visible_path()))
+        {
+            Some(view) => view.visible_path().to_path_buf(),
+            None => ah_core::repository_isolation::workspace_root(&launch_path)?,
+        };
 
         // Compile the spec §5.2 path classes for this session.  The
         // policy is attached to the new branch by the AgentHarborFS provider
@@ -1511,8 +1521,7 @@ impl SandboxRunArgs {
         .await
         .context("Failed to prepare writable workspace with any provider")?;
 
-        // The snapshot's source: the repository boundary for a ZFS or Btrfs
-        // clone, otherwise the launch directory.
+        // Native providers use the same workspace boundary as other providers.
         let workspace_path = match native_source {
             Some(root)
                 if matches!(
@@ -1822,17 +1831,9 @@ impl SandboxRunArgs {
                 planned
                     .map(|(binding, id)| {
                         crate::branch_context::overlay_for_binding(&binding, id).map(|overlay| {
-                            // The Git metadata is bound writable, each
-                            // directory on its own, when the view covers it:
-                            // then it is the snapshot's copy. Otherwise (an
-                            // inherited narrow view) it is the host's.
-                            let git_binds = repository_isolation
-                                .as_ref()
-                                .filter(|isolation| {
-                                    isolation.root.starts_with(&binding.bind_target)
-                                })
-                                .map(|isolation| isolation.git_binds())
-                                .unwrap_or_default();
+                            // Bind the branch's whole source directory writable;
+                            // the overlay supplies the same snapshot for all members.
+                            let git_binds = vec![workspace_path.clone()];
                             (git_binds, binding.working_dir.clone(), overlay)
                         })
                     })
@@ -1881,14 +1882,11 @@ impl SandboxRunArgs {
                             fuse_mount_path: fuse_mount_root.to_string_lossy().to_string(),
                             branch_view_path: exec_dir.to_string_lossy().to_string(),
                             branch_id: None, // Could extract from cleanup_token if needed
-                            bind_target: None,
+                            bind_target: Some(workspace_path.to_string_lossy().into_owned()),
                             carried_host_paths: Vec::new(),
                         });
 
-                        // Use original workspace path as working directory.
-                        // The view is of the launch directory only, so no Git
-                        // metadata outside it is bound: it is the host's.
-                        (Vec::new(), workspace_path.clone(), config)
+                        (vec![workspace_path.clone()], launch_path.clone(), config)
                     } else if provider_kind == SnapshotProviderKind::Git {
                         // Git worktrees are self-contained directories with a .git file
                         // pointing to the parent repo. Use the worktree directly as the
@@ -1922,17 +1920,13 @@ impl SandboxRunArgs {
                         });
 
                         // Use original workspace path as working directory
-                        (Vec::new(), workspace_path.clone(), config)
+                        (vec![workspace_path.clone()], launch_path.clone(), config)
                     }
                 } else {
                     // The workspace is the live tree (`--fs-snapshots disable`
                     // or an in-place provider): its Git metadata is the host's,
                     // bound only as `live_git_binds` allows.
-                    let git_binds = if repository_isolation.is_some() {
-                        live_git_binds(&launch_path, Some(&provider_kind))
-                    } else {
-                        Vec::new()
-                    };
+                    let git_binds = live_git_binds(&launch_path, Some(&provider_kind));
                     (
                         git_binds,
                         exec_dir.join(launch_path.strip_prefix(&workspace_path)?),
@@ -2113,9 +2107,9 @@ impl SandboxRunArgs {
                     FsSnapshotsType::AgentHarborFsInterpose | FsSnapshotsType::AgentHarborFs
                 );
             let process_workdir = if is_agentharborfs_interpose {
-                workspace_path.clone()
+                launch_path.clone()
             } else {
-                exec_dir.clone()
+                exec_dir.join(launch_path.strip_prefix(&workspace_path)?)
             };
             ah_core::child_working_dir::set_child_pwd_env_var(&mut env_vars, &process_workdir);
             std::env::set_var(ah_core::child_working_dir::PWD_ENV, &process_workdir);
@@ -2844,9 +2838,9 @@ impl SandboxRunArgs {
             //      the safety-net drive-letter redirect installed below.
             let use_workspace_cwd = winfsp_overlay_map.is_some() || agentharborfs_windows_mode;
             let sandbox_working_dir = if use_workspace_cwd {
-                workspace_path.clone()
+                launch_path.clone()
             } else {
-                exec_dir.clone()
+                exec_dir.join(launch_path.strip_prefix(&workspace_path)?)
             };
 
             tracing::info!(
@@ -3681,9 +3675,7 @@ async fn prepare_workspace_with_fallback_owned(
     path_policy: Option<agentharborfs_core::PathPolicyConfig>,
     native_source: Option<&Path>,
 ) -> Result<SandboxPreparedWorkspace> {
-    // A ZFS or Btrfs clone captures `native_source` (the repository boundary)
-    // whole; every other provider snapshots `workspace_path`, the launch
-    // directory (Local-Sandboxing-on-Linux.md § "Repository boundary").
+    // Providers receive the whole workspace, independently of the launch cwd.
     let native_source = native_source.unwrap_or(workspace_path);
     let fs_provider = convert_fs_snapshots_type(fs_snapshots);
     // Handle explicit provider selection or auto-detection
@@ -4489,46 +4481,38 @@ pub(crate) fn plan_sandbox_view_binding(
     crate::branch_context::plan_view_binding(exec_path, source_path, mounts, live_paths, &rw_paths)
 }
 
-/// The Git metadata a sandbox binds writable, besides `working_dir` itself,
-/// for a process started there without a snapshot of its own: an in-place
-/// launch, or one inside a branch view `provider` prepared
-/// (Local-Sandboxing-on-Linux.md § "Repository boundary"). Static mode makes
-/// every other path read-only (§5.4.1), so a `.git` that links beside the
-/// worktree (`../.repo/projects/x.git`) must be bound for Git to write it; at a
-/// clone path under the private `/tmp` it would otherwise be missing. Each
-/// directory is its own bind ([`RepositoryIsolation::git_binds`]), never their
-/// common ancestor.
-///
-/// Nothing is bound for the Git provider: its worktree is the view, and its
-/// `.git` names the primary repository's `worktrees/` entry or a shadow
-/// repository, whose common ancestor with the worktree is `$HOME` or the whole
-/// cache. Nor for AgentHarborFS or any other provider whose view is not a
-/// ZFS/Btrfs clone: they snapshot only the launch directory, so what lies
-/// outside it is the live host's. A boundary that cannot be resolved or is
-/// refused (`live_git_binds`) binds `working_dir` only, with a warning; Git
-/// then reports the problem itself.
-///
-/// [`RepositoryIsolation::git_binds`]: ah_core::repository_isolation::RepositoryIsolation::git_binds
+/// Writable workspace for an in-place launch or a launch already inside a
+/// branch. A verified branch root takes precedence over workspace markers.
+/// Git metadata outside that root is never added as another writable bind.
 #[cfg(target_os = "linux")]
 pub fn live_git_binds(working_dir: &Path, provider: Option<&SnapshotProviderKind>) -> Vec<PathBuf> {
-    if !matches!(
-        provider,
-        None | Some(SnapshotProviderKind::Disable)
-            | Some(SnapshotProviderKind::Zfs)
-            | Some(SnapshotProviderKind::Btrfs)
-    ) || ah_fs_snapshots::GitProvider::new().owns_path(working_dir)
-    {
-        return Vec::new();
+    let canonical_cwd = working_dir.canonicalize().unwrap_or_else(|_| working_dir.to_path_buf());
+    let working_dir = canonical_cwd.as_path();
+    if let Some(view) = crate::branch_context::inherited_branch_view() {
+        if working_dir.starts_with(view.visible_path())
+            && crate::branch_context::claim_presence(&view)
+                == crate::branch_context::ViewPresence::Inside
+        {
+            return vec![view.visible_path().to_path_buf()];
+        }
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).filter(|home| home.is_absolute());
-    ah_core::repository_isolation::RepositoryIsolation::discover(working_dir)
-        .and_then(|isolation| isolation.live_git_binds(home.as_deref()))
+    // A managed Git snapshot is its worktree, even when its cache happens
+    // to live below a source workspace marker. Its primary/shadow metadata
+    // remains outside that view and must not become writable.
+    if provider == Some(&SnapshotProviderKind::Git)
+        || ah_fs_snapshots::GitProvider::new().owns_path(working_dir)
+    {
+        return ah_core::repository_isolation::usable_worktree(working_dir)
+            .ok()
+            .flatten()
+            .map(|root| vec![root])
+            .unwrap_or_else(|| vec![working_dir.to_path_buf()]);
+    }
+    ah_core::repository_isolation::workspace_root(working_dir)
+        .map(|root| vec![root])
         .unwrap_or_else(|error| {
-            tracing::warn!(
-                working_dir = %working_dir.display(),
-                "binding only the working directory: {error:#}"
-            );
-            Vec::new()
+            tracing::warn!(working_dir = %working_dir.display(), "cannot resolve workspace: {error:#}");
+            vec![working_dir.to_path_buf()]
         })
 }
 
@@ -4543,9 +4527,7 @@ pub struct SandboxArgs<'a> {
     pub seccomp_debug: bool,
     pub mount_rw: &'a [PathBuf],
     pub overlay: &'a [PathBuf],
-    /// The workspace directory bound into the sandbox, writable. The Git
-    /// metadata outside it is bound through `mount_rw` (`live_git_binds`,
-    /// `RepositoryIsolation::git_binds`).
+    /// The process cwd, bound writable; `mount_rw` also binds the workspace.
     pub working_dir: Option<&'a Path>,
     /// Size limit for isolated /tmp tmpfs mount (e.g., "256m", "1G").
     /// Set to "0" to disable /tmp isolation entirely.

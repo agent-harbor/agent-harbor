@@ -396,6 +396,29 @@ pub fn plan_branch_view(exec_path: &Path, source_path: &Path, provider: &str) ->
     }
 }
 
+/// The root view of a native snapshot prepared from a workspace, when the
+/// provider's returned path has already been mapped to the launch cwd.
+/// Branch identity must describe the creation root, not that cwd: nested
+/// sandboxes use the branch identity as their writable boundary.
+pub fn plan_workspace_branch_view(
+    exec_cwd: &Path,
+    source_cwd: &Path,
+    provider: &str,
+) -> Result<BranchView> {
+    let source_cwd = source_cwd.canonicalize().context("resolve launch cwd")?;
+    let source_root = ah_core::repository_isolation::workspace_root(&source_cwd)?;
+    let relative = source_cwd.strip_prefix(&source_root)?;
+    let exec_root = exec_cwd
+        .ancestors()
+        .nth(relative.components().count())
+        .context("snapshot does not contain the launch cwd below its workspace root")?;
+    anyhow::ensure!(
+        exec_root.join(relative) == exec_cwd,
+        "snapshot launch cwd does not match the workspace layout"
+    );
+    Ok(plan_branch_view(exec_root, &source_root, provider))
+}
+
 /// One row of `/proc/self/mountinfo`, reduced to what view planning needs.
 ///
 /// Format: <https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html>.

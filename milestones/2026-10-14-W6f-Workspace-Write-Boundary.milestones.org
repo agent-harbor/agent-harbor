@@ -1,0 +1,71 @@
+#+TITLE: W6f Workspace Write Boundary Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Obtain host ZFS and inherited-CLI verification with trusted daemon ownership and memory-controller delegation, then complete adversarial review.
+  :last_updated: 2026-10-15
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make the complete workspace writable in every sandbox posture while leaving external Git metadata unbound.
+  :related_specs: specs/Sandboxing/Sandbox-Spec.md, specs/Sandboxing/Local-Sandboxing-on-Linux.md
+  :END:
+
+  Implements the owner's W6f decision for multi-repository work items.
+
+* Milestones
+
+** M0: Bind the workspace rather than individual repositories
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] State the workspace boundary once in the sandbox specification.
+    - [X] Replace Git ownership checks with a workspace boundary independent of Git pointers.
+    - [ ] Verify static in-place, inherited branch, and real ZFS behavior.
+    - [X] Prove regression tests by mutation and prepare the change for review.
+
+*** Verification
+    - test_name: w6f_in_place_whole_workspace_is_writable
+      description: Commit in manifest, sibling, and nested repositories from a member subdirectory; seal the external secret.
+      file: crates/ah-cli/tests/sandbox_repository_boundary.rs
+      status: passing
+    - test_name: w6f_zfs_whole_workspace_is_writable
+      description: Exercise the real ZFS and sandbox path without modifying source repositories.
+      status: pending
+    - test_name: w6f_verified_branch_root_overrides_nearer_workspace_marker
+      description: Prefer the verified branch root over a nearer marker and retain cwd.
+      file: crates/ah-cli/tests/sandbox_repository_boundary.rs
+      status: passing
+
+    - test_name: w6f_snapshot_view_whole_workspace_is_writable
+      description: Commit across a copied workspace through real namespace mounts while leaving its source unchanged; verify the root identity for agent reruns.
+      file: crates/ah-cli/tests/sandbox_repository_boundary.rs
+      status: passing
+    - test_name: w6f_inherited_branch_cli_preserves_launch_cwd
+      description: Execute the complete CLI inside an inherited branch; currently blocked by missing memory-controller delegation.
+      status: pending
+
+*** Implementation Details
+    Baseline 6199aac4c fails the in-place regression with EROFS at the manifest
+    repository. The ZFS baseline is blocked by the already recorded overflow
+    UID daemon-owner issue, not by the writable boundary. Reverting the core
+    and CLI policy plus the root-view helper produced 13 additional test
+    failures (15 failures versus 2 environment failures with the fix).
+    The in-place mutation fails with EROFS at the manifest repository.
+    Evidence and the
+    final session report live under =target/ah-w6f/=.
+
+*** Key Source Files
+    - crates/ah-core/src/repository_isolation.rs
+    - crates/ah-cli/src/sandbox.rs
+    - crates/ah-cli/src/agent/start.rs
+    - crates/ah-cli/src/branch_context.rs
+    - crates/ah-cli/tests/sandbox_repository_boundary.rs
+
+*** Outstanding Tasks
+    - [ ] Complete real ZFS and inherited-CLI verification on a host with the required delegation.

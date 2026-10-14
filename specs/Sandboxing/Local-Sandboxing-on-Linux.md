@@ -89,7 +89,7 @@
 - Flip the majority of the tree to **read‑only** (recursively) inside the mount namespace.
 
 - Bind **explicit writable areas**:
-  - Project working directory/ies.
+  - The workspace defined by the repository boundary below.
 
   - Language/tool caches (e.g., `$CARGO_HOME`, `$GOCACHE`, `$PIP_CACHE_DIR`, `$HOME/.cache/sandbox/*`).
 
@@ -97,70 +97,11 @@
 
 - **Enhanced snapshot provider integration**: Automatically detect and handle filesystem snapshot provider mounts (ZFS, Btrfs, Git, AgentHarborFS) via bind mounts to maintain path consistency. When the snapshot mount differs from the original workspace path, bind mount the snapshot to the original path for seamless developer experience. A ZFS snapshot is bound at its dataset root over the source dataset's mount point, not only at the launch directory. A repository whose git directory lies beside it (`.git -> ../.repo/projects/<repo>.git`) and its sibling repositories are then the snapshot's copies, never the live host's. Under the private `/tmp` they are never simply missing either. Host mounts below the dataset root, Agent Harbor's own state and the sandbox's `--mount-rw` paths are carried across the bind (they persist to the host, §5.4.1; one that contains the repository keeps the bind at the repository), and a mount inside the repository is refused. A sandbox started with a branch context (`AH_BRANCH_PATH`) checks by inode that it is inside that branch's view. If it is not, it binds the branch over its source itself. If it cannot tell, it refuses (see [CLI/snapshot.md](../CLI/snapshot.md) "Stacking").
 
-- **Repository boundary**: the repository boundary is the smallest directory
-  holding the launch directory, the working repository's worktree and its
-  resolved Git directory, common directory and primary object store (a detected
-  workspace root above the repository is not swept in). A ZFS or Btrfs snapshot
-  captures the boundary whole. A `.git` symlink or gitfile and a linked
-  worktree's `commondir` do not make those directories host carve-outs: they
-  belong to the same snapshot as the worktree. The boundary is a snapshot's
-  extent, never a bind. A sandbox binds writable the launch directory, which
-  remains the process cwd, and, each as its own bind, the Git directory, common
-  directory and object store that lie outside it, and a repo-tool project's
-  `rr-cache` (linked into `.repo/project-objects` beside its object store) —
-  what Git needs to commit, and nothing beside it. Not the worktree above a
-  launch in a subdirectory: Git commits without writing it, and it holds every
-  repository nested in it (`~/m/dev` holds ~150). Hooks a repo-tool layout
-  links into `project-objects` stay read-only. The common ancestor of these
-  directories is not bound either: for a linked worktree of a repository
-  elsewhere it is the home directory, for a repo-tool member the workspace with
-  every other member. Where the ZFS
-  dataset-root bind above already presents the boundary, it is that bind; where
-  the bind would otherwise be narrower than the boundary (a Btrfs snapshot), the
-  view is bound over the boundary, and the Git binds are then the view's
-  copies. If one snapshot cannot cover the boundary — its metadata is on
-  another filesystem, or the launch directory's `.git` is one Git cannot open or
-  resolves to an enclosing repository, or the launch directory is inside a Git
-  directory — a snapshotting launch fails before running the command, with the
-  path that cannot be isolated. When materializing a view at another path, Git
-  metadata links must resolve within that view before any branch/ref/index
-  mutation is attempted: links that already do (a relative `.git` symlink) are
-  left as they are, the `.git` gitfile and a linked worktree's
-  `commondir`/`gitdir` are rewritten relative, and any other symlink in the
-  metadata (`refs`, `logs`, `hooks`, `worktrees`, ...) that leaves the view is
-  refused. An alternate object store (`objects/info/alternates`) outside the
-  boundary stays where it is: Git only reads an alternate's immutable,
-  content-addressed objects and writes new objects, refs and the index to the
-  view's own repository.
-
-  When no snapshot provider is used at all (`--fs-snapshots disable`, a launch
-  inside an existing branch view, a sandbox launched into an already prepared
-  ZFS or Btrfs workspace by `ah agent start`), the Git binds are live host
-  directories that the launch directory's own `.git` names — and an earlier
-  agent in that directory could have rewritten it. They are bound only when
-  none is at or above the home directory (or `/`), the Git directory names this
-  worktree back, and the object store is the common directory's own. The Git
-  directory names the worktree back when it is the worktree's own `.git`
-  directory, a linked worktree's `worktrees/*` entry whose `gitdir` names it, a
-  repo-tool `<top>/.repo/projects/<path>.git` of the worktree `<top>/<path>`,
-  or one whose `core.worktree` names it (a submodule's); an agent can retarget
-  its own `.git`, but cannot write those markers in another repository. The
-  object store is the common directory's own when it lies in the common
-  directory or is the repo-tool `.repo/project-objects/<path>.git/objects` of a
-  `.repo/projects/<path>.git` common directory: `objects` is a link in a Git
-  directory the agent can write, and Git accepts any directory there.
-  Otherwise, as when the boundary cannot be resolved, only the
-  launch directory is bound, with a warning, and Git reports the problem
-  itself.
-
-  The Git snapshot provider is outside this rule: its worktree is the view, its
-  `.git` names the primary repository's `worktrees/` entry or the provider's
-  own shadow repository, and none of that metadata is bound — the same holds
-  for a launch whose working directory is in one of the provider's worktrees or
-  shadow repositories and that is not told the provider. AgentHarborFS and any
-  provider other than ZFS and Btrfs snapshot only the launch directory, as do
-  their workspaces from `ah branch create`: what lies outside it is the live
-  host's, so no Git metadata outside it is bound either.
+- **Repository boundary**: use the workspace boundary defined in
+  [Sandbox-Spec.md § Workspace write boundary](Sandbox-Spec.md#workspace-write-boundary).
+  Capture the worktree and Git metadata in the same snapshot. Before any Git
+  mutation, relocate absolute Git pointers into that snapshot; refuse metadata
+  that escapes it. An unusable repository must still be refused by `ah review`.
 
 - **Private `/tmp` without shadowing**: `/tmp` is always a private tmpfs (unless `--tmpfs-size 0` disables it). Mounts the sandbox itself placed under the host `/tmp` — the workspace bind mount, snapshot provider mounts such as `/tmp/ah_zfs_mount_*`, the AgentHarborFS branch view — are cloned (`open_tree(OPEN_TREE_CLONE | AT_RECURSIVE)`) before the tmpfs is mounted and re‑attached (`move_mount`) at the same path inside it. A workspace under `/tmp` therefore never costs the sandbox its private `/tmp`: the rest of the host `/tmp`, including the workspace's parent directories, is invisible.
 
@@ -188,15 +129,15 @@
 
 Static mode is **default‑deny for writes**: every mount in the sandbox's view is read‑only unless it is on the writable list below. The list is closed; nothing else is writable, including `$HOME`, the workspace's parent directories, `/srv`, `/nix/var`, `/var/tmp`, and any other host mount.
 
-| Writable area                        | Persists to the host?                                          | Where it comes from              |
-| ------------------------------------ | -------------------------------------------------------------- | -------------------------------- |
-| The workspace (working directory)    | yes (or into the snapshot, when a snapshot provider is active) | the launch                       |
-| `--mount-rw <PATH>` / `rw-paths`     | **yes**                                                        | explicit operator opt‑in         |
-| `/tmp`                               | no — private tmpfs, `--tmpfs-size`                             | always (unless `--tmpfs-size 0`) |
-| `/dev/shm`                           | no — private tmpfs, `--tmpfs-size`                             | always (unless `--tmpfs-size 0`) |
-| `--overlay <PATH>` / `overlay-paths` | no — copy‑on‑write, upper layer discarded at exit              | explicit opt‑in                  |
-| Default tool‑cache overlays (below)  | no — copy‑on‑write, upper layer discarded at exit              | static‑mode default              |
-| `/proc`                              | n/a — the sandbox's own procfs                                 | always                           |
+| Writable area                                             | Persists to the host?                                          | Where it comes from              |
+| --------------------------------------------------------- | -------------------------------------------------------------- | -------------------------------- |
+| The [workspace](Sandbox-Spec.md#workspace-write-boundary) | yes (or into the snapshot, when a snapshot provider is active) | the launch                       |
+| `--mount-rw <PATH>` / `rw-paths`                          | **yes**                                                        | explicit operator opt‑in         |
+| `/tmp`                                                    | no — private tmpfs, `--tmpfs-size`                             | always (unless `--tmpfs-size 0`) |
+| `/dev/shm`                                                | no — private tmpfs, `--tmpfs-size`                             | always (unless `--tmpfs-size 0`) |
+| `--overlay <PATH>` / `overlay-paths`                      | no — copy‑on‑write, upper layer discarded at exit              | explicit opt‑in                  |
+| Default tool‑cache overlays (below)                       | no — copy‑on‑write, upper layer discarded at exit              | static‑mode default              |
+| `/proc`                                                   | n/a — the sandbox's own procfs                                 | always                           |
 
 `/sys` — including cgroupfs — is read‑only, with or without `--allow-containers`. The sandbox's delegated `sbx-*` cgroup directory is owned by the caller and holds the sandbox's own limits, so a writable cgroupfs would let the workload raise `memory.max`/`pids.max` or migrate itself out of its cgroup. A container runtime nested in a static‑mode sandbox must run without cgroup management (for example `podman --cgroups=disabled`).
 

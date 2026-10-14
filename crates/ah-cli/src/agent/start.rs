@@ -226,9 +226,9 @@ pub(crate) fn ensure_agent_live_directories(executor: &dyn AgentExecutor) {
 }
 
 /// The arguments a launch re-run inside a branch view is given: this
-/// launch's own, with `--cwd` made absolute.
+/// launch's own, with an absolute `--cwd` supplied even when it was implicit.
 ///
-/// The re-run starts at the repository path, not where this launch started,
+/// The re-run starts at the workspace root, not where this launch started,
 /// so a relative `--cwd` would name a different directory there (`repo/repo`),
 /// the re-run would not recognise itself as inside the branch, and it would
 /// prepare a workspace of its own. Only the option's first occurrence before a
@@ -242,6 +242,7 @@ pub(crate) fn rerun_arguments(args: Vec<OsString>, cwd: Option<&Path>) -> Vec<Os
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         if arg == "--" {
+            rewritten.extend([OsString::from("--cwd"), cwd.as_os_str().to_os_string()]);
             rewritten.push(arg);
             rewritten.extend(iter);
             return rewritten;
@@ -263,6 +264,7 @@ pub(crate) fn rerun_arguments(args: Vec<OsString>, cwd: Option<&Path>) -> Vec<Os
         }
         rewritten.push(arg);
     }
+    rewritten.extend([OsString::from("--cwd"), cwd.as_os_str().to_os_string()]);
     rewritten
 }
 
@@ -301,8 +303,8 @@ fn take_handed_over_workspace_description() -> Option<String> {
     value
 }
 
-/// The handed-over workspace, if the description names `provider_path` — the
-/// working copy this re-run actually confirmed it is inside.
+/// The handed-over cwd within `provider_path`, the root view this re-run
+/// confirmed it is inside. Reject parent traversal out of that view.
 fn parse_handed_over_workspace(value: &str, provider_path: &Path) -> Option<PreparedWorkspace> {
     #[derive(serde::Deserialize)]
     struct Description {
@@ -311,7 +313,12 @@ fn parse_handed_over_workspace(value: &str, provider_path: &Path) -> Option<Prep
         provider: ah_fs_snapshots::SnapshotProviderKind,
     }
     let description: Description = serde_json::from_str(value).ok()?;
-    (description.exec_path == provider_path).then(|| PreparedWorkspace {
+    let inside = description.exec_path.strip_prefix(provider_path).is_ok_and(|relative| {
+        relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    });
+    inside.then(|| PreparedWorkspace {
         exec_path: description.exec_path,
         working_copy: description.working_copy,
         provider: description.provider,
@@ -3258,8 +3265,22 @@ impl AgentStartArgs {
             // never bound. Both keep running where they were prepared.
             _ => return Ok((Some(workspace), None)),
         };
-        let view =
-            crate::branch_context::plan_branch_view(&workspace.exec_path, &repo_path, provider);
+        let view = match crate::branch_context::plan_workspace_branch_view(
+            &workspace.exec_path,
+            &repo_path,
+            provider,
+        ) {
+            Ok(view) => view,
+            Err(error) => {
+                cleanup_prepared_workspace_after_session(&workspace)
+                    .await
+                    .with_context(|| format!("{error:#}; failed to clean up the unusable view"))?;
+                return Err(error);
+            }
+        };
+        // The re-run enters the root view, but the agent starts where the user
+        // launched it. This also covers launches without an explicit --cwd.
+        self.cwd = Some(repo_path.clone());
         let BranchView::BoundOverSourcePath {
             exec_path,
             source_path,
@@ -6325,18 +6346,14 @@ impl AgentStartArgs {
                         "Linux local sandbox reached construction without a delegated cgroup root"
                     )
                 })?;
-                // Bind the Git metadata outside the working directory, each
-                // directory on its own, never their common ancestor. Inside the
-                // branch's view (`settle_launch_workspace` re-ran us there) a
-                // repo-tool member's `.git -> ../.repo/projects/x.git` is the
-                // branch's copy; at a clone path under the private `/tmp` it
-                // would dangle (Local-Sandboxing-on-Linux.md § "Repository
-                // boundary"). Nothing is added for the Git provider, whose
-                // metadata is the primary repository's or a shadow repository's.
-                // The agent's cwd and workspace stay `config.working_dir`.
+                // The entire workspace is writable, with the same boundary in
+                // static and dynamic posture; Git pointers cannot enlarge it.
                 let workspace_provider = prepared_workspace
                     .as_ref()
                     .or(handed_over_workspace.as_ref())
+                    .filter(|workspace| {
+                        workspace.working_copy != ah_fs_snapshots::WorkingCopyMode::InPlace
+                    })
                     .map(|workspace| workspace.provider.clone());
                 extended_mount_rw.extend(crate::sandbox::live_git_binds(
                     &config.working_dir,
@@ -21874,13 +21891,13 @@ trust_level = "trusted"
         );
         assert_eq!(
             super::rerun_arguments(os(&["claude", "--", "--cwd", "x"]), Some(cwd)),
-            os(&["claude", "--", "--cwd", "x"]),
-            "after `--` it is an operand, not the option"
+            os(&["claude", "--cwd", "/home/u/ws/repo", "--", "--cwd", "x"]),
+            "preserve the operand after `--` while setting the launch cwd"
         );
         assert_eq!(
             super::rerun_arguments(os(&["claude", "go"]), Some(cwd)),
-            os(&["claude", "go"]),
-            "no --cwd: nothing to rewrite (the re-run starts at the repository path)"
+            os(&["claude", "go", "--cwd", "/home/u/ws/repo"]),
+            "the root view is independent of the launch cwd"
         );
         assert_eq!(
             super::rerun_arguments(os(&["claude", "--cwd", "repo"]), None),
@@ -21928,6 +21945,16 @@ trust_level = "trusted"
             "a description of another working copy is not this re-run's"
         );
         assert!(super::parse_handed_over_workspace("not json", &clone).is_none());
+        let root = clone.parent().unwrap();
+        assert!(
+            super::parse_handed_over_workspace(&value, root).is_some(),
+            "the reported cwd may be below the verified branch root"
+        );
+        let escaped = value.replace("/clone/repo", "/clone/../other");
+        assert!(
+            super::parse_handed_over_workspace(&escaped, root).is_none(),
+            "a lexical prefix must not accept traversal out of the branch"
+        );
     }
 
     /// A first login inside a branch must write the agent's tokens where the
