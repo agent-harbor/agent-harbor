@@ -123,7 +123,13 @@ a launched session that raises a blocker is waiting for you.
   directory's `agent-harbor/recordings` — the session directory the recorder
   already owns for `recording.ahr`, keyed by the id `session.finished` names,
   and outside the working copy, so the report is never itself an uncommitted
-  change. The launcher makes the directory writable inside the sandbox. The
+  change. Before sandbox entry, the launcher creates the directory and an
+  empty report without truncating an existing account, exports absolute paths,
+  and makes only the artifacts directory writable inside the sandbox. Recorder
+  re-exec preserves `AH_RECORDINGS_DIR` and `AH_HOME`; the detached settler
+  inherits that same environment. No sidecar or runtime-config path copy is
+  needed. These assets survive launch teardown. Forks and continuations reuse
+  their prompt and neither create reporting assets nor receive the fragment. The
   settlement reads only a regular file with one link, opened without following
   a final symlink, in an artifacts directory that is not a symlink, and keeps
   its **first** 200 lines / 16 KiB (the `outcome:` line leads; the final-message

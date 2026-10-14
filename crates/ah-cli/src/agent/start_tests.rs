@@ -2637,17 +2637,18 @@ async fn sub_session_reporting_launch_contract() {
             ah_local_db::SpawnParentage::decode(row.parent_session_ids.as_deref()).ids(),
             &["waiting-parent"]
         );
-        let runtime: serde_json::Value =
-            serde_json::from_str(row.runtime_config.as_ref().unwrap()).unwrap();
         assert_eq!(
-            runtime["sub_session_reporting"]["report_file"],
-            report.to_str().unwrap()
+            report,
+            ah_core::session_report_file::session_report_file(&id)
+                .unwrap()
+                .canonicalize()
+                .unwrap()
         );
-        let locator: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(artifacts.parent().unwrap().join("sub-session-reporting.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(locator, runtime["sub_session_reporting"]);
+        assert!(matches!(
+            crate::session_settle::read_report_file(&report),
+            crate::session_settle::ReportFile::Written { ref text, .. }
+                if text == "outcome: done\nverified"
+        ));
         row.forked_from_session_id = Some("fork-source".into());
         store.update(&row).await.unwrap();
         let fork = args

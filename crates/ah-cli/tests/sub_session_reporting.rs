@@ -34,11 +34,9 @@
 //! real database, report store, working copy and process table, with each
 //! launch mode's detached log; they run anywhere.
 //!
-//! The stand-in agent writes its report where the launch contract puts it:
-//! `$AH_SESSION_REPORT_FILE` when the launcher exports it, else the path
-//! `ah_core::session_report_file::session_report_file` resolves for its
-//! `$AH_SESSION_ID` — the one mapping both sides share. The fallback keeps
-//! these tests about the report side while the launch side lands separately.
+//! Stand-in agents require the launcher's exported reporting paths when they
+//! write an account. They never synthesize a fallback path, so these tests
+//! also detect a missing launch-side contract. No provider is contacted.
 //!
 //! @tag ah-cli
 //! @tag integration
@@ -83,7 +81,8 @@ impl Harness {
         std::fs::write(home.join("config.toml"), "").expect("write an empty config");
         let bin = tmp.path().join("bin");
         std::fs::create_dir_all(&bin).expect("create bin");
-        let log_dir = std::env::temp_dir().join("ah-cli-sub-session-reporting-logs");
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/ah-report/sub-session-reporting");
         std::fs::create_dir_all(&log_dir).expect("create log dir");
         let log = log_dir.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
         std::fs::write(&log, format!("{name}\n")).expect("create the test log");
@@ -114,18 +113,6 @@ impl Harness {
         );
     }
 
-    /// Where a stand-in agent writes its report when the launcher does not
-    /// export `AH_SESSION_REPORT_FILE`: the shared resolver's path under this
-    /// harness's recordings root, for the agent's `$AH_SESSION_ID`.
-    fn report_file_expression(&self) -> String {
-        format!(
-            "${{AH_SESSION_REPORT_FILE:-{}/$AH_SESSION_ID/{}/{}}}",
-            self.home.join("recordings").display(),
-            ah_core::session_report_file::SESSION_ARTIFACTS_DIR_NAME,
-            ah_core::session_report_file::SESSION_REPORT_FILE_NAME,
-        )
-    }
-
     /// Write a stand-in for `name` (`claude` or `codex`) that answers the
     /// version probe and otherwise runs `body` as POSIX sh, with `$REPORT`
     /// naming its report file. It first sleeps a second, as any real agent
@@ -145,9 +132,9 @@ impl Harness {
                  case \"$1\" in --version|-v) echo '{version}'; exit 0 ;; esac\n\
                  sleep 1\n\
                  REPORT=\"{report}\"\n\
-                 write_report() {{ mkdir -p \"$(dirname \"$REPORT\")\"; printf '%s\\n' \"$@\" > \"$REPORT\"; }}\n\
+                 write_report() {{ : \"${{AH_SESSION_REPORT_FILE:?launcher must export report path}}\" \"${{AH_SESSION_ARTIFACTS_DIR:?launcher must export artifacts path}}\"; mkdir -p \"$(dirname \"$REPORT\")\"; printf '%s\\n' \"$@\" > \"$REPORT\"; }}\n\
                  {body}\n",
-                report = self.report_file_expression(),
+                report = "${AH_SESSION_REPORT_FILE}",
             ),
         )
         .expect("write the stand-in agent");
@@ -164,7 +151,8 @@ impl Harness {
 import json, os, sys
 if '--version' in sys.argv:
     print('2.1.272 (Claude Code)'); sys.exit(0)
-report = os.environ.get('AH_SESSION_REPORT_FILE') or os.path.join({root:?}, os.environ.get('AH_SESSION_ID', 'missing'), 'artifacts', 'report.md')
+report = os.environ['AH_SESSION_REPORT_FILE']
+assert os.path.dirname(report) == os.environ['AH_SESSION_ARTIFACTS_DIR']
 for line in sys.stdin:
     request = json.loads(line)
     if 'id' not in request: continue
@@ -182,7 +170,6 @@ for line in sys.stdin:
         response['result'] = {{}}
     print(json.dumps(response), flush=True)
 "#,
-            root = self.home.join("recordings").to_string_lossy(),
             report = format!("{}\n", report_lines.join("\n")),
         );
         let mut paths = Vec::new();
@@ -218,6 +205,7 @@ for line in sys.stdin:
             .env_remove("AH_DETACHED_CHILD")
             .env_remove("AH_DETACH_AGENTS")
             .env_remove("AH_RECORD_OUT_FILE")
+            .env_remove("AH_LAUNCH_REPORTING_CONTEXT")
             .env_remove("AH_SESSION_REPORT_FILE")
             .env_remove("AH_SESSION_ARTIFACTS_DIR")
             .stdin(Stdio::null())
@@ -227,6 +215,7 @@ for line in sys.stdin:
             command.env_remove(name);
         }
         self.daemon.configure(&mut command);
+        command.env("AH_RECORDINGS_DIR", self.home.join("custom-recordings"));
         command
     }
 
@@ -420,7 +409,7 @@ fn assert_report_from_file(harness: &Harness, id: &str, mode: &str) {
 fn a_headless_claude_session_s_report_comes_from_its_report_file() {
     let harness = Harness::new("headless-claude-report-file");
     harness.fake_agent("claude", REPORT_AND_DIFFERENT_FINAL_MESSAGE);
-    let id = harness.launch("claude", &["--non-interactive"], None);
+    let id = harness.launch("claude", &["--non-interactive"], Some("parent-session-1"));
     assert_report_from_file(&harness, &id, "claude --print");
 }
 
@@ -429,7 +418,7 @@ fn a_headless_claude_session_s_report_comes_from_its_report_file() {
 fn a_headless_codex_session_s_report_comes_from_its_report_file() {
     let harness = Harness::new("headless-codex-report-file");
     harness.fake_agent("codex", REPORT_AND_DIFFERENT_FINAL_MESSAGE);
-    let id = harness.launch("codex", &["--non-interactive"], None);
+    let id = harness.launch("codex", &["--non-interactive"], Some("parent-session-1"));
     assert_report_from_file(&harness, &id, "codex exec");
 }
 
@@ -440,7 +429,7 @@ fn a_headless_codex_session_s_report_comes_from_its_report_file() {
 fn an_interactive_session_s_report_comes_from_its_report_file() {
     let harness = Harness::new("interactive-report-file");
     harness.fake_agent("claude", REPORT_AND_DIFFERENT_FINAL_MESSAGE);
-    let id = harness.launch("claude", &["--no-viewer"], None);
+    let id = harness.launch("claude", &["--no-viewer"], Some("parent-session-1"));
     assert_report_from_file(&harness, &id, "interactive TUI");
 }
 
@@ -450,7 +439,11 @@ fn an_interactive_session_s_report_comes_from_its_report_file() {
 fn an_acp_session_s_report_comes_from_its_report_file() {
     let harness = Harness::new("acp-report-file");
     harness.fake_acp_claude(&["outcome: partial — REPORT-FILE-ACCOUNT", "open items: more"]);
-    let id = harness.launch("claude", &["--acp", "--non-interactive"], None);
+    let id = harness.launch(
+        "claude",
+        &["--acp", "--non-interactive"],
+        Some("parent-session-1"),
+    );
     assert_report_from_file(&harness, &id, "ACP");
 }
 
@@ -495,7 +488,7 @@ fn uncommitted_changes_left_in_the_working_copy_are_annotated() {
         "echo changed >> README.md\necho new > added-by-agent.txt\n\
          write_report 'outcome: done — all committed'\necho done\nexit 0",
     );
-    let id = harness.launch("claude", &["--non-interactive"], None);
+    let id = harness.launch("claude", &["--non-interactive"], Some("parent-session-1"));
     let stored = harness.settled(&id);
     let annotations = stored["annotations"].as_array().cloned().unwrap_or_default();
     let uncommitted = annotations
@@ -535,7 +528,7 @@ fn a_background_job_still_running_at_settle_is_annotated() {
             pid_file.display()
         ),
     );
-    let id = harness.launch("claude", &["--non-interactive"], None);
+    let id = harness.launch("claude", &["--non-interactive"], Some("parent-session-1"));
     let stored = harness.settled(&id);
     let pid = std::fs::read_to_string(&pid_file).expect("the stand-in recorded its job");
     let background = stored["annotations"]
@@ -564,7 +557,7 @@ fn a_usage_limit_failure_names_its_cause_in_session_finished() {
         "codex",
         &format!("echo 'working'\nprintf '\\033[31mERROR:\\033[0m %s\\n' \"{CODEX_USAGE_LIMIT}\" >&2\nexit 1"),
     );
-    let id = harness.launch("codex", &["--non-interactive"], None);
+    let id = harness.launch("codex", &["--non-interactive"], Some("parent-session-1"));
     let stored = harness.settled(&id);
     assert_eq!(stored["outcome"], "failed", "{stored}");
     let expected = format!("usage limit reached: {CODEX_USAGE_LIMIT}");
@@ -593,7 +586,7 @@ fn the_reported_outcome_is_surfaced_in_session_finished_and_session_list() {
         "claude",
         "write_report 'outcome: blocked — no git identity' 'needs: user.email'\necho blocked\nexit 0",
     );
-    let id = harness.launch("claude", &["--non-interactive"], None);
+    let id = harness.launch("claude", &["--non-interactive"], Some("parent-session-1"));
     harness.settled(&id);
     let events = harness.run(&["agent", "monitor", "--session", &id]);
     let finished = events
@@ -687,7 +680,8 @@ mod settlement {
             ah_notification_routing::NotificationStore::open_at_url(&url)
                 .await
                 .expect("migrate the notification schema");
-            let log_dir = std::env::temp_dir().join("ah-cli-sub-session-reporting-logs");
+            let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/ah-report/sub-session-reporting");
             std::fs::create_dir_all(&log_dir).expect("create log dir");
             let log = log_dir.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
             std::fs::write(&log, format!("{name}\n")).expect("create the test log");
@@ -937,6 +931,73 @@ mod settlement {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Integrate the actual launch configurator with the actual settlement;
+    /// the recorder transport is intentionally absent (covered by host tests).
+    /// Parentage must come from the row even without the report's launch-time
+    /// parent hint, and the writer consumes only the exported path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(ah_sub_session_settlement)]
+    async fn launcher_exports_the_settlers_path_and_records_parentage() {
+        let session = Session::launched("unified-launch-settle", "claude", None).await;
+        let root = session.home.join("custom-recordings");
+        let _environment = Environment::set(&[
+            ("AH_RECORDINGS_DIR", Some(root.as_os_str())),
+            (
+                "AH_SUPERVISOR_SESSION_ID",
+                Some(std::ffi::OsStr::new("waiting-parent")),
+            ),
+            ("AH_LAUNCH_REPORTING_CONTEXT", None),
+        ]);
+        let mut config = ah_agents::AgentLaunchConfig::new("unused")
+            .working_dir(&session.repo)
+            .prompt("do the task");
+        ah_cli::sub_session_reporting::configure(
+            Some(&session.id),
+            ah_domain_types::AgentSoftware::Claude,
+            false,
+            true,
+            &ah_lib_loader::AhLib::default(),
+            &mut config,
+        )
+        .await
+        .expect("configure the sub-session");
+        let env: std::collections::BTreeMap<_, _> = config.env_vars.into_iter().collect();
+        let report = PathBuf::from(&env[ah_core::session_report_file::SESSION_REPORT_FILE_ENV]);
+        let artifacts =
+            PathBuf::from(&env[ah_core::session_report_file::SESSION_ARTIFACTS_DIR_ENV]);
+        assert_eq!(
+            report,
+            ah_core::session_report_file::session_report_file(&session.id).unwrap()
+        );
+        assert_eq!(report.parent(), Some(artifacts.as_path()));
+        assert_eq!(std::fs::read_to_string(&report).unwrap(), "");
+        assert!(!artifacts.parent().unwrap().join("sub-session-reporting.json").exists());
+        // The empty launcher-created file is absent for fallback purposes.
+        std::env::remove_var("AH_SUPERVISOR_SESSION_ID");
+        session.write_log("outcome: done — FINAL-MESSAGE-ACCOUNT\n");
+        session
+            .settle("claude", Some(FinalMessageFormat::ClaudePrintText), Ok(()))
+            .await;
+        let stored = session.stored();
+        assert_eq!(stored["conclusionSource"], "final-message");
+        assert!(
+            stored["annotations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|note| note["kind"] == "missing-report-file"),
+            "{stored}"
+        );
+        // A subsequent account at precisely the exported path wins.
+        std::fs::write(&report, REPORT).unwrap();
+        session
+            .settle("claude", Some(FinalMessageFormat::ClaudePrintText), Ok(()))
+            .await;
+        assert_eq!(session.stored()["conclusionSource"], "report-file");
+        assert_eq!(session.stored()["reportedOutcome"], "partial");
+        session.note("actual launch exports -> empty-file fallback and row parentage -> written report settlement");
     }
 
     /// Without a report file the final-message capture is the fallback; and a

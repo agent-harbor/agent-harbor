@@ -9,8 +9,9 @@ use ah_domain_types::AgentSoftware;
 use ah_local_db::{Database, SessionStore, SpawnParentage, TenantContext};
 use std::path::PathBuf;
 
-pub const ARTIFACTS_ENV: &str = "AH_SESSION_ARTIFACTS_DIR";
-pub const REPORT_ENV: &str = "AH_SESSION_REPORT_FILE";
+pub use ah_core::session_report_file::{
+    SESSION_ARTIFACTS_DIR_ENV as ARTIFACTS_ENV, SESSION_REPORT_FILE_ENV as REPORT_ENV,
+};
 
 /// Apply the resolved launch fact, preserving existing SDK/reviewer parentage.
 /// Forks and continuations reuse their prompt snapshot and bypass assembly.
@@ -115,40 +116,14 @@ pub async fn configure(
         .unwrap_or_else(|| crate::run_sessions::blank_record(&id));
     SpawnParentage::from_ids(&parents).record_on(&mut row);
     row.workspace_path = Some(config.working_dir.to_string_lossy().into_owned());
-    let artifacts = crate::agent_launchers::compute_ahr_path(Some(&id))
-        .ok_or_else(|| anyhow::anyhow!("cannot create recording directory for {id}"))?
-        .parent()
-        .expect("recording has a directory")
-        .join("artifacts");
-    std::fs::create_dir_all(&artifacts)?;
+    let report = ah_core::session_report_file::session_report_file(&id)
+        .ok_or_else(|| anyhow::anyhow!("invalid reporting session id: {id}"))?;
+    let artifacts = report.parent().expect("report has an artifacts directory");
+    std::fs::create_dir_all(artifacts)?;
     let artifacts = artifacts.canonicalize()?;
-    let report = artifacts.join("report.md");
     // Never truncate an account already written by the agent on a retry.
     std::fs::OpenOptions::new().create(true).append(true).open(&report)?;
-    let mut runtime: serde_json::Value = row
-        .runtime_config
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()?
-        .unwrap_or_else(|| serde_json::json!({}));
-    anyhow::ensure!(
-        runtime.is_object(),
-        "session runtime_config must be an object"
-    );
-    runtime["sub_session_reporting"] = serde_json::json!({
-        "artifacts_dir": artifacts, "report_file": report,
-    });
-    // Session projections may rewrite runtime_config when status changes. Keep
-    // the launch contract beside the recording as well, outside the agent's
-    // writable artifact subtree, so report ingestion never depends on that.
-    std::fs::write(
-        artifacts
-            .parent()
-            .expect("session directory")
-            .join("sub-session-reporting.json"),
-        serde_json::to_vec(&runtime["sub_session_reporting"])?,
-    )?;
-    row.runtime_config = Some(serde_json::to_string(&runtime)?);
+    let report = report.canonicalize()?;
     if store.get(&id).await?.is_some() {
         store.update(&row).await?;
     } else {

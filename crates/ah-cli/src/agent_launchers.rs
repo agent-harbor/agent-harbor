@@ -98,7 +98,7 @@ pub(crate) fn owned_ah_command(executable: &Path) -> std::process::Command {
 /// which is what made `ah review`'s reviewer recordings look empty while the VM
 /// path (whose in-VM recorder writes inside the session directory, and whose
 /// frames are uploaded into the host's `events.ahr`) looked complete.
-pub(crate) fn compute_ahr_path(session_id: Option<&str>) -> Option<PathBuf> {
+fn compute_ahr_path(session_id: Option<&str>) -> Option<PathBuf> {
     let generated = session_id.is_none();
     let id = session_id
         .map(|s| s.to_string())
@@ -109,20 +109,7 @@ pub(crate) fn compute_ahr_path(session_id: Option<&str>) -> Option<PathBuf> {
     if !generated && !is_safe_recording_path_component(&id) {
         return None;
     }
-    let recordings_root = std::env::var_os("AH_RECORDINGS_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("AH_HOME")
-                .filter(|value| !value.is_empty())
-                .map(|value| PathBuf::from(value).join("recordings"))
-        })
-        .unwrap_or_else(|| {
-            dirs::data_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("agent-harbor")
-                .join("recordings")
-        });
+    let recordings_root = ah_core::session_report_file::session_recordings_root();
     let recordings_dir = recordings_root.join(&id);
     std::fs::create_dir_all(&recordings_dir).ok()?;
     Some(recordings_dir.join(ah_core::SESSION_RECORDING_AHR_FILE_NAME))
@@ -545,6 +532,9 @@ fn recording_infrastructure_env_vars() -> Vec<String> {
         "AH_SOCKET_DIR",
         "AH_TASK_MANAGER_SOCKET",
         "AH_HOME",
+        // Report creation in the recorded child and settlement in its parent
+        // must resolve the same durable recordings root.
+        "AH_RECORDINGS_DIR",
         "AH_DAEMON_DB_PATH",
         "AH_VM_SESSION_LAUNCH_URL",
         "AH_FLEET_URL",
@@ -3520,6 +3510,16 @@ mod tests {
         let log = write_test_log(
             "reporting-launch-context",
             "parent resolution before recorder re-exec\n",
+        );
+        let recordings = tempfile::tempdir().unwrap();
+        let _recordings = EnvGuard::set("AH_RECORDINGS_DIR", &recordings.path().to_string_lossy());
+        assert!(
+            recording_infrastructure_env_vars_for_session("new-child").contains(&format!(
+                "AH_RECORDINGS_DIR={}",
+                recordings.path().display()
+            )),
+            "recorder re-exec must keep the launcher and settler on the same root; {}",
+            log_failure_hint(&log)
         );
         let _context = EnvGuard::unset("AH_LAUNCH_REPORTING_CONTEXT");
         let _supervisor = EnvGuard::unset("AH_SUPERVISOR_SESSION_ID");
