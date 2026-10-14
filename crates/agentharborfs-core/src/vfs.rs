@@ -15195,6 +15195,8 @@ impl FsCore {
         times: Option<(TimespecData, TimespecData)>,
         flags: u32,
     ) -> FsResult<()> {
+        // Read only by the Unix on-disk propagation below.
+        #[cfg(unix)]
         let nscope = self.branch_for_process(pid);
         let nofollow = (flags & crate::platform::AT_SYMLINK_NOFOLLOW) != 0;
         let node_id = if nofollow {
