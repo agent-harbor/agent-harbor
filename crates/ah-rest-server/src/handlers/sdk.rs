@@ -1219,6 +1219,7 @@ pub(crate) async fn create_sub_session(
             now.timestamp_millis() as u64,
         )],
         observed_timeline: None,
+        output: None,
         fleet_assignment: None,
     };
 
@@ -2739,6 +2740,7 @@ async fn record_ask_session(
             ended_at.timestamp_millis() as u64,
         )],
         observed_timeline: None,
+        output: None,
         fleet_assignment: None,
     };
     state

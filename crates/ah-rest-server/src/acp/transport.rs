@@ -2747,18 +2747,8 @@ async fn current_context_chars(
     session_id: &str,
     session: &Session,
 ) -> ServerResult<usize> {
-    let mut total = session.task.prompt.chars().count();
-    if let Ok(events) = app_state.session_store.get_session_events(session_id).await {
-        for event in events {
-            if let SessionEvent::Log(log) = event {
-                let msg = String::from_utf8_lossy(&log.message);
-                if let Some(stripped) = msg.strip_prefix("user: ") {
-                    total += stripped.chars().count();
-                }
-            }
-        }
-    }
-    Ok(total)
+    crate::session_delivery::current_context_chars(&app_state.session_store, session_id, session)
+        .await
 }
 
 fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {

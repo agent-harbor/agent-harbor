@@ -355,6 +355,7 @@ async fn insert_vm_session(
                 logs: Vec::<LogEntry>::new(),
                 events: Vec::<SessionEvent>::new(),
                 observed_timeline: None,
+                output: None,
                 fleet_assignment: None,
             },
             None,

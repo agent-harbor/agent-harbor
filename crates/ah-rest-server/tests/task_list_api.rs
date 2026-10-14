@@ -1240,6 +1240,7 @@ async fn seed_event_backed_session(
                 logs: Vec::<LogEntry>::new(),
                 events: Vec::new(),
                 observed_timeline: None,
+                output: None,
                 fleet_assignment: None,
             },
             Some(task_id.to_string()),
