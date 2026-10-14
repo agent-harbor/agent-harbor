@@ -154,6 +154,9 @@ impl BackstoreTestRunner {
                 BackstoreMode::HostFs { .. } => "HostFs",
                 BackstoreMode::RamDisk { .. } => "RamDisk",
                 BackstoreMode::BumpAllocator { .. } => "BumpAllocator",
+                // Named like the others; the daemon's `--backstore-mode` has no
+                // persistent store yet, so it refuses this one at startup.
+                BackstoreMode::Persistent { .. } => "Persistent",
             })
             .arg(&socket_path);
 
