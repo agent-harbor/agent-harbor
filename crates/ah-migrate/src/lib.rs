@@ -394,6 +394,37 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 11] = [
 /// (`validate_real_hosted_task_operations_posture`) asserts the same.
 const TASK_OPERATIONS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
 
+/// `workspace_feed_events`: the workspace event log (Coordinator-Agent.md
+/// "What it is fed"; EP17). Its hosted writer is the session producer,
+/// `ah_local_db::workspace_feed::mirror_session_event`, which runs inside
+/// every `session_events` insert: it reads the session's organization and
+/// workspace, takes the workspace's advisory append lock, reads the log's
+/// head (`MAX(seq)`) and inserts the event with `ON CONFLICT DO NOTHING`.
+/// So each writer needs SELECT and INSERT, and nothing rewrites or deletes
+/// the log, so no principal gets UPDATE or DELETE; the composite text key
+/// has no sequence.
+///
+/// Two logins insert `session_events`:
+///
+/// * the request login, through the durable-delivery journal's history
+///   projections in the owning org's signed tenant transaction
+///   (`SessionDeliveryStore::for_database`), so the tenant floor admits its
+///   own organization's rows only;
+/// * the product background login (`ah_session_delivery_worker`), which
+///   records session events across organizations for the sessions the
+///   platform worker's `sessions` policy shows it. It gets SELECT and
+///   INSERT through the one named policy `ah_session_delivery_worker`,
+///   constant `true` like the delivery journal's sources.
+///
+/// The platform worker it inherits from gets nothing. The request-side
+/// session store appends in the session organization's signed tenant
+/// transaction (`SessionEventStore::for_database`); a session event written
+/// unsigned finds no session row under the `sessions` tenant floor, and its
+/// mirror reports that as a logged error. The real-hosted
+/// boot check (`validate_real_hosted_workspace_feed_events_posture`)
+/// asserts the same posture.
+const WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT";
+
 /// Product genesis tenant relations that no hosted serving path reads or
 /// writes, so no serving principal gets any authority on them. Each takes the
 /// forced tenant floor (the signed-org `ah_tenant_isolation` policy and the
@@ -425,9 +456,24 @@ const TASK_OPERATIONS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
 /// * `org_cell_routes`, `org_cell_route_cache`, `org_cell_route_history`: the
 ///   deferred org-to-cell directory (`OrgCellDirectory`).
 ///
+/// Workspace event feed state (Coordinator-Agent.md "What it is fed"; EP17),
+/// whose stores have no hosted accessor yet:
+///
+/// * `workspace_feed_checkpoints`: per-subscriber consumption checkpoints
+///   (`WorkspaceFeedStore::acknowledge`/`checkpoint`), used only by feed
+///   subscribers, none of which runs on a hosted server yet;
+/// * `workspace_feed_repositories`, `workspace_feed_refs`: the commit
+///   producer's baselines and recorded branch tips (`CommitProducer`), whose
+///   sweep the server does not start yet.
+///
+/// Whichever login runs the hosted sweep or a hosted subscriber must be
+/// designed and granted here when that wiring lands. The feed log itself,
+/// `workspace_feed_events`, has hosted writers and is converged separately
+/// (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]).
+///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 7] = [
+const UNSERVED_TENANT_TABLES: [&str; 10] = [
     "agents",
     "runtimes",
     "operations",
@@ -435,6 +481,9 @@ const UNSERVED_TENANT_TABLES: [&str; 7] = [
     "org_cell_routes",
     "org_cell_route_cache",
     "org_cell_route_history",
+    "workspace_feed_checkpoints",
+    "workspace_feed_repositories",
+    "workspace_feed_refs",
 ];
 
 /// The [`UNSERVED_TENANT_TABLES`] whose `id` is drawn from an owned serial
@@ -1737,6 +1786,31 @@ async fn converge_session_delivery_policy(
                      GRANT SELECT ON TABLE {task_operations} TO {maintenance}",
                     sweep_policy = ah_local_db::HOSTED_SWEEP_POLICY,
                     sweep_predicate = ah_local_db::HOSTED_SWEEP_POLICY_PREDICATE,
+                ))
+                .execute(transaction.as_mut())
+                .await?;
+
+                // The workspace event log: signed request traffic and the
+                // product background login both append (the session
+                // producer runs inside every `session_events` insert), and
+                // nothing rewrites it. See
+                // `WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`.
+                let feed_events = format!("{schema}.\"workspace_feed_events\"");
+                converge_forced_tenant_isolation(
+                    transaction.as_mut(),
+                    &feed_events,
+                    "org_id",
+                    &security_schema,
+                    &maintenance,
+                )
+                .await?;
+                sqlx::raw_sql(&format!(
+                    "CREATE POLICY ah_session_delivery_worker ON {feed_events} \
+                       TO {delivery_worker} USING (true) WITH CHECK (true); \
+                     GRANT {WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES} ON TABLE {feed_events} \
+                       TO {request}; \
+                     GRANT SELECT, INSERT ON TABLE {feed_events} TO {delivery_worker}; \
+                     GRANT SELECT ON TABLE {feed_events} TO {maintenance}"
                 ))
                 .execute(transaction.as_mut())
                 .await?;

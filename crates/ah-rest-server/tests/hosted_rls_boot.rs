@@ -1648,6 +1648,145 @@ async fn hosted_server_refuses_drifted_task_operations() {
     );
 }
 
+/// `workspace_feed_events` (the workspace event log, EP17) is converged by
+/// ah-migrate alone: request SELECT/INSERT in signed org transactions, and the
+/// product background login's SELECT/INSERT through the named
+/// `ah_session_delivery_worker` policy, because the session producer appends
+/// from both logins and nothing rewrites the log. The boot posture check is
+/// the only thing that notices drift. Independent drifts, one at a time, each
+/// reverted exactly: RLS no longer FORCED; a request UPDATE (the log is
+/// append-only); the request's INSERT taken away (a signed delivery could not
+/// mirror its lifecycle event); the background login's policy narrowed to
+/// reads; that policy dropped; a background-login DELETE; and a
+/// platform-worker SELECT (the platform worker has no consumer). Each must
+/// refuse the real hosted boot naming `workspace_feed_events`; the reverted
+/// catalog must boot again, so the refusals are attributable to the drift.
+#[tokio::test]
+async fn hosted_server_refuses_drifted_workspace_feed_events() {
+    let mut log = FailureLog::new("workspace-feed-events-drift-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_feed_drift_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    // RAII from here on; see `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive product delivery worker role");
+    let restore_worker_policy = format!(
+        "CREATE POLICY ah_session_delivery_worker ON public.workspace_feed_events \
+           TO {delivery_worker} USING (true) WITH CHECK (true)"
+    );
+
+    // (drift, exact revert)
+    let drifts = [
+        (
+            "ALTER TABLE public.workspace_feed_events NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.workspace_feed_events FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            format!(
+                "GRANT UPDATE ON TABLE public.workspace_feed_events TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE UPDATE ON TABLE public.workspace_feed_events FROM {}",
+                names.request
+            ),
+        ),
+        (
+            format!(
+                "REVOKE INSERT ON TABLE public.workspace_feed_events FROM {}",
+                names.request
+            ),
+            format!(
+                "GRANT INSERT ON TABLE public.workspace_feed_events TO {}",
+                names.request
+            ),
+        ),
+        (
+            format!(
+                "DROP POLICY ah_session_delivery_worker ON public.workspace_feed_events; \
+                 CREATE POLICY ah_session_delivery_worker ON public.workspace_feed_events \
+                   FOR SELECT TO {delivery_worker} USING (true)"
+            ),
+            format!(
+                "DROP POLICY ah_session_delivery_worker ON public.workspace_feed_events; \
+                 {restore_worker_policy}"
+            ),
+        ),
+        (
+            "DROP POLICY ah_session_delivery_worker ON public.workspace_feed_events".to_string(),
+            restore_worker_policy.clone(),
+        ),
+        (
+            format!("GRANT DELETE ON TABLE public.workspace_feed_events TO {delivery_worker}"),
+            format!("REVOKE DELETE ON TABLE public.workspace_feed_events FROM {delivery_worker}"),
+        ),
+        (
+            format!(
+                "GRANT SELECT ON TABLE public.workspace_feed_events TO {}",
+                names.worker
+            ),
+            format!(
+                "REVOKE SELECT ON TABLE public.workspace_feed_events FROM {}",
+                names.worker
+            ),
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (drift, revert) in &drifts {
+        let admin = admin_pool(&db_url).await;
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed workspace_feed_events drift `{drift}`: {error}"));
+        let result = Server::new(hosted_config(
+            &serving_url,
+            &worker_url,
+            &maintenance_url,
+            &names,
+        ))
+        .await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        drop(result);
+        log.record(format!("drift={drift} boot_result={error:?}"));
+        sqlx::raw_sql(revert).execute(&admin).await.unwrap_or_else(|error| {
+            panic!("revert workspace_feed_events drift `{drift}`: {error}")
+        });
+        admin.close().await;
+        refusals.push((drift.clone(), error));
+    }
+
+    let restored = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!("restored_boot_result={restored_error:?}"));
+    fixture.release().await;
+
+    for (drift, error) in refusals {
+        let error = error.unwrap_or_else(|| panic!("drift `{drift}` must refuse hosted startup"));
+        assert!(
+            error.contains("real-hosted `workspace_feed_events` posture is unsafe")
+                && error.contains("refusing production startup"),
+            "refusal for `{drift}` must name `workspace_feed_events`: {error}"
+        );
+    }
+    assert_eq!(
+        restored_error, None,
+        "the undrifted (reverted) workspace_feed_events catalog must boot"
+    );
+}
+
 /// `fs_snapshots` (the REST timeline's snapshot metadata) and the image-GC
 /// status tables `cloud_image_intents` and `image_gc_reconciliation_runs` are
 /// forced-RLS by ah-migrate convergence only, so the product boot posture
@@ -3086,8 +3225,10 @@ async fn hosted_server_refuses_drifted_executor_gateway_control_plane() {
 /// (outside the table ACL). Durable-HA class: a request SELECT on `shards`, a
 /// platform-worker SELECT on `operations`, a stale permissive policy on
 /// `org_cell_routes`, PUBLIC SELECT on `org_cell_route_cache`, and RLS
-/// disabled on `org_cell_route_history`. Each must refuse the real hosted
-/// boot naming the relation; the reverted catalog must boot again, so the
+/// disabled on `org_cell_route_history`. Workspace feed class (EP17): request
+/// read and write on `workspace_feed_checkpoints`, a platform-worker read and
+/// insert on `workspace_feed_repositories`, and `workspace_feed_refs` RLS no
+/// longer FORCED. Each must refuse the real hosted boot naming the relation; the reverted catalog must boot again, so the
 /// refusals are attributable to the drift.
 #[tokio::test]
 async fn hosted_server_refuses_drifted_unserved_tenant_relation() {
@@ -3177,6 +3318,33 @@ async fn hosted_server_refuses_drifted_unserved_tenant_relation() {
             "ALTER TABLE public.org_cell_route_history DISABLE ROW LEVEL SECURITY".to_string(),
             "ALTER TABLE public.org_cell_route_history ENABLE ROW LEVEL SECURITY".to_string(),
         ),
+        (
+            "workspace_feed_checkpoints",
+            format!(
+                "GRANT SELECT, INSERT, UPDATE ON TABLE public.workspace_feed_checkpoints TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE SELECT, INSERT, UPDATE ON TABLE public.workspace_feed_checkpoints FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "workspace_feed_repositories",
+            format!(
+                "GRANT SELECT, INSERT ON TABLE public.workspace_feed_repositories TO {}",
+                names.worker
+            ),
+            format!(
+                "REVOKE SELECT, INSERT ON TABLE public.workspace_feed_repositories FROM {}",
+                names.worker
+            ),
+        ),
+        (
+            "workspace_feed_refs",
+            "ALTER TABLE public.workspace_feed_refs NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.workspace_feed_refs FORCE ROW LEVEL SECURITY".to_string(),
+        ),
     ];
     let mut refusals = Vec::new();
     for (table, drift, revert) in &drifts {
@@ -3226,7 +3394,8 @@ async fn hosted_server_refuses_drifted_unserved_tenant_relation() {
     }
     assert_eq!(
         restored_error, None,
-        "the undrifted (reverted) agents/runtimes/operations/shards/org_cell_* catalog must boot"
+        "the undrifted (reverted) agents/runtimes/operations/shards/org_cell_*/workspace_feed_* \
+         catalog must boot"
     );
 }
 

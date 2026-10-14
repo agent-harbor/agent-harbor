@@ -2,22 +2,25 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: WA5 is the main line: one admission path that resolves every existing caller with =ah_execution_profiles::resolve_contract= (inline fields through =normalize_create_task_request=), authorizes the resulting =ResolvedExecutionContract= against current grants, persists it before dispatch, and hands the profile's repository grant to =PlanAuthorization::granted_repositories= when it resolves and materializes the closure (the WA4 preview already reports =closure-outside-grant=). Callers bind profiles with =ExecutionProfileRevisions::create_binding= / =activate=. Callers that create tasks (=ah task= and the other launch paths) do not yet name the enrolled workspace in =CreateTaskRequest.workspace.id=; WA5 adapts them. WA3 can proceed in parallel; WA2b waits for the upstream reprobuild-pm commands and must pass the WA2 conformance suite unchanged (=ah-materializer-conformance=).
-  :last_updated: 2026-10-13
+  :next_steps: WA2 has one open deliverable, added 2026-10-14: the plain Git membership's =track= key and =plan= reporting each repository's tracked branches (=e2e_wa2_membership_track_branches=); Enabled-Practices EP17 starts its commit sweep from it, and EP12 waits on EP17. WA5 is the main line: one admission path that resolves every existing caller with =ah_execution_profiles::resolve_contract= (inline fields through =normalize_create_task_request=), authorizes the resulting =ResolvedExecutionContract= against current grants, persists it before dispatch, and hands the profile's repository grant to =PlanAuthorization::granted_repositories= when it resolves and materializes the closure (the WA4 preview already reports =closure-outside-grant=). Callers bind profiles with =ExecutionProfileRevisions::create_binding= / =activate=. Callers that create tasks (=ah task= and the other launch paths) do not yet name the enrolled workspace in =CreateTaskRequest.workspace.id=; WA5 adapts them. WA3 can proceed in parallel; WA2b waits for the upstream reprobuild-pm commands and must pass the WA2 conformance suite unchanged (=ah-materializer-conformance=).
+  :last_updated: 2026-10-14
   :current_milestone: WA5
-  :executive_summary: Enrolled workspace identity and sources, project materializers (fetches unconfined until WA5), execution profiles with intersected grants, immutable revisions and a pure preview; admission next.
+  :executive_summary: Enrolled workspace identity and sources, project materializers (fetches unconfined until WA5; tracked-branch key planned), execution profiles with intersected grants, immutable revisions and a pure preview; admission next.
   :END:
 
 * Introduction
   :PROPERTIES:
   :initiative_goals: Explicit workspace sources, project materializers, full starting points with fast session subsets, and one execution contract for every launch path.
-  :related_specs: [[file:../specs/Workspace-Repositories.md][Workspace Repositories]], [[file:../specs/Execution-Profiles.md][Execution Profiles]], [[file:../specs/Session-Starting-Points.md][Starting Points]], [[file:../specs/Workspaces.md][Workspaces]], [[file:../specs/Configuration.md][Configuration]], [[file:../specs/Sandboxing/Sandbox-Spec.md][Sandbox Spec]], [[file:2026-09-29-Sandbox-Profiles.milestones.org][Sandbox Profiles (SBP-M2, SBP-M3, SBP-M4)]], [[file:Session-Starting-Points.plan.org][Session Starting Points plan (M7, M8, M15, M23, M52)]], [[file:2026-10-06-Graph-Workflows-and-Triggers.milestones.org][Graph Workflows (GW1, GW2, GW8, GW10, GW11)]], [[file:2026-10-06-Enabled-Practices.milestones.org][Enabled Practices (EP5, EP8, EP11)]], [[file:../platform/specs/Platform-Webhooks-and-Automation.milestones.org][Platform Webhooks and Automation (PA2, PA5, PA6)]], [[https://github.com/metacraft-labs/reprobuild-pm/tree/latest/issues][reprobuild-pm issues (2026-10-09)]]
+  :related_specs: [[file:../specs/Workspace-Repositories.md][Workspace Repositories]], [[file:../specs/Execution-Profiles.md][Execution Profiles]], [[file:../specs/Session-Starting-Points.md][Starting Points]], [[file:../specs/Workspaces.md][Workspaces]], [[file:../specs/Configuration.md][Configuration]], [[file:../specs/Sandboxing/Sandbox-Spec.md][Sandbox Spec]], [[file:2026-09-29-Sandbox-Profiles.milestones.org][Sandbox Profiles (SBP-M2, SBP-M3, SBP-M4)]], [[file:Session-Starting-Points.plan.org][Session Starting Points plan (M7, M8, M15, M23, M52)]], [[file:2026-10-06-Graph-Workflows-and-Triggers.milestones.org][Graph Workflows (GW1, GW2, GW8, GW10, GW11)]], [[file:2026-10-06-Enabled-Practices.milestones.org][Enabled Practices (EP5, EP8, EP11, EP17)]], [[file:../platform/specs/Platform-Webhooks-and-Automation.milestones.org][Platform Webhooks and Automation (PA2, PA5, PA6)]], [[https://github.com/metacraft-labs/reprobuild-pm/tree/latest/issues][reprobuild-pm issues (2026-10-09)]]
   :END:
 
   WA1 and WA2 come first. WA2b, WA3 and WA4 then proceed in parallel: WA4
   needs WA1's catalog, because a profile names an enrolled workspace, and WA2's
   =plan=, because preview returns the dependency closure. WA5-WA8 build on
-  them. WA1, WA2 and WA4 are completed; coverage is claimed only for the
+  them. WA1 and WA4 are completed. WA2 is partially completed: its
+  protocol, plain Git adapter and conformance suite are delivered, and the
+  tracked-branch membership key (=track=), added 2026-10-14 for the
+  Enabled-Practices EP17 workspace event feed, is planned. Coverage is claimed only for the
   deliverables ticked and the tests marked passing; everything else below is
   planned.
 
@@ -242,7 +245,7 @@
 
 ** WA2: Materializer protocol, plain Git adapter and conformance suite
    :PROPERTIES:
-   :status: completed
+   :status: partially_completed
    :depends_on: WA1
    :complexity: medium
    :END:
@@ -254,6 +257,7 @@
     - [X] Plain Git adapter (TOML membership, no build hooks).
     - [X] Conformance suite runnable against any materializer executable.
     - [X] Shared multi-repository test fixture (see Introduction).
+    - [ ] Tracked branches for the workspace event feed (added 2026-10-14 for Enabled-Practices EP17): the plain Git membership accepts an optional per-repository =track = ["<branch>", ...]=, validated (branch names under =git check-ref-format --branch=, no =refs/= prefix, no glob characters, no duplicates; any other key still refused); without =track=, =resolve= tracks the repository's =ref= when the remote has it as a branch, the remote's =HEAD= branch when =ref= is absent, and nothing for a tag or commit. The snapshot records the tracked branches and =plan= reports each repository's =track=; the schema and goldens carry the field. See =specs/Workspace-Repositories.md= (Tracked branches).
 
 *** Verification
     - test_name: test_materializer_schema_golden_v1
@@ -329,6 +333,11 @@
       file: crates/sandbox-core/tests/session_sandbox_e2e.rs
       status: passing 2026-10-13
       negative_control: Plain =run= reads nothing from stdin.
+    - test_name: e2e_wa2_membership_track_branches
+      description: Real Git adapter process against local bare remotes. A repository with =track = ["main", "release"]= plans with exactly those branches; one without =track= whose =ref= is a branch tracks that branch, one with no =ref= tracks the remote's =HEAD= branch, one pinned to a tag or a commit tracks nothing, and =track = []= tracks nothing. A listed branch the remote lacks is accepted. A =track= entry that is empty, starts with =refs/=, contains =*= or repeats another, and an unknown repository key, are each refused as a membership error.
+      file: crates/ah-git-materializer/tests/wa2_materializer_e2e.rs
+      status: pending
+      negative_control: The golden =plan= response with =track= validates against the schema; one with a non-string =track= entry does not.
 
 *** Modules to Study & Entry Points
     - =specs/Workspace-Repositories.md= § Project materializer protocol.
@@ -349,6 +358,7 @@
     - [ ] Adapter mapping Reprobuild projects, repo-sets, repo fragments and lock records onto the protocol, using only Reprobuild commands; no metadata parser in AH.
     - [ ] Preparation never touches the user's =.repro/workspace.toml=, the host-wide clones cache or its borrower list.
     - [ ] A pinned =repro= available to the test environment.
+    - [ ] Report each repository's =track= as the =branch= its repo fragment declares (empty when it declares none), for the workspace event feed (Enabled-Practices EP17).
 
 *** Verification
     - test_name: e2e_wa2b_materializer_conformance_reprobuild_adapter
@@ -358,6 +368,9 @@
       description: Checksums the developer's =.repro/= directory, the clones cache's refs and borrower list before and after a full =resolve=/=plan=/=materialize=; all are unchanged.
       status: pending
       vacuity_guard: The same checksums do change when the fixture runs =repro sync= directly (proves the probe sees writes).
+    - test_name: e2e_wa2b_reprobuild_track_is_fragment_branch
+      description: On the fixture workspace, =plan= reports each repository's =track= as its repo fragment's declared =branch=, and an empty =track= for a fragment without one.
+      status: pending
 
 ** WA3: Full workspace baselines and parked-repo session views
    :PROPERTIES:

@@ -105,6 +105,40 @@ therefore adds one producer and one log:
 The Coordinator is thus a consumer of facts the substrate records — session state
 and commits — which is what keeps it from becoming a tax on every other agent.
 
+**Implemented (EP17, 2026-10-14).** The log is `workspace_feed_events`, ordered
+per workspace, with `workspace_feed_checkpoints` holding each subscriber's
+checkpoint (`ah_local_db::workspace_feed`). Each event records its fact under a
+key unique in its workspace, so a replayed fact is never appended twice. Every
+writer of `session_events` records the lifecycle events in the same transaction:
+`session.started`, `session.awaiting_input`, `session.resumed` and
+`session.ended`. The notification channel's `session.finished` and
+`session.slow` are mirrored when they are published. A session whose task named
+no workspace reaches no log. On hosted PostgreSQL the mirror reads the session's
+row under forced row-level security, so request traffic appends session events
+in the session organization's signed tenant transaction; a mirror that cannot
+see the session is logged as an error, never skipped silently, and the
+session's own event is still recorded. The commit producer is
+`ah_rest_server::workspace_feed::CommitProducer`. Its first sweep of a repository
+records the branch tips as a baseline and appends nothing. Later sweeps append
+`commit` or `merge` for each newly reachable commit, then the events derived
+from its paths: `issue.opened` and `issue.closed`, `milestone.status` and
+`plan.executive_summary`, `glossary.entry` and `spec.added`. Each sweep ends with
+`branch.created`, `branch.advanced` or `branch.deleted`. A force-push is a
+`branch.advanced` with `forced` set. Merge commits derive no path events,
+because the commits they bring in are recorded themselves. The producer reads
+its repositories and branches from a `TrackedRepositorySource`.
+
+The branches a workspace tracks are part of its repository membership
+([Workspace Repositories → Tracked branches](Workspace-Repositories.md#project-materializer-protocol)).
+The plain Git membership file declares them per repository with `track`; without
+it the repository's `ref` is tracked when it is a branch, and nothing when it is a
+tag or a commit. The Reprobuild adapter tracks each repo fragment's `branch`. The
+materializer's `plan` reports them as each repository's `track`. Planned (WA2,
+then EP17): the server builds its `TrackedRepositorySource` from the enrolled
+workspace's catalog record and that membership, planned at the accepted source
+revision, and starts the sweep when it starts. Until then it does not run the
+sweep.
+
 ## What it is allowed to assert
 
 The type's [citation discipline](Persistent-Agents.md#what-a-persistent-agent-may-assert)

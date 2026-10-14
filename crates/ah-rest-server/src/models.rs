@@ -2643,9 +2643,46 @@ impl DatabaseSessionStore {
         }
 
         let (kind, payload) = durable_session_event_kind(event)?;
-        SessionEventStore::new(self.db.pool())
-            .append(session_id, &kind, Some(&payload))
-            .await?;
+        match self.database_access {
+            // Request traffic appends in the session organization's signed
+            // tenant transaction, as every other request-side write does. The
+            // workspace feed's session producer runs inside the append and
+            // reads the session's row, which hosted PostgreSQL's forced
+            // row-level security hides from an unsigned request transaction;
+            // unsigned, a lifecycle event would never reach the feed.
+            SessionDatabaseAccess::Request => {
+                let cached = self.sessions.read().await.get(session_id).cloned();
+                let tenant = self.tenant_context_for_session_record(session_id, cached.as_ref());
+                match tenant.await {
+                    Ok(tenant) => {
+                        SessionEventStore::for_database(&self.db, tenant.org_id().as_str())
+                            .append(session_id, &kind, Some(&payload))
+                            .await?;
+                    }
+                    Err(error) => {
+                        // No organization authority is known for this session,
+                        // so the event cannot be signed. Recording it unsigned
+                        // keeps the session's own stream complete; the feed's
+                        // mirror then reports the session as not visible.
+                        tracing::error!(
+                            session_id,
+                            kind = %kind,
+                            "session event appended outside a signed tenant transaction: {error}"
+                        );
+                        SessionEventStore::new(self.db.pool())
+                            .append(session_id, &kind, Some(&payload))
+                            .await?;
+                    }
+                }
+            }
+            // The background login reaches every organization's sessions
+            // through its named cross-organization policies.
+            SessionDatabaseAccess::BackgroundWorker => {
+                SessionEventStore::new(self.db.pool())
+                    .append(session_id, &kind, Some(&payload))
+                    .await?;
+            }
+        }
         Ok(())
     }
 

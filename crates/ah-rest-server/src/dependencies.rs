@@ -116,8 +116,11 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 11] = [
 /// with no serving authority (`UNSERVED_TENANT_TABLES` in
 /// `crates/ah-migrate/src/lib.rs`): the request role holds no table, column or
 /// sequence privilege, neither worker principal holds any, and maintenance
-/// keeps only its gated SELECT.
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 7] = [
+/// keeps only its gated SELECT. The workspace event feed's checkpoints,
+/// repository baselines and branch tips (EP17) are here too: no hosted
+/// subscriber or commit sweep runs yet. The feed log itself has hosted
+/// writers ([`validate_real_hosted_workspace_feed_events_posture`]).
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 10] = [
     "agents",
     "runtimes",
     "operations",
@@ -125,6 +128,9 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 7] = [
     "org_cell_routes",
     "org_cell_route_cache",
     "org_cell_route_history",
+    "workspace_feed_checkpoints",
+    "workspace_feed_repositories",
+    "workspace_feed_refs",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -784,6 +790,139 @@ async fn validate_real_hosted_task_operations_posture(
             "real-hosted `task_operations` posture is unsafe \
              (rls={rls}, forced={forced}, owner_safe={owner_safe}, \
               tenant_policy={tenant_policy}, sweep_policy={sweep_policy}, \
+              maintenance_policy={maintenance_policy}, \
+              exact_policy_set={exact_policy_set}, grants={grants}); \
+             refusing production startup"
+        );
+    }
+    Ok(())
+}
+
+/// Assert `workspace_feed_events` (the workspace event log, EP17) carries
+/// exactly the posture `ah-migrate` converges: forced RLS; exactly the tenant
+/// floor's two policies plus the product background login's
+/// `ah_session_delivery_worker` policy (all commands, constant `true`);
+/// request SELECT/INSERT and nothing else; the background login SELECT/INSERT
+/// and nothing else; maintenance SELECT; the platform worker nothing; no other
+/// grantee and no grant option. The session producer appends from both
+/// logins and nothing rewrites the log, so an UPDATE or DELETE for either, or
+/// any authority for the platform worker, refuses startup.
+async fn validate_real_hosted_workspace_feed_events_posture(
+    pool: &sqlx::AnyPool,
+    names: &ah_platform_api::schema::PgNames,
+    delivery_worker_role: &str,
+) -> Result<()> {
+    // The same eight checks, in the same order, as the delivery journal's.
+    let posture: Option<HostedSessionDeliveryPosture> = sqlx::query_as(
+        "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
+           relation_owner.rolname NOT IN ($2, $3, $5, $6), \
+           EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+             WHERE policy.polrelid = relation.oid \
+               AND policy.polname = 'ah_tenant_isolation' \
+               AND policy.polcmd = '*' AND policy.polpermissive \
+               AND policy.polroles = '{0}'::oid[] \
+               AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
+                   IN (format('org_id::text=%s.current_org_id', $4), \
+                       format('org_id=%s.current_org_id', $4)) \
+               AND translate(pg_get_expr(policy.polwithcheck, policy.polrelid), ' ()', '') \
+                   IN (format('org_id::text=%s.current_org_id', $4), \
+                       format('org_id=%s.current_org_id', $4))), \
+           EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+             WHERE policy.polrelid = relation.oid \
+               AND policy.polname = 'ah_session_delivery_worker' \
+               AND policy.polcmd = '*' AND policy.polpermissive \
+               AND policy.polroles = ARRAY[($3::name)::regrole::oid] \
+               AND COALESCE(pg_get_expr(policy.polqual, policy.polrelid), '') \
+                   IN ('true', '(true)') \
+               AND COALESCE(pg_get_expr(policy.polwithcheck, policy.polrelid), '') \
+                   IN ('true', '(true)')), \
+           EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+             WHERE policy.polrelid = relation.oid \
+               AND policy.polname = 'ah_maintenance_read' \
+               AND policy.polcmd = 'r' AND policy.polpermissive \
+               AND policy.polroles = ARRAY[($5::name)::regrole::oid] \
+               AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
+                   = 'current_setting''ah.maintenance''::text,true=''on''::text'), \
+           (SELECT COUNT(*) = 3 FROM pg_catalog.pg_policy policy \
+             WHERE policy.polrelid = relation.oid), \
+           has_table_privilege($2, relation.oid, 'SELECT') \
+             AND has_table_privilege($2, relation.oid, 'INSERT') \
+             AND NOT has_table_privilege($2, relation.oid, 'UPDATE') \
+             AND NOT has_table_privilege($2, relation.oid, 'DELETE') \
+             AND NOT has_table_privilege($2, relation.oid, 'TRUNCATE') \
+             AND NOT has_table_privilege($2, relation.oid, 'REFERENCES') \
+             AND NOT has_table_privilege($2, relation.oid, 'TRIGGER') \
+             AND has_table_privilege($3, relation.oid, 'SELECT') \
+             AND has_table_privilege($3, relation.oid, 'INSERT') \
+             AND NOT has_table_privilege($3, relation.oid, 'UPDATE') \
+             AND NOT has_table_privilege($3, relation.oid, 'DELETE') \
+             AND NOT has_table_privilege($3, relation.oid, 'TRUNCATE') \
+             AND NOT has_table_privilege($3, relation.oid, 'REFERENCES') \
+             AND NOT has_table_privilege($3, relation.oid, 'TRIGGER') \
+             AND has_table_privilege($5, relation.oid, 'SELECT') \
+             AND NOT has_table_privilege($5, relation.oid, 'INSERT') \
+             AND NOT has_table_privilege($5, relation.oid, 'UPDATE') \
+             AND NOT has_table_privilege($5, relation.oid, 'DELETE') \
+             AND NOT has_table_privilege($5, relation.oid, 'TRUNCATE') \
+             AND NOT has_table_privilege($5, relation.oid, 'REFERENCES') \
+             AND NOT has_table_privilege($5, relation.oid, 'TRIGGER') \
+             AND NOT has_table_privilege($6, relation.oid, 'SELECT') \
+             AND NOT has_table_privilege($6, relation.oid, 'INSERT') \
+             AND NOT has_table_privilege($6, relation.oid, 'UPDATE') \
+             AND NOT has_table_privilege($6, relation.oid, 'DELETE') \
+             AND NOT has_table_privilege($6, relation.oid, 'TRUNCATE') \
+             AND NOT has_any_column_privilege($6, relation.oid, \
+                                              'SELECT, INSERT, UPDATE, REFERENCES') \
+             AND NOT EXISTS ( \
+               SELECT 1 FROM aclexplode(COALESCE( \
+                 relation.relacl, acldefault('r', relation.relowner))) privilege \
+               WHERE privilege.grantee <> relation.relowner \
+                 AND (privilege.grantee NOT IN ( \
+                        ($2::name)::regrole::oid, \
+                        ($3::name)::regrole::oid, \
+                        ($5::name)::regrole::oid) \
+                      OR privilege.is_grantable)) \
+         FROM pg_catalog.pg_class relation \
+         JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
+         JOIN pg_catalog.pg_roles relation_owner ON relation_owner.oid = relation.relowner \
+         WHERE namespace.nspname = $1 AND relation.relname = 'workspace_feed_events' \
+           AND relation.relkind IN ('r', 'p')",
+    )
+    .bind("public")
+    .bind(&names.request)
+    .bind(delivery_worker_role)
+    .bind(&names.sec_schema)
+    .bind(&names.maintenance)
+    .bind(&names.worker)
+    .fetch_optional(pool)
+    .await
+    .context("inspect workspace_feed_events hosted posture")?;
+    let Some((
+        rls,
+        forced,
+        owner_safe,
+        tenant_policy,
+        worker_policy,
+        maintenance_policy,
+        exact_policy_set,
+        grants,
+    )) = posture
+    else {
+        anyhow::bail!("real-hosted `workspace_feed_events` is absent; refusing production startup");
+    };
+    if !(rls
+        && forced
+        && owner_safe
+        && tenant_policy
+        && worker_policy
+        && maintenance_policy
+        && exact_policy_set
+        && grants)
+    {
+        anyhow::bail!(
+            "real-hosted `workspace_feed_events` posture is unsafe \
+             (rls={rls}, forced={forced}, owner_safe={owner_safe}, \
+              tenant_policy={tenant_policy}, worker_policy={worker_policy}, \
               maintenance_policy={maintenance_policy}, \
               exact_policy_set={exact_policy_set}, grants={grants}); \
              refusing production startup"
@@ -3065,6 +3204,12 @@ impl DefaultServerDependencies {
                 .await?;
             validate_real_hosted_task_operations_posture(db.pool(), &names, &delivery_worker_role)
                 .await?;
+            validate_real_hosted_workspace_feed_events_posture(
+                db.pool(),
+                &names,
+                &delivery_worker_role,
+            )
+            .await?;
         }
         let background_db = if real_hosted {
             let worker_url = config.platform.worker_database_url.as_deref().ok_or_else(|| {

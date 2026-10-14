@@ -137,6 +137,7 @@ pub mod webui_assets;
 pub mod whatsapp_inbound;
 /// WA1 — workspace catalog events (a workspace deleted from the catalog).
 pub mod workspace_events;
+pub mod workspace_feed;
 pub mod zulip_inbound;
 
 pub use acp_bridge::{AcpAgentHandle, AcpAgentSpawnConfig, AcpBridge};

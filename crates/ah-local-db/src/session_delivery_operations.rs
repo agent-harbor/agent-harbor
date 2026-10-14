@@ -1912,6 +1912,16 @@ impl<'a> SessionDeliveryStore<'a> {
                 .await
             {
                 Ok(_) => {
+                    // The workspace feed's session producer (EP17).
+                    crate::workspace_feed::mirror_session_event(
+                        &mut tx,
+                        session_id,
+                        next,
+                        &event.kind,
+                        Some(&event.payload),
+                        &now,
+                    )
+                    .await?;
                     tx.commit().await?;
                     return Ok(next);
                 }
@@ -2051,6 +2061,17 @@ impl<'a> SessionDeliveryStore<'a> {
                 .bind(index as i64)
                 .execute(&mut *tx)
                 .await?;
+            // The workspace feed's session producer (EP17): a resume the
+            // delivery caused reaches the workspace log with its history.
+            crate::workspace_feed::mirror_session_event(
+                &mut tx,
+                &operation.session_id,
+                next,
+                &event.kind,
+                Some(&event.payload),
+                &now,
+            )
+            .await?;
         }
 
         match &operation.completion {

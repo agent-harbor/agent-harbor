@@ -294,7 +294,8 @@ JSON (keys sorted, no insignificant whitespace) of its other fields, and the
 preparer recomputes it before `plan` sees the snapshot. A plan lists the requested
 projects, the catalog, the closure (each repository's ID, path, URL, ref, pinned
 commit, `depends_on`, credential reference and reasons — `project`, `selected`, or
-`dependency` of another), build inputs, required credentials and required
+`dependency` of another; planned in WA2: the branches the workspace event feed
+tracks, `track`), build inputs, required credentials and required
 capabilities. `materialize` returns each repository's path and commit, the
 dependency links, and `git-head` evidence (`HEAD` and its tree) per repository.
 
@@ -416,6 +417,7 @@ workspace source repository (`.agents/projects.toml` unless the descriptor's
 path = "libs/lib"
 url = "https://git.example.invalid/acme/lib.git"
 ref = "v2.1.0"                # branch, tag or commit; default HEAD
+track = ["main", "release"]   # branches the workspace event feed follows (optional)
 
 [repositories.app]
 path = "app"
@@ -428,11 +430,35 @@ description = "The web application"
 repositories = ["app"]
 ```
 
-Any other key is an error, so a build hook cannot be declared. `resolve` fetches
+The keys of a repository are `path`, `url`, `ref`, `depends-on`, `credential` and
+`track`; a project's are `description` and `repositories`. Any other key is an
+error, so a build hook cannot be declared. `resolve` fetches
 the source revision and every repository's ref into bare repositories of the
 cache and pins each to a commit; `plan` computes the closure under `depends-on`;
 `materialize` makes self-contained clones (no alternates, no hard links) checked
 out, detached, at the pinned commits.
+
+**Tracked branches.** Planned (WA2): `track` declares the branches of the
+repository that the workspace event feed follows
+([Coordinator → What it is fed](Coordinator-Agent.md#what-it-is-fed)). It
+affects neither the closure nor what is materialized. Each entry is a branch
+name, written without `refs/heads/` and valid under
+[`git check-ref-format --branch`](https://git-scm.com/docs/git-check-ref-format);
+an entry that is empty, carries a `refs/` prefix, contains a glob character
+(`*`, `?`, `[`) or repeats another entry is an error of the membership file.
+`track = []` declares that the repository is not followed. When `track` is
+absent, the repository's `ref` is followed if `resolve` finds it to be a branch
+of the remote (`refs/heads/<ref>`); an absent `ref` follows the branch the
+remote's `HEAD` names. A `ref` that is a tag or a commit follows nothing. A
+listed branch that the remote lacks is not an error: the feed records it when it
+appears. `resolve` records the tracked branches of every repository in the
+snapshot, and `plan` reports them as each repository's `track` (an array of
+branch names, possibly empty) for each repository of the closure. A server
+builds the feed's sweep list from the enrolled workspace's
+membership: it resolves the enrolled source revision through the workspace's
+materializer and plans every project of the catalog, and each repository's URL
+and `track` become one tracked repository; a repository that no project reaches
+is not followed.
 
 **Reprobuild adapter.** Consumes Reprobuild's projects/repo-sets/repo fragments and
 lock records through Reprobuild commands, without duplicating its metadata parser
@@ -445,6 +471,9 @@ them rather than working around them (recorded upstream in reprobuild-pm):
 - [Materializing a project set at its lock pins](https://github.com/metacraft-labs/reprobuild-pm/blob/latest/issues/2026-10-09-no-command-materializes-a-project-set-at-its-lock-pins.md)
 - [Opting out of the host-shared clones pool](https://github.com/metacraft-labs/reprobuild-pm/blob/latest/issues/2026-10-09-workspace-clones-cannot-opt-out-of-the-host-shared-pool.md)
 - [`repro ws enable --dry-run` records membership](https://github.com/metacraft-labs/reprobuild-pm/blob/latest/issues/2026-10-09-workspace-enable-dry-run-records-membership.md)
+
+Planned (WA2b): the adapter reports each repository's `track` as the one branch its
+repo fragment declares (`branch`), and as empty when the fragment declares none.
 
 AH owns the protocol and authorization; materializers own their membership and
 build conventions. A conformance suite, runnable against any materializer
