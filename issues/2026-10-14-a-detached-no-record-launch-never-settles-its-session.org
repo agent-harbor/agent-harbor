@@ -1,0 +1,51 @@
+#+TITLE: A detached `--no-record` agent launch never settles its session: the report stays `running` and no `session.finished` is published
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-14
+  :observed_in: agent-harbor @ feat/sub-session-reporting-report (on origin/agents 3b16b24ba), debug `ah`, isolated AH_HOME
+  :area: crates/ah-cli/src/detach.rs (run_detachable / DetachedChildSettlement), crates/ah-cli/src/agent/start.rs (std::process::exit after the agent exits)
+  :END:
+
+* Observed
+
+  With a stand-in =claude= (=AH_CLAUDE_BINARY=, sleeps 1 s, prints =hello=, exits 0) and an
+  isolated home (=target/ah-report/manual/run.sh= in the session that recorded this):
+
+  #+begin_src sh
+  ah claude --detach --no-monitoring --no-sandbox --working-copy in-place \
+     --cwd repo --non-interactive --no-record --json "do x"
+  #+end_src
+
+  The launcher printed the coordinates and exited 0. Fifteen seconds later no =ah= process
+  was left, =detached-run.log= held =hello=, and
+  =session-reports/<id>.json= still read ="state": "running"= with no outcome. No
+  =session.finished= was published, so a parent waiting on =ah agent monitor= is never told.
+
+  By code: without the recorder, the detached child runs =AgentLaunchArgs::run_in_this_process=
+  → =ah agent start=, which leaves through =std::process::exit(exit_code)= once the agent
+  exits (=crates/ah-cli/src/agent/start.rs=, after the agent-home and Extras teardown). That
+  never returns to =run_detachable=, so =DetachedChildSettlement::settle= — the only thing that
+  finishes the report, the session row and the notification for a detached launch — never
+  runs. With the recorder the outer process settles, which is why the default path works.
+
+* Expected
+
+  =specs/Auto-Daemonization.md= (body text of the section on the shared detach mechanism):
+  "The run id *is* the session id for every detached launch — ... — and the child settles
+  that same session when it finishes, whichever way it finishes." A =--no-record= launch
+  finishes without settling.
+
+* Suggested direction
+
+  Have the agent-start path return its exit status to the caller instead of calling
+  =std::process::exit= when it runs inside a detached child (=AH_DETACHED_SESSION_ID= set), or
+  settle before exiting there. A process-level test: the launch above, then wait for the
+  stored report to be =finished=.
+
+* Related
+
+  - =issues/2026-10-12-a-recorded-launch-inside-an-ah-sandbox-refuses-its-socket-because-root-is-owned-by-nobody.org=
+    — why this was tried: inside an AH sandbox the recorded path cannot run at all, and
+    =--no-record= is the obvious workaround, which then never settles.
