@@ -54,16 +54,34 @@ if command -v zfs >/dev/null 2>&1; then
     MOUNTPOINT="$ZFS_NATIVE_MOUNT/test_dataset"
     ZFS_DATASET_WAS_CREATED=0
 
+    # canmount=noauto on both datasets: the host's zfs-mount.service must NOT
+    # mount them at boot. When it did, services started at boot in their own
+    # mount namespace (CI runner sandboxes, systemd units with private
+    # mounts) captured the mount, and `cleanup-test-filesystems` then failed
+    # with "dataset is busy" until those processes were replaced (observed on
+    # high-mem-server after a reboot, 2026-10-14). This script mounts them
+    # explicitly instead, on every run.
+    ah_mount_native_test_dataset() {
+      local ds="$1"
+      if [ "$(zfs get -H -o value canmount "$ds")" != "noauto" ]; then
+        sudo zfs set canmount=noauto "$ds"
+      fi
+      if [ "$(zfs get -H -o value mounted "$ds")" != "yes" ]; then
+        sudo zfs mount "$ds"
+      fi
+    }
+
     # Create parent dataset if needed.
     if ! zfs list "$ZFS_PARENT" >/dev/null 2>&1; then
       echo "Creating dataset $ZFS_PARENT..."
-      sudo zfs create -o mountpoint="$ZFS_NATIVE_MOUNT" "$ZFS_PARENT"
+      sudo zfs create -o canmount=noauto -o mountpoint="$ZFS_NATIVE_MOUNT" "$ZFS_PARENT"
     fi
+    ah_mount_native_test_dataset "$ZFS_PARENT"
 
     # Create test_dataset if needed.
     if ! zfs list "$ZFS_DATASET" >/dev/null 2>&1; then
       echo "Creating dataset $ZFS_DATASET..."
-      sudo zfs create -o mountpoint="$ZFS_NATIVE_MOUNT/test_dataset" "$ZFS_DATASET"
+      sudo zfs create -o canmount=noauto -o mountpoint="$ZFS_NATIVE_MOUNT/test_dataset" "$ZFS_DATASET"
       # Set a quota to prevent unbounded growth.
       sudo zfs set quota="$AH_TEST_FS_SIZE" "$ZFS_PARENT"
       ZFS_DATASET_WAS_CREATED=1
@@ -79,6 +97,7 @@ if command -v zfs >/dev/null 2>&1; then
         MOUNTPOINT="$ZFS_NATIVE_MOUNT/test_dataset"
       fi
     fi
+    ah_mount_native_test_dataset "$ZFS_DATASET"
     ah_ensure_zfs_test_dataset_access \
       "$USER" "$GID" "$ZFS_DATASET" "$MOUNTPOINT" "$ZFS_DATASET_WAS_CREATED"
   else
