@@ -593,7 +593,8 @@ fn relative(from: &Path, to: &Path) -> Result<PathBuf> {
     Ok(result)
 }
 
-#[cfg(test)]
+// The fixtures build Git directories out of Unix symlinks.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::io::Write;
