@@ -2298,6 +2298,29 @@ impl Server {
             api_routes
         };
 
+        // OSS single-user API-key login (Self-Hosted-Fleet.md §3.1): the
+        // `ApiKey` → HS256 session exchange and the `refresh_token` grant for
+        // those sessions. Both authenticate their own caller and are
+        // tenant-exempt (see `is_tenant_exempt_path`).
+        //
+        // Single-user open server only. On the real-hosted branch the merged
+        // platform router owns `/api/v1/auth/token` (the hosted OAuth token
+        // endpoint), so mounting it here too would make axum refuse the
+        // overlapping route; a multi-tenant server has no single deployment
+        // owner to issue a session for.
+        let api_routes = if hosted_cell.is_none()
+            && matches!(config.deployment_mode, crate::DeploymentMode::SingleUser)
+        {
+            api_routes
+                .route(
+                    "/auth/api-key/session",
+                    post(handlers::api_key_session::api_key_session),
+                )
+                .route("/auth/token", post(handlers::api_key_session::token_grant))
+        } else {
+            api_routes
+        };
+
         // Dev-only mock-push endpoint.  Mounted only when the
         // `test-mocks` Cargo feature is enabled.  The runtime guard
         // inside the handler returns 404 if the active platform-bot

@@ -99,19 +99,26 @@ ah login [--server <NAME|URL>] [--device-name <NAME>]
    ([Platform-Hosted-Front-Door-and-Identity.md](../platform/specs/Platform-Hosted-Front-Door-and-Identity.md):
    email/password, passkeys/WebAuthn, social OAuth, enterprise OIDC/SAML SSO, 2FA)
    and obtains a platform access + refresh token stored via `ah-rest-client`'s
-   `AuthMethod::Bearer`. Two acquisition modes:
-   - **Device flow (default) — headless/SSH safe.** `ah login` requests a device
-     code and prints a short verification URL + user code (GitHub-style); the
-     user opens that URL in _any_ browser on _any_ device, authenticates there
-     with whichever platform method their org allows (including passkey/SSO/2FA),
-     and approves; the CLI polls the token endpoint until approval. This is the
-     **only** mode that works on a headless box reached solely over SSH, so it is
-     the default. It requires a new platform endpoint (see note below).
-   - **Local browser + PKCE (`--browser`).** When the machine has a usable
-     browser, `ah login --browser` opens the platform sign-in page with an
-     `Authorization Code + PKCE` (RFC 7636) loopback redirect — fewer copy/paste
-     steps. Auto-selected when a browser and `$DISPLAY`/default-browser are
-     detected and stdin is a TTY; otherwise the CLI falls back to device flow.
+   `AuthMethod::Bearer`. The CLI **auto-selects** between two acquisition modes
+   by capability; `--browser` and `--device-code` force one. The default is
+   adaptive, not a fixed mode: the CLI uses the local-browser flow when a usable
+   browser and a TTY are present, and the device flow otherwise. (This is the
+   single normative statement of the default; [CLI/login.md](CLI/login.md) states
+   it the same way.)
+   - **Local browser + PKCE (`--browser`) — the interactive default.** When a
+     usable browser and a TTY are present, `ah login` opens the platform sign-in
+     page with an `Authorization Code + PKCE` (RFC 7636) loopback redirect —
+     fewer copy/paste steps. This is auto-selected in that case; `--device-code`
+     overrides it (e.g. to approve in the user's primary browser on another
+     device where their passkeys/password-manager live).
+   - **Device flow — the headless/SSH-safe fallback.** `ah login` requests a
+     device code and prints a short verification URL + user code (GitHub-style);
+     the user opens that URL in _any_ browser on _any_ device, authenticates
+     there with whichever platform method their org allows (including
+     passkey/SSO/2FA), and approves; the CLI polls the token endpoint until
+     approval. This is the **only** mode that works on a headless box reached
+     solely over SSH, so it is what the CLI falls back to when no usable local
+     browser is detected. It requires a new platform endpoint (see note below).
 
    `--no-sync` stops after this step (platform session only, no vault).
 
@@ -188,8 +195,10 @@ changed later with `ah credentials unlock-method`.
 A headless executor reached only over SSH cannot open a browser, cannot show a
 system passkey prompt, and has no interactive OS keychain. The supported paths:
 
-- **Interactive enrollment via device flow (recommended).** Run `ah login` over
-  SSH; approve on a laptop/phone. The browser approval grants the platform JWT and
+- **Interactive enrollment via device flow (the auto-selected mode here).** A
+  headless box has no usable local browser, so `ah login` falls back to the
+  device flow automatically; `--device-code` forces it when autodetection is
+  unreliable. Run `ah login` over SSH; approve on a laptop/phone. The browser approval grants the platform JWT and
   queues the pending device-enrollment request; the UMK is wrapped to the headless
   device's keypair by an already-enrolled `ah` instance (automatically if the
   approving laptop runs `ah`, otherwise via `ah credentials device approve

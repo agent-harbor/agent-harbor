@@ -445,7 +445,7 @@ const SELF_ENROLL_RATE_WINDOW_SECS: i64 = 60;
 /// exactly one user and the tenant middleware therefore resolves no user id.
 /// Owner scoping is uniform rather than mode-dependent: the single user owns
 /// their machine in exactly the way a hosted member owns theirs.
-const SINGLE_USER_PRINCIPAL_ID: &str = "single-user";
+pub(crate) const SINGLE_USER_PRINCIPAL_ID: &str = "single-user";
 
 /// The principal an owner-scoped decision is made for.
 ///

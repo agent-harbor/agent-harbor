@@ -297,10 +297,31 @@ pub async fn start_platform(root: &Path, log: &mut TestLog) -> Result<Platform> 
     start_platform_bound(root, log, &PlatformBind::default()).await
 }
 
+/// Start the platform on loopback with REST auth (API key + JWT secret) forced
+/// on, even though a loopback bind would not otherwise require it.
+///
+/// Self-Hosted-Fleet §3.1's OSS API-key login needs both: a key the client
+/// exchanges, and a session secret the server signs the exchanged JWT with (and
+/// then validates on `/executors/self-enroll`). Returns the `Platform` with
+/// `api_key` / `jwt_secret` populated so the test can seed a `[servers.<name>]`
+/// catalog entry and read the authenticated fleet view.
+pub async fn start_platform_authenticated(root: &Path, log: &mut TestLog) -> Result<Platform> {
+    start_platform_bound_forced(root, log, &PlatformBind::default(), true).await
+}
+
 pub async fn start_platform_bound(
     root: &Path,
     log: &mut TestLog,
     bind: &PlatformBind,
+) -> Result<Platform> {
+    start_platform_bound_forced(root, log, bind, false).await
+}
+
+async fn start_platform_bound_forced(
+    root: &Path,
+    log: &mut TestLog,
+    bind: &PlatformBind,
+    force_rest_auth: bool,
 ) -> Result<Platform> {
     let home = root.join("server-home");
     let state = root.join("server-state");
@@ -352,7 +373,7 @@ pub async fn start_platform_bound(
     // `Authorization: ApiKey`, which is not a session and has no JWT to present.
     // Both are unique per run: a fixed secret shared between two concurrent runs
     // would let one run's client authenticate against the other's server.
-    let (api_key, jwt_secret) = if bind.requires_rest_auth() {
+    let (api_key, jwt_secret) = if force_rest_auth || bind.requires_rest_auth() {
         (
             Some(format!("walk-key-{}", uuid::Uuid::new_v4())),
             Some(format!("walk-jwt-{}", uuid::Uuid::new_v4())),
@@ -362,8 +383,8 @@ pub async fn start_platform_bound(
     };
     if api_key.is_some() {
         log.record(
-            "rest auth: AH_API_KEY + AH_JWT_SECRET minted for a non-loopback bind \
-             (the guard takes either; self-enroll needs the JWT)",
+            "rest auth: AH_API_KEY + AH_JWT_SECRET minted (forced, or required by a \
+             non-loopback bind; the guard takes either, self-enroll needs the JWT)",
         );
     }
 

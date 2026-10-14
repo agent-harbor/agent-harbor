@@ -362,6 +362,12 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         || path == "/api/v1/auth/signup"
         || path == "/api/v1/auth/signin"
         || path == "/api/v1/auth/logout"
+        // Self-Hosted-Fleet §3.1: the OSS API-key session exchange and the
+        // refresh_token grant authenticate their own caller (an ApiKey header or
+        // a refresh token in the body), so they bypass the tenant resolver the
+        // same way the hosted auth-start routes do.
+        || path == "/api/v1/auth/api-key/session"
+        || path == "/api/v1/auth/token"
         || path == "/api/v1/auth/oauth/github"
         || path == "/api/v1/auth/oauth/github/callback"
         || path == "/api/v1/auth/passkeys/authentication/options"
