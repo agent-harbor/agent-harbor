@@ -592,6 +592,14 @@ impl SessionReport {
         ))
     }
 
+    /// A trusted launch observer established that no agent code ran.
+    #[must_use]
+    pub fn agent_never_started(&self) -> bool {
+        self.annotations
+            .iter()
+            .any(|note| note.kind == crate::session_settle::ANNOTATION_NOT_STARTED)
+    }
+
     /// The next action, which is the other half of the concise default.
     ///
     /// It names a command only when there is something to read. A run that
@@ -616,8 +624,13 @@ impl SessionReport {
                 if let Some(failure) = self.failure.as_deref().map(inert_text) {
                     if self.outcome.as_deref() == Some(TerminalOutcome::Failed.as_str()) {
                         return format!(
-                            "next: it failed; observed failure text (agent-supplied, unverified): {failure:?} — ah session report {} --artifacts has \
+                            "next: it failed; {}: {failure:?} — ah session report {} --artifacts has \
                              the run's full log",
+                            if self.agent_never_started() {
+                                "Agent Harbor failure"
+                            } else {
+                                "observed failure text (agent-supplied, unverified)"
+                            },
                             self.subject_id
                         );
                     }
@@ -791,6 +804,20 @@ pub fn reports_dir() -> Result<PathBuf> {
         .context("could not determine the Agent Harbor daemon database path")?;
     let base = database.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
     Ok(base.join(REPORTS_DIRECTORY))
+}
+
+/// Capture host settlement state before launch scrubs its internal environment.
+/// Reporting is best effort, but a missing store must be visible to operators.
+pub fn launch_reports_dir() -> Option<PathBuf> {
+    match reports_dir().and_then(|dir| {
+        std::path::absolute(dir).context("could not make the launch report store absolute")
+    }) {
+        Ok(dir) => Some(dir),
+        Err(error) => {
+            tracing::warn!(%error, "could not resolve launch report store");
+            None
+        }
+    }
 }
 
 /// The file holding `subject_id`'s report, inside `dir`.

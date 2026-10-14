@@ -145,16 +145,24 @@ fn report_command_supervisor_exit(exit: &ah_proc_contain::command_supervisor::Ex
 /// about scheduling changes; only the stack under it does.
 fn main() -> Result<()> {
     #[cfg(unix)]
+    let report_store = std::env::args_os()
+        .nth(1)
+        .filter(|arg| arg == ah_proc_contain::command_supervisor::ARGUMENT)
+        .and_then(|_| ah_cli::session_report::launch_reports_dir());
+    #[cfg(unix)]
     if let Some(exit) = ah_proc_contain::command_supervisor::run_if_requested_observed(|event| {
         let Ok(id) = std::env::var("AH_SESSION_ID") else {
             return;
         };
+        let Some(dir) = &report_store else {
+            return;
+        };
         match event {
             ah_proc_contain::command_supervisor::CommandEvent::BeforeTeardown => {
-                ah_cli::session_settle::observe_before_teardown(&id);
+                ah_cli::session_settle::observe_before_teardown(dir, &id);
             }
             ah_proc_contain::command_supervisor::CommandEvent::NotStarted => {
-                ah_cli::session_settle::observe_agent_not_started(&id);
+                ah_cli::session_settle::observe_agent_not_started(dir, &id);
             }
             ah_proc_contain::command_supervisor::CommandEvent::Started => {}
         }

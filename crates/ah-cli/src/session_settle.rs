@@ -274,7 +274,10 @@ fn hardened_git(dir: &Path) -> Command {
 /// or info/attributes. GIT_ATTR_SOURCE alone does not disable info/attributes;
 /// a process still running could install both a driver and that file after the
 /// preflight check. Only object storage and the working tree are shared here.
-fn isolated_status_command(path: &Path) -> Result<(Command, tempfile::TempDir), String> {
+fn isolated_status_command(
+    path: &Path,
+    root: &Path,
+) -> Result<(Command, tempfile::TempDir), String> {
     let resolve = |args: &[&str]| -> Result<String, String> {
         let output = hardened_git(path).args(args).output().map_err(|error| error.to_string())?;
         if !output.status.success() {
@@ -298,8 +301,7 @@ fn isolated_status_command(path: &Path) -> Result<(Command, tempfile::TempDir), 
         "info/exclude",
     ])?;
     let format = resolve(&["rev-parse", "--show-object-format"])?;
-    let root = crate::session_report::reports_dir().map_err(|error| error.to_string())?;
-    std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
     let dir = tempfile::Builder::new()
         .prefix("git-inspection-")
         .tempdir_in(root)
@@ -383,11 +385,18 @@ fn isolated_status_command(path: &Path) -> Result<(Command, tempfile::TempDir), 
 /// are not, because reading them would run git inside each submodule with that
 /// submodule's own configuration.
 pub fn check_working_copy(path: &Path) -> Result<WorkingCopyState, String> {
-    check_working_copy_before_status(path, || {})
+    let root = crate::session_report::reports_dir().map_err(|error| error.to_string())?;
+    check_working_copy_in(path, &root)
+}
+
+/// Inspect using a launch-resolved scratch directory, independent of environment.
+pub fn check_working_copy_in(path: &Path, root: &Path) -> Result<WorkingCopyState, String> {
+    check_working_copy_before_status(path, root, || {})
 }
 
 fn check_working_copy_before_status(
     path: &Path,
+    root: &Path,
     before_status: impl FnOnce(),
 ) -> Result<WorkingCopyState, String> {
     if !path.is_dir() {
@@ -420,7 +429,7 @@ fn check_working_copy_before_status(
         ));
     }
     before_status();
-    let (mut status_command, _inspection) = isolated_status_command(&repository)?;
+    let (mut status_command, _inspection) = isolated_status_command(&repository, root)?;
     let status = status_command
         .args([
             "status",
@@ -566,7 +575,7 @@ fn linux_parent_pid(proc_root: &Path, pid: u32) -> Option<u32> {
 /// Preserve AH's own observation before the recorder destroys the evidence.
 /// This writes the existing AH report, outside the agent-writable artifacts
 /// grant; final settlement merges this annotation, never agent-written files.
-pub fn observe_before_teardown(session_id: &str) {
+pub fn observe_before_teardown(dir: &Path, session_id: &str) {
     let Some(survivors) = surviving_session_processes(session_id) else {
         return;
     };
@@ -574,6 +583,7 @@ pub fn observe_before_teardown(session_id: &str) {
         return;
     }
     preserve_annotations(
+        dir,
         session_id,
         annotate(&SettleObservations {
             survivors: Some(&survivors),
@@ -583,8 +593,9 @@ pub fn observe_before_teardown(session_id: &str) {
 }
 
 /// Save a trusted exec failure before outer settlement loses its launch stage.
-pub fn observe_agent_not_started(session_id: &str) {
+pub fn observe_agent_not_started(dir: &Path, session_id: &str) {
     preserve_annotations(
+        dir,
         session_id,
         annotate(&SettleObservations {
             agent_never_started: true,
@@ -594,13 +605,12 @@ pub fn observe_agent_not_started(session_id: &str) {
 }
 
 /// Persist observations from a trusted owner, outside the artifacts grant.
-fn preserve_annotations(session_id: &str, notes: Vec<ReportAnnotation>) {
+fn preserve_annotations(dir: &Path, session_id: &str, notes: Vec<ReportAnnotation>) {
     let result = (|| -> anyhow::Result<()> {
-        let dir = crate::session_report::reports_dir()?;
-        let mut report = crate::session_report::load_report(&dir, session_id)?;
+        let mut report = crate::session_report::load_report(dir, session_id)?;
         report.annotations.retain(|note| !notes.iter().any(|new| new.kind == note.kind));
         report.annotations.extend(notes);
-        crate::session_report::store_report(&dir, &report)?;
+        crate::session_report::store_report(dir, &report)?;
         Ok(())
     })();
     if let Err(error) = result {
@@ -612,6 +622,7 @@ fn preserve_annotations(session_id: &str, notes: Vec<ReportAnnotation>) {
 /// namespace teardown. These PIDs are explicitly in the workload namespace.
 #[cfg(target_os = "linux")]
 pub(crate) fn sandbox_workload_observer(
+    dir: PathBuf,
     session_id: String,
 ) -> (
     sandbox_core::process::workload_observation::WorkloadObserver,
@@ -629,7 +640,7 @@ pub(crate) fn sandbox_workload_observer(
         WorkloadObservation::Started => {
             seen_started.store(true, Ordering::SeqCst);
         }
-        WorkloadObservation::NotStarted => observe_agent_not_started(&session_id),
+        WorkloadObservation::NotStarted => observe_agent_not_started(&dir, &session_id),
         WorkloadObservation::Survivor { pid, name } => {
             if let Ok(mut survivors) = survivors.lock() {
                 survivors.push(SurvivingProcess {
@@ -647,7 +658,7 @@ pub(crate) fn sandbox_workload_observer(
                 for note in &mut notes {
                     note.text.push_str(" (PIDs are in the workload namespace)");
                 }
-                preserve_annotations(&session_id, notes);
+                preserve_annotations(&dir, &session_id, notes);
             }
         }
     });
@@ -657,11 +668,11 @@ pub(crate) fn sandbox_workload_observer(
 /// A preflight failure is a substrate fact, not an inference from agent text.
 /// Disarm when handing execution to a substrate that may run the agent. A
 /// successful exec replaces the image and does not drop this guard.
-pub(crate) struct LaunchPreparation(Option<String>);
+pub(crate) struct LaunchPreparation(Option<(PathBuf, String)>);
 
 impl LaunchPreparation {
-    pub(crate) fn new(session_id: Option<String>) -> Self {
-        Self(session_id)
+    pub(crate) fn new(dir: Option<PathBuf>, session_id: Option<String>) -> Self {
+        Self(dir.zip(session_id))
     }
     pub(crate) fn handoff(&mut self) {
         self.0 = None;
@@ -670,8 +681,8 @@ impl LaunchPreparation {
 
 impl Drop for LaunchPreparation {
     fn drop(&mut self) {
-        if let Some(id) = &self.0 {
-            observe_agent_not_started(id);
+        if let Some((dir, id)) = &self.0 {
+            observe_agent_not_started(dir, id);
         }
     }
 }
@@ -909,7 +920,7 @@ mod tests {
             "-qm",
             "init",
         ]);
-        let result = check_working_copy_before_status(dir.path(), || {
+        let result = check_working_copy_before_status(dir.path(), &root, || {
             // A survivor adds these after the real preflight inspection, before
             // the real status command. This also pins production's use of the
             // isolated command, not just the safety of an unused helper.

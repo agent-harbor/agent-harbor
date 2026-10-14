@@ -3040,7 +3040,7 @@ fn resolve_esc_action(
 pub struct RecordArgs {
     /// Launcher-owned observation before recording teardown destroys process evidence.
     #[arg(skip)]
-    pub before_teardown: Option<fn(&str)>,
+    pub before_teardown: Option<ah_recorder::passthrough_recorder::SessionExitObserver>,
     /// Command to execute
     #[arg(required = true)]
     pub command: String,
@@ -5151,7 +5151,7 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
 
     // Configure the passthrough recorder
     let config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
-        before_teardown: args.session_id.clone().zip(args.before_teardown),
+        before_teardown: args.session_id.clone().zip(args.before_teardown.clone()),
         command: args.command,
         args: args.args,
         env_vars,
@@ -8216,8 +8216,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         process_exit_code = Some(exit_code);
                         // Snapshot process evidence before exit notifications can
                         // trigger teardown elsewhere, as well as our finalizer.
-                        if let Some((id, observe)) = args.session_id.as_deref().zip(args.before_teardown) {
-                            observe(id);
+                        if let Some((id, observe)) = args.session_id.as_deref().zip(args.before_teardown.as_ref()) {
+                            (observe.observe)(&observe.context, id);
                         }
 
 

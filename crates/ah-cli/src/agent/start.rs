@@ -5396,8 +5396,13 @@ impl AgentStartArgs {
 
     /// Run the agent start command.
     pub async fn run(mut self) -> anyhow::Result<()> {
-        let mut launch_preparation =
-            crate::session_settle::LaunchPreparation::new(self.session_id.clone());
+        // Capture once: the workload environment deliberately loses AH_HOME and
+        // AH_DAEMON_DB_PATH before sandbox construction and lifecycle callbacks.
+        let report_store = crate::session_report::launch_reports_dir();
+        let mut launch_preparation = crate::session_settle::LaunchPreparation::new(
+            report_store.clone(),
+            self.session_id.clone(),
+        );
         // TPWI M17: the third-party-grant policy floor is resolved BEFORE any
         // side effect — including the remote dispatch immediately below, which
         // sends the task to a server. See `enforce_third_party_policy_floor`.
@@ -6605,10 +6610,10 @@ impl AgentStartArgs {
                     config.working_dir
                 );
 
-                let observation = self
-                    .session_id
-                    .as_ref()
-                    .map(|id| crate::session_settle::sandbox_workload_observer(id.clone()));
+                let observation =
+                    self.session_id.as_ref().zip(report_store.as_ref()).map(|(id, dir)| {
+                        crate::session_settle::sandbox_workload_observer(dir.clone(), id.clone())
+                    });
                 let observed_execution = observation.as_ref().zip(self.session_id.as_ref()).map(
                     |((observer, _), id)| {
                         (("AH_SESSION_ID".to_string(), id.clone()), observer.clone())
@@ -6621,7 +6626,9 @@ impl AgentStartArgs {
                         observation.as_ref().zip(self.session_id.as_ref())
                     {
                         if !started.load(std::sync::atomic::Ordering::SeqCst) {
-                            crate::session_settle::observe_agent_not_started(id);
+                            if let Some(dir) = &report_store {
+                                crate::session_settle::observe_agent_not_started(dir, id);
+                            }
                         }
                     }
                 }

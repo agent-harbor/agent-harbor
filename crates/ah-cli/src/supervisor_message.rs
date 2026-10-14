@@ -126,7 +126,7 @@ pub async fn send(
     .await?;
     match response {
         SupervisorNotifyResponse::MessageDispatched { mut outcome } => {
-            outcome.note = "dispatched via this launch's supervisor Unix endpoint".into();
+            outcome.note.push_str("; dispatched via this launch's supervisor Unix endpoint");
             Ok(outcome)
         }
         SupervisorNotifyResponse::Refused { reason } => {

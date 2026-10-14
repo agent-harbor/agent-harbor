@@ -78,7 +78,9 @@ struct Harness {
 
 impl Harness {
     fn new(name: &str) -> Self {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-report/r6");
+        std::fs::create_dir_all(&root).unwrap();
+        let tmp = tempfile::tempdir_in(root.canonicalize().unwrap()).expect("tempdir");
         let repo = tmp.path().join("repo");
         init_repo(&repo);
         let home = tmp.path().join("h");
@@ -217,7 +219,10 @@ for line in sys.stdin:
             .env("AH_CLAUDE_BINARY", self.bin.join("claude"))
             .env("AH_CODEX_BINARY", self.bin.join("codex"))
             .env("AH_DETACHED_RUNS_DIR", self.home.join("detached-runs"))
-            .env("AH_LOG_LEVEL", "error")
+            .env("AH_LOG_LEVEL", "warn")
+            .env("HOME", self.tmp.path())
+            .env("XDG_DATA_HOME", self.tmp.path().join("xdg-data"))
+            .env("XDG_CONFIG_HOME", self.tmp.path().join("xdg-config"))
             .env("OPENAI_API_KEY", "sk-sub-session-reporting-fixture")
             .env("ANTHROPIC_API_KEY", "sk-ant-sub-session-reporting-fixture")
             .env_remove("AH_SESSION_ID")
@@ -636,18 +641,26 @@ fn a_sandboxed_sub_session_can_send_its_blocker_command() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_background_job_still_running_at_settle_is_annotated() {
-    background_job_annotation(false);
+    background_job_annotation(false, false);
 }
 
 /// The same retirement assertion from the default sandbox posture.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_sandboxed_background_job_still_running_at_settle_is_annotated() {
-    background_job_annotation(true);
+    background_job_annotation(true, false);
+}
+
+/// Run the real start path without the outer recorder. This catches a sandbox
+/// observer that loses its store at the env scrub even without outer settlement.
+#[cfg(target_os = "linux")]
+#[test]
+fn r6_sandbox_observation_survives_scrub_without_recorder() {
+    background_job_annotation(true, true);
 }
 
 #[cfg(target_os = "linux")]
-fn background_job_annotation(sandbox: bool) {
+fn background_job_annotation(sandbox: bool, no_record: bool) {
     for detached in [false, true] {
         let mut harness = Harness::new("background-job-annotation");
         harness.sandbox = sandbox;
@@ -664,13 +677,18 @@ fn background_job_annotation(sandbox: bool) {
         harness.fake_agent(
             "claude",
             &format!(
-                "{job} </dev/null >/dev/null 2>&1 &\n\
+                "[ -z \"${{AH_HOME+x}}\" ] && [ -z \"${{AH_DAEMON_DB_PATH+x}}\" ] || exit 89\n{job} </dev/null >/dev/null 2>&1 &\n\
              echo $! > '{}'\n\
              write_report 'outcome: done — tests are running'\necho started\nexit 0",
                 pid_file.display()
             ),
         );
-        let id = harness.launch("claude", &["--non-interactive"], Some("parent-session-1"));
+        let extra = if no_record {
+            vec!["--non-interactive", "--no-record"]
+        } else {
+            vec!["--non-interactive"]
+        };
+        let id = harness.launch("claude", &extra, Some("parent-session-1"));
         let stored = harness.settled(&id);
         let pid = std::fs::read_to_string(&pid_file).expect("the stand-in recorded its job");
         let background = stored["annotations"]
@@ -809,7 +827,9 @@ mod settlement {
         /// the launching environment names — and point this process's
         /// environment at it.
         async fn launched(name: &str, unit: &'static str, parent: Option<&str>) -> Self {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-report/r6");
+            std::fs::create_dir_all(&root).unwrap();
+            let dir = tempfile::tempdir_in(root.canonicalize().unwrap()).expect("tempdir");
             let home = dir.path().join("h");
             std::fs::create_dir_all(&home).expect("create AH_HOME");
             std::fs::write(dir.path().join("config.toml"), "").expect("write an empty config");
@@ -834,6 +854,11 @@ mod settlement {
             let id = uuid::Uuid::new_v4().to_string();
             let environment = Environment::set(&[
                 ("AH_HOME", Some(home.as_os_str())),
+                ("HOME", Some(dir.path().as_os_str())),
+                (
+                    "XDG_DATA_HOME",
+                    Some(dir.path().join("xdg-data").as_os_str()),
+                ),
                 ("AH_DAEMON_DB_PATH", Some(database.as_os_str())),
                 (
                     "AH_RECORDINGS_DIR",
@@ -1128,7 +1153,10 @@ mod settlement {
                 session_socket_grace_period_ms: 0,
                 before_teardown: Some((
                     session.id.clone(),
-                    ah_cli::session_settle::observe_before_teardown,
+                    ah_recorder::passthrough_recorder::SessionExitObserver {
+                        context: session.home.join("session-reports"),
+                        observe: ah_cli::session_settle::observe_before_teardown,
+                    },
                 )),
                 ..Default::default()
             };

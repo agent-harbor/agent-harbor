@@ -1078,6 +1078,7 @@ async fn publish_terminal_state(
         // summarises, so the two cannot disagree.
         Ok(report) => finished
             .with_cause(report.failure.as_deref())
+            .with_agent_harbor_cause(report.agent_never_started())
             .with_reported_outcome(report.reported_outcome())
             .with_annotations(
                 report.annotations.iter().map(|annotation| annotation.label.clone()).collect(),
@@ -1269,7 +1270,13 @@ fn finish_detached_report(
         .run_dir
         .map(|dir| vec![("detached log", dir.join(DETACHED_LOG_NAME))])
         .unwrap_or_default();
-    let earlier = crate::session_report::load_report(dir, &finished.subject_id).ok();
+    let earlier = match crate::session_report::load_report(dir, &finished.subject_id) {
+        Ok(report) => Some(report),
+        Err(error) => {
+            tracing::warn!(%error, session_id = %finished.subject_id, "could not load earlier settlement report");
+            None
+        }
+    };
     let failure = earlier.as_ref().and_then(|report| report.failure.as_deref()).or(detail.failure);
 
     let report_file = report_path.map(crate::session_settle::read_report_file);
@@ -1301,7 +1308,9 @@ fn finish_detached_report(
         .map(|report| report.launch_uncommitted.clone())
         .unwrap_or_default();
     let parent_session = earlier.as_ref().and_then(|report| report.parent_session.clone());
-    let working_copy_state = working_copy.as_deref().map(crate::session_settle::check_working_copy);
+    let working_copy_state = working_copy
+        .as_deref()
+        .map(|path| crate::session_settle::check_working_copy_in(path, dir));
     let survivors = crate::session_settle::surviving_session_processes(&finished.subject_id);
     let mut annotations =
         crate::session_settle::annotate(&crate::session_settle::SettleObservations {

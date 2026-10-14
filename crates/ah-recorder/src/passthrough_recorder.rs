@@ -216,7 +216,13 @@ pub fn retry_failed_start_retirement(error: &anyhow::Error) -> Option<Result<()>
 }
 
 /// Observe a session's process exit before its remaining jobs are retired.
-pub type SessionExitObserver = fn(&str);
+#[derive(Debug, Clone)]
+pub struct SessionExitObserver {
+    /// Launch-resolved context, kept outside the workload environment.
+    pub context: std::path::PathBuf,
+    /// Called before retirement with that context and the session id.
+    pub observe: fn(&std::path::Path, &str),
+}
 
 /// Configuration for the passthrough recorder
 #[derive(Debug, Clone)]
@@ -2457,7 +2463,7 @@ impl PassthroughRecorder {
                             // Capture before notifying followers or retiring the
                             // process tree: either can destroy this evidence.
                             if let Some((id, observe)) = &self.config.before_teardown {
-                                observe(id);
+                                (observe.observe)(&observe.context, id);
                             }
                             info!(?code, "Process exited");
                             exit_status = ExitStatus { code };

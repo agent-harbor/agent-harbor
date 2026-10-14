@@ -696,6 +696,7 @@ async fn r5_parent_message_cli_uses_the_carried_socket_and_fixed_upstream() {
     log.output("parent message CLI", &output);
     assert!(output.status.success(), "CLI failed");
     assert!(String::from_utf8_lossy(&output.stdout).contains("supervisor Unix endpoint"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("dispatched to server"));
     let request = response.await.unwrap();
     log.note(&request);
     assert!(

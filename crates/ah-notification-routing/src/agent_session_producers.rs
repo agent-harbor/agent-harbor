@@ -416,6 +416,8 @@ pub struct FinishedRun {
     /// [`FinishedRun::with_cause`], which bounds it; [`finished_summary`] names
     /// it only when the run failed.
     pub cause: Option<String>,
+    /// True only when a trusted observer established that the agent never ran.
+    pub agent_harbor_cause: bool,
     /// The `outcome:` line of the session's own report. See [`ReportedOutcome`].
     pub reported_outcome: Option<ReportedOutcome>,
     /// What Agent Harbor checked at settle and found worth a reader's attention,
@@ -547,6 +549,7 @@ impl FinishedRun {
             run_steps: Vec::new(),
             elapsed,
             cause: None,
+            agent_harbor_cause: false,
             reported_outcome: None,
             annotations: Vec::new(),
         }
@@ -570,6 +573,7 @@ impl FinishedRun {
             run_steps: Vec::new(),
             elapsed,
             cause: None,
+            agent_harbor_cause: false,
             reported_outcome: None,
             annotations: Vec::new(),
         }
@@ -601,6 +605,13 @@ impl FinishedRun {
         self.cause = cause
             .map(|cause| one_bounded_line(cause, CAUSE_MAX_CHARS))
             .filter(|cause| !cause.is_empty());
+        self
+    }
+
+    /// Label a pre-agent launch failure as Agent Harbor's own account.
+    #[must_use]
+    pub fn with_agent_harbor_cause(mut self, trusted: bool) -> Self {
+        self.agent_harbor_cause = trusted;
         self
     }
 
@@ -677,7 +688,12 @@ pub fn finished_summary(run: &FinishedRun) -> String {
     if run.outcome == TerminalOutcome::Failed {
         if let Some(cause) = &run.cause {
             summary.push_str(&format!(
-                "; observed failure text (agent-supplied, unverified): {cause:?}"
+                "; {}: {cause:?}",
+                if run.agent_harbor_cause {
+                    "Agent Harbor failure"
+                } else {
+                    "observed failure text (agent-supplied, unverified)"
+                }
             ));
         }
     }

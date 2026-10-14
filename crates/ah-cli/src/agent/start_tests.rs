@@ -11139,3 +11139,128 @@ fn test_create_vm_orchestrator_auto_prefers_lima_for_linux_guest_on_macos() {
         }
     }
 }
+
+/// Reproduce R6 with the production scrub and trusted lifecycle consumer. The
+/// process-level sandbox regression additionally exercises run() and its helper.
+#[cfg(target_os = "linux")]
+#[test]
+fn r6_settlement_survives_the_launch_environment_scrub() {
+    use crate::session_report::{load_report, reports_dir, start_report};
+    use sandbox_core::process::workload_observation::WorkloadObservation;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-report/r6");
+    std::fs::create_dir_all(&root).unwrap();
+    let dir = tempfile::tempdir_in(&root).unwrap();
+    let log = root.join(format!("scrub-{}.log", uuid::Uuid::new_v4()));
+    let originals: Vec<_> = INTERNAL_ENV_VARS
+        .iter()
+        .chain(["XDG_DATA_HOME"].iter())
+        .map(|key| (*key, std::env::var_os(key)))
+        .collect();
+    std::env::set_var("AH_HOME", dir.path().join("home"));
+    std::env::set_var(
+        "AH_DAEMON_DB_PATH",
+        dir.path().join("database/daemon.sqlite"),
+    );
+    std::env::set_var("XDG_DATA_HOME", dir.path().join("fallback"));
+    let store = reports_dir().unwrap();
+    for id in ["survivor", "exec-failed", "preflight-failed"] {
+        start_report(
+            &store,
+            id,
+            "claude",
+            "workers",
+            &[],
+            &Default::default(),
+            &[],
+        )
+        .unwrap();
+    }
+    let guard = crate::session_settle::LaunchPreparation::new(
+        Some(store.clone()),
+        Some("preflight-failed".into()),
+    );
+    scrub_internal_env_vars();
+    assert!(std::env::var_os("AH_HOME").is_none());
+    let (observer, _) =
+        crate::session_settle::sandbox_workload_observer(store.clone(), "survivor".into());
+    observer(WorkloadObservation::Started);
+    observer(WorkloadObservation::Survivor {
+        pid: 42,
+        name: "sleep".into(),
+    });
+    observer(WorkloadObservation::ObservedExit);
+    let (observer, _) =
+        crate::session_settle::sandbox_workload_observer(store.clone(), "exec-failed".into());
+    observer(WorkloadObservation::NotStarted);
+    drop(guard);
+    let reports: Vec<_> = ["survivor", "exec-failed", "preflight-failed"]
+        .iter()
+        .map(|id| load_report(&store, id).unwrap())
+        .collect();
+    for (key, value) in originals {
+        match value {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    }
+    std::fs::write(&log, format!("{reports:#?}")).unwrap();
+    for (report, kind) in
+        reports.iter().zip(["background-job", "agent-not-started", "agent-not-started"])
+    {
+        assert!(
+            report.annotations.iter().any(|note| note.kind == kind),
+            "missing {kind}; log={}",
+            log.display()
+        );
+    }
+}
+
+/// Proven pre-agent errors are AH's account in both concise reports and events.
+#[test]
+fn r6_pre_agent_failure_has_trusted_provenance() {
+    use ah_notification_routing::{FinishedRun, TerminalOutcome, finished_summary};
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-report/r6");
+    std::fs::create_dir_all(&root).unwrap();
+    let dir = tempfile::tempdir_in(&root).unwrap();
+    let mut report = crate::session_report::start_report(
+        dir.path(),
+        "not-started",
+        "claude",
+        "workers",
+        &[],
+        &Default::default(),
+        &[],
+    )
+    .unwrap();
+    report.state = crate::session_report::ReportState::Finished;
+    report.outcome = Some("failed".into());
+    report.failure = Some("sandbox setup failed".into());
+    report.annotations =
+        crate::session_settle::annotate(&crate::session_settle::SettleObservations {
+            agent_never_started: true,
+            ..Default::default()
+        });
+    let run = FinishedRun::session(
+        "not-started",
+        "claude",
+        TerminalOutcome::Failed,
+        std::time::Duration::ZERO,
+    )
+    .with_cause(report.failure.as_deref())
+    .with_agent_harbor_cause(report.agent_never_started());
+    let texts = [report.next_action(), finished_summary(&run)];
+    let log = root.join(format!("provenance-{}.log", uuid::Uuid::new_v4()));
+    std::fs::write(&log, texts.join("\n")).unwrap();
+    for text in texts {
+        assert!(
+            text.contains("Agent Harbor failure: \"sandbox setup failed\""),
+            "{}: {text}",
+            log.display()
+        );
+        assert!(
+            !text.contains("agent-supplied, unverified"),
+            "{}: {text}",
+            log.display()
+        );
+    }
+}

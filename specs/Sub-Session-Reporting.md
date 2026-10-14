@@ -166,7 +166,10 @@ a launched session that raises a blocker is waiting for you.
     parent, or the launcher's environment named one — and never for a
     top-level launch, which was not asked to write one. A launch that fails
     before its agent runs is annotated as "the agent never started", not as
-    an agent that failed to write a report.
+    an agent that failed to write a report. The host resolves the report store
+    once before scrubbing its internal launch environment and passes that path
+    to lifecycle observers and the preflight guard. Settlement never rediscovers
+    that store from the scrubbed environment; failures to load it warn.
   - _a background job still running_: on Linux, any live process whose
     environment carries the session's `AH_SESSION_ID` after its main process
     exits and before the command supervisor terminates remaining processes, other
@@ -189,7 +192,8 @@ a launched session that raises a blocker is waiting for you.
   at most 300 characters with control characters removed, quoted and labelled
   as observed, agent-supplied and unverified text; a log line is not proof of
   its claimed cause. The concise report's `next:` line applies the same label
-  and quotation rule.
+  and quotation rule. When a trusted launch observer establishes that the agent
+  never started, the failure is labelled as Agent Harbor's own failure instead.
 - **Triage without opening every report.** The `outcome:` line is surfaced in
   `session.finished`'s summary, `ah session list` and the WebUI. Only the word
   travels, parsed into a closed vocabulary —
