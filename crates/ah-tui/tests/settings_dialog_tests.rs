@@ -246,34 +246,162 @@ fn test_scope_display_names() {
     );
 }
 
-/// Verifies that the User scope resolves its config path to ~/.config/agent-harbor/config.toml.
+/// Sets/removes environment variables for one test and restores them on
+/// drop. nextest runs every test in its own process, so tests using it cannot
+/// race each other.
+struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+impl EnvGuard {
+    fn new(vars: &[(&'static str, Option<&std::ffi::OsStr>)]) -> Self {
+        let saved = vars.iter().map(|(key, _)| (*key, std::env::var_os(key))).collect();
+        for (key, value) in vars {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        Self(saved)
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (key, value) in &self.0 {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+/// Verifies that the User scope resolves its config path the way the loader
+/// does (Self-Hosted-Fleet M8): `user-config-location = "xdg"` (here through
+/// `AH_USER_CONFIG_LOCATION`) puts it at `$XDG_CONFIG_HOME/agent-harbor/config.toml`
+/// on every OS, rather than at a hard-coded `$HOME/.config` path.
 #[test]
 fn test_config_path_resolution_user() {
     let (mut log, log_path) = common::create_test_log("config_path_user");
     let log_hint = log_path.display().to_string();
 
-    let scope = ConfigurationScope::User;
-    let path = scope.config_path(None);
+    let temp = tempdir().expect("create temp dir");
+    let xdg = temp.path().join("xdg");
+    let _env = EnvGuard::new(&[
+        ("AH_HOME", None),
+        ("AH_USER_CONFIG_LOCATION", Some(std::ffi::OsStr::new("xdg"))),
+        ("XDG_CONFIG_HOME", Some(xdg.as_os_str())),
+    ]);
 
+    let path = ConfigurationScope::User.config_path(None);
     writeln!(log, "User config path: {:?}", path).expect("write log");
 
-    assert!(
-        path.is_some(),
-        "User config path should resolve (log: {log_hint})"
+    assert_eq!(
+        path,
+        Some(xdg.join("agent-harbor").join("config.toml")),
+        "User scope must resolve through user-config-location (log: {log_hint})"
     );
-    let path = path.unwrap();
-    // Normalize separators for cross-platform comparison: on Windows, PathBuf
-    // uses backslashes, but the directory names themselves are the same.
-    let normalized = path.to_string_lossy().replace('\\', "/");
-    assert!(
-        normalized.contains(".config/agent-harbor"),
-        "Should be in .config/agent-harbor, got: {} (log: {log_hint})",
-        normalized
+}
+
+/// Self-Hosted-Fleet **M8**, User scope: a save from the Settings dialog lands
+/// in the RESOLVED user file (here an explicit `AH_USER_CONFIG_LOCATION`
+/// path, as a dotfiles setup would use), commits through the compare-and-swap
+/// path, and keeps every key the dialog does not own.
+#[test]
+fn test_settings_dialog_user_scope_saves_to_resolved_path() {
+    let (mut log, log_path) = common::create_test_log("user_scope_resolved_path");
+    let log_hint = log_path.display().to_string();
+
+    let temp = tempdir().expect("create temp dir");
+    let resolved = temp.path().join("dotfiles").join("agent-harbor.toml");
+    let home = temp.path().join("home");
+    let _env = EnvGuard::new(&[
+        ("AH_HOME", None),
+        ("AH_USER_CONFIG_LOCATION", Some(resolved.as_os_str())),
+        ("HOME", Some(home.as_os_str())),
+        ("XDG_CONFIG_HOME", Some(temp.path().join("xdg").as_os_str())),
+    ]);
+    std::fs::create_dir_all(resolved.parent().unwrap()).expect("mkdir dotfiles");
+    std::fs::write(
+        &resolved,
+        "[servers.hub]\nurl = \"https://hub.example.com\"\napi_key_file = \"/keys/hub\"\n",
+    )
+    .expect("seed resolved user config");
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+    state.config_scope = ConfigurationScope::User;
+    state.general.theme = "user-scope-theme".to_string();
+    assert_eq!(state.resolved_config_path(), Some(resolved.clone()));
+
+    state.save_to_scope(&settings).expect("save_to_scope should succeed");
+
+    let contents = std::fs::read_to_string(&resolved).expect("read resolved config");
+    writeln!(log, "Resolved config after save:\n{contents}").expect("write log");
+    let doc: toml::Value = contents.parse().expect("saved config parses");
+    assert_eq!(
+        doc.get("general").and_then(|g| g.get("theme")).and_then(|v| v.as_str()),
+        Some("user-scope-theme"),
+        "the dialog's key must land in the resolved file (log: {log_hint})"
+    );
+    assert_eq!(
+        doc.get("servers")
+            .and_then(|s| s.get("hub"))
+            .and_then(|h| h.get("api_key_file"))
+            .and_then(|v| v.as_str()),
+        Some("/keys/hub"),
+        "[servers.hub] must survive a User-scope save (log: {log_hint})"
     );
     assert!(
-        normalized.ends_with("config.toml"),
-        "Should end with config.toml, got: {} (log: {log_hint})",
-        normalized
+        !temp.path().join("xdg").join("agent-harbor").join("config.toml").exists()
+            && !home.join(".config").join("agent-harbor").join("config.toml").exists(),
+        "nothing may be written at a per-platform path (log: {log_hint})"
+    );
+}
+
+/// Clearing a dialog-owned optional setting persists: the save REMOVES the
+/// key instead of leaving the previous value in the file (the patch-based save
+/// must not regress the old whole-file rewrite, which dropped it implicitly).
+#[test]
+fn test_settings_dialog_save_removes_cleared_owned_keys() {
+    let (mut log, log_path) = common::create_test_log("save_removes_cleared_keys");
+    let log_hint = log_path.display().to_string();
+
+    let temp = tempdir().expect("create temp dir");
+    let project_root = temp.path().to_path_buf();
+    let config_path = ConfigurationScope::Project
+        .config_path(Some(&project_root))
+        .expect("config path should resolve");
+    std::fs::create_dir_all(config_path.parent().unwrap()).expect("mkdir .agents");
+    std::fs::write(
+        &config_path,
+        "[agent]\nmcp-config-path = \"/old/mcp.json\"\nkeep = 1\n\n\
+         [default-agents]\nagents = [{ software = \"claude\" }]\n",
+    )
+    .expect("seed config");
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, Some(project_root.clone()));
+    state.config_scope = ConfigurationScope::Project;
+    state.agent.mcp_config_path = None;
+    state.active_agents.enabled_agents.clear();
+    state.save_to_scope(&settings).expect("save_to_scope should succeed");
+
+    let contents = std::fs::read_to_string(&config_path).expect("read config");
+    writeln!(log, "Config after save:\n{contents}").expect("write log");
+    let doc: toml::Value = contents.parse().expect("saved config parses");
+    let agent = doc.get("agent").expect("[agent] stays");
+    assert!(
+        agent.get("mcp-config-path").is_none(),
+        "a cleared MCP config path must be removed (log: {log_hint})"
+    );
+    assert_eq!(
+        agent.get("keep").and_then(|v| v.as_integer()),
+        Some(1),
+        "a foreign key next to it must survive (log: {log_hint})"
+    );
+    assert!(
+        doc.get("default-agents").and_then(|d| d.get("agents")).is_none(),
+        "clearing every default agent must remove the list (log: {log_hint})"
     );
 }
 

@@ -68,6 +68,12 @@ layer comes from:
    `user-config-location` from it, and only then resolves and loads the user
    layer.
 
+The first of steps 2 and 3 that is set decides. A value it rejects (a
+relative path, or a bare `~`, which names a directory) does not hand the
+decision to the next step: the user file is the per-platform default, a
+warning names the rejected value and its source, and `ah config --explain`
+reports it as the reason.
+
 The key is honored **only at system scope** (and through the environment
 variable). A value in any other layer — user, workspace file, repo, repo-user,
 `--config`, or a database layer — cannot influence where the user layer was

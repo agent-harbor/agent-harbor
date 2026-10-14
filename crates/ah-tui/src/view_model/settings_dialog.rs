@@ -71,16 +71,13 @@ impl ConfigurationScope {
     /// Get the configuration file path for this scope
     pub fn config_path(&self, project_root: Option<&PathBuf>) -> Option<PathBuf> {
         match self {
-            ConfigurationScope::User => {
-                // Use std::env instead of dirs crate
-                std::env::var("HOME").ok().map(|home| {
-                    let mut p = PathBuf::from(home);
-                    p.push(".config");
-                    p.push("agent-harbor");
-                    p.push("config.toml");
-                    p
-                })
-            }
+            // The RESOLVED user file (`AH_HOME`, `AH_USER_CONFIG_LOCATION`, the
+            // system `user-config-location` key, or the per-platform default;
+            // Self-Hosted-Fleet M8), so every caller of this path — not only
+            // the dialog's own load/save — agrees with the loader.
+            ConfigurationScope::User => Some(config_core::paths::resolve_user_config_path(
+                &config_core::paths::system_config_path(),
+            )),
             ConfigurationScope::Project => {
                 project_root.map(|root| root.join(".agents").join("config.toml"))
             }
@@ -1416,12 +1413,7 @@ impl SettingsDialogState {
     /// or `AH_HOME`; Self-Hosted-Fleet M8), so the dialog writes exactly where
     /// the loader reads. The other scopes keep their fixed per-scope paths.
     pub fn resolved_config_path(&self) -> Option<PathBuf> {
-        match self.config_scope {
-            ConfigurationScope::User => Some(config_core::paths::resolve_user_config_path(
-                &config_core::paths::system_config_path(),
-            )),
-            _ => self.config_scope.config_path(self.project_root.as_ref()),
-        }
+        self.config_scope.config_path(self.project_root.as_ref())
     }
 
     /// Save settings to the selected configuration scope.
@@ -1506,6 +1498,10 @@ impl SettingsDialogState {
         };
         for (key, value) in self.owned_edits()? {
             config_core::writer::insert_toml_dotted(&mut document, &key, value)
+                .map_err(|e| format!("{e:#}"))?;
+        }
+        for key in self.owned_removals() {
+            config_core::writer::remove_toml_dotted(&mut document, key)
                 .map_err(|e| format!("{e:#}"))?;
         }
         toml::to_string_pretty(&document).map_err(|e| format!("failed to serialize config: {e}"))
@@ -1622,6 +1618,22 @@ impl SettingsDialogState {
         }
 
         Ok(edits)
+    }
+
+    /// Dialog-owned keys whose current state is "unset", which a save must
+    /// REMOVE from the file. The dialog used to rewrite the whole file and so
+    /// dropped these implicitly; as a patch it has to delete them, or clearing
+    /// the MCP config path or every default agent would not persist (the old
+    /// value would reload on the next start).
+    fn owned_removals(&self) -> Vec<&'static str> {
+        let mut removals = Vec::new();
+        if self.agent.mcp_config_path.is_none() {
+            removals.push("agent.mcp-config-path");
+        }
+        if self.active_agents.enabled_agents.is_empty() {
+            removals.push("default-agents.agents");
+        }
+        removals
     }
 
     /// Convert a JSON value to a TOML value, dropping `null` (TOML has no null).

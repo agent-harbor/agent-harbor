@@ -367,7 +367,7 @@ fn remove_config_value(path: &std::path::Path, key: &str) -> Result<()> {
             .map_err(|err| anyhow::anyhow!("failed to parse config '{}': {err}", path.display()))?
     };
 
-    if !remove_toml_dotted(&mut document, key)? {
+    if !config_core::writer::remove_toml_dotted(&mut document, key)? {
         anyhow::bail!(
             "configuration key '{}' not found in {}",
             key,
@@ -380,29 +380,6 @@ fn remove_config_value(path: &std::path::Path, key: &str) -> Result<()> {
     // Through the shared writer: atomic, mode-preserving, and it writes
     // through a dotfiles-managed symlink instead of replacing it.
     write_text_atomically(path, &rendered)
-}
-
-fn remove_toml_dotted(root: &mut toml::Value, dotted: &str) -> Result<bool> {
-    let parts: Vec<&str> = dotted.split('.').collect();
-    if parts.iter().any(|part| part.is_empty()) {
-        anyhow::bail!("configuration key '{}' is invalid", dotted);
-    }
-
-    let mut current = root;
-    for part in &parts[..parts.len() - 1] {
-        let Some(table) = current.as_table_mut() else {
-            return Ok(false);
-        };
-        let Some(next) = table.get_mut(*part) else {
-            return Ok(false);
-        };
-        current = next;
-    }
-
-    let Some(table) = current.as_table_mut() else {
-        return Ok(false);
-    };
-    Ok(table.remove(parts[parts.len() - 1]).is_some())
 }
 
 /// `ah config --explain`, `ah config <key> --explain` and `ah config explain <key>`.
@@ -509,8 +486,65 @@ fn render_configuration_sources(resolved: &crate::config::ConfigResult) -> Strin
         };
         let _ = writeln!(out, "  {}: {status}", format_scope(*scope));
     }
+    let (_, reason) =
+        config_core::paths::resolve_user_config_path_with_reason(&resolved.paths.system);
+    let stranded = config_core::paths::stranded_platform_user_config(&resolved.paths.user, &reason);
+    out.push_str(&render_user_config_location(
+        &resolved.paths.user,
+        &reason,
+        stranded.as_deref(),
+        &resolved.provenance,
+    ));
     out
 }
+
+/// The `user-config-location` section of `ah config --explain`
+/// (`specs/Configuration.md` §"Choosing the user configuration location"):
+/// the resolved user file with the reason it was chosen, the per-platform file
+/// a location switch left behind (if it still holds settings), and every
+/// non-system layer that set the key — which never influences where the user
+/// layer is read from. Pure, so the rendering is testable without touching
+/// the process environment.
+fn render_user_config_location(
+    user_path: &std::path::Path,
+    reason: &config_core::paths::UserConfigLocationReason,
+    stranded: Option<&std::path::Path>,
+    provenance: &config_core::provenance::Provenance,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "User configuration file: {} ({reason})",
+        user_path.display()
+    );
+    if let Some(stranded) = stranded {
+        let _ = writeln!(
+            out,
+            "  note: {} still holds settings but is no longer read; move what you need \
+             into the file above",
+            stranded.display()
+        );
+    }
+    // The system layer is where the key is honored, and the environment layer
+    // is `AH_USER_CONFIG_LOCATION` itself; every other layer is ignored.
+    let ignored = provenance.changes.get(USER_CONFIG_LOCATION_KEY).into_iter().flatten().filter(
+        |(scope, _)| !matches!(scope, config_core::Scope::System | config_core::Scope::Env),
+    );
+    for (scope, value) in ignored {
+        let _ = writeln!(
+            out,
+            "  ignored: {USER_CONFIG_LOCATION_KEY} = {value} in the {} layer: \
+             `{USER_CONFIG_LOCATION_KEY}` is only honored at system scope",
+            format_scope(*scope)
+        );
+    }
+    out
+}
+
+/// The system-scope key that selects the user configuration file.
+const USER_CONFIG_LOCATION_KEY: &str = "user-config-location";
 
 /// Render the human-readable `ah config <key> --explain` report from an
 /// already-resolved configuration. Pure (no IO) so it can be exercised over
@@ -1527,6 +1561,64 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "the atomic write must not leave a temp file: {leftovers:?}"
+        );
+    }
+
+    /// Self-Hosted-Fleet M8: `ah config --explain` prints the resolved user
+    /// file with the reason, the per-platform file a switch left behind, and a
+    /// `user-config-location` set in a non-system layer as ignored — while the
+    /// system and environment layers (where it is honored) are not flagged.
+    #[test]
+    fn test_explain_reports_user_config_location() {
+        use config_core::Scope;
+        use config_core::paths::UserConfigLocationReason;
+        let mut provenance = config_core::provenance::Provenance::default();
+        provenance.changes.insert(
+            "user-config-location".into(),
+            vec![
+                (Scope::System, serde_json::json!("xdg")),
+                (Scope::Env, serde_json::json!("xdg")),
+                (Scope::User, serde_json::json!("/elsewhere.toml")),
+                (Scope::Repo, serde_json::json!("platform")),
+            ],
+        );
+        let user = std::path::Path::new("/xdg/agent-harbor/config.toml");
+        let left = std::path::Path::new("/platform/agent-harbor/config.toml");
+        let out = render_user_config_location(
+            user,
+            &UserConfigLocationReason::SystemKey("xdg".into()),
+            Some(left),
+            &provenance,
+        );
+        assert!(
+            out.contains(
+                "User configuration file: /xdg/agent-harbor/config.toml \
+                 (user-config-location = \"xdg\" in the system file)"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("/platform/agent-harbor/config.toml still holds settings"),
+            "{out}"
+        );
+        assert!(out.contains("in the user layer"), "{out}");
+        assert!(out.contains("in the repo layer"), "{out}");
+        assert!(out.contains("is only honored at system scope"), "{out}");
+        assert!(!out.contains("in the system layer"), "{out}");
+        assert!(!out.contains("in the environment layer"), "{out}");
+        assert_eq!(out.matches("ignored:").count(), 2, "{out}");
+
+        // The default case says so and reports nothing else.
+        let plain = render_user_config_location(
+            user,
+            &UserConfigLocationReason::PlatformDefault,
+            None,
+            &config_core::provenance::Provenance::default(),
+        );
+        assert!(plain.contains("(default platform path)"), "{plain}");
+        assert!(
+            !plain.contains("note:") && !plain.contains("ignored:"),
+            "{plain}"
         );
     }
 }

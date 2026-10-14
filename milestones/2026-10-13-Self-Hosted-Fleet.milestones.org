@@ -242,22 +242,13 @@
    :requires: os.linux
    :END:
 
-   NOTE (2026-10-13): landed + independently verified. config-core resolves the
-   user-scope config path from the system-scope =user-config-location= key and the
-   =AH_USER_CONFIG_LOCATION= env var per Configuration.md (paths.rs/lib.rs); every
-   user-scope writer targets the resolved file AND now commits through the M9 CAS
-   path (write_config_key_cas), closing the M9 caller-routing follow-up. The TUI
-   Settings dialog (view_model/settings_dialog.rs) reads/writes the resolved path and
-   preserves foreign keys ([servers.*] etc.). Both tests built and RUN GREEN; the
-   full config-core writer suite stays green (66 passed) after the re-routing.
-
 *** Deliverables
     - [X] user-config-location (system scope) and AH_USER_CONFIG_LOCATION implemented as specified in Configuration.md; every user-scope writer targets the resolved file.
     - [X] The TUI Settings dialog uses the resolved path and preserves keys it does not own.
 
 *** Verification
     - test_name: test_user_config_location_xdg_from_system_layer
-      file: crates/config-core/src/paths.rs
+      file: crates/config-core/src/lib.rs
       description: A system file with user-config-location = "xdg" makes the loader read and writers write $XDG_CONFIG_HOME/agent-harbor/config.toml
       status: passing
     - test_name: test_settings_dialog_preserves_foreign_keys
@@ -274,6 +265,51 @@
    :END:
 
    NOTE (2026-10-13): landed + independently verified. config-core/src/writer.rs
+    - test_name: test_settings_dialog_user_scope_saves_to_resolved_path
+      file: crates/ah-tui/tests/settings_dialog_tests.rs
+      description: A User-scope save lands in the resolved user file and keeps [servers.*]; nothing is written at a per-platform path
+      status: passing
+    - test_name: test_user_config_location_rejects_relative_values
+      file: crates/config-core/src/paths.rs
+      description: A relative value or a bare ~ is rejected and reported, and does not promote a lower-precedence source
+      status: passing
+    - test_name: test_user_config_location_notice_names_the_file_left_behind_once
+      file: crates/ah-cli/src/config.rs
+      description: After a switch, a non-empty per-platform file is named in a notice once
+      status: passing
+    - test_name: test_explain_reports_user_config_location
+      file: crates/ah-cli/src/config_commands.rs
+      description: ah config --explain prints the resolved user file with its reason, the file left behind, and non-system values as ignored
+      status: passing
+    - test_name: user_config_path_follows_user_config_location
+      file: crates/ah-core/src/onboard/config.rs
+      description: Onboarding writes the resolved user file
+      status: passing
+
+*** Implementation Details
+    - config_core::paths::resolve_user_config_path_with_reason implements the precedence AH_HOME,
+      AH_USER_CONFIG_LOCATION, the system file's user-config-location, platform default.
+      discover_paths, onboarding, ah config set, ah servers add/remove, ah server remote-tasks,
+      the Extras store and the TUI Settings dialog all write the path it returns.
+    - The first of the environment variable and the system key that is set decides; a value it
+      rejects (relative path, bare ~) yields the platform default with a Rejected reason and a
+      once-per-process warning, rather than promoting the next source. Configuration.md says so.
+    - ah config --explain prints the resolved user file with the reason, the per-platform file a
+      switch left behind, and every non-system, non-environment layer that set the key as
+      ignored. The loader prints a one-time notice for the file left behind, recorded by a marker
+      under <local data>/agent-harbor/notices.
+    - The Settings dialog saves as a patch of the keys it owns (set or, for a cleared MCP path or
+      an empty default-agent list, removed); the User scope commits through commit_patch_cas.
+    - ah config set at user scope commits through write_config_key_cas; the other writers still
+      use the non-CAS atomic writer (tracked under M9).
+
+*** Key Source Files
+    - crates/config-core/src/paths.rs - resolve_user_config_path_with_reason, UserConfigLocationReason, stranded_platform_user_config
+    - crates/config-core/src/writer.rs - insert_toml_dotted, remove_toml_dotted
+    - crates/ah-cli/src/config.rs - notice_stranded_platform_config
+    - crates/ah-cli/src/config_commands.rs - render_user_config_location, set_config_value
+    - crates/ah-core/src/onboard/config.rs - user_config_path
+    - crates/ah-tui/src/view_model/settings_dialog.rs - ConfigurationScope::config_path, save_to_scope, owned_edits, owned_removals
    gains commit_patch_cas/write_config_key_cas: renameat2(RENAME_EXCHANGE) swap with
    swap-back + patch re-application on conflict (bounded retry), a check-then-rename
    fallback (errno EINVAL/ENOSYS/ENOTSUP/EXDEV or disable_atomic_swap), an advisory
@@ -307,6 +343,9 @@
 
 *** Deliverables
     - [ ] renamex_np(RENAME_SWAP) backend for the config writer on APFS.
+*** Outstanding Tasks
+    - [ ] Route the remaining writers through the compare-and-swap commit, as Configuration.md (Writing configuration files) requires of every writer: only ah config set at user scope and the TUI Settings dialog's User scope use it; ah servers add/remove, onboarding (persist_selections and the ah onboard keys), ah server remote-tasks, the always-on toggle, ah extras, ah config --delete and the non-user scopes still use the non-CAS atomic writer. The patch is a toml::Value round-trip, so comments and formatting are not preserved yet either.
+
     - [ ] user-config-location read from /Library/Application Support/agent-harbor/config.toml on macOS (end-to-end check of M8).
 
 *** Verification
