@@ -54,6 +54,8 @@ pub mod session_forker;
 pub mod structured_prompt;
 // M13 — the identity an agent session runs as, and the fail-closed guard
 // that keeps a service-hosted daemon from spawning one with its own token.
+#[cfg(target_os = "linux")]
+pub mod repository_isolation;
 pub mod session_identity;
 pub mod session_writer;
 pub mod shim_event_adapter;

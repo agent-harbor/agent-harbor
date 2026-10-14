@@ -97,6 +97,38 @@
 
 - **Enhanced snapshot provider integration**: Automatically detect and handle filesystem snapshot provider mounts (ZFS, Btrfs, Git, AgentHarborFS) via bind mounts to maintain path consistency. When the snapshot mount differs from the original workspace path, bind mount the snapshot to the original path for seamless developer experience. A ZFS snapshot is bound at its dataset root over the source dataset's mount point, not only at the launch directory. A repository whose git directory lies beside it (`.git -> ../.repo/projects/<repo>.git`) and its sibling repositories are then the snapshot's copies, never the live host's. Under the private `/tmp` they are never simply missing either. Host mounts below the dataset root, Agent Harbor's own state and the sandbox's `--mount-rw` paths are carried across the bind (they persist to the host, §5.4.1; one that contains the repository keeps the bind at the repository), and a mount inside the repository is refused. A sandbox started with a branch context (`AH_BRANCH_PATH`) checks by inode that it is inside that branch's view. If it is not, it binds the branch over its source itself. If it cannot tell, it refuses (see [CLI/snapshot.md](../CLI/snapshot.md) "Stacking").
 
+- **Repository boundary**: the workspace a sandbox snapshots and binds
+  writable is the smallest directory holding the launch directory, the working
+  repository's worktree and its resolved Git directory, common directory and
+  primary object store — what Git needs, and nothing beside it (a detected
+  workspace root above the repository is not swept in). A `.git` symlink or
+  gitfile and a linked worktree's `commondir` do not make those directories host
+  carve-outs: they belong to the same snapshot as the worktree. The launch
+  directory remains the process cwd within that view. Where the ZFS dataset-root
+  bind above already presents the boundary, it is that bind; where the bind
+  would otherwise be narrower than the boundary (a Btrfs snapshot, another
+  provider's view), the view is bound over the boundary. If one snapshot cannot
+  cover the boundary — its metadata is on another filesystem, or the launch
+  directory's `.git` is one Git cannot open or resolves to an enclosing
+  repository, or the launch directory is inside a Git directory — a snapshotting
+  launch fails before running the command, with the path that cannot be
+  isolated. When materializing a view at another path, Git metadata links must
+  resolve within that view before any branch/ref/index mutation is attempted:
+  links that already do (a relative `.git` symlink) are left as they are, the
+  `.git` gitfile and a linked worktree's `commondir`/`gitdir` are rewritten
+  relative, and any other symlink in the metadata (`refs`, `logs`, `hooks`,
+  `worktrees`, ...) that leaves the view is refused. An alternate object store
+  (`objects/info/alternates`) outside the boundary stays where it is: Git only
+  reads an alternate's immutable, content-addressed objects and writes new
+  objects, refs and the index to the view's own repository. When no snapshot
+  provider is used at all (`--fs-snapshots disable`, a launch inside an existing
+  branch view), the bind is the live boundary — worktree and Git metadata are
+  then consistently the host's — and a boundary that cannot be resolved binds
+  only the launch directory, with a warning; a sandbox launched into an already
+  prepared workspace (`ah agent start`) binds the same boundary on the same
+  terms. The Git snapshot provider is outside this rule: its worktree is the
+  view, and its `.git` file names the provider's own shadow repository.
+
 - **Private `/tmp` without shadowing**: `/tmp` is always a private tmpfs (unless `--tmpfs-size 0` disables it). Mounts the sandbox itself placed under the host `/tmp` — the workspace bind mount, snapshot provider mounts such as `/tmp/ah_zfs_mount_*`, the AgentHarborFS branch view — are cloned (`open_tree(OPEN_TREE_CLONE | AT_RECURSIVE)`) before the tmpfs is mounted and re‑attached (`move_mount`) at the same path inside it. A workspace under `/tmp` therefore never costs the sandbox its private `/tmp`: the rest of the host `/tmp`, including the workspace's parent directories, is invisible.
 
 - Optionally use **overlayfs** to make select paths appear writable while persisting to a per‑session upperdir.

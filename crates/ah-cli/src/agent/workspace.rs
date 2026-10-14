@@ -29,6 +29,7 @@ use ah_local_db::{
 };
 use anyhow::Context;
 use clap::{Args, Subcommand};
+#[cfg(any(test, not(target_os = "linux")))]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -848,6 +849,10 @@ impl WorkspacePrepareArgs {
             repo_path.display()
         );
 
+        #[cfg(target_os = "linux")]
+        let repository_isolation =
+            ah_core::repository_isolation::RepositoryIsolation::discover(&repo_path)?;
+
         if let Some(ref selector) = self.from_snapshot {
             if let Some(record) = resolve_starting_point_record(selector, &repo_path).await? {
                 let snapshot = snapshot_ref_from_record(&record)?;
@@ -913,11 +918,32 @@ impl WorkspacePrepareArgs {
                     (workspace, None)
                 };
 
-                let task_branch = match prepare_task_branch_in_workspace(
-                    &workspace,
-                    self.task_id.as_deref(),
-                    self.base_branch.as_deref(),
-                ) {
+                let task_branch = match (|| {
+                    #[cfg(target_os = "linux")]
+                    if workspace.provider != ah_fs_snapshots::SnapshotProviderKind::Git {
+                        if is_native_snapshot(&workspace.provider) {
+                            repository_isolation.check_same_filesystem()?;
+                        }
+                        let depth = repository_isolation
+                            .cwd
+                            .strip_prefix(&repository_isolation.root)?
+                            .components()
+                            .count();
+                        let snapshot_root = workspace.exec_path.ancestors().nth(depth).context(
+                            "restored snapshot cannot cover the repository's Git directory",
+                        )?;
+                        anyhow::ensure!(
+                            repository_isolation.cwd_in(snapshot_root)? == workspace.exec_path,
+                            "restored snapshot has a different repository layout"
+                        );
+                        repository_isolation.relocate(snapshot_root)?;
+                    }
+                    prepare_task_branch_in_workspace(
+                        &workspace,
+                        self.task_id.as_deref(),
+                        self.base_branch.as_deref(),
+                    )
+                })() {
                     Ok(task_branch) => task_branch,
                     Err(error) => {
                         return Err(rollback_failed_zfs_prepare(
@@ -1139,6 +1165,20 @@ impl WorkspacePrepareArgs {
             }
         };
 
+        // Snapshot the workspace root widened to the repository's Git
+        // metadata, so the clone is a working repository on its own
+        // (Local-Sandboxing-on-Linux.md § "Repository boundary"). The agent's
+        // cwd is mapped back to the launch directory inside it below.
+        #[cfg(target_os = "linux")]
+        let repo_path = if provider.kind() != ah_fs_snapshots::SnapshotProviderKind::Git {
+            if is_native_snapshot(&provider.kind()) {
+                repository_isolation.check_same_filesystem()?;
+            }
+            repository_isolation.root.clone()
+        } else {
+            repo_path
+        };
+
         // Prepare the isolated workspace
         tracing::debug!(
             "Preparing writable workspace with working copy mode: {:?}",
@@ -1201,12 +1241,22 @@ impl WorkspacePrepareArgs {
             (workspace, None)
         };
 
-        // Create task branch if task_id is provided
-        let task_branch = match prepare_task_branch_in_workspace(
-            &workspace,
-            self.task_id.as_deref(),
-            self.base_branch.as_deref(),
-        ) {
+        #[cfg(target_os = "linux")]
+        let mut workspace = workspace;
+        // Validate and relocate inside the cleanup guard, before any ref/index
+        // mutation. A bad snapshot is a setup failure, not an agent workspace.
+        let task_branch = match (|| {
+            #[cfg(target_os = "linux")]
+            if workspace.provider != ah_fs_snapshots::SnapshotProviderKind::Git {
+                repository_isolation.relocate(&workspace.exec_path)?;
+                workspace.exec_path = repository_isolation.cwd_in(&workspace.exec_path)?;
+            }
+            prepare_task_branch_in_workspace(
+                &workspace,
+                self.task_id.as_deref(),
+                self.base_branch.as_deref(),
+            )
+        })() {
             Ok(task_branch) => task_branch,
             Err(error) => {
                 return Err(rollback_failed_zfs_prepare(
@@ -1244,6 +1294,15 @@ impl WorkspacePrepareArgs {
     }
 }
 
+/// ZFS and Btrfs clone one filesystem: metadata on another is not captured.
+#[cfg(target_os = "linux")]
+fn is_native_snapshot(kind: &ah_fs_snapshots::SnapshotProviderKind) -> bool {
+    matches!(
+        kind,
+        ah_fs_snapshots::SnapshotProviderKind::Zfs | ah_fs_snapshots::SnapshotProviderKind::Btrfs
+    )
+}
+
 fn prepare_task_branch_in_workspace(
     workspace: &ah_fs_snapshots::PreparedWorkspace,
     task_id: Option<&str>,
@@ -1258,6 +1317,7 @@ fn prepare_task_branch_in_workspace(
         base_branch,
         "Creating task branch in prepared workspace"
     );
+    #[cfg(not(target_os = "linux"))]
     if !matches!(
         workspace.provider,
         ah_fs_snapshots::SnapshotProviderKind::Git
@@ -2201,6 +2261,7 @@ fn workspace_prepare_provider_error(
 /// would then rewrite the source worktree's HEAD/index and violate workspace
 /// isolation. Rehome that private gitdir into the cloned workspace while keeping
 /// the shared common object store/ref database.
+#[cfg(not(target_os = "linux"))]
 fn normalize_cloned_linked_worktree_gitdir(workspace: &Path) -> anyhow::Result<()> {
     let workspace = workspace
         .canonicalize()
@@ -2287,6 +2348,7 @@ fn normalize_cloned_linked_worktree_gitdir(workspace: &Path) -> anyhow::Result<(
 /// Strip the Windows `\\?\` verbatim-length prefix (and its `UNC\` sub-form)
 /// so paths written into git metadata files remain readable by both git and
 /// downstream shell tools. On non-Windows platforms this is the identity.
+#[cfg(not(target_os = "linux"))]
 fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
@@ -2301,6 +2363,7 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+#[cfg(not(target_os = "linux"))]
 fn resolve_gitdir_path(workspace: &Path, raw_gitdir: &str) -> anyhow::Result<PathBuf> {
     let path = PathBuf::from(raw_gitdir);
     let path = if path.is_absolute() {
@@ -2311,6 +2374,7 @@ fn resolve_gitdir_path(workspace: &Path, raw_gitdir: &str) -> anyhow::Result<Pat
     Ok(path.canonicalize()?)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn resolve_linked_worktree_common_dir(gitdir: &Path) -> anyhow::Result<Option<PathBuf>> {
     let commondir_file = gitdir.join("commondir");
     if !commondir_file.is_file() {
@@ -2336,6 +2400,7 @@ fn resolve_linked_worktree_common_dir(gitdir: &Path) -> anyhow::Result<Option<Pa
     })?))
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 fn copy_dir_recursively(src: &Path, dst: &Path) -> anyhow::Result<()> {
     fs::create_dir_all(dst).with_context(|| format!("failed to create {}", dst.display()))?;
     for entry in fs::read_dir(src).with_context(|| format!("failed to read {}", src.display()))? {
@@ -2360,7 +2425,7 @@ fn copy_dir_recursively(src: &Path, dst: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(test, not(target_os = "linux"))))]
 fn copy_symlink(src: &Path, dst: &Path) -> anyhow::Result<()> {
     let target =
         fs::read_link(src).with_context(|| format!("failed to read symlink {}", src.display()))?;
@@ -3002,7 +3067,10 @@ mod tests {
     #[test]
     fn cloned_linked_worktree_gitdir_is_rehomed_before_task_branch_checkout() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let repo = temp.path().join("repo");
+        let source = temp.path().join("source");
+        fs::create_dir_all(&source).expect("create source");
+        fs::write(source.join(".ah-workspace"), "").expect("workspace marker");
+        let repo = source.join("repo");
         fs::create_dir_all(&repo).expect("create repo");
         run_git(&repo, &["init", "-q", "-b", "main"]);
         run_git(
@@ -3014,7 +3082,7 @@ mod tests {
         run_git(&repo, &["add", "tracked.txt"]);
         run_git(&repo, &["commit", "-qm", "initial"]);
 
-        let source_worktree = temp.path().join("source-worktree");
+        let source_worktree = source.join("source-worktree");
         run_git(
             &repo,
             &[
@@ -3028,10 +3096,23 @@ mod tests {
             ],
         );
         let cloned_workspace = temp.path().join("cloned-workspace");
-        copy_dir_recursively(&source_worktree, &cloned_workspace).expect("copy linked worktree");
-
-        normalize_cloned_linked_worktree_gitdir(&cloned_workspace)
-            .expect("normalize cloned gitdir");
+        #[cfg(target_os = "linux")]
+        let cloned_workspace = {
+            let isolation =
+                ah_core::repository_isolation::RepositoryIsolation::discover(&source_worktree)
+                    .unwrap();
+            assert_eq!(isolation.root, source);
+            copy_dir_recursively(&source, &cloned_workspace).expect("copy whole snapshot boundary");
+            isolation.relocate(&cloned_workspace).expect("relocate captured Git metadata");
+            isolation.cwd_in(&cloned_workspace).unwrap()
+        };
+        #[cfg(not(target_os = "linux"))]
+        {
+            copy_dir_recursively(&source_worktree, &cloned_workspace)
+                .expect("copy linked worktree");
+            normalize_cloned_linked_worktree_gitdir(&cloned_workspace)
+                .expect("normalize cloned gitdir");
+        }
         ensure_task_branch(&cloned_workspace, "ah-review-linked-gitdir-isolation", None)
             .expect("create task branch in cloned workspace");
 
@@ -3044,12 +3125,46 @@ mod tests {
             run_git(&cloned_workspace, &["branch", "--show-current"]),
             "ah-review-linked-gitdir-isolation"
         );
-        let cloned_git_file =
-            fs::read_to_string(cloned_workspace.join(".git")).expect("read cloned .git file");
+        #[cfg(target_os = "linux")]
         assert!(
-            cloned_git_file.contains(".ah-git"),
-            "cloned workspace should point at clone-local git metadata: {cloned_git_file}"
+            run_git(
+                &repo,
+                &["branch", "--list", "ah-review-linked-gitdir-isolation"]
+            )
+            .is_empty(),
+            "creating a branch in the clone must not create a ref in the host common directory"
         );
+        #[cfg(target_os = "linux")]
+        {
+            let common = run_git(
+                &cloned_workspace,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            );
+            assert!(
+                std::path::Path::new(&common)
+                    .canonicalize()
+                    .unwrap()
+                    .starts_with(temp.path().join("cloned-workspace"))
+            );
+            run_git(
+                &cloned_workspace,
+                &[
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "isolated",
+                ],
+            );
+            assert_eq!(run_git(&repo, &["log", "--all", "--format=%s"]), "initial");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let cloned_git_file =
+                fs::read_to_string(cloned_workspace.join(".git")).expect("read cloned .git file");
+            assert!(cloned_git_file.contains(".ah-git"));
+        }
     }
 
     #[test]

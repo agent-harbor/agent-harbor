@@ -6286,6 +6286,15 @@ impl AgentStartArgs {
                         "Linux local sandbox reached construction without a delegated cgroup root"
                     )
                 })?;
+                // Bind the repository boundary, not only the cwd. Inside the
+                // branch's view (`settle_launch_workspace` re-ran us there) a
+                // repo-tool member's `.git -> ../.repo/projects/x.git` is the
+                // branch's copy, but static mode seals everything else
+                // read-only, so Git could not write it; at a clone path under
+                // the private `/tmp` it would dangle
+                // (Local-Sandboxing-on-Linux.md § "Repository boundary"). The
+                // agent's cwd stays `config.working_dir`.
+                let sandbox_workspace = crate::sandbox::sandbox_bind_boundary(&config.working_dir);
                 let mut sandbox = crate::sandbox::create_sandbox_from_args_with_cgroup_root(
                     extras_effective_allow_network,
                     self.allow_containers.unwrap_or(true),
@@ -6294,7 +6303,7 @@ impl AgentStartArgs {
                     self.seccomp_debug.unwrap_or(false),
                     &extended_mount_rw,
                     &self.overlay,
-                    Some(&config.working_dir),
+                    Some(&sandbox_workspace),
                     delegated_cgroup_root,
                 )?;
 
