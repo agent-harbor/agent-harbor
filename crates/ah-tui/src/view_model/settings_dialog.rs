@@ -846,8 +846,9 @@ impl SettingsDialogState {
     fn load_agent_settings_from_toml(&mut self) {
         use std::fs;
 
-        // Try to load from the current config scope
-        if let Some(config_path) = self.config_scope.config_path(self.project_root.as_ref()) {
+        // Try to load from the current config scope, using the resolved user
+        // path so the dialog reads from the same file it writes (M8).
+        if let Some(config_path) = self.resolved_config_path() {
             if config_path.exists() {
                 match fs::read_to_string(&config_path) {
                     Ok(content) => {
@@ -1407,16 +1408,38 @@ impl SettingsDialogState {
         new_settings
     }
 
-    /// Save settings to the selected configuration scope
-    /// Writes settings as TOML with atomic file writes and automatic backups
-    pub fn save_to_scope(&self, settings: &Settings) -> Result<(), std::io::Error> {
-        let config_path =
-            self.config_scope.config_path(self.project_root.as_ref()).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "Configuration path not available",
-                )
-            })?;
+    /// The configuration file this dialog reads and writes for the current
+    /// scope.
+    ///
+    /// For the **User** scope this is the *resolved* location
+    /// (`user-config-location` in the system file, `AH_USER_CONFIG_LOCATION`,
+    /// or `AH_HOME`; Self-Hosted-Fleet M8), so the dialog writes exactly where
+    /// the loader reads. The other scopes keep their fixed per-scope paths.
+    pub fn resolved_config_path(&self) -> Option<PathBuf> {
+        match self.config_scope {
+            ConfigurationScope::User => Some(config_core::paths::resolve_user_config_path(
+                &config_core::paths::system_config_path(),
+            )),
+            _ => self.config_scope.config_path(self.project_root.as_ref()),
+        }
+    }
+
+    /// Save settings to the selected configuration scope.
+    ///
+    /// The edit is applied as a **patch onto the existing file**: only the keys
+    /// this dialog owns are set, so every foreign key (`[servers.*]`, anything
+    /// else an operator or another writer put there) survives the save
+    /// (Self-Hosted-Fleet M8). The User scope commits through the
+    /// compare-and-swap path (M9), lossless against a concurrent editor; other
+    /// scopes use the shared atomic writer (write-to-temp + rename, symlink- and
+    /// mode-preserving) with a `.toml.backup` of the previous file.
+    pub fn save_to_scope(&self, _settings: &Settings) -> Result<(), std::io::Error> {
+        let config_path = self.resolved_config_path().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Configuration path not available",
+            )
+        })?;
 
         // Validate scope is writable
         if !self.config_scope.is_writable() {
@@ -1437,180 +1460,214 @@ impl SettingsDialogState {
             std::fs::copy(&config_path, &backup_path)?;
         }
 
-        // Build TOML content from current settings
-        let toml_content = self
-            .build_toml_content(settings)
-            .map_err(|e| std::io::Error::other(format!("TOML generation failed: {}", e)))?;
-
-        // Perform atomic write using temporary file + rename
-        self.atomic_write(&config_path, &toml_content)?;
+        if matches!(self.config_scope, ConfigurationScope::User) {
+            // Compare-and-swap commit: never clobbers a change made by a
+            // concurrent editor between the base read and the swap. The patch
+            // merges the dialog-owned keys onto whatever is on disk at commit
+            // time, so foreign keys survive even under a race.
+            let patch = |base: &str| -> anyhow::Result<String> {
+                self.patched_document(base).map_err(|e| anyhow::anyhow!(e))
+            };
+            config_core::writer::commit_patch_cas(
+                &config_path,
+                &patch,
+                &config_core::writer::CasOptions::default(),
+            )
+            .map_err(|err| std::io::Error::other(format!("{err:#}")))?;
+        } else {
+            // Read-modify-write through the shared atomic writer, merging the
+            // dialog-owned keys onto the existing file so foreign keys survive.
+            let base = match std::fs::read_to_string(&config_path) {
+                Ok(text) => text,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(err) => return Err(err),
+            };
+            let rendered = self
+                .patched_document(&base)
+                .map_err(|e| std::io::Error::other(format!("TOML generation failed: {}", e)))?;
+            self.atomic_write(&config_path, &rendered)?;
+        }
 
         Ok(())
     }
 
-    /// Build TOML content string from settings
-    fn build_toml_content(&self, _settings: &Settings) -> Result<String, String> {
-        use std::fmt::Write;
+    /// Apply the dialog-owned keys onto the existing TOML document `base`,
+    /// preserving every other key, and render the result.
+    ///
+    /// This is a pure function of the current file contents, so it is safe to
+    /// re-apply after a compare-and-swap conflict (the signature
+    /// `commit_patch_cas` expects).
+    fn patched_document(&self, base: &str) -> Result<String, String> {
+        let mut document: toml::Value = if base.trim().is_empty() {
+            toml::Value::Table(Default::default())
+        } else {
+            base.parse::<toml::Value>()
+                .map_err(|e| format!("failed to parse existing config: {e}"))?
+        };
+        for (key, value) in self.owned_edits()? {
+            config_core::writer::insert_toml_dotted(&mut document, &key, value)
+                .map_err(|e| format!("{e:#}"))?;
+        }
+        toml::to_string_pretty(&document).map_err(|e| format!("failed to serialize config: {e}"))
+    }
 
-        let mut toml = String::new();
+    /// The dotted keys the Settings dialog OWNS, as typed TOML values.
+    ///
+    /// Everything not listed here is foreign and is left untouched by a save.
+    /// Mirrors the sections the dialog used to write wholesale (`[general]`,
+    /// `[agent]`, `[default-agents]`, `[keyboard]`), but as per-key edits so a
+    /// foreign key living inside one of those tables survives too.
+    fn owned_edits(&self) -> Result<Vec<(String, toml::Value)>, String> {
+        use toml::Value as V;
+        let mut edits: Vec<(String, V)> = vec![
+            (
+                "general.theme".into(),
+                V::String(self.general.theme.clone()),
+            ),
+            (
+                "general.font-style".into(),
+                V::String(
+                    match self.general.font_style {
+                        FontStyle::Unicode => "unicode",
+                        FontStyle::NerdFont => "nerd-font",
+                        FontStyle::Ascii => "ascii",
+                    }
+                    .into(),
+                ),
+            ),
+            (
+                "general.high-contrast".into(),
+                V::Boolean(self.general.high_contrast),
+            ),
+            (
+                "general.activity-lines".into(),
+                V::Integer(self.general.activity_lines as i64),
+            ),
+            (
+                "general.card-height".into(),
+                V::Integer(self.general.card_height as i64),
+            ),
+            (
+                "general.dialog-style".into(),
+                V::String(
+                    match self.general.dialog_style {
+                        SelectionDialogStyle::Modal => "modal",
+                        SelectionDialogStyle::Inline => "inline",
+                        SelectionDialogStyle::Default => "default",
+                    }
+                    .into(),
+                ),
+            ),
+            (
+                "general.workspace-terms-menu".into(),
+                V::Boolean(self.general.workspace_terms_menu),
+            ),
+            (
+                "general.word-wrap".into(),
+                V::Boolean(self.general.word_wrap),
+            ),
+            (
+                "agent.sandbox-profile".into(),
+                V::String(self.agent.sandbox_profile.clone()),
+            ),
+            (
+                "agent.working-copy-mode".into(),
+                V::String(self.agent.working_copy_mode.clone()),
+            ),
+            (
+                "agent.fs-snapshots-provider".into(),
+                V::String(self.agent.fs_snapshots_provider.clone()),
+            ),
+            (
+                "agent.output-format".into(),
+                V::String(self.agent.output_format.clone()),
+            ),
+            (
+                "agent.agent-ui-style".into(),
+                V::String(self.agent.agent_ui_style.clone()),
+            ),
+            (
+                "agent.allow-network".into(),
+                V::Boolean(self.agent.allow_network),
+            ),
+            (
+                "agent.record-sessions".into(),
+                V::Boolean(self.agent.record_sessions),
+            ),
+            (
+                "agent.arena-non-interactive".into(),
+                V::Boolean(self.agent.arena_non_interactive),
+            ),
+        ];
 
-        // Write header
-        writeln!(&mut toml, "# Agent Harbor Configuration")
-            .map_err(|e| format!("Failed to write TOML: {}", e))?;
-        writeln!(&mut toml, "# Generated by Settings Dialog\n")
-            .map_err(|e| format!("Failed to write TOML: {}", e))?;
-
-        // Write general settings section
-        writeln!(&mut toml, "[general]").map_err(|e| format!("Failed to write TOML: {}", e))?;
-        writeln!(&mut toml, "theme = \"{}\"", self.general.theme)
-            .map_err(|e| format!("Failed to write TOML: {}", e))?;
-        writeln!(
-            &mut toml,
-            "font-style = \"{}\"",
-            match self.general.font_style {
-                FontStyle::Unicode => "unicode",
-                FontStyle::NerdFont => "nerd-font",
-                FontStyle::Ascii => "ascii",
-            }
-        )
-        .map_err(|e| format!("Failed to write TOML: {}", e))?;
-        writeln!(&mut toml, "high-contrast = {}", self.general.high_contrast)
-            .map_err(|e| format!("Failed to write TOML: {}", e))?;
-        writeln!(
-            &mut toml,
-            "activity-lines = {}",
-            self.general.activity_lines
-        )
-        .map_err(|e| format!("Failed to write TOML: {}", e))?;
-        writeln!(&mut toml, "card-height = {}", self.general.card_height)
-            .map_err(|e| format!("Failed to write TOML: {}", e))?;
-        writeln!(
-            &mut toml,
-            "dialog-style = \"{}\"",
-            match self.general.dialog_style {
-                SelectionDialogStyle::Modal => "modal",
-                SelectionDialogStyle::Inline => "inline",
-                SelectionDialogStyle::Default => "default",
-            }
-        )
-        .map_err(|e| format!("Failed to write TOML: {}", e))?;
-        writeln!(
-            &mut toml,
-            "workspace-terms-menu = {}",
-            self.general.workspace_terms_menu
-        )
-        .map_err(|e| format!("Failed to write TOML: {}", e))?;
-        writeln!(&mut toml, "word-wrap = {}\n", self.general.word_wrap)
-            .map_err(|e| format!("Failed to write TOML: {}", e))?;
-
-        // Write agent settings section
-        writeln!(&mut toml, "[agent]").map_err(|e| format!("Failed to write TOML: {}", e))?;
-        writeln!(
-            &mut toml,
-            "sandbox-profile = \"{}\"",
-            self.agent.sandbox_profile
-        )
-        .map_err(|e| format!("Failed to write TOML: {}", e))?;
-        writeln!(
-            &mut toml,
-            "working-copy-mode = \"{}\"",
-            self.agent.working_copy_mode
-        )
-        .map_err(|e| format!("Failed to write TOML: {}", e))?;
-        writeln!(
-            &mut toml,
-            "fs-snapshots-provider = \"{}\"",
-            self.agent.fs_snapshots_provider
-        )
-        .map_err(|e| format!("Failed to write TOML: {}", e))?;
-        writeln!(
-            &mut toml,
-            "output-format = \"{}\"",
-            self.agent.output_format
-        )
-        .map_err(|e| format!("Failed to write TOML: {}", e))?;
-        writeln!(
-            &mut toml,
-            "agent-ui-style = \"{}\"",
-            self.agent.agent_ui_style
-        )
-        .map_err(|e| format!("Failed to write TOML: {}", e))?;
-        writeln!(&mut toml, "allow-network = {}", self.agent.allow_network)
-            .map_err(|e| format!("Failed to write TOML: {}", e))?;
-        writeln!(
-            &mut toml,
-            "record-sessions = {}",
-            self.agent.record_sessions
-        )
-        .map_err(|e| format!("Failed to write TOML: {}", e))?;
-        writeln!(
-            &mut toml,
-            "arena-non-interactive = {}",
-            self.agent.arena_non_interactive
-        )
-        .map_err(|e| format!("Failed to write TOML: {}", e))?;
         if let Some(path) = &self.agent.mcp_config_path {
-            writeln!(&mut toml, "mcp-config-path = \"{}\"", path)
-                .map_err(|e| format!("Failed to write TOML: {}", e))?;
+            edits.push(("agent.mcp-config-path".into(), V::String(path.clone())));
         }
-        writeln!(&mut toml).map_err(|e| format!("Failed to write TOML: {}", e))?;
 
-        // Write default agents section if any are enabled
         if !self.active_agents.enabled_agents.is_empty() {
-            writeln!(&mut toml, "[default-agents]")
-                .map_err(|e| format!("Failed to write TOML: {}", e))?;
-            writeln!(&mut toml, "agents = [")
-                .map_err(|e| format!("Failed to write TOML: {}", e))?;
-            for agent in &self.active_agents.enabled_agents {
-                // Serialize agent as JSON string for TOML
-                let agent_json = serde_json::to_string(agent)
-                    .map_err(|e| format!("Failed to serialize agent: {}", e))?;
-                writeln!(&mut toml, "  {},", agent_json)
-                    .map_err(|e| format!("Failed to write TOML: {}", e))?;
-            }
-            writeln!(&mut toml, "]\n").map_err(|e| format!("Failed to write TOML: {}", e))?;
-        }
-
-        // Write keyboard shortcuts section if any are modified
-        if !self.keyboard.modified_bindings.is_empty() {
-            writeln!(&mut toml, "[keyboard]")
-                .map_err(|e| format!("Failed to write TOML: {}", e))?;
-            for (operation, bindings) in &self.keyboard.modified_bindings {
-                let operation_name = Self::keyboard_operation_config_key(operation);
-                let bindings_str: Vec<String> =
-                    bindings.iter().map(|b| format!("\"{}\"", b)).collect();
-                writeln!(
-                    &mut toml,
-                    "{} = [{}]",
-                    operation_name,
-                    bindings_str.join(", ")
-                )
-                .map_err(|e| format!("Failed to write TOML: {}", e))?;
+            let json = serde_json::to_value(&self.active_agents.enabled_agents)
+                .map_err(|e| format!("failed to serialize default agents: {e}"))?;
+            if let Some(array) = Self::json_to_toml(&json) {
+                edits.push(("default-agents.agents".into(), array));
             }
         }
 
-        Ok(toml)
+        for (operation, bindings) in &self.keyboard.modified_bindings {
+            let key = format!(
+                "keyboard.{}",
+                Self::keyboard_operation_config_key(operation)
+            );
+            let array = V::Array(bindings.iter().map(|b| V::String(b.to_string())).collect());
+            edits.push((key, array));
+        }
+
+        Ok(edits)
     }
 
-    /// Perform atomic write of content to file path
-    /// Uses write-to-temp + rename pattern for atomicity
-    fn atomic_write(&self, path: &PathBuf, content: &str) -> Result<(), std::io::Error> {
-        use std::io::Write;
+    /// Convert a JSON value to a TOML value, dropping `null` (TOML has no null).
+    ///
+    /// Used for `default-agents.agents`, whose entries serialize through
+    /// `serde_json` (their `settings` map is `serde_json::Value`).
+    fn json_to_toml(value: &serde_json::Value) -> Option<toml::Value> {
+        use serde_json::Value as J;
+        Some(match value {
+            J::Null => return None,
+            J::Bool(b) => toml::Value::Boolean(*b),
+            J::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    toml::Value::Integer(i)
+                } else if let Some(f) = n.as_f64() {
+                    toml::Value::Float(f)
+                } else {
+                    return None;
+                }
+            }
+            J::String(s) => toml::Value::String(s.clone()),
+            J::Array(items) => {
+                toml::Value::Array(items.iter().filter_map(Self::json_to_toml).collect())
+            }
+            J::Object(map) => {
+                let mut table = toml::value::Table::new();
+                for (k, v) in map {
+                    if let Some(tv) = Self::json_to_toml(v) {
+                        table.insert(k.clone(), tv);
+                    }
+                }
+                toml::Value::Table(table)
+            }
+        })
+    }
 
-        // Create a temporary file in the same directory
-        let mut temp_path = path.clone();
-        temp_path.set_extension("tmp");
-
-        // Write content to temporary file
-        let mut temp_file = std::fs::File::create(&temp_path)?;
-        temp_file.write_all(content.as_bytes())?;
-        temp_file.sync_all()?; // Ensure data is written to disk
-        drop(temp_file); // Close the file
-
-        // Atomically rename temporary file to target path
-        std::fs::rename(&temp_path, path)?;
-
-        Ok(())
+    /// Perform atomic write of content to file path.
+    ///
+    /// Delegates to the shared config writer: write-to-temp + rename for
+    /// atomicity, and — when `path` is a dotfiles-managed symlink — the
+    /// resolved target file is replaced while the link itself survives. A link
+    /// into a read-only location (e.g. `/nix/store`) is an error, never a
+    /// silent replacement of the link with a regular file.
+    fn atomic_write(&self, path: &std::path::Path, content: &str) -> Result<(), std::io::Error> {
+        config_core::writer::write_text_atomically(path, content)
+            .map_err(|err| std::io::Error::other(format!("{err:#}")))
     }
 
     /// Cycle configuration scope

@@ -85,22 +85,22 @@ use uuid::Uuid;
 const MAX_NAME_LEN: usize = 200;
 
 /// Who is calling the catalog, and what they may do there.
-struct CatalogCaller {
-    org_id: String,
+pub(crate) struct CatalogCaller {
+    pub(crate) org_id: String,
     /// The owning team every statement is scoped to; `None` addresses the
     /// organization-level workspaces.
-    team: Option<String>,
+    pub(crate) team: Option<String>,
     /// The principal recorded on an enrollment or its revocation.
-    principal: String,
+    pub(crate) principal: String,
     /// `None` for an organization owner/operator addressing organization-level
     /// workspaces (every permission); otherwise the caller's live team role.
-    team_role: Option<String>,
+    pub(crate) team_role: Option<String>,
 }
 
 impl CatalogCaller {
     /// Resolve the caller inside the signed org transaction `conn`, refusing a
     /// caller who cannot address the catalog scope at all.
-    async fn resolve(
+    pub(crate) async fn resolve(
         conn: &mut sqlx::AnyConnection,
         team_ctx: &TeamContext,
         principal: &AuthenticatedTenantPrincipal,
@@ -143,7 +143,7 @@ impl CatalogCaller {
     }
 
     /// Refuse unless the caller holds `permission` on its team.
-    fn require(&self, permission: TeamPermission, action: &str) -> ServerResult<()> {
+    pub(crate) fn require(&self, permission: TeamPermission, action: &str) -> ServerResult<()> {
         let granted = match &self.team_role {
             None => true,
             Some(role) => team_role_grants(role, permission),

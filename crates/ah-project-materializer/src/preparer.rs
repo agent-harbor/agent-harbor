@@ -1,0 +1,630 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The preparer: drives one materializer through describe, resolve, plan and
+//! materialize, and applies the checks every adapter is held to.
+//!
+//! - `describe` and `plan` are pure: they run with no network and a read-only
+//!   filesystem (see [`crate::client`]).
+//! - `resolve` runs in the preparer-owned cache, the only place it may write,
+//!   and its snapshot must be content-addressed.
+//! - A plan is judged by [`crate::validate::validate_plan`] before anything is
+//!   written, and the destination must be absent or an empty directory before
+//!   the materializer is invoked.
+//! - `materialize` writes into a fresh staging directory beside the
+//!   destination. Its result is compared with the authorized plan and the
+//!   staging directory inspected ([`crate::verify`]); only then is it renamed
+//!   onto the destination. A failed, refused, cancelled or killed attempt
+//!   publishes nothing.
+//! - Every materialization runs under a durable invocation key
+//!   ([`crate::invocation`]); a retry is idempotent, also after a restart.
+
+use crate::capability;
+use crate::client::{CancelToken, Confinement, Invoked, Isolation, ProjectMaterializerClient};
+use crate::error::{ProjectMaterializerError as Error, Result};
+use crate::invocation::{
+    InvocationKey, InvocationRecord, InvocationState, InvocationStore, sync_dir,
+};
+use crate::protocol::{
+    DescribeParams, DescribeResult, MaterializeParams, MaterializeResult, Operation,
+    PROTOCOL_VERSION, Plan, PlanParams, ResolutionSnapshot, ResolveParams, ResolveResult,
+    SourceSpec, current_platform,
+};
+use crate::snapshots::SnapshotStore;
+use crate::validate::{DestinationState, PlanAuthorization, check_destination, validate_plan};
+use crate::verify::{compare_result, inspect_layout};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+/// The directories a preparer owns.
+#[derive(Clone, Debug)]
+pub struct PreparerDirs {
+    /// The resolve cache root; each materializer gets `<cache>/<id>`.
+    pub cache_dir: PathBuf,
+    /// Durable state: invocation records and scratch directories.
+    pub state_dir: PathBuf,
+}
+
+/// A side effect the preparer performs, reported to an [`EffectObserver`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreparerEffect {
+    /// `resolve` ran: it fetches from repository remotes into the cache.
+    Resolve,
+    /// `materialize` ran: it clones repositories into a staging directory.
+    Materialize,
+}
+
+/// Receives the preparer's side effects, so a server can count them
+/// (`specs/Execution-Profiles.md` § "API and WebUI": a pure preview must
+/// fetch and clone nothing). The pure operations, `describe` and `plan`, are
+/// not reported.
+#[derive(Clone)]
+pub struct EffectObserver(std::sync::Arc<dyn Fn(PreparerEffect) + Send + Sync>);
+
+impl EffectObserver {
+    /// An observer calling `observe` for every effect.
+    pub fn new(observe: impl Fn(PreparerEffect) + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(observe))
+    }
+
+    fn report(&self, effect: PreparerEffect) {
+        (self.0)(effect);
+    }
+}
+
+impl std::fmt::Debug for EffectObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EffectObserver")
+    }
+}
+
+/// Preparer policy.
+#[derive(Clone, Debug)]
+pub struct PreparerOptions {
+    /// How the pure operations are isolated.
+    pub isolation: Isolation,
+    /// When the sandbox cannot be set up, run pure operations unconfined
+    /// (reported) instead of failing.
+    pub fall_back_to_unconfined: bool,
+    /// Capabilities this preparer grants.
+    pub granted_capabilities: BTreeSet<String>,
+    /// Receives every side effect (`resolve`, `materialize`).
+    pub observer: Option<EffectObserver>,
+}
+
+impl Default for PreparerOptions {
+    fn default() -> Self {
+        Self {
+            isolation: crate::client::default_isolation(),
+            fall_back_to_unconfined: false,
+            granted_capabilities: capability::default_granted(),
+            observer: None,
+        }
+    }
+}
+
+/// `describe`'s result, checked.
+#[derive(Clone, Debug)]
+pub struct Described {
+    /// The result.
+    pub result: DescribeResult,
+    /// How it was isolated.
+    pub isolation: Isolation,
+}
+
+/// `plan`'s result, checked against its snapshot.
+#[derive(Clone, Debug)]
+pub struct Planned {
+    /// The plan.
+    pub plan: Plan,
+    /// How it was isolated.
+    pub isolation: Isolation,
+}
+
+/// A plan that passed every check for one destination. Only
+/// [`ProjectMaterializerPreparer::authorize`] makes one, so `materialize`
+/// cannot be handed an unchecked plan.
+#[derive(Clone, Debug)]
+pub struct AuthorizedPlan {
+    plan: Plan,
+    destination: PathBuf,
+    digest: String,
+}
+
+impl AuthorizedPlan {
+    /// The plan.
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    /// The absolute destination.
+    pub fn destination(&self) -> &Path {
+        &self.destination
+    }
+
+    /// The plan's content address.
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+}
+
+/// The outcome of `materialize`.
+#[derive(Clone, Debug)]
+pub struct Materialized {
+    /// The verified result.
+    pub result: MaterializeResult,
+    /// The published destination.
+    pub destination: PathBuf,
+    /// The invocation key.
+    pub key: InvocationKey,
+    /// Whether the materializer ran (`false` when a retry found the key's
+    /// published result).
+    pub invoked: bool,
+}
+
+/// A preparer for one materializer.
+#[derive(Clone, Debug)]
+pub struct ProjectMaterializerPreparer {
+    client: ProjectMaterializerClient,
+    dirs: PreparerDirs,
+    options: PreparerOptions,
+}
+
+impl ProjectMaterializerPreparer {
+    /// A preparer driving `client`.
+    pub fn new(
+        client: ProjectMaterializerClient,
+        dirs: PreparerDirs,
+        options: PreparerOptions,
+    ) -> Self {
+        Self {
+            client,
+            dirs,
+            options,
+        }
+    }
+
+    /// The client.
+    pub fn client(&self) -> &ProjectMaterializerClient {
+        &self.client
+    }
+
+    fn report(&self, effect: PreparerEffect) {
+        if let Some(observer) = &self.options.observer {
+            observer.report(effect);
+        }
+    }
+
+    /// The directories this preparer owns.
+    pub fn dirs(&self) -> &PreparerDirs {
+        &self.dirs
+    }
+
+    /// The materializer's cache directory.
+    pub fn cache_dir(&self) -> PathBuf {
+        self.dirs.cache_dir.join(&self.client.descriptor().id)
+    }
+
+    /// The capabilities a plan of this materializer may need: what the
+    /// preparer grants, narrowed to what the descriptor declares.
+    pub fn granted_capabilities(&self) -> BTreeSet<String> {
+        self.client
+            .descriptor()
+            .required_capabilities
+            .iter()
+            .filter(|name| self.options.granted_capabilities.contains(*name))
+            .cloned()
+            .collect()
+    }
+
+    /// Run a pure operation in a fresh scratch directory.
+    async fn pure<P: serde::Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        operation: Operation,
+        params: &P,
+    ) -> Result<Invoked<R>> {
+        let scratch_root = self.dirs.state_dir.join("scratch");
+        std::fs::create_dir_all(&scratch_root)
+            .map_err(|e| Error::io("cannot create", &scratch_root, e))?;
+        let scratch = tempfile::TempDir::new_in(&scratch_root)
+            .map_err(|e| Error::io("cannot create a scratch directory in", &scratch_root, e))?;
+        let confinement = Confinement::Pure {
+            scratch: scratch.path().to_path_buf(),
+            isolation: self.options.isolation,
+        };
+        match self.client.invoke(operation, params, &confinement, None).await {
+            Err(Error::Sandbox { .. }) if self.options.fall_back_to_unconfined => {
+                tracing::warn!(%operation, "sandbox unavailable; running the pure operation unconfined");
+                let confinement = Confinement::Pure {
+                    scratch: scratch.path().to_path_buf(),
+                    isolation: Isolation::Unconfined,
+                };
+                self.client.invoke(operation, params, &confinement, None).await
+            }
+            other => other,
+        }
+    }
+
+    /// `describe`, checked: the materializer speaks our protocol version, runs
+    /// on this platform, the descriptor's capabilities are granted, and the
+    /// descriptor's configuration matches its published schema.
+    pub async fn describe(&self) -> Result<Described> {
+        let invoked: Invoked<DescribeResult> =
+            self.pure(Operation::Describe, &DescribeParams {}).await?;
+        let result = invoked.result;
+        if !result.protocol_versions.contains(&PROTOCOL_VERSION) {
+            return Err(Error::UnsupportedProtocolVersion {
+                context: format!("materializer {} does not list it", result.name),
+                found: PROTOCOL_VERSION.to_string(),
+                supported: result.protocol_versions.clone(),
+            });
+        }
+        if !result.platforms.iter().any(|platform| platform == current_platform()) {
+            return Err(Error::Unsupported(format!(
+                "materializer {} does not run on {} (it supports {})",
+                result.name,
+                current_platform(),
+                result.platforms.join(", ")
+            )));
+        }
+        let descriptor = self.client.descriptor();
+        let refused: Vec<&String> = descriptor
+            .required_capabilities
+            .iter()
+            .filter(|name| !self.options.granted_capabilities.contains(*name))
+            .collect();
+        if !refused.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "materializer {} requires {:?}, which this preparer does not grant",
+                descriptor.id, refused
+            )));
+        }
+        let config = descriptor.config.clone().unwrap_or_else(|| serde_json::json!({}));
+        crate::schema::validate_config(&result.config_schema, &config)
+            .map_err(|errors| Error::InvalidConfiguration { errors })?;
+        Ok(Described {
+            result,
+            isolation: invoked.isolation.unwrap_or(Isolation::Unconfined),
+        })
+    }
+
+    /// `resolve` in the materializer's cache directory; the snapshot must be
+    /// content-addressed.
+    pub async fn resolve(&self, source: &SourceSpec) -> Result<ResolutionSnapshot> {
+        let cache = self.cache_dir();
+        std::fs::create_dir_all(&cache).map_err(|e| Error::io("cannot create", &cache, e))?;
+        let params = ResolveParams {
+            source: source.clone(),
+            cache_dir: cache.display().to_string(),
+        };
+        self.report(PreparerEffect::Resolve);
+        let invoked: Invoked<ResolveResult> = self
+            .client
+            .invoke(
+                Operation::Resolve,
+                &params,
+                &Confinement::Direct { cwd: cache },
+                None,
+            )
+            .await?;
+        let snapshot = invoked.result.snapshot;
+        check_snapshot(&snapshot)?;
+        // Recorded for pure previews, which plan from the latest resolved
+        // snapshot instead of fetching. Recording is a cache of a result that
+        // already succeeded, so a failure to record is reported, not fatal.
+        if let Err(error) =
+            SnapshotStore::new(&self.dirs.state_dir).record(&self.client.descriptor().id, &snapshot)
+        {
+            tracing::warn!(%error, "cannot record the resolution snapshot for previews");
+        }
+        Ok(snapshot)
+    }
+
+    /// `plan` from a content-addressed snapshot, with no network and a
+    /// read-only filesystem.
+    pub async fn plan(
+        &self,
+        snapshot: &ResolutionSnapshot,
+        projects: &[String],
+        repositories: Option<&[String]>,
+    ) -> Result<Planned> {
+        check_snapshot(snapshot)?;
+        let params = PlanParams {
+            snapshot: snapshot.clone(),
+            projects: projects.to_vec(),
+            repositories: repositories.map(<[String]>::to_vec),
+        };
+        let invoked: Invoked<Plan> = self.pure(Operation::Plan, &params).await?;
+        Ok(Planned {
+            plan: invoked.result,
+            isolation: invoked.isolation.unwrap_or(Isolation::Unconfined),
+        })
+    }
+
+    /// Judge `plan` for `destination`. Nothing is written.
+    ///
+    /// A symlinked destination, or one that is not a directory, is refused
+    /// here. Whether it is empty is judged by [`materialize`](Self::materialize)
+    /// right before it invokes the materializer, after it has looked up the
+    /// invocation key: a destination this key already published is the
+    /// idempotent retry, not an occupied destination.
+    pub fn authorize(
+        &self,
+        plan: &Plan,
+        snapshot: &ResolutionSnapshot,
+        projects: &[String],
+        repositories: Option<&[String]>,
+        granted_repositories: Option<BTreeSet<String>>,
+        destination: &Path,
+    ) -> Result<AuthorizedPlan> {
+        let destination = absolute(destination)?;
+        match check_destination(&destination) {
+            Ok(_) | Err(crate::validate::DestinationError::NotEmpty(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let authorization = PlanAuthorization {
+            snapshot_id: snapshot.id.clone(),
+            projects: projects.to_vec(),
+            repositories: repositories.map(<[String]>::to_vec),
+            granted_repositories,
+            granted_capabilities: self.granted_capabilities(),
+            destination: destination.clone(),
+        };
+        validate_plan(plan, &authorization).map_err(|refusals| Error::PlanRefused { refusals })?;
+        Ok(AuthorizedPlan {
+            digest: crate::canonical::plan_digest(plan),
+            plan: plan.clone(),
+            destination,
+        })
+    }
+
+    /// Materialize an authorized plan under `key`. See the module docs.
+    pub async fn materialize(
+        &self,
+        authorized: &AuthorizedPlan,
+        key: &InvocationKey,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Materialized> {
+        let store = InvocationStore::new(&self.dirs.state_dir);
+        // Held until this attempt is over: a concurrent preparer with the same
+        // key waits here and then takes the published (or failed) record.
+        let _lock = store.lock(key).await?;
+        let destination = authorized.destination.clone();
+        let record = |state: InvocationState| InvocationRecord {
+            key: key.as_str().to_string(),
+            materializer: self.client.descriptor().id.clone(),
+            plan_digest: authorized.digest.clone(),
+            destination: destination.clone(),
+            state,
+        };
+
+        if let Some(previous) = store.load(key)? {
+            if previous.plan_digest != authorized.digest || previous.destination != destination {
+                return Err(Error::InvocationKeyConflict {
+                    key: key.to_string(),
+                    detail: format!(
+                        "it was used for plan {} into {}",
+                        previous.plan_digest,
+                        previous.destination.display()
+                    ),
+                });
+            }
+            match previous.state {
+                InvocationState::Published { result } => {
+                    if self.published_intact(authorized, &result) {
+                        return Ok(Materialized {
+                            result,
+                            destination,
+                            key: key.clone(),
+                            invoked: false,
+                        });
+                    }
+                    // The published destination is gone or changed: a fresh
+                    // attempt (refused below if the destination is not empty).
+                }
+                InvocationState::Verified { staging, result } => {
+                    // Interrupted between verification and its record of
+                    // publication: finish whichever half did not happen. The
+                    // staging directory is verified again first — it may have
+                    // changed while no preparer was watching it.
+                    let staged = is_staging_of(&staging, &destination)
+                        && std::fs::symlink_metadata(&staging).is_ok_and(|meta| meta.is_dir())
+                        && compare_result(&authorized.plan, &result).is_empty()
+                        && inspect_layout(&staging, &authorized.plan, &result).is_empty();
+                    if staged && check_destination(&destination).is_ok() {
+                        self.publish(&staging, &destination)?;
+                    }
+                    if self.published_intact(authorized, &result) {
+                        store.save(&record(InvocationState::Published {
+                            result: result.clone(),
+                        }))?;
+                        return Ok(Materialized {
+                            result,
+                            destination,
+                            key: key.clone(),
+                            invoked: false,
+                        });
+                    }
+                    discard_staging(&staging, &destination);
+                }
+                InvocationState::Started { staging } => discard_staging(&staging, &destination),
+                InvocationState::Failed { .. } => {}
+            }
+        }
+
+        // Refused before invocation: an existing non-empty destination.
+        check_destination(&destination)?;
+        let parent = destination
+            .parent()
+            .ok_or_else(|| Error::io("the destination has no parent", &destination, "-"))?;
+        std::fs::create_dir_all(parent).map_err(|e| Error::io("cannot create", parent, e))?;
+        let staging = new_staging(&destination, key)?;
+        store.save(&record(InvocationState::Started {
+            staging: staging.clone(),
+        }))?;
+
+        self.report(PreparerEffect::Materialize);
+        let outcome = self.run_materialize(authorized, key, &staging, cancel).await;
+        let result = match outcome {
+            Ok(result) => result,
+            Err(error) => {
+                discard_staging(&staging, &destination);
+                // A cancelled attempt keeps its `started` record, exactly as a
+                // killed preparer would leave it; the next attempt cleans up.
+                if !matches!(error, Error::Cancelled { .. }) {
+                    store.save(&record(InvocationState::Failed {
+                        reason: error.to_string(),
+                    }))?;
+                }
+                return Err(error);
+            }
+        };
+        store.save(&record(InvocationState::Verified {
+            staging: staging.clone(),
+            result: result.clone(),
+        }))?;
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            discard_staging(&staging, &destination);
+            return Err(Error::Cancelled {
+                operation: Operation::Materialize,
+            });
+        }
+        self.publish(&staging, &destination)?;
+        store.save(&record(InvocationState::Published {
+            result: result.clone(),
+        }))?;
+        Ok(Materialized {
+            result,
+            destination,
+            key: key.clone(),
+            invoked: true,
+        })
+    }
+
+    /// Invoke `materialize` into `staging` and verify what it did.
+    async fn run_materialize(
+        &self,
+        authorized: &AuthorizedPlan,
+        key: &InvocationKey,
+        staging: &Path,
+        cancel: Option<&CancelToken>,
+    ) -> Result<MaterializeResult> {
+        let params = MaterializeParams {
+            plan: authorized.plan.clone(),
+            destination: staging.display().to_string(),
+            invocation_key: key.as_str().to_string(),
+        };
+        let invoked: Invoked<MaterializeResult> = self
+            .client
+            .invoke(
+                Operation::Materialize,
+                &params,
+                &Confinement::Direct {
+                    cwd: staging.to_path_buf(),
+                },
+                cancel,
+            )
+            .await?;
+        let result = invoked.result;
+        let mut mismatches = compare_result(&authorized.plan, &result);
+        mismatches.extend(inspect_layout(staging, &authorized.plan, &result));
+        if !mismatches.is_empty() {
+            return Err(Error::ResultMismatch { mismatches });
+        }
+        Ok(result)
+    }
+
+    /// Whether the destination still holds exactly the published result.
+    fn published_intact(&self, authorized: &AuthorizedPlan, result: &MaterializeResult) -> bool {
+        authorized.destination.is_dir()
+            && compare_result(&authorized.plan, result).is_empty()
+            && inspect_layout(&authorized.destination, &authorized.plan, result).is_empty()
+    }
+
+    /// Rename `staging` onto `destination` and make the rename durable.
+    ///
+    /// On Unix the rename itself is the final check: rename(2) replaces an
+    /// empty directory atomically and fails on a non-empty one (`ENOTEMPTY`)
+    /// or a symlink or file (`ENOTDIR`) — it never follows a link — so a
+    /// destination changed after [`check_destination`] cannot be overwritten
+    /// or redirected. Windows cannot rename onto an existing directory, so
+    /// there an empty one is removed first.
+    fn publish(&self, staging: &Path, destination: &Path) -> Result<()> {
+        let state = check_destination(destination)?;
+        if cfg!(not(unix)) && state == DestinationState::EmptyDirectory {
+            std::fs::remove_dir(destination)
+                .map_err(|e| Error::io("cannot replace", destination, e))?;
+        }
+        std::fs::rename(staging, destination)
+            .map_err(|e| Error::io("cannot publish to", destination, e))?;
+        if let Some(parent) = destination.parent() {
+            sync_dir(parent)?;
+        }
+        Ok(())
+    }
+}
+
+/// The snapshot's ID must be its content address.
+fn check_snapshot(snapshot: &ResolutionSnapshot) -> Result<()> {
+    let computed =
+        crate::canonical::snapshot_id(&snapshot.materializer, &snapshot.source, &snapshot.data);
+    if computed != snapshot.id {
+        return Err(Error::SnapshotAddressMismatch {
+            claimed: snapshot.id.clone(),
+            computed,
+        });
+    }
+    Ok(())
+}
+
+/// The staging directory prefix of `destination`: a hidden sibling, so the
+/// final rename stays on one filesystem.
+fn staging_prefix(destination: &Path) -> String {
+    let name = destination
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    format!(".{name}.ah-materialize-")
+}
+
+fn new_staging(destination: &Path, key: &InvocationKey) -> Result<PathBuf> {
+    let parent = destination.parent().expect("checked by the caller");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let staging = parent.join(format!(
+        "{}{}-{nanos}",
+        staging_prefix(destination),
+        key.as_str()
+    ));
+    std::fs::create_dir(&staging).map_err(|e| Error::io("cannot create", &staging, e))?;
+    Ok(staging)
+}
+
+/// Whether `staging` names a staging directory of `destination`: a sibling
+/// carrying the staging prefix.
+fn is_staging_of(staging: &Path, destination: &Path) -> bool {
+    staging.parent() == destination.parent()
+        && staging
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with(&staging_prefix(destination)))
+}
+
+/// Remove a staging directory this preparer created for `destination`, and
+/// nothing else: the path must be a sibling of the destination carrying the
+/// staging prefix.
+fn discard_staging(staging: &Path, destination: &Path) {
+    if is_staging_of(staging, destination)
+        && std::fs::symlink_metadata(staging).is_ok_and(|meta| meta.is_dir())
+    {
+        if let Err(error) = std::fs::remove_dir_all(staging) {
+            tracing::warn!(staging = %staging.display(), %error, "cannot remove a staging directory");
+        }
+    }
+}
+
+/// `path` made absolute against the current directory, without resolving
+/// symlinks (a symlinked destination must stay visible to the checks).
+fn absolute(path: &Path) -> Result<PathBuf> {
+    std::path::absolute(path).map_err(|e| Error::io("cannot make absolute", path, e))
+}

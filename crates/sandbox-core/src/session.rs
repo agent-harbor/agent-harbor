@@ -501,6 +501,23 @@ impl SessionSandbox {
         timeout: Option<Duration>,
     ) -> Result<SandboxOutput> {
         let child = self.spawn(command).await?;
+        Self::collect(child, timeout).await
+    }
+
+    /// [`run`](Self::run) with the command's stdin read from `stdin` (opened
+    /// by the caller, outside the sandbox) instead of `/dev/null`. See
+    /// [`ProcessManager::spawn_captured_with_stdin`].
+    pub async fn run_with_stdin(
+        &self,
+        command: &SessionCommand,
+        stdin: std::fs::File,
+        timeout: Option<Duration>,
+    ) -> Result<SandboxOutput> {
+        let child = self.process_manager(command)?.spawn_captured_with_stdin(stdin).await?;
+        Self::collect(child, timeout).await
+    }
+
+    async fn collect(child: SandboxedChild, timeout: Option<Duration>) -> Result<SandboxOutput> {
         match timeout {
             Some(limit) => child.wait_with_output_timeout(limit).await,
             None => child.wait_with_output().await,

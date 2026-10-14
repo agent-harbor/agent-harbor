@@ -314,6 +314,10 @@ what the kind's first and strongest arm is for.
 
 ### The final report
 
+For a session launched by another agent session, where its report comes from
+(an agent-written report file first) and how Agent Harbor annotates it are owned
+by [Sub-Session-Reporting.md](Sub-Session-Reporting.md#how-the-result-reaches-the-parent).
+
 A finished session advertises exactly one command: **`ah session report <id>`**. That
 is the whole retrieval interface, and `session.finished` carries it in `follow_up`.
 

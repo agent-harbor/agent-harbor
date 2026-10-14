@@ -147,6 +147,9 @@ pub struct SnapshotsOptions {
 
 #[derive(Args, Clone)]
 pub struct SnapshotOptions {
+    /// Emit a native turn boundary without taking a filesystem snapshot.
+    #[arg(long, value_parser = ["awaiting-input", "resumed"])]
+    activity: Option<String>,
     /// Recorder IPC socket path for notification (optional)
     #[arg(long)]
     recorder_socket: Option<String>,
@@ -489,6 +492,27 @@ impl AgentHarborFsCommands {
     }
 
     async fn snapshot(opts: SnapshotOptions) -> Result<()> {
+        if let Some(activity) = &opts.activity {
+            let socket = opts
+                .recorder_socket
+                .as_ref()
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("AH_RECORDER_IPC_SOCKET").map(PathBuf::from));
+            if let Some(socket) = socket {
+                let response = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    ah_recorder::ipc::IpcClient::new(socket)
+                        .notify_activity(activity == "awaiting-input"),
+                )
+                .await??;
+                anyhow::ensure!(
+                    response.is_success(),
+                    "activity hook rejected: {:?}",
+                    response.error_message()
+                );
+            }
+            return Ok(());
+        }
         let repo_path = match std::env::current_dir() {
             Ok(p) => p,
             Err(e) => {

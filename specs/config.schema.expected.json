@@ -39,6 +39,384 @@
       },
       "type": "array"
     },
+    "execution-profiles": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "description": "One `[execution-profiles.<name>]` table (mirrors `ah_config_types::execution_profiles::ExecutionProfileBody`). Nested objects whose full shape lives in another crate (`sandbox`, `sudo`, `secret-shielding`, `agents`, the REST-spelled objects) are recorded as objects here; the real schema in `config-core::schema` checks them. No `concurrency` key: overlap belongs to the caller.",
+        "properties": {
+          "agent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "agents": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "allow-lower-tier-sandbox": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "allow-wildcard-egress": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "auto-answer": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "budget": {
+            "additionalProperties": false,
+            "properties": {
+              "total": {
+                "format": "double",
+                "type": "number"
+              },
+              "unit": {
+                "enum": [
+                  "tokens",
+                  "usd"
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "total"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "capabilities": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "credential-refs": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "delivery": {
+            "additionalProperties": false,
+            "properties": {
+              "mode": {
+                "enum": [
+                  "metadata-commits",
+                  "notify-only",
+                  "pr",
+                  "branch",
+                  "patch"
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target-branch": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "executor": {
+            "additionalProperties": false,
+            "properties": {
+              "fleet": {
+                "additionalProperties": true,
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "optional-hosts": {
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "required-hosts": {
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "requires": {
+                "items": true,
+                "type": [
+                  "array",
+                  "null"
+                ]
+              }
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "extras": {
+            "additionalProperties": true,
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "max-runtime": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "network": {
+            "additionalProperties": false,
+            "properties": {
+              "allowlist": {
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "mode": {
+                "enum": [
+                  "none",
+                  "allowlist",
+                  "brokered",
+                  "host"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "mode"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "projects": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "repositories": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "repository-source": {
+            "additionalProperties": true,
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "runtime": {
+            "additionalProperties": true,
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "sandbox": {
+            "additionalProperties": true,
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "sandbox-profile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secret-shielding": {
+            "additionalProperties": true,
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "snapshot-preference": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "starting-point": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sub-sessions": {
+            "additionalProperties": true,
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "sudo": {
+            "additionalProperties": true,
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "task-executor": {
+            "additionalProperties": true,
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "tools": {
+            "additionalProperties": false,
+            "properties": {
+              "adapter-installs": {
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "external-mcp": {
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "network-agnostic": {
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "per-adapter": {
+                "additionalProperties": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "working-copy-mode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace-path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace-template": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "fleet": {
       "default": [],
       "items": {
@@ -186,9 +564,10 @@
         "null"
       ]
     },
-    "sandbox": {
+    "sandbox-profile": {
       "default": [],
       "items": {
+        "description": "The deprecated `[[sandbox-profile]]` entry (mirrors `ah_config_types::server::SandboxProfile`).",
         "properties": {
           "name": {
             "type": [
@@ -206,6 +585,244 @@
         "type": "object"
       },
       "type": "array"
+    },
+    "sandbox-profiles": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "description": "One `[sandbox-profiles.<name>]` table (mirrors `ah_config_types::sandbox_profiles::SandboxProfileBody`: the profile-only fields plus the `[sandbox]` key set without `profile` and `sudo`).",
+        "properties": {
+          "allow-escape": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "allow-kvm": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "allow-network": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "blacklist-paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "containers": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "debug": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "egress-allowlist": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "extends": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "host-view": {
+            "enum": [
+              "full",
+              "system",
+              "none"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "image": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "enum": [
+              "disabled",
+              "local",
+              "devcontainer",
+              "vm"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limits": {
+            "additionalProperties": false,
+            "description": "`[sandbox.limits]` (mirrors `ah_config_types::sandbox::SandboxLimits`).",
+            "properties": {
+              "cpu-max": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "io-max": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "memory-high": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "memory-max": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "pids-max": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "mmap-exec-allowlist": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "mmap-exec-policy": {
+            "enum": [
+              "allow",
+              "deny-with-allowlist",
+              "deny"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "enum": [
+              "dynamic",
+              "static"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "network": {
+            "enum": [
+              "none",
+              "allowlist",
+              "brokered",
+              "host"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "overlay-paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "overrides": {
+            "enum": [
+              "any",
+              "tighten-only"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rw-paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "tmpfs-size": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vm": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "vm-guest-os": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vm-orchestrator": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "type": [
+        "object",
+        "null"
+      ]
     },
     "server": {
       "default": [],

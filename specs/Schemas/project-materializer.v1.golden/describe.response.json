@@ -1,0 +1,31 @@
+{
+  "protocol_version": 1,
+  "operation": "describe",
+  "result": {
+    "name": "plain-git",
+    "version": "0.6.8",
+    "protocol_versions": [
+      1
+    ],
+    "platforms": [
+      "linux",
+      "macos",
+      "windows"
+    ],
+    "capabilities": [
+      "network.fetch",
+      "credentials.repository"
+    ],
+    "config_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "membership-path": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

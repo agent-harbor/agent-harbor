@@ -35,7 +35,6 @@
 //! service secrets (`svc_…`), TOTP seeds and team-shared objects are left alone.
 
 use std::collections::BTreeMap;
-use std::io::IsTerminal as _;
 use std::path::Path;
 
 use ah_credentials::storage::{
@@ -49,6 +48,8 @@ use ah_vault_sync_client::{Candidate, Winner, resolve};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+
+use crate::credentials::vault_unlock;
 
 /// What a bridge pass did, per account (`name/agent` labels; no secrets).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
@@ -466,25 +467,6 @@ fn local_key_file_present(config: &CredentialsConfig, account: &Account) -> bool
         .unwrap_or(false)
 }
 
-/// The vault passphrase without blocking a non-interactive caller: explicit
-/// flag → `AH_VAULT_PASSPHRASE` → an interactive prompt **only** when stdin is
-/// a terminal. `None` means "no passphrase obtainable right now".
-pub fn resolve_optional_vault_passphrase(provided: Option<String>) -> Result<Option<String>> {
-    if let Some(p) = provided.filter(|p| !p.is_empty()) {
-        return Ok(Some(p));
-    }
-    if let Ok(v) = std::env::var("AH_VAULT_PASSPHRASE") {
-        if !v.is_empty() {
-            return Ok(Some(v));
-        }
-    }
-    if !std::io::stdin().is_terminal() {
-        return Ok(None);
-    }
-    let pass = crate::credentials::commands::resolve_vault_passphrase(None)?;
-    Ok((!pass.is_empty()).then_some(pass))
-}
-
 /// Why a credential that was just stored was (or was not) sealed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SealAfterStore {
@@ -518,18 +500,23 @@ pub async fn seal_after_store(
     if !vault.is_initialized() {
         return SealAfterStore::NoVault;
     }
-    let passphrase = match resolve_optional_vault_passphrase(vault_passphrase) {
-        Ok(Some(p)) => p,
+    // Never block a non-interactive caller: prompt only on a terminal. An
+    // enrolled OS keystore unlocks without any prompt.
+    let unlocked = match vault_unlock::try_unlock_vault(
+        &mut vault,
+        vault_passphrase,
+        vault_unlock::PromptPolicy::IfTerminal,
+    ) {
+        Ok(Some(how)) => how,
         Ok(None) => {
             return SealAfterStore::NotSealed(
-                "vault is locked (pass --vault-passphrase or set AH_VAULT_PASSPHRASE)".to_string(),
+                "vault is locked (pass --vault-passphrase, set AH_VAULT_PASSPHRASE, or enroll \
+                 the os-keychain unlock method)"
+                    .to_string(),
             );
         }
-        Err(e) => return SealAfterStore::NotSealed(format!("{e:#}")),
+        Err(e) => return SealAfterStore::NotSealed(format!("unlock vault: {e:#}")),
     };
-    if let Err(e) = vault.unlock(&passphrase) {
-        return SealAfterStore::NotSealed(format!("unlock vault: {e}"));
-    }
     let registry = match load_registry(config).await {
         Ok(registry) => registry,
         Err(e) => return SealAfterStore::NotSealed(format!("load registry: {e}")),
@@ -541,8 +528,10 @@ pub async fn seal_after_store(
             account_label(account_name, agent)
         ));
     };
-    let registry_pass = registry_passphrase.unwrap_or(&passphrase);
-    let outcome = seal_account(&mut vault, config, &account, Some(registry_pass)).await;
+    // An entry encrypted at rest needs a passphrase; after an OS-keystore
+    // unlock only an explicit registry passphrase can provide one.
+    let registry_pass = registry_passphrase.or(unlocked.passphrase());
+    let outcome = seal_account(&mut vault, config, &account, registry_pass).await;
     vault.lock();
     match outcome {
         Ok(SealOutcome::Sealed(id) | SealOutcome::Unchanged(id)) => SealAfterStore::Sealed(id),

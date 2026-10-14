@@ -1,0 +1,108 @@
+<!-- cspell:words LUKS exfiltrate exfiltrates Yubi YubiKey ykman -->
+
+# Credential Threat Model — vault, sync relay and executors
+
+Status: Draft (2026-10-13). Applies to the credential vault
+([Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md)), the OSS
+blind relay, and executors enrolled per [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md).
+It decides which protections the product must offer and which are left to the
+deployment.
+
+## 1. Assets
+
+| Asset                                                                                  | Value to an attacker                                                                         | Lifetime / revocation                      |
+| -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| Long-lived issued tokens (e.g. Claude setup-tokens, scope `user:inference`)            | Free inference on the user's subscriptions; exhausting usage limits. Not account takeover    | ~1 year; revocable in the provider account |
+| Rotating OAuth credentials (Codex/ChatGPT, Gemini/Google)                              | Session-level access to provider features the CLI uses                                       | Rotating; revocable                        |
+| Hard credentials (TOTP seeds, soft-passkeys)                                           | **Account takeover** together with a password, or alone (passkey)                            | Until removed from the account             |
+| Vault passphrase                                                                       | With the device's `umk.json`, decrypts every vault object                                    | Until rotated                              |
+| `vault/umk.json` on each enrolled device (2SKD Secret Key + wrapped UMK + device keys) | With the passphrase, everything; without it, nothing (Argon2id)                              | Per device                                 |
+| Server API key (OSS)                                                                   | Read, overwrite or delete **ciphertext** on the relay (rollback, deletion); enroll executors | Until rotated on the server                |
+
+Hard credentials raise the stakes from inference abuse to losing accounts:
+controls that are optional for issued tokens are required before the product
+lets a user enroll a hard credential.
+
+## 2. Threats
+
+### T1 — Device stolen while powered off
+
+Full-disk encryption (FileVault, LUKS, BitLocker) leaves the thief ciphertext.
+The product relies on it and does not duplicate it; documentation tells users
+to verify it on every executor.
+
+### T2 — Device stolen while asleep or locked; T3 — while unlocked
+
+Memory attacks on a locked modern laptop are expensive; an unlocked session
+exposes whatever it can read. Accepted; mitigated by short auto-lock.
+
+### T4 — Malicious code running as the user — the dominant threat
+
+Supply-chain compromise, a trojan or a poisoned dependency running as the user
+can read every file the user can, regardless of disk encryption.
+
+- **T4a smash-and-grab:** a one-shot payload sweeps well-known paths and
+  exfiltrates. Defense: no plaintext secrets in files. An OS-keystore item with
+  an app-bound access list is not readable by another program without a
+  visible prompt.
+- **T4b persistent/targeted:** the keystore trusts the program's code identity
+  (on macOS the designated requirement: Team ID + identifier for a signed
+  binary, the exact code hash for an unsigned one), not its path, so replacing
+  `ah` is not silent. The realistic routes go **through** the trusted `ah`:
+  1. **Confused deputy:** run the real `ah` with arguments that make it use the
+     secret — `ah agent start --account X` hands credentials to a child process.
+  2. **Code injection:** builds without hardened runtime and library validation
+     accept `DYLD_INSERT_LIBRARIES` (macOS) or similar; anything `ah` executes
+     (agent CLIs on `PATH`, hooks, plugins) is a foothold.
+  3. **Prompt fatigue:** unsigned builds change their code hash on every build,
+     so access prompts become routine.
+  4. **After release:** a token placed in an agent's environment or a projected
+     file is readable by any same-user process that can read those.
+
+### T5 — Autonomous agents with the user's privileges
+
+A prompt-injected agent running unsandboxed is a T4a adversary with a shell.
+Sandbox profiles must be able to hide the credential store, the vault and
+keystore-adjacent files from agents.
+
+### T6 — Compromise of the hub host or the network path
+
+Through the relay an attacker gets ciphertext only (`umk.json` never leaves the
+devices) and can delete or roll back objects. The API key travels as a bearer
+header: on an unencrypted network path it can be captured. A hub host that also
+runs untrusted workloads (CI) should not hold user secrets beyond what the hub
+needs.
+
+### T7 — One shared key for all clients
+
+A single API key used by every client means one compromised client forces
+rotating it everywhere.
+
+## 3. Controls the product provides or must provide
+
+1. **Encrypted-at-rest credentials with keystore-backed unlock** — the existing
+   `os-keychain` / `tpm` / `passkey` unlock backends, plus launching
+   encrypted-at-rest accounts through the unlocked vault, so no plaintext
+   tokens are needed on disk and routine use needs no password (T4a, T5).
+2. **Signed release builds with hardened runtime and library validation** on
+   macOS (and Authenticode on Windows): stable code identity for the keystore,
+   no library injection (T4b-2, T4b-3).
+3. **Never hand bearer tokens to agent processes where avoidable: a
+   token-injecting proxy** (`llm-api-proxy`) adds the token on the agent's
+   outbound requests (T4b-1, T4b-4).
+4. **Non-exportable keys (key custody adapters):** TPM 2.0, YubiKey (FIDO2
+   `hmac-secret`/PRF for vault unlock, PIV for signing, OATH so TOTP seeds stay
+   on the key), PKCS#11 smart cards, Secure Enclave. The device performs the
+   operation; the secret never reaches the application.
+5. **Per-device authentication to the hub** instead of a shared API key: device
+   keys (from 4) for mTLS or signed requests, revocable per device (T6, T7).
+   Until then, the server supports multiple named API keys so each client can
+   have its own.
+6. **Listener binding and TLS** for the OSS server so the API key need not
+   cross untrusted networks in clear text (T6).
+7. **Sandbox profiles that hide credential directories** from agents (T5).
+8. **Relay integrity:** clients detect version rollback or deletion of vault
+   objects (T6).
+9. **Gate before hard credentials:** 1, 3, 5 and 7 available before the product
+   enrolls TOTP seeds or passkeys; option to require user presence (Touch ID,
+   security-key touch) for releasing them.

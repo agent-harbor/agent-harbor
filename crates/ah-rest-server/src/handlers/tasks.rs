@@ -49,7 +49,7 @@ use ah_rest_api_contract::{
     SnapshotDiffFileStat, TaskControlAffectedSession, TaskControlFailedSession,
     TaskControlResponse, TaskControlSkippedSession, TaskControlStatus, TaskDiffResponse,
     TaskExecutorEngineConfig, TaskFilterQuery, TaskInfo, TaskLinks, TaskSessionsResponse, VcsInfo,
-    WorkspaceInfo,
+    WorkspaceInfo, redact_remote_url,
 };
 use axum::{
     Extension, Json,
@@ -162,7 +162,7 @@ async fn create_hosted_byo_session(
                 devcontainer_details: None,
             },
             vcs: VcsInfo {
-                repo_url: request.repo.url.as_ref().map(|url| url.to_string()),
+                repo_url: request.repo.url.as_ref().and_then(|url| redact_remote_url(url.as_str())),
                 branch: request.repo.branch.clone(),
                 commit: request.repo.commit.clone(),
             },
@@ -183,6 +183,7 @@ async fn create_hosted_byo_session(
             starting_point_selection: None,
             starting_point_fallback_reason: None,
             head_snapshot: None,
+            activity: Default::default(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
                 events: format!("/api/v1/sessions/{session_id}/events"),
@@ -516,7 +517,7 @@ async fn create_executor_startup_anchor_session(
                 devcontainer_details: None,
             },
             vcs: VcsInfo {
-                repo_url: request.repo.url.as_ref().map(|u| u.to_string()),
+                repo_url: request.repo.url.as_ref().and_then(|url| redact_remote_url(url.as_str())),
                 branch: request.repo.branch.clone(),
                 commit: request.repo.commit.clone(),
             },
@@ -535,6 +536,7 @@ async fn create_executor_startup_anchor_session(
             starting_point_selection: None,
             starting_point_fallback_reason: None,
             head_snapshot: None,
+            activity: Default::default(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
                 events: format!("/api/v1/sessions/{}/events", session_id),
@@ -1316,7 +1318,7 @@ pub async fn create_task(
     let workspace_path = request
         .workspace_path
         .clone()
-        .or_else(|| request.repo.url.as_ref().map(|u| u.to_string()));
+        .or_else(|| request.repo.url.as_ref().and_then(|url| redact_remote_url(url.as_str())));
 
     let task_params = CreateTaskParams {
         id: Some(ah_local_db::TaskId(task_id.clone())),
@@ -1347,6 +1349,7 @@ pub async fn create_task(
         tracing::error!(error = %e, task_id = %task_id, "Failed to create task record");
         ServerError::Internal(format!("Failed to create task: {}", e))
     })?;
+    state.side_effects.record(crate::side_effects::SideEffect::TaskCreation);
     crate::feedback_channels::record_task_origin(&state, &tenant_ctx, &task_id, &task_origin)
         .await?;
     // The launcher flags every sub-session of this task runs with, stored on
@@ -2025,11 +2028,13 @@ pub async fn create_task(
         }
 
         // Create TaskLaunchParamsRecord with the prompt so the executor can run the agent.
+        // The repository URL is stored without credentials (specs/Session-Analytics.md);
+        // the executor reads it back only as repository identity, never to clone.
         let task_launch_params = TaskLaunchParamsRecord {
             id: 0, // Will be set by database
             session_id: session_id.clone(),
             prompt: request.prompt.clone(),
-            repo_url: request.repo.url.as_ref().map(|u| u.to_string()),
+            repo_url: request.repo.url.as_ref().and_then(|url| redact_remote_url(url.as_str())),
             branch: request.repo.branch.clone(),
             commit: request.repo.commit.clone(),
             delivery: request
@@ -2089,6 +2094,8 @@ pub async fn create_task(
                     );
                     ServerError::Internal(format!("Failed to register parent session: {}", e))
                 })?;
+            // The parent now receives this session's events.
+            state.side_effects.record(crate::side_effects::SideEffect::Subscription);
         }
         tracing::info!(
             task_id = %task_id,

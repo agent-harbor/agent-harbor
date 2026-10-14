@@ -196,6 +196,11 @@ CARGO_BUILD_AH_FS_SNAPSHOTS_DAEMON := "-p ah-fs-snapshots-daemon"
 # tests (ah-remote-session, ah-cli), so it must be freshly built for them.
 CARGO_BUILD_AH_REMOTE_SESSION_DAEMON := "-p ah-remote-session-daemon"
 CARGO_BUILD_AH_CLI := "-p ah-cli"
+# The standalone plain Git project materializer and its fault-injecting
+# fixture are spawned by the ah-cli and ah-git-materializer WA2 tests, and the
+# conformance runner of ah-project-materializer by the ah-git-materializer ones.
+# (`ah` serves the same adapter itself as its built-in `plain-git`.)
+CARGO_BUILD_AH_GIT_MATERIALIZER := "-p ah-git-materializer -p ah-project-materializer"
 CARGO_BUILD_FS_SNAPSHOTS_HARNESS := "-p fs-snapshots-test-harness"
 CARGO_BUILD_AGENTHARBORFS_FUSE_HOST := "--package agentharborfs-fuse-host --features fuse"
 CARGO_RELEASE_BUILD_AGENTHARBORFS_FUSE_STRESS := "--package agentharborfs-fuse-stress --release"
@@ -224,6 +229,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_AH_FOLLOWERD + " " + \
   CARGO_BUILD_AH_ACCESS_POINTD + " " + \
   CARGO_BUILD_AH_CLI + " " + \
+  CARGO_BUILD_AH_GIT_MATERIALIZER + " " + \
   CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS_PLATFORM + " " + \
   CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS + " " + \
   CARGO_BUILD_NETWORK_ENFORCEMENT_TESTS_PLATFORM + " " + \
@@ -256,6 +262,7 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
   CARGO_BUILD_AH_COMMAND_TRACE_SHIM + " " + \
   CARGO_BUILD_AH_COMMAND_TRACE_E2E + " " + \
   CARGO_BUILD_AH_CLI + " " + \
+  CARGO_BUILD_AH_GIT_MATERIALIZER + " " + \
   CARGO_BUILD_MOCK_AGENT + " " + \
   CARGO_BUILD_AH_AGENTS + " " + \
   CARGO_BUILD_PARITY_BINARIES + " " + \
@@ -7188,8 +7195,14 @@ build-cli-linux-arm64:
 # the dev env's LLVM 21 (libclang) + the MSVC toolchain repro.nim locates.
 # `--features` only applies to ah-cli; the other three packages have no such
 # feature, and cargo applies the flag to the package that defines it.
+#
+# ONNX Runtime is loaded by ah.exe at run time on Windows (`ort` load-dynamic;
+# see crates/ah-semantic-index/Cargo.toml), so the build places Microsoft's
+# pinned onnxruntime.dll, with its license and notices, beside ah.exe
+# (scripts/provision-onnxruntime-windows.py); electron-builder.yml ships them.
 build-cli-windows-x64:
     env {{ggml-portable-env-x64}} CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+    python3 "{{root-dir}}/scripts/provision-onnxruntime-windows.py" --arch x64 --dest "{{root-dir}}/target/x86_64-pc-windows-msvc/release"
 
 # Build CLI binaries for Windows arm64
 # Output: target/aarch64-pc-windows-msvc/release/
@@ -7199,6 +7212,7 @@ build-cli-windows-x64:
 #   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
 build-cli-windows-arm64:
     env {{ggml-portable-env-arm64}} CC_aarch64_pc_windows_msvc=clang-cl CXX_aarch64_pc_windows_msvc=clang-cl CFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CXXFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target aarch64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+    python3 "{{root-dir}}/scripts/provision-onnxruntime-windows.py" --arch arm64 --dest "{{root-dir}}/target/aarch64-pc-windows-msvc/release"
 
 # ============================================================================
 # Electron Windows Desktop Application

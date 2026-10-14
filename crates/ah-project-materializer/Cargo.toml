@@ -1,0 +1,42 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-project-materializer"
+description = "Project materializer protocol: client, preparer checks, adapter side and conformance suite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "ah-materializer-conformance"
+path = "src/bin/ah-materializer-conformance.rs"
+
+[dependencies]
+ah-config-types = { workspace = true }
+clap = { workspace = true }
+config-core = { workspace = true }
+dunce = "1.0"
+hex = { workspace = true }
+jsonschema = { version = "0.29", default-features = false }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+proptest = "1.6"
+
+# `describe` and `plan` run in the Linux session sandbox (no network,
+# read-only filesystem); other platforms run them unconfined.
+[target.'cfg(target_os = "linux")'.dependencies]
+sandbox-core = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

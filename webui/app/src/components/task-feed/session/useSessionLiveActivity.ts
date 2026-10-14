@@ -19,6 +19,10 @@ export const useSessionLiveActivity = (session: () => Session) => {
   const [liveActivityState, setLiveActivityState] = createSignal<LiveActivityState>(
     initialActivityFromRecentEvents(session().recent_events as any),
   );
+  const [awaitingInput, setAwaitingInput] = createSignal(session().awaiting_input ?? false);
+  const [awaitingInputSource, setAwaitingInputSource] = createSignal(
+    session().awaiting_input_source,
+  );
   const [sessionStatus, setSessionStatus] = createSignal(session().status);
 
   const liveActivityLines = createMemo(() => {
@@ -56,7 +60,18 @@ export const useSessionLiveActivity = (session: () => Session) => {
         console.log(`[SessionCard ${session().id}] SSE event received:`, event);
       }
 
+      if (event.type === 'session_awaiting_input') {
+        setAwaitingInput(true);
+        setAwaitingInputSource('request' in event ? String(event.request) : undefined);
+      } else if (
+        ['session_resumed', 'user_input', 'tool_use', 'tool_execution'].includes(event.type)
+      ) {
+        setAwaitingInput(false);
+        setAwaitingInputSource(undefined);
+      }
+
       if (event.type === 'status') {
+        if (!isActiveStatus(event.status as Session['status'])) setAwaitingInput(false);
         if (!import.meta.env.PROD) {
           console.log(`[SessionCard ${session().id}] Updating status to:`, event.status);
         }
@@ -86,6 +101,8 @@ export const useSessionLiveActivity = (session: () => Session) => {
 
   return {
     sessionStatus,
+    awaitingInput,
+    awaitingInputSource,
     liveActivityLines,
     canStop,
     canCancel,

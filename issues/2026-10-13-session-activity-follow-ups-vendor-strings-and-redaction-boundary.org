@@ -1,0 +1,41 @@
+#+TITLE: Usage-limit detection rests on untested vendor strings, and URL redaction is applied per call site rather than at the store boundary
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-13
+  :observed_in: agent-harbor 0c82b7444 (the W2 session-activity series), reviewed on the host
+  :area: crates/ah-agents/src/acp_session.rs (`USAGE_LIMIT_PREFIXES`, `retryable_prompt_error`), `redact_remote_url` and its ~10 call sites (crates/ah-rest-server handlers/tasks.rs, models.rs, handlers/starting_points.rs), llm-api-proxy README
+  :END:
+
+* Observed
+
+  1. =USAGE_LIMIT_PREFIXES= equals the rejection prefixes of the Claude Code bundled in
+     claude-agent-acp 0.52.0 (verified by reading that binary), but nothing ties the literals
+     to their source: if Claude rewords a limit message, a =rate_limit= error matching no prefix
+     is classified retryable again — the interactive session pauses and nothing is reported,
+     the original bug. The suffix rule also matches "Fast mode requires usage credits".
+  2. Credential redaction is applied at about ten separate call sites, not where launch records
+     and =VcsInfo= are built/stored, so a new call site can regress. The mock stores keep raw URLs
+     (=mock_control_store.rs:268=, =mock_dependencies.rs:819=); =handlers/starting_points.rs=
+     (~834/854) logs the raw =request.repo_url= and starting-point records keep it; starting
+     points registered with a credentialed URL no longer match sessions, which carry the redacted
+     URL (=list_by_repo= is an exact match). =redact_remote_url= keeps =git@= in scp form but drops
+     it from =ssh://git@…= (its comment says "matching the URL form").
+  3. =task_launch_stores_no_repository_credentials= logs, but does not assert, the result of the
+     workspace-path fallback =create_task=, so that path may go unexercised.
+  4. =crates/ah-cli/src/agent/start.rs= is over the 1 MiB =check-added-large-files= limit
+     (1,055,831 bytes before this series); commits skip that hook, and CI's =prek run
+     --all-files= will fail the lint step of the =dev= promotion until the file is split (see
+     =2026-10-13-agent-start-rs-exceeds-the-large-file-hook-so-every-edit-skips-it.org=).
+  5. The llm-api-proxy README still shows =ModelMapping.model= as a rewrite target, contradicting
+     the pass-through semantics (mappings route only).
+
+* Expected
+
+  Failure classification that a vendor rewording cannot silently invert (a fixture extracted
+  from the vendor binary, checked on upgrade, and a safe default for unrecognized =rate_limit=
+  errors that still surfaces a reason); credential removal at the single boundary where a
+  repository URL enters storage or logs (specs/Configuration.md / the REST spec: credentials are
+  removed before storage), with the starting-point path included; tests that assert every path
+  they claim to cover; docs matching behaviour.

@@ -156,6 +156,21 @@ pub fn resolve_effective_local_data_dir() -> Option<PathBuf> {
     }
 }
 
+/// This user's project materializer preparer directory
+/// (`<local data>/agent-harbor/project-materializers`): its `cache/` holds what
+/// `resolve` fetched and its `state/` the invocation records and the resolution
+/// snapshots a pure preview plans from (`specs/Workspace-Repositories.md`
+/// § "Project materializer protocol"). Shared by `ah workspace materialize`,
+/// `ah execution-profile preview` and a single-user server, so a preview sees
+/// what a materialization resolved. `None` when there is no resolvable home.
+pub fn project_materializer_dir() -> Option<PathBuf> {
+    Some(
+        resolve_effective_local_data_dir()?
+            .join("agent-harbor")
+            .join("project-materializers"),
+    )
+}
+
 /// Resolve the per-user roaming configuration directory, honoring isolation.
 ///
 /// The [`dirs::config_dir`] counterpart of [`resolve_effective_local_data_dir`],

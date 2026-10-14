@@ -327,6 +327,16 @@ impl GitProvider {
         }
     }
 
+    /// Whether `path` lies in one of this provider's worktrees or shadow
+    /// repositories. Their Git metadata is the primary repository's or a shadow
+    /// repository's, elsewhere under the cache or the home directory.
+    pub fn owns_path(&self, path: &Path) -> bool {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        [&self.worktree_dir, &self.shadow_repo_dir]
+            .into_iter()
+            .any(|dir| path.starts_with(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())))
+    }
+
     /// Check if Git is available on this system.
     fn git_available() -> bool {
         Self::git_command()

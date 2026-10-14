@@ -1,0 +1,8 @@
+{
+  "protocol_version": 1,
+  "operation": "plan",
+  "error": {
+    "code": "unknown-project",
+    "message": "project mobile is not defined"
+  }
+}

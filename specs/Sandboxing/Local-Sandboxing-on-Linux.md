@@ -97,6 +97,71 @@
 
 - **Enhanced snapshot provider integration**: Automatically detect and handle filesystem snapshot provider mounts (ZFS, Btrfs, Git, AgentHarborFS) via bind mounts to maintain path consistency. When the snapshot mount differs from the original workspace path, bind mount the snapshot to the original path for seamless developer experience. A ZFS snapshot is bound at its dataset root over the source dataset's mount point, not only at the launch directory. A repository whose git directory lies beside it (`.git -> ../.repo/projects/<repo>.git`) and its sibling repositories are then the snapshot's copies, never the live host's. Under the private `/tmp` they are never simply missing either. Host mounts below the dataset root, Agent Harbor's own state and the sandbox's `--mount-rw` paths are carried across the bind (they persist to the host, §5.4.1; one that contains the repository keeps the bind at the repository), and a mount inside the repository is refused. A sandbox started with a branch context (`AH_BRANCH_PATH`) checks by inode that it is inside that branch's view. If it is not, it binds the branch over its source itself. If it cannot tell, it refuses (see [CLI/snapshot.md](../CLI/snapshot.md) "Stacking").
 
+- **Repository boundary**: the repository boundary is the smallest directory
+  holding the launch directory, the working repository's worktree and its
+  resolved Git directory, common directory and primary object store (a detected
+  workspace root above the repository is not swept in). A ZFS or Btrfs snapshot
+  captures the boundary whole. A `.git` symlink or gitfile and a linked
+  worktree's `commondir` do not make those directories host carve-outs: they
+  belong to the same snapshot as the worktree. The boundary is a snapshot's
+  extent, never a bind. A sandbox binds writable the launch directory, which
+  remains the process cwd, and, each as its own bind, the Git directory, common
+  directory and object store that lie outside it, and a repo-tool project's
+  `rr-cache` (linked into `.repo/project-objects` beside its object store) —
+  what Git needs to commit, and nothing beside it. Not the worktree above a
+  launch in a subdirectory: Git commits without writing it, and it holds every
+  repository nested in it (`~/m/dev` holds ~150). Hooks a repo-tool layout
+  links into `project-objects` stay read-only. The common ancestor of these
+  directories is not bound either: for a linked worktree of a repository
+  elsewhere it is the home directory, for a repo-tool member the workspace with
+  every other member. Where the ZFS
+  dataset-root bind above already presents the boundary, it is that bind; where
+  the bind would otherwise be narrower than the boundary (a Btrfs snapshot), the
+  view is bound over the boundary, and the Git binds are then the view's
+  copies. If one snapshot cannot cover the boundary — its metadata is on
+  another filesystem, or the launch directory's `.git` is one Git cannot open or
+  resolves to an enclosing repository, or the launch directory is inside a Git
+  directory — a snapshotting launch fails before running the command, with the
+  path that cannot be isolated. When materializing a view at another path, Git
+  metadata links must resolve within that view before any branch/ref/index
+  mutation is attempted: links that already do (a relative `.git` symlink) are
+  left as they are, the `.git` gitfile and a linked worktree's
+  `commondir`/`gitdir` are rewritten relative, and any other symlink in the
+  metadata (`refs`, `logs`, `hooks`, `worktrees`, ...) that leaves the view is
+  refused. An alternate object store (`objects/info/alternates`) outside the
+  boundary stays where it is: Git only reads an alternate's immutable,
+  content-addressed objects and writes new objects, refs and the index to the
+  view's own repository.
+
+  When no snapshot provider is used at all (`--fs-snapshots disable`, a launch
+  inside an existing branch view, a sandbox launched into an already prepared
+  ZFS or Btrfs workspace by `ah agent start`), the Git binds are live host
+  directories that the launch directory's own `.git` names — and an earlier
+  agent in that directory could have rewritten it. They are bound only when
+  none is at or above the home directory (or `/`), the Git directory names this
+  worktree back, and the object store is the common directory's own. The Git
+  directory names the worktree back when it is the worktree's own `.git`
+  directory, a linked worktree's `worktrees/*` entry whose `gitdir` names it, a
+  repo-tool `<top>/.repo/projects/<path>.git` of the worktree `<top>/<path>`,
+  or one whose `core.worktree` names it (a submodule's); an agent can retarget
+  its own `.git`, but cannot write those markers in another repository. The
+  object store is the common directory's own when it lies in the common
+  directory or is the repo-tool `.repo/project-objects/<path>.git/objects` of a
+  `.repo/projects/<path>.git` common directory: `objects` is a link in a Git
+  directory the agent can write, and Git accepts any directory there.
+  Otherwise, as when the boundary cannot be resolved, only the
+  launch directory is bound, with a warning, and Git reports the problem
+  itself.
+
+  The Git snapshot provider is outside this rule: its worktree is the view, its
+  `.git` names the primary repository's `worktrees/` entry or the provider's
+  own shadow repository, and none of that metadata is bound — the same holds
+  for a launch whose working directory is in one of the provider's worktrees or
+  shadow repositories and that is not told the provider. AgentHarborFS and any
+  provider other than ZFS and Btrfs snapshot only the launch directory, as do
+  their workspaces from `ah branch create`: what lies outside it is the live
+  host's, so no Git metadata outside it is bound either.
+
 - **Private `/tmp` without shadowing**: `/tmp` is always a private tmpfs (unless `--tmpfs-size 0` disables it). Mounts the sandbox itself placed under the host `/tmp` — the workspace bind mount, snapshot provider mounts such as `/tmp/ah_zfs_mount_*`, the AgentHarborFS branch view — are cloned (`open_tree(OPEN_TREE_CLONE | AT_RECURSIVE)`) before the tmpfs is mounted and re‑attached (`move_mount`) at the same path inside it. A workspace under `/tmp` therefore never costs the sandbox its private `/tmp`: the rest of the host `/tmp`, including the workspace's parent directories, is invisible.
 
 - Optionally use **overlayfs** to make select paths appear writable while persisting to a per‑session upperdir.
@@ -229,9 +294,9 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 - Place sandbox processes in a **dedicated cgroup v2** subtree with limits:
   - `pids.max` to prevent fork bombs.
 
-  - `memory.max`/`memory.high` to contain runaway builds. When a REST task omits memory limits, resolve `memory.max` at task creation as 80% of the executor host's physical memory and `memory.high` as half of the resolved `memory.max`. If host capacity is unknown, use a conservative bounded fallback rather than leaving memory unlimited.
+  - `memory.max`/`memory.high` to contain runaway builds. Unset limits take the [host-relative resource defaults](../Configuration.md#host-relative-resource-defaults) on every launch path (`memory.max` = 80% of host memory, no `memory.high`; a bounded fallback when host capacity is unknown, never unlimited).
 
-  - `cpu.max` and optional IO throttling for fairness.
+  - Optional `cpu.max` and IO throttling. CPU fairness between sessions comes from the proportional `cpu.weight` of each sandbox's scope, which is work-conserving; there is no default `cpu.max` quota, so an agent's build can use every idle core, as the developer's would (§1, the developer illusion).
 
 - A local unprivileged launch obtains a fresh writable delegation from the
   user's systemd manager (`Delegate=yes`). AH fails closed before starting the
@@ -327,7 +392,7 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 7. **devpts & /dev**: Similarly, mount **devpts** in the child (`newinstance,gid=tty,mode=0620,ptmxmode=0666`); mount a minimal **/dev** (tmpfs) and populate required nodes (`null,zero,urandom,tty,ptmx,pts/*`).
 
-8. **tmpfs** (in child): mount tmpfs for `/tmp` and `/run` (per‑session private state). Use configured `--tmpfs-size` for `/tmp` capacity (default 256MB).
+8. **tmpfs** (in child): mount tmpfs for `/tmp` and `/run` (per‑session private state). Use configured `--tmpfs-size` for `/tmp` capacity (default: half of the resolved `memory.max`, see [host-relative resource defaults](../Configuration.md#host-relative-resource-defaults)).
 
 9. **Filesystem sealing** (executed within user namespace context):
    - Static mode: make the whole mount tree **read‑only** with one `mount_setattr(AT_RECURSIVE, MOUNT_ATTR_RDONLY)` on `/`, after overlays, hidden paths and IPC hiding are in place, then re‑enable exactly the writable areas of §5.4.1. Fails closed (no bind‑remount fallback).
@@ -337,7 +402,7 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 10. **Writable carve‑outs** (executed within user namespace context): bind‑mount project dirs and caches **read‑write**; create optional **overlayfs** upperdirs for paths that need in‑place writes (e.g., `/usr/local`, `~/.local/share`).
 
-11. **Cgroup v2** (prepared by the host supervisor before namespace creation): enter a fresh delegated user-systemd scope, move only the current AH supervisor out of the otherwise-empty unit root, create a distinct `sbx-<id>` child, set and read back `pids.max`, `memory.high/max`, `memory.swap.max`, and `cpu.max`, then attach the supervisor so every forked workload descendant inherits the boundary. Any setup or verification failure aborts the launch.
+11. **Cgroup v2** (prepared by the host supervisor before namespace creation): enter a fresh delegated user-systemd scope, move only the current AH supervisor out of the otherwise-empty unit root, create a distinct `sbx-<id>` child, set and read back `pids.max`, `memory.max`, `memory.swap.max`, and — when configured — `memory.high` and `cpu.max`, then attach the supervisor so every forked workload descendant inherits the boundary. Any setup or verification failure aborts the launch.
 
 12. **Drop privileges**: clear ambient caps; tighten bounding set; set securebits (keep caps off across exec); remain root‑in‑ns only if needed.
 
@@ -443,7 +508,8 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 - Enable the required controllers at the now-empty unit root and create one
   distinct direct `sbx-<uuid>/` child. Set and verify `pids.max`,
-  `memory.max`/`memory.high`, `memory.swap.max`, and `cpu.max` on this child.
+  `memory.max`, `memory.swap.max`, and — when configured — `memory.high` and
+  `cpu.max` on this child.
   Limits or counters from the outer systemd scope are not AH enforcement
   evidence.
 

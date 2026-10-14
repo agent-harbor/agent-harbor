@@ -67,7 +67,7 @@ pub mod token;
 pub mod virtualization;
 pub mod wfp;
 
-use ah_sandbox::{SandboxConfig, SandboxProvider, SandboxResult};
+use ah_sandbox::{SandboxExecRequest, SandboxProvider, SandboxResult};
 use async_trait::async_trait;
 
 /// Windows sandbox provider using Job Objects, drive substitution, and DLL injection.
@@ -1127,7 +1127,7 @@ fn run_in_job_object_with_dlls_and_device_map(
 
 #[async_trait]
 impl SandboxProvider for WindowsSandboxProvider {
-    async fn execute(&self, config: &SandboxConfig) -> ah_sandbox::Result<SandboxResult> {
+    async fn execute(&self, config: &SandboxExecRequest) -> ah_sandbox::Result<SandboxResult> {
         if config.command.is_empty() {
             return Err(ah_sandbox::Error::execution("No command specified"));
         }

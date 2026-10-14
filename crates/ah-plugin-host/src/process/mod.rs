@@ -166,7 +166,10 @@ mod cgroup;
 #[cfg(unix)]
 mod reaper;
 #[cfg(unix)]
-mod walk;
+use ah_proc_contain::walk;
+
+#[cfg(unix)]
+pub use ah_proc_contain::command_supervisor;
 
 /// Serve as a reaper: the process was started with
 /// [`crate::reaper::REAPER_ARGUMENT`]. Never returns.

@@ -15,9 +15,26 @@ else
   AJV='yarn dlx ajv-cli'
 fi
 
-for f in specs/schemas/*.json; do
-  echo Validating $f
-  $AJV compile -s "$f"
+# Every published schema is draft 2020-12 (`$schema` in each file). A schema
+# may reference a sibling by file name, so every other schema is registered as
+# a reference.
+schemas=(specs/Schemas/*.json)
+for f in "${schemas[@]}"; do
+  echo "Validating $f"
+  refs=()
+  for other in "${schemas[@]}"; do
+    [ "$other" = "$f" ] || refs+=(-r "$other")
+  done
+  $AJV compile --spec=draft2020 --strict=false -s "$f" "${refs[@]}"
+done
+
+# Golden documents of a versioned protocol must validate against its schema.
+# The Rust test `test_materializer_schema_golden_v1` additionally checks each
+# one against exactly its own definition.
+for golden in specs/Schemas/project-materializer.v1.golden/*.json; do
+  echo "Validating $golden"
+  $AJV validate --spec=draft2020 --strict=false \
+    -s specs/Schemas/project-materializer.v1.schema.json -d "$golden"
 done
 
 echo All schemas valid.

@@ -110,6 +110,11 @@ CLI flags > Environment variables > CLI config file > Repo-local config > Repo c
 
 ### Resource Governance & Quotas (cgroups v2 / Job Objects)
 
+Each flag overrides one resource key; a key no flag or configuration sets takes
+its [host-relative default](../Configuration.md#host-relative-resource-defaults)
+(no CPU quota, 80% of host memory, 256 PIDs per CPU, `/tmp` of half the memory
+budget).
+
 - `--pids-max <N>`:
   Maximum number of processes permitted in the sandbox cgroup or Job Object (fork-bomb containment).
 - `--memory-max <SIZE>`:
@@ -117,7 +122,7 @@ CLI flags > Environment variables > CLI config file > Repo-local config > Repo c
 - `--memory-high <SIZE>`:
   Soft watermark for memory usage (e.g., `256m`, `1G`). Triggers proactive memory reclaim and throttling.
 - `--cpu-max "<QUOTA> <PERIOD>"`:
-  CPU quota and period in microseconds (e.g., `"80000 100000"` for 80% of one CPU core).
+  CPU quota and period in microseconds (e.g., `"400000 100000"` for four CPUs' worth). No quota by default.
 
 ### Daemon Sandbox Jobs
 

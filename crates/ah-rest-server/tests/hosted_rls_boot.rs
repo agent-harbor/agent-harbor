@@ -1225,7 +1225,10 @@ async fn hosted_server_refuses_drifted_session_supervision_ledger() {
 /// its own org's self-enroll revocation or reset its `access_epoch`);
 /// `policy_decision_log` RLS no longer FORCED, a request UPDATE or DELETE on
 /// the append-only decision chain, and the request's INSERT taken away (every
-/// decision append would fail). Each
+/// decision append would fail); the WA4 execution profile relations
+/// (`execution_profile_revisions` RLS no longer FORCED or a request UPDATE on
+/// it, a request DELETE on `execution_profile_bindings`, the request's INSERT
+/// on `execution_profile_binding_revisions` taken away). Each
 /// must refuse the real hosted boot naming
 /// the relation; the reverted
 /// catalog must boot again, so the refusals are attributable to the drift.
@@ -1388,6 +1391,47 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
             ),
             format!(
                 "GRANT INSERT ON TABLE public.policy_decision_log TO {}",
+                names.request
+            ),
+        ),
+        // WA4: published execution profile revisions and binding pins are
+        // immutable history: forced RLS, and request SELECT/INSERT only.
+        (
+            "execution_profile_revisions",
+            "ALTER TABLE public.execution_profile_revisions NO FORCE ROW LEVEL SECURITY"
+                .to_string(),
+            "ALTER TABLE public.execution_profile_revisions FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "execution_profile_revisions",
+            format!(
+                "GRANT UPDATE ON TABLE public.execution_profile_revisions TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE UPDATE ON TABLE public.execution_profile_revisions FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "execution_profile_bindings",
+            format!(
+                "GRANT DELETE ON TABLE public.execution_profile_bindings TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE DELETE ON TABLE public.execution_profile_bindings FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "execution_profile_binding_revisions",
+            format!(
+                "REVOKE INSERT ON TABLE public.execution_profile_binding_revisions FROM {}",
+                names.request
+            ),
+            format!(
+                "GRANT INSERT ON TABLE public.execution_profile_binding_revisions TO {}",
                 names.request
             ),
         ),

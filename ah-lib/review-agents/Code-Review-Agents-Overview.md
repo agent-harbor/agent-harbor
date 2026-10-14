@@ -195,14 +195,14 @@ Register them in `.agents/config.toml` (or `ah.toml`):
 ```toml
 [[review_agents]]
 name = "migrations"
-model = "sonnet"
+# Omit model to use the configured quality default (specs/Configuration.md).
 blocking = true
 prompt_file = ".agents/reviewers/migrations.md"
 trigger = "path:migrations/**"  # Only run if migrations changed
 
 [[review_agents]]
 name = "branding"
-model = "haiku"
+# Omit model to use the configured quality default (specs/Configuration.md).
 blocking = false
 prompt_file = ".agents/reviewers/branding.md"
 trigger = "always"

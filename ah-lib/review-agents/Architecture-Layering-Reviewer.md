@@ -114,7 +114,7 @@ REPORTING RULES:
 [code_review.architecture]
 enabled = true
 blocking = false  # Escalates to blocking for cycles
-model = "haiku"
+# Omit model to use the configured quality default (specs/Configuration.md).
 # Path to the architecture description file
 architecture_doc = "specs/architecture.md"
 

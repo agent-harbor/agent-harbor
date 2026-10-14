@@ -70,6 +70,11 @@ pub enum ServerError {
         expected_head: String,
     },
 
+    /// The request is well-formed but its content cannot be acted on (an
+    /// execution profile that does not resolve to a launchable contract).
+    #[error("Unprocessable entity: {0}")]
+    UnprocessableEntity(String),
+
     #[error("Unsupported media type: {0}")]
     UnsupportedMediaType(String),
 
@@ -228,6 +233,13 @@ impl ServerError {
                 problem_type: "https://docs.example.com/errors/not-found".to_string(),
                 title: "Not Found".to_string(),
                 status: Some(StatusCode::NOT_FOUND.as_u16()),
+                detail: msg.clone(),
+                errors: Default::default(),
+            },
+            ServerError::UnprocessableEntity(msg) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/unprocessable-entity".to_string(),
+                title: "Unprocessable Entity".to_string(),
+                status: Some(StatusCode::UNPROCESSABLE_ENTITY.as_u16()),
                 detail: msg.clone(),
                 errors: Default::default(),
             },

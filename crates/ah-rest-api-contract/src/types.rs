@@ -3038,7 +3038,28 @@ pub struct Session {
         default
     )]
     pub head_snapshot: Option<SnapshotReference>,
+    /// Bounded metadata reconstructed from the durable session events.
+    #[serde(flatten, default)]
+    pub activity: SessionActivity,
     pub links: SessionLinks,
+}
+
+/// Event-derived session metadata shared by show, list and REST clients.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionActivity {
+    /// Whether the session is waiting for user input.
+    #[serde(default)]
+    pub awaiting_input: bool,
+    /// Explicit hook/request identity or a clearly labelled heuristic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting_input_source: Option<String>,
+    /// Last three public events, oldest first, for initial activity rendering.
+    #[serde(default)]
+    pub recent_events: Vec<serde_json::Value>,
+    /// Provider or execution error for a failed session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
 }
 
 /// A [`Session`] enriched with its authoritative [`SessionLiveness`] for the
@@ -3123,10 +3144,52 @@ pub struct DevcontainerInfo {
     pub workspace_folder: String,
 }
 
+/// Never retain credentials, including malformed URLs that cannot be safely
+/// parsed (specs/Session-Analytics.md: "Launch VCS metadata must remove URL
+/// credentials before storage").
+///
+/// The result is repository identity, never a clone source: user information
+/// is dropped from every form. The one exception is the `git` account of an
+/// scp-style SSH remote (`git@host:path`), the conventional shared login that
+/// names no one and authenticates nothing. Any other user part may be a token
+/// used as the username (`ghp_…@host:repo`, `x-access-token@host/repo`), and
+/// there is no way to tell a login from a token by its text.
+pub fn redact_remote_url(remote: &str) -> Option<String> {
+    if !remote.contains("://") {
+        // scp-like (`user@host:path`), bare `host/path` or a local path. Drop
+        // a query/fragment and any user information but `git@`.
+        let remote = remote.split(['?', '#']).next().unwrap_or_default();
+        return Some(match remote.split_once('@') {
+            Some(("git", host)) => format!("git@{host}"),
+            Some((userinfo, host)) if !userinfo.contains('/') => host.to_owned(),
+            _ => remote.to_owned(),
+        });
+    }
+    let mut url = url::Url::parse(remote).ok()?;
+    if url.password().is_some() {
+        url.set_password(None).ok()?;
+    }
+    if !url.username().is_empty() {
+        url.set_username("").ok()?;
+    }
+    // Query/fragment authentication tokens are not repository identity either.
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.into())
+}
+
+fn serialize_repo_url<S: serde::Serializer>(
+    value: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    value.as_deref().and_then(redact_remote_url).serialize(serializer)
+}
+
 /// VCS information
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct VcsInfo {
+    #[serde(serialize_with = "serialize_repo_url")]
     pub repo_url: Option<String>,
     pub branch: Option<String>,
     pub commit: Option<String>,
@@ -12949,6 +13012,45 @@ mod participant_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// Credentials are removed from scheme-less remotes too; account names
+    /// such as `git@` and local paths are repository identity.
+    #[test]
+    fn scheme_less_remotes_are_redacted() {
+        for (remote, expected) in [
+            ("example.invalid/x?access_token=secret", "example.invalid/x"),
+            ("example.invalid/x#token=secret", "example.invalid/x"),
+            (
+                "user:secret@example.invalid:repo.git",
+                "example.invalid:repo.git",
+            ),
+            (
+                ":secret@example.invalid:repo.git",
+                "example.invalid:repo.git",
+            ),
+            (
+                "git@example.invalid:org/repo.git",
+                "git@example.invalid:org/repo.git",
+            ),
+            // A token used as the username authenticates by itself.
+            (
+                "ghp_secrettoken@example.invalid:org/repo.git",
+                "example.invalid:org/repo.git",
+            ),
+            (
+                "x-access-token@example.invalid/org/repo.git",
+                "example.invalid/org/repo.git",
+            ),
+            ("/srv/repos/project", "/srv/repos/project"),
+            ("../relative/a@b", "../relative/a@b"),
+        ] {
+            assert_eq!(
+                redact_remote_url(remote).as_deref(),
+                Some(expected),
+                "{remote}"
+            );
+        }
+    }
     use super::*;
     use serde_json::json;
 

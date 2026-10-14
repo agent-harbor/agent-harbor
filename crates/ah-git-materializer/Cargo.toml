@@ -1,0 +1,38 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-git-materializer"
+description = "Plain Git project materializer: the reference adapter of the project materializer protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "ah-git-materializer"
+path = "src/bin/ah-git-materializer.rs"
+
+# Test fixture: the adapter with injected faults (the negative control of the
+# conformance suite). Built with the crate so its tests get CARGO_BIN_EXE_*.
+[[bin]]
+name = "ah-materializer-fixture"
+path = "src/bin/ah-materializer-fixture.rs"
+
+[dependencies]
+ah-project-materializer = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+ah-repo = { workspace = true }
+# Locates `ah-materializer-conformance`, the suite's runner built by
+# `ah-project-materializer` (another package's binary).
+ah-test-paths = { workspace = true }
+ci-skip-tracker = { workspace = true }
+nix = { workspace = true, features = ["sched"] }
+tempfile = { workspace = true }
+tokio = { workspace = true }

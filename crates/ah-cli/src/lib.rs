@@ -44,6 +44,7 @@ pub mod editor;
 pub mod editor_mux;
 pub mod enroll;
 pub mod exec_cmd;
+pub mod execution_profile_cmd;
 pub mod executor;
 pub mod extras;
 pub mod extras_resolve;
@@ -128,6 +129,7 @@ pub mod workspace_cmd;
 pub mod workspace_db_layer;
 pub(crate) mod workspace_db_layer_cache;
 pub mod workspace_enrollment;
+pub mod workspace_materialize;
 pub mod workspace_migrate;
 
 pub trait SubcommandOverrides {
@@ -413,6 +415,7 @@ pub enum Commands {
     /// Manage the connected-servers catalog (`[servers.<name>]`, Remote-Mode M3).
     Servers(server_catalog::ServersArgs),
     /// Executor management commands
+    #[command(alias = "executors")]
     Executor(executor::ExecutorArgs),
     /// Manage the per-host enrollment-daemon's enrollment registry (M9).
     Enroll(enroll::EnrollArgs),
@@ -463,6 +466,10 @@ pub enum Commands {
     Voice(voice::VoiceArgs),
     /// Workspace management commands (list, show, create)
     Workspace(workspace_cmd::WorkspaceArgs),
+    /// Shared execution profiles: pure preview, publication, revisions
+    /// (`specs/Execution-Profiles.md`).
+    #[command(name = "execution-profile")]
+    ExecutionProfile(execution_profile_cmd::ExecutionProfileArgs),
     /// Desktop automation commands (accessibility tree, actions, OCR, …)
     #[command(name = "desktop")]
     Desktop(use_cmd::desktop::DesktopArgs),
@@ -779,6 +786,7 @@ impl Cli {
             Some(Commands::Vm(_)) => {}
             Some(Commands::Voice(_)) => {}
             Some(Commands::Workspace(_)) => {}
+            Some(Commands::ExecutionProfile(_)) => {}
             Some(Commands::Desktop(_)) => {}
             Some(Commands::Claude(_)) => {}
             Some(Commands::Codex(_)) => {}

@@ -1004,7 +1004,7 @@ fn default_session_agent() -> AgentChoice {
             software: AgentSoftware::Claude,
             version: "latest".to_string(),
         },
-        model: "sonnet".to_string(),
+        model: ah_domain_types::model_defaults::provider_model("claude"),
         count: 1,
         settings: HashMap::new(),
         display_name: None,
@@ -1069,11 +1069,69 @@ struct LegacySessionEventSummary {
     task_prompt: Option<String>,
     workspace_path: Option<String>,
     workspace_provider: Option<String>,
+    activity: ah_rest_api_contract::types::SessionActivity,
+    first_prompt_title: Option<String>,
+    selected_model: Option<String>,
 }
 
 impl LegacySessionEventSummary {
     fn observe(&mut self, event: &SessionEvent) {
         self.event_count += 1;
+        if self.first_prompt_title.is_none() {
+            let prompt = match event {
+                SessionEvent::UserInput(input) => {
+                    Some(String::from_utf8_lossy(&input.content).into_owned())
+                }
+                // The REST prompt endpoint persists accepted input as an info log.
+                SessionEvent::Log(log) if log.level == SessionLogLevel::Info => {
+                    String::from_utf8_lossy(&log.message).strip_prefix("user: ").map(str::to_owned)
+                }
+                _ => None,
+            };
+            self.first_prompt_title =
+                prompt.as_deref().and_then(ah_domain_types::agent::session_prompt_title);
+        }
+        self.activity.recent_events.push(public_session_event_json(event));
+        if self.activity.recent_events.len() > 3 {
+            self.activity.recent_events.remove(0);
+        }
+        match event {
+            SessionEvent::SessionAwaitingInput(wait) => {
+                self.activity.awaiting_input = true;
+                self.activity.awaiting_input_source =
+                    Some(String::from_utf8_lossy(&wait.request).into_owned());
+            }
+            SessionEvent::SessionResumed(_)
+            | SessionEvent::UserInput(_)
+            | SessionEvent::ToolUse(_) => {
+                self.activity.awaiting_input = false;
+                self.activity.awaiting_input_source = None;
+            }
+            SessionEvent::Error(error) => {
+                self.activity
+                    .failure_reason
+                    .get_or_insert_with(|| String::from_utf8_lossy(&error.message).into_owned());
+            }
+            SessionEvent::Log(log) if log.level == SessionLogLevel::Error => {
+                self.activity
+                    .failure_reason
+                    .get_or_insert_with(|| String::from_utf8_lossy(&log.message).into_owned());
+            }
+            SessionEvent::Status(status)
+                if matches!(
+                    status.status,
+                    SessionStatus::Running | SessionStatus::Paused
+                ) =>
+            {
+                // A recovered turn must not supply the cause of a later failure.
+                self.activity.failure_reason = None;
+            }
+            SessionEvent::Status(status) if status.status.is_terminal() => {
+                self.activity.awaiting_input = false;
+                self.activity.awaiting_input_source = None;
+            }
+            _ => {}
+        }
         if let Some(ts) = session_event_datetime(event) {
             self.started_at = Some(self.started_at.map_or(ts, |current| current.min(ts)));
             self.latest_event_at = Some(self.latest_event_at.map_or(ts, |current| current.max(ts)));
@@ -1090,6 +1148,19 @@ impl LegacySessionEventSummary {
                 if current_key.is_none_or(|current| candidate_key > current) {
                     self.status = Some(status.status.clone());
                     self.status_at = Some(timestamp);
+                }
+            }
+            SessionEvent::Orchestration(orchestration)
+                if orchestration.kind.as_slice() == b"model_selected" =>
+            {
+                if let Some(payload) = orchestration.payload.as_deref() {
+                    if let Ok(payload) = serde_json::from_slice::<serde_json::Value>(payload) {
+                        if let Some(model) =
+                            payload["model"].as_str().filter(|model| !model.trim().is_empty())
+                        {
+                            self.selected_model = Some(model.to_owned());
+                        }
+                    }
                 }
             }
             SessionEvent::Orchestration(orchestration)
@@ -1421,6 +1492,45 @@ fn reconcile_internal_session_with_events(
     internal
 }
 
+fn placeholder_session_prompt(prompt: &str) -> bool {
+    prompt.trim().is_empty()
+        || prompt == "Unknown task"
+        || [
+            "claude",
+            "codex",
+            "gemini",
+            "grok",
+            "opencode",
+            "copilot",
+            "acp",
+            "goose",
+            "cursor",
+            "cursor-cli",
+            "amp",
+            "qwen",
+            "agy",
+        ]
+        .iter()
+        .any(|agent| {
+            prompt == format!("ah {agent}: {agent} session") || prompt == format!("{agent} session")
+        })
+}
+
+fn session_activity_for_status(
+    activity: &ah_rest_api_contract::types::SessionActivity,
+    status: &SessionStatus,
+) -> ah_rest_api_contract::types::SessionActivity {
+    let mut activity = activity.clone();
+    if status.is_terminal() {
+        activity.awaiting_input = false;
+        activity.awaiting_input_source = None;
+    }
+    if *status != SessionStatus::Failed {
+        activity.failure_reason = None;
+    }
+    activity
+}
+
 fn reconcile_session_with_event_summary(
     session: &mut Session,
     summary: &LegacySessionEventSummary,
@@ -1430,6 +1540,14 @@ fn reconcile_session_with_event_summary(
         return;
     }
 
+    if placeholder_session_prompt(&session.task.prompt) {
+        if let Some(title) = &summary.first_prompt_title {
+            session.task.prompt = title.clone();
+        }
+    }
+    if let Some(latest_event_at) = summary.latest_event_at {
+        session.updated_at = session.updated_at.max(latest_event_at);
+    }
     if let Some(started_at) = summary.started_at {
         session.started_at =
             Some(session.started_at.map_or(started_at, |current| current.min(started_at)));
@@ -1456,6 +1574,9 @@ fn reconcile_session_with_event_summary(
         session.ended_at = None;
     }
 
+    reconcile_session_with_live_recorder_process(session);
+    session.activity = session_activity_for_status(&summary.activity, &session.status);
+
     // Recorder `session_metadata` identifies the process that actually ran,
     // but it may intentionally omit launch-only fields such as an ACP stdio
     // command and may describe the generic ACP wrapper rather than the
@@ -1466,6 +1587,11 @@ fn reconcile_session_with_event_summary(
         (agent_config_authority, summary.agent.clone())
     {
         session.agent = agent;
+    }
+    // Acknowledged runtime selection supersedes the launch placeholder, even
+    // when replaying durable events without the original daemon database.
+    if let Some(model) = &summary.selected_model {
+        session.agent.model = model.clone();
     }
     if session.task.prompt.trim().is_empty() {
         if let Some(task_prompt) = summary.task_prompt.clone() {
@@ -1559,7 +1685,12 @@ fn reconcile_session_with_live_recorder_process(session: &mut Session) {
 }
 
 fn reconcile_session_with_live_recorder_flag(session: &mut Session, live_recorder: bool) {
-    if !live_recorder || !session_status_is_terminal(&session.status) {
+    // A surviving recorder is not evidence that a rejected provider turn
+    // recovered. Only an explicit running/resumed event can supersede failure.
+    if !live_recorder
+        || !session_status_is_terminal(&session.status)
+        || session.status == SessionStatus::Failed
+    {
         return;
     }
 
@@ -2022,7 +2153,11 @@ fn legacy_internal_session_from_summary(
             org_id: Some(tenant_id_string(tenant_ctx)),
             project_id: None,
             task: TaskInfo {
-                prompt: summary.task_prompt.unwrap_or_default(),
+                prompt: summary
+                    .task_prompt
+                    .filter(|prompt| !placeholder_session_prompt(prompt))
+                    .or(summary.first_prompt_title)
+                    .unwrap_or_default(),
                 attachments: HashMap::new(),
                 labels: HashMap::new(),
             },
@@ -2048,9 +2183,9 @@ fn legacy_internal_session_from_summary(
             },
             sandbox: None,
             llm_provider: None,
-            status,
+            status: status.clone(),
             created_at: started_at.unwrap_or(now),
-            updated_at: ended_at.unwrap_or(now),
+            updated_at: summary.latest_event_at.or(started_at).unwrap_or(now),
             started_at,
             ended_at,
             parent_session_ids: Vec::new(),
@@ -2061,6 +2196,7 @@ fn legacy_internal_session_from_summary(
             starting_point_selection: None,
             starting_point_fallback_reason: None,
             head_snapshot: None,
+            activity: summary.activity,
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
                 events: format!("/api/v1/sessions/{session_id}/events"),
@@ -2073,11 +2209,23 @@ fn legacy_internal_session_from_summary(
         fleet_assignment: None,
     };
     reconcile_session_with_live_recorder_process(&mut internal.session);
+    internal.session.activity =
+        session_activity_for_status(&internal.session.activity, &internal.session.status);
     internal
 }
 
 fn session_event_datetime(event: &SessionEvent) -> Option<DateTime<Utc>> {
     event_timestamp_to_datetime(event.timestamp())
+}
+
+/// Accept legacy second-based recordings while exposing one public unit.
+fn session_event_timestamp_ms(event: &SessionEvent) -> u64 {
+    let timestamp = event.timestamp();
+    if timestamp < 10_000_000_000 {
+        timestamp.saturating_mul(1000)
+    } else {
+        timestamp
+    }
 }
 
 fn event_timestamp_to_datetime(timestamp: u64) -> Option<DateTime<Utc>> {
@@ -3047,6 +3195,7 @@ pub async fn create_session(
             starting_point_selection: None,
             starting_point_fallback_reason: None,
             head_snapshot: None,
+            activity: Default::default(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
                 events: format!("/api/v1/sessions/{}/events", session_id),
@@ -3552,13 +3701,44 @@ fn legacy_recording_summary(
     }
 }
 
+/// Detached-run failures predate structured error events. Keep those reports
+/// inspectable through the session API without leaking a hosted tenant's file.
+async fn local_report_failure(database: &FsPath, session_id: &str) -> Option<String> {
+    if session_id.is_empty()
+        || session_id.contains("..")
+        || !session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+    {
+        return None;
+    }
+    let path = database.parent()?.join("session-reports").join(format!("{session_id}.json"));
+    if tokio::fs::metadata(&path).await.ok()?.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = tokio::fs::read(path).await.ok()?;
+    let report: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    report
+        .get("failure")?
+        .as_str()
+        .filter(|reason| !reason.trim().is_empty())
+        .map(str::to_owned)
+}
+
 /// Get a specific session
 pub async fn get_session(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Json<SessionView>> {
-    let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let mut internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    if allow_unscoped_sessions(&state)
+        && internal_session.session.status == SessionStatus::Failed
+        && internal_session.session.activity.failure_reason.is_none()
+    {
+        internal_session.session.activity.failure_reason =
+            local_report_failure(FsPath::new(&state.config.database_path), &session_id).await;
+    }
     // Expose the authoritative Live/Dormant/Resuming liveness alongside the
     // session (Session-Lifecycle M0). A dormant session resolved here is fully
     // addressable; clients deserializing a bare `Session` ignore the extra
@@ -3990,6 +4170,7 @@ async fn create_session_branch_from_request(
         starting_point_selection: None,
         starting_point_fallback_reason: None,
         head_snapshot: Some(head_snapshot.clone()),
+        activity: Default::default(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", child_session_id),
             events: format!("/api/v1/sessions/{}/events", child_session_id),
@@ -4014,7 +4195,8 @@ async fn create_session_branch_from_request(
         id: 0,
         session_id: child_session_id.clone(),
         prompt,
-        repo_url: parent.session.vcs.repo_url.clone(),
+        // Launch records keep repository identity, never URL credentials.
+        repo_url: parent.session.vcs.repo_url.as_deref().and_then(redact_remote_url),
         branch: parent.session.vcs.branch.clone(),
         commit: parent.session.vcs.commit.clone(),
         delivery: None,
@@ -10447,6 +10629,10 @@ pub(crate) fn public_session_event_json(event: &SessionEvent) -> serde_json::Val
     let Some(object) = value.as_object_mut() else {
         return value;
     };
+    object.insert(
+        "timestamp".to_string(),
+        json!(session_event_timestamp_ms(event)),
+    );
     match event {
         SessionEvent::Log(log) => {
             object.insert(
@@ -10548,7 +10734,10 @@ pub async fn get_session_events_history(
 
     // Filter by before timestamp if specified
     let filtered: Vec<_> = if let Some(before_ts) = query.before {
-        all_events.into_iter().filter(|e| e.timestamp() < before_ts).collect()
+        all_events
+            .into_iter()
+            .filter(|e| session_event_timestamp_ms(e) < before_ts)
+            .collect()
     } else {
         all_events
     };
@@ -10558,7 +10747,7 @@ pub async fn get_session_events_history(
     let page = &filtered[page_start..];
     let has_more = page_start > 0;
 
-    let oldest_timestamp = page.first().map(|e| e.timestamp()).unwrap_or(0);
+    let oldest_timestamp = page.first().map(session_event_timestamp_ms).unwrap_or(0);
 
     // Session-Sharing M4: a shared/grantee history view is redaction-filtered.
     let redact = if query.view.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("shared"))
@@ -11785,12 +11974,246 @@ mod tests {
             starting_point_selection: None,
             starting_point_fallback_reason: None,
             head_snapshot: None,
+            activity: Default::default(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{id}"),
                 events: format!("/api/v1/sessions/{id}/events"),
                 logs: format!("/api/v1/sessions/{id}/logs"),
             },
         }
+    }
+
+    #[test]
+    fn session_summary_titles_empty_acp_session_from_first_prompt() {
+        let log_path = std::env::temp_dir().join(format!(
+            "session_summary_titles_empty_acp_session_from_first_prompt-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &log_path,
+            "Running session_summary_titles_empty_acp_session_from_first_prompt\n",
+        )
+        .unwrap();
+        let started = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let mut session = test_session("empty-acp", SessionStatus::Running, started);
+        session.task.prompt = "ah claude: claude session".into();
+        let events = vec![
+            SessionEvent::user_input(
+                "\n# Implement the feature\nmore context".into(),
+                "text",
+                None,
+                None,
+                1_800_000_001_000,
+            ),
+            SessionEvent::user_input(
+                "A later turn must not rename it".into(),
+                "text",
+                None,
+                None,
+                1_800_000_002_000,
+            ),
+        ];
+        reconcile_session_with_event_summary(
+            &mut session,
+            &legacy_session_summary_from_events(&events),
+            AgentConfigAuthority::Persisted,
+        );
+        assert_eq!(session.task.prompt, "Implement the feature");
+        session.task.prompt = "Explicit title".into();
+        reconcile_session_with_event_summary(
+            &mut session,
+            &legacy_session_summary_from_events(&events),
+            AgentConfigAuthority::Persisted,
+        );
+        assert_eq!(session.task.prompt, "Explicit title");
+        session.task.prompt = "ah claude: claude session".into();
+        let accepted_prompt = SessionEvent::log(
+            SessionLogLevel::Info,
+            "user: First prompt title\nmore detail".into(),
+            None,
+            1_800_000_003_000,
+        );
+        reconcile_session_with_event_summary(
+            &mut session,
+            &legacy_session_summary_from_events(&[accepted_prompt]),
+            AgentConfigAuthority::Persisted,
+        );
+        assert_eq!(session.task.prompt, "First prompt title");
+    }
+
+    #[test]
+    fn empty_native_launch_titles_are_recognized_for_every_agent() {
+        let log = std::env::temp_dir().join(format!(
+            "native-placeholder-titles-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&log, "checking native placeholders").unwrap();
+        for agent in ["goose", "cursor", "cursor-cli", "amp", "qwen", "agy"] {
+            assert!(
+                placeholder_session_prompt(&format!("{agent} session")),
+                "{}",
+                log.display()
+            );
+            assert!(placeholder_session_prompt(&format!(
+                "ah {agent}: {agent} session"
+            )));
+        }
+        assert!(!placeholder_session_prompt("Fix the goose session issue"));
+    }
+
+    #[test]
+    fn session_summary_projects_activity_metadata() {
+        let log_path = std::env::temp_dir().join(format!(
+            "session_summary_projects_activity_metadata-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &log_path,
+            "Running session_summary_projects_activity_metadata\n",
+        )
+        .unwrap();
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let mut session = test_session("activity", SessionStatus::Running, start);
+        let events = vec![
+            SessionEvent::log(
+                SessionLogLevel::Info,
+                "first".into(),
+                None,
+                1_800_000_001_000,
+            ),
+            SessionEvent::log(
+                SessionLogLevel::Info,
+                "second".into(),
+                None,
+                1_800_000_002_000,
+            ),
+            SessionEvent::log(
+                SessionLogLevel::Info,
+                "third".into(),
+                None,
+                1_800_000_003_000,
+            ),
+            SessionEvent::session_awaiting_input("claude-stop", 1_800_000_004_000),
+        ];
+        let summary = legacy_session_summary_from_events(&events);
+        reconcile_session_with_event_summary(
+            &mut session,
+            &summary,
+            AgentConfigAuthority::Persisted,
+        );
+        let json = serde_json::to_value(&session).unwrap();
+        assert_eq!(json["awaiting_input"], true);
+        assert_eq!(json["recent_events"].as_array().unwrap().len(), 3);
+        assert_eq!(session.updated_at.timestamp_millis(), 1_800_000_004_000);
+
+        let resumed = SessionEvent::session_resumed(
+            ah_rest_api_contract::SessionDeliverer::Human,
+            1_800_000_005_000,
+        );
+        let summary =
+            legacy_session_summary_from_events(events.iter().chain(std::iter::once(&resumed)));
+        reconcile_session_with_event_summary(
+            &mut session,
+            &summary,
+            AgentConfigAuthority::Persisted,
+        );
+        assert_eq!(
+            serde_json::to_value(&session).unwrap()["awaiting_input"],
+            false
+        );
+        session.status = SessionStatus::Failed;
+        session.ended_at = Some(DateTime::from_timestamp(1_800_000_010, 0).unwrap());
+        reconcile_session_with_event_summary(
+            &mut session,
+            &legacy_session_summary_from_events(&events),
+            AgentConfigAuthority::Persisted,
+        );
+        assert!(
+            !session.activity.awaiting_input,
+            "a persisted terminal session cannot await input"
+        );
+    }
+
+    #[test]
+    fn session_summary_preserves_acknowledged_model() {
+        let log = std::env::temp_dir().join(format!("model-summary-{}.log", uuid::Uuid::new_v4()));
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let mut session = test_session("selected-model", SessionStatus::Running, start);
+        session.agent.model = "default".into();
+        let event =
+            SessionEvent::Orchestration(ah_rest_api_contract::types::SessionOrchestrationEvent {
+                kind: b"model_selected".to_vec(),
+                target_session_id: None,
+                description: None,
+                payload: Some(
+                    serde_json::to_vec(&serde_json::json!({"model":"acknowledged-choice"}))
+                        .unwrap(),
+                ),
+                timestamp: 1_800_000_001_000,
+            });
+        std::fs::write(&log, serde_json::to_string(&event).unwrap()).unwrap();
+        reconcile_session_with_event_summary(
+            &mut session,
+            &legacy_session_summary_from_events(&[event]),
+            AgentConfigAuthority::Persisted,
+        );
+        assert_eq!(session.agent.model, "acknowledged-choice", "{log:?}");
+    }
+
+    #[test]
+    fn session_summary_exposes_provider_failure() {
+        let log_path = std::env::temp_dir().join(format!(
+            "session_summary_exposes_provider_failure-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &log_path,
+            "Running session_summary_exposes_provider_failure\n",
+        )
+        .unwrap();
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let mut session = test_session("failed-model", SessionStatus::Running, start);
+        let events = vec![
+            SessionEvent::error(
+                "404 not_found_error: model unavailable".into(),
+                1_800_000_001_000,
+            ),
+            SessionEvent::status(SessionStatus::Failed, 1_800_000_002_000),
+            SessionEvent::error("cleanup failed".into(), 1_800_000_003_000),
+        ];
+        reconcile_session_with_event_summary(
+            &mut session,
+            &legacy_session_summary_from_events(&events),
+            AgentConfigAuthority::Persisted,
+        );
+        assert_eq!(
+            serde_json::to_value(&session).unwrap()["failure_reason"],
+            "404 not_found_error: model unavailable"
+        );
+        reconcile_session_with_live_recorder_flag(&mut session, true);
+        assert_eq!(
+            session.status,
+            SessionStatus::Failed,
+            "a surviving bridge cannot resurrect a rejected turn"
+        );
+    }
+
+    #[test]
+    fn session_history_serializes_legacy_seconds_as_milliseconds() {
+        let log_path = std::env::temp_dir().join(format!(
+            "session_history_serializes_legacy_seconds_as_milliseconds-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &log_path,
+            "Running session_history_serializes_legacy_seconds_as_milliseconds\n",
+        )
+        .unwrap();
+        let event = SessionEvent::log(SessionLogLevel::Info, "legacy".into(), None, 1_800_000_001);
+        assert_eq!(
+            public_session_event_json(&event)["timestamp"],
+            1_800_000_001_000u64
+        );
     }
 
     #[test]

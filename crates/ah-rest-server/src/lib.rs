@@ -97,6 +97,7 @@ pub mod session_delivery;
 pub mod session_git;
 pub(crate) mod session_status_mirror;
 pub mod share_metering;
+pub mod side_effects;
 pub mod slack_inbound;
 pub mod starting_point_image_launcher;
 pub mod state;

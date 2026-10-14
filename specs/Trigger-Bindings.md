@@ -46,6 +46,17 @@ input-mapping = { alert = "$.payload" }
 concurrency = "queue"
 ```
 
+✓ The execution keys of a binding — `execution-profile`,
+`execution-profile-revision` (a published revision it is pinned to),
+`execution-overrides` (merged under the profile rules, grants intersected),
+`credential` and `concurrency` — have a schema (`ExecutionBindingBody` in
+`ah_config_types::execution_profiles`, WA4) that the `[triggers.<id>]` table
+embeds when it lands (GW8). `concurrency` is valid here and refused in a
+profile. The binding's source `credential` is never released to a run: a
+profile whose `credential-refs` lists it is refused, and a released credential
+reference never authenticates the source
+([Execution Profiles](Execution-Profiles.md#configuration-and-revisions)).
+
 Persisted bindings in enrolled scopes are reconciled by the server; transient
 CLI overrides do not install listeners. Practices may contribute bindings through
 stable owned identities. Disable stops acceptance/dispatch as configured and

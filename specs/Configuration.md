@@ -1,4 +1,4 @@
-<!-- cspell:words unscannable -->
+<!-- cspell:words unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW -->
 
 ## AH Configuration
 
@@ -23,6 +23,7 @@ Layered configuration supports system, user, repo, and repo-user scopes. Values 
   - macOS: `$HOME/Library/Application Support/agent-harbor/config.toml`
   - Windows: `%APPDATA%/agent-harbor/config.toml` (precedence is given to `~/.config` when both exist as noted below)
   - Custom (when `AH_HOME` is set): `$AH_HOME/config.toml`
+  - Consistent across OSes when the system file sets `user-config-location` — see [Choosing the user configuration location](#choosing-the-user-configuration-location-user-config-location)
 - Workspace file: `.agents/workspace.toml` of the workspace's one selected configuration source — the root checkout by default, or a dedicated repository at a pinned commit and path ([Workspace Repositories](Workspace-Repositories.md#configuration-source-and-precedence)). Members' `.agents/workspace.toml` files are never discovered.
 - Repo: `<repo>/.agents/config.toml`
 - Repo‑user: `<repo>/.agents/config.user.toml` (ignored by VCS; add to `.gitignore`)
@@ -32,6 +33,64 @@ A legacy `<workspace>/.ah/config.toml` is **not** a configuration location: it i
 Paths are illustrative; the CLI prints the exact search order in `ah config --explain` and logs them at debug level.
 
 The `AH_HOME` environment variable can override the default user configuration and data directory locations. When set, it changes the user configuration file to `$AH_HOME/config.toml` and the local SQLite database to `$AH_HOME/state.db` (see [State-Persistence.md](State-Persistence.md)).
+
+#### Choosing the user configuration location (`user-config-location`)
+
+The per-platform user locations above follow each OS's conventions, which is the
+right default. Operators who manage one configuration across several operating
+systems (a dotfiles repository linked into place by GNU Stow or Home Manager,
+say) want **one** location on every OS instead. The system-scope key
+`user-config-location` provides that switch:
+
+```toml
+# /etc/agent-harbor/config.toml
+# /Library/Application Support/agent-harbor/config.toml   (macOS)
+# %ProgramData%/agent-harbor/config.toml                   (Windows)
+user-config-location = "xdg"
+```
+
+| Value                        | User configuration file                                                                                                                          |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `"platform"` (default)       | The per-platform location listed above, unchanged (including the Windows `~/.config` precedence rule).                                           |
+| `"xdg"`                      | `$XDG_CONFIG_HOME/agent-harbor/config.toml` when `XDG_CONFIG_HOME` is set, otherwise `$HOME/.config/agent-harbor/config.toml` — on **every** OS. |
+| a path (`"~/…"` or absolute) | That file. A leading `~` expands to the home directory; relative paths are rejected.                                                             |
+
+Resolution happens **while loading**, because the key decides where the user
+layer comes from:
+
+1. `AH_HOME`, when set, wins: the user file is `$AH_HOME/config.toml` and
+   `user-config-location` is not consulted.
+2. Otherwise the environment variable `AH_USER_CONFIG_LOCATION` (same values)
+   wins over the system file. It exists for hosts without an administrator-
+   managed system file and for tests; like `AH_HOME` it is read before any
+   layer loads.
+3. Otherwise the loader reads the **system layer first**, takes
+   `user-config-location` from it, and only then resolves and loads the user
+   layer.
+
+The key is honored **only at system scope** (and through the environment
+variable). A value in any other layer — user, workspace file, repo, repo-user,
+`--config`, or a database layer — cannot influence where the user layer was
+read from; it is ignored and `ah config --explain` reports it as
+"`user-config-location` is only honored at system scope". Admin enforcement
+applies as for any system key.
+
+Only the **configuration file** moves. Data directories (credential vault,
+`state.db`, logs, caches) keep their per-platform locations, so switching the
+location never strands or duplicates state.
+
+Every writer that targets the user scope — `ah config set` without `--scope`
+or with `--scope user`, `ah servers add/remove`, onboarding, and the TUI
+Settings dialog — writes to the **resolved** location. `ah config --explain`
+prints the resolved user path together with the reason (default platform path,
+`xdg` from the system file, explicit path, `AH_USER_CONFIG_LOCATION`, or
+`AH_HOME`).
+
+When the resolved file does not exist, the user layer is simply empty, exactly
+as for the platform default; the loader never falls back to the platform path,
+so a configuration is never read from two places at once. A one-time notice
+names the old per-platform file when it exists and is non-empty, so a value
+left behind there after switching is not silently lost.
 
 ### Admin-enforced values
 
@@ -102,6 +161,91 @@ layer make a value binding on the layers that would otherwise override it. Pins
 are what enforce policy (an org admin pins a value developers cannot change; a
 developer pins a value their agents cannot change), independent of who wins the
 ordinary merge. See [Non-overridable pins](#non-overridable-pins-generalized).
+
+### Writing configuration files
+
+Several commands rewrite configuration files in place (`ah config set`,
+`ah servers add/remove`, onboarding, the TUI Settings dialog, `ah server
+remote-tasks`). Every such write goes through one writer with the guarantees
+below. They exist because configuration files are often **links** — a dotfiles
+repository linked into place by GNU Stow or Home Manager, sometimes as a chain
+(`~/.config/agent-harbor/config.toml` → a Home Manager store entry → a writable
+file in the operator's repository) — and because AH is not the only writer:
+editors, `git pull` in that repository, and several AH processes (CLI, TUI,
+daemon) may touch the same file.
+
+#### Links are preserved; the write lands at the destination
+
+The writer resolves the path through every link to the final file and performs
+the whole write **there**: the temporary file is created in the destination's
+directory, renamed over the destination, and the destination's existing mode
+is preserved. The links themselves are never replaced, so a linked
+configuration stays linked and the change appears in the operator's
+repository, where it can be reviewed and committed.
+
+If the destination is not writable (for example, the chain ends in a read-only
+store such as `/nix/store`, or the directory is read-only), the write fails
+with an error naming both the link and the resolved destination, and telling
+the operator to edit the source of the link. It never falls back to replacing
+the link with a regular file.
+
+A path that is not a link behaves exactly as before.
+
+#### Atomicity
+
+The new content is written to a temporary file in the destination directory,
+flushed (`fsync`), and moved into place with a single rename (then the
+directory is flushed), so a crash or a concurrent reader never observes a
+truncated file.
+
+#### Compare-and-swap: never overwrite a concurrent change
+
+Writes are **patches**: the writer reads the current file (the **base**),
+applies a key-level edit that preserves formatting and comments, and must not
+publish the result if the file changed after the base was read — otherwise an
+edit made in an editor, a `git pull` in the linked repository, or another AH
+process would be silently lost.
+
+No mainstream filesystem offers a content-conditional rename, so AH builds
+compare-and-swap from an **atomic swap** where the platform provides one:
+
+1. Read the base and record its fingerprint: SHA-256 of the content, plus
+   device, inode, size and modification time as a fast pre-check.
+2. Compute the patched content and write it to a temporary file in the
+   destination directory (as above).
+3. **Swap** the temporary file and the destination atomically:
+   - Linux: `renameat2(…, RENAME_EXCHANGE)` (ext4, XFS, Btrfs, tmpfs, F2FS and
+     others; some network and overlay filesystems refuse it).
+   - macOS: `renamex_np(…, RENAME_SWAP)` (APFS, HFS+).
+   - Windows: `ReplaceFileW` with a backup file, which atomically replaces the
+     destination and hands back the replaced file as the backup.
+4. The file swapped out (now at the temporary path, or the Windows backup) is
+   exactly what was in place at the instant of the swap. Compare it with the
+   base fingerprint:
+   - **Equal:** the swap was a valid compare-and-swap; delete the swapped-out
+     file. Done.
+   - **Different:** someone wrote in between. Swap back immediately, restoring
+     their version, then re-read it as the new base, re-apply the same
+     key-level patch, and retry from step 2. After a bounded number of
+     conflicts (default 5) the write fails with a conflict error naming the
+     file.
+
+The window in which a reader could observe AH's version before a swap-back is
+the few microseconds between steps 3 and 4, and only when a conflict actually
+happened; a lost update is impossible because the other writer's content is
+never discarded.
+
+Where no atomic swap is available (the call is unsupported on that
+filesystem), the writer falls back to **check-then-rename**: re-verify the
+fingerprint immediately before the plain rename. This narrows the race to the
+gap between the check and the rename but cannot close it; `ah config --explain`
+and debug logs record which commit method was used.
+
+AH's own processes additionally serialize their writes to one file with an
+advisory lock on a sidecar `<file>.lock` in the destination directory (`flock`
+on Unix, `LockFileEx` on Windows), so AH writers never race each other and the
+compare-and-swap only has to catch writers outside AH, which do not take the
+lock.
 
 ### A layer that does not load
 
@@ -1011,6 +1155,70 @@ Beyond `log-level`, logging is configured by `LoggingConfig`
 | `log-dir`    | path   | Directory for log files (host path, resolved per-host) |
 | `log-file`   | string | Log file name (joined under `log-dir`)                 |
 
+### `[project-materializers.<id>]` Sections
+
+Registered [project materializers](Workspace-Repositories.md#project-materializer-protocol):
+executables that map a workspace's project selection to a pinned repository
+layout (`ProjectMaterializerEntry`, `crates/ah-config-types/src/project_materializers.rs`).
+
+```toml
+[project-materializers.monorepo-tool]
+argv = ["/opt/monorepo-tool/bin/materializer", "--quiet"]  # run directly, never through a shell
+protocol-version = 1
+required-capabilities = ["network.fetch"]
+config = { membership-path = "workspace/projects.toml" }  # validated against the schema `describe` publishes
+```
+
+| Key                     | Type        | Purpose                                                                                               |
+| ----------------------- | ----------- | ----------------------------------------------------------------------------------------------------- |
+| `argv`                  | array (≥ 1) | Executable (absolute path or name on `PATH`) and leading arguments, passed verbatim as argv           |
+| `protocol-version`      | integer     | Protocol version the executable speaks; only `1` exists, others are refused with a typed error        |
+| `required-capabilities` | array       | Capabilities it may need (`network.fetch`, `credentials.repository`, `git.submodules`, `build-hooks`) |
+| `config`                | table       | Sent with every request                                                                               |
+
+Registering a descriptor lets `ah` start a process, so an entry is honoured only
+when **every** key of it comes from a layer of the configured trust tier: System,
+User, the database layers, or the workspace file at its enrolled revision
+([Configuration source and precedence](Workspace-Repositories.md#configuration-source-and-precedence)).
+An entry any other layer declared or changed — repository scopes, an unenrolled
+workspace file, `AH_*` environment variables, `--config`, flags — is not
+registered, and `ah workspace materialize` reports it with the offending scopes.
+`plain-git`, the plain Git adapter `ah` serves itself, is built in; a trusted
+entry with that ID replaces it. Extensions contribute materializers through
+`[[project_materializers]]` parts ([Extensions](Extensions.md)).
+
+### `[execution-profiles.<name>]` Sections
+
+Shared [execution profiles](Execution-Profiles.md): how one run executes —
+workspace, projects and repositories, sandbox profile, agent and model,
+capabilities, credential references, network, executor requirements, budget,
+`max-runtime` and delivery (`ExecutionProfileBody`,
+`crates/ah-config-types/src/execution_profiles.rs`).
+
+```toml
+[execution-profiles.issue-triage]
+workspace = "product-workspace"          # name within the team, or the ws_ identity
+projects = ["frontend"]
+repositories = ["frontend", "shared"]    # grant: intersected across layers
+sandbox-profile = "restricted-container"
+agent = "claude"
+model = "sonnet"
+capabilities = ["issues.read", "issues.comment"]
+credential-refs = ["issue-tracker-bot"]
+budget = { unit = "usd", total = 5.0 }
+max-runtime = "30m"
+```
+
+The full field list, each field's merge rule (grants intersected, limits
+narrowed, executor requirements accumulated, the rest replaced) and the
+capability vocabulary are in
+[Execution Profiles § Implemented](Execution-Profiles.md#profile-schema). A
+profile is merged field by field across every layer that defines it,
+including the `execution-profiles` fragment of the database layers. There is
+no `concurrency` key: overlap is owned by whatever starts the run, and a
+profile that sets one fails its layer's validation. `ah execution-profile
+preview` shows the resolved fields and the layer each came from.
+
 ### `[repositories]` Section
 
 Multi-repository discovery/catalog configuration
@@ -1311,6 +1519,7 @@ Session-viewer and built-in-multiplexer behavior (`SessionViewer`,
 
 - CLI flags override environment, which override repo-user, repo, user, then system scope.
 - On Windows, `~/.config` takes precedence over `%APPDATA%` only when both are present.
+- Every writer of a configuration file (`ah config set|delete`, `ah servers add|remove`, `ah onboard`, the TUI Settings Dialog, `ah extras`, …) writes atomically and **through symlinks**: when the file is a symlink (or a chain of them, as Home Manager produces), the final target is replaced and every link is kept. If the target is not writable — for example it resolves into the read-only `/nix/store` — the write fails with an error naming the link and its target; the link is never replaced by a regular file.
 - The CLI can read, write, and explain config values via `ah config`.
 - Backend selection: if `remote-server` is set (by flag/env/config), AH uses the REST API; otherwise it uses the local SQLite database.
 - Repo detection: when `--repo` is not specified, AH walks parent directories to find a VCS root among supported systems; commands requiring a repo fail with a clear error when none is found.
@@ -1369,7 +1578,8 @@ api-key = "ah_sec_..."
 
 [servers.office-2]
 url = "https://ah.office-2.corp/api"
-api-key = "ah_sec_..."
+auth_mode = "api_key"
+api_key_file = "~/.config/agent-harbor/keys/office-2.apikey"  # preferred over an inline key
 
 # Legacy backward-compatibility format (automatically aliased to [servers.<name>]):
 # [[server]]
@@ -1383,17 +1593,22 @@ api-key = "ah_sec_..."
 name = "default"  # chosen when no other fleet is provided
 
   [[fleet.member]]
-  type = "container"   # refers to a sandbox profile by name (see [[sandbox-profile]] below)
+  type = "container"   # refers to a sandbox profile by name (see [sandbox-profiles.<name>] below)
   profile = "container"
 
   [[fleet.member]]
   type = "remote"      # special value; not a sandbox profile
   url  = "https://ah.office-1.corp/api"  # or `server = "office-1"`
 
-[[sandbox-profile]]
-name = "container"
-type = "container"      # predefined types with their own options
+[sandbox-profiles.container]
+kind = "devcontainer"   # a named sandbox profile; see Sandboxing/Sandbox-Profile-Catalog.md
+# The legacy `[[sandbox-profile]] name = "container" type = "container"` list is
+# still read, as this keyed form, with a deprecation warning.
 ```
+
+Catalog keys are written in `snake_case` (`auth_mode`, `api_key`, `api_key_file`, `user_id`) by `ah servers add`; the kebab-case spellings (`auth-mode`, `api-key`, `api-key-file`, `user-id`) are accepted too. `api_key_file` has the same semantics as `[[llm-provider]] api-key-file`: `~` is expanded, surrounding whitespace is trimmed, a missing or unreadable file is an error, and it takes precedence over an inline `api_key`.
+
+`ah servers add <name> <url> --api-key-file <path>` records the reference. `ah servers add <name> <url> --api-key <key>` writes the key inline into a plain config file, but when the user config is a symlink (or sits in a symlinked directory) — i.e. it is managed by dotfiles tooling and may be committed — the key is instead stored in `<config dir>/keys/<name>.apikey` (mode `0600`, directory `0700`; the directory of the link, not of its target) and referenced via `api_key_file`. `ah servers list` never prints key material.
 
 Flags and mapping:
 
@@ -1429,7 +1644,7 @@ name = "custom-anthropic"
 base-url = "https://api.anthropic.com"
 api-key-file = "~/.config/agent-harbor/keys/anthropic.key"
 api-style = "anthropic"
-model = "claude-3-opus-20240229"     # Optional default model
+model = "claude-fable-5-1"          # Optional explicit model override
 
 [[llm-provider]]
 name = "work-proxy"
@@ -1879,7 +2094,7 @@ allow-network = false    # Enable internet egress via slirp4netns (default: fals
 containers = false       # Allow rootless containers inside sandbox (default: false)
 vm = false               # Allow VMs inside sandbox (default: false)
 allow-kvm = false        # Expose /dev/kvm for VM acceleration (default: false)
-tmpfs-size = "256m"      # Size limit for isolated /tmp tmpfs mount (default: "256m")
+tmpfs-size = "8G"        # Size limit for isolated /tmp tmpfs mount (default: host-relative, see below)
 rw-paths = []            # Persistent carve-outs: direct host R/W; writes persist past teardown
 overlay-paths = []       # Overlay-backed caches: host reads pass through; writes are session-local and discarded at teardown
 blacklist-paths = []     # Always denied: reads and writes both fail with access-denied. Defaults include ~/.ssh, ~/.gnupg, cloud credentials (see Local-Sandboxing-on-Windows.md §5.2 + §5.3).
@@ -1888,11 +2103,11 @@ mmap-exec-allowlist = []     # Absolute paths permitted to be mmap'd executable 
 allow-escape = true          # Permit the supervisor-mediated escape hatch (M22)
 # sudo = { ... }             # Optional embedded per-session sudo broker; see the [sudo] Section
 
-  [sandbox.limits]
-  pids-max = 1024        # Maximum PIDs for fork-bomb protection
-  memory-max = "2G"      # Maximum memory limit
-  memory-high = "1G"     # Memory high watermark
-  cpu-max = "80000 100000"  # CPU quota/period (e.g., "80000 100000" for 80% of one core)
+  [sandbox.limits]         # Every key unset by default: host-relative, see below
+  pids-max = 4096        # Maximum PIDs (threads count) for fork-bomb protection
+  memory-max = "16G"     # Maximum memory limit
+  memory-high = "12G"    # Memory high watermark (no default)
+  cpu-max = "800000 100000"  # CPU quota/period: 800ms per 100ms = 8 CPUs (no default)
   io-max = ""            # I/O throttle settings (optional)
 ```
 
@@ -1907,8 +2122,43 @@ Behavior:
 - `static` mode makes the filesystem read-only with blacklists, no interactive gating
 - `--tmpfs-size` accepts size suffixes (k, m, g) or "0" to disable `/tmp` isolation entirely
 - Resource limits apply to the cgroup v2 subtree created for each sandbox session
+- Unset resource keys take the [host-relative resource defaults](#host-relative-resource-defaults)
 - `rw-paths`, `overlay-paths`, and `blacklist-paths` are compiled (along with per-platform defaults for known package caches and sensitive directories) into a per-session `PathPolicyConfig` recorded on the AgentHarborFS branch. Every VFS access consults this policy per [`AgentHarborFS-Per-process-FS-mounts.md`](AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md) and the spec §5.2 path-class table — `crates/ah-sandbox/src/path_policy_builder.rs` is the canonical compiler.
 - **`debug` defaults to `false` (security).** Enabling `debug` permits `ptrace`/debugging inside the sandbox, which is the wrong fail-state for any session that carries live credentials, a brokered egress, or hostile tool data: a prompt-injected agent could `ptrace` a sibling process, read `/proc/<pid>/mem`, or attach to the credential broker. `debug = true` is opt-in for local development only. For a **third-party BYOS grant** `debug` is a security-critical key forced to `false` after config merge and **cannot** be overridden by any scope (see [Security-critical keys and the monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor) and [Third-Party-Web-Integration.md → Third-party-grant policy floor](../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable)); a debug session with live credentials additionally requires explicit local/JIT approval, releases no BYOS material, and carries a visibly degraded security label.
+
+#### Host-relative resource defaults
+
+The resource keys (`tmpfs-size` and `[sandbox.limits]`) have no fixed default.
+A key that no layer, profile, flag or request sets is resolved when a sandbox
+is launched, against the host it runs on. This section is the only definition
+of those defaults; the CLI, REST and sandbox specs link here. Limits exist to
+protect the host and the other sessions on it, not to make an agent's build
+slower than the same build run by the developer
+([Local-Sandboxing-on-Linux § Goals](Sandboxing/Local-Sandboxing-on-Linux.md)).
+
+"The host" is measured from the launching process: its available CPUs
+(`std::thread::available_parallelism`, which applies the CPU affinity mask and
+the launcher's cgroup `cpu.max` quota) and its memory (physical memory, lowered
+to the smallest `memory.max` of the cgroups the launcher runs in).
+
+| Key           | Default                                     | Why                                                                                                                                                                                                                                                                                                                                                                          |
+| ------------- | ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cpu-max`     | none (no `cpu.max` quota)                   | A quota is not work-conserving: it throttles a build even when every other core is idle, and it caps the parallelism build tools detect. CPU is shared between sessions and the developer's own processes by cgroup v2's proportional `cpu.weight` ([cgroup-v2 § Weights](https://docs.kernel.org/admin-guide/cgroup-v2.html#weights)), which every sandbox scope has.       |
+| `memory-max`  | 80% of host memory; 2 GiB if unknown        | Memory is not work-conserving, so it needs a cap. An unknown host gets a bounded value, never an unlimited sandbox. When `memory-high` is set above this default, `memory-max` defaults to `memory-high`.                                                                                                                                                                    |
+| `memory-high` | none                                        | Sandboxes run with `memory.swap.max = 0`, so anonymous memory cannot be reclaimed; above `memory.high` the kernel throttles the cgroup's allocations ([cgroup-v2 § Memory Interface Files](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files)). A default below a parallel build's working set would stall it.                                       |
+| `pids-max`    | 256 × available CPUs, at least 1024         | `pids.max` counts threads. A parallel build runs a multi-threaded compiler or linker per CPU, so a fixed limit that fits a laptop fails a large host. It stays bounded for fork-bomb containment.                                                                                                                                                                            |
+| `io-max`      | none                                        | No I/O throttling unless configured.                                                                                                                                                                                                                                                                                                                                         |
+| `tmpfs-size`  | half of the resolved `memory-max` (≥ 1 MiB) | The kernel's own tmpfs default relative to RAM ([tmpfs](https://docs.kernel.org/filesystems/tmpfs.html)). The private `/tmp` and `/dev/shm` are charged to the sandbox's memory cgroup, so they never exceed its memory budget; the size limit turns a runaway `/tmp` into `ENOSPC` before it becomes an OOM kill. A dependency install no longer overflows a fixed 256 MiB. |
+
+An explicit value always wins, including `tmpfs-size = "0"` (no private
+`/tmp`). The resolution is
+`ah_config_types::sandbox_defaults::resolve_host_resources`, called by every
+launch path: `ah sandbox run`, `ah agent start` (and the direct launchers built
+on it), REST task creation (the executor host's capacity at task creation),
+and step 5 of the sandbox-profile reduction
+([Sandbox-Spec § Reduction at the edge](Sandboxing/Sandbox-Spec.md#reduction-at-the-edge)),
+so a profile's revision is the same on every host while the resolved
+`SandboxSpec` records the values the host produced.
 
 ### `[sudo]` Section
 
@@ -2001,7 +2251,7 @@ supported-agents = "all" # or ["codex","claude","grok","cursor"]
 # Repository-specific review agents
 [[review_agents]]
 name = "migrations"
-model = "sonnet"
+# Omit model to inherit the quality-first default.
 blocking = true
 prompt_file = ".agents/reviewers/migrations.md"
 trigger = "path:migrations/**"
@@ -2341,14 +2591,20 @@ merges the session's team and workspace layers for the Extensions consumed at
 launch and for `GET /api/v1/sessions/{id}/configuration`, and the client's
 `load_config` merges the DB workspace layer of an enrolled workspace. Plugin
 tenancy and `resolve_session_org_context` are per organization and select the
-org layer only. Add versioned
-`[execution-profiles]` using this resolver for every task-launch source. See
+org layer only. ✓ Versioned `[execution-profiles]` resolve through this
+resolver (WA4, [`[execution-profiles.<name>]`](#execution-profilesname-sections));
+every task-launch source adopts them in WA5. See
 [Workspace Repositories](Workspace-Repositories.md#configuration-source-and-precedence) and
 [Execution Profiles](Execution-Profiles.md).
 
 ## Planned Changes: Named Sandbox Profiles
 
-☐ Add the keyed `[sandbox-profiles.<name>]` table: reusable, named sandbox
+🚧 The schema, catalog and resolver are implemented (SBP-M2); launch paths do
+not call the resolver yet (SBP-M3), and the `sandbox-profiles` database
+fragment is SBP-M8. Unknown keys in `[sandbox]` and `[sandbox.limits]` are now
+validation errors.
+
+Add the keyed `[sandbox-profiles.<name>]` table: reusable, named sandbox
 presets that merge field by field across every scope, including the database
 layers (as the `sandbox-profiles` fragment). `sandbox.profile` selects one; the
 `[sandbox]` section becomes per-invocation overrides applied under the profile's
@@ -2362,3 +2618,97 @@ maximum artifact age, artifact directory, generic-profile aliases, fallback
 executors) that feeds the third-party grant router. It is settable only at the
 system and org scopes, where it is pinned. See
 [Sandbox Profiles § Operator inputs to the gate](Sandbox-Profiles.md#operator-inputs-to-the-gate).
+
+## Quality-first model defaults
+
+When both AH and native agent configuration omit a model/provider choice, Agent
+Harbor selects the quality-first model from `ah-domain-types::model_defaults`. Direct launchers, ACP bridges,
+implementation supervisors, local `ah ask` queries (also used by planning and
+research), the fallback agent catalog, and proxy model mappings share this
+policy. Precedence is explicit AH model flags/configuration, then native agent
+configuration (including provider/profile choices), then this policy. Native
+choices must not be displaced by a policy `--model` argument. The `default`
+sentinel requests that precedence chain. Custom ACP commands whose
+provider is unknown retain their own policy unless an explicit model is supplied.
+Proxy model mappings only route: they name the provider for a model pattern and
+no target model, so every request reaches the provider with the model it asked
+for — a family alias (`opus`, `sonnet`), a pinned dated ID
+(`claude-sonnet-4-5-20250929`) or an older generation (`claude-3-opus-…`) alike.
+The proxy matches patterns as substrings and cannot tell an alias from a pinned
+ID that contains it, so the policy is applied when the agent is launched, never
+by rewriting a request.
+
+The source of truth is
+[`model_defaults.rs`](../crates/ah-domain-types/src/model_defaults.rs).
+Deployment overrides are inherited environment configuration:
+
+| Route                                 | Built-in model                               | Override                      |
+| ------------------------------------- | -------------------------------------------- | ----------------------------- |
+| Claude Code, including its ACP bridge | `fable` (rolling CLI alias)                  | `AH_MODEL_DEFAULT_CLAUDE`     |
+| Anthropic API/proxy                   | `claude-fable-5-1`                           | `AH_MODEL_DEFAULT_ANTHROPIC`  |
+| OpenAI/Codex                          | `gpt-6-astra`                                | `AH_MODEL_DEFAULT_OPENAI`     |
+| Google/Gemini                         | `gemini-3.1-pro-preview`                     | `AH_MODEL_DEFAULT_GOOGLE`     |
+| xAI/Grok                              | `grok-4.7`                                   | `AH_MODEL_DEFAULT_XAI`        |
+| Native Qwen                           | `qwen3.7-max`                                | `AH_MODEL_DEFAULT_QWEN`       |
+| GitHub Copilot                        | OpenAI quality default                       | `AH_MODEL_DEFAULT_GITHUB`     |
+| Cursor                                | OpenAI quality default                       | `AH_MODEL_DEFAULT_CURSOR`     |
+| OpenRouter/OpenCode                   | OpenAI quality default with `openai/` prefix | `AH_MODEL_DEFAULT_OPENROUTER` |
+
+Per-launch `--model` and agent-specific model flags override these defaults.
+Existing configured agent choices and deployment endpoint model selections remain
+explicit choices. Empty override variables are treated as unset. Provider access
+restrictions must be handled by configuring an available model, not by silently
+falling back to a cheaper model. Browser service model selectors and agents that
+do not expose model selection remain provider-owned.
+
+Verified on 2026-10-12: the host's `claude --help` advertises `fable`, `opus`, and
+`sonnet` aliases; its Codex config selects `gpt-6-astra`. Provider documentation
+identifies [GPT-6 Astra](https://developers.openai.com/api/docs/models/gpt-6-astra)
+as OpenAI's most capable model, [Claude Fable 5.1](https://platform.claude.com/docs/en/models/overview)
+for demanding reasoning and long-horizon work,
+[Gemini 3.1 Pro](https://deepmind.google/models/model-cards/gemini-3-1-pro)
+as Google's most advanced model for complex tasks. The
+[API ID](https://ai.google.dev/gemini-api/docs/models/gemini-3.1-pro-preview)
+is a preview: capability takes precedence over release stability; no requirement
+for a stable-only model has been established. This replaces the Flash default.
+xAI identifies [Grok 4.7](https://docs.x.ai/developers/models) as its flagship.
+[Copilot's model catalog](https://docs.github.com/en/copilot/reference/ai-models/supported-models)
+lists GPT-6 Astra; availability still depends on account policy.
+[Qwen3.7-Max](https://qwen.ai/blog?id=qwen3.7&locale=en) is Qwen's flagship
+agent model. A Qwen client routed through the OpenAI proxy uses that proxy
+provider's quality default.
+
+ACP emits a durable `model_selected` orchestration event for an acknowledged
+or bridge-reported selection. The daemon persists that model in session agent
+metadata; REST also recovers it from event history. Agent children do not need
+the daemon database location or credentials to publish their selection.
+
+ACP startup waits for model-selection acknowledgement before sending a prompt.
+Bridges advertising a model in `configOptions` use `session/set_config_option`;
+older bridges use `session/set_model`. The pinned Claude bridge 0.52.0 uses the
+config-option interface.
+A rejected model selection preserves the provider's error message and fails the
+session. A retryable prompt failure ends only the interactive turn; a successful
+retry clears the failure. Process exit or a non-retryable error ends the session.
+Whether a failure is retryable is read from structured fields only: ACP's request-cancelled code
+(`-32800`) or a bridge-reported `data.errorKind` of `rate_limit` or
+`server_error`. Message text never makes an error retryable, and a usage limit is
+never retryable — the session fails with the provider's message as its reason.
+An implicit policy selection may defer to a bridge returning method-not-found;
+an explicit choice cannot. Model selection has a 15-second timeout.
+The source audit test `default_model_ids_have_one_source_of_truth`
+rejects model-ID-shaped literals in production code outside the shared source,
+with explicit exceptions for test fixtures and non-model identifiers.
+
+AntiGravity uses `gemini-3.1-pro-high`, including reasoning effort, with
+`AH_MODEL_DEFAULT_ANTIGRAVITY` as its override. `agy models` on 2026-10-12
+required sign-in in the review environment; availability is therefore an
+unverified assumption based on the documented native ID format. A rejection
+must be surfaced, never silently downgraded. Goose resolves native
+`GOOSE_PROVIDER` and `GOOSE_MODEL` before applying a policy for that provider;
+unknown/custom providers retain their own model configuration.
+
+OpenCode's native config and remembered recent/favorite model selection also
+precede policy. If stored credentials identify one known provider but no model
+was selected, AH uses that provider's policy model; custom or ambiguous
+credential sets retain native resolution.

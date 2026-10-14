@@ -512,7 +512,7 @@ macro_rules! security_critical_keys {
 }
 
 /// The one accepted sandbox profile for a third-party grant: **named and
-/// versioned**. A generic `local`/`container`/`disabled` is not this profile, and
+/// versioned**. A generic `local`/`devcontainer`/`disabled` is not this profile, and
 /// neither is `…_v2`.
 pub const THIRD_PARTY_SANDBOX_PROFILE: &str = "third_party_native_minimal_v1";
 
@@ -1327,7 +1327,22 @@ pub fn is_stricter(
     candidate: &SecurityValue,
     reference: &SecurityValue,
 ) -> bool {
-    match (key.lattice(), candidate, reference) {
+    monotonicity_is_stricter(key.lattice(), candidate, reference)
+}
+
+/// [`is_stricter`] for an order given directly rather than through a key.
+///
+/// The sandbox profile catalog's tighten-only overrides
+/// (`specs/Sandboxing/Sandbox-Profile-Catalog.md` § Resolution) order fields that
+/// are not security-critical keys (`host-view`, `mmap-exec-policy`, …) with the
+/// same [`Monotonicity`] shapes, so they share this one comparison rather than a
+/// second transcription of it.
+pub fn monotonicity_is_stricter(
+    order: Monotonicity,
+    candidate: &SecurityValue,
+    reference: &SecurityValue,
+) -> bool {
+    match (order, candidate, reference) {
         (Monotonicity::BoolSafe(safe), SecurityValue::Bool(c), SecurityValue::Bool(r)) => {
             *c == safe && *r != safe
         }

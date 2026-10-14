@@ -918,7 +918,7 @@ fn estimate_directory_size(dir: &Path) -> Result<u64> {
 
 /// Resolve the HEAD commit of a local git repository by running
 /// `git rev-parse HEAD` in the repository directory.
-fn resolve_head(repo_path: &Path) -> Result<String> {
+pub(crate) fn resolve_head(repo_path: &Path) -> Result<String> {
     let output = std::process::Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(repo_path)

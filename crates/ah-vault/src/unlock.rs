@@ -307,30 +307,65 @@ pub fn tpm_available() -> bool {
 /// one host do not collide.
 pub const KEYRING_SERVICE: &str = "agent-harbor-vault";
 
+/// Whether this build links a platform-native OS keystore backend, i.e. whether
+/// [`install_native_keystore`] can succeed at all. Always `true` on macOS
+/// (Keychain) and Windows (Credential Manager); elsewhere only with the
+/// `os-keychain-native` feature (Secret Service / kernel keyutils).
+pub const NATIVE_KEYSTORE_LINKED: bool = cfg!(native_keystore);
+
 /// Install the platform-native OS keystore as the process-wide `keyring`
-/// default store (macOS Keychain / Windows Credential Manager / Linux kernel
-/// keyutils, falling back to Secret Service). Call once at startup on hosts that
-/// use `os-keychain`. Requires the `os-keychain-native` feature (it pulls the
-/// platform store backends); without it this returns
+/// default store: the macOS login Keychain, the Windows Credential Manager, or
+/// (Linux, with the `os-keychain-native` feature) the Secret Service. When no
+/// native backend is linked (see [`NATIVE_KEYSTORE_LINKED`]) this returns
 /// [`VaultError::BackendUnavailable`].
 ///
+/// This unconditionally *replaces* the current default store. Callers that may
+/// run after a test installed the mock (or after an earlier install) should use
+/// [`ensure_keystore_installed`] instead.
+///
 /// Tests instead install the in-process mock via [`install_mock_keystore`].
-#[cfg(feature = "os-keychain-native")]
 pub fn install_native_keystore() -> Result<()> {
-    // On Linux prefer the Secret Service (libsecret) — it survives reboots —
-    // over the kernel keyutils session keyring; elsewhere this is the OS store.
-    keyring::use_native_store(true).map_err(|e| VaultError::Keystore(e.to_string()))
+    #[cfg(target_os = "macos")]
+    {
+        // The same store `keyring::use_native_store` selects on macOS (the
+        // "legacy" file-based login keychain, which unsigned CLI binaries can
+        // use; the Data Protection keychain needs a provisioning profile).
+        let store = apple_native_keyring_store::keychain::Store::new()
+            .map_err(|e| VaultError::Keystore(e.to_string()))?;
+        keyring_core::set_default_store(store);
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let store = windows_native_keyring_store::Store::new()
+            .map_err(|e| VaultError::Keystore(e.to_string()))?;
+        keyring_core::set_default_store(store);
+        Ok(())
+    }
+    #[cfg(all(native_keystore, not(any(target_os = "macos", windows))))]
+    {
+        // On Linux prefer the Secret Service (libsecret) — it survives reboots —
+        // over the kernel keyutils session keyring.
+        keyring::use_native_store(true).map_err(|e| VaultError::Keystore(e.to_string()))
+    }
+    #[cfg(not(native_keystore))]
+    {
+        Err(VaultError::BackendUnavailable(
+            "this build does not link a native OS keystore (on Linux, build ah with the \
+             `vault-os-keychain` feature)",
+        ))
+    }
 }
 
-/// Stub used when the binary is built without the `os-keychain-native` feature:
-/// the native platform store backends are not linked in, so a real OS keystore
-/// cannot be selected. (Tests use [`install_mock_keystore`], which works without
-/// this feature.)
-#[cfg(not(feature = "os-keychain-native"))]
-pub fn install_native_keystore() -> Result<()> {
-    Err(VaultError::BackendUnavailable(
-        "built without the `os-keychain-native` feature; native OS keystore not linked",
-    ))
+/// Make sure *some* `keyring` default store is installed, installing the native
+/// OS keystore only when none is set yet. Idempotent and cheap to call before
+/// every keystore use: an already-installed store (the native one from an
+/// earlier call, or the mock a test installed) is left untouched.
+pub fn ensure_keystore_installed() -> Result<()> {
+    if keyring_core::get_default_store().is_some() {
+        return Ok(());
+    }
+    install_native_keystore()
 }
 
 /// Install the in-process **mock** keystore as the `keyring` default store. The
@@ -751,6 +786,39 @@ mod tests {
 
     use crate::unlock::device_secret::tests::FixedDeviceSecretSource;
     use crate::unlock::prf::tests::{FakeAuthenticator, vault_credential};
+
+    /// `ensure_keystore_installed` must keep an already-installed store: the CLI
+    /// calls it before every keystore use, and replacing the store (e.g. the
+    /// mock a test installed, or the native store from an earlier call) would
+    /// silently lose the RUKs it holds.
+    #[test]
+    fn test_ensure_keystore_installed_keeps_existing_store() {
+        install_mock_keystore();
+        let backend = OsKeychainBackend::new("vault-ensure-keeps");
+        let ruk = backend.provision_root_unlock_key().expect("provision RUK in mock");
+
+        ensure_keystore_installed().expect("a store is already installed");
+        ensure_keystore_installed().expect("idempotent on repeat");
+
+        let again = backend.root_unlock_key().expect("RUK still readable after ensure");
+        assert_eq!(
+            again.as_bytes(),
+            ruk.as_bytes(),
+            "the mock store was not replaced"
+        );
+    }
+
+    /// macOS (Keychain) and Windows (Credential Manager) always link a native
+    /// keystore, so shipped builds can enroll `os-keychain` without a feature.
+    #[test]
+    fn test_native_keystore_linked_on_macos_and_windows() {
+        let expected = cfg!(any(
+            target_os = "macos",
+            windows,
+            feature = "os-keychain-native"
+        ));
+        assert_eq!(NATIVE_KEYSTORE_LINKED, expected);
+    }
 
     /// test_os_keychain_unlock_roundtrip — the UMK is wrapped to the (mock) OS
     /// keystore and unlocked WITHOUT a passphrase prompt; a wrong/missing entry

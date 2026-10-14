@@ -91,11 +91,16 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// org's revocation). `policy_decision_log` is an append-only audit chain:
 /// SELECT and INSERT only, never UPDATE or DELETE. `task_operations` is not
 /// here: the orphan sweep's background read puts it outside this class
-/// ([`validate_real_hosted_task_operations_posture`]).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 8] = [
+/// ([`validate_real_hosted_task_operations_posture`]). The execution profile
+/// relations (published revisions, bindings, binding revisions) are immutable
+/// history: SELECT and INSERT only, and their text keys have no sequence.
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 11] = [
     ("cloud_image_intents", "SELECT", ""),
     ("drafts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("events", "SELECT", ""),
+    ("execution_profile_binding_revisions", "INSERT,SELECT", ""),
+    ("execution_profile_bindings", "INSERT,SELECT", ""),
+    ("execution_profile_revisions", "INSERT,SELECT", ""),
     ("fs_snapshots", "INSERT,SELECT", "USAGE"),
     ("image_gc_reconciliation_runs", "SELECT", ""),
     ("login_requests", "INSERT,SELECT,UPDATE", "SELECT,USAGE"),
@@ -3369,6 +3374,10 @@ impl DefaultServerDependencies {
         } else {
             Arc::clone(&channel_store)
         };
+        // One set of side-effect counters for the instance: the request
+        // handlers (task creation, subscriptions) and the executor (clones,
+        // process starts, credential release) both count into it.
+        let side_effects: Arc<crate::side_effects::SideEffectCounters> = Arc::default();
         let (task_controller, executor_abort_handle): (
             Option<Arc<dyn TaskController>>,
             Option<tokio::task::AbortHandle>,
@@ -3393,7 +3402,8 @@ impl DefaultServerDependencies {
                     background_database_path,
                     Arc::clone(&branch_maintenance_service),
                 )
-                .with_handoff_feedback_relay(feedback_relay),
+                .with_handoff_feedback_relay(feedback_relay)
+                .with_side_effects(Arc::clone(&side_effects)),
             );
             let executor_abort_handle = task_executor.start();
             let task_controller: Arc<dyn TaskController> = task_executor.clone();
@@ -3566,6 +3576,7 @@ impl DefaultServerDependencies {
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
+            side_effects,
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(

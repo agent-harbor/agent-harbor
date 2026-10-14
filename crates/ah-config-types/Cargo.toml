@@ -18,6 +18,9 @@ utoipa = ["dep:utoipa"]
 ah-domain-types = { workspace = true }
 schemars = { version = "0.8", features = ["preserve_order"] }
 serde = { workspace = true }
+# `[project-materializers.<id>] config` is an arbitrary table handed to the
+# materializer as JSON.
+serde_json = { workspace = true }
 shellexpand = "3"
 # Parsing the `[servers.<name>]` catalog for `parse_servers_catalog`, shared by
 # the `ah servers` CLI and the daemon's `config/reload` "servers" subsystem.
@@ -25,7 +28,14 @@ toml = { workspace = true }
 utoipa = { version = "5", optional = true }
 
 [dev-dependencies]
+# Asserts the confinement profile constants match the conformance gate's
+# (`sandbox_profiles` tests); ah-sandbox may not depend on this crate.
+ah-sandbox = { workspace = true }
 config-core = { path = "../config-core" }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# sysctlbyname("hw.memsize") for the host-relative sandbox defaults.
+libc = { workspace = true }

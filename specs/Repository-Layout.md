@@ -173,7 +173,7 @@ A handful of additional top-level directories (`.agentharborfs-runtime/`, `.agen
 
 ### Crate inventory (every workspace crate)
 
-The workspace contains **194 crates** under `crates/` (its members there, as `cargo metadata --no-deps` lists them). Four further crate directories under `crates/` are not members and are not counted: `ah-agent-claude`, `ah-agent-codex`, and `ah-tui-test` are commented out of `[workspace] members`, and `ah-acp-mock-client` is not listed there at all. The inventory still lists those four, each marked as not a workspace member. The workspace also includes the dedicated `bins/cloud-worker` binary, four of the commercial submodule's eight `platform/crates/*` crates (`ah-auth`, `ah-billing`, `ah-platform-api`, `ah-vault-sync`, which are members because `crates/*` depend on them by path; all eight belong to the submodule's own Cargo workspace, and the other four are not: no `crates/*` crate depends on `ah-admin-api`, `ah-migrate-hosted`, `ah-platform-access-point` or `ah-platform-analytics`. The first three are nonetheless built from this repository, as generated-only members overlaid into the Nix build source by `nix/packages.nix`; `ah-platform-analytics` is not built here at all), and the test-only crates under `tests/*` (see the "Test harnesses" section). Each entry below has a one-line description sourced from the crate's `Cargo.toml` description field or its `//!` lib.rs header.
+The workspace contains **199 crates** under `crates/` (its members there, as `cargo metadata --no-deps` lists them). Four further crate directories under `crates/` are not members and are not counted: `ah-agent-claude`, `ah-agent-codex`, and `ah-tui-test` are commented out of `[workspace] members`, and `ah-acp-mock-client` is not listed there at all. The inventory still lists those four, each marked as not a workspace member. The workspace also includes the dedicated `bins/cloud-worker` binary, four of the commercial submodule's eight `platform/crates/*` crates (`ah-auth`, `ah-billing`, `ah-platform-api`, `ah-vault-sync`, which are members because `crates/*` depend on them by path; all eight belong to the submodule's own Cargo workspace, and the other four are not: no `crates/*` crate depends on `ah-admin-api`, `ah-migrate-hosted`, `ah-platform-access-point` or `ah-platform-analytics`. The first three are nonetheless built from this repository, as generated-only members overlaid into the Nix build source by `nix/packages.nix`; `ah-platform-analytics` is not built here at all), and the test-only crates under `tests/*` (see the "Test harnesses" section). Each entry below has a one-line description sourced from the crate's `Cargo.toml` description field or its `//!` lib.rs header.
 
 #### 1. CLI & front-end (`ah` binary surface)
 
@@ -200,6 +200,8 @@ The workspace contains **194 crates** under `crates/` (its members there, as `ca
 - `ah-local-db` — SQLite persistent storage for tasks, sessions, recordings, and other local state.
 - `ah-repo` — VCS repository abstraction (Git/Hg/Bzr/Fossil).
 - `ah-repo-providers` — Repository discovery mechanisms (local filesystem + provider plug-ins).
+- `ah-project-materializer` — Project materializer protocol (`specs/Workspace-Repositories.md`): versioned JSON Schema, client, preparer with the checks every adapter is held to (plan validation, result verification, durable invocation keys, atomic publish), descriptor registry, adapter-side `serve`, and the conformance suite (**bin** `ah-materializer-conformance`).
+- `ah-git-materializer` — Plain Git project materializer, the protocol's reference adapter (**bin** `ah-git-materializer`; `ah` serves the same adapter itself as its built-in `plain-git`); **bin** `ah-materializer-fixture` is its fault-injecting test fixture.
 - `ah-workflows` — Workflow expansion engine for `/cmd` directives and `@agents-setup` environment directives.
 - `ah-workspace-delta` — Cross-environment workspace delta computation + ancestor-commit search.
 - `ah-starting-point` — Layer-2 starting-point management on top of the `FsSnapshotProvider` trait.
@@ -367,6 +369,7 @@ Privilege and egress brokers (cross-platform):
 
 - `ah-enroll-config` — Enrollment registry (`$STATE/agent-harbor/enrollment-daemon/enrollments.toml`).
 - `ah-executor-control-proto` — Executor-resident pull-RPC protocol carried over the enrollment QUIC channel (M15).
+- `ah-execution-profiles` — Shared execution profiles (`specs/Execution-Profiles.md`): layered resolution with intersected grants, inline-launch normalization, child narrowing, immutable content-addressed revisions and the pure preview.
 - `ah-executor-features` — Per-host feature probes for executor capability advertisement.
 - `ah-device-id` — Stable per-host, per-user device identity for fleet membership (BLAKE3 over the OS machine id and user id, with a persisted random fallback), with a probe **Bin** `device_id_probe` — see `specs/Executor-Enrollment.md` §2.4.3.
 

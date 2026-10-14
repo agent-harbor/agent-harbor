@@ -98,7 +98,7 @@ Upon detecting completion, the loop driver proceeds to Step 2 (Coordinator).
 default_agent = "claude-code"
 
 # Model override for implementation agent
-model = "sonnet"
+# Omit model to use the configured quality default (specs/Configuration.md).
 
 # Maximum session duration before supervisor intervention
 max_session_duration = "2h"

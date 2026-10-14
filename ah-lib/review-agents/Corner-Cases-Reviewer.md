@@ -127,7 +127,7 @@ REPORTING RULES:
 [code_review.corner_cases]
 enabled = true
 blocking = false
-model = "haiku"
+# Omit model to use the configured quality default (specs/Configuration.md).
 
 # Platform targets to consider
 target_platforms = ["linux", "macos", "windows"]

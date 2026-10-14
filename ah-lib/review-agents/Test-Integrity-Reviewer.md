@@ -118,7 +118,7 @@ REPORTING RULES:
 [code_review.test_integrity]
 enabled = true
 blocking = true
-model = "sonnet"  # Use stronger model for this critical review
+# Omit model to use the configured quality default (specs/Configuration.md).
 
 # Test file patterns
 test_paths = [

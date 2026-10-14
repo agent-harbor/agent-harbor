@@ -256,7 +256,7 @@ impl GeminiSessionWriter {
                     "type": "gemini",
                     "content": message.text,
                     "timestamp": ts,
-                    "model": "gemini-2.5-pro",
+                    "model": ah_domain_types::model_defaults::provider_model("google"),
                 });
                 if !tool_calls.is_empty() {
                     record["toolCalls"] = serde_json::Value::Array(tool_calls);

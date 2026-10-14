@@ -69,6 +69,7 @@ fn catalog(listener: &TcpListener) -> BTreeMap<String, ServerEntry> {
             ),
             auth_mode: ServerAuthMode::ApiKey,
             api_key: Some("fixture-key-old".to_string()),
+            api_key_file: None,
             user_id: Some("alice".to_string()),
             enabled: true,
         },

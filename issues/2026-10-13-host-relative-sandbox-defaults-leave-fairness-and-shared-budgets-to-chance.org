@@ -1,0 +1,50 @@
+#+TITLE: Host-relative sandbox defaults leave CPU fairness and the shared memory budget to chance, and widen tighten-only profiles
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-13
+  :observed_in: agent-harbor 809abe59d (the host-relative defaults), measured with a real `ah sandbox` on a 24-CPU, 128 GiB host
+  :area: crates/ah-config-types/src/sandbox_defaults.rs (`resolve_host_resources`), crates/sandbox-cgroups/src/lib.rs (`required_controllers`), specs/Configuration.md § "Host-relative resource defaults", specs/Sandboxing/Sandbox-Profile-Catalog.md
+  :END:
+
+* Observed
+
+  Measured on a real sandbox after the defaults moved to "no CPU quota, 80% of host memory":
+
+  #+begin_src text
+  sbx-…/cpu.max          (absent — cpu controller not enabled on the child)
+  scope cpu.max/weight   max 100000 / 100
+  memory.max             107864129536   (80% of MemTotal)
+  memory.high            max
+  memory.swap.max        0
+  pids.max               6144           (24 × 256)
+  /tmp                   tmpfs 51G
+  #+end_src
+
+  1. *CPU fairness is the kernel default, not a policy.* Nothing writes =cpu.weight=; each
+     sandbox scope sits in =app.slice= at weight 100 next to the user's own terminal scopes
+     (=tmux-spawn-*.scope=, also 100). N busy sandboxes take N/(N+M) of =app.slice=, competing
+     one-for-one with the developer's interactive work. The spec text says every sandbox scope
+     "has" =cpu.weight=, which reads as deliberate.
+  2. *No shared memory budget.* Each sandbox may use 80% of host memory, so two or three busy
+     sandboxes together exceed physical RAM and the global OOM killer, not a cgroup, picks the
+     victim. The spec describes a single sandbox only.
+  3. *No swap for CLI sandboxes* (=memory.swap.max=0= whenever =memory.max= is set): a build over
+     80% is OOM-killed rather than swapping — new behaviour for =ah sandbox run= /
+     =ah agent start=.
+  4. *=tighten-only= profiles no longer bound resource keys.* With =pids-max=, =cpu-max= and
+     =tmpfs-size= unset in =Settings::defaults=, =is_not_wider= treats unset as the weakest
+     value, so under =default-tight= (or any =tighten-only= profile) =--pids-max 1000000=, any
+     =--cpu-max= or a huge =--tmpfs-size= is accepted; before, they were rejected as widening.
+  5. specs/CLI/sandbox.md and specs/Sandboxing/Local-Sandboxing-on-Linux.md restate the default
+     values next to their link to the defining section (will drift).
+
+* Expected
+
+  Local-Sandboxing-on-Linux lists =cpu.max= "for fairness": fairness should be a stated policy —
+  e.g. agent sandboxes placed at a lower =CPUWeight= than interactive scopes (or under
+  =background.slice=) — and the memory default should come with a shared parent budget (or the
+  spec should say explicitly that overcommit across sandboxes is accepted and why). A
+  =tighten-only= profile must not admit a resource value wider than the effective default it was
+  resolved against. Spec values stated once (DRY).

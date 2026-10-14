@@ -54,6 +54,8 @@ pub mod session_forker;
 pub mod structured_prompt;
 // M13 — the identity an agent session runs as, and the fail-closed guard
 // that keeps a service-hosted daemon from spawning one with its own token.
+#[cfg(target_os = "linux")]
+pub mod repository_isolation;
 pub mod session_identity;
 pub mod session_writer;
 pub mod shim_event_adapter;
@@ -278,7 +280,7 @@ pub use user_home::resolve_real_user_home;
 /// entirely, so code that writes through it escapes test isolation on Windows
 /// while looking correct on Linux. See [`user_home`] for the full analysis.
 pub use user_home::{
-    AH_TEST_HOME_ENV, ah_base_config_dir, resolve_effective_config_dir,
+    AH_TEST_HOME_ENV, ah_base_config_dir, project_materializer_dir, resolve_effective_config_dir,
     resolve_effective_local_data_dir, resolve_effective_user_home,
 };
 

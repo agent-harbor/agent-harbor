@@ -1,6 +1,7 @@
 # Shared Execution Profiles
 
-> **Status:** ☐ Proposed shared task-launch configuration and caller migration.
+> **Status:** 🚧 Schema, resolution, normalization, revisions and the pure
+> preview are implemented (WA4); admission and caller migration are planned.
 
 ## Overview
 
@@ -16,6 +17,199 @@ workspace preparation, credential mediation, and policy enforcement.
 - Use one resolver and editor across manual and automated task launches.
 - Preserve trigger-specific lifecycle and conversation identity semantics.
 - Record the effective execution contract and enforce current authorization.
+
+## Implemented: schema, resolution, revisions and pure preview (WA4)
+
+✓ The schema, the resolver, inline normalization, child narrowing, immutable
+revisions and the pure preview are implemented
+(`crates/ah-config-types/src/execution_profiles.rs`,
+`crates/ah-execution-profiles`, `crates/ah-local-db/src/execution_profiles.rs`,
+`crates/ah-rest-server/src/handlers/execution_profiles.rs`,
+`ah execution-profile`). No launch path admits through a profile yet: that is
+WA5 ("Planned Changes" below).
+
+### Profile schema
+
+`[execution-profiles.<name>]` is a keyed table of the configuration schema
+(`config-core::schema::SchemaRoot`); every key is optional and an unknown key
+fails the layer's validation. There is **no `concurrency` key** (see
+"Concurrency is owned by the caller" below); a binding's execution keys
+(`execution-profile`, `execution-profile-revision`, `execution-overrides`,
+`credential`, `concurrency`) are a separate schema
+(`ExecutionBindingBody`) that the trigger binding table (GW8) embeds.
+
+| Field                                                                    | Shape                                                                                                               | Merge rule                      |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| `description`                                                            | string; not part of a revision                                                                                      | replace                         |
+| `workspace`                                                              | `ws_` identity or name within the team                                                                              | replace                         |
+| `snapshot-preference`                                                    | list of snapshot providers                                                                                          | replace                         |
+| `projects`                                                               | list of project names                                                                                               | replace                         |
+| `repositories`                                                           | **grant**: list of repository IDs                                                                                   | intersect                       |
+| `repository-source`                                                      | REST `repo` object                                                                                                  | replace                         |
+| `workspace-path`, `working-copy-mode`, `starting-point`                  | strings (REST `workspace_path`, `working_copy_mode`, `fromSnapshot`)                                                | replace                         |
+| `sandbox-profile`                                                        | a [sandbox profile](Sandbox-Profiles.md) name; a revision pins its digest                                           | replace                         |
+| `sandbox`, `sudo`, `secret-shielding`                                    | the `[sandbox]`, `[sudo]`, `[secret-shielding]` tables; `sandbox.profile` is refused (use `sandbox-profile`)        | replace                         |
+| `agent` + `model`, or `agents`                                           | shorthand (`claude`, `claude@1.2`) or the REST `agents` list; exclusive                                             | replace                         |
+| `task-executor`, `extras`                                                | REST `taskExecutor`, `extras` objects                                                                               | replace                         |
+| `auto-answer`                                                            | REST `manager.autoAnswer` categories                                                                                | replace                         |
+| `workspace-template`                                                     | a delegated agent's workspace template                                                                              | replace                         |
+| `capabilities`                                                           | **grant**: names from the capability vocabulary                                                                     | intersect                       |
+| `credential-refs`                                                        | **grant**: credential references (never values)                                                                     | intersect                       |
+| `tools.adapter-installs`, `tools.network-agnostic`, `tools.external-mcp` | **grants**: tool lists                                                                                              | intersect                       |
+| `tools.per-adapter`                                                      | **grant**: tool lists per adapter install                                                                           | intersect per install           |
+| `network`                                                                | `{ mode = none \| allowlist \| brokered \| host, allowlist }`                                                       | narrow                          |
+| `allow-lower-tier-sandbox`, `allow-wildcard-egress`                      | permission flags                                                                                                    | narrow (`false` wins)           |
+| `runtime`                                                                | REST `runtime` object                                                                                               | replace                         |
+| `executor.requires`, `executor.required-hosts`                           | REST `requires` entries; executors (`ah task --executor`)                                                           | accumulate (only added)         |
+| `executor.optional-hosts`, `executor.fleet`                              | REST `fleet.optionalHosts`; the rest of REST `fleet`                                                                | replace                         |
+| `budget`                                                                 | `{ unit = tokens \| usd, total }` (the `TaskBudget` shape)                                                          | narrow (lower total, same unit) |
+| `max-runtime`                                                            | `<n>s`, `<n>m`, `<n>h`, `<n>d`; subsumes `timeout_secs`                                                             | narrow (shorter)                |
+| `delivery`                                                               | `{ mode = metadata-commits \| notify-only \| pr \| branch \| patch, target-branch }`; `metadata-commits` when unset | replace                         |
+| `sub-sessions`                                                           | REST `sub_session_launch` without `supervisor`                                                                      | replace                         |
+
+A field holding a REST object keeps that object's REST spelling, so an inline
+launch and a profile describe it identically; the resolver checks it against
+the REST type field by field. Diagnostics name fields and schema-derived
+reasons and never quote the contents of a REST object or a value that failed
+the schema, where an inline launch could carry a secret. They do name the
+identifiers a fix needs: an unknown capability, a repository outside a grant,
+a credential _reference_, a malformed duration.
+
+A layer's origin records its trust tier. The resolver does not yet refuse an
+untrusted-tier layer (a repository's own configuration) that sets an envelope
+field such as `sandbox-profile`, `sandbox`, `sudo` or `secret-shielding`:
+nothing launches from a profile until admission (WA5), and admission applies
+the security policy floor and the sandbox catalog's untrusted-widening rule to
+each resolved field with the tier of the layer that set it.
+
+### Merge and narrowing rules
+
+A profile resolves from its layers (lowest precedence first, after pins),
+then a binding's `execution-overrides`, then a launch's explicit overrides,
+then the launch's inline fields:
+
+- **Replace** fields take the highest-precedence value.
+- **Grants** are intersected across every contributor that sets them; a
+  contributor that leaves one unset does not constrain it, and one that sets
+  `[]` grants nothing. Every contributor is recorded as an origin.
+- **Narrow** fields keep the stricter value. Network modes are ordered `none`
+  < `allowlist`, `brokered` < `host`; `allowlist` and `brokered` are unordered
+  and meet at `none` (a warning), two allowlists intersect. Budgets of
+  different units are an error.
+- **Accumulated** executor requirements only grow.
+- An **inline** field fills a field the profile leaves unset. The same field
+  set inline and by the profile without an explicit override is an
+  `ambiguous-field` error naming both origins; with an explicit override the
+  override applies.
+
+A child (sub-session, graph node) is narrowed from its parent's contract and
+what the parent used (`narrow_child`): grants and the network allowance must
+be within the parent's; executor requirements are the parent's plus the
+child's; the child's budget is carved from the parent's remaining budget (the
+remainder when unset); its `max-runtime` cannot exceed the parent's remaining
+runtime; the envelope fields (`workspace`, `workspace-path`,
+`repository-source`, `sandbox-profile`, `sandbox`, `sudo`, `secret-shielding`,
+`sub-sessions`, `runtime`, `workspace-template`, `executor.fleet`) cannot
+change; permission flags can only be turned off. Each violation is a
+field-level diagnostic.
+
+### Capability vocabulary
+
+The vocabulary is product-owned and closed; it covers the operations the
+connectors and integration bridges expose today (forge clients for GitHub,
+GitLab and Linear; the forge write client; chat and email adapters;
+notification routing). An unknown name is an `unknown-capability` error.
+
+| Capability                                | Operations                                                                |
+| ----------------------------------------- | ------------------------------------------------------------------------- |
+| `issues.read`, `issues.comment`           | read issues and comments; comment (GitHub, GitLab notes, Linear)          |
+| `pulls.read`, `pulls.comment`             | read pull/merge requests and their status; comment and review             |
+| `pulls.create`, `pulls.merge`             | open and merge pull requests (forge write client)                         |
+| `branches.read`, `branches.write`         | read, create and delete branches (forge write client)                     |
+| `discussions.read`, `discussions.comment` | GitHub discussions                                                        |
+| `messages.read`, `messages.send`          | chat and email messages (Slack, Email, Matrix, Zulip, WhatsApp, Telegram) |
+| `attention.request`                       | request human attention through notification routing                      |
+
+The prefixes do not collide with the Extra capability names (`project.`,
+`network.`, `secret.`, …) or the project materializer's (`network.fetch`, …).
+
+### Inline-field normalization
+
+Every existing launch shape splits losslessly into an anonymous profile and
+caller-owned input (`crate::normalize`): rebuilding the request from the
+resolved contract and the input gives the original parameters.
+
+- **`CreateTaskRequest`** (REST, `ah task`, the SDK, the WebUI): every field
+  is classified (the normalizer matches every request field by name, without a `..` rest pattern). The
+  profile takes `budget`, `repo`, `runtime`, `workspace`, `workspace_path`,
+  `working_copy_mode`, `sandbox` (its `profile` becomes `sandbox-profile`),
+  `secretShielding`, `sudo`, `agents`, `delivery` (unset is the
+  `metadata-commits` default), `taskExecutor`, `manager.autoAnswer`, `extras`,
+  `sub_session_launch` (without `supervisor`), `fleet` (`requiredHosts`, which
+  `ah task --executor` sends, becomes `executor.required-hosts`), `requires`
+  and `fromSnapshot`. The caller keeps `prompt`, `org_id`, `project_id`,
+  `labels`, `origin`, `webhooks`, `output`, `statistics`, `llmProvider` (it
+  carries a secret; profiles carry references), `contextFiles`,
+  `taskContextFiles`, `withDesktop`, `allowDesktopSharing`, `parentSessionId`
+  and the envelope's `supervisor`. `sub_session_launch` is still refused from a
+  tenant of a multi-tenant deployment (`refused-for-tenant`).
+- **Scheduled tasks**: a `task` target's payload normalizes as a
+  `CreateTaskRequest`, and `timeout_secs` becomes `max-runtime`; a
+  delegated-agent inbound target keeps its payload and takes its settings from
+  the agent.
+- **Delegated agents**: `workspace_id`, `sandbox_profile_id`,
+  `workspace_template_id`, the tool scope and the two sandbox relaxation flags
+  normalize; the template, owner, monthly cost budget and session concurrency
+  stay with the agent.
+- The local launcher's delivery switches (`create_metadata_commits`,
+  `notifications`) map to `metadata-commits` and `notify-only`.
+
+### Published revisions and bindings
+
+Publication normalizes a launchable contract into a revision document
+`{ schema-version, fields, pins }`: the workspace is stored as its `ws_`
+identity (never its name), the sandbox profile is pinned to the catalog's
+normalized revision (`pins.sandbox-profile = { name, revision, kind }`),
+grant and requirement lists are sorted, `description` is dropped. The
+revision is `sha256:` of its RFC 8785 canonical JSON, so the same definition
+is the same revision.
+
+Revisions are stored per organization and team in
+`execution_profile_revisions`; a binding (`execution_profile_bindings`, one
+per consumer) pins one, and every pin is a row of
+`execution_profile_binding_revisions`. Revisions and binding revisions are
+immutable: a trigger refuses UPDATE and DELETE from any writer, and the hosted
+request role holds SELECT and INSERT only. Editing the profile's
+configuration creates a draft (it resolves to another revision); the
+published revision and the bindings pinned to it are unchanged until the
+draft is published and a binding is moved to it, which appends binding
+revision n+1 for the writer that read n (a stale writer is refused). A stored
+revision is verified against its content address when it is read.
+
+### Pure preview
+
+`POST /api/v1/execution-profiles/preview` and `ah execution-profile preview`
+resolve a profile (live configuration or a published revision), explicit
+overrides and an inline launch exactly as a launch resolves them, and return
+the resolved fields with their origins, the pinned sandbox profile, the
+workspace, the dependency closure (each repository with its reasons and
+whether the grant covers it; a dependency outside the grant is a
+`closure-outside-grant` error), the executor requirements, the credential
+references and capabilities, the revision the profile would publish as, and
+the diagnostics.
+
+The preview is pure. The closure comes from the workspace materializer's
+`plan`, run in the pure sandbox, over the resolution snapshot the preparer
+recorded when it last resolved the workspace source
+([Workspace Repositories](Workspace-Repositories.md#project-materializer-protocol)):
+by the commit the checkout's `HEAD` names now locally, by the enrolled commit
+on a server. It never calls `resolve` (which fetches); a source nobody
+resolved yet, and a checkout whose `HEAD` moved since it was last resolved (a
+stale snapshot, which is never planned from), yield a `closure-unavailable`
+warning instead of a closure. The server counts the
+effects a launch performs where they happen (`ah_rest_server::side_effects`:
+task creation, clones, process starts, credential release, subscriptions);
+the preview moves none of them.
 
 ## Planned Changes
 
@@ -65,9 +259,9 @@ run; how many runs may overlap depends on what starts them. Trigger bindings kee
 `session_max_concurrent`, and persistent agents have exactly one session by
 definition ([Persistent Agents](Persistent-Agents.md#lifecycle)).
 
-The capability vocabulary (`issues.read`, …) does not exist yet. WA4 defines it,
-scoped to the operations that connectors and integration bridges already expose,
-and rejects unknown capability names.
+✓ The capability vocabulary (`issues.read`, …) is defined above ("Capability
+vocabulary"), scoped to the operations that connectors and integration bridges
+already expose; unknown capability names are rejected.
 
 Names select effective configuration; publication stores an immutable normalized
 profile revision and resolved sandbox/workspace/workflow asset references.
@@ -186,16 +380,16 @@ owns hosted connections, delegation, managed ingress, and its editor integration
 
 ## Key Integration Tests
 
-Planned; no coverage is claimed. The campaign file lists each test with its
-assurance fields.
+Items marked ✓ are covered by passing tests (WA4); the rest are planned. The
+campaign file lists each test with its assurance fields.
 
-- Property tests over the resolver: security grants (repositories, capabilities,
+- ✓ Property tests over the resolver: security grants (repositories, capabilities,
   credential references) are intersected and never accumulated by merging layers;
   collection fields follow their declared replace/narrow rule.
-- Inline-field normalization: every existing `CreateTaskRequest`, scheduled-task
+- ✓ Inline-field normalization: every existing `CreateTaskRequest`, scheduled-task
   payload and delegated-agent template in the test corpus normalizes to an
   anonymous profile whose resolved contract launches identically.
-- Preview purity: preview against a server with counters on cloning, script
+- ✓ Preview purity: preview against a server with counters on cloning, script
   execution, token release, subscriptions and task creation leaves every counter
   at zero (and a control call that does launch moves them).
 - One admission-parity test per caller, comparing its resolved contract with the
@@ -206,8 +400,9 @@ assurance fields.
 
 ## Open Questions
 
-- Is the capability vocabulary owned by the product, or contributed per connector
-  by Extensions with the product owning only the namespace rules?
+- The capability vocabulary is product-owned and closed today (WA4). Should
+  Extensions contribute names per connector, with the product owning only the
+  namespace rules?
 - Should a binding-level budget reset per period (like delegated agents' monthly
   budget) or be a lifetime ceiling with explicit top-ups?
 

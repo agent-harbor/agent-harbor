@@ -1133,7 +1133,7 @@ impl TaskCreateArgs {
         })
     }
 
-    fn build_loop_driver_task_request(
+    pub(crate) fn build_loop_driver_task_request(
         &self,
         prompt: &str,
         prepared_workspace: &PreparedWorkspace,

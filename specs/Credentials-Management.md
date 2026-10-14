@@ -566,6 +566,61 @@ path has no counterpart.
 > Until it is settled, agents will keep inventing identities, and any commit authored by an agent
 > in an AH-managed home should be treated as having unreliable authorship.
 
+### Developer Caches In An AH-Managed Home
+
+The same `HOME` switch also relocates every cache a tool derives from `HOME`. Build caches are
+not what the managed home exists to isolate, and moving them breaks the developer illusion
+([Local-Sandboxing-on-Linux.md §1](Sandboxing/Local-Sandboxing-on-Linux.md): "host build caches are
+immediately usable under the same paths"). The repository dev shell keys `CARGO_TARGET_DIR` on
+`${XDG_CACHE_HOME:-$HOME/.cache}`. Measured on 2026-10-13, an agent launched with
+`HOME=$AH_HOME/agents/claude` and no `XDG_CACHE_HOME`:
+
+- built cold, although the developer's build at the same preserved path was warm;
+- wrote its build into the managed home. That is live host state, carried across a branch view
+  rather than cloned, so the writes left the branch;
+- shared one target directory with every concurrent branch of the same agent family;
+- left output that nothing reclaimed: 301 GB under `agents/claude/.cache` and 63 GB under
+  `agents/codex/.cache` on the reporting host.
+
+**Rule.** An agent launched into an AH-managed home sees the **launcher's** cache locations. Only
+the tool-cache locations that an environment variable names in the sandbox's default tool-cache
+table ([Local-Sandboxing-on-Linux.md §5.4.1](Sandboxing/Local-Sandboxing-on-Linux.md), "Default
+tool‑cache overlays") are covered:
+
+- `XDG_CACHE_HOME` is always set. Its value is the launcher's `XDG_CACHE_HOME`, or the launcher's
+  `$HOME/.cache` when that is unset. The XDG Base Directory specification defines an unset
+  `XDG_CACHE_HOME` as `$HOME/.cache`, so to every conforming consumer the explicit value is the
+  same as the developer's default. No agent adapter points it into the managed home. OpenCode
+  and Goose isolate `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_STATE_HOME`, which hold their
+  credentials, sessions and settings, and their caches follow the developer's.
+- `CARGO_HOME`, `RUSTUP_HOME` and `GOPATH` are passed on when the launcher sets them. AH never
+  invents them when the launcher leaves them unset, because an environment may treat "unset"
+  differently from the tool's default path. The repository dev shell moves an unset `CARGO_HOME`
+  under `XDG_CACHE_HOME`, and a different `CARGO_HOME` changes the fingerprint of every registry
+  dependency, which forces a full rebuild.
+- Path-keyed variables such as `CARGO_TARGET_DIR` are not passed on. The launcher derived them from
+  its own working directory, which need not be the agent's. The agent's environment derives them
+  again from the cache locations above.
+
+The values are paths, not mounts. Inside a path-preserving branch view
+([FS-Snapshots-Overview.md](FS-Snapshots/FS-Snapshots-Overview.md)), the developer's cache path is
+the branch's copy, so the agent reuses the warm build and its build writes land in the clone. An
+unsandboxed launch, or a launch outside a branch, writes to the developer's caches exactly as the
+developer's own build would. The rule applies to every launch with an AH-managed home, sandboxed
+or not, through every agent adapter. The launcher exports these values into its own environment
+before it prepares the agent, so every execution path inherits them. They are the launcher's own
+effective locations, so the launcher's behaviour does not change. The Linux sandbox's bounded
+agent environment allows the tool-cache variables. `--home-isolation host` launches inherit the
+developer's environment unchanged.
+
+What remains under the managed home: tool caches whose location no environment variable names
+(`~/.npm`, `~/.gradle`, …), and `~/.cargo`/`~/.rustup` when the launcher leaves their variables
+unset. `ah gc agent-home-caches` ([CLI/gc.md](CLI/gc.md)) reports these directories, and the
+`.cache` that earlier launches filled. It deletes nothing; reclaiming them is the user's decision.
+
+Implementation: [`crates/ah-cli/src/agent/managed_home_env.rs`](../crates/ah-cli/src/agent/managed_home_env.rs);
+tests in [`crates/ah-cli/tests/agent_launch_developer_caches.rs`](../crates/ah-cli/tests/agent_launch_developer_caches.rs).
+
 ## Multi-Account Selection Policy
 
 ### Problem Statement (stand-alone)

@@ -750,7 +750,11 @@ set <method>`), independent of how secrets are stored:
 
 "Native vs. system service" is exactly this backend choice: `password`/`tpm` are
 AH-native handling of the unlock secret, while `os-keychain` delegates custody to
-the platform's secret service. `ah credentials unlock [--remember <duration>]`
+the platform's secret service. Once `os-keychain` is enrolled, every command that
+opens the vault unlocks it from the keystore without prompting, unless a passphrase
+is supplied explicitly or the preferred method is `password` (see
+[CLI/credentials.md](CLI/credentials.md#ah-credentials-unlock--lock)).
+`ah credentials unlock [--remember <duration>]`
 caches the unlocked key in memory (and optionally the session keystore) for a
 bounded period; `ah credentials lock` and `ah logout` drop it.
 

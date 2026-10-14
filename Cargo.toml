@@ -112,6 +112,9 @@ members = [
   "crates/ah-enroll-config",
   # Tier-3 macOS EndpointSecurity AUTH_EXEC observer (SBI macOS SIP-off M3)
   "crates/ah-es-observer",
+  # Shared execution profiles: resolution, normalization, narrowing, revisions
+  # and pure preview (Execution-Profiles.md)
+  "crates/ah-execution-profiles",
   # Executor-resident pull-RPC protocol (M15 — Executor-Enrollment)
   "crates/ah-executor-control-proto",
   "crates/ah-executor-features",
@@ -125,6 +128,9 @@ members = [
   "crates/ah-fs-snapshots",
   "crates/ah-fs-snapshots-daemon",
   "crates/ah-fs-snapshots-traits",
+  # Plain Git project materializer: the reference adapter of the project
+  # materializer protocol
+  "crates/ah-git-materializer",
   # Hang diagnosis for anti-halting system
   "crates/ah-hang-diag",
   # Test fixtures for hang diagnosis calibration
@@ -212,6 +218,8 @@ members = [
   "crates/ah-proc-contain",
   # Process inspection for anti-halting system
   "crates/ah-proc-inspect",
+  # Project materializer protocol: client, preparer checks, conformance suite
+  "crates/ah-project-materializer",
   # Recording and replay
   "crates/ah-recorder",
   "crates/ah-remote-build",
@@ -377,7 +385,7 @@ exclude = ["PoC", "tests/agentharborfs-daemon-backstore-integration", "vendor"]
 resolver = "2"
 
 [workspace.package]
-version = "0.6.8"
+version = "0.6.9"
 # TODO: upgrade to "2024"
 edition = "2021"
 license = "AGPL-3.0-only"
@@ -458,6 +466,7 @@ ah-domain-types = { path = "./crates/ah-domain-types" }
 ah-egress-broker = { path = "./crates/ah-egress-broker" }
 ah-enroll-config = { path = "./crates/ah-enroll-config" }
 ah-es-observer = { path = "./crates/ah-es-observer" }
+ah-execution-profiles = { path = "./crates/ah-execution-profiles" }
 ah-executor-control-proto = { path = "./crates/ah-executor-control-proto" }
 ah-executor-features = { path = "./crates/ah-executor-features" }
 ah-extensions = { path = "./crates/ah-extensions" }
@@ -469,6 +478,7 @@ ah-followerd = { path = "./crates/ah-followerd" }
 ah-fs-snapshots = { path = "./crates/ah-fs-snapshots", default-features = false }
 ah-fs-snapshots-daemon = { path = "./crates/ah-fs-snapshots-daemon" }
 ah-fs-snapshots-traits = { path = "./crates/ah-fs-snapshots-traits" }
+ah-git-materializer = { path = "./crates/ah-git-materializer" }
 ah-hang-diag = { path = "./crates/ah-hang-diag" }
 ah-hang-diag-fixtures = { path = "./crates/ah-hang-diag-fixtures" }
 ah-harness-local = { path = "./tests/fleet-connectivity-harness-local" }
@@ -500,6 +510,7 @@ ah-plugin-host = { path = "./crates/ah-plugin-host" }
 ah-plugin-protocol = { path = "./crates/ah-plugin-protocol" }
 ah-proc-contain = { path = "./crates/ah-proc-contain" }
 ah-proc-inspect = { path = "./crates/ah-proc-inspect" }
+ah-project-materializer = { path = "./crates/ah-project-materializer" }
 ah-recorder = { path = "./crates/ah-recorder" }
 ah-remote-build = { path = "./crates/ah-remote-build" }
 ah-remote-exec = { path = "./crates/ah-remote-exec" }

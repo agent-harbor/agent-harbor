@@ -1,0 +1,46 @@
+#+TITLE: Recorded lifecycle signals can race the capture thread reaping the PTY leader
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: code inspection during command supervisor review f51f6f4c, based on 9092abfb8
+  :area: crates/ah-recorder/src/pty.rs; crates/ah-recorder/src/pty_utils.rs; crates/ah-tui/src/record.rs
+  :END:
+
+* Observed
+
+  =PtyRecorder::start_capture= owns the child in a capture thread and calls
+  =try_wait_after_process_refresh=, which can reap it before emitting its exit
+  event. The recorder event loop independently retains =agent_pid= and calls
+  =signal_recorded_child_process= for graceful termination. Its numeric PID
+  validation and signal delivery are not serialized with that reaping.
+
+  The new leader-only supervisor control signal has the same ownership
+  requirement: =signal_pty_supervisor= documents that its caller must own an
+  unreaped child and serialize signaling with reaping. The current event loop
+  does not provide that serialization. Moving from a process-group signal to
+  a leader-only signal fixes control-signal fanout, but not this existing race.
+
+  This is a code-inspection finding, not an observed signal to an unrelated
+  process. PID reuse in the interval is required for incorrect delivery.
+
+* Expected
+
+  =specs/Agent-Session-Supervision.md= section 11 requires:
+
+  #+begin_quote
+  PID reuse cannot target an unrelated process because start time, boot
+  identity, executable, and containment are validated.
+  #+end_quote
+
+  Capture the leader's identity or kernel handle while spawning still pins
+  it, and route lifecycle signals through that ownership object. Serialize
+  numeric delivery with reaping on platforms without a stable signal handle.
+
+* Verification needed
+
+  Add a deterministic capture-thread/event-loop interleaving test: pause
+  between target validation and signal delivery, reap the leader, and prove
+  that the stale target cannot deliver to a replacement identity. Cover both
+  graceful group termination and forced supervisor control.

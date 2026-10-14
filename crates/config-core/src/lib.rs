@@ -60,6 +60,54 @@ pub struct Resolved {
     /// when any of them is present — under a grant the floor cannot certify a
     /// configuration it never saw.
     pub layer_errors: Vec<LayerLoadError>,
+    /// Every layer that contributed, lowest precedence first, **after**
+    /// foundation-upward pin masking: what each layer actually supplied.
+    ///
+    /// The merged [`Resolved::json`] cannot answer "which layer defined this
+    /// table" or "which file set this key", and a consumer that merges a keyed
+    /// table field by field with per-field provenance — the sandbox profile
+    /// catalog — needs both. See [`Resolved::sandbox_effective_config`].
+    pub layers: Vec<ResolvedLayer>,
+}
+
+/// One layer of a [`Resolved`] configuration, as it was merged.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedLayer {
+    /// Its precedence position.
+    pub scope: Scope,
+    /// The trust tier of the layer as loaded (see [`provenance::Provenance::layer_tiers`]).
+    pub tier: ConfigScopeTier,
+    /// The owning database fragment, for an injected database layer.
+    pub fragment: Option<String>,
+    /// The file it was read from, for a file layer.
+    pub origin: Option<std::path::PathBuf>,
+    /// The layer's document after keys pinned by a lower layer were masked out.
+    pub json: J,
+}
+
+impl Resolved {
+    /// The layers as the sandbox profile catalog consumes them
+    /// (`ah_config_types::sandbox_profiles`): each tagged with its scope, the
+    /// tier it was loaded at, and its file or database fragment.
+    pub fn sandbox_effective_config(&self) -> ah_config_types::sandbox_profiles::EffectiveConfig {
+        ah_config_types::sandbox_profiles::EffectiveConfig::new(
+            self.layers
+                .iter()
+                .map(|layer| ah_config_types::sandbox_profiles::ConfigLayerView {
+                    scope: ah_config_types::policy_floor::ScopeRef::new(
+                        layer.scope.policy_tag(),
+                        layer.tier,
+                    ),
+                    origin: match (&layer.origin, &layer.fragment) {
+                        (Some(path), _) => Some(path.display().to_string()),
+                        (None, Some(fragment)) => Some(format!("database fragment {fragment}")),
+                        (None, None) => None,
+                    },
+                    document: layer.json.clone(),
+                })
+                .collect(),
+        )
+    }
 }
 
 /// A configuration layer that was present and could not be used.
@@ -684,43 +732,62 @@ pub fn load_all_with_workspace_file(
     //
     // Each layer also carries its trust tier. Every layer but the workspace file
     // takes its scope's; the workspace file takes the one its revision earned.
-    let mut layers: Vec<(&J, Scope, Option<&str>, ConfigScopeTier)> = Vec::new();
+    //
+    // And each carries where it came from — the file it was read from, when it
+    // was — so a diagnostic about one of its keys can name the file
+    // ([`ResolvedLayer::origin`]).
+    type LayerEntry<'a> = (
+        &'a J,
+        Scope,
+        Option<&'a str>,
+        ConfigScopeTier,
+        Option<std::path::PathBuf>,
+    );
+    let mut layers: Vec<LayerEntry<'_>> = Vec::new();
     fn push<'a>(
         json: &'a J,
         scope: Scope,
         fragment: Option<&'a str>,
-    ) -> (&'a J, Scope, Option<&'a str>, ConfigScopeTier) {
-        (json, scope, fragment, scope.trust_tier())
+        origin: Option<&std::path::Path>,
+    ) -> LayerEntry<'a> {
+        (
+            json,
+            scope,
+            fragment,
+            scope.trust_tier(),
+            origin.map(std::path::Path::to_path_buf),
+        )
     }
     if let Some(l) = system_layer.as_ref() {
-        layers.push(push(&l.json, System, None));
+        layers.push(push(&l.json, System, None, Some(&paths.system)));
     }
     if let Some(l) = workspace_layer.as_ref() {
-        layers.push((&l.json, WorkspaceFile, None, workspace_tier));
+        let origin = workspace_file.map(|w| std::path::PathBuf::from(&w.origin));
+        layers.push((&l.json, WorkspaceFile, None, workspace_tier, origin));
     }
     if let Some(l) = user_layer.as_ref() {
-        layers.push(push(&l.json, User, None));
+        layers.push(push(&l.json, User, None, Some(&paths.user)));
     }
     if let Some(l) = repo_layer.as_ref() {
-        layers.push(push(&l.json, Repo, None));
+        layers.push(push(&l.json, Repo, None, paths.repo.as_deref()));
     }
     if let Some(l) = repo_user_layer.as_ref() {
-        layers.push(push(&l.json, RepoUser, None));
+        layers.push(push(&l.json, RepoUser, None, paths.repo_user.as_deref()));
     }
-    layers.push(push(&env_layer, Env, None));
+    layers.push(push(&env_layer, Env, None, None));
     if let Some(l) = cli_config_layer.as_ref() {
-        layers.push(push(&l.json, CliConfig, None));
+        layers.push(push(&l.json, CliConfig, None, paths.cli_config.as_deref()));
     }
     if let Some(l) = cli_layer {
-        layers.push(push(l, Flags, None));
+        layers.push(push(l, Flags, None, None));
     }
     for inj in injected {
-        layers.push(push(&inj.json, inj.scope, inj.fragment.as_deref()));
+        layers.push(push(&inj.json, inj.scope, inj.fragment.as_deref(), None));
     }
 
     // Stable sort by scope: `Ord` == precedence, so this yields foundation-first
     // order while preserving insertion order among same-scope layers.
-    layers.sort_by_key(|(_, scope, _, _)| *scope);
+    layers.sort_by_key(|(_, scope, _, _, _)| *scope);
 
     // Conflict detection (Configuration.md §"Conflict warnings"): capture the
     // leaf values of the in-tree repo scope and, per database-repo fragment, the
@@ -753,7 +820,8 @@ pub fn load_all_with_workspace_file(
     // masked out of every layer processed after the pin was recorded.
     let mut pinned: std::collections::BTreeMap<String, Scope> = Default::default();
 
-    for (layer, scope, fragment, tier) in layers {
+    let mut resolved_layers: Vec<ResolvedLayer> = Vec::with_capacity(layers.len());
+    for (layer, scope, fragment, tier, origin) in layers {
         // Two layers at one scope (an injected layer beside a loaded one) record
         // the weaker tier: the scope's history no longer says which of them a value
         // came from, and guessing the stronger one would trust the other.
@@ -781,6 +849,13 @@ pub fn load_all_with_workspace_file(
         // 2. Merge and record provenance for what survived.
         merge::merge_two_json(&mut json, masked_layer.clone());
         record_layer_provenance(&masked_layer, scope, fragment, &mut prov, "");
+        resolved_layers.push(ResolvedLayer {
+            scope,
+            tier,
+            fragment: fragment.map(str::to_string),
+            origin,
+            json: masked_layer.clone(),
+        });
 
         // 3. Register this layer's own pins. The lowest pinner wins, so only
         //    insert keys not already pinned by a foundation layer.
@@ -837,6 +912,7 @@ pub fn load_all_with_workspace_file(
         provenance: prov,
         conflicts,
         layer_errors,
+        layers: resolved_layers,
     })
 }
 
@@ -1585,6 +1661,113 @@ multiplexer = "zellij"
             resolved.json.get("general").is_none(),
             "general section should have been flattened away"
         );
+    }
+
+    /// Save/restore an environment variable around a block so a test that must
+    /// set a process-global like `XDG_CONFIG_HOME` leaves it as it found it.
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &std::path::Path) -> Self {
+            let previous = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let previous = std::env::var(key).ok();
+            std::env::remove_var(key);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    /// Self-Hosted-Fleet **M8**: a system file with `user-config-location =
+    /// "xdg"` makes the loader READ, and writers WRITE,
+    /// `$XDG_CONFIG_HOME/agent-harbor/config.toml`.
+    ///
+    /// Exercises the whole chain end to end: path resolution reads the key out
+    /// of the system file, the compare-and-swap writer lands the user value at
+    /// the resolved XDG path, and `load_all` then reads it back from there with
+    /// `User` provenance.
+    #[test]
+    fn test_user_config_location_xdg_from_system_layer() {
+        let temp_dir = TempDir::new().unwrap();
+
+        // The two overrides that outrank the system key must be absent, or the
+        // system `user-config-location` would never be consulted.
+        let _ah_home = EnvVarGuard::remove("AH_HOME");
+        let _env_loc = EnvVarGuard::remove("AH_USER_CONFIG_LOCATION");
+
+        // A system file that declares the user layer lives at the XDG location.
+        let system_path = temp_dir.path().join("etc").join("config.toml");
+        std::fs::create_dir_all(system_path.parent().unwrap()).unwrap();
+        std::fs::write(&system_path, "user-config-location = \"xdg\"\n").unwrap();
+
+        // Point XDG_CONFIG_HOME at a fresh directory so the resolved user file
+        // is deterministic and isolated from the developer's real config.
+        let xdg_home = temp_dir.path().join("xdg");
+        let _xdg = EnvVarGuard::set("XDG_CONFIG_HOME", &xdg_home);
+
+        // Resolution reads the key from the system file and lands on
+        // $XDG_CONFIG_HOME/agent-harbor/config.toml.
+        let (resolved, reason) = paths::resolve_user_config_path_with_reason(&system_path);
+        let expected = xdg_home.join("agent-harbor").join("config.toml");
+        assert_eq!(
+            resolved, expected,
+            "user layer must resolve to the XDG path"
+        );
+        assert_eq!(
+            reason,
+            paths::UserConfigLocationReason::SystemKey("xdg".to_string())
+        );
+
+        // A user-scope writer targets the resolved file through the CAS commit
+        // path (M9), creating the agent-harbor directory under XDG as it goes.
+        writer::write_config_key_cas(
+            &resolved,
+            "ui",
+            toml::Value::String("tui".into()),
+            &writer::CasOptions::default(),
+        )
+        .expect("cas write to the resolved XDG user path");
+        assert!(
+            expected.exists(),
+            "the writer must create the XDG user file"
+        );
+
+        // The loader reads the user layer from the resolved XDG path.
+        let loaded_paths = paths::Paths {
+            system: system_path.clone(),
+            user: resolved.clone(),
+            repo: None,
+            repo_user: None,
+            cli_config: None,
+        };
+        let resolved_cfg = load_all(&loaded_paths, None).unwrap();
+        assert_eq!(resolved_cfg.json["ui"], "tui");
+        assert_eq!(
+            resolved_cfg.provenance.winner.get("ui"),
+            Some(&Scope::User),
+            "the value must be read from the XDG user layer"
+        );
+
+        // And `discover_paths` itself (the production entry point) resolves the
+        // user path through the same key when pointed at this system file via
+        // the real platform system path is not available in a test, so assert
+        // on the resolver, which `discover_paths` delegates to.
+        assert_eq!(paths::resolve_user_config_path(&system_path), expected);
     }
 
     /// Verifies the complete configuration loading pipeline: merging multiple layers

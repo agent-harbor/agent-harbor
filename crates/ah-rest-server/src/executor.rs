@@ -1406,11 +1406,15 @@ fn append_rest_provider_cli_args(
 /// * `agent_software` - The agent software type being configured
 /// * `llm_provider` - The LLM provider configuration from the session
 /// * `env_vars` - The environment variables vector to append to
+///
+/// Returns whether a credential value (configured, or the operator's own for a
+/// placeholder) was placed in `env_vars`: a release of a credential to the
+/// session, which the side-effect counters count.
 fn configure_llm_provider_env_vars(
     agent_software: &AgentSoftware,
     llm_provider: &LlmProviderConfig,
     env_vars: &mut Vec<(String, String)>,
-) -> Result<()> {
+) -> Result<bool> {
     // Copilot BYOK has no meaningful model default: without an explicit model
     // it refuses to launch. Validate at the production TaskExecutor boundary,
     // before any environment mutation, so an inherited COPILOT_MODEL cannot
@@ -1550,11 +1554,14 @@ fn configure_llm_provider_env_vars(
     // deliberately displaces operator environment aliases, while a placeholder
     // has already resolved to the operator's value (or to itself only when no
     // operator credential exists). No value is logged.
+    // The placeholder resolving to itself is no credential at all.
+    let placeholder = llm_provider.api_key_is_placeholder.then_some(llm_provider.api_key.as_str());
+    let released = credential_env.iter().any(|(_, value)| Some(value.as_str()) != placeholder);
     env_vars.extend(credential_env);
-    Ok(())
+    Ok(released)
 }
 
-fn opencode_model_parts(model: Option<&str>) -> (&str, &str) {
+fn opencode_model_parts(model: Option<&str>) -> (String, String) {
     let model = model.and_then(|model| {
         let trimmed = model.trim();
         (!trimmed.is_empty()).then_some(trimmed)
@@ -1562,10 +1569,18 @@ fn opencode_model_parts(model: Option<&str>) -> (&str, &str) {
 
     match model.and_then(|model| model.split_once('/')) {
         Some((provider, model_id)) if !provider.is_empty() && !model_id.is_empty() => {
-            (provider, model_id)
+            (provider.to_string(), model_id.to_string())
         }
-        Some(_) => (OPENCODE_REST_PROVIDER_ID, "gpt-4"),
-        None => (OPENCODE_REST_PROVIDER_ID, model.unwrap_or("gpt-4")),
+        Some(_) => (
+            OPENCODE_REST_PROVIDER_ID.to_string(),
+            ah_domain_types::model_defaults::provider_model("openai"),
+        ),
+        None => (
+            OPENCODE_REST_PROVIDER_ID.to_string(),
+            model
+                .map(str::to_string)
+                .unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("openai")),
+        ),
     }
 }
 
@@ -1634,7 +1649,7 @@ fn opencode_llm_provider_env_vars(
                     "apiKey": api_key,
                 },
                 "models": {
-                    model_id: {
+                    model_id.clone(): {
                         "id": model_id,
                         "tool_call": true,
                         "limit": {
@@ -1719,6 +1734,10 @@ struct CompletionSweepTestProbe {
 /// Task executor for managing the lifecycle of agent tasks
 pub struct TaskExecutor {
     db: Arc<Database>,
+    /// The instance's side-effect counters ([`crate::side_effects`]): clones
+    /// (workspace provisioning), process starts and credential release are
+    /// counted where they happen.
+    side_effects: Arc<crate::side_effects::SideEffectCounters>,
     session_store: Arc<DatabaseSessionStore>,
     running_tasks: Arc<RwLock<HashMap<String, AgentProcessHandle>>>,
     resuming_tasks: Arc<std::sync::Mutex<HashSet<String>>>,
@@ -1935,6 +1954,7 @@ impl TaskExecutor {
             launch_layer4_build_service: None,
             provider_native_image_launcher: None,
             source_only_delta_applier: None,
+            side_effects: Arc::default(),
             remote_rest_task_dispatcher: Some(Arc::new(
                 RestClientRemoteRestTaskDispatcher::default(),
             )),
@@ -2047,6 +2067,15 @@ impl TaskExecutor {
         self
     }
 
+    /// Count this executor's side effects into the server instance's counters.
+    pub fn with_side_effects(
+        mut self,
+        side_effects: Arc<crate::side_effects::SideEffectCounters>,
+    ) -> Self {
+        self.side_effects = side_effects;
+        self
+    }
+
     /// Configure source-only delta application for cross-environment dirty starts.
     pub fn with_source_only_delta_applier(
         mut self,
@@ -2092,6 +2121,7 @@ impl TaskExecutor {
     fn clone_for_background_task(&self) -> Arc<Self> {
         Arc::new(Self {
             db: Arc::clone(&self.db),
+            side_effects: Arc::clone(&self.side_effects),
             session_store: Arc::clone(&self.session_store),
             running_tasks: Arc::clone(&self.running_tasks),
             resuming_tasks: Arc::clone(&self.resuming_tasks),
@@ -3958,11 +3988,15 @@ impl TaskExecutor {
         let skip_llm_api_base_url_override = request_capture_active
             && internal_session.session.agent.agent.software == AgentSoftware::CursorCli;
         if let Some(ref llm_provider) = internal_session.session.llm_provider {
-            configure_llm_provider_env_vars(
+            let released = configure_llm_provider_env_vars(
                 &internal_session.session.agent.agent.software,
                 llm_provider,
                 &mut env_vars,
             )?;
+            // A credential is now in the agent's environment.
+            if released {
+                self.side_effects.record(crate::side_effects::SideEffect::TokenRelease);
+            }
             if skip_llm_api_base_url_override {
                 info!(
                     session_id = %session_id,
@@ -4207,6 +4241,7 @@ impl TaskExecutor {
         // agent's credentials and no others (`envelope_launch`).
         let env_remove = envelope.env_remove;
 
+        self.side_effects.record(crate::side_effects::SideEffect::ScriptExecution);
         let handle = self
             .agent_executor
             .spawn_agent_process_with_env_scrubbed(
@@ -5511,6 +5546,8 @@ impl TaskExecutor {
         }
 
         debug!("Executing workspace prepare: {:?}", cmd);
+        // `ah branch create` clones the source into the isolated workspace.
+        self.side_effects.record(crate::side_effects::SideEffect::Clone);
 
         // Execute and capture output
         let output = cmd
@@ -10688,8 +10725,13 @@ mod tests {
         let provider = test_llm_provider(Some("test-model"));
         let mut env_vars = Vec::new();
 
-        configure_llm_provider_env_vars(&AgentSoftware::Codex, &provider, &mut env_vars)
-            .expect("configure Codex provider environment");
+        let released =
+            configure_llm_provider_env_vars(&AgentSoftware::Codex, &provider, &mut env_vars)
+                .expect("configure Codex provider environment");
+        assert!(
+            released,
+            "a configured key is a credential released to the session"
+        );
 
         let env: HashMap<_, _> = env_vars.into_iter().collect();
         assert_eq!(

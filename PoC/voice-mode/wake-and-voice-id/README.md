@@ -1,5 +1,9 @@
 # Wake name and voice ID
 
+Results on choosing a Manager name (which names work as wake words, the
+developer's own voice, "Harbor" and "PA") are in
+[name-selection.md](name-selection.md); `./rank-names.sh Name1,Name2,…` ranks
+new candidates the same way.
 This harness measures the two "is it for me?" stages of always-on voice mode
 (specs/Slint-Tier1-Launcher-PRD.md, "Always-On Leader Keyword"). You address
 the agent by a configurable name with nothing in front of it ("Harbor, run the

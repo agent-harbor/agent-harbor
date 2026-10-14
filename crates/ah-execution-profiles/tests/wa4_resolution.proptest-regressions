@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 7c79023e7950e5905e4cca2f9cfd90fbf8e7ba589d8d59420ef2e8a38df06399 # shrinks to layers = [Grants { repositories: None, capabilities: Some([]), credential_refs: None }, Grants { repositories: None, capabilities: Some(["pulls.merge"]), credential_refs: None }], overrides = None

@@ -1,0 +1,69 @@
+#+TITLE: A full test-suite run leaves a detached worktree of the agent-harbor checkout in the user's `~/.cache/ah/git-worktrees`
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-14
+  :observed_in: agent-harbor @ c7eba8a59 (agents; WA4 review)
+  :area: a test that prepares a Git workspace from a directory inside the checkout; `crates/ah-fs-snapshots/src/git.rs` (`GitProvider::prepare_writable_workspace`, `cleanup`)
+  :END:
+
+* Observed
+
+  After each of three `just test-rust` runs on 2026-10-13 (04:25, 13:17 and
+  21:22 local time) `git worktree list` in this checkout showed one more
+  detached worktree, registered against the agent-harbor repository itself and
+  checked out in full under the developer's real cache:
+
+  #+begin_example
+  ~/.cache/ah/git-worktrees/ah_362723_1791854751508249964_0_main   323258068 (detached HEAD)
+  ~/.cache/ah/git-worktrees/ah_492245_1791886664060079158_0_main   99da00557 (detached HEAD)
+  ~/.cache/ah/git-worktrees/ah_2388714_1791915727121843926_0_main  c7eba8a59 (detached HEAD)
+  #+end_example
+
+  The name is `ah_fs_snapshots_traits::generate_unique_id()` plus `_main`, the
+  shape `GitProvider::prepare_writable_workspace` gives a worktree
+  (`git worktree add --detach … HEAD` with `current_dir` the repository,
+  `crates/ah-fs-snapshots/src/git.rs` around line 1752); the worktree's only
+  reflog entry is its creation, and `ORIG_HEAD` is the `reset --hard` that
+  `git worktree add` performs itself. So some process in the suite prepared a
+  writable Git workspace from a directory whose enclosing repository is this
+  checkout, with `XDG_CACHE_HOME` / `AH_CACHE_HOME` not isolated, and never
+  called `GitProvider::cleanup` for its token. `GitProvider` has no `Drop`
+  safety net, so a caller that exits or is killed early leaks the worktree.
+
+  Each worktree appeared 30–95 ms after `acp_round_trip_json_normalized`
+  (`crates/ah-cli/tests/acp_round_trip_e2e.rs`) created its
+  `test-runs/acp_round_trip_json_normalized_<ms>` directory, and about 0.55 s
+  before `acp_round_trip_recording` created its own. Neither test is the
+  creator: reading the code, neither `ah tui acp-client`, `ah agent record
+  --headless` nor `mock-agent` reaches a snapshot provider, and
+  `acp_round_trip_json_normalized` run alone (2026-10-14) leaves no worktree.
+  The creator is another test scheduled at the same point of the suite; the
+  test that prepares the workspace was not identified.
+
+  The cache also held about fifty orphaned `ah_*_main` directories whose
+  `.git` points into removed temporary repositories (fixture repositories
+  with `README.md`, `greeting.txt`, `blob.bin`, `ct-agent-session`, …), so
+  the same missing cleanup leaks from several tests into the developer's
+  cache. Six of them came from the WA4 end-to-end test's launches, fixed with
+  this record (the test now points `AH_CACHE_HOME` and `XDG_CACHE_HOME` into
+  its own temporary directory).
+
+* Expected
+
+  Not specified. Proposed: tests isolate the cache root
+  (`AH_CACHE_HOME`/`XDG_CACHE_HOME`) as they already isolate `HOME`,
+  `XDG_*` and `AH_HOME` (the rules agents follow for this repository), and a
+  test that prepares a workspace cleans it up on every exit path. A test run
+  must not register worktrees against, or write into the cache of, the
+  developer's own checkout.
+
+* Next step
+
+  Find the creator: record the caller (test binary and test name from the
+  environment nextest sets) in a debug line where `prepare_writable_workspace`
+  adds the worktree, run `just test-rust`, and look up the PID of the leaked
+  worktree's name. Then isolate its cache root. The three worktrees above were
+  removed with `git worktree remove --force` on 2026-10-14 after confirming no
+  process had them open.

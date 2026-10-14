@@ -1,0 +1,32 @@
+#+TITLE: native_question_answer_followups test fails strict Clippy with eprintln!
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: strict Clippy run during command supervisor hardening, on top of 9092abfb8 (file last changed in 510ae02bb)
+  :area: crates/ah-tui/tests/native_question_answer_followups.rs
+  :END:
+
+* Observed
+
+  #+begin_example
+  cargo clippy --keep-going --locked -p ah-tui --all-targets --all-features --no-deps -- -D warnings
+  error: use of a disallowed method `std::io::_eprint`
+    --> crates/ah-tui/tests/native_question_answer_followups.rs:78:13
+  error: could not compile `ah-tui` (test "native_question_answer_followups") due to 1 previous error
+  #+end_example
+
+  =TestLog::drop= prints the log path with =eprintln!= while panicking.
+  =clippy.toml= disallows =std::io::_eprint= in every target, tests included,
+  so the workspace Clippy hook (=--workspace --tests --all-targets -D warnings=)
+  fails on this file. Without =--keep-going= it also stops Clippy before it
+  reaches later =ah-tui= and =ah-cli= targets, hiding their findings.
+
+* Expected
+
+  =specs/Logging-Guidelines.md= permits =eprintln!= in tests, but the
+  configured lint does not. Either write the hint through =std::io::Write= on
+  =stderr= as other test log helpers do, or add a scoped
+  =#[allow(clippy::disallowed_methods)]= with a reason, so strict Clippy over
+  the workspace passes.

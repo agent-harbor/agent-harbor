@@ -107,8 +107,8 @@ pub use runtime_grant_projection::{
 pub use schema::{
     ActiveProxyPlugin, Credential, CredentialKind, Extension, ExtensionError, ExtensionManifest,
     ExtensionOption, Extra, ExtraError, ExtraManifest, ExtraOption, InjectTarget, McpServer,
-    OptionType, OptionValue, Plugin, Pricing, Requires, Skill, UiPlugin, VersionIdentity,
-    interpolate_options, load_extension, load_extra,
+    OptionType, OptionValue, Plugin, Pricing, ProjectMaterializerPart, Requires, Skill, UiPlugin,
+    VersionIdentity, interpolate_options, load_extension, load_extra,
 };
 pub use store::{
     DirExtensionStore, DirExtraStore, ExtensionStore, ExtraStore, extensions_store_root,

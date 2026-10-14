@@ -14,6 +14,7 @@
 use crate::SubcommandOverrides;
 use crate::tui::FsSnapshotsType;
 use ah_config_types::sandbox::{SandboxConfig, SandboxMode};
+use ah_config_types::sandbox_defaults::{SandboxHostCapacity, resolve_sandbox_config_for_host};
 use ah_fs_snapshots::{
     FsSnapshotProvider, PreparedWorkspace, SnapshotProviderKind, WorkingCopyMode,
 };
@@ -828,7 +829,7 @@ pub struct SandboxRunArgs {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_high: Option<String>,
 
-    /// CPU quota and period (e.g., "80000 100000" for 80% of one core)
+    /// CPU quota and period (e.g., "400000 100000" for four CPUs' worth; no quota by default)
     #[arg(long = "cpu-max")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_max: Option<String>,
@@ -1213,6 +1214,18 @@ impl SandboxRunArgs {
         effective
     }
 
+    /// The effective configuration ([`Self::build_effective_config`]) with every
+    /// unset resource key resolved against `capacity`, through the same
+    /// function every launch path uses
+    /// ([`ah_config_types::sandbox_defaults::resolve_sandbox_config_for_host`]).
+    fn resolved_config(
+        &self,
+        config: Option<&SandboxConfig>,
+        capacity: &SandboxHostCapacity,
+    ) -> SandboxConfig {
+        resolve_sandbox_config_for_host(self.build_effective_config(config), capacity)
+    }
+
     /// Execute the sandbox run command with merged configuration.
     ///
     /// Configuration is merged with precedence: CLI flags > config file > defaults
@@ -1230,13 +1243,14 @@ impl SandboxRunArgs {
             "Sandbox run starting"
         );
 
-        // Build effective configuration by merging CLI args with config file settings
-        let effective_config = self.build_effective_config(config);
+        // Build effective configuration by merging CLI args with config file
+        // settings, then resolve the resource keys nobody set against this host.
+        let effective_config = self.resolved_config(config, &SandboxHostCapacity::detect());
 
         // Validate the effective configuration
         effective_config.validate().map_err(|e| anyhow::anyhow!("{}", e))?;
 
-        // Every Linux sandbox has default PID/CPU limits, so cgroup
+        // Every Linux sandbox has default PID/memory limits, so cgroup
         // enforcement is mandatory even when the caller supplies no explicit
         // limit flags. Delegation happens before preparing a writable
         // workspace, ensuring failure is closed and side-effect free.
@@ -1386,7 +1400,10 @@ impl SandboxRunArgs {
         let blacklist: Vec<PathBuf> =
             effective_config.blacklist_paths.iter().map(PathBuf::from).collect();
         #[allow(unused_variables)]
-        let tmpfs_size = effective_config.effective_tmpfs_size().to_string();
+        let tmpfs_size = effective_config
+            .tmpfs_size
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("sandbox tmpfs-size was not resolved for this host"))?;
         #[allow(unused_variables)]
         let mmap_exec_policy = effective_config.effective_mmap_exec_policy();
         #[allow(unused_variables)]
@@ -1437,8 +1454,22 @@ impl SandboxRunArgs {
             return Err(anyhow::anyhow!("No command specified to run in sandbox"));
         }
 
-        let workspace_path =
-            std::env::current_dir().context("Failed to get current working directory")?;
+        let launch_path = std::env::current_dir()
+            .context("Failed to get current working directory")?
+            .canonicalize()
+            .context("Failed to resolve launch directory")?;
+        // A ZFS or Btrfs snapshot covers the repository boundary (worktree
+        // plus Git metadata); every other provider, and the binds, the launch
+        // directory, which stays the cwd.
+        #[cfg(target_os = "linux")]
+        let repository_isolation =
+            ah_core::repository_isolation::RepositoryIsolation::discover(&launch_path);
+        #[cfg(target_os = "linux")]
+        let native_source =
+            repository_isolation.as_ref().ok().map(|isolation| isolation.root.clone());
+        #[cfg(not(target_os = "linux"))]
+        let native_source: Option<PathBuf> = None;
+        let workspace_path = launch_path.clone();
 
         // Compile the spec §5.2 path classes for this session.  The
         // policy is attached to the new branch by the AgentHarborFS provider
@@ -1466,9 +1497,71 @@ impl SandboxRunArgs {
             agentharborfs_socket.as_deref(),
             branch_id.as_deref(),
             Some(session_path_policy),
+            native_source.as_deref(),
         )
         .await
         .context("Failed to prepare writable workspace with any provider")?;
+
+        // The snapshot's source: the repository boundary for a ZFS or Btrfs
+        // clone, otherwise the launch directory.
+        let workspace_path = match native_source {
+            Some(root)
+                if matches!(
+                    prepared_workspace.provider,
+                    SnapshotProviderKind::Zfs | SnapshotProviderKind::Btrfs
+                ) =>
+            {
+                root
+            }
+            _ => workspace_path,
+        };
+
+        // A native clone holds the worktree and its Git metadata only when
+        // both live on the snapshotted filesystem. Refuse anything else rather
+        // than letting Git write the live metadata, and make every Git link
+        // resolve inside the clone before the view is exposed.
+        //
+        // A boundary that cannot be resolved (a `.git` Git cannot open, a
+        // launch inside a Git directory) is refused by any snapshot: it would
+        // isolate some other repository, or none. Without a snapshot the bind
+        // is the live tree either way, so that launch binds only its directory,
+        // as before, and Git reports the problem itself.
+        #[cfg(target_os = "linux")]
+        let repository_isolation = match repository_isolation {
+            Ok(isolation) => Some(isolation),
+            Err(error) if prepared_workspace.provider == SnapshotProviderKind::Disable => {
+                tracing::warn!(
+                    launch_path = %launch_path.display(),
+                    "binding only the launch directory: {error:#}"
+                );
+                None
+            }
+            Err(error) => {
+                let cleanup = prepared_workspace.cleanup(&workspace_path).await;
+                return combine_sandbox_execution_and_workspace_cleanup(
+                    Err(error.context("Failed to prepare the sandbox's Git repository")),
+                    cleanup,
+                );
+            }
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(isolation) = repository_isolation.as_ref().filter(|_| {
+            matches!(
+                prepared_workspace.provider,
+                SnapshotProviderKind::Zfs | SnapshotProviderKind::Btrfs
+            )
+        }) {
+            if let Err(error) = isolation
+                .check_same_filesystem()
+                .and_then(|()| isolation.relocate(&prepared_workspace.exec_path))
+            {
+                let cleanup = prepared_workspace.cleanup(&workspace_path).await;
+                return combine_sandbox_execution_and_workspace_cleanup(
+                    Err(error.context("Failed to prepare the sandbox's Git repository")),
+                    cleanup,
+                );
+            }
+        }
 
         tracing::info!(
             target: "ah::sandbox::phases",
@@ -1682,15 +1775,35 @@ impl SandboxRunArgs {
                         SnapshotProviderKind::Zfs | SnapshotProviderKind::Btrfs
                     ) =>
                 {
+                    // `exec_dir` is the snapshot of the repository boundary
+                    // (`workspace_path`); the plan is made for the launch
+                    // directory inside it. A narrow plan (a Btrfs snapshot)
+                    // would leave the boundary's Git metadata the host's, so
+                    // it presents the whole boundary instead.
+                    let live_paths = crate::branch_context::launcher_live_paths();
                     crate::branch_context::read_mount_table()
                         .and_then(|mounts| {
-                            plan_sandbox_view_binding(
+                            let launch_exec =
+                                exec_dir.join(launch_path.strip_prefix(&workspace_path)?);
+                            let binding = plan_sandbox_view_binding(
+                                &launch_exec,
+                                &launch_path,
+                                &mounts,
+                                &live_paths,
+                                &effective_config,
+                            )?;
+                            if workspace_path.starts_with(&binding.bind_target) {
+                                return Ok(binding);
+                            }
+                            let mut boundary = plan_sandbox_view_binding(
                                 &exec_dir,
                                 &workspace_path,
                                 &mounts,
-                                &crate::branch_context::launcher_live_paths(),
+                                &live_paths,
                                 &effective_config,
-                            )
+                            )?;
+                            boundary.working_dir = launch_path.clone();
+                            Ok(boundary)
                         })
                         .map(|binding| Some((binding, Some(cleanup_token.clone()))))
                 }
@@ -1699,8 +1812,20 @@ impl SandboxRunArgs {
             .and_then(|planned| {
                 planned
                     .map(|(binding, id)| {
-                        crate::branch_context::overlay_for_binding(&binding, id)
-                            .map(|overlay| (binding.working_dir.clone(), overlay))
+                        crate::branch_context::overlay_for_binding(&binding, id).map(|overlay| {
+                            // The Git metadata is bound writable, each
+                            // directory on its own, when the view covers it:
+                            // then it is the snapshot's copy. Otherwise (an
+                            // inherited narrow view) it is the host's.
+                            let git_binds = repository_isolation
+                                .as_ref()
+                                .filter(|isolation| {
+                                    isolation.root.starts_with(&binding.bind_target)
+                                })
+                                .map(|isolation| isolation.git_binds())
+                                .unwrap_or_default();
+                            (git_binds, binding.working_dir.clone(), overlay)
+                        })
                     })
                     .transpose()
             });
@@ -1714,8 +1839,10 @@ impl SandboxRunArgs {
                 }
             };
 
-            let (sandbox_working_dir, agentharborfs_overlay_config) =
-                if let Some((working_dir, overlay)) = snapshot_binding {
+            // The launch directory is the writable workspace and the cwd; the
+            // Git metadata outside it is bound beside it.
+            let (git_binds, sandbox_working_dir, agentharborfs_overlay_config) =
+                if let Some((git_binds, working_dir, overlay)) = snapshot_binding {
                     tracing::info!(
                         target: "ah::sandbox::snapshot",
                         bind_source = %overlay.branch_view_path,
@@ -1725,7 +1852,7 @@ impl SandboxRunArgs {
                         provider = ?provider_kind,
                         "Configuring path-preserving snapshot bind-mount"
                     );
-                    (working_dir, Some(overlay))
+                    (git_binds, working_dir, Some(overlay))
                 } else if workspace_path != exec_dir {
                     if provider_kind == SnapshotProviderKind::AgentHarborFs {
                         tracing::info!(
@@ -1749,8 +1876,10 @@ impl SandboxRunArgs {
                             carried_host_paths: Vec::new(),
                         });
 
-                        // Use original workspace path as working directory
-                        (workspace_path.clone(), config)
+                        // Use original workspace path as working directory.
+                        // The view is of the launch directory only, so no Git
+                        // metadata outside it is bound: it is the host's.
+                        (Vec::new(), workspace_path.clone(), config)
                     } else if provider_kind == SnapshotProviderKind::Git {
                         // Git worktrees are self-contained directories with a .git file
                         // pointing to the parent repo. Use the worktree directly as the
@@ -1762,7 +1891,7 @@ impl SandboxRunArgs {
                             provider = ?provider_kind,
                             "Using git worktree directly as working directory"
                         );
-                        (exec_dir.clone(), None)
+                        (Vec::new(), exec_dir.clone(), None)
                     } else {
                         // ZFS and Btrfs were planned above; any other provider whose
                         // copy sits elsewhere is bound over the launch directory.
@@ -1784,13 +1913,24 @@ impl SandboxRunArgs {
                         });
 
                         // Use original workspace path as working directory
-                        (workspace_path.clone(), config)
+                        (Vec::new(), workspace_path.clone(), config)
                     }
                 } else {
-                    // Workspace is already inside the snapshot mount
-                    // (no bind mount needed - access the mount directly)
-                    (exec_dir.clone(), None)
+                    // The workspace is the live tree (`--fs-snapshots disable`
+                    // or an in-place provider): its Git metadata is the host's,
+                    // bound only as `live_git_binds` allows.
+                    let git_binds = if repository_isolation.is_some() {
+                        live_git_binds(&launch_path, Some(&provider_kind))
+                    } else {
+                        Vec::new()
+                    };
+                    (
+                        git_binds,
+                        exec_dir.join(launch_path.strip_prefix(&workspace_path)?),
+                        None,
+                    )
                 };
+            let mount_rw: Vec<PathBuf> = mount_rw.iter().cloned().chain(git_binds).collect();
 
             tracing::info!(
                 workspace_path = %sandbox_working_dir.display(),
@@ -3429,6 +3569,7 @@ pub async fn prepare_workspace_with_fallback(
         agentharborfs_socket,
         branch_id,
         None,
+        None,
     )
     .await?
     .into_workspace())
@@ -3528,7 +3669,12 @@ async fn prepare_workspace_with_fallback_owned(
     agentharborfs_socket: Option<&std::path::Path>,
     branch_id: Option<&str>,
     path_policy: Option<agentharborfs_core::PathPolicyConfig>,
+    native_source: Option<&Path>,
 ) -> Result<SandboxPreparedWorkspace> {
+    // A ZFS or Btrfs clone captures `native_source` (the repository boundary)
+    // whole; every other provider snapshots `workspace_path`, the launch
+    // directory (Local-Sandboxing-on-Linux.md § "Repository boundary").
+    let native_source = native_source.unwrap_or(workspace_path);
     let fs_provider = convert_fs_snapshots_type(fs_snapshots);
     // Handle explicit provider selection or auto-detection
     match fs_provider {
@@ -4013,6 +4159,7 @@ async fn prepare_workspace_with_fallback_owned(
         FsProviderArg::Zfs => {
             #[cfg(feature = "zfs")]
             {
+                let workspace_path = native_source;
                 tracing::info!("Trying ZFS provider (explicitly requested)");
                 let provider = ah_fs_snapshots::ZfsProvider::new();
                 let capabilities = provider.detect_capabilities(workspace_path);
@@ -4043,6 +4190,7 @@ async fn prepare_workspace_with_fallback_owned(
         FsProviderArg::Btrfs => {
             #[cfg(feature = "btrfs")]
             {
+                let workspace_path = native_source;
                 tracing::info!("Trying Btrfs provider (explicitly requested)");
                 let provider = ah_fs_snapshots::BtrfsProvider::new();
                 let capabilities = provider.detect_capabilities(workspace_path);
@@ -4208,6 +4356,7 @@ async fn prepare_workspace_with_fallback_owned(
 
             #[cfg(feature = "zfs")]
             {
+                let workspace_path = native_source;
                 tracing::debug!("Trying ZFS provider (auto mode)");
                 let provider = ah_fs_snapshots::ZfsProvider::new();
                 let capabilities = provider.detect_capabilities(workspace_path);
@@ -4233,6 +4382,7 @@ async fn prepare_workspace_with_fallback_owned(
 
             #[cfg(feature = "btrfs")]
             {
+                let workspace_path = native_source;
                 tracing::debug!("Trying Btrfs provider (auto mode)");
                 let provider = ah_fs_snapshots::BtrfsProvider::new();
                 let capabilities = provider.detect_capabilities(workspace_path);
@@ -4329,6 +4479,49 @@ pub(crate) fn plan_sandbox_view_binding(
     crate::branch_context::plan_view_binding(exec_path, source_path, mounts, live_paths, &rw_paths)
 }
 
+/// The Git metadata a sandbox binds writable, besides `working_dir` itself,
+/// for a process started there without a snapshot of its own: an in-place
+/// launch, or one inside a branch view `provider` prepared
+/// (Local-Sandboxing-on-Linux.md § "Repository boundary"). Static mode makes
+/// every other path read-only (§5.4.1), so a `.git` that links beside the
+/// worktree (`../.repo/projects/x.git`) must be bound for Git to write it; at a
+/// clone path under the private `/tmp` it would otherwise be missing. Each
+/// directory is its own bind ([`RepositoryIsolation::git_binds`]), never their
+/// common ancestor.
+///
+/// Nothing is bound for the Git provider: its worktree is the view, and its
+/// `.git` names the primary repository's `worktrees/` entry or a shadow
+/// repository, whose common ancestor with the worktree is `$HOME` or the whole
+/// cache. Nor for AgentHarborFS or any other provider whose view is not a
+/// ZFS/Btrfs clone: they snapshot only the launch directory, so what lies
+/// outside it is the live host's. A boundary that cannot be resolved or is
+/// refused (`live_git_binds`) binds `working_dir` only, with a warning; Git
+/// then reports the problem itself.
+///
+/// [`RepositoryIsolation::git_binds`]: ah_core::repository_isolation::RepositoryIsolation::git_binds
+#[cfg(target_os = "linux")]
+pub fn live_git_binds(working_dir: &Path, provider: Option<&SnapshotProviderKind>) -> Vec<PathBuf> {
+    if !matches!(
+        provider,
+        None | Some(SnapshotProviderKind::Disable)
+            | Some(SnapshotProviderKind::Zfs)
+            | Some(SnapshotProviderKind::Btrfs)
+    ) || ah_fs_snapshots::GitProvider::new().owns_path(working_dir)
+    {
+        return Vec::new();
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).filter(|home| home.is_absolute());
+    ah_core::repository_isolation::RepositoryIsolation::discover(working_dir)
+        .and_then(|isolation| isolation.live_git_binds(home.as_deref()))
+        .unwrap_or_else(|error| {
+            tracing::warn!(
+                working_dir = %working_dir.display(),
+                "binding only the working directory: {error:#}"
+            );
+            Vec::new()
+        })
+}
+
 /// Create a sandbox instance configured from CLI parameters
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
@@ -4340,6 +4533,9 @@ pub struct SandboxArgs<'a> {
     pub seccomp_debug: bool,
     pub mount_rw: &'a [PathBuf],
     pub overlay: &'a [PathBuf],
+    /// The workspace directory bound into the sandbox, writable. The Git
+    /// metadata outside it is bound through `mount_rw` (`live_git_binds`,
+    /// `RepositoryIsolation::git_binds`).
     pub working_dir: Option<&'a Path>,
     /// Size limit for isolated /tmp tmpfs mount (e.g., "256m", "1G").
     /// Set to "0" to disable /tmp isolation entirely.
@@ -4532,6 +4728,24 @@ pub fn create_sandbox_from_args(
     )
 }
 
+/// The cgroup limits and `/tmp` size of an `ah agent start` sandbox: the
+/// `[sandbox]` defaults resolved against `capacity`, through the same function
+/// every launch path uses. `ah agent start` does not read `[sandbox]` limits
+/// from configuration yet (Sandbox Profiles SBP-M3 moves it onto the resolved
+/// `SandboxSpec`), so every resource key takes its host-relative default.
+#[cfg(target_os = "linux")]
+fn host_default_resources(
+    delegated_cgroup_root: PathBuf,
+    capacity: &SandboxHostCapacity,
+) -> Result<(CgroupConfig, String)> {
+    let resolved = resolve_sandbox_config_for_host(SandboxConfig::default(), capacity);
+    let cgroup = cgroup_config_for_limits(delegated_cgroup_root, &resolved.effective_limits())?;
+    let tmpfs_size = resolved
+        .tmpfs_size
+        .ok_or_else(|| anyhow::anyhow!("sandbox tmpfs-size was not resolved for this host"))?;
+    Ok((cgroup, tmpfs_size))
+}
+
 /// Build the local namespace sandbox from an already-acquired delegated cgroup.
 ///
 /// `ah agent start` acquires delegation before it scrubs recorder-owned
@@ -4551,10 +4765,8 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
     working_dir: Option<&Path>,
     delegated_cgroup_root: PathBuf,
 ) -> Result<sandbox_core::Sandbox> {
-    let cgroup = cgroup_config_for_limits(
-        delegated_cgroup_root,
-        &ah_config_types::sandbox::SandboxLimits::default(),
-    )?;
+    let (cgroup, tmpfs_size) =
+        host_default_resources(delegated_cgroup_root, &SandboxHostCapacity::detect())?;
     create_sandbox(SandboxArgs {
         allow_network,
         allow_containers,
@@ -4564,7 +4776,7 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
         mount_rw,
         overlay,
         working_dir,
-        tmpfs_size: None,
+        tmpfs_size: Some(&tmpfs_size),
         cgroup,
         // `ah agent start` runs interactive agents that keep state under
         // $HOME; they use the dynamic posture (spec §5.4.1, last paragraph).
@@ -8226,6 +8438,77 @@ mod tests {
         assert_eq!(config.memory.max, Some(1024 * 1024 * 1024));
         assert_eq!(config.memory.swap_max, Some(0));
         assert_eq!(config.cpu.max.as_deref(), Some("25000 100000"));
+    }
+
+    /// The incident host (24 CPUs, 128 GiB): what the local CLI launch paths
+    /// hand sandbox-core when nothing sets a limit.
+    #[cfg(target_os = "linux")]
+    fn incident_host() -> SandboxHostCapacity {
+        SandboxHostCapacity {
+            available_cpus: Some(24),
+            physical_memory_bytes: Some(128 << 30),
+        }
+    }
+
+    /// `ah agent start` (and `ah claude` / `ah codex`, which launch through it)
+    /// gives its sandbox host-relative limits: no CPU quota — before the fix
+    /// every agent sandbox got `cpu.max = 80000 100000`, 80% of one core — and
+    /// 80% of host memory, 256 PIDs per CPU, and a `/tmp` of half the memory
+    /// budget instead of 256 MiB.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agent_start_sandbox_gets_host_relative_resource_defaults() {
+        let (cgroup, tmpfs_size) =
+            host_default_resources(PathBuf::from("/delegated"), &incident_host())
+                .expect("resolve agent sandbox resources");
+        let memory_max = (128u64 << 30) * 8 / 10;
+        assert_eq!(cgroup.cpu.max, None, "no cpu.max quota by default");
+        assert_eq!(cgroup.memory.max, Some(memory_max));
+        assert_eq!(cgroup.memory.high, None);
+        assert_eq!(cgroup.memory.swap_max, Some(0));
+        assert_eq!(cgroup.pids.max, Some(24 * 256));
+        assert_eq!(tmpfs_size, (memory_max / 2).to_string());
+    }
+
+    /// `ah sandbox run` resolves the same defaults, and explicit values — from
+    /// the configuration file or from flags — win over them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_run_resolves_host_defaults_and_keeps_explicit_values() {
+        let args = sandbox_run_args_for_test();
+        let resolved = args.resolved_config(None, &incident_host());
+        resolved.validate().expect("resolved defaults validate");
+        let cgroup =
+            cgroup_config_for_limits(PathBuf::from("/delegated"), &resolved.effective_limits())
+                .expect("translate resolved limits");
+        let (agent_cgroup, agent_tmpfs) =
+            host_default_resources(PathBuf::from("/delegated"), &incident_host())
+                .expect("resolve agent sandbox resources");
+        assert_eq!(
+            cgroup, agent_cgroup,
+            "both CLI launch paths share one default policy"
+        );
+        assert_eq!(resolved.tmpfs_size.as_deref(), Some(agent_tmpfs.as_str()));
+
+        let file = SandboxConfig {
+            tmpfs_size: Some("1g".to_string()),
+            limits: Some(ah_config_types::sandbox::SandboxLimits {
+                cpu_max: Some("400000 100000".to_string()),
+                pids_max: Some(4096),
+                ..Default::default()
+            }),
+            ..SandboxConfig::default()
+        };
+        let mut args = sandbox_run_args_for_test();
+        args.memory_max = Some("8g".to_string());
+        let resolved = args.resolved_config(Some(&file), &incident_host());
+        let cgroup =
+            cgroup_config_for_limits(PathBuf::from("/delegated"), &resolved.effective_limits())
+                .expect("translate explicit limits");
+        assert_eq!(cgroup.cpu.max.as_deref(), Some("400000 100000"));
+        assert_eq!(cgroup.pids.max, Some(4096));
+        assert_eq!(cgroup.memory.max, Some(8 << 30));
+        assert_eq!(resolved.tmpfs_size.as_deref(), Some("1g"));
     }
 
     #[cfg(target_os = "linux")]

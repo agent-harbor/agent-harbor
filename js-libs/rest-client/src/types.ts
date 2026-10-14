@@ -905,6 +905,10 @@ export interface Session {
   };
   /** Last 3 events for SSR pre-population (active sessions only) */
   recent_events?: (SessionEvent | Record<string, unknown>)[];
+  /** Explicit turn-end/question state; source identifies heuristic estimates. */
+  awaiting_input?: boolean | undefined;
+  awaiting_input_source?: string | undefined;
+  failure_reason?: string | undefined;
 }
 
 /**
@@ -1309,6 +1313,20 @@ export type AgentQuestionAnswer = { text: string } | { optionIds: string[] } | {
  * The `type` field is the discriminator, matching the Rust `SessionEvent` enum
  * which uses `#[serde(tag = "type", rename_all = "snake_case")]`.
  */
+/** An explicit native hook or labelled estimate of a turn boundary. */
+export interface SessionAwaitingInputEvent {
+  type: 'session_awaiting_input';
+  request: string;
+  timestamp: number;
+}
+
+export interface SessionResumedEvent {
+  type: 'session_resumed';
+  deliverer: 'human' | 'manager' | 'system';
+  participant_id?: string;
+  timestamp: number;
+}
+
 export type SessionEvent =
   | StatusEvent
   | LogEvent
@@ -1328,6 +1346,8 @@ export type SessionEvent =
   | LlmRequestEvent
   | ContextFilesEvent
   | SessionAgentQuestionEvent
+  | SessionAwaitingInputEvent
+  | SessionResumedEvent
   | LinkSpansEvent;
 
 /**
@@ -2815,6 +2835,160 @@ export interface SessionConfiguration {
   fragments: Record<string, string>;
 }
 
+// =============================================================================
+// Execution Profile Types (specs/Execution-Profiles.md, WA4)
+// =============================================================================
+
+/** Where a resolved execution profile field's value came from. */
+export type FieldOrigin =
+  | { kind: 'layer'; scope: string; tier: string; source?: string }
+  | { kind: 'revision'; revision: string }
+  | { kind: 'binding'; binding: string }
+  | { kind: 'override' }
+  | { kind: 'inline'; field: string }
+  | { kind: 'parent' }
+  | { kind: 'default' };
+
+/** How serious a diagnostic is. */
+export type DiagnosticSeverity = 'error' | 'warning';
+
+/** What a diagnostic is about (`DiagnosticCode` in the REST contract). */
+export type DiagnosticCode =
+  | 'schema-violation'
+  | 'unknown-capability'
+  | 'invalid-value'
+  | 'exclusive-fields'
+  | 'ambiguous-field'
+  | 'unknown-profile'
+  | 'unknown-revision'
+  | 'unknown-sandbox-profile'
+  | 'unknown-workspace'
+  | 'budget-unit-mismatch'
+  | 'network-narrowed-to-none'
+  | 'widens-parent'
+  | 'exceeds-parent-budget'
+  | 'exceeds-parent-runtime'
+  | 'credential-not-interchangeable'
+  | 'refused-for-tenant'
+  | 'closure-unavailable'
+  | 'closure-outside-grant';
+
+/** One field-level diagnostic of an execution profile resolution. */
+export interface FieldDiagnostic {
+  /** The profile field (`repositories`, `executor.required-hosts`, …) */
+  field: string;
+  code: DiagnosticCode;
+  severity: DiagnosticSeverity;
+  message: string;
+  /** Every origin involved (both sides of an ambiguity) */
+  origins?: FieldOrigin[];
+}
+
+/**
+ * Request body for `POST /api/v1/execution-profiles/preview`
+ * (`ExecutionProfilePreviewRequest` in the REST contract).
+ */
+export interface ExecutionProfilePreviewRequest {
+  /** The profile to preview, by name */
+  profile?: string;
+  /** Preview this published revision instead of live configuration */
+  revision?: string;
+  /** The workspace whose configuration scope the profile resolves in */
+  workspace?: string;
+  /** Explicit overrides, in profile spelling (`max-runtime`, `credential-refs`, …) */
+  overrides?: Record<string, unknown>;
+  /** An inline launch, normalized to an anonymous profile */
+  launch?: CreateTaskRequest;
+}
+
+/** The sandbox profile a contract pins. */
+export interface PinnedSandboxProfile {
+  name: string;
+  /** The catalog's normalized revision (`sha256:…`) */
+  revision: string;
+  kind: string;
+}
+
+/** The workspace a contract names. */
+export interface PreviewWorkspace {
+  /** `ws_` followed by a ULID */
+  id: string;
+  name: string;
+}
+
+/** One repository of a previewed dependency closure. */
+export interface ClosureRepository {
+  id: string;
+  path: string;
+  url: string;
+  commit: string;
+  /** Why it is in the closure (`member of project web`, `dependency of app`) */
+  reasons: string[];
+  /** Whether the repository grant covers it */
+  inGrant: boolean;
+}
+
+/** The dependency closure the workspace's project materializer planned. */
+export interface PreviewClosure {
+  materializer: string;
+  snapshotId: string;
+  source: { repository: string; revision: string; commit: string };
+  /** `sandbox` or `unconfined` */
+  planIsolation: string;
+  projects: string[];
+  repositories: ClosureRepository[];
+  requiredCredentials: { reference: string; repositories: string[] }[];
+  requiredCapabilities: string[];
+}
+
+/**
+ * Response of `POST /api/v1/execution-profiles/preview`
+ * (`ExecutionProfilePreview` in the REST contract). The preview is pure.
+ */
+export interface ExecutionProfilePreview {
+  profile?: string;
+  /** The revision the profile would publish as, or the revision previewed */
+  revision?: string;
+  /** The resolved fields, in profile spelling */
+  fields: Record<string, unknown>;
+  /** Each resolved field's origins */
+  origins: Record<string, FieldOrigin[]>;
+  sandbox?: PinnedSandboxProfile;
+  workspace?: PreviewWorkspace;
+  closure?: PreviewClosure;
+  executorRequirements: {
+    requires: Record<string, unknown>[];
+    requiredHosts: string[];
+    sandboxKind?: string;
+  };
+  requiredConnections: {
+    credentialRefs: string[];
+    capabilities: string[];
+    materializationCredentials: string[];
+  };
+  diagnostics: FieldDiagnostic[];
+  /** Whether the contract has no error diagnostic */
+  launchable: boolean;
+}
+
+/** Request body for `POST /api/v1/execution-profiles/{name}/publish`. */
+export interface PublishExecutionProfileRequest {
+  /** The workspace whose configuration scope the profile resolves in */
+  workspace?: string;
+}
+
+/** An immutable published execution profile revision. */
+export interface ExecutionProfileRevision {
+  /** `sha256:` of the RFC 8785 canonical JSON of `document` */
+  revision: string;
+  name: string;
+  schemaVersion: number;
+  document: Record<string, unknown>;
+  publishedBy: string;
+  publishedAt: string;
+  /** Whether this request stored it */
+  created: boolean;
+}
 // =============================================================================
 // Auth Types
 // =============================================================================

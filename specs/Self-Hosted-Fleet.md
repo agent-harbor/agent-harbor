@@ -1,0 +1,273 @@
+<!-- cspell:words Yubi YubiKey psmux -->
+
+# Self-Hosted Fleet: every machine of one operator as an executor
+
+Status: Draft (2026-10-13). Milestones:
+[2026-10-13-Self-Hosted-Fleet.milestones.org](../milestones/2026-10-13-Self-Hosted-Fleet.milestones.org).
+Threat model: [Credential-Threat-Model.md](Credential-Threat-Model.md).
+
+## 1. Goal
+
+One person runs the **OSS edition** of the Agent Harbor server (single-user:
+SQLite, API-key authentication) on one of their machines and owns a mixed set
+of other machines — macOS, Linux and Windows workstations, headless servers.
+The product must let them:
+
+1. **enroll every machine as an executor** of that server — through `ah login`,
+   which [Executor-Enrollment.md §2.4](Executor-Enrollment.md) makes the primary
+   path for machines a person signs in to, and through the operator path (§2.3)
+   for headless machines nobody signs in to;
+2. **start, watch, steer and stop coding-agent sessions on any executor from
+   any machine** with `ah` commands, with every session **observable in the
+   user's terminal multiplexer**: `ah session attach` drives the session's PTY
+   inside an ordinary pane of whichever multiplexer the user works in (tmux,
+   Zellij, WezTerm, Kitty, iTerm2, Windows Terminal, …), so it shows everything
+   the fleet is running;
+3. run those sessions with the operator's **credentials synced through the
+   server's blind vault relay** ([Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md)),
+   the server never holding plaintext.
+
+The workflow this replaces is the common hand-driven one: long-lived tmux
+windows on each machine, reached over SSH, each running an agent CLI.
+
+## 2. Gaps
+
+Verified against `agents` @ `2a4b8d9a1` (2026-10-13):
+
+1. **`ah login` cannot reach an OSS server.** Login needs the OAuth endpoints
+   (`/api/v1/auth/device/*`, `/api/v1/auth/authorize`, `/api/v1/auth/token`)
+   that only the platform edition serves; the OSS server accepts `ApiKey` or an
+   HS256 JWT; `resolve_server` rejects catalog names ("server names are not
+   wired"); the enrollment code never reads `[servers.<name>]` entries.
+2. **The operator path is REST-only and under-documented.** Bootstrap tokens
+   are minted with raw HTTP against `POST /api/v1/executors/bootstrap-token`;
+   `ah enroll install --bootstrap-token/--fleet-url` exist in code but not in
+   [CLI/server.md](CLI/server.md) or Executor-Enrollment §2.3.
+3. **The OSS hub's identity is ephemeral.** With `--server-identity dev`, SVIDs
+   and enrollment tokens do not survive a server restart, so every executor
+   must re-enroll; there is no supported persistent CA / signing-key setup for
+   OSS deployments.
+4. **No placement on a SingleUser server.** `ah agent start --executor <id>`
+   is honoured only in MultiTenant deployments with the platform enabled; the
+   CLI sends `requires` empty; executors enrolled through the daemon may not
+   advertise features.
+5. **Session commands cannot authenticate to an OSS server.** The
+   `session attach` WebSocket sends no `Authorization` header; session
+   commands do not resolve `[servers.<name>]` catalog entries.
+6. **Attach has no multiplexer placement.** `ah session attach` drives the
+   session's PTY in the current terminal only; nothing opens it in a new
+   multiplexer window or pane, reuses an existing one, or restores one per
+   running session. (`ah session watch` places panes, but they stream logs,
+   which cannot show or drive a full-screen agent TUI.)
+7. **Credentials do not reach a second device.** Enrolling a device into an
+   existing vault, daemon-side materialization of pulled objects, launching
+   encrypted-at-rest accounts and deletion tombstones are missing.
+8. **macOS ignores a `~/.config` user configuration** until the
+   `user-config-location` switch ([Configuration.md](Configuration.md)) is
+   implemented; configuration writes can lose concurrent edits until the
+   compare-and-swap commit is implemented.
+
+## 3. Design
+
+### 3.1 `ah login` against an OSS server
+
+`ah login --server <NAME|URL>` resolves a `[servers.<name>]` catalog entry.
+When the server is an OSS single-user server and the entry has
+`auth_mode = "api_key"` (`api_key_file` or `api_key`), login exchanges the API
+key for a platform-shaped session instead of running a browser or device flow:
+
+```
+POST /api/v1/auth/api-key/session
+Authorization: ApiKey <key>
+{ "device_name": "<host>", "scopes": ["executor.self_enroll", "sessions", "vault"] }
+→ 200 { "access_token": "<HS256 JWT>", "refresh_token": "…", "expires_in": 3600,
+        "user_id": "<deployment owner id>" }
+```
+
+- The JWT is signed with the server's HS256 session key; its subject is the
+  deployment's fixed owner id, so self-enroll's ownership anchoring applies
+  unchanged.
+- The CLI stores it in the `SessionStore` like an OAuth session and pokes the
+  daemon (`ReconcileFleet`); enrollment then follows §2.4 with no special case:
+  `POST /api/v1/executors/self-enroll`, a `source = "auto"` row in
+  `enrollments.toml`, redeem, connect.
+- Refresh uses `POST /api/v1/auth/token` with `grant_type=refresh_token`, which
+  the OSS server implements for these sessions only.
+- The API key is never written to the session store.
+- Without a catalog entry, `ah login --server <URL> --api-key-file <PATH>` works
+  and offers to add one.
+
+### 3.2 Operator enrollment ergonomics
+
+`ah executors mint-token --server <name> [--executor-id <id>] [--ttl <dur>]`
+prints a bootstrap token (wrapping `POST /api/v1/executors/bootstrap-token`).
+`ah enroll install --remote-server <url> --bootstrap-token <T> [--fleet-url <url>]`
+is documented in CLI/server.md and Executor-Enrollment §2.3. The NixOS
+enrollment-daemon module accepts the token from a file so that headless hosts
+enroll declaratively.
+
+### 3.3 Durable OSS hub identity
+
+The OSS server accepts a persistent SVID CA and token-signing key (paths in
+configuration, generated on first start when absent and kept across restarts),
+so enrollments survive restarts and upgrades. The NixOS fleet-hub module
+exposes them as options together with `byo-executors`, the executor gateway URL
+and listener binding, and an API key read from a file.
+
+### 3.4 Placement on a SingleUser server
+
+Daemon-enrolled executors advertise the executor-feature catalog
+(`os.linux`/`os.macos`/`os.windows`, …) at Hello. On a SingleUser server
+`ah agent start --executor <id>` places the session on that executor and
+`--requires <feature>` on any executor advertising the feature; an
+unsatisfiable request fails listing the connected executors.
+
+### 3.5 Session commands, attach, and multiplexer placement
+
+Every session command (`agent start`, `session list|view|attach|logs|watch|prompt|stop`)
+accepts `--server <NAME|URL>`, resolves catalog entries and authenticates with
+the entry's session or API key, including the attach WebSocket.
+
+**Attach is the primary way to observe and drive a session.** Agent Harbor
+runs the third-party agent under a PTY it controls, so `ah session attach`
+connects to that PTY from outside, like a tmux client attaching to a session:
+the agent's own full-screen TUI is repainted in the attaching terminal and
+keystrokes go to the agent. This is a different thing from
+`ah session logs --follow` / `ah session watch`, which stream a read-only text
+feed; a log viewer cannot show or drive a full-screen TUI. Attaching works for
+sessions on any executor of any server the client can authenticate to;
+several clients may attach to one session (Session-Sharing terminal join);
+`--read-only` attaches without input.
+
+**Placement in the user's multiplexer** reuses the existing multiplexer layer
+([TUI-Multiplexers-Overview.md](Terminal-Multiplexers/TUI-Multiplexers-Overview.md))
+and the same `SplitMode` → placement algorithm the TUI dashboard's session
+launcher uses, so no multiplexer is special-cased:
+
+```
+ah session attach <SESSION_ID> [--server <NAME|URL>] [--read-only]
+                  [--split <none|horizontal|vertical|auto>]
+                  [--title <TITLE>] [--multiplexer <MULTIPLEXER>]
+ah session attach --running [--executor <ID>] [--server <NAME|URL>]
+                  [--split <MODE>] [--multiplexer <MULTIPLEXER>]
+ah agent start … --attach [--split <MODE>]
+```
+
+- **Without `--split`** the attach runs in the current terminal (today's
+  behaviour). Running it inside any multiplexer pane is already a complete
+  integration.
+- **With `--split`** the attach is opened through the multiplexer backend
+  (`--multiplexer`, else `terminal-multiplexer`, else the multiplexer the
+  command runs in): `none` opens it in a new full window named after the
+  session (`--title` overrides), the natural choice for full-screen agent
+  TUIs; `horizontal`/`vertical`/`auto` split the current window. If a window or
+  pane already attaches to that session (found through the AH adapter's title
+  hints and the low-level `list_windows`/`list_panes`), it is focused instead
+  of duplicated.
+- **`--running`** opens a placement for every running session of the user
+  (optionally on one executor) that has none yet — idempotent, so it restores
+  "one window per running session" after a reboot. `--split` defaults to
+  `none` here.
+- **`ah agent start --attach`** starts the session and attaches to it, in the
+  current terminal or, with `--split`, through the multiplexer.
+- **Lifetime:** detaching (detach key, closing the window, killing the
+  attaching client) never stops the session; attaching clients reconnect across
+  server restarts.
+- On Windows, psmux implements the tmux command set and is expected to work
+  through the tmux backend (verified by the Windows milestone); Windows
+  Terminal uses its own backend.
+
+### 3.6 Credentials on every executor
+
+A session placed on executor X needs the account's credential on X:
+
+- **Launcher projection (default):** the launching client resolves the account
+  from its unlocked vault and projects it to the remote executor over the
+  allowlisted channel; the server relays ciphertext only.
+- **Executor-local:** X is an enrolled vault device and pulls the sealed object
+  itself — required for sessions the server starts on the user's behalf.
+  Device enrollment into an existing vault is one command (enroll, pull,
+  unlock); the daemon's background sync materializes pulled accounts; deleted
+  accounts propagate as tombstones; encrypted-at-rest accounts launch through
+  the unlocked vault.
+
+### 3.7 Configuration on every OS
+
+`user-config-location` and compare-and-swap configuration writes are specified
+in [Configuration.md](Configuration.md); this campaign implements them because
+a fleet is typically configured from one dotfiles repository on every OS.
+
+### 3.8 A desktop workstation as the interface to the fleet
+
+One workstation — typically the operator's desktop — is where they watch and
+steer the whole fleet graphically. It works in **Connected Servers mode**
+([Remote-Mode.md](Remote-Mode.md) §1, §3; [Auto-Daemonization.md](Auto-Daemonization.md);
+milestones `2026-09-25-Federated-Remote-Daemon`): the workstation's **local
+daemon** — the one it runs anyway to feed the tray — holds a persistent,
+authenticated connection to the hub (`[servers.<name>]`, signed in with §3.1),
+and is the only thing every local surface talks to: the tray/menu-bar icon,
+the desktop app and its local WebUI, the TUI and the CLI. Through it the
+workstation:
+
+- **sees every session in the fleet** (coarse lifecycle sync from the hub, with
+  origin badges for server and executor), and raises a session to its full
+  event and PTY stream when a local UI opens it;
+- **attaches to, prompts, stops and inspects** any fleet session through the
+  daemon's routing table — the local WebUI terminal panel and `ah session attach`
+  drive the remote PTY exactly as for a local session;
+- **launches tasks on the fleet**: a task started locally (CLI, TUI, desktop
+  app) with a fleet target is created on the hub and placed on the chosen
+  executor or on one with the required features (§3.4);
+- **receives notifications** for fleet sessions (completion, needs input,
+  login requests) in its tray channel and as OS notifications;
+- is **set up once**: the desktop app's first-run wizard adds the hub (URL plus
+  API key or API-key file), signs in, and sets the resident modes (the
+  workstation may or may not also accept remote tasks).
+
+The hub's own WebUI (every `ah server` serves it) remains available for
+browsers without a local daemon, behind a browser sign-in (§3.9).
+
+Verified on `agents` (2026-10-13, a test OSS hub with one enrolled executor):
+work requested for an enrolled executor runs on the hub because the
+enrolled-executor placement is hosted-only (`handlers/tasks.rs`); the executor
+summary counts enrolled executors only in hosted mode
+(`handlers/executors.rs`); the WebUI new-task form sends a fixed local runtime
+and no executor (`webui/app/src/contexts/DraftContext.tsx`); tasks without a
+repository fall back to a non-existent `/tmp/workspace`; hosted-only routes
+crash in OSS. Most WebUI pages otherwise work against an OSS server.
+
+### 3.9 Browser access to the hub's WebUI (optional)
+
+For browsers without a local daemon (another computer, a phone), the hub's
+WebUI needs a sign-in: today the WebUI authenticates with cookies only, an
+API-key OSS hub accepts only an `Authorization` header, and the login page is
+platform-only. An OSS sign-in exchanges the API key for a session cookie (with
+CSRF), honoured by the tenant middleware in single-user mode; the terminal
+WebSocket and event stream then authenticate through the cookie.
+
+## 4. Platform split
+
+Most of the work is OS-independent and is developed and tested on Linux. Only
+these parts need a specific OS:
+
+| Part                                                                                                                                      | Needs   |
+| ----------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `renamex_np(RENAME_SWAP)` config commit; `/Library/Application Support` system-config path                                                | macOS   |
+| Daemon autostart via LaunchAgent; Keychain-backed vault unlock                                                                            | macOS   |
+| `session attach --split` under psmux (tmux backend) and Windows Terminal; daemon autostart via `HKCU\…\Run`; `ReplaceFileW` config commit | Windows |
+
+## 5. Related tracks
+
+Product work that follows from the same threat model
+([Credential-Threat-Model.md](Credential-Threat-Model.md)) and is scheduled
+after this campaign:
+
+- **Key custody** — non-exportable keys, where a device signs or derives and the
+  secret never reaches the application: an adapter interface with TPM 2.0,
+  YubiKey (FIDO2 `hmac-secret`/PRF, PIV, OATH), PKCS#11 and Secure Enclave
+  backends; device-key authentication of executors and clients to the hub
+  instead of shared API keys; a token-injecting proxy so agent processes never
+  hold bearer tokens; signed hardened-runtime macOS builds.
+- **Hard credentials** ([Hard-Credential-Enrollment-and-Transfer.md](Hard-Credential-Enrollment-and-Transfer.md)):
+  2FA factors as vault objects, a `2fa code` command, real-origin soft-passkey
+  registration, provider acceptance probes, unattended re-login adapters.

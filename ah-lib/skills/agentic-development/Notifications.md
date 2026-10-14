@@ -23,11 +23,34 @@ run that stopped progressing produces `session.slow` and one that ended produces
 `session.finished`, so you can leave it alone. For a session from the
 [core loop](../Agentic-Development-With-Agent-Harbor.md#the-core-loop) or a direct
 launcher, nothing detects slowness (Agent Harbor issue
-`2026-10-12-session-slow-is-detected-only-for-ah-review`), a failed turn is not
-reported (`2026-10-07-a-failed-agent-turn-leaves-the-session-running-and-unreported`),
-and a session started empty does not end until you stop it. There, silence tells
-you nothing: check each turn's result yourself
-([Sessions § Driving a session](Sessions.md#driving-a-session)).
+`2026-10-12-session-slow-is-detected-only-for-ah-review`), a failed turn is
+reported only on some launch paths ([When a failed turn is
+reported](#when-a-failed-turn-is-reported)), and a session started empty does not
+end until you stop it. There, silence tells you nothing: check each turn's result
+yourself ([Sessions § Driving a session](Sessions.md#driving-a-session)).
+
+### When a failed turn is reported
+
+Not every launch path reports a failed agent turn yet, so silence is not proof of
+progress:
+
+- **Reported:** ACP launches — `ah agent start --agent acp`, the recorded TUI ACP
+  client, and `ah session new` (including an empty start that is prompted later).
+  A permanent provider error settles the session as `failed`, with the
+  provider's message as its failure reason (`ah session show`,
+  `ah session report`); a `--detach` launch also publishes `session.finished`.
+  A usage limit (Claude's session, weekly or Opus limit, exhausted usage
+  credits, Codex's usage limit) is permanent: the reason reads `Usage limit
+reached: …` with the provider's text, including the reset time when given.
+- **Not reported:** a retryable error (a transient rate limit such as "Server is
+  temporarily limiting requests", a provider server error, a cancellation) in an _interactive_ session ends only that turn — the
+  session reads `paused` and nothing is published. Native PTY and passthrough
+  Claude and Codex sessions, and sessions run by the REST executor, do not settle
+  on a failed turn.
+
+For the paths that are not reported, check `ah session show` and
+`ah session logs` yourself. Tracked in the Agent Harbor repository as
+`issues/2026-10-12-failed-turns-outside-acp-launches-are-unreported.org`.
 
 ## Which session to watch
 

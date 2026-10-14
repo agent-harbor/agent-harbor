@@ -117,7 +117,7 @@ Python:
 [code_review.idioms]
 enabled = true
 blocking = false
-model = "haiku"
+# Omit model to use the configured quality default (specs/Configuration.md).
 # Path to project conventions document (optional)
 conventions_file = "CONTRIBUTING.md"
 

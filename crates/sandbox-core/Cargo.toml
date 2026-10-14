@@ -17,6 +17,9 @@ net = ["sandbox-net"]
 devices = ["sandbox-devices"]
 
 [dependencies]
+# `walk::TREE_SIGNAL`: the mark of a stop sent to every process of a tree,
+# which the launcher's signal forwarding does not pass on a second time.
+ah-proc-contain = { workspace = true }
 anyhow = { workspace = true }
 nix = { version = "0.27", features = [
   "sched",

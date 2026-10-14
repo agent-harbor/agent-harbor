@@ -902,13 +902,9 @@ Notes:
   - `rw-paths`: Array of paths to bind-mount read-write (e.g., `["/home/user/project"]`)
   - `overlay-paths`: Array of paths to mount as overlayfs for apparent writes without modifying host
   - `blacklist-paths`: Array of paths blocked/hidden from the sandbox (e.g., `["~/.ssh", "~/.gnupg"]`)
-  - `tmpfs-size`: Size limit for isolated `/tmp` tmpfs mount (e.g., `"256m"`, `"1G"`)
-  - `limits`: Resource limits via cgroups v2. Default values are **policy** rather than contract — clients that care about exact limits should specify them explicitly in the request. Tests in particular SHOULD pass the full `limits` block so they are resilient to default-policy changes.
-    - `pids-max`: Maximum number of processes (default: 1024)
-    - `memory-max`: Hard memory limit. Default is **80% of the executor host's physical memory** as reported by the platform at task creation time; the server computes the value when the field is omitted from the request. Specify an explicit value (`"2G"`, `"500m"`, …) to override.
-    - `memory-high`: Memory high watermark for reclaim. Default is **half of `memory-max`** (so 40% of physical memory when `memory-max` is also defaulted).
-    - `cpu-max`: CPU quota/period (default: `"80000 100000"` = 80% of one core).
-    - `io-max`: I/O throttle settings. No default — unlimited unless specified.
+  - `tmpfs-size`: Size limit for isolated `/tmp` tmpfs mount (e.g., `"256m"`, `"1G"`). Default: host-relative (below).
+  - `limits`: Resource limits via cgroups v2: `pids-max`, `memory-max`, `memory-high`, `cpu-max`, `io-max`. Default values are **policy** rather than contract — clients that care about exact limits should specify them explicitly in the request. Tests in particular SHOULD pass the full `limits` block so they are resilient to default-policy changes.
+  - Omitted `tmpfs-size` and `limits` keys are resolved at task creation against the executor host's capacity by the [host-relative resource defaults](../Configuration.md#host-relative-resource-defaults), the same resolution the local CLI uses; the session record carries the resolved values. Explicit values are kept.
 
 - `secretShielding` (optional): Enables **Outbound Secret Shielding** for the session — the LLM proxy reversibly tokenizes local project secrets so they never reach the provider, restoring them on the response so the agent stays functional. See [Outbound-Secret-Shielding](../Outbound-Secret-Shielding.md) and the `[secret-shielding]` config in [Configuration](../Configuration.md). Server-provided values merge over the executor's user/project/org config.
   - `mode`: `"off"` | `"on"` | `"strict"`. `strict` blocks outbound bodies it cannot fully scan; it requires monitoring enabled (a `strict` request with monitoring disabled is rejected with `409`).
@@ -4839,6 +4835,40 @@ field is pinned (`pinnedBy` names the pinning layer); `409` on an
 unresolvable (they are listed); `422` on validation errors, including reserved
 built-in names, `extends` cycles and unknown keys, each naming its field.
 
+#### Execution Profiles
+
+✓ [Execution profiles](../Execution-Profiles.md) resolve from the caller's
+organization, team and (when the request names one) workspace configuration
+layers — the `execution-profiles` fragment of each — as a session of that team
+and workspace resolves them. The caller's team is its active team, re-verified
+against live membership; another team's workspace or revision answers `404`.
+
+- `POST /api/v1/execution-profiles/preview`
+  (`ExecutionProfilePreviewRequest { profile?, revision?, workspace?, overrides?, launch? }`)
+  → `200` `ExecutionProfilePreview`: the resolved `fields` with their `origins`
+  (a layer's scope, trust tier and source; a published revision; a binding;
+  an explicit override; an inline launch field), the pinned `sandbox` profile,
+  the `workspace`, the dependency `closure` (materializer, snapshot, source
+  commit, plan isolation, and each repository with its `reasons` and `inGrant`),
+  `executorRequirements`, `requiredConnections`, the `revision` the profile
+  would publish as, field-level `diagnostics` (`field`, `code`, `severity`,
+  `message`, `origins`) and `launchable`. `launch` is a `CreateTaskRequest`
+  normalized to an anonymous profile; a field it sets that the profile also
+  sets without an explicit override is an `ambiguous-field` error. Any team
+  member. **Pure**: the server clones and fetches nothing, starts no process,
+  releases no credential, registers no subscription and creates no task; the
+  closure is planned from the workspace source's last recorded resolution, and
+  is absent with a `closure-unavailable` warning when there is none.
+- `POST /api/v1/execution-profiles/{name}/publish`
+  (`PublishExecutionProfileRequest { workspace? }`) → `201` with the new
+  `ExecutionProfileRevision { revision, name, schemaVersion, document,
+publishedBy, publishedAt, created }`, or `200` with the existing one when the
+  team already published the same content. Needs `ManageTeamResources`
+  (`403` otherwise). A profile that does not resolve to a launchable contract
+  is `422` with its diagnostics. Published revisions are immutable.
+- `GET /api/v1/execution-profile-revisions/{revision}` → the team's published
+  revision, verified against its content address; `404` when the team has none.
+
 #### Marketplace
 
 - `GET /api/v1/marketplace/extensions` → browse the offered Marketplace catalog
@@ -5200,6 +5230,10 @@ Capability and infrastructure commands:
 - `ah remote repos` → `GET /api/v1/repos`; `ah workspace list|show|enroll|register|unenroll`
   → `GET /api/v1/workspaces`, `GET /api/v1/workspaces/{id}`,
   `PUT|DELETE /api/v1/workspaces/{id}/enrollment`.
+- `ah execution-profile preview|publish|revision` →
+  `POST /api/v1/execution-profiles/preview`,
+  `POST /api/v1/execution-profiles/{name}/publish`,
+  `GET /api/v1/execution-profile-revisions/{revision}`.
 - `ah remote starting-points list|show|delete` →
   `GET/DELETE /api/v1/starting-points[...]`.
 - `ah agent followers list` → QUIC `SessionFollowers` stream for

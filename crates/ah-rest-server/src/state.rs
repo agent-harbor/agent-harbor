@@ -2407,6 +2407,11 @@ pub struct AppState {
     /// Subscribers retire server state keyed by the workspace.
     pub workspace_events: Arc<crate::workspace_events::WorkspaceEvents>,
 
+    /// Counters of the side effects launches perform (task creation, clones,
+    /// process starts, credential release, subscriptions), shared with the task
+    /// executor. See [`crate::side_effects`].
+    pub side_effects: Arc<crate::side_effects::SideEffectCounters>,
+
     /// Bounded store for server-side always-on voice VAD sessions.
     pub voice_always_on: Arc<VoiceAlwaysOnStore>,
 

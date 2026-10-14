@@ -1,0 +1,69 @@
+{
+  "protocol_version": 1,
+  "operation": "materialize",
+  "params": {
+    "plan": {
+      "snapshot_id": "sha256:5c9910d8aacfc2bd84b1ef5130766eaf255fca8ede059ab723da0b259b1da443",
+      "projects": [
+        "web"
+      ],
+      "catalog": [
+        {
+          "name": "web",
+          "description": "The web application",
+          "repositories": [
+            "app"
+          ]
+        }
+      ],
+      "repositories": [
+        {
+          "id": "app",
+          "path": "app",
+          "url": "https://git.example.invalid/acme/app.git",
+          "ref": "main",
+          "commit": "2222222222222222222222222222222222222222",
+          "depends_on": [
+            "lib"
+          ],
+          "reasons": [
+            {
+              "kind": "project",
+              "project": "web"
+            }
+          ],
+          "credential": "acme-git"
+        },
+        {
+          "id": "lib",
+          "path": "libs/lib",
+          "url": "https://git.example.invalid/acme/lib.git",
+          "ref": "v2.1.0",
+          "commit": "3333333333333333333333333333333333333333",
+          "depends_on": [],
+          "reasons": [
+            {
+              "kind": "dependency",
+              "of": "app"
+            }
+          ]
+        }
+      ],
+      "build_inputs": [],
+      "required_credentials": [
+        {
+          "reference": "acme-git",
+          "repositories": [
+            "app"
+          ]
+        }
+      ],
+      "required_capabilities": [
+        "network.fetch",
+        "credentials.repository"
+      ]
+    },
+    "destination": "/var/lib/agent-harbor/prepared/.web.ah-materialize-run-42-1760000000",
+    "invocation_key": "run-42"
+  }
+}

@@ -324,6 +324,26 @@ pub struct ActiveProxyPlugin {
     pub manifest: String,
 }
 
+/// A project materializer an Extension contributes: an executable inside the
+/// Extension that speaks the project materializer protocol.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectMaterializerPart {
+    /// Registry ID: lowercase letters, digits, `-` or `_`, unique within the
+    /// Extension.
+    pub id: String,
+    /// Extension-root-relative path of the executable.
+    pub executable: String,
+    /// Arguments passed after the executable, verbatim (no shell).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// The protocol version the executable speaks.
+    pub protocol_version: u32,
+    /// Capabilities it may need (the protocol's vocabulary).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_capabilities: Vec<String>,
+}
+
 /// The declared type of an [`ExtraOption`] — mirrors the
 /// `string | bool | int | enum | secret-ref` set from
 /// `specs/Extras.md` §"Options & Schema-Driven Dialogs".
@@ -467,6 +487,13 @@ pub struct ExtraManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_proxy_plugins: Vec<ActiveProxyPlugin>,
 
+    /// `[[project_materializers]]` — project materializer executables the
+    /// Extension contributes (`specs/Workspace-Repositories.md` §"Project
+    /// materializer protocol"). A contribution is registered only while
+    /// trusted configuration enables the Extension; it never affects sessions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_materializers: Vec<ProjectMaterializerPart>,
+
     /// `[[options]]` — the typed, user-settable options schema; values
     /// interpolate into pieces via `${options.<key>}`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -518,8 +545,9 @@ impl ExtraManifest {
     /// - an `[[mcp_servers]]` entry (an MCP server is unsandboxed: `http`/`sse`
     ///   transports reach the network, and `stdio`/`local` transports execute an
     ///   arbitrary command), OR
-    /// - any code-bearing `[[plugins]]`, `[[ui_plugins]]` or
-    ///   `[[active_proxy_plugins]]` entry (requests code execution).
+    /// - any code-bearing `[[plugins]]`, `[[ui_plugins]]`,
+    ///   `[[active_proxy_plugins]]` or `[[project_materializers]]` entry
+    ///   (requests code execution).
     ///
     /// This warning never grants execution, broker access or response mutation.
     ///
@@ -534,6 +562,7 @@ impl ExtraManifest {
             || !self.plugins.is_empty()
             || !self.ui_plugins.is_empty()
             || !self.active_proxy_plugins.is_empty()
+            || !self.project_materializers.is_empty()
     }
 
     /// The platform entitlement SKU this Extra requires when it is a **paid**
@@ -826,6 +855,43 @@ impl ExtraManifest {
                 return Err(ExtraError::Validation(
                     "duplicate Active Proxy ID or manifest path".into(),
                 ));
+            }
+        }
+
+        // `[[project_materializers]]` — IDs are registry keys (lowercase, no
+        // dots, unique here) and each executable stays under the Extra root.
+        let mut materializer_ids = HashSet::new();
+        for part in &self.project_materializers {
+            let valid_id =
+                part.id
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                    && part.id.len() <= 64
+                    && part.id.chars().all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'
+                    });
+            if !valid_id {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': project materializer id '{}' must be lowercase letters, digits, '-' or '_'",
+                    self.name, part.id
+                )));
+            }
+            if !materializer_ids.insert(part.id.as_str()) {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': project materializer id '{}' is not unique within the extra",
+                    self.name, part.id
+                )));
+            }
+            validate_relative_payload_path(
+                &format!("extra '{}': project materializer executable", self.name),
+                &part.executable,
+            )?;
+            if part.protocol_version == 0 {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': project materializer '{}' needs a protocol_version",
+                    self.name, part.id
+                )));
             }
         }
 

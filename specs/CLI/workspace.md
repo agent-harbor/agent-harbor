@@ -192,6 +192,54 @@ OPTIONS
   --format <text|json>       Report format (default: text)
 ```
 
+### ah workspace materialize
+
+```text
+ah workspace materialize [OPTIONS] <DESTINATION>
+
+DESCRIPTION
+  Prepare projects of the workspace at pinned commits through a registered
+  project materializer (Workspace-Repositories.md, "Project materializer
+  protocol"). Runs describe, resolve and plan, prints the source commit, the
+  snapshot, how plan was isolated, the dependency closure with the reason each
+  repository was added, and the grants the materialization needs
+  (repositories, credential references, capabilities). Without --dry-run it
+  then materializes the plan into a staging directory beside DESTINATION,
+  verifies the result against the plan, and renames it onto DESTINATION. The
+  invocation is recorded under a durable key in this machine's data
+  directory: repeating the command (or a retry after a crash) returns the
+  published result without running the materializer again. Where no sandbox
+  is available, describe and plan run unconfined; a warning on stderr and the
+  plan isolation in the report say so.
+
+  Materializers come from the registry only: the built-in plain-git adapter
+  (served by ah itself), [project-materializers.<id>] from trusted
+  configuration, and [[project_materializers]] parts of Extensions that
+  trusted configuration enables. A descriptor in the checkout's own
+  configuration (repository scopes, an unenrolled workspace file) is reported
+  as not registered and never runs. argv is run directly, never through a
+  shell.
+
+ARGUMENTS
+  DESTINATION                Prepared workspace root. Must not exist or must be
+                             an empty directory (unless the same invocation
+                             already published it there).
+
+OPTIONS
+  --source <REPO@REV>        Workspace source repository (URL or path) and
+                             revision (default: the workspace root checkout
+                             at HEAD)
+  --project <NAME>           Project to select; repeatable (at least one)
+  --repo <ID>                Repository subset; repeatable. The closure adds
+                             their dependencies.
+  --materializer <ID>        Registered materializer (default: plain-git)
+  --invocation-key <KEY>     Durable invocation key (default: derived from the
+                             plan and the destination)
+  --dry-run                  Run describe/resolve/plan with a temporary cache;
+                             print the plan and required grants; write nothing
+  --format <text|json>       Output format (default: text)
+```
+
 ### ah workspace delta apply
 
 ```text

@@ -684,6 +684,58 @@ async fn session_captures_stdout_stderr_and_exit_code() {
     );
 }
 
+/// `run_with_stdin` hands the sandboxed command the caller's file as stdin,
+/// although the file lies in a host directory the sandbox cannot see; plain
+/// `run` keeps stdin at `/dev/null` (the control).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_run_with_stdin_delivers_a_host_file() {
+    let mut log = TestLog::new("session_run_with_stdin_delivers_a_host_file");
+    if !host_supports_unprivileged_sandboxes(&mut log) {
+        return;
+    }
+    let workspace = tempfile::TempDir::new().expect("workspace");
+    let hidden = host_scratch_dir();
+    let request = hidden.path().join("request.json");
+    std::fs::write(&request, "{\"op\":\"plan\"}\n").expect("write request");
+    let sandbox = isolated_sandbox(workspace.path(), &[]);
+    let script = format!(
+        "cat; test -e '{}' && echo visible >&2; exit 0",
+        request.display()
+    );
+
+    let output = sandbox
+        .run_with_stdin(
+            &sh(&script),
+            std::fs::File::open(&request).expect("open request"),
+            Some(Duration::from_secs(60)),
+        )
+        .await
+        .expect("run with stdin");
+    log.record("with stdin", &output);
+    check!(log, output.success(), "the command must succeed");
+    check!(
+        log,
+        output.stdout_lossy() == "{\"op\":\"plan\"}\n",
+        "stdin must be the caller's file, byte for byte"
+    );
+    check!(
+        log,
+        !output.stderr_lossy().contains("visible"),
+        "the file's own path must stay hidden from the sandbox"
+    );
+
+    let control = sandbox
+        .run(&sh("cat; exit 0"), Some(Duration::from_secs(60)))
+        .await
+        .expect("run without stdin");
+    log.record("control", &control);
+    check!(
+        log,
+        control.success() && control.stdout_lossy().is_empty(),
+        "plain run reads /dev/null"
+    );
+}
+
 /// The command's environment is exactly the caller's variables plus the
 /// sandbox marker and, when the caller sets no `PATH`, the default one, which
 /// is also the `PATH` the program is looked up on (not the supervisor's).

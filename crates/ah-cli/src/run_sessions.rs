@@ -346,13 +346,14 @@ impl RunSessions {
         // (launcher, then child) and an unguarded insert would leave two rows
         // for one session.
         if has_task && !already_recorded {
+            let vcs = launch_vcs(repo_root).await;
             let launch = TaskLaunchParamsRecord {
                 id: 0,
                 session_id: self.run_id.clone(),
                 prompt: prompt.clone(),
-                repo_url: None,
-                branch: None,
-                commit: None,
+                repo_url: vcs.repo_url,
+                branch: vcs.branch,
+                commit: vcs.commit,
                 delivery: Some("local".to_string()),
                 instances: Some(reviewers.len() as i64),
                 labels: None,
@@ -1008,6 +1009,34 @@ fn run_runtime_config(descriptor: &LaunchRunDescriptor<'_>) -> String {
     serde_json::Value::Object(map).to_string()
 }
 
+/// Capture launch-time VCS identity; later working-copy changes must not
+/// rewrite the historical session's branch or commit.
+async fn launch_vcs(workspace: &std::path::Path) -> ah_rest_api_contract::VcsInfo {
+    async fn field(workspace: &std::path::Path, args: &[&str]) -> Option<String> {
+        let mut command = tokio::process::Command::new("git");
+        let output = command.arg("-C").arg(workspace).args(args).kill_on_drop(true).output();
+        let output = tokio::time::timeout(std::time::Duration::from_secs(5), output)
+            .await
+            .ok()?
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let value = String::from_utf8(output.stdout).ok()?.trim().to_string();
+        (!value.is_empty()).then_some(value)
+    }
+    let (repo_url, branch, commit) = tokio::join!(
+        field(workspace, &["remote", "get-url", "origin"]),
+        field(workspace, &["symbolic-ref", "--short", "HEAD"]),
+        field(workspace, &["rev-parse", "--verify", "HEAD"]),
+    );
+    ah_rest_api_contract::VcsInfo {
+        repo_url: repo_url.and_then(|value| ah_rest_api_contract::redact_remote_url(&value)),
+        branch,
+        commit,
+    }
+}
+
 /// The prompt the run's task row carries: substrate-authored, naming the scope
 /// and the reviewers, never quoting the material under review.
 fn review_task_prompt(summary: &str, reviewers: &[String]) -> String {
@@ -1086,6 +1115,130 @@ pub const DETACHED_CHILD_GRACE: Duration = Duration::from_millis(250);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn selected_model_metadata_survives_database_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = std::env::temp_dir().join(format!(
+            "selected-model-metadata-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let path = directory.path().join("daemon.sqlite");
+        let run_id = "selected-model-metadata";
+        let runs = RunSessions::with_database_path(&path, run_id).await.unwrap();
+        runs.register_run("model test", directory.path(), AgentSoftware::Acp, &[]).await;
+        let tenant = TenantContext::default();
+        ah_local_db::SessionStore::new(runs.db.database().pool(), &tenant)
+            .update_selected_model(run_id, "explicit-account-model")
+            .await
+            .unwrap();
+        let db =
+            ah_local_db::Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default())
+                .await
+                .unwrap();
+        let tenant = TenantContext::default();
+        let store = ah_local_db::SessionStore::new(db.pool(), &tenant);
+        let row = store.get(run_id).await.unwrap().unwrap();
+        std::fs::write(&log, row.agent_config.as_deref().unwrap()).unwrap();
+        let choice: AgentChoice =
+            serde_json::from_str(row.agent_config.as_deref().unwrap()).unwrap();
+        assert_eq!(choice.model, "explicit-account-model", "{}", log.display());
+        assert_eq!(choice.agent.software, AgentSoftware::Acp);
+    }
+
+    #[tokio::test]
+    async fn launch_metadata_records_git_origin_branch_and_commit() {
+        let log_path = std::env::temp_dir().join(format!(
+            "launch_metadata_records_git_origin_branch_and_commit-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &log_path,
+            "Running launch_metadata_records_git_origin_branch_and_commit\n",
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        for args in [
+            vec!["init", "--initial-branch=activity-test"],
+            vec![
+                "remote",
+                "add",
+                "origin",
+                "https://user:secret-token@example.invalid/project.git",
+            ],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "fixture",
+            ],
+        ] {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let vcs = launch_vcs(repo).await;
+        assert_eq!(
+            vcs.repo_url.as_deref(),
+            Some("https://example.invalid/project.git")
+        );
+        for (remote, expected) in [
+            (
+                "https://user:p%40ss@example.invalid/repo?token=secret#secret",
+                Some("https://example.invalid/repo"),
+            ),
+            (
+                "ssh://user:secret@example.invalid/repo",
+                Some("ssh://example.invalid/repo"),
+            ),
+            (
+                "git@example.invalid:repo.git",
+                Some("git@example.invalid:repo.git"),
+            ),
+            ("https://user:secret@/repo", None),
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(repo)
+                    .args(["remote", "set-url", "origin", remote])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert_eq!(launch_vcs(repo).await.repo_url.as_deref(), expected);
+            let legacy = ah_rest_api_contract::VcsInfo {
+                repo_url: Some(remote.into()),
+                branch: None,
+                commit: None,
+            };
+            let json = serde_json::to_value(legacy).unwrap();
+            assert_eq!(
+                json["repo_url"].as_str(),
+                expected,
+                "legacy responses must also be sanitized"
+            );
+        }
+        assert_eq!(vcs.branch.as_deref(), Some("activity-test"));
+        assert_eq!(vcs.commit.as_ref().map(String::len), Some(40));
+        let plain = tempfile::tempdir().unwrap();
+        assert_eq!(launch_vcs(plain.path()).await.commit, None);
+    }
 
     #[test]
     fn a_child_id_names_its_run_and_its_role() {

@@ -1,0 +1,31 @@
+#+TITLE: A direct launch with a --branch that does not exist hangs with no output instead of failing
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-13
+  :observed_in: installed ah 0.6.7 (/nix/store/ss7hbc2j4amc7x7gm7cdlhqs2qhb1w18-agent-harbor-0.6.7)
+  :area: direct launchers' `--branch` resolution (crates/ah-cli/src/agent_launchers.rs, branch_context.rs), detached launch
+  :END:
+
+* Observed
+
+  =ah branch create --name ws-w7 …= failed (the ZFS snapshot could not be taken), so no branch
+  =ws-w7= existed. The following launch was accepted and printed its coordinates:
+
+  #+begin_src text
+  $ ah claude --branch ws-w7 --detach --non-interactive --allow-network yes --prompt-file …
+  session   b88b5763-4014-49cb-b026-061e8225aafb
+  #+end_src
+
+  The detached =ah= process (pid 3146181) then sat with five threads, no child process and an
+  empty =detached-run.log= until it was stopped about ten minutes later. =ah session list=
+  showed it =Running= throughout; no =session.finished= or error was published.
+
+* Expected
+
+  An unknown branch name is a usage error: the launch must fail immediately, naming the
+  branch and the listing command (=ah branch list=), before it detaches or registers a
+  session — as =ah branch exec= already does (tests: =branch_exec_unknown_branch_fails_naming_the_listing=).
+  Agent-Session-Supervision: a session that cannot start must reach a terminal state with a
+  reason rather than stay =Running=.

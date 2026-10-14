@@ -1,0 +1,11 @@
+{
+  "protocol_version": 1,
+  "operation": "describe",
+  "error": {
+    "code": "unsupported-protocol-version",
+    "message": "protocol version 2 is not supported; this materializer speaks [1]",
+    "supported_versions": [
+      1
+    ]
+  }
+}

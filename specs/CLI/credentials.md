@@ -163,6 +163,13 @@ ah credentials unlock-method rotate <os-keychain|tpm|passkey> [--passphrase <P>]
 DESCRIPTION
   Inspect or change the vault unlock methods. Multiple backends may be co-enrolled so
   any one can unlock the UMK.
+
+  Enrolling or rotating a backend adds a new wrapping of the UMK, so it always
+  requires the passphrase (flag → AH_VAULT_PASSPHRASE → prompt).
+
+  `os-keychain` uses the macOS Keychain or the Windows Credential Manager, which
+  every build links. On Linux it uses the Secret Service and requires a build with
+  the `vault-os-keychain` Cargo feature.
 ```
 
 ### ah credentials unlock / lock
@@ -173,6 +180,30 @@ ah credentials lock
 
 DESCRIPTION
   Unlock or lock the local vault session.
+
+VAULT UNLOCK ORDER
+  Every command that opens the vault for ordinary use (`unlock --method auto`,
+  `sync`/`pull`/`push`, `share`, service credentials, refresh, sealing after
+  `mint`/`add`/`import`, launching agents with vault-backed Extras, and the
+  daemon's background sync) unlocks it the same way:
+
+  1. `--passphrase` / `--vault-passphrase`, else a non-empty AH_VAULT_PASSPHRASE.
+     A wrong passphrase is an error; the keystore is not tried instead.
+  2. The OS keystore, when `os-keychain` is enrolled and the preferred method is
+     not `password` (`unlock-method set password` keeps the enrollment but turns
+     this step off). No prompt.
+  3. An interactive passphrase prompt. Without a passphrase on stdin the command
+     fails with "no vault passphrase provided". Commands that can proceed
+     with a locked vault (push-only sync, sealing after a store) prompt only on
+     a terminal, and the daemon never prompts.
+
+  If the keystore step fails (entry missing, access denied), the command falls
+  back to step 3 and, when that fails too, reports both causes.
+
+  Commands that create a new way to decrypt the vault or re-wrap the UMK (`init`,
+  `unlock-method set|rotate`, `recovery export|rotate|org-escrow-enable`,
+  `device revoke`) and the passphrase-encrypted 2FA factor store (`2fa add-*`)
+  always require the passphrase.
 ```
 
 ### ah credentials recovery

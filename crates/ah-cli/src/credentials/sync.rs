@@ -26,10 +26,10 @@ use ah_vault::Vault;
 use ah_vault_sync_client::{SyncDirection, SyncReport, VaultSyncClient, VaultSyncTransport};
 use anyhow::{Context, Result};
 use serde_json::json;
-use std::io::Write;
 
 use crate::config::ConfigResult;
 use crate::credentials::vault_bridge;
+use crate::credentials::vault_unlock;
 use crate::login::session::SessionStore;
 
 /// Parsed `ah credentials sync` arguments.
@@ -129,17 +129,23 @@ pub async fn run_sync_command(
     let direction = args.direction();
     let pulls = matches!(direction, SyncDirection::Pull | SyncDirection::Both);
     let pushes = matches!(direction, SyncDirection::Push | SyncDirection::Both);
-    let passphrase = if pulls {
+    // Either path may unlock through the enrolled OS keystore; then there is no
+    // passphrase in hand, and registry entries encrypted at rest are skipped
+    // with a warning by the bridge (as when no passphrase is available).
+    let unlocked = if pulls {
         Some(
-            resolve_vault_passphrase(args.passphrase.clone())
-                .context("a passphrase is required to pull + verify objects")?,
+            vault_unlock::unlock_vault(&mut vault, args.passphrase.clone())
+                .context("the vault must be unlocked to pull + verify objects")?,
         )
     } else {
-        vault_bridge::resolve_optional_vault_passphrase(args.passphrase.clone())?
+        vault_unlock::try_unlock_vault(
+            &mut vault,
+            args.passphrase.clone(),
+            vault_unlock::PromptPolicy::IfTerminal,
+        )
+        .context("unlock vault for sync")?
     };
-    if let Some(pass) = &passphrase {
-        vault.unlock(pass).context("unlock vault for sync")?;
-    }
+    let passphrase = unlocked.as_ref().and_then(|how| how.passphrase().map(str::to_string));
 
     let mut bridge = vault_bridge::BridgeReport::default();
     if pushes {
@@ -193,11 +199,11 @@ pub async fn run_sync_command(
     print_report(&report, Some(&bridge), &server, args.json, "sync")
 }
 
-/// Resolve the vault passphrase: explicit flag → `AH_VAULT_PASSPHRASE` → prompt.
 /// Resolve the sync target to `(base_url, api_key)`.
 ///
 /// A `[servers.<name>]` catalog entry (written by `ah servers add`) takes
-/// precedence: an `api_key` entry returns its key so the transport uses the OSS
+/// precedence: an `api_key` entry returns its key (from `api_key_file` when set,
+/// else the inline `api_key`) so the transport uses the OSS
 /// `Authorization: ApiKey <key>` scheme; an `oauth2`/`header` entry returns its
 /// URL with no key (the SessionStore JWT path). A raw URL or an unknown name
 /// falls through to [`crate::login::resolve_server`].
@@ -205,39 +211,19 @@ fn resolve_sync_target(
     server_arg: Option<&str>,
     config: &ConfigResult,
 ) -> Result<(String, Option<String>)> {
-    use ah_config_types::server::ServerAuthMode;
     if let Some(name) = server_arg {
         let catalog = crate::server_catalog::load_catalog(&config.paths.user).unwrap_or_default();
         if let Some(entry) = catalog.get(name) {
-            let api_key = match entry.auth_mode {
-                ServerAuthMode::ApiKey => entry.api_key.clone(),
-                _ => None,
-            };
+            // `api_key_file` (preferred) then inline `api_key`; other modes
+            // resolve to no key without touching any file.
+            let api_key = entry
+                .resolve_api_key()
+                .map_err(|err| anyhow::anyhow!("server '{name}': {err}"))?;
             return Ok((entry.url.clone(), api_key));
         }
     }
     let url = crate::login::resolve_server(server_arg, config)?;
     Ok((url, None))
-}
-
-fn resolve_vault_passphrase(provided: Option<String>) -> Result<String> {
-    if let Some(p) = provided {
-        return Ok(p);
-    }
-    if let Ok(v) = std::env::var("AH_VAULT_PASSPHRASE") {
-        if !v.is_empty() {
-            return Ok(v);
-        }
-    }
-    eprint!("Vault passphrase: ");
-    std::io::stderr().flush()?;
-    let mut buf = String::new();
-    std::io::stdin().read_line(&mut buf)?;
-    let pass = buf.trim_end_matches(['\n', '\r']).to_string();
-    if pass.is_empty() {
-        anyhow::bail!("no vault passphrase provided");
-    }
-    Ok(pass)
 }
 
 /// Print a [`SyncReport`] (plus the registry-bridge summary, when a real sync

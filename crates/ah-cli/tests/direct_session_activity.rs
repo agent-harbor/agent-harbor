@@ -1,0 +1,612 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Real recorder + native fake-agent output + daemon AHR + REST + CLI readers.
+//! No provider credentials and no long-lived external daemon are required.
+#![cfg(unix)]
+
+use ah_rest_api_contract::SessionEvent;
+use ah_server::recorder::RecordingAggregator;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+fn log_output(log: &Path, label: &str, output: &std::process::Output) {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
+    writeln!(
+        file,
+        "{label}: status={}\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+    .unwrap();
+}
+
+fn initialize_workspace(workspace: &Path) {
+    for args in [
+        vec!["init", "--initial-branch=activity-test"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ],
+    ] {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(workspace)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+struct Services(Vec<tokio::task::JoinHandle<()>>);
+impl Drop for Services {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
+
+async fn services(home: &Path) -> (Services, String, PathBuf, PathBuf, PathBuf) {
+    let recordings = home.join("recordings");
+    std::fs::create_dir_all(&recordings).unwrap();
+    let control = home.join("control.sock");
+    let task = home.join("task.sock");
+    let pid = home.join("daemon.pid");
+    let mut control_listener = ah_ipc::IpcListener::bind(&control).unwrap();
+    let mut listener = ah_ipc::IpcListener::bind(&task).unwrap();
+    ah_server::pidfile::write_pid_file_atomic(
+        &pid,
+        &ah_server::pidfile::DaemonPidFile {
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            started_at: chrono::Utc::now().to_rfc3339(),
+            control_sock: control.clone(),
+            rest: None,
+            fleet: None,
+            acp_sock: None,
+            task_manager_sock: Some(task.clone()),
+        },
+    )
+    .unwrap();
+    let aggregator = RecordingAggregator::new(recordings.clone());
+    let control_handle =
+        tokio::spawn(async move { while control_listener.accept().await.is_ok() {} });
+    let recorder_handle = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        while let Ok(stream) = listener.accept().await {
+            let aggregator = aggregator.clone();
+            connections.spawn(async move {
+                let _ = aggregator.handle_connection(stream).await;
+            });
+        }
+    });
+    let config = ah_rest_server::ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_path: home.join("daemon.sqlite").to_string_lossy().into_owned(),
+        recordings_dir: Some(recordings),
+        ..Default::default()
+    };
+    let deps = ah_rest_server::dependencies::DefaultServerDependencies::new_read_only(config)
+        .await
+        .unwrap();
+    let (state, _abort) = deps.into_state_with_abort_handles();
+    let server = ah_rest_server::Server::with_state(state.config.clone(), state).await.unwrap();
+    let bound = server.bind().await.unwrap();
+    let url = format!("http://{}", bound.local_addr());
+    let rest_handle = tokio::spawn(async move {
+        bound.serve().await.unwrap();
+    });
+    (
+        Services(vec![control_handle, recorder_handle, rest_handle]),
+        url,
+        task,
+        pid,
+        control,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_fm1_activity_reaches_history_logs_and_conversation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("ah-home");
+    let (_services, url, task, pid, control) = services(&home).await;
+    let native = tmp.path().join("codex");
+    std::fs::create_dir_all(native.join("sessions")).unwrap();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    initialize_workspace(&work);
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../ah-tui/tests/fixtures/dual_ui/codex.rollout.jsonl");
+    let fixture_text = std::fs::read_to_string(fixture).unwrap();
+    let mut lines = fixture_text.lines();
+    let mut header: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    header["timestamp"] =
+        serde_json::json!((chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339());
+    header["payload"]["meta"]["cwd"] = serde_json::json!(work);
+    let staged = tmp.path().join("rollout.jsonl");
+    std::fs::write(
+        &staged,
+        format!("{}\n{}\n", header, lines.collect::<Vec<_>>().join("\n")),
+    )
+    .unwrap();
+    let id = "direct-fm1-activity";
+    let out = home.join("recordings").join(id).join("recording.ahr");
+    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(45), tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"))
+        .args(["agent", "record", "--agent-software", "codex", "--headless", "--session-id", id])
+        .arg("--task-manager-socket").arg(&task).arg("--out-file").arg(&out)
+        .arg("--env").arg(format!("CODEX_HOME={}", native.display()))
+        .args(["--", "sh", "-c", "sleep 0.3; cp \"$AH_TEST_ROLLOUT\" \"$CODEX_HOME/sessions/rollout-2026-10-12T00-00-00-fixture.jsonl\"; sleep 2"])
+        .env("AH_HOME", &home).env("CODEX_HOME", &native).env("AH_TEST_ROLLOUT", staged)
+        .env("AH_DAEMON_PID_FILE", pid).env("AH_DAEMON_CONTROL_SOCK", control)
+        .current_dir(&work).kill_on_drop(true).output()).await.unwrap().unwrap();
+    let log = std::env::temp_dir().join(format!(
+        "direct-session-activity-{}.log",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&log, [&output.stdout[..], &output.stderr[..]].concat()).unwrap();
+    assert!(
+        output.status.success(),
+        "recorder failed: {}",
+        log.display()
+    );
+    let client = reqwest::Client::new();
+    let history: serde_json::Value = client
+        .get(format!("{url}/api/v1/sessions/{id}/events/history"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    std::fs::write(
+        &log,
+        format!(
+            "{}\nhistory={history}",
+            std::fs::read_to_string(&log).unwrap()
+        ),
+    )
+    .unwrap();
+    let events = history["events"].as_array().expect("history events");
+    assert!(
+        events.iter().any(|event| event["type"] == "tool_use"),
+        "history missing tool use: {}",
+        log.display()
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| event["timestamp"].as_u64().unwrap() > 1_000_000_000_000)
+    );
+    let logs = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"))
+        .args(["session", "logs", id, "--remote-server", &url, "--json"])
+        .env("AH_HOME", &home)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        logs.status.success(),
+        "CLI logs: {}",
+        String::from_utf8_lossy(&logs.stderr)
+    );
+    let logs: serde_json::Value = serde_json::from_slice(&logs.stdout).unwrap();
+    assert!(
+        !logs["items"].as_array().expect("logs list").is_empty(),
+        "{logs}"
+    );
+    let conversation = client
+        .get(format!("{url}/api/v1/sessions/{id}/conversation"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        conversation.contains("I executed the echo command"),
+        "conversation missing assistant messages: {conversation}"
+    );
+    let persisted =
+        ah_rest_server::ahr_events::reconstruct_session_events(&out.with_file_name("events.ahr"))
+            .unwrap();
+    assert!(persisted.iter().any(|event| matches!(event, SessionEvent::Log(_))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_stop_hook_projects_awaiting_input_into_session_show() {
+    claude_stop_hook_projects_awaiting_input(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn passthrough_claude_stop_hook_projects_awaiting_input_into_session_show() {
+    claude_stop_hook_projects_awaiting_input(true).await;
+}
+
+async fn claude_stop_hook_projects_awaiting_input(passthrough: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("ah-home");
+    let (_services, url, task, pid, control) = services(&home).await;
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    initialize_workspace(&work);
+    let fake = tmp.path().join("claude");
+    let stage = tmp.path().join("stage");
+    let release = tmp.path().join("release");
+    let exit = tmp.path().join("exit");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys, time
+if '--version' in sys.argv:
+    print('2.1.272 (Claude Code)'); sys.exit(0)
+if '--settings' in sys.argv:
+    settings = json.loads(sys.argv[sys.argv.index('--settings') + 1])
+else:
+    settings = json.loads((pathlib.Path.home() / '.claude/settings.json').read_text())
+def hook(name):
+    for group in settings.get('hooks', {{}}).get(name, []):
+        for entry in group.get('hooks', []):
+            subprocess.run(entry['command'], shell=True, input='{{}}', text=True, check=True)
+hook('UserPromptSubmit')
+hook('Stop')
+pathlib.Path({stage:?}).write_text('stopped')
+while not pathlib.Path({release:?}).exists(): time.sleep(.05)
+hook('UserPromptSubmit')
+pathlib.Path({stage:?}).write_text('resumed')
+while not pathlib.Path({exit:?}).exists(): time.sleep(.05)
+"#,
+        stage = stage.to_string_lossy(),
+        release = release.to_string_lossy(),
+        exit = exit.to_string_lossy()
+    );
+    std::fs::write(&fake, script).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let id = "claude-hook-activity";
+    let out = home.join("recordings").join(id).join("recording.ahr");
+    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+    let log = std::env::temp_dir().join(format!("claude-stop-hook-{}.log", uuid::Uuid::new_v4()));
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"));
+    command.args(["agent", "record"]);
+    if passthrough {
+        command.arg("--passthrough").arg("--session-socket").arg(home.join("view.sock"));
+    }
+    let mut child = command
+        .args([
+            "--agent-software",
+            "claude",
+            "--headless",
+            "--session-id",
+            id,
+        ])
+        .arg("--task-manager-socket")
+        .arg(&task)
+        .arg("--out-file")
+        .arg(out)
+        .arg("--")
+        .arg(env!("CARGO_BIN_EXE_ah"))
+        .args([
+            "claude",
+            "--no-record",
+            "--no-monitoring",
+            "--no-sandbox",
+            "--non-interactive",
+            "--no-viewer",
+            "--working-copy",
+            "in-place",
+            "hook test",
+        ])
+        .env("AH_HOME", &home)
+        .env("AH_CLAUDE_BINARY", fake)
+        .env("AH_DAEMON_PID_FILE", pid)
+        .env("AH_DAEMON_CONTROL_SOCK", control)
+        .current_dir(&work)
+        .stdout(std::fs::File::create(&log).unwrap())
+        .stderr(std::fs::OpenOptions::new().append(true).open(&log).unwrap())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    for (marker, awaiting) in [("stopped", true), ("resumed", false)] {
+        tokio::time::timeout(Duration::from_secs(40), async {
+            loop {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "fake agent exited: {}",
+                    log.display()
+                );
+                if std::fs::read_to_string(&stage).ok().as_deref() == Some(marker) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("hook stage timed out");
+        // Hook acknowledgement precedes the recorder's asynchronous daemon flush.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let show = loop {
+            let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"))
+                .args(["session", "show", id, "--remote-server", &url, "--json"])
+                .env("AH_HOME", &home)
+                .kill_on_drop(true)
+                .output()
+                .await
+                .unwrap();
+            log_output(&log, "show", &output);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let show: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            if show["awaiting_input"] == awaiting || tokio::time::Instant::now() >= deadline {
+                break show;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(
+            show["awaiting_input"],
+            awaiting,
+            "{show}; log={}",
+            log.display()
+        );
+        std::fs::write(&release, "resume").unwrap();
+    }
+    std::fs::write(exit, "exit").unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(15), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+}
+
+#[path = "common/private_daemon.rs"]
+mod private_daemon;
+
+/// Empty-start ACP: a rejected first turn must settle the detached owner, its
+/// report and its notification queue even though the bridge remains alive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acp_model_error_finishes_session_and_publishes_report_and_monitor_event() {
+    use std::os::unix::fs::PermissionsExt;
+    let log = std::env::temp_dir().join(format!("acp-direct-failure-{}.log", uuid::Uuid::new_v4()));
+    std::fs::write(&log, "Empty-start ACP failure integration\n").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    initialize_workspace(tmp.path());
+    let home = tmp.path().join("home");
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    let daemon = private_daemon::PrivateDaemon::new(&home);
+    let config = home.join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    let trace = tmp.path().join("acp-requests.jsonl");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys
+if '--version' in sys.argv:
+    print('2.1.272 (Claude Code)'); sys.exit(0)
+assert not any(key in os.environ for key in ('AH_HOME', 'AH_DAEMON_PID_FILE', 'AH_DAEMON_CONTROL_SOCK', 'AH_DAEMON_DB_PATH', 'AH_TASK_MANAGER_DIRECT_SOCKET'))
+for line in sys.stdin:
+    request = json.loads(line)
+    with open({trace:?}, 'a') as trace: trace.write(line)
+    method = request.get('method')
+    if 'id' not in request: continue
+    response = {{'jsonrpc': '2.0', 'id': request['id']}}
+    if method == 'initialize':
+        response['result'] = {{'protocolVersion': 1, 'agentCapabilities': {{}}, 'authMethods': []}}
+    elif method == 'session/new':
+        response['result'] = {{'sessionId': 'fake-session'}}
+    elif method == 'session/set_model':
+        response['result'] = {{}}
+    else:
+        response['error'] = {{'code': -32000, 'message': '404 not_found_error: model not available for fake account'}}
+    print(json.dumps(response), flush=True)
+"#,
+        trace = trace.to_string_lossy()
+    );
+    for name in ["claude", "claude-code-acp", "claude-agent-acp"] {
+        let executable = bin.join(name);
+        std::fs::write(&executable, &script).unwrap();
+        std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::join_paths(
+        std::iter::once(bin.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let command = |args: &[&str]| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ah"));
+        daemon.configure(&mut command);
+        command
+            .current_dir(tmp.path())
+            .env("HOME", &home)
+            .env("PATH", &path)
+            .env("AH_CLAUDE_BINARY", bin.join("claude"))
+            .env_remove("AH_SESSION_ID")
+            .env_remove("AH_SUPERVISOR_SESSION_ID")
+            .env_remove("IN_AGENT_SHELL")
+            .args(args);
+        let mut command = tokio::process::Command::from(command);
+        command.kill_on_drop(true);
+        command
+    };
+    let output = tokio::time::timeout(
+        Duration::from_secs(90),
+        command(&[
+            "session",
+            "new",
+            "--agent",
+            "claude",
+            "--non-interactive",
+            "--detach",
+            "--no-sandbox",
+            "--working-copy",
+            "in-place",
+            "--json",
+        ])
+        .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    log_output(&log, "launch", &output);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let launched: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let id = launched["session_id"].as_str().unwrap();
+    // Guard also kills the detached owner on an assertion failure, before its
+    // isolated daemon is dropped. The marker's start-time check prevents PID reuse.
+    struct OwnerCleanup(PathBuf, PathBuf);
+    impl Drop for OwnerCleanup {
+        fn drop(&mut self) {
+            use std::io::Write;
+            if let (Ok(mut log), Ok(output)) = (
+                std::fs::OpenOptions::new().append(true).open(&self.1),
+                std::fs::read(self.0.join("detached-run.log")),
+            ) {
+                let _ = log.write_all(&output);
+            }
+            if ah_cli::detach::owner_marker_names_a_live_process(&self.0) {
+                if let Ok(marker) =
+                    std::fs::read_to_string(ah_cli::detach::owner_marker_path(&self.0))
+                {
+                    if let Some(pid) = marker.split_whitespace().next() {
+                        let _ = std::process::Command::new("kill").arg(pid).status();
+                    }
+                }
+            }
+        }
+    }
+    let _owner = OwnerCleanup(home.join("detached-runs").join(id), log.clone());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let text = std::fs::read_to_string(&trace).unwrap_or_default();
+            if text.contains("session/set_model") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "known ACP launch must select a model explicitly; log={}",
+            log.display()
+        )
+    });
+    let requests: Vec<serde_json::Value> = std::fs::read_to_string(&trace)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let selection = requests
+        .iter()
+        .find(|request| request["method"] == "session/set_model")
+        .unwrap();
+    assert_eq!(
+        selection["params"]["modelId"],
+        ah_domain_types::model_defaults::provider_model("claude")
+    );
+    let prompt = command(&["session", "prompt", id, "First prompt title\nmore detail"])
+        .output()
+        .await
+        .unwrap();
+    log_output(&log, "prompt", &prompt);
+    assert!(
+        prompt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prompt.stderr)
+    );
+    let report_path = home.join("session-reports").join(format!("{id}.json"));
+    let report = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let report = std::fs::read(&report_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+            if let Some(report) = report.filter(|report| report["state"] == "finished") {
+                break report;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "failed turn must publish its report without session stop; log={}",
+            log.display()
+        )
+    });
+    assert_eq!(report["outcome"], "failed");
+    assert!(
+        report["failure"].as_str().unwrap().contains("404 not_found_error"),
+        "{report}"
+    );
+    let show = command(&["session", "show", id, "--json"]).output().await.unwrap();
+    log_output(&log, "show", &show);
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let show: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(
+        show["agent"]["model"],
+        ah_domain_types::model_defaults::provider_model("claude"),
+        "{show}"
+    );
+    let db = ah_local_db::Database::open_sqlite_path(
+        &home.join("daemon.sqlite"),
+        &ah_local_db::PoolConfig::default(),
+    )
+    .await
+    .unwrap();
+    let tenant = ah_local_db::TenantContext::default();
+    let row = ah_local_db::SessionStore::new(db.pool(), &tenant)
+        .get(id)
+        .await
+        .unwrap()
+        .unwrap();
+    let stored: serde_json::Value =
+        serde_json::from_str(row.agent_config.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        stored["model"],
+        ah_domain_types::model_defaults::provider_model("claude"),
+        "persisted metadata; log={}",
+        log.display()
+    );
+    assert_eq!(show["status"], "failed", "{show}");
+    assert!(show["failure_reason"].as_str().unwrap().contains("404 not_found_error"));
+    assert_eq!(show["task"]["prompt"], "First prompt title");
+    let monitor = command(&["agent", "monitor", "--session", id]).output().await.unwrap();
+    log_output(&log, "monitor", &monitor);
+    assert!(
+        monitor.status.success(),
+        "{}",
+        String::from_utf8_lossy(&monitor.stderr)
+    );
+    assert!(String::from_utf8_lossy(&monitor.stdout).contains("session.finished"));
+}

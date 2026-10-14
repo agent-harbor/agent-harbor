@@ -419,7 +419,7 @@ impl RecordingAggregator {
 
         let disconnected_status = loop {
             match TaskManagerMessage::read_from(&mut stream).await {
-                Ok(msg) => self.dispatch(&session_id, msg),
+                Ok(msg) => self.dispatch(&session_id, msg).await,
                 Err(err) if is_eof(&err) => {
                     debug!(session_id = %session_id, "recorder closed task_manager_sock connection");
                     break SessionStatus::Stopped;
@@ -752,10 +752,52 @@ impl RecordingAggregator {
         true
     }
 
-    fn dispatch(&self, session_id: &str, msg: TaskManagerMessage) {
+    async fn persist_selected_model(&self, session_id: &str, event: &SessionEvent) {
+        let SessionEvent::Orchestration(metadata) = event else {
+            return;
+        };
+        if metadata.kind.as_slice() != b"model_selected" {
+            return;
+        }
+        let Some(index) = &self.inner.recordings_index else {
+            return;
+        };
+        let Some(payload) = metadata.payload.as_deref() else {
+            return;
+        };
+        let Ok(payload) = serde_json::from_slice::<serde_json::Value>(payload) else {
+            return;
+        };
+        let Some(model) = payload["model"].as_str().filter(|model| !model.trim().is_empty()) else {
+            return;
+        };
+        // The runner names only its session; the row names the owning tenant.
+        let tenant =
+            match ah_local_db::SessionStore::tenant_id_for_session(&index.pool, session_id).await {
+                Ok(Some(org_id)) => match ah_local_db::TenantId::new(org_id) {
+                    Ok(org_id) => ah_local_db::TenantContext::new(org_id),
+                    Err(error) => {
+                        warn!(%session_id, %error, "Session row names an invalid tenant");
+                        return;
+                    }
+                },
+                Ok(None) => return,
+                Err(error) => {
+                    warn!(%session_id, %error, "Could not resolve the session's tenant");
+                    return;
+                }
+            };
+        let store = ah_local_db::SessionStore::new(&index.pool, &tenant);
+        if let Err(error) = store.update_selected_model(session_id, model).await {
+            warn!(%session_id, %error, "Could not persist acknowledged session model");
+        }
+    }
+
+    async fn dispatch(&self, session_id: &str, msg: TaskManagerMessage) {
         match msg {
             TaskManagerMessage::SessionEvent(event) => {
                 self.write_event(session_id, &event);
+                self.persist_selected_model(session_id, &event).await;
             }
             TaskManagerMessage::SessionEventSeq(payload) => {
                 if !self.try_accept_seq(session_id, payload.seq) {
@@ -770,6 +812,7 @@ impl RecordingAggregator {
                 match payload.decode_event() {
                     Ok(event) => {
                         self.write_event(session_id, &event);
+                        self.persist_selected_model(session_id, &event).await;
                         self.enqueue_upstream(session_id, seq, &event);
                     }
                     Err(err) => {
@@ -1239,7 +1282,7 @@ impl DaemonSessionClient {
     /// Drain `pending` over the current connection. Reconnects on
     /// transport failure. Bounded by `overall_timeout` per reconnect
     /// attempt, with exponential backoff between retries.
-    async fn flush_pending(&mut self) -> Result<()> {
+    pub async fn flush_pending(&mut self) -> Result<()> {
         if self.pending.is_empty() {
             return Ok(());
         }

@@ -57,7 +57,10 @@ fn test_openai_request_to_anthropic() {
     let response = openai_to_anthropic::convert_request(request).expect("conversion");
     let params = response.payload;
 
-    assert_eq!(params.model, "claude-3.5-sonnet-20241022");
+    assert_eq!(
+        params.model,
+        ah_domain_types::model_defaults::provider_model("anthropic")
+    );
     assert_eq!(params.max_tokens, 128);
     assert_eq!(params.messages.len(), 3);
 

@@ -1112,11 +1112,23 @@ impl Drop for MultiServerSubscriber {
 fn server_auth_headers(entry: &ServerEntry) -> Vec<(String, String)> {
     let mut headers = Vec::new();
     match entry.auth_mode {
-        ServerAuthMode::ApiKey => {
-            if let Some(key) = entry.api_key.as_deref() {
+        // `resolve_api_key` honours `api_key_file` (preferred) before the
+        // inline `api_key`. An unreadable key file leaves the server
+        // unauthenticated (it will stay offline) rather than failing the whole
+        // aggregation; the config reload already reported it loudly.
+        ServerAuthMode::ApiKey => match entry.resolve_api_key() {
+            Ok(Some(key)) => {
                 headers.push(("Authorization".to_string(), format!("ApiKey {key}")));
             }
-        }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    url = %entry.url,
+                    error = %err,
+                    "connected server's api key could not be resolved; subscribing unauthenticated"
+                );
+            }
+        },
         ServerAuthMode::Header | ServerAuthMode::Oauth2 => {}
     }
     if let Some(user_id) = entry.user_id.as_deref() {
@@ -1302,6 +1314,7 @@ mod multi_server_tests {
             url: url.clone(),
             auth_mode: ServerAuthMode::ApiKey,
             api_key: Some("fixture-key".to_string()),
+            api_key_file: None,
             user_id: Some("alice".to_string()),
             enabled: true,
         };
@@ -1515,6 +1528,7 @@ mod multi_server_tests {
                 url: origin_url.clone(),
                 auth_mode: ServerAuthMode::ApiKey,
                 api_key: Some(key.to_string()),
+                api_key_file: None,
                 user_id: Some("private-account-identity".to_string()),
                 enabled: true,
             };
@@ -1565,6 +1579,7 @@ mod multi_server_tests {
                         url: url.to_string(),
                         auth_mode: ServerAuthMode::Header,
                         api_key: None,
+                        api_key_file: None,
                         user_id: None,
                         enabled: *enabled,
                     },

@@ -1,6 +1,6 @@
 # Sandbox Profile Catalog
 
-> **Status:** ☐ Planned — designed by the [Sandbox Profiles](../Sandbox-Profiles.md)
+> **Status:** 🚧 In progress (configuration, built-ins and resolution: SBP-M2) — designed by the [Sandbox Profiles](../Sandbox-Profiles.md)
 > initiative, tracked in
 > [2026-09-29-Sandbox-Profiles.milestones.org](../../milestones/2026-09-29-Sandbox-Profiles.milestones.org)
 > (SBP-M2, SBP-M7, SBP-M8, SBP-M9).
@@ -64,10 +64,25 @@ The `[sandbox]` key set is reused unchanged (`mode`, `debug`, `containers`,
 describes both a profile body and the `[sandbox]` section. Inside a profile,
 `allow-network` is accepted as shorthand (`true` ≡ `network = "host"`, `false` ≡
 `network = "none"`). Setting both `allow-network` and `network` in one profile
-is a validation error. Unknown keys are validation errors, not warnings.
+is a validation error. Unknown keys are validation errors, not warnings, in a
+profile table and in `[sandbox]` (and in `[sandbox.limits]`), at every file and
+database layer. The environment is not such a layer: `config-core` reads
+`AH_*` variables as flat top-level keys (`AH_SANDBOX_DEBUG` is
+`sandbox-debug`), so the environment contributes no `[sandbox]` table, and
+the many `AH_SANDBOX_*` variables that are not sandbox settings
+(`AH_SANDBOX_VIA_DAEMON`, `AH_SANDBOX_CLOUD_VM_*`) are not refused. A launching
+command maps its documented `AH_SANDBOX_*` variables, `AH_SANDBOX_PROFILE`
+included, into the request with its flags (SBP-M3); should an environment
+layer ever carry a nested `[sandbox]` table, its unknown keys are ignored. Two `[sandbox]` keys are not accepted inside a profile:
+`profile` (a profile does not select a profile) and `sudo` (the sudo broker is
+a separate launch setting; [Sandbox-Spec § Out of scope](Sandbox-Spec.md#out-of-scope)).
+A non-empty `egress-allowlist` requires `network = "allowlist"` in the merged
+definition.
 
 **Legacy form.** `[[sandbox-profile]] name = N, type = T` is read as
-`[sandbox-profiles.N] kind = T`, with a deprecation warning that names the file.
+`[sandbox-profiles.N] kind = T`, with a deprecation warning that names the file
+(one per file). The legacy spelling `type = "container"` reads as
+`kind = "devcontainer"`.
 A layer that defines the same name in both forms is a validation error. Fleet
 members' `profile = "<name>"` resolves through this catalog.
 
@@ -85,6 +100,13 @@ validation error. To customize one, define a new name with `extends`.
 | `vm`                            | `kind = "vm"`                                                                                                                                                | `any`                      |
 | `default-tight`                 | `kind = "local"`, `network = "none"`, `host-view = "system"`, `mode = "static"`, `allow-escape = false`                                                      | `tighten-only`             |
 | `third_party_native_minimal_v1` | `confinement = third_party_native_minimal_v1`, per [Sandbox-Profiles § third-party confinement](../Sandbox-Profiles.md#named-versioned-confinement-profiles) | pinned by the policy floor |
+
+`third_party_native_minimal_v1` is `kind = "local"` with the confinement
+profile, `network = "brokered"`, `host-view = "none"`, `mode = "static"`, and
+`debug`, `containers`, `vm`, `allow-kvm` and `allow-escape` all `false`; its
+`overrides` is `tighten-only`, and the floor pins the rest. Built-in definitions
+are attributed to a `built-in` origin of the configured tier. `disabled` takes
+overrides as `any` does; they have no effect on the host.
 
 The four kind-named built-ins keep today's selection values working:
 `--sandbox-type vm` and `ah task --sandbox local` name built-in profiles.
@@ -104,8 +126,9 @@ Serves: SBP-AREQ1, SBP-AREQ2.
    layers. A workspace can therefore change one field of an org profile and
    still receive the org's later changes to the others. Pins apply per key.
 3. **Inherit.** `extends` is applied after the merge: the parent's resolved
-   fields underlie the child's. Chains are acyclic and at most 8 deep; a cycle
-   or an unknown parent is a validation error naming the chain.
+   fields underlie the child's. Chains are acyclic and at most 8 deep (8
+   `extends` links); a cycle, a longer chain or an unknown parent is a
+   validation error naming the chain.
 4. **Validate.** The merged definition is checked against the schema above.
    Errors name the key and the layer that set it.
 
@@ -124,12 +147,66 @@ of its order. The orders reuse the policy floor's `Monotonicity` machinery
 | `debug`, `containers`, `vm`, `allow-kvm`, `allow-escape` | `true` → `false`                          |
 | `limits.*`, `tmpfs-size`                                 | numerically lower                         |
 | `mmap-exec-policy`                                       | `allow` → `deny-with-allowlist` → `deny`  |
+| `mmap-exec-allowlist`                                    | to a subset                               |
 | `kind`, `image`, `vm-*`                                  | not overridable; select another profile   |
+
+Details of the orders: `allow-network` is an override of `network` (`true` ≡
+`host`, `false` ≡ `none`); `allowlist` and `brokered` sit between `host` and
+`none` and are unordered against each other, so moving between them is
+widening. An unset limit is unlimited, the weakest value, for these
+comparisons; the reduction later resolves it to its
+[host-relative default](../Configuration.md#host-relative-resource-defaults),
+so a resolved spec always carries `pids-max`, `memory-max` and `tmpfs-size`.
+An unset `tmpfs-size` is likewise weaker than any non-zero size. `tmpfs-size = 0`
+disables `/tmp` isolation and is therefore the weakest size. For
+`limits.io-max`, every device the profile throttles must stay throttled with
+each limit no higher; devices may be added. Lists compare as sets. Under
+`overrides = "any"`, `image` and `vm-*` may be overridden on the kind that uses
+them; `kind` is never overridable.
+
+**The policy floor sees profile values.** In the floor step
+([Sandbox-Spec § Reduction at the edge](Sandbox-Spec.md#reduction-at-the-edge)),
+each security-critical `sandbox.*` key's history is the selected profile's own
+value, attributed to the layer that set it (built-ins: configured tier),
+followed by every override in precedence order. Without the attribution, a
+repository could move a relaxation the floor clamps in `[sandbox]` (for
+example `rw-paths`) into a profile it defines and selects. The floor's
+`sandbox.profile` row is evaluated at the select step, because under a
+third-party grant it pins the selection itself.
+
+**Untrusted layers cannot open what the floor does not cover.** The floor has
+no row for `kind`, the network allowlist or `host-view`. So that an
+untrusted-tier layer (`repo`, or a workspace file at an unenrolled revision)
+cannot use a profile to turn the sandbox off or open egress, the reduction
+refuses, with `sandbox_untrusted_layer_widens` naming the key, the layer and
+the profile, when:
+
+- an untrusted-tier `sandbox.profile` selects a profile whose `kind` is
+  `disabled`; or
+- in the selected profile, a value set by an untrusted-tier layer makes `kind`,
+  `network` (with `egress-allowlist`) or `host-view` wider, by the tighten-only
+  orders above, than the same profile merged without that layer's
+  contributions (for a profile the layer defines, its parent or the defaults);
+  `kind = "disabled"` is wider than every other kind. A value inherited
+  through an `extends` link that an untrusted-tier layer wrote counts as that
+  layer's, here and in the floor step, since that layer chose the parent.
+
+A repository may still define and select profiles that are no wider on those
+keys, and may tighten them.
+
+**Confinement is not inherited.** Only the built-in
+`third_party_native_minimal_v1` itself carries its `confinement`; a profile that
+`extends` it is an ordinary profile with the same field values, because it is
+not the conformance-gated profile.
 
 **Normalized revisions.** `normalize(name, scope)` returns the merged, inherited,
 validated definition as RFC 8785 canonical JSON
-(<https://www.rfc-editor.org/rfc/rfc8785>) plus its SHA-256 digest. Consumers
-use it in one of two ways:
+(<https://www.rfc-editor.org/rfc/rfc8785>) plus its SHA-256 digest. The
+definition has every field, defaulted, in configuration spelling; it omits
+`description` (which does not change the sandbox) and `extends` (resolved
+away), so splitting a profile across layers or reordering its keys does not
+change the revision. A catalog is built for one scope (the layers that apply
+there), so the scope is the catalog's. Consumers use it in one of two ways:
 
 - **Live by name.** CLI launches and delegated agents resolve at each launch,
   so an edit applies from the next launch
@@ -199,13 +276,31 @@ shows **where each field is defined** and **where the edit will be written**:
 
 ## Implementation
 
-☐ Not implemented. Today `[[sandbox-profile]]` parses into
-`ah_config_types::server::SandboxProfile { name, kind }`
-([`server.rs`](../../crates/ah-config-types/src/server.rs)) and
-[`schema.rs`](../../crates/config-core/src/schema.rs), and nothing reads it.
-Delegated-agent sessions resolve the fixed `WAVE_F_PROFILES` table in
-[`ah-delegated-agent-session/src/sandbox.rs`](../../crates/ah-delegated-agent-session/src/sandbox.rs).
+🚧 Configuration representation, built-ins and resolution are implemented
+(SBP-M2); no launch path calls the resolver yet (SBP-M3), and placement,
+database storage and editing projections are planned (SBP-M7..M9).
+
+- [`crates/ah-config-types/src/sandbox_profiles.rs`](../../crates/ah-config-types/src/sandbox_profiles.rs):
+  `SandboxProfileBody` (the schema type; `SandboxProfileFields` flattens the
+  `[sandbox]` key set), `SandboxProfileCatalog` (merge, legacy translation,
+  built-ins, `extends`, `normalize`), the tighten-only orders
+  (`TIGHTEN_ORDERS`) and `resolve_sandbox_spec` with `SandboxResolutionError`.
+- [`crates/config-core/src/schema.rs`](../../crates/config-core/src/schema.rs):
+  `[sandbox-profiles.<name>]` beside the legacy list; `Resolved::layers` and
+  `Resolved::sandbox_effective_config` in
+  [`lib.rs`](../../crates/config-core/src/lib.rs) hand the per-layer documents
+  (after pins) to the catalog.
+
+Delegated-agent sessions still resolve the fixed `WAVE_F_PROFILES` table in
+[`ah-delegated-agent-session/src/sandbox.rs`](../../crates/ah-delegated-agent-session/src/sandbox.rs)
+(SBP-M7).
 
 ## Key Integration Tests
 
-☐ Planned. See the Verification sections of SBP-M2, SBP-M7, SBP-M8 and SBP-M9.
+- [`crates/config-core/tests/sandbox_profiles_layers.rs`](../../crates/config-core/tests/sandbox_profiles_layers.rs):
+  field-by-field merge across database layers with per-field provenance, pins
+  per key, file origins.
+- [`crates/ah-config-types/src/sandbox_profiles/tests.rs`](../../crates/ah-config-types/src/sandbox_profiles/tests.rs):
+  reserved names at every scope, every tighten-only order, the legacy form,
+  `extends` chains, misspelled keys, the third-party pin.
+- ☐ Planned: the Verification sections of SBP-M7, SBP-M8 and SBP-M9.
