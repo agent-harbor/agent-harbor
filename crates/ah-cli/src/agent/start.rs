@@ -1400,6 +1400,44 @@ fn llm_endpoint_egress_hosts(
     hosts
 }
 
+/// The host loopback ports the launched agent's own LLM endpoint needs.
+///
+/// slirp4netns gives a sandbox the host's `127.0.0.1` at
+/// [`sandbox_core::SLIRP_HOST_ADDR`] only for the ports a launch names, and a
+/// launch names exactly these: the port of an LLM endpoint the agent is
+/// pointed at through that address (a local LLM proxy on the host, or the
+/// mock in tests), from the same sources, in the same order, as
+/// [`llm_endpoint_egress_hosts`]. Everything else on the host's loopback
+/// stays out of reach.
+#[cfg(target_os = "linux")]
+fn llm_endpoint_host_loopback_ports(
+    api_server: Option<&str>,
+    launch_env: &[(String, String)],
+) -> Vec<u16> {
+    let explicit = api_server.map(str::trim).filter(|s| !s.is_empty());
+    let urls: Vec<&str> = match explicit {
+        Some(api) => vec![api],
+        None => launch_env
+            .iter()
+            .filter(|(key, _)| LLM_BASE_URL_ENV_NAMES.contains(&key.as_str()))
+            .map(|(_, value)| value.trim())
+            .collect(),
+    };
+    let host = sandbox_core::SLIRP_HOST_ADDR.to_string();
+    let mut ports = Vec::new();
+    for url in urls {
+        let Ok(url) = url::Url::parse(url) else {
+            continue;
+        };
+        if url.host_str() == Some(host.as_str()) {
+            if let Some(port) = url.port_or_known_default().filter(|p| !ports.contains(p)) {
+                ports.push(port);
+            }
+        }
+    }
+    ports
+}
+
 /// The agent whose provider endpoint a launch's egress allowlist must admit.
 ///
 /// For `--agent acp` (and every native agent driven through its ACP adapter,
@@ -6473,6 +6511,8 @@ impl AgentStartArgs {
                          determined; the sandboxed agent may be unable to reach its model"
                     );
                 }
+                let host_loopback_ports =
+                    llm_endpoint_host_loopback_ports(config.api_server.as_deref(), &env_vars);
                 let egress_plan = sandbox_egress_plan(
                     allow_network,
                     resolver_control_fd.is_some(),
@@ -6526,7 +6566,8 @@ impl AgentStartArgs {
 
                 sandbox = sandbox
                     .with_process_config(process_config)
-                    .with_process_environment_policy(ProcessEnvironmentPolicy::Clear);
+                    .with_process_environment_policy(ProcessEnvironmentPolicy::Clear)
+                    .with_host_loopback_ports(host_loopback_ports);
 
                 tracing::info!(
                     "Linux sandbox: starting sandboxed process execution (network_isolated={}, working_dir={:?})",
@@ -14417,6 +14458,49 @@ mod tests {
             AgentSoftware::Codex,
         );
         assert_eq!(hosts, vec!["openrouter.ai".to_string()]);
+    }
+
+    /// W1 host review round 3 of 397298971, item 3: a sandbox reaches the
+    /// host's loopback only at the port of the agent's own LLM endpoint, when
+    /// that endpoint is the slirp host address — never the REST server's port
+    /// or any other, and nothing for an endpoint elsewhere.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_loopback_ports_are_only_the_llm_endpoints_own() {
+        assert_eq!(
+            llm_endpoint_host_loopback_ports(Some("http://10.0.2.2:36127/v1"), &[]),
+            vec![36127]
+        );
+        assert_eq!(
+            llm_endpoint_host_loopback_ports(
+                Some("https://api.openai.com/v1"),
+                // The explicit override wins over the env, as for the hosts.
+                &[(
+                    "OPENAI_BASE_URL".to_string(),
+                    "http://10.0.2.2:4000".to_string()
+                )],
+            ),
+            Vec::<u16>::new()
+        );
+        assert_eq!(
+            llm_endpoint_host_loopback_ports(
+                None,
+                &[
+                    (
+                        "ANTHROPIC_BASE_URL".to_string(),
+                        "http://10.0.2.2".to_string()
+                    ),
+                    // Not an LLM base URL: never a reason to open the host.
+                    (
+                        "AH_SERVER_URL".to_string(),
+                        "http://10.0.2.2:3001".to_string()
+                    ),
+                ],
+            ),
+            vec![80]
+        );
+        assert!(llm_endpoint_host_loopback_ports(Some("http://127.0.0.1:8080"), &[]).is_empty());
+        assert!(llm_endpoint_host_loopback_ports(None, &[]).is_empty());
     }
 
     /// With neither an explicit override nor a base-URL env, the agent's default

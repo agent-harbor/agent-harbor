@@ -16,7 +16,7 @@ mod tests;
 pub use namespaces::{NamespaceConfig, NamespaceManager};
 pub use process::{
     AgentHarborFsOverlayConfig, MountNamespaceScope, PinnedDirectory, ProcessConfig,
-    ProcessEnvironmentPolicy, ProcessManager, SandboxOutput, SandboxedChild,
+    ProcessEnvironmentPolicy, ProcessManager, SLIRP_HOST_ADDR, SandboxOutput, SandboxedChild,
     exit_code_for_exec_failure,
 };
 pub use session::{
@@ -72,6 +72,8 @@ pub struct Sandbox {
     mount_namespace_scope: process::MountNamespaceScope,
     /// See [`Sandbox::with_launcher_lifecycle`].
     launcher_lifecycle: bool,
+    /// See [`Sandbox::with_host_loopback_ports`].
+    host_loopback_ports: Vec<u16>,
 }
 
 impl Default for Sandbox {
@@ -132,6 +134,7 @@ impl Sandbox {
             filesystem_manager: None,
             mount_namespace_scope: process::MountNamespaceScope::default(),
             launcher_lifecycle: false,
+            host_loopback_ports: Vec::new(),
         }
     }
 
@@ -166,6 +169,7 @@ impl Sandbox {
             filesystem_manager: None,
             mount_namespace_scope: process::MountNamespaceScope::default(),
             launcher_lifecycle: false,
+            host_loopback_ports: Vec::new(),
         }
     }
 
@@ -294,6 +298,13 @@ impl Sandbox {
     /// this process. For a transparent launcher such as `ah branch exec`.
     pub fn with_launcher_lifecycle(mut self) -> Self {
         self.launcher_lifecycle = true;
+        self
+    }
+
+    /// Let the command reach these TCP ports of the host's loopback, and
+    /// only these (see [`process::ProcessManager::with_host_loopback_ports`]).
+    pub fn with_host_loopback_ports(mut self, ports: Vec<u16>) -> Self {
+        self.host_loopback_ports = ports;
         self
     }
 
@@ -488,6 +499,8 @@ impl Sandbox {
         if self.launcher_lifecycle {
             process_manager = process_manager.with_launcher_lifecycle();
         }
+        process_manager =
+            process_manager.with_host_loopback_ports(self.host_loopback_ports.clone());
 
         // Pass filesystem configuration to the process manager for bind mounts.
         // This is critical for ZFS/Btrfs/Git snapshot providers that create mounts

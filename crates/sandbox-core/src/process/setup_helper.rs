@@ -735,6 +735,16 @@ impl ProcessManager {
                                     e
                                 ));
                             }
+                            // slirp4netns kept the host loopback only for
+                            // these ports; narrow it to them (fail closed).
+                            if let Err(e) = self.setup_host_loopback_firewall() {
+                                abort_sandbox_setup(format_args!(
+                                    "Failed to narrow the host loopback to its allowed \
+                                     ports: {} — aborting session rather than exposing \
+                                     every local service of the host",
+                                    e
+                                ));
+                            }
                         }
                     }
 

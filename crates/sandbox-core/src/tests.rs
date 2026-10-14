@@ -2330,3 +2330,108 @@ fn test_sandbox_hides_root_run_daemons_in_every_posture() {
         }
     }
 }
+
+/// W1 host review round 3 of 397298971, item 3: with internet access,
+/// slirp4netns ran without `--disable-host-loopback`, so `10.0.2.2` reached
+/// the host's `127.0.0.1` — `curl http://10.0.2.2:3001/api/v1/sessions`
+/// listed every session of the unauthenticated local Agent Harbor REST
+/// server. A launch reaches no host loopback port by default, and exactly the
+/// ports it names with `with_host_loopback_ports` otherwise (the control that
+/// the probe can reach the host at all).
+#[test]
+fn test_sandbox_reaches_only_the_host_loopback_ports_it_names() {
+    use std::net::TcpListener;
+    let allowed = TcpListener::bind("127.0.0.1:0").expect("bind the allowed host service");
+    let other = TcpListener::bind("127.0.0.1:0").expect("bind the other host service");
+    let allowed_port = allowed.local_addr().unwrap().port();
+    let other_port = other.local_addr().unwrap().port();
+    let scratch = tempfile::Builder::new()
+        .prefix("sbx-hostlo-")
+        .tempdir_in("/var/tmp")
+        .expect("scratch dir");
+
+    for (label, ports) in [("default", vec![]), ("named", vec![allowed_port])] {
+        let out = scratch.path().join(format!("out-{label}.txt"));
+        let script = format!(
+            r#"
+            py() {{ python3 -c "$1" "$2" "$3" >> {out} 2>/dev/null || echo "$2=error" >> {out}; }}
+            CONNECT='import socket,sys
+s=socket.socket(); s.settimeout(5)
+try:
+  s.connect(("{host}", int(sys.argv[2]))); print(sys.argv[1]+"=ok")
+except OSError:
+  print(sys.argv[1]+"=failed")'
+            py "$CONNECT" allowed {allowed_port}
+            py "$CONNECT" other {other_port}
+            "#,
+            host = crate::SLIRP_HOST_ADDR,
+            out = out.display(),
+        );
+        let scratch_str = scratch.path().to_string_lossy().to_string();
+        let config = ProcessConfig {
+            command: vec!["sh".to_string(), "-c".to_string(), script],
+            working_dir: Some(scratch_str.clone()),
+            env: vec![],
+            tmpfs_size: None,
+            net_isolation: true,
+            allow_internet: true,
+            agentharborfs_overlay: None,
+            agentharborfs_interpose_runtime_dir: None,
+            allow_containers: false,
+            init_files: vec![],
+            egress_allowlist_ips: vec![],
+            egress_allowlist_hosts: vec![],
+            dns_upstream: None,
+            dns_min_ttl_secs: None,
+            resolver_control_fd: None,
+        };
+        let filesystem = sandbox_fs::FilesystemConfig {
+            readonly_paths: Vec::new(),
+            bind_mounts: vec![(scratch_str.clone(), scratch_str.clone())],
+            working_dir: Some(scratch_str.clone()),
+            overlay_paths: Vec::new(),
+            blacklist_paths: Vec::new(),
+            session_state_dir: None,
+            static_mode: false,
+            ipc_endpoint_dirs: Vec::new(),
+        };
+        let uid = nix::unistd::getuid().as_raw();
+        let gid = nix::unistd::getgid().as_raw();
+        let namespace_config = NamespaceConfig {
+            user_ns: true,
+            mount_ns: true,
+            pid_ns: true,
+            uts_ns: true,
+            ipc_ns: true,
+            net_ns: true,
+            time_ns: false,
+            uid_map: Some(format!("{uid} {uid} 1")),
+            gid_map: Some(format!("{gid} {gid} 1")),
+        };
+        ProcessManager::with_config(config)
+            .with_namespace_config(namespace_config)
+            .with_filesystem_config(filesystem)
+            .with_host_loopback_ports(ports)
+            .exec_as_pid1()
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+
+        let report = std::fs::read_to_string(&out).unwrap_or_default();
+        let value = |key: &str| {
+            report
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("{key}=")))
+                .map(str::to_string)
+        };
+        let expected_allowed = if label == "named" { "ok" } else { "failed" };
+        assert_eq!(
+            value("allowed").as_deref(),
+            Some(expected_allowed),
+            "{label}: host loopback port {allowed_port}; full report:\n{report}"
+        );
+        assert_eq!(
+            value("other").as_deref(),
+            Some("failed"),
+            "{label}: host loopback port {other_port} must stay unreachable; full report:\n{report}"
+        );
+    }
+}

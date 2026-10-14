@@ -245,6 +245,8 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 - **Opt‑in egress:** provide NAT via **slirp4netns** (no‑sudo) or veth/bridge (privileged setup); still no inbound by default.
 
+- **Egress is not the host's loopback.** slirp4netns forwards its host address (`10.0.2.2`) to the host's `127.0.0.1` unless told otherwise, and local services there — the Agent Harbor REST server among them, which serves every session of the user without authentication — are not the sandbox's to reach. slirp4netns therefore always runs with `--disable-host-loopback`. The one exception is explicit and narrow: a launch may name host loopback TCP ports (`Sandbox::with_host_loopback_ports`); slirp4netns then keeps the host loopback, and an nftables rule in the sandbox's network namespace drops every packet to `10.0.2.2` but those to the named ports (failing the launch closed if it cannot be installed). `ah agent start` names exactly the port of the agent's own LLM endpoint when that endpoint is `10.0.2.2` (a local LLM proxy on the host), resolved as for the egress allowlist; nothing else opens it.
+
 - Policy must allow per‑session enabling/disabling and optional egress filtering (domain/IP allow‑lists).
 
 ---
