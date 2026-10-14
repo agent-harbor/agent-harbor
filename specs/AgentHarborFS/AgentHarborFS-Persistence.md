@@ -167,78 +167,99 @@ branch, is replaced). A transport that hands the kernel or a process a
 descriptor onto content (FUSE passthrough, WinFsp, interposed `open`) gets
 a descriptor onto the stream's blob, after the copy-on-write clone above.
 
-### Moving interpose content into the store (proposed)
+### The interpose transport
 
-Status: proposed, awaiting a decision between the options below. Nothing
-here is implemented; interpose cores are refused by `open_persistent`.
+Interpose carries a process's file operations to the core; it is a
+transport like FUSE, and every rule of this document and of
+[AgentHarborFS.md](AgentHarborFS.md) applies to it unchanged (operator
+ruling, 2026-10-14). The path-mirrored upper directory that interpose
+sessions write today is a defect against those rules:
 
-**How interpose stores content today.** One upper directory per daemon,
-mirroring workspace paths (`<backstore root>/<path>`), is the only copy of
-the content of every file an interposed process wrote; file nodes carry no
-stream, and an empty stream map is what marks a node as passthrough. All
-branches a daemon serves share that directory, so dropping a branch has to
-delete its entries from disk. The shim sends path operations (open, stat,
-readdir, rename, unlink, mkdir, links, xattrs) to the daemon, but the
-process reads, writes and maps the descriptor it gets back natively, and
-the core learns sizes and new entries lazily (an `fstat` of a cached
-descriptor, a reconcile on `NotFound`, a union of the upper directory into
-readdir). On Linux the sandbox also bind-mounts the upper directory over
-the workspace, so whatever bypasses the shim (static binaries, raw
-syscalls, `exec`, the kernel's own name lookups) reads and writes the
-upper directory directly. Windows hands out handles onto the upper copy
-and rewrites the names the kernel reports for them.
+- the backstore path is never visible to applications
+  ([AgentHarborFS.md § Overlay Mode](AgentHarborFS.md#key-capabilities),
+  "Integrity");
+- every path-based operation is routed through AgentHarborFS, and the only
+  operations that bypass it are data I/O on descriptors obtained from it
+  ([AgentHarborFS.md § Interpose Mode: Critical Requirements](AgentHarborFS.md#interpose-mode-critical-requirements),
+  items 2 and 3);
+- content lives in the store's blobs for every transport
+  ([§ Transports](#transports)).
 
-**Why blobs alone do not replace it.** Blobs are named by id, not by path.
-Whatever bypasses the shim needs a path tree that the kernel resolves, and
-a descriptor onto a blob that is shared with a snapshot can be written
-without the core seeing it, which would change the snapshot.
+Today an interposed file's only copy is `<backstore root>/<path>`, its node
+has no stream, all branches of a daemon share that directory, and on Linux
+the sandbox bind-mounts it over the workspace, so static binaries, raw
+syscalls, `exec` and the kernel's own lookups read and write it without
+the core. The required behaviour, from the specifications that already
+govern each case:
 
-Options:
+1. **Opens.** An interposed open is served as a FUSE passthrough open is:
+   the core resolves the node in the session's branch, copies it up
+   (Eager Upperization, [AgentHarborFS.md § Overlay Mode](AgentHarborFS.md#key-capabilities)),
+   clones a blob shared with another table
+   ([§ Copy-on-write model](#copy-on-write-model)), and forwards a
+   descriptor onto the stream's blob. Files the process creates get a
+   stream like any other. When forwarding is declined for one open (the
+   bounded-copy case of [AgentHarborFS-Core-Testing.md](AgentHarborFS-Core-Testing.md)
+   T8), the shim falls back to the mounted AgentHarborFS volume for that
+   file only (same sections).
+2. **What the sandbox mounts over the workspace.** The AgentHarborFS
+   branch view, never the backstore
+   ([Local-Sandboxing-on-Linux.md § 5.1](../Sandboxing/Local-Sandboxing-on-Linux.md#51-baseline)):
+   the session's branch directory on the volume mounted by the store's
+   owner, which serves both transports from one core
+   ([§ Ownership](#ownership)). Whatever the shim does not reach (a static
+   binary without the in-process injector, a raw syscall, the kernel's
+   path resolution in `execve`) reaches the core through that mount.
+3. **`exec`.** Resolved through the branch view; no staging copies in the
+   backstore.
+4. **Static binaries.** Their file syscalls are forwarded to the
+   interpose socket in process
+   ([Static-Binary-Command-Interception.md § Hybrid mode](../Static-Binary-Command-Interception.md#hybrid-mode-adopted-direction-body-patch-primary--kernel-boundary-backstop),
+   SBI-H5); what remains unhooked goes through the branch view (item 2).
+5. **Names of forwarded descriptors.** Name queries on a forwarded
+   descriptor return the overlay path: `F_GETPATH` and `realpath` on
+   macOS, `GetFinalPathNameByHandleW` on Windows
+   ([macOS-FS-Hooks.md](macOS-FS-Hooks.md), [Windows-FS-Hooks.md](Windows-FS-Hooks.md),
+   "No path leaks").
+6. **Branches.** An interpose session's branch is a branch of the store;
+   creating, snapshotting and deleting it follows this document, with no
+   per-path cleanup on disk.
 
-- **A. A file system mount replaces the bind mount (recommended).** On
-  Linux the sandbox mounts the branch through FUSE (the FUSE host, or
-  the daemon serving FUSE) instead of bind-mounting an upper directory,
-  so access that bypasses the shim also goes through the core. The shim
-  keeps its fast path: a hooked open gets a descriptor onto the stream's
-  blob after the copy-on-write clone (as FUSE passthrough already does).
-  On macOS, where nothing is bind-mounted, hooked opens get blob
-  descriptors and `exec` stages from the blob. On Windows the daemon
-  duplicates a handle onto the blob and the name rewriting maps the blob
-  back to its workspace name per handle. The upper directory, its
-  reconciliation, and the per-branch disk cleanup all go away. Cost: the
-  Linux sandbox needs FUSE (`/dev/fuse` inside it, and an unprivileged
-  FUSE mount in its user namespace, available since Linux 4.18), and
-  unhooked I/O pays FUSE's per-operation overhead.
-- **B. A per-branch working tree as a cache over blobs.** Each branch gets
-  its own path-mirrored tree (fixing the shared-upper problem). Files in
-  it are ingested into blobs at each commit or snapshot (a reflink where
-  the file system supports it, a copy otherwise). The bind mount stays.
-  Cost: a snapshot is O(changed files), not O(1); a crash loses writes
-  since the last ingestion even when they were `fsync`ed through an
-  unhooked descriptor; there are two sources of truth to keep consistent.
-- **C. Keep interpose scratch-only.** Interpose sessions stay on scratch
-  backstores, and persistent branches are served only through FUSE,
-  WinFsp and FSKit. This is the current state, written down as a
-  decision.
+**Not yet covered by a specification (proposed text, flagged for
+review):**
 
-Under A, the work splits into phases, each gated by real-process tests
-with no mocks:
+- _Linux name queries._ "On Linux, `readlink` of `/proc/self/fd/<n>` and
+  `realpath` for a forwarded descriptor return the overlay path, as
+  `F_GETPATH` does on macOS." No Linux hook specification states this
+  today.
+- _Watching by path._ [Windows-FS-Hooks.md § 4](Windows-FS-Hooks.md)
+  translates a path watch to backstore paths at registration, which has
+  no meaning once content is in blobs. Proposed: "A watch by path is
+  registered with the core, which reports changes made through every
+  transport of the branch."
+- _A snapshot while a forwarded descriptor is open for writing._ The
+  open question of [§ Copy-on-write model](#copy-on-write-model) applies
+  to interpose as to FUSE passthrough.
 
-1. **Core.** In a persistent core, an interposed open returns a
-   descriptor onto the stream's blob (after the copy-on-write clone), and
-   new files get streams. Gate: the interpose end-to-end tests
-   (`agentharborfs-e2e-tests`, `interpose_end_to_end_*`) on a persistent
-   store, plus the Persistence § Testing cases over interpose.
-2. **Linux sandbox.** A FUSE mount replaces the bind mount. Gate: the
-   `ah-cli` `sandbox_workspace_agentharborfs_linux` tests, including
-   static binaries and `exec` of a file the sandbox created.
-3. **Windows.** Handles onto blobs and per-handle name mapping. Gate: the
-   WinFsp/interpose Windows tests on a Windows host (with AH9.5).
-4. **macOS.** Blob descriptors and `exec` staging from blobs. Gate: the
-   macOS interpose end-to-end tests on a macOS host.
+**Order of work.** Each step is gated by tests on real processes, with no
+mocks:
 
-The upper directory and its reconciliation code are removed when the last
-platform has moved.
+1. **Core, with the Linux sandbox.** Interposed opens are served from
+   blobs, and the sandbox binds the branch view. These two land together,
+   because blob content is not visible at a path until the branch view is
+   bound. Gates:
+   - `agentharborfs-e2e-tests` `interpose_end_to_end_*` on a persistent
+     store;
+   - the § Testing cases over interpose;
+   - the `ah-cli` `sandbox_workspace_agentharborfs_linux` tests, including
+     a static binary and `exec` of a file the sandbox created.
+2. **Windows.** Handles onto blobs, with handle-to-overlay name mapping,
+   verified on a Windows host (AH9.5).
+3. **macOS.** Blob descriptors, `F_GETPATH` mapping, and `exec` through
+   the branch view, verified on a macOS host.
+4. **Removal.** The upper directory, its reconciliation, and the
+   per-path branch cleanup are removed. `open_persistent` stops refusing
+   interpose cores once step 1 lands.
 
 ## Transactions and durability
 
