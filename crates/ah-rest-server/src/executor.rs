@@ -13151,10 +13151,12 @@ mod tests {
         let delivered_logs = events
             .iter()
             .filter(|event| {
+                // A human prompt is recorded as typed user input, keeping
+                // its role (see session_delivery::RestSessionInbox).
                 matches!(
                     event,
-                    SessionEvent::Log(log)
-                        if String::from_utf8_lossy(&log.message).contains("must have a real consumer")
+                    SessionEvent::UserInput(input)
+                        if String::from_utf8_lossy(&input.content).contains("must have a real consumer")
                 )
             })
             .count();
@@ -13736,10 +13738,12 @@ mod tests {
         let delivered_logs = events
             .iter()
             .filter(|event| {
+                // A human prompt is recorded as typed user input, keeping
+                // its role (see session_delivery::RestSessionInbox).
                 matches!(
                     event,
-                    SessionEvent::Log(log)
-                        if String::from_utf8_lossy(&log.message).contains("run the focused checks")
+                    SessionEvent::UserInput(input)
+                        if String::from_utf8_lossy(&input.content).contains("run the focused checks")
                 )
             })
             .count();
