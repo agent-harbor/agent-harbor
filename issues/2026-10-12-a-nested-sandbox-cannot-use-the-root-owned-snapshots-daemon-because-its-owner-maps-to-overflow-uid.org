@@ -1,0 +1,44 @@
+#+TITLE: A nested sandbox cannot use the root-owned snapshots daemon because its owner maps to overflow UID
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ 30b94b986 + the fix/sandbox-keeps-the-git-dir change, run inside an AH 0.6.7 sandbox (single-uid map 1003→1003)
+  :area: crates/ah-fs-snapshots-daemon/src/client.rs (daemon socket owner check), ZfsProvider::detect_capabilities
+  :END:
+
+* Observed
+
+  Inside an AH Linux sandbox, ZFS mount discovery correctly identifies the
+  workspace dataset and the snapshots daemon socket is reachable. However
+  =ZfsProvider::detect_capabilities= scores it zero: the daemon client rejects
+  =/run/agentharborfsd/ah-fs-snapshots-daemon= as "owned by untrusted uid 65534".
+  The host root owner is unmapped in the sandbox's user namespace.
+
+  Inside the sandbox =ls -la /run/agentharborfsd= shows the socket as
+  =srw-rw---- nobody agent-harbor=: host root is unmapped, so it reads as the
+  overflow uid. The check at =client.rs:100= ("daemon socket … is owned by
+  untrusted uid") refuses it.
+
+  This blocks nested =ah sandbox --fs-snapshots zfs= before repository setup.
+  The =crates/ah-cli/tests/sandbox_external_git_dir.rs= integration tests
+  cannot run inside a session for that reason. The refusal is a prerequisite
+  failure. It is not evidence about Git isolation.
+
+* Expected
+
+  A trusted delegated snapshot endpoint should remain usable from the branch
+  execution namespace without weakening socket-owner verification. Do not
+  treat overflow UID 65534 as universally trusted.
+
+* Suggested direction
+
+  Establish the trusted connection before entering the user namespace and
+  delegate it explicitly, or provide an authenticated per-session broker.
+
+* Related
+
+  - =2026-10-12-a-recorded-launch-inside-an-ah-sandbox-refuses-its-socket-because-root-is-owned-by-nobody.org=:
+    the same overflow-uid owner, refused by a different ownership check (the
+    scoped task-manager socket path).
