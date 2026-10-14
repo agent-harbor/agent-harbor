@@ -314,6 +314,227 @@ pub struct CreateSandboxJobRequest {
     /// Instance flavor (vm, cloud-vm only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flavor: Option<String>,
+    /// Start the workspace as a writable branch of an existing starting point
+    /// instead of an empty directory. Mutually exclusive with
+    /// `working_directory`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starting_point: Option<StartingPointRequest>,
+}
+
+/// Kind of a starting point, in the spelling of the sandbox-job API.
+///
+/// A launch may ask for `clean-build` or `clean-clone` by repo/ref; `dirty`
+/// only appears when a job names a dirty starting point by `snapshotId` and
+/// the job record echoes its kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxStartingPointKind {
+    /// A pristine VCS checkout at a commit.
+    CleanClone,
+    /// A clean clone plus the project's build command.
+    CleanBuild,
+    /// Captured from an in-progress working copy.
+    Dirty,
+}
+
+impl SandboxStartingPointKind {
+    /// Wire spelling (matches the serde representation).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CleanClone => "clean-clone",
+            Self::CleanBuild => "clean-build",
+            Self::Dirty => "dirty",
+        }
+    }
+
+    /// Kinds a launch may request by repo/ref.
+    pub const RESOLVABLE: [SandboxStartingPointKind; 2] = [Self::CleanBuild, Self::CleanClone];
+}
+
+impl std::fmt::Display for SandboxStartingPointKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The `startingPoint` member of a launch request (spec § Starting a job
+/// from a starting point). Exactly one of two forms:
+///
+/// - `{ "snapshotId" }` — a specific starting point;
+/// - `{ "repo", "ref", "kind" }` — the newest starting point of that kind the
+///   server holds for `ref`.
+///
+/// `maxAgeSeconds` bounds the age of the starting point in either form.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StartingPointRequest {
+    /// Id of an existing starting point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    /// Repository the starting point was made from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// Ref (or commit) the starting point is for.
+    #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub git_ref: Option<String>,
+    /// `clean-build` or `clean-clone`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<SandboxStartingPointKind>,
+    /// Reject a starting point older than this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age_seconds: Option<u64>,
+}
+
+/// A validated [`StartingPointRequest`], by form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartingPointSelector<'a> {
+    /// `{ "snapshotId" }`.
+    Snapshot { snapshot_id: &'a str },
+    /// `{ "repo", "ref", "kind" }`.
+    Ref {
+        repo: &'a str,
+        git_ref: &'a str,
+        kind: SandboxStartingPointKind,
+    },
+}
+
+impl StartingPointRequest {
+    /// A request for one specific starting point.
+    pub fn snapshot(snapshot_id: impl Into<String>) -> Self {
+        Self {
+            snapshot_id: Some(snapshot_id.into()),
+            ..Default::default()
+        }
+    }
+
+    /// A request for the newest starting point of `kind` for `git_ref`.
+    pub fn for_ref(
+        repo: impl Into<String>,
+        git_ref: impl Into<String>,
+        kind: SandboxStartingPointKind,
+    ) -> Self {
+        Self {
+            repo: Some(repo.into()),
+            git_ref: Some(git_ref.into()),
+            kind: Some(kind),
+            ..Default::default()
+        }
+    }
+
+    /// Structural validation. Returns `(field, message)` on failure; fields
+    /// are spelled `startingPoint.<member>`.
+    pub fn validate(&self) -> Result<(), (String, String)> {
+        fn check(field: &str, value: &Option<String>) -> Result<(), (String, String)> {
+            match value {
+                Some(v) if v.is_empty() || v.contains('\0') || v.len() > 4096 => Err((
+                    format!("startingPoint.{field}"),
+                    "must be a non-empty string of at most 4096 bytes without NUL".into(),
+                )),
+                _ => Ok(()),
+            }
+        }
+        check("snapshotId", &self.snapshot_id)?;
+        check("repo", &self.repo)?;
+        check("ref", &self.git_ref)?;
+        if self.max_age_seconds == Some(0) {
+            return Err(("startingPoint.maxAgeSeconds".into(), "must be > 0".into()));
+        }
+        if self.snapshot_id.is_some() {
+            if self.repo.is_some() || self.git_ref.is_some() || self.kind.is_some() {
+                return Err((
+                    "startingPoint".into(),
+                    "snapshotId is mutually exclusive with repo/ref/kind".into(),
+                ));
+            }
+            return Ok(());
+        }
+        for (field, missing) in [
+            ("repo", self.repo.is_none()),
+            ("ref", self.git_ref.is_none()),
+            ("kind", self.kind.is_none()),
+        ] {
+            if missing {
+                return Err((
+                    format!("startingPoint.{field}"),
+                    "required unless snapshotId is given".into(),
+                ));
+            }
+        }
+        if let Some(kind) = self.kind {
+            if !SandboxStartingPointKind::RESOLVABLE.contains(&kind) {
+                return Err((
+                    "startingPoint.kind".into(),
+                    format!("must be clean-build or clean-clone, got '{kind}'"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The request's form. `None` when [`Self::validate`] would fail.
+    pub fn selector(&self) -> Option<StartingPointSelector<'_>> {
+        self.validate().ok()?;
+        match (&self.snapshot_id, &self.repo, &self.git_ref, self.kind) {
+            (Some(snapshot_id), _, _, _) => Some(StartingPointSelector::Snapshot { snapshot_id }),
+            (None, Some(repo), Some(git_ref), Some(kind)) => Some(StartingPointSelector::Ref {
+                repo,
+                git_ref,
+                kind,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The key a resolution was attempted for, as reported in a
+    /// `starting-point-unavailable` problem.
+    pub fn key(&self) -> String {
+        let mut key = match (&self.snapshot_id, &self.repo, &self.git_ref, self.kind) {
+            (Some(id), ..) => format!("snapshotId={id}"),
+            (None, repo, git_ref, kind) => format!(
+                "repo={} ref={} kind={}",
+                repo.as_deref().unwrap_or("?"),
+                git_ref.as_deref().unwrap_or("?"),
+                kind.map(|k| k.as_str()).unwrap_or("?")
+            ),
+        };
+        if let Some(max_age) = self.max_age_seconds {
+            key.push_str(&format!(" maxAgeSeconds={max_age}"));
+        }
+        key
+    }
+}
+
+/// The starting point a job's workspace was branched from, as echoed on the
+/// job record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedStartingPoint {
+    /// Id of the starting point (usable as `startingPoint.snapshotId`).
+    pub snapshot_id: String,
+    /// Repository it was made from.
+    pub repo: String,
+    /// The ref it was resolved for, or the ref it records; `None` when unknown.
+    #[serde(rename = "ref")]
+    pub git_ref: Option<String>,
+    pub kind: SandboxStartingPointKind,
+    /// Commit the starting point was made at.
+    pub source_commit: String,
+    /// When the starting point was created.
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Starting-point support advertised in the capability manifest.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartingPointCapability {
+    /// Whether `startingPoint` is accepted on `local-sandbox` launches.
+    pub supported: bool,
+    /// Kinds a launch may request by repo/ref.
+    #[serde(default)]
+    pub kinds: Vec<SandboxStartingPointKind>,
+    /// Why it is unsupported, when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Whether `name` is a valid job name (`[A-Za-z0-9._-]{1,128}`, not starting
@@ -393,6 +614,21 @@ impl CreateSandboxJobRequest {
         if self.idle_timeout_seconds == Some(0) {
             return Err(("idleTimeoutSeconds".into(), "must be > 0".into()));
         }
+        if let Some(sp) = &self.starting_point {
+            sp.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Option combinations the spec rejects as `422 invalid-sandbox-option`
+    /// rather than as a malformed body. Returns `(field, message)`.
+    pub fn validate_option_combinations(&self) -> Result<(), (String, String)> {
+        if self.starting_point.is_some() && self.working_directory.is_some() {
+            return Err((
+                "startingPoint".into(),
+                "is mutually exclusive with workingDirectory".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -449,6 +685,10 @@ pub struct SandboxJob {
     #[serde(default)]
     pub addresses: Vec<String>,
     pub links: SandboxJobLinks,
+    /// The starting point the workspace was branched from, when the launch
+    /// named one.
+    #[serde(default)]
+    pub starting_point: Option<ResolvedStartingPoint>,
 }
 
 /// `GET /api/v1/sandbox-jobs` response.
@@ -515,6 +755,9 @@ pub struct CapabilityManifest {
     pub substrates: Vec<SubstrateCapability>,
     pub limits: CapabilityLimits,
     pub labels: Vec<String>,
+    /// Whether launches may name a `startingPoint`.
+    #[serde(default)]
+    pub starting_points: StartingPointCapability,
 }
 
 /// GitHub's runner-architecture spelling for a Rust `target_arch`.
@@ -633,6 +876,186 @@ mod tests {
             let err = r.validate().expect_err(field);
             assert_eq!(err.0, field);
         }
+    }
+
+    #[test]
+    fn starting_point_both_forms_round_trip_through_the_wire() {
+        let by_id: CreateSandboxJobRequest = serde_json::from_value(serde_json::json!({
+            "name": "j1",
+            "substrate": "local-sandbox",
+            "command": ["true"],
+            "startingPoint": { "snapshotId": "snap-abc123" }
+        }))
+        .unwrap();
+        let sp = by_id.starting_point.clone().unwrap();
+        assert_eq!(sp, StartingPointRequest::snapshot("snap-abc123"));
+        assert_eq!(
+            sp.selector(),
+            Some(StartingPointSelector::Snapshot {
+                snapshot_id: "snap-abc123"
+            })
+        );
+        assert!(by_id.validate().is_ok());
+
+        let by_ref: CreateSandboxJobRequest = serde_json::from_value(serde_json::json!({
+            "name": "j2",
+            "substrate": "local-sandbox",
+            "command": ["true"],
+            "startingPoint": {
+                "repo": "https://example.com/org/repo",
+                "ref": "refs/heads/main",
+                "kind": "clean-build",
+                "maxAgeSeconds": 604800
+            }
+        }))
+        .unwrap();
+        let sp = by_ref.starting_point.clone().unwrap();
+        assert_eq!(sp.git_ref.as_deref(), Some("refs/heads/main"));
+        assert_eq!(sp.max_age_seconds, Some(604800));
+        assert_eq!(
+            sp.selector(),
+            Some(StartingPointSelector::Ref {
+                repo: "https://example.com/org/repo",
+                git_ref: "refs/heads/main",
+                kind: SandboxStartingPointKind::CleanBuild,
+            })
+        );
+        // Serialize → parse is the identity, with the wire spellings.
+        let wire = serde_json::to_value(&by_ref).unwrap();
+        assert_eq!(wire["startingPoint"]["ref"], "refs/heads/main");
+        assert_eq!(wire["startingPoint"]["kind"], "clean-build");
+        assert_eq!(
+            serde_json::from_value::<CreateSandboxJobRequest>(wire).unwrap(),
+            by_ref
+        );
+        // Absent stays absent.
+        let plain = serde_json::to_value(valid_request()).unwrap();
+        assert!(plain.get("startingPoint").is_none());
+    }
+
+    #[test]
+    fn starting_point_validation_rejects_mixed_incomplete_and_unknown_forms() {
+        let cases: Vec<(&str, StartingPointRequest)> = vec![
+            (
+                "startingPoint",
+                StartingPointRequest {
+                    snapshot_id: Some("s".into()),
+                    repo: Some("r".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "startingPoint",
+                StartingPointRequest {
+                    snapshot_id: Some("s".into()),
+                    kind: Some(SandboxStartingPointKind::CleanBuild),
+                    ..Default::default()
+                },
+            ),
+            ("startingPoint.repo", StartingPointRequest::default()),
+            (
+                "startingPoint.ref",
+                StartingPointRequest {
+                    repo: Some("r".into()),
+                    kind: Some(SandboxStartingPointKind::CleanClone),
+                    ..Default::default()
+                },
+            ),
+            (
+                "startingPoint.kind",
+                StartingPointRequest {
+                    repo: Some("r".into()),
+                    git_ref: Some("main".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "startingPoint.kind",
+                StartingPointRequest::for_ref("r", "main", SandboxStartingPointKind::Dirty),
+            ),
+            (
+                "startingPoint.snapshotId",
+                StartingPointRequest::snapshot(""),
+            ),
+            (
+                "startingPoint.maxAgeSeconds",
+                StartingPointRequest {
+                    max_age_seconds: Some(0),
+                    ..StartingPointRequest::snapshot("s")
+                },
+            ),
+        ];
+        for (field, sp) in cases {
+            assert_eq!(sp.selector(), None, "{sp:?}");
+            let mut r = valid_request();
+            r.starting_point = Some(sp.clone());
+            assert_eq!(r.validate().expect_err(field).0, field, "{sp:?}");
+        }
+        // Unknown kinds and members are malformed bodies.
+        for bad in [
+            serde_json::json!({ "repo": "r", "ref": "m", "kind": "warm" }),
+            serde_json::json!({ "snapshotId": "s", "branch": "x" }),
+        ] {
+            assert!(serde_json::from_value::<StartingPointRequest>(bad).is_err());
+        }
+        assert!(StartingPointRequest::snapshot("s").key().contains("snapshotId=s"));
+        assert_eq!(
+            StartingPointRequest {
+                max_age_seconds: Some(60),
+                ..StartingPointRequest::for_ref("r", "main", SandboxStartingPointKind::CleanBuild)
+            }
+            .key(),
+            "repo=r ref=main kind=clean-build maxAgeSeconds=60"
+        );
+    }
+
+    #[test]
+    fn starting_point_is_mutually_exclusive_with_working_directory() {
+        let mut r = valid_request();
+        r.starting_point = Some(StartingPointRequest::snapshot("s"));
+        assert!(r.validate().is_ok());
+        assert!(r.validate_option_combinations().is_ok());
+        r.working_directory = Some("/work".into());
+        assert!(r.validate().is_ok(), "structurally fine");
+        assert_eq!(
+            r.validate_option_combinations().unwrap_err().0,
+            "startingPoint"
+        );
+    }
+
+    #[test]
+    fn job_and_manifest_parse_records_written_before_starting_points() {
+        // A ledger record / manifest serialized before AH5 has no
+        // startingPoint(s) member; it must still parse.
+        let mut job = serde_json::json!({
+            "id": "sbj_0", "name": "n", "substrate": "local-sandbox", "state": "running",
+            "terminationReason": null, "exitCode": null, "error": null, "labels": {},
+            "command": ["true"], "createdAt": "2026-09-24T12:00:00Z", "startedAt": null,
+            "endedAt": null, "expiresAt": "2026-09-24T18:00:00Z", "tombstoneExpiresAt": null,
+            "ttlSeconds": 21600, "idleTimeoutSeconds": null, "cleanupToken": "t",
+            "host": { "serverId": "s", "os": "linux", "arch": "x86_64" },
+            "links": { "self": "/a", "logs": "/b" }
+        });
+        let parsed: SandboxJob = serde_json::from_value(job.clone()).unwrap();
+        assert_eq!(parsed.starting_point, None);
+        job["startingPoint"] = serde_json::json!({
+            "snapshotId": "sp-1", "repo": "r", "ref": null, "kind": "dirty",
+            "sourceCommit": "abc", "createdAt": "2026-09-24T11:00:00Z"
+        });
+        let parsed: SandboxJob = serde_json::from_value(job).unwrap();
+        let sp = parsed.starting_point.unwrap();
+        assert_eq!(sp.kind, SandboxStartingPointKind::Dirty);
+        assert_eq!(sp.git_ref, None);
+
+        let manifest: CapabilityManifest = serde_json::from_value(serde_json::json!({
+            "schema": CAPABILITY_MANIFEST_SCHEMA, "serverId": "s",
+            "issuedAt": "2026-09-24T12:00:00Z", "expiresAt": "2026-09-24T12:10:00Z",
+            "os": "linux", "arch": "x86_64", "substrates": [],
+            "limits": { "maxTtlSeconds": 1, "defaultTtlSeconds": 1 }, "labels": []
+        }))
+        .unwrap();
+        assert_eq!(manifest.starting_points, StartingPointCapability::default());
+        assert!(!manifest.starting_points.supported);
     }
 
     #[test]
