@@ -42,6 +42,44 @@ pub const DEFAULT_TOOL_CACHE_DIRS: &[(Option<&str>, &str)] = &[
 /// Host D-Bus system bus directory, hidden in every posture (§5.4.1).
 pub const SYSTEM_BUS_DIR: &str = "/run/dbus";
 
+/// The host's `/run`, hidden in every posture (§5.4.1, "Root-run daemons are
+/// hidden"). It holds the sockets of the machine's root-run daemons — Podman's
+/// and Docker's, containerd's, libvirt's, Incus's, systemd's
+/// `io.systemd.Manager` — and keeping the caller's supplementary groups keeps
+/// them usable from inside the sandbox: each is a root-equivalent way to start
+/// a process on the host. Only [`HOST_RUN_KEPT`] (and the sandbox's own
+/// endpoints) stay visible below it.
+pub const HOST_RUN_DIR: &str = "/run";
+
+/// What stays visible of the host's [`HOST_RUN_DIR`], as the host has it (a
+/// symlink stays a symlink). None of these is a way to start a process:
+///
+/// - `current-system`, `booted-system`: the NixOS system profile (`PATH`).
+/// - `wrappers`: NixOS's setuid wrappers (`newuidmap`/`newgidmap` for rootless
+///   containers, `fusermount3`); `NO_NEW_PRIVS` makes them run unprivileged.
+/// - `opengl-driver`, `opengl-driver-32`: NixOS's GPU driver libraries.
+/// - `nscd`: the name-service cache, which only answers lookups (NixOS
+///   resolves users and hosts through it).
+/// - `cdi`: Container Device Interface specifications (files) that rootless
+///   containers use to reach GPUs.
+///
+/// The resolver configuration `/etc/resolv.conf` points into `/run` on some
+/// hosts is kept as well, through [`PolicyInputs::kept_host_paths`].
+pub const HOST_RUN_KEPT: &[&str] = &[
+    "/run/current-system",
+    "/run/booted-system",
+    "/run/wrappers",
+    "/run/opengl-driver",
+    "/run/opengl-driver-32",
+    "/run/nscd",
+    "/run/cdi",
+];
+
+/// Directories outside [`HOST_RUN_DIR`] that hold the socket of a root-run
+/// container or VM daemon, hidden in every posture like `/run` itself.
+pub const HOST_DAEMON_DIRS: &[&str] =
+    &["/var/lib/incus", "/var/lib/lxd", "/var/snap/lxd/common/lxd"];
+
 /// Error produced when the policy inputs are inconsistent or unsafe.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PolicyError {
@@ -82,6 +120,10 @@ pub struct PolicyInputs {
     /// (the task-manager socket's, the command-trace socket's, ...). See
     /// [`WritePlan::ipc_endpoint_dirs`].
     pub ipc_endpoint_dirs: Vec<PathBuf>,
+    /// Host paths below [`HOST_RUN_DIR`] to keep visible besides
+    /// [`HOST_RUN_KEPT`] (the target of `/etc/resolv.conf`). See
+    /// [`WritePlan::kept_host_paths`].
+    pub kept_host_paths: Vec<PathBuf>,
 }
 
 /// Why a requested overlay was not mounted.
@@ -106,8 +148,17 @@ pub struct WritePlan {
     pub skipped_overlays: Vec<(PathBuf, OverlaySkip)>,
     /// Paths hidden behind an empty mount (blacklist).
     pub hidden_paths: Vec<PathBuf>,
-    /// Host IPC directories hidden behind an empty tmpfs.
+    /// Host IPC directories hidden behind an empty tmpfs, in order. A later
+    /// one may contain an earlier one ([`HOST_RUN_DIR`] comes last and
+    /// contains the session runtime directories); hiding it carries the
+    /// earlier ones' empty mounts across.
     pub hidden_ipc_dirs: Vec<PathBuf>,
+    /// Host paths below a hidden IPC directory that stay visible as the host
+    /// has them ([`HOST_RUN_KEPT`] and [`PolicyInputs::kept_host_paths`]):
+    /// a symlink is recreated, anything else is carried across. A kept path
+    /// that contains or lies within another hidden directory (a session
+    /// runtime directory, the system bus) is dropped.
+    pub kept_host_paths: Vec<PathBuf>,
     /// Sandbox endpoints carried across the hidden IPC directories.
     pub preserved_ipc_paths: Vec<PathBuf>,
     /// Agent Harbor endpoint directories, carried across every covering mount
@@ -183,7 +234,8 @@ pub fn plan_write_policy(inputs: &PolicyInputs) -> Result<WritePlan, PolicyError
         .chain(&inputs.readonly_paths)
         .chain(&inputs.blacklist_paths)
         .chain(&inputs.session_runtime_dirs)
-        .chain(&inputs.preserved_ipc_paths);
+        .chain(&inputs.preserved_ipc_paths)
+        .chain(&inputs.kept_host_paths);
     for path in all_inputs {
         check_normalized(path)?;
     }
@@ -196,10 +248,29 @@ pub fn plan_write_policy(inputs: &PolicyInputs) -> Result<WritePlan, PolicyError
     // Host session IPC is hidden in every posture (§5.4.1, "Host session IPC
     // is hidden"): a writable or read-only view alike lets `connect(2)` reach
     // the user bus, through which `systemd-run --user` starts a process on
-    // the host, outside the sandbox.
+    // the host, outside the sandbox. So are the root-run daemons' sockets
+    // ("Root-run daemons are hidden"), `/run` last: hiding it carries the
+    // empty mounts of the ones below it.
     let mut ipc_dirs = inputs.session_runtime_dirs.clone();
     ipc_dirs.push(PathBuf::from(SYSTEM_BUS_DIR));
+    ipc_dirs.extend(HOST_DAEMON_DIRS.iter().map(PathBuf::from));
+    ipc_dirs.push(PathBuf::from(HOST_RUN_DIR));
     let hidden_ipc_dirs = dedup_ordered(ipc_dirs);
+    let run = Path::new(HOST_RUN_DIR);
+    let kept_host_paths = dedup_ordered(
+        HOST_RUN_KEPT
+            .iter()
+            .map(PathBuf::from)
+            .chain(inputs.kept_host_paths.iter().cloned())
+            .filter(|k| {
+                k.starts_with(run)
+                    && k.as_path() != run
+                    && !hidden_ipc_dirs
+                        .iter()
+                        .filter(|h| h.as_path() != run)
+                        .any(|h| h.starts_with(k) || k.starts_with(h))
+            }),
+    );
 
     // An endpoint directory is carried, so it must not contain anything the
     // plan covers or keeps writable — carrying it would re-expose a hidden
@@ -232,6 +303,7 @@ pub fn plan_write_policy(inputs: &PolicyInputs) -> Result<WritePlan, PolicyError
         return Ok(WritePlan {
             readonly_paths: dedup_ordered(inputs.readonly_paths.iter().cloned()),
             hidden_ipc_dirs,
+            kept_host_paths,
             preserved_ipc_paths,
             ipc_endpoint_dirs,
             skipped_ipc_endpoint_dirs,
@@ -278,6 +350,7 @@ pub fn plan_write_policy(inputs: &PolicyInputs) -> Result<WritePlan, PolicyError
         skipped_overlays,
         hidden_paths: dedup_ordered(inputs.blacklist_paths.iter().cloned()),
         hidden_ipc_dirs,
+        kept_host_paths,
         preserved_ipc_paths,
         ipc_endpoint_dirs,
         skipped_ipc_endpoint_dirs,
@@ -426,7 +499,11 @@ mod tests {
         let plan = plan_write_policy(&inputs).unwrap();
         assert_eq!(
             plan.hidden_ipc_dirs,
-            vec![p("/run/user/1000"), p("/run/dbus")]
+            [p("/run/user/1000"), p("/run/dbus")]
+                .into_iter()
+                .chain(HOST_DAEMON_DIRS.iter().map(PathBuf::from))
+                .chain([p("/run")])
+                .collect::<Vec<_>>()
         );
         assert_eq!(
             plan.preserved_ipc_paths,
@@ -450,12 +527,81 @@ mod tests {
             let plan = plan_write_policy(&inputs).unwrap();
             assert_eq!(
                 plan.hidden_ipc_dirs,
-                vec![p("/run/user/1000"), p("/run/user/1000/alt"), p("/run/dbus")],
+                [p("/run/user/1000"), p("/run/user/1000/alt"), p("/run/dbus")]
+                    .into_iter()
+                    .chain(HOST_DAEMON_DIRS.iter().map(PathBuf::from))
+                    .chain([p("/run")])
+                    .collect::<Vec<_>>(),
                 "static_mode={static_mode}"
             );
             assert_eq!(
                 plan.preserved_ipc_paths,
                 vec![p("/run/user/1000/agentfs-interpose/rt")],
+                "static_mode={static_mode}"
+            );
+        }
+    }
+
+    /// W1 host review round 3 of 397298971, item 2: the root-run Podman,
+    /// Incus and libvirt daemons and systemd's `io.systemd.Manager` were
+    /// reachable from every posture. Every posture hides `/run` (last, so the
+    /// session directories' empty mounts are carried across) and the daemon
+    /// directories elsewhere, keeping only the listed `/run` entries and the
+    /// resolver configuration — never a hidden directory or a path around one.
+    #[test]
+    fn every_posture_hides_root_run_daemons() {
+        for static_mode in [true, false] {
+            let inputs = PolicyInputs {
+                static_mode,
+                kept_host_paths: vec![
+                    p("/run/systemd/resolve/stub-resolv.conf"),
+                    // Each would re-expose (part of) a hidden directory.
+                    p("/run/user/1000/bus"),
+                    p("/run/user"),
+                    p("/run/dbus/system_bus_socket"),
+                    p("/run"),
+                    // Outside `/run`: not the planner's to keep.
+                    p("/var/lib/incus/unix.socket"),
+                    p("/etc/resolv.conf"),
+                ],
+                ..static_inputs()
+            };
+            let plan = plan_write_policy(&inputs).unwrap();
+            for daemon in [
+                "/run/podman/podman.sock",
+                "/run/docker.sock",
+                "/run/containerd/containerd.sock",
+                "/run/libvirt/libvirt-sock",
+                "/run/systemd/io.systemd.Manager",
+                "/run/systemd/private",
+                "/var/lib/incus/unix.socket",
+                "/var/lib/lxd/unix.socket",
+                "/var/snap/lxd/common/lxd/unix.socket",
+            ] {
+                let daemon = Path::new(daemon);
+                assert!(
+                    plan.hidden_ipc_dirs.iter().any(|h| daemon.starts_with(h)),
+                    "static_mode={static_mode}: {} is not hidden",
+                    daemon.display()
+                );
+                assert!(
+                    !plan.kept_host_paths.iter().any(|k| daemon.starts_with(k)),
+                    "static_mode={static_mode}: {} is kept",
+                    daemon.display()
+                );
+            }
+            assert_eq!(
+                plan.hidden_ipc_dirs.last(),
+                Some(&p("/run")),
+                "static_mode={static_mode}: /run must be hidden after what lies below it"
+            );
+            assert_eq!(
+                plan.kept_host_paths,
+                HOST_RUN_KEPT
+                    .iter()
+                    .map(PathBuf::from)
+                    .chain([p("/run/systemd/resolve/stub-resolv.conf")])
+                    .collect::<Vec<_>>(),
                 "static_mode={static_mode}"
             );
         }

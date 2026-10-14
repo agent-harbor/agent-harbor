@@ -4712,6 +4712,19 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
 
     fs_config.ipc_endpoint_dirs =
         args.ipc_endpoint_dirs.iter().map(|p| p.to_string_lossy().to_string()).collect();
+    // Every posture hides the host's `/run`, where the fs-snapshots daemon
+    // listens. An agent's snapshot hooks run `ah agent fs snapshot` inside
+    // its dynamic-posture sandbox, so that posture carries the daemon's
+    // directory across, read-only; static mode does not (spec §5.4.1).
+    if !args.static_mode {
+        if let Some(dir) = ah_domain_types::DaemonPaths::default()
+            .socket_path()
+            .parent()
+            .filter(|dir| dir.is_absolute())
+        {
+            fs_config.ipc_endpoint_dirs.push(dir.to_string_lossy().to_string());
+        }
+    }
 
     // Static mode seals $HOME read-only. Keep toolchains working by giving
     // their well-known cache directories an ephemeral copy-on-write overlay:

@@ -1059,8 +1059,8 @@ fn host_run_sockets() -> Vec<PathBuf> {
 /// host daemon socket under `/run` are gone (a read-only mount does not stop
 /// `connect(2)`), while the workspace below the hidden `/home` stays
 /// writable. A whole-tree sandbox (`readable_paths = ["/"]`) run with the
-/// same probe sees the marker and the sockets, proving the probe detects
-/// exposure.
+/// same probe sees the marker, proving the probe detects exposure, but not
+/// the sockets: `/run` is hidden in every posture.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_default_view_hides_host_files_and_daemon_sockets() {
     let mut log = TestLog::new("session_default_view_hides_host_files_and_daemon_sockets");
@@ -1159,23 +1159,16 @@ async fn session_default_view_hides_host_files_and_daemon_sockets() {
         stdout.contains("marker=visible"),
         "control: the whole-tree view must show the host marker"
     );
-    // nscd's socket is hidden in an isolated session, and the D-Bus and
-    // session runtime directories always; other sockets stay visible.
-    let exposable = host_sockets
-        .iter()
-        .filter(|s| {
-            !s.starts_with("/run/nscd")
-                && !s.starts_with("/run/dbus")
-                && !s.starts_with("/run/user")
-        })
-        .count();
-    if exposable > 0 {
-        check!(
-            log,
-            !stdout.contains("sockets=0"),
-            "control: the whole-tree view must expose the host's {exposable} /run sockets"
-        );
-    }
+    // Every posture hides the host's `/run` but its kept entries
+    // (Local-Sandboxing-on-Linux.md §5.4.1, "Root-run daemons are hidden"),
+    // and an isolated session hides nscd's socket, the only kept one: even
+    // the whole-tree view reaches no host daemon socket there.
+    check!(
+        log,
+        stdout.contains("sockets=0"),
+        "the whole-tree view must not expose any of the host's {} /run sockets either",
+        host_sockets.len()
+    );
 }
 
 /// A descriptor the supervisor left inheritable (no `O_CLOEXEC`) does not

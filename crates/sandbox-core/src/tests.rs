@@ -2198,3 +2198,135 @@ except OSError:
         );
     }
 }
+
+/// Every Unix socket below `dir` (symlinks not followed; unreadable
+/// directories skipped).
+fn unix_sockets_below(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    use std::os::unix::fs::FileTypeExt as _;
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_socket() {
+                found.push(entry.path());
+            }
+        }
+    }
+    found
+}
+
+/// W1 host review round 3 of 397298971, item 2, in a real mount namespace:
+/// from every posture the root-run Podman (`/run/podman/podman.sock`),
+/// Incus (`/var/lib/incus/unix.socket`) and libvirt daemons and systemd's
+/// `io.systemd.Manager` were reachable — the caller's groups are kept, so
+/// each was a root-equivalent way to start a host process. Inside the
+/// sandbox, no socket of the host's `/run` (or of the daemon directories
+/// elsewhere) may remain but those of the kept entries, while the kept
+/// entries — the NixOS system profile symlink first — look as on the host.
+#[test]
+fn test_sandbox_hides_root_run_daemons_in_every_posture() {
+    let kept = |path: &std::path::Path| {
+        sandbox_fs::policy::HOST_RUN_KEPT
+            .iter()
+            .map(std::path::PathBuf::from)
+            .chain(std::fs::canonicalize("/etc/resolv.conf"))
+            .any(|k| path.starts_with(k))
+    };
+    let host_sockets: Vec<_> = std::iter::once("/run")
+        .chain(sandbox_fs::policy::HOST_DAEMON_DIRS.iter().copied())
+        .flat_map(|dir| unix_sockets_below(std::path::Path::new(dir)))
+        .filter(|s| !kept(s))
+        .collect();
+    assert!(
+        !host_sockets.is_empty(),
+        "vacuous: the host has no socket below /run to hide"
+    );
+    let host_profile = std::fs::read_link("/run/current-system").ok();
+
+    let scratch = tempfile::Builder::new()
+        .prefix("sbx-run-")
+        .tempdir_in("/var/tmp")
+        .expect("scratch dir");
+    for static_mode in [false, true] {
+        let out = scratch.path().join(format!("sockets-{static_mode}.txt"));
+        let profile = scratch.path().join(format!("profile-{static_mode}.txt"));
+        let script = format!(
+            "find /run {daemon_dirs} -type s > {out} 2>/dev/null; \
+             readlink /run/current-system > {profile} 2>/dev/null; true",
+            daemon_dirs = sandbox_fs::policy::HOST_DAEMON_DIRS.join(" "),
+            out = out.display(),
+            profile = profile.display(),
+        );
+        let scratch_str = scratch.path().to_string_lossy().to_string();
+        let config = ProcessConfig {
+            command: vec!["sh".to_string(), "-c".to_string(), script],
+            working_dir: Some(scratch_str.clone()),
+            env: vec![],
+            tmpfs_size: None,
+            net_isolation: true,
+            allow_internet: false,
+            agentharborfs_overlay: None,
+            agentharborfs_interpose_runtime_dir: None,
+            allow_containers: true,
+            init_files: vec![],
+            egress_allowlist_ips: vec![],
+            egress_allowlist_hosts: vec![],
+            dns_upstream: None,
+            dns_min_ttl_secs: None,
+            resolver_control_fd: None,
+        };
+        let filesystem = sandbox_fs::FilesystemConfig {
+            readonly_paths: Vec::new(),
+            bind_mounts: vec![(scratch_str.clone(), scratch_str.clone())],
+            working_dir: Some(scratch_str.clone()),
+            overlay_paths: Vec::new(),
+            blacklist_paths: Vec::new(),
+            session_state_dir: None,
+            static_mode,
+            ipc_endpoint_dirs: Vec::new(),
+        };
+        let uid = nix::unistd::getuid().as_raw();
+        let gid = nix::unistd::getgid().as_raw();
+        let namespace_config = NamespaceConfig {
+            user_ns: true,
+            mount_ns: true,
+            pid_ns: true,
+            uts_ns: true,
+            ipc_ns: true,
+            net_ns: true,
+            time_ns: false,
+            uid_map: Some(format!("{uid} {uid} 1")),
+            gid_map: Some(format!("{gid} {gid} 1")),
+        };
+        ProcessManager::with_config(config)
+            .with_namespace_config(namespace_config)
+            .with_filesystem_config(filesystem)
+            .exec_as_pid1()
+            .unwrap_or_else(|e| panic!("static_mode={static_mode}: {e}"));
+
+        let inside = std::fs::read_to_string(&out)
+            .unwrap_or_else(|e| panic!("static_mode={static_mode}: no report: {e}"));
+        let reachable: Vec<&str> =
+            inside.lines().filter(|s| !kept(std::path::Path::new(s))).collect();
+        assert!(
+            reachable.is_empty(),
+            "static_mode={static_mode}: host sockets reachable inside the sandbox: \
+             {reachable:?}\n(host has {host_sockets:?})"
+        );
+        if let Some(host_profile) = &host_profile {
+            assert_eq!(
+                std::fs::read_to_string(&profile).unwrap_or_default().trim_end(),
+                host_profile.to_string_lossy(),
+                "static_mode={static_mode}: /run/current-system must stay the host's symlink"
+            );
+        }
+    }
+}

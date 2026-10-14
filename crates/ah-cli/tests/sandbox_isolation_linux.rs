@@ -414,6 +414,65 @@ fn every_posture_hides_host_session_ipc() {
     h.note("PASS");
 }
 
+/// W1 host review round 3 of 397298971, item 2: the root-run Podman
+/// (`podman info` reported `rootless=false`), Incus (`incus list` showed the
+/// host's containers) and libvirt daemons and systemd's `io.systemd.Manager`
+/// (mode 0666) were reachable from every posture, because the caller's groups
+/// are kept: each a root-equivalent way to start a host process. Every daemon
+/// socket of this list the host itself can connect to must be unreachable in
+/// every posture, while `/run/current-system` stays the host's symlink.
+#[test]
+fn every_posture_hides_root_run_daemons() {
+    let mut h = Harness::new("every_posture_hides_root_run_daemons");
+    const DAEMON_SOCKETS: &[(&str, &str)] = &[
+        ("podman", "/run/podman/podman.sock"),
+        ("docker", "/run/docker.sock"),
+        ("containerd", "/run/containerd/containerd.sock"),
+        ("libvirt", "/run/libvirt/libvirt-sock"),
+        ("libvirt_ro", "/run/libvirt/libvirt-sock-ro"),
+        ("systemd_manager", "/run/systemd/io.systemd.Manager"),
+        ("systemd_private", "/run/systemd/private"),
+        ("incus", "/var/lib/incus/unix.socket"),
+        ("incus_user", "/var/lib/incus/unix.socket.user"),
+        ("lxd", "/var/lib/lxd/unix.socket"),
+        ("lxd_snap", "/var/snap/lxd/common/lxd/unix.socket"),
+    ];
+    let mut script = format!("{CONNECT_FN}\n");
+    for (name, path) in DAEMON_SOCKETS {
+        script.push_str(&format!("connect {name} {path}\n"));
+    }
+    script.push_str("echo profile=$(readlink /run/current-system)\n");
+    let ws = h.ws();
+    let control = h.run_on_host(&ws, &script);
+    let reachable: Vec<&str> = DAEMON_SOCKETS
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| value(&control, name) == Some("ok"))
+        .collect();
+    if reachable.is_empty() {
+        h.note(format!(
+            "no root-run daemon socket is reachable on this host; nothing to hide ({control})"
+        ));
+        return;
+    }
+    h.note(format!("reachable on the host: {reachable:?}"));
+    let postures =
+        ["static", "dynamic", DEFAULT_POSTURE].map(|mode| (mode, h.run(mode, &ws, &script)));
+    for (mode, out) in postures {
+        for name in &reachable {
+            h.check(
+                value(&out, name) == Some("failed"),
+                format!("{mode} sandbox reached the host's {name} daemon: {out}"),
+            );
+        }
+        h.check(
+            value(&out, "profile") == value(&control, "profile"),
+            format!("{mode}: /run/current-system differs from the host's: {out}"),
+        );
+    }
+    h.note("PASS");
+}
+
 /// `connect <name> <path>`: connect to the Unix socket `<path>` and report
 /// `name=ok|failed`.
 const CONNECT_FN: &str = "connect() { python3 -c 'import socket,sys\ns=socket.socket(socket.AF_UNIX)\ntry:\n  s.connect(sys.argv[2]); print(sys.argv[1]+\"=ok\")\nexcept OSError:\n  print(sys.argv[1]+\"=failed\")' \"$1\" \"$2\"; }";

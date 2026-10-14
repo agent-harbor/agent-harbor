@@ -135,6 +135,9 @@ impl ProcessManager {
                 .map(PathBuf::from)
                 .collect(),
             ipc_endpoint_dirs: fs.ipc_endpoint_dirs.iter().map(PathBuf::from).collect(),
+            // Where `/etc/resolv.conf` leads (`/run/systemd/resolve/...` on
+            // many distributions): name resolution must survive hiding `/run`.
+            kept_host_paths: std::fs::canonicalize("/etc/resolv.conf").into_iter().collect(),
         };
         policy::plan_write_policy(&inputs)
             .map_err(|e| Error::Execution(format!("invalid sandbox filesystem policy: {e}")))
@@ -349,9 +352,10 @@ impl ProcessManager {
         Self::reattach(carried)
     }
 
-    /// Hide blacklisted paths (static mode) and the host session IPC
-    /// directories (every posture), keeping the sandbox's own mounts and
-    /// endpoints reachable.
+    /// Hide blacklisted paths (static mode), the host session IPC directories
+    /// and the host's `/run` with the root-run daemons' sockets (every
+    /// posture), keeping the sandbox's own mounts and endpoints and the kept
+    /// host paths reachable.
     pub(super) fn hide_planned_paths(
         &self,
         plan: &WritePlan,
@@ -374,11 +378,38 @@ impl ProcessManager {
             );
         }
         carry.extend(plan.preserved_ipc_paths.iter().cloned());
+        // The init files (`/run/ah/sandbox-context`) were written below `/run`.
+        carry.extend(self.config.init_files.iter().map(|(path, _)| PathBuf::from(path)));
+        // Kept host paths: a symlink is recreated (NixOS tooling reads
+        // `/run/current-system` as a link), anything else is carried.
+        let mut kept_links = Vec::new();
+        for kept in &plan.kept_host_paths {
+            match std::fs::symlink_metadata(kept) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let target = std::fs::read_link(kept)
+                        .map_err(|e| fs_err(&format!("read link {}", kept.display()), e.into()))?;
+                    kept_links.push((kept.clone(), target));
+                }
+                Ok(_) => carry.push(kept.clone()),
+                Err(_) => {}
+            }
+        }
         for dir in &plan.hidden_ipc_dirs {
             // 0755: the sandbox user must be able to traverse to a carried endpoint
             // even when the mount was made as namespace root (subordinate maps).
             self.hide_carrying(dir, "0755", &carry)?;
-            debug!(dir = %dir.display(), "host session IPC directory hidden");
+            for (link, target) in kept_links.iter().filter(|(link, _)| link.starts_with(dir)) {
+                if let Some(parent) = link.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| fs_err("recreate a kept host symlink", e.into()))?;
+                }
+                std::os::unix::fs::symlink(target, link)
+                    .map_err(|e| fs_err("recreate a kept host symlink", e.into()))?;
+            }
+            debug!(dir = %dir.display(), "host IPC directory hidden");
+            // A later, wider directory (`/run`) carries this one's empty
+            // mount across instead of re-exposing what it hid.
+            carry.push(dir.clone());
         }
         Ok(())
     }

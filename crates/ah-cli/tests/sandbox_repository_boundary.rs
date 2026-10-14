@@ -92,6 +92,7 @@ fn sandbox_command_child() {
         cgroup,
         static_mode: std::env::var("AH_TEST_STATIC").unwrap() == "1",
         blacklist: &[],
+        ipc_endpoint_dirs: &[],
     })
     .unwrap()
     .with_process_config(ProcessConfig {
