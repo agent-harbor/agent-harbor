@@ -12,6 +12,7 @@ pub use ah_extensions;
 
 pub mod acp;
 pub mod acp_bridge;
+pub mod admission;
 // SC32 — additive RunningAgent adapter for AcpAgentHandle. Existing
 // callers of AcpAgentHandle keep working; new callers can pick up the
 // trait-based surface.
@@ -87,6 +88,7 @@ pub mod resume_machinery;
 pub mod safety_fallback;
 pub mod sandbox_defaults;
 pub mod sandbox_jobs;
+pub mod scheduled_launch;
 pub mod scheduled_task_system_handlers;
 pub mod sdk_auth;
 pub mod security_audit;

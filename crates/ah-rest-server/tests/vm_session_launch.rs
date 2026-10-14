@@ -1713,6 +1713,7 @@ async fn stop_session_tears_down_active_vm_launch_once() {
 /// A minimal `CreateTaskRequest` for seeding the stop companion's session.
 fn stop_task_request() -> ah_rest_api_contract::CreateTaskRequest {
     ah_rest_api_contract::CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,

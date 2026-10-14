@@ -770,6 +770,8 @@ Notes:
 
 - `prompt` is a required non-empty text string in the current REST contract. Use `contextFiles` or `taskContextFiles` for additional workspace context; multi-modal ACP content blocks are not accepted by REST task creation.
 
+- ✓ **Admission** ([Execution Profiles](../Execution-Profiles.md#admission), WA5). `executionProfile` (optional `{ profile?, revision?, overrides? }`) names the execution profile the task runs under — its configuration layers in the caller's organization, team and (when `workspace.id` names one) workspace scope, or a published revision of the caller's team — and the launch's explicit overrides of it. The request's inline fields resolve together with it; a field set both inline and by the profile without an override is refused as `ambiguous-field`, and an empty `agents` list leaves the agent to the profile. The resolved contract is authorized against what holds now (the workspace, the pinned sandbox profile, untrusted layers, the dependency closure against the repository grant, credential release) and persisted before the task row exists; everything the server does next works on the request rebuilt from it. A refusal is `422` `{ "error": "admission_refused", "detail", "diagnostics": [FieldDiagnostic] }`. `Idempotency-Key` makes a retry run under the contract it was admitted with: `200` with the original task, or the task created under the persisted contract when the original stopped before its task existed; changed configuration defaults do not apply, and the same key with a different request is `409`. `GET /api/v1/tasks/{id}/execution-contract` returns the task's `ExecutionContractRecord`.
+
 - `extensions` is an optional `ExtensionsRequest` (serde default — omitting it falls through to the layered/database defaults, exactly as `manager.auto_answer` is carried on `CreateTaskRequest`). It carries the per-task [Extensions](../Extensions.md) selection:
 
   ```json
@@ -4868,6 +4870,17 @@ publishedBy, publishedAt, created }`, or `200` with the existing one when the
   is `422` with its diagnostics. Published revisions are immutable.
 - `GET /api/v1/execution-profile-revisions/{revision}` → the team's published
   revision, verified against its content address; `404` when the team has none.
+- ✓ `GET /api/v1/tasks/{id}/execution-contract` → the `ExecutionContractRecord`
+  the task was admitted under (WA5): `{ id, digest, contract, origins, caller
+{ kind, reference? }, taskId?, sessionId?, parentContractId?,
+idempotencyKey?, createdAt }`, where `contract` is the content-addressed
+  `ExecutionContract` (`schemaVersion`, `profile?`, `profileRevision?`,
+  `fields`, `workspace?`, `sandbox?`, `closure?` with each repository's
+  commit, `grants`, `launchSlot?`, `policyRevision`). The same visibility as
+  the task; `404` for a task admitted before contracts existed.
+- ✓ `GET /api/v1/sessions/{id}/execution-contract` → the contract the session
+  launches under: its own (an SDK sub-session's, an operation's), else its
+  task's. The same visibility as the session.
 
 #### Marketplace
 

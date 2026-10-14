@@ -257,6 +257,14 @@ pub struct SpawnSubSessionRequest {
     /// such slot, and when the task declared no envelope at all.
     #[serde(default)]
     pub(crate) launch_slot: Option<String>,
+    /// What this session asks for of its task's execution contract, under the
+    /// child narrowing rules (`specs/Execution-Profiles.md` § "Merge and
+    /// narrowing rules"): repositories, capabilities and credential references
+    /// within the task's grants, a budget carved from what remains of the
+    /// task's, a shorter `max-runtime`. Anything wider — or a change to an
+    /// envelope field — is refused with field-level diagnostics.
+    #[serde(default)]
+    pub(crate) execution: Option<ah_config_types::execution_profiles::ExecutionProfileBody>,
     /// Labels only the SERVER may set, applied after the caller's labels have
     /// had every server-owned key stripped.
     ///
@@ -364,6 +372,7 @@ impl SpawnSubSessionRequest {
             working_copy: None,
             workspace: None,
             launch_slot: None,
+            execution: None,
             server_labels,
         }
     }
@@ -789,6 +798,19 @@ pub(crate) async fn create_sub_session(
     task_id: &str,
     request: SpawnSubSessionRequest,
 ) -> ServerResult<TaskSessionInfo> {
+    create_sub_session_admitted(state, tenant_ctx, task_id, request)
+        .await
+        .map(|(info, _)| info)
+}
+
+/// [`create_sub_session`], also answering the execution contract the session
+/// was admitted under (`None` for a task admitted before contracts existed).
+pub(crate) async fn create_sub_session_admitted(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    request: SpawnSubSessionRequest,
+) -> ServerResult<(TaskSessionInfo, Option<String>)> {
     let task_id = task_id.to_string();
     let tenant_ctx = tenant_ctx.clone();
     let state = state.clone();
@@ -974,20 +996,55 @@ pub(crate) async fn create_sub_session(
     // it starts the session (`crate::sub_session_workspace::launch_plan`) —
     // and applies the envelope's task-wide flags to every session of the task,
     // slot or not.
+    //
+    // Under an execution contract the envelope is the contract's
+    // `sub-sessions` field — what the task was admitted with — and the slot's
+    // settings are recorded in the child's contract.
+    let parent_contract =
+        crate::admission::contract_for_task(&state.db, tenant_ctx.org_id().as_ref(), &task_id)
+            .await?;
+    let mut launch_slot = None;
     if let Some(slot) = request.launch_slot.as_deref() {
-        let envelope = crate::sub_session_workspace::stored_launch_envelope(
-            state.db.as_ref(),
-            &tenant_ctx,
-            &task_id,
-        )
-        .await
-        .map_err(ServerError::Internal)?
+        let envelope = match &parent_contract {
+            Some(contract) => contract
+                .contract
+                .fields
+                .sub_sessions
+                .as_ref()
+                .map(|object| {
+                    serde_json::from_value::<ah_rest_api_contract::SubSessionLaunchEnvelope>(
+                        Value::Object(object.clone()),
+                    )
+                    .map_err(|error| {
+                        ServerError::Internal(format!(
+                            "execution contract {}'s sub-session envelope is unreadable: {error}",
+                            contract.id
+                        ))
+                    })
+                })
+                .transpose()?,
+            None => crate::sub_session_workspace::stored_launch_envelope(
+                state.db.as_ref(),
+                &tenant_ctx,
+                &task_id,
+            )
+            .await
+            .map_err(ServerError::Internal)?,
+        }
         .ok_or_else(|| {
             ServerError::BadRequest(format!(
                 "launchSlot {slot:?} names a slot, but this task declared no launch envelope"
             ))
         })?;
         envelope.launcher_args(Some(slot)).map_err(ServerError::BadRequest)?;
+        if let Some(settings) = envelope.slots.get(slot) {
+            launch_slot = Some(ah_rest_api_contract::ContractLaunchSlot {
+                name: slot.to_string(),
+                settings: serde_json::to_value(settings).map_err(|error| {
+                    ServerError::Internal(format!("encode launch slot {slot}: {error}"))
+                })?,
+            });
+        }
         labels.insert(
             crate::sub_session_workspace::LAUNCH_SLOT_LABEL.to_string(),
             slot.to_string(),
@@ -1222,6 +1279,87 @@ pub(crate) async fn create_sub_session(
         fleet_assignment: None,
     };
 
+    // ADMISSION (`specs/Execution-Profiles.md` § "Admission"): the session is
+    // narrowed from its task's contract — what the spawn asks for, its added
+    // requirements, its working copy and launch slot — authorized like any
+    // launch, and persisted before the session is published to the executor.
+    // A request wider than what remains of the task's envelope is refused with
+    // field-level diagnostics.
+    let child_contract = match &parent_contract {
+        None => {
+            if request.execution.is_some() {
+                return Err(ServerError::BadRequest(format!(
+                    "execution narrows the task's execution contract, and task {task_id} was \
+                     admitted before execution contracts existed"
+                )));
+            }
+            None
+        }
+        Some(parent) => {
+            let mut body = request.execution.clone().unwrap_or_default();
+            if !request.requires.is_empty() {
+                let mut executor = body.executor.take().unwrap_or_default();
+                let mut requires = executor.requires.take().unwrap_or_default();
+                for feature in &request.requires {
+                    requires.push(serde_json::to_value(feature).map_err(|error| {
+                        ServerError::Internal(format!("encode a requirement: {error}"))
+                    })?);
+                }
+                executor.requires = Some(requires);
+                body.executor = Some(executor);
+            }
+            if request.working_copy.is_some() || request.workspace.is_some() {
+                body.working_copy_mode = Some(session.workspace.snapshot_provider.clone());
+            }
+            let usage = ah_execution_profiles::narrow::ParentUsage {
+                spent: admitted.budget.spent + admitted.budget.reserved,
+                elapsed_secs: elapsed_since(&parent.stored.created_at),
+            };
+            let caller = match labels.get(crate::task_operations::OPERATION_LABEL) {
+                Some(operation) => ah_rest_api_contract::LaunchCaller {
+                    kind: ah_rest_api_contract::LaunchCallerKind::Operation,
+                    reference: Some(operation.clone()),
+                },
+                None => ah_rest_api_contract::LaunchCaller {
+                    kind: ah_rest_api_contract::LaunchCallerKind::SubSession,
+                    reference: Some(request.role.clone()),
+                },
+            };
+            let scope = crate::admission::AdmissionScope {
+                org_id: tenant_ctx.org_id().as_ref().to_string(),
+                team_id: owning_team.as_ref().map(|team| team.as_str().to_string()),
+                principal: parent.stored.principal.clone(),
+            };
+            let spec = crate::admission::LaunchSpec {
+                caller,
+                subject: crate::admission::LaunchSubject {
+                    task_id: Some(task_id.clone()),
+                    session_id: Some(session_id.clone()),
+                    parent_contract_id: Some(parent.id.clone()),
+                },
+                idempotency_key: None,
+                request_digest: None,
+                selection: None,
+                inline: None,
+                scope_workspace: parent.stored.scope_workspace.clone(),
+                child: Some(crate::admission::ChildSpec {
+                    parent: parent.contract.clone(),
+                    usage,
+                    body,
+                    origin_field: "SpawnSessionRequest.execution".to_string(),
+                    launch_slot,
+                }),
+            };
+            match crate::admission::admit(&state, &scope, spec).await? {
+                crate::admission::Admission::Prepared(prepared) => {
+                    let (contract, _) = prepared.persist(&state.db, None, None).await?;
+                    Some(contract.id)
+                }
+                crate::admission::Admission::Replay(contract) => Some(contract.id),
+            }
+        }
+    };
+
     // Hand the inherited workspace's release over to the continuation BEFORE
     // the continuation exists, so the workspace is held by exactly one session
     // at a time: the one working in it. Without the hand-over, cancelling the
@@ -1304,31 +1442,49 @@ pub(crate) async fn create_sub_session(
         required_features,
     });
 
-    Ok(TaskSessionInfo {
-        id: session_id,
-        task_id: Some(task_id),
-        agent: crate::placement::redact_tier_backed_agent(
-            &labels,
-            Some(session.agent.agent.software.to_string()),
-        ),
-        role: Some(request.role),
-        iteration: None,
-        status: session.status.to_string(),
-        started_at: String::new(),
-        ended_at: None,
-        parent_session_ids: session.parent_session_ids,
-        continues_from: session.continues_from,
-        forked_from: None,
-        agentharborfs_branch_id: None,
-        base_snapshot: None,
-        starting_point_selection: None,
-        starting_point_fallback_reason: None,
-        head_snapshot: None,
-        prompt: Some(prompt),
-        labels: session.task.labels,
-        // A session that has not run cannot have produced anything.
-        result: None,
-    })
+    Ok((
+        TaskSessionInfo {
+            id: session_id,
+            task_id: Some(task_id),
+            agent: crate::placement::redact_tier_backed_agent(
+                &labels,
+                Some(session.agent.agent.software.to_string()),
+            ),
+            role: Some(request.role),
+            iteration: None,
+            status: session.status.to_string(),
+            started_at: String::new(),
+            ended_at: None,
+            parent_session_ids: session.parent_session_ids,
+            continues_from: session.continues_from,
+            forked_from: None,
+            agentharborfs_branch_id: None,
+            base_snapshot: None,
+            starting_point_selection: None,
+            starting_point_fallback_reason: None,
+            head_snapshot: None,
+            prompt: Some(prompt),
+            labels: session.task.labels,
+            // A session that has not run cannot have produced anything.
+            result: None,
+        },
+        child_contract,
+    ))
+}
+
+/// Seconds since a stored timestamp (RFC 3339, or the database's
+/// `YYYY-MM-DD HH:MM:SS`), `0` when it does not parse or lies ahead.
+fn elapsed_since(timestamp: &str) -> u64 {
+    let parsed = chrono::DateTime::parse_from_rfc3339(timestamp)
+        .map(|at| at.with_timezone(&chrono::Utc))
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%d %H:%M:%S%.f")
+                .map(|at| at.and_utc())
+        });
+    match parsed {
+        Ok(at) => u64::try_from((chrono::Utc::now() - at).num_seconds()).unwrap_or(0),
+        Err(_) => 0,
+    }
 }
 
 /// `POST /api/v1/sessions/{id}/result` — a session declares what it produced.
@@ -1814,6 +1970,7 @@ async fn advance_graph(
                 working_copy: None,
                 workspace: None,
                 launch_slot: None,
+                execution: None,
                 server_labels: HashMap::new(),
             };
             match create_sub_session(state, tenant_ctx, task_id, request).await {
@@ -3090,6 +3247,9 @@ pub(crate) struct TaskAdmission {
     /// list to pick a template from, and a second read outside the lock would
     /// be a different list.
     pub(crate) existing: Vec<Session>,
+    /// The task's budget as admission read it, under the lock: what a child's
+    /// execution contract is carved from.
+    pub(crate) budget: crate::budget::BudgetSnapshot,
 }
 
 /// Admit work into a task's envelope: the per-task lock, then the ceiling.
@@ -3150,6 +3310,7 @@ pub(crate) async fn admit_into_task_envelope(
     Ok(TaskAdmission {
         _guard: guard,
         existing,
+        budget,
     })
 }
 
@@ -3830,6 +3991,7 @@ mod tests {
             working_copy: None,
             workspace: None,
             launch_slot: None,
+            execution: None,
             server_labels: HashMap::new(),
         };
 
@@ -3948,6 +4110,7 @@ mod tests {
             working_copy: None,
             workspace: None,
             launch_slot: None,
+            execution: None,
             server_labels: HashMap::new(),
         }
     }

@@ -654,6 +654,7 @@ fn remote_rest_create_task_request_for_session(
     };
 
     Ok(CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: session.org_id.clone(),
         project_id: session.project_id.clone(),
@@ -1734,6 +1735,15 @@ struct CompletionSweepTestProbe {
 /// Task executor for managing the lifecycle of agent tasks
 pub struct TaskExecutor {
     db: Arc<Database>,
+    /// The database the executor reads execution contracts from and
+    /// re-authorizes them against at dispatch (`specs/Execution-Profiles.md`
+    /// § "Admission"), in the session's organization's signed request
+    /// transaction. `None`: [`Self::db`]. A real hosted server runs the
+    /// executor on its background worker login, which holds no grant on
+    /// `execution_contracts`, `workspaces` or `team_members` and must not
+    /// (`specs/Hosted-Tenant-Isolation.md`): it gives the executor its request
+    /// database here instead ([`Self::with_admission_database`]).
+    admission_db: Option<Arc<Database>>,
     /// The instance's side-effect counters ([`crate::side_effects`]): clones
     /// (workspace provisioning), process starts and credential release are
     /// counted where they happen.
@@ -1959,6 +1969,7 @@ impl TaskExecutor {
                 RestClientRemoteRestTaskDispatcher::default(),
             )),
             handoff_feedback_relay: None,
+            admission_db: None,
             remote_rest_handoff_cleanup_sessions: Arc::new(RwLock::new(HashSet::new())),
             remote_rest_handoff_cleanup_poll_interval: REMOTE_REST_HANDOFF_CLEANUP_POLL_INTERVAL,
             provisioning_lock: Arc::new(Mutex::new(())),
@@ -2112,6 +2123,26 @@ impl TaskExecutor {
         self
     }
 
+    /// Read execution contracts, and re-authorize them at dispatch, through
+    /// `db` (the request database) instead of the executor's own database.
+    /// A real hosted server needs this: its executor runs on the background
+    /// worker login, which holds no grant on the relations admission reads.
+    pub fn with_admission_database(mut self, db: Arc<Database>) -> Self {
+        self.admission_db = Some(db);
+        self
+    }
+
+    fn admission_database(&self) -> &Database {
+        self.admission_db.as_deref().unwrap_or(self.db.as_ref())
+    }
+
+    /// Run at most `max` sessions at once (at least one); the rest stay
+    /// queued until a slot frees up.
+    pub fn with_max_concurrent_tasks(mut self, max: usize) -> Self {
+        self.max_concurrent_tasks = max.max(1);
+        self
+    }
+
     #[cfg(test)]
     fn without_remote_rest_task_dispatcher(mut self) -> Self {
         self.remote_rest_task_dispatcher = None;
@@ -2134,6 +2165,7 @@ impl TaskExecutor {
             source_only_delta_applier: self.source_only_delta_applier.clone(),
             remote_rest_task_dispatcher: self.remote_rest_task_dispatcher.clone(),
             handoff_feedback_relay: self.handoff_feedback_relay.clone(),
+            admission_db: self.admission_db.clone(),
             remote_rest_handoff_cleanup_sessions: Arc::clone(
                 &self.remote_rest_handoff_cleanup_sessions,
             ),
@@ -3588,30 +3620,88 @@ impl TaskExecutor {
             Some(task_id) => Some(task_id),
             None => self.session_store.cached_task_binding(&session.id).await,
         };
+
+        // The execution contract the session launches under — its own (a
+        // sub-session's, an operation's) or its task's — and a re-check of
+        // the grants it was admitted with against what holds NOW
+        // (`specs/Execution-Profiles.md` § "Admission"). A grant revoked while
+        // the session waited refuses the launch: the persisted contract is a
+        // record of what was admitted, never a grant of its own. A session
+        // admitted before contracts existed has none and launches as before.
+        let org_id = tenant.org_id().as_ref().to_string();
+        let contract = crate::admission::contract_for_launch(
+            self.admission_database(),
+            &org_id,
+            &session.id,
+            task_id.as_deref(),
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        if let Some(contract) = &contract {
+            let refusals =
+                crate::admission::reauthorize(self.admission_database(), &org_id, contract).await;
+            if !refusals.is_empty() {
+                anyhow::bail!(
+                    "execution contract {} no longer holds at dispatch: {}",
+                    contract.id,
+                    crate::admission::describe(&refusals)
+                );
+            }
+        }
+
         let Some(task_id) = task_id else {
             return Ok(TaskLaunchContext {
                 plan: crate::sub_session_workspace::launch_plan(None, &session.task.labels)
                     .map_err(anyhow::Error::msg)?,
                 task_workspace: None,
+                contract,
             });
         };
         let task = TaskStore::for_database(self.db.as_ref(), &tenant)
             .get(&TaskId(task_id.clone()))
             .await
             .with_context(|| format!("read task {task_id}"))?;
-        let envelope = crate::sub_session_workspace::stored_launch_envelope(
+        let stored = crate::sub_session_workspace::stored_launch_envelope(
             self.db.as_ref(),
             &tenant,
             &task_id,
         )
         .await
         .map_err(anyhow::Error::msg)?;
+        // Under a contract the envelope is the contract's `sub-sessions`: the
+        // task's stored copy contributes only the supervisor channel, which is
+        // bound at launch and is not part of the contract.
+        let envelope = match &contract {
+            None => stored,
+            Some(contract) => contract
+                .contract
+                .fields
+                .sub_sessions
+                .as_ref()
+                .map(|object| {
+                    serde_json::from_value::<ah_rest_api_contract::SubSessionLaunchEnvelope>(
+                        serde_json::Value::Object(object.clone()),
+                    )
+                    .map(|mut envelope| {
+                        envelope.supervisor = stored.and_then(|stored| stored.supervisor);
+                        envelope
+                    })
+                    .map_err(|error| {
+                        anyhow::anyhow!(
+                            "execution contract {}'s sub-session envelope is unreadable: {error}",
+                            contract.id
+                        )
+                    })
+                })
+                .transpose()?,
+        };
         let plan =
             crate::sub_session_workspace::launch_plan(envelope.as_ref(), &session.task.labels)
                 .map_err(anyhow::Error::msg)?;
         Ok(TaskLaunchContext {
             plan,
             task_workspace: task.and_then(|task| task.workspace_path),
+            contract,
         })
     }
 
@@ -3651,6 +3741,19 @@ impl TaskExecutor {
                     "refusing to launch session {session_id} other than as its task declared"
                 ));
                 error!("{error:#}");
+                // The reason reaches the session's own record, so a caller
+                // learns why its launch was refused (a revoked grant names
+                // the grant).
+                let _ = self
+                    .session_store
+                    .add_session_event(
+                        session_id,
+                        SessionEvent::error(
+                            format!("{error:#}"),
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        ),
+                    )
+                    .await;
                 self.fail_task_start_after_workspace_error(
                     session_id,
                     &mut internal_session,
@@ -3662,6 +3765,15 @@ impl TaskExecutor {
                 return Err(error);
             }
         };
+
+        if let Some(contract) = &launch_context.contract {
+            info!(
+                session_id = %session_id,
+                contract = %contract.id,
+                digest = %contract.digest,
+                "launching under its admitted execution contract"
+            );
+        }
 
         // Emit workspace provisioning event for async provisioning modes.
         // This allows clients to track provisioning progress via SSE.
@@ -8631,6 +8743,9 @@ struct TaskLaunchContext {
     plan: Option<crate::sub_session_workspace::SubSessionLaunchPlan>,
     /// The task's workspace, for the launch-time `{ path }` re-check.
     task_workspace: Option<String>,
+    /// The execution contract the session launches under, re-authorized at
+    /// this dispatch; `None` for a session admitted before contracts existed.
+    contract: Option<crate::admission::AdmittedContract>,
 }
 
 fn tenant_context_for_launch(session: &Session) -> Result<TenantContext> {
@@ -11147,6 +11262,7 @@ mod tests {
     async fn recorder_session_events_are_persisted_and_broadcast() -> anyhow::Result<()> {
         let store = Arc::new(InMemorySessionStore::new());
         let request = CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             org_id: None,
             project_id: None,
@@ -11272,6 +11388,7 @@ mod tests {
 
         let store = Arc::new(InMemorySessionStore::new());
         let request = CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             org_id: None,
             project_id: None,
@@ -11462,6 +11579,7 @@ mod tests {
 
         let store = Arc::new(InMemorySessionStore::new());
         let request = CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             org_id: None,
             project_id: None,
@@ -11662,6 +11780,7 @@ mod tests {
     async fn recorder_register_runner_session_events_are_persisted() -> anyhow::Result<()> {
         let store = Arc::new(InMemorySessionStore::new());
         let request = CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             org_id: None,
             project_id: None,
@@ -11772,6 +11891,7 @@ mod tests {
         let db = Arc::new(Database::open_in_memory().await?);
         let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let request = CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             org_id: None,
             project_id: None,
@@ -12559,6 +12679,323 @@ mod tests {
         Ok(())
     }
 
+    /// Persist an admitted contract for `task`, as `create_task` does before
+    /// the task row: its fields carry `sub_sessions` and name `workspace`.
+    async fn persist_task_contract(
+        db: &Database,
+        task: &str,
+        sub_sessions: serde_json::Value,
+        workspace: Option<&ah_local_db::CatalogWorkspace>,
+    ) -> anyhow::Result<ah_local_db::StoredContract> {
+        let mut fields: ah_config_types::execution_profiles::ExecutionProfileBody =
+            serde_json::from_value(serde_json::json!({ "sub-sessions": sub_sessions }))?;
+        fields.workspace = workspace.map(|w| w.uid.clone());
+        let sealed = ah_execution_profiles::admission::canonicalize(
+            ah_rest_api_contract::ExecutionContract {
+                schema_version: ah_execution_profiles::admission::CONTRACT_SCHEMA_VERSION,
+                profile: None,
+                profile_revision: None,
+                fields,
+                workspace: workspace.map(|w| ah_rest_api_contract::PreviewWorkspace {
+                    id: w.uid.clone(),
+                    name: w.name.clone(),
+                }),
+                sandbox: None,
+                closure: None,
+                grants: Default::default(),
+                launch_slot: None,
+                policy_revision: ah_execution_profiles::admission::policy_revision([]),
+            },
+        )
+        .map_err(|diagnostic| anyhow::anyhow!("{diagnostic}"))?;
+        let contract_id = format!("ctr_{}", uuid::Uuid::new_v4().simple());
+        let mut tx = db.begin_tenant_tx(ah_local_db::DEFAULT_TENANT_ID).await?;
+        let outcome = ah_local_db::ExecutionContracts::insert(
+            tx.as_mut(),
+            ah_local_db::DEFAULT_TENANT_ID,
+            &ah_local_db::NewContract {
+                contract_id: &contract_id,
+                team_key: "",
+                digest: &sealed.digest,
+                document: &sealed.canonical_json,
+                origins: "{}",
+                caller_kind: "manual",
+                caller_ref: None,
+                task_id: Some(task),
+                session_id: None,
+                parent_contract_id: None,
+                idempotency_key: None,
+                request_digest: None,
+                principal: None,
+                scope_workspace: None,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        match outcome {
+            ah_local_db::ContractInsertOutcome::Inserted(stored) => Ok(stored),
+            other => anyhow::bail!("the contract was not stored: {other:?}"),
+        }
+    }
+
+    /// WA5 (`test_session_claimed_before_its_row_launches_under_persisted_contract`,
+    /// extending the test above): a session the executor claims from the live
+    /// cache before its durable row exists launches under its task's
+    /// PERSISTED EXECUTION CONTRACT — the contract is found through the
+    /// cache's task binding, and its sub-session envelope, not the task row's
+    /// copy, decides the launch (the row contributes only the supervisor
+    /// channel, which is not part of a contract).
+    ///
+    /// Falsifying mutation: reading the task only off the durable session row
+    /// leaves the session without a contract, which turns this test red.
+    #[tokio::test]
+    async fn test_session_claimed_before_its_row_launches_under_persisted_contract()
+    -> anyhow::Result<()> {
+        let mut log = crate::sub_session_workspace::tests::TestLog::new("contract-create-window");
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let tenant = TenantContext::default();
+        let tasks = TaskStore::for_database(db.as_ref(), &tenant);
+        let task = TaskId("contract-window-task".to_string());
+        // The contract first, as admission writes it, then the task row.
+        let stored = persist_task_contract(
+            db.as_ref(),
+            &task.0,
+            serde_json::json!({
+                "sandbox": true,
+                "slots": { "architecture": { "account": "work" } },
+            }),
+            None,
+        )
+        .await?;
+        tasks
+            .create(&ah_local_db::CreateTaskParams {
+                id: Some(task.clone()),
+                prompt: "a workflow task".to_string(),
+                workspace_path: Some("/repo".to_string()),
+                created_by_user_id: None,
+            })
+            .await?;
+        // The task row's copy disagrees with the contract on everything but
+        // the supervisor: the contract must win.
+        tasks
+            .set_sub_session_launch(
+                &task,
+                &serde_json::json!({
+                    "sandbox": false,
+                    "slots": { "architecture": { "account": "personal" } },
+                    "supervisor": { "sessionId": "ses_parent" },
+                }),
+            )
+            .await?;
+
+        let template = store.create_session(&make_request()).await?.pop().expect("template");
+        let template = store.get_session(&template).await?.expect("template session");
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+        for slot in [Some("architecture"), None] {
+            let mut internal = template.clone();
+            internal.session.id = uuid::Uuid::new_v4().to_string();
+            if let Some(slot) = slot {
+                internal.session.task.labels.insert(
+                    crate::sub_session_workspace::LAUNCH_SLOT_LABEL.to_string(),
+                    slot.to_string(),
+                );
+            }
+            store.cache_persisted_session(internal.clone(), Some(task.0.clone())).await?;
+            assert!(
+                DbSessionStore::for_database(db.as_ref(), &tenant)
+                    .get(&internal.session.id)
+                    .await?
+                    .is_none(),
+                "the fixture must model the window in which the row does not exist yet"
+            );
+
+            let outcome = executor.task_launch_context(&internal.session).await;
+            log.record(format!("slot {slot:?} -> {outcome:?}"));
+            let context = outcome.unwrap_or_else(|error| {
+                panic!("slot {slot:?}: refused in the create window: {error:#}")
+            });
+            let contract = context.contract.as_ref().unwrap_or_else(|| {
+                panic!("slot {slot:?}: the session launched without its task's contract")
+            });
+            assert_eq!(contract.id, stored.contract_id);
+            assert_eq!(contract.digest, stored.digest);
+            let plan = context.plan.unwrap_or_else(|| {
+                panic!("slot {slot:?}: the contract's envelope was not applied")
+            });
+            assert!(
+                plan.args.iter().any(|arg| arg == "__enable_sandbox"),
+                "slot {slot:?}: the contract's sandbox was not applied: {:?}",
+                plan.args
+            );
+            if slot.is_some() {
+                assert!(
+                    plan.args.windows(2).any(|pair| pair == ["--account", "work"]),
+                    "the contract's slot account was not applied: {:?}",
+                    plan.args
+                );
+            }
+            assert_eq!(
+                plan.env,
+                vec![(
+                    "AH_SUPERVISOR_SESSION_ID".to_string(),
+                    "ses_parent".to_string()
+                )],
+                "the supervisor channel comes from the task row"
+            );
+        }
+        Ok(())
+    }
+
+    /// WA5: the executor reads a session's execution contract — and
+    /// re-authorizes it — through its ADMISSION database, not the database it
+    /// otherwise runs on. A real hosted cell runs the executor on its
+    /// background worker login, which holds no grant on `execution_contracts`
+    /// (`specs/Hosted-Tenant-Isolation.md`), so the server hands the executor
+    /// its request database for these reads
+    /// (`TaskExecutor::with_admission_database`).
+    ///
+    /// The fixture puts the contract only in the admission database; the
+    /// executor's own database has none.
+    ///
+    /// Negative control: the same executor without an admission database
+    /// reads its own database and launches the session without the contract
+    /// — the routing, not the fixture, finds it.
+    #[tokio::test]
+    async fn the_executor_reads_contracts_through_its_admission_database() -> anyhow::Result<()> {
+        let admission = Arc::new(Database::open_in_memory().await?);
+        let own = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&own)));
+        let task = "admission-db-task";
+        let stored = persist_task_contract(
+            admission.as_ref(),
+            task,
+            serde_json::json!({ "sandbox": true }),
+            None,
+        )
+        .await?;
+        let template = store.create_session(&make_request()).await?.pop().expect("template");
+        let mut internal = store.get_session(&template).await?.expect("template session");
+        internal.session.id = uuid::Uuid::new_v4().to_string();
+        store.cache_persisted_session(internal.clone(), Some(task.to_string())).await?;
+
+        // Vacuity guard: the executor's own database holds no contract.
+        let mut tx = own.begin_tenant_tx(ah_local_db::DEFAULT_TENANT_ID).await?;
+        let in_own = ah_local_db::ExecutionContracts::for_task(
+            tx.as_mut(),
+            ah_local_db::DEFAULT_TENANT_ID,
+            task,
+        )
+        .await?;
+        tx.commit().await?;
+        assert!(
+            in_own.is_none(),
+            "the fixture must keep the contract out of the executor's db"
+        );
+
+        let routed = TaskExecutor::new(Arc::clone(&own), Arc::clone(&store), None)
+            .with_admission_database(Arc::clone(&admission));
+        let context = routed.task_launch_context(&internal.session).await?;
+        let contract = context.contract.as_ref().expect(
+            "the session must launch under the contract read through the admission database",
+        );
+        assert_eq!(contract.id, stored.contract_id);
+        let plan = context.plan.expect("the contract's envelope applies");
+        assert!(
+            plan.args.iter().any(|arg| arg == "__enable_sandbox"),
+            "the contract's envelope was not applied: {:?}",
+            plan.args
+        );
+
+        let unrouted = TaskExecutor::new(Arc::clone(&own), Arc::clone(&store), None);
+        let context = unrouted.task_launch_context(&internal.session).await?;
+        assert!(
+            context.contract.is_none(),
+            "negative control: without the admission database the executor's own db is read"
+        );
+        Ok(())
+    }
+
+    /// WA5: a launch whose contract names a workspace that was unenrolled
+    /// after admission is refused at dispatch, naming the revoked grant; the
+    /// persisted contract does not revive it. Negative control: before the
+    /// unenrollment the same session launches.
+    #[tokio::test]
+    async fn a_contract_whose_workspace_was_unenrolled_is_refused_at_dispatch() -> anyhow::Result<()>
+    {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let tenant = TenantContext::default();
+        let org = ah_local_db::DEFAULT_TENANT_ID;
+        let uid = "ws_01JABCDEFGHJKMNPQRSTVWXYZ0";
+        let source = ah_local_db::AcceptedSource {
+            kind: ah_local_db::SourceKind::DbOnly,
+            repository: None,
+            path: None,
+            revision: None,
+        };
+        let mut tx = db.begin_tenant_tx(org).await?;
+        let enrolled = ah_local_db::WorkspaceCatalog::enroll(
+            tx.as_mut(),
+            org,
+            None,
+            uid,
+            ah_local_db::Enrollment {
+                name: "dispatch-ws",
+                source: &source,
+                principal: "admin",
+                state: ah_local_db::EnrollmentState::Enrolled,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        let workspace = match enrolled {
+            ah_local_db::EnrollOutcome::Enrolled { workspace, .. } => *workspace,
+            other => anyhow::bail!("enroll: {other:?}"),
+        };
+        let task = TaskId("dispatch-revocation-task".to_string());
+        persist_task_contract(
+            db.as_ref(),
+            &task.0,
+            serde_json::json!({}),
+            Some(&workspace),
+        )
+        .await?;
+        TaskStore::for_database(db.as_ref(), &tenant)
+            .create(&ah_local_db::CreateTaskParams {
+                id: Some(task.clone()),
+                prompt: "p".to_string(),
+                workspace_path: Some("/repo".to_string()),
+                created_by_user_id: None,
+            })
+            .await?;
+        let template = store.create_session(&make_request()).await?.pop().expect("template");
+        let mut internal = store.get_session(&template).await?.expect("template session");
+        internal.session.id = uuid::Uuid::new_v4().to_string();
+        store.insert_session(internal.clone(), Some(task.0.clone()), None).await?;
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+
+        let admitted = executor.task_launch_context(&internal.session).await?;
+        assert!(
+            admitted.contract.is_some(),
+            "the negative control launches under its contract"
+        );
+
+        let mut tx = db.begin_tenant_tx(org).await?;
+        ah_local_db::WorkspaceCatalog::unenroll(tx.as_mut(), org, &workspace.uid, "admin").await?;
+        tx.commit().await?;
+        let refused = executor
+            .task_launch_context(&internal.session)
+            .await
+            .expect_err("a revoked workspace grant refuses the dispatch");
+        let message = format!("{refused:#}");
+        assert!(
+            message.contains("grant-revoked") && message.contains(&workspace.uid),
+            "{message}"
+        );
+        Ok(())
+    }
+
     /// A dormant-session relaunch is a launch: a session of a task with a
     /// stored launch envelope is relaunched with the envelope's flags for its
     /// slot (before the `--` that hands the rest to the native agent), its
@@ -12669,6 +13106,7 @@ mod tests {
 
     fn make_request() -> CreateTaskRequest {
         CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             org_id: None,
             project_id: None,
@@ -15841,6 +16279,7 @@ mod tests {
 
         // Build a CreateTaskRequest similar to what the REST handler receives.
         let request = CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             org_id: None,
             project_id: None,
@@ -16052,6 +16491,7 @@ mod tests {
         runtime_type: RuntimeType,
     ) -> CreateTaskRequest {
         CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             org_id: None,
             project_id: None,

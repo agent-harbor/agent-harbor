@@ -199,7 +199,8 @@ Body:
     "workingCopy":      "in-place" | "isolated" | "worktree" | "cow-overlay"
                         | "inherit" ?,       // see Working copies of sub-sessions
     "workspace":        SubSessionWorkspace?, // see Where a sub-session works
-    "launchSlot":       string?              // see The task's launch envelope
+    "launchSlot":       string?,             // see The task's launch envelope
+    "execution":        ExecutionProfileBody? // see The sub-session's execution contract
   }
 ```
 
@@ -316,6 +317,24 @@ its environment keeps only its own agent's credential variables: every other
 provider key and token the daemon inherited from whoever started it
 (`GITHUB_TOKEN`, `OPENAI_API_KEY`, …) is removed
 (`ah_agents::llm_credentials::unrelated_credential_env_vars`).
+
+#### The sub-session's execution contract
+
+✓ (WA5) A task admitted under an [execution contract](Execution-Profiles.md#admission)
+admits each sub-session under its own contract, **narrowed from the
+task's** and persisted before the session is published to the executor:
+`execution` may narrow repositories, capabilities and credential references
+within the task's grants, carve a budget out of what remains of the task's,
+shorten `max-runtime`, and add executor requirements (as `requires` does);
+anything wider, or a change to an envelope field (`workspace`, `sandbox`,
+`sandbox-profile`, `sub-sessions`, …), is `422 admission_refused` with one
+field-level diagnostic per field (`widens-parent`, `exceeds-parent-budget`,
+`exceeds-parent-runtime`), and no session is created. Under a contract the
+launch envelope is the contract's `sub-sessions` field: `launchSlot` is
+resolved against it, and the slot's settings are recorded in the
+sub-session's contract (`launchSlot`). The contract is read back with
+`GET /api/v1/sessions/{id}/execution-contract`; a durable session operation
+records the contract its session launched under (`executionContract`).
 
 **`ah.launch.*` and `ah.workspace.*` are written only by the server.** The
 session record carries only `ah.launch.slot` — no launcher flag and no

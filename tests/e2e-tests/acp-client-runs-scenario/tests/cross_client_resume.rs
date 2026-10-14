@@ -705,6 +705,7 @@ async fn cross_client_resume_claude_to_codex() -> Result<()> {
     };
 
     let request = CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,
@@ -1085,6 +1086,7 @@ async fn cross_client_resume_claude_to_grok() -> Result<()> {
     };
 
     let request = CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,

@@ -387,6 +387,7 @@ async fn closed_pool() -> AnyPool {
 /// Build a minimal `CreateTaskRequest` for seeding one running session.
 fn sample_task_request() -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: Some(TENANT_UUID.to_string()),
         project_id: None,

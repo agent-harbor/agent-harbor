@@ -201,3 +201,23 @@ impl ResolvedExecutionContract {
         self.diagnostics.push(diagnostic);
     }
 }
+
+impl ResolvedExecutionContract {
+    /// A contract assembled from already-merged fields (a child narrowed from
+    /// its parent's sealed contract, [`crate::admission::child_contract`]).
+    pub fn from_parts(
+        profile: Option<String>,
+        profile_revision: Option<String>,
+        merged: Merged,
+        diagnostics: Vec<FieldDiagnostic>,
+    ) -> Self {
+        let mut diagnostics = diagnostics;
+        diagnostics.extend(validate_merged(&merged));
+        Self {
+            profile,
+            profile_revision,
+            merged,
+            diagnostics,
+        }
+    }
+}

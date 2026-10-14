@@ -115,13 +115,14 @@ fn registry(resolved: &config_core::Resolved) -> ProjectMaterializerRegistry {
 
 /// The closure planner of one request: the workspace materializer over the
 /// server's preparer directory, its effects counted.
-struct ServerPlanner {
+pub(crate) struct ServerPlanner {
     inner: Option<MaterializerClosurePlanner>,
     unavailable: String,
 }
 
 impl ServerPlanner {
-    fn new(state: &AppState, resolved: &config_core::Resolved) -> Self {
+    /// The planner of one request over the server's preparer directory.
+    pub(crate) fn new(state: &AppState, resolved: &config_core::Resolved) -> Self {
         let Some(dirs) = preparer_dirs(state) else {
             return Self {
                 inner: None,
@@ -371,4 +372,81 @@ pub async fn get_execution_profile_revision(
             ServerError::NotFound(format!("execution profile revision {revision} not found"))
         })?;
     Ok(Json(revision_of(row, false)?))
+}
+
+/// The execution contract a task was admitted under
+/// (`specs/Execution-Profiles.md` § "Admission").
+#[utoipa::path(
+    get,
+    path = "/api/v1/tasks/{id}/execution-contract",
+    params(("id" = String, Path, description = "The task id")),
+    responses(
+        (status = 200, description = "The task's admitted contract", body = ah_rest_api_contract::ExecutionContractRecord),
+        (status = 404, description = "No such task, or it was admitted before contracts existed")
+    ),
+    tag = "execution-profiles"
+)]
+pub async fn get_task_execution_contract(
+    Extension(tenant_ctx): Extension<ah_local_db::TenantContext>,
+    Extension(team_ctx): Extension<TeamContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+) -> ServerResult<Json<ah_rest_api_contract::ExecutionContractRecord>> {
+    // The same visibility as reading the task itself.
+    ah_local_db::TaskStore::for_database(state.db.as_ref(), &tenant_ctx)
+        .with_team(team_ctx.team().cloned())
+        .get(&ah_local_db::TaskId(task_id.clone()))
+        .await
+        .map_err(|error| ServerError::Internal(format!("Failed to look up task: {error}")))?
+        .ok_or_else(|| ServerError::TaskNotFound(task_id.clone()))?;
+    let contract =
+        crate::admission::contract_for_task(&state.db, tenant_ctx.org_id().as_ref(), &task_id)
+            .await?
+            .ok_or_else(|| {
+                ServerError::NotFound(format!("task {task_id} has no execution contract"))
+            })?;
+    Ok(Json(contract.record()))
+}
+
+/// The execution contract a session launches under: its own (a sub-session,
+/// an operation's session), else its task's.
+#[utoipa::path(
+    get,
+    path = "/api/v1/sessions/{id}/execution-contract",
+    params(("id" = String, Path, description = "The session id")),
+    responses(
+        (status = 200, description = "The session's contract", body = ah_rest_api_contract::ExecutionContractRecord),
+        (status = 404, description = "No such session, or it has no contract")
+    ),
+    tag = "execution-profiles"
+)]
+pub async fn get_session_execution_contract(
+    Extension(tenant_ctx): Extension<ah_local_db::TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ServerResult<Json<ah_rest_api_contract::ExecutionContractRecord>> {
+    // The same visibility rule as reading the session itself.
+    crate::handlers::sessions::require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let org_id = tenant_ctx.org_id().as_ref().to_string();
+    let task_id = {
+        let record = ah_local_db::SessionStore::for_database(state.db.as_ref(), &tenant_ctx)
+            .get(&session_id)
+            .await
+            .map_err(|error| {
+                ServerError::Internal(format!("read session {session_id}: {error}"))
+            })?;
+        record.and_then(|record| record.task_id)
+    };
+    let contract = crate::admission::contract_for_launch(
+        state.db.as_ref(),
+        &org_id,
+        &session_id,
+        task_id.as_deref(),
+    )
+    .await
+    .map_err(ServerError::Internal)?
+    .ok_or_else(|| {
+        ServerError::NotFound(format!("session {session_id} has no execution contract"))
+    })?;
+    Ok(Json(contract.record()))
 }

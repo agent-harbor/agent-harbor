@@ -1228,7 +1228,8 @@ async fn hosted_server_refuses_drifted_session_supervision_ledger() {
 /// decision append would fail); the WA4 execution profile relations
 /// (`execution_profile_revisions` RLS no longer FORCED or a request UPDATE on
 /// it, a request DELETE on `execution_profile_bindings`, the request's INSERT
-/// on `execution_profile_binding_revisions` taken away). Each
+/// on `execution_profile_binding_revisions` taken away); the WA5
+/// `execution_contracts` (RLS no longer FORCED, a request UPDATE). Each
 /// must refuse the real hosted boot naming
 /// the relation; the reverted
 /// catalog must boot again, so the refusals are attributable to the drift.
@@ -1432,6 +1433,24 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
             ),
             format!(
                 "GRANT INSERT ON TABLE public.execution_profile_binding_revisions TO {}",
+                names.request
+            ),
+        ),
+        // WA5: admitted execution contracts are immutable: forced RLS, and
+        // request SELECT/INSERT only.
+        (
+            "execution_contracts",
+            "ALTER TABLE public.execution_contracts NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.execution_contracts FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "execution_contracts",
+            format!(
+                "GRANT UPDATE ON TABLE public.execution_contracts TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE UPDATE ON TABLE public.execution_contracts FROM {}",
                 names.request
             ),
         ),

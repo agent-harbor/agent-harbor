@@ -27,14 +27,18 @@
 //! - [`preview`] and [`planner`] produce the pure preview, whose dependency
 //!   closure comes from the workspace materializer's `plan`.
 //!
-//! Admission (authorizing a contract against current grants and persisting it)
-//! is not here; it builds on [`contract::ResolvedExecutionContract`].
+//! - [`admission`] authorizes a resolved contract (untrusted-layer refusals,
+//!   the closure against the repository grant, credential release) and seals
+//!   it into the content-addressed `ExecutionContract` a run executes under;
+//!   persisting it and checking the grants in force are the server's
+//!   (`ah_rest_server::admission`).
 //!
 //! Name collision to avoid: `ah_domain_types::session_supervision::TargetExecutionProfile`
 //! is unrelated.
 
 #![deny(missing_docs)]
 
+pub mod admission;
 pub mod binding;
 pub mod catalog;
 pub mod contract;

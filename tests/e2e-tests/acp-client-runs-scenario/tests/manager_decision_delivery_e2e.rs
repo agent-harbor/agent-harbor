@@ -121,6 +121,7 @@ async fn spawn_proxy(scenario_file: &str) -> ProxyHandle {
 fn make_request() -> CreateTaskRequest {
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,

@@ -877,6 +877,12 @@ pub struct ExecutionConfig {
     /// records into; a multi-tenant server has none, and previews report the
     /// closure as unavailable.
     pub project_materializer_dir: Option<PathBuf>,
+
+    /// How many sessions the in-process executor runs at once; queued
+    /// sessions wait for a free slot and are dispatched — re-authorized
+    /// against their execution contract — when one frees up. `None`: the
+    /// executor's default (5).
+    pub max_concurrent_sessions: Option<usize>,
 }
 
 impl Default for ExecutionConfig {
@@ -894,6 +900,7 @@ impl Default for ExecutionConfig {
             expected_events_socket_path: None,
             acp_stdio_launch_command_override: None,
             project_materializer_dir: None,
+            max_concurrent_sessions: None,
         }
     }
 }

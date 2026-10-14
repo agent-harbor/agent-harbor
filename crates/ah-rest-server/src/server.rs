@@ -466,11 +466,18 @@ impl Server {
             > = std::sync::Arc::new(
                 crate::scheduled_task_system_handlers::AuditLogReapHandler::new(pool.clone()),
             );
-            let dispatcher = ah_scheduled_tasks_runtime::RestFireDispatcher::new(
+            let rest_dispatcher = ah_scheduled_tasks_runtime::RestFireDispatcher::new(
                 format!("http://127.0.0.1:{}/api/v1", state.server_port.unwrap_or(0)),
                 None,
             )
             .with_system_task_handler(system_task_handler);
+            // WA5: a `Task` target is created through admission in process,
+            // with the occurrence as its caller and idempotency key and the
+            // schedule's `timeout_secs` as its `max-runtime`.
+            let dispatcher = crate::scheduled_launch::AdmittingFireDispatcher::new(
+                state.clone(),
+                rest_dispatcher,
+            );
             let clock = ah_scheduled_tasks_runtime::SystemClock::new();
             let cfg = ah_scheduled_tasks_runtime::RunnerConfig {
                 poll_interval: std::time::Duration::from_secs(5),
@@ -1696,6 +1703,16 @@ impl Server {
             .route(
                 "/execution-profile-revisions/:revision",
                 get(handlers::execution_profiles::get_execution_profile_revision),
+            )
+            // Admission (WA5): the execution contract a task or session was
+            // admitted and launches under
+            .route(
+                "/tasks/:id/execution-contract",
+                get(handlers::execution_profiles::get_task_execution_contract),
+            )
+            .route(
+                "/sessions/:id/execution-contract",
+                get(handlers::execution_profiles::get_session_execution_contract),
             )
             // Drafts
             .route("/drafts", get(handlers::drafts::list_drafts))

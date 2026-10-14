@@ -2843,6 +2843,7 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         .unwrap_or_default();
 
     Ok(CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: params.get("tenantId").and_then(|v| v.as_str()).map(|s| s.to_string()),
         project_id: params.get("projectId").and_then(|v| v.as_str()).map(|s| s.to_string()),

@@ -312,6 +312,7 @@ impl PassthroughRecorderTestHarness {
     /// Create a session for testing.
     async fn create_session(&self) -> String {
         let request = CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             prompt: "Test passthrough recorder".to_string(),
             repo: RepoConfig {

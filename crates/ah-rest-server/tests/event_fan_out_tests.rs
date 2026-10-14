@@ -25,6 +25,7 @@ use tokio::time::timeout;
 /// Create a minimal task request for session creation.
 fn sample_task_request(prompt: &str) -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: Some("tenant-test".into()),
         project_id: Some("project-test".into()),

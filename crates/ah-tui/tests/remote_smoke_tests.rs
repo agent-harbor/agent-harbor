@@ -304,6 +304,7 @@ async fn exercise_remote_rest(server: &RunningServer, log: &mut TestLog) -> Resu
 
 fn sample_task_request() -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: Some(TEST_TENANT_ID.into()),
         project_id: Some("remote-smoke-project".into()),

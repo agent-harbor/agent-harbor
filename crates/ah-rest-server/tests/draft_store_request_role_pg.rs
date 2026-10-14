@@ -2134,6 +2134,7 @@ async fn fs_snapshot_and_image_gc_stores_use_signed_request_role_transactions() 
 
 fn timeline_task_request(org_id: &str, workspace: &std::path::Path) -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: Some(org_id.to_string()),
         project_id: None,

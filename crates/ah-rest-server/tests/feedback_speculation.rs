@@ -118,6 +118,7 @@ async fn create_task(
     sessions: usize,
 ) -> anyhow::Result<(String, Vec<String>)> {
     let request = CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,

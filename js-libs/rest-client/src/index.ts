@@ -270,6 +270,11 @@ export type {
   ExecutionProfilePreview,
   PublishExecutionProfileRequest,
   ExecutionProfileRevision,
+  LaunchExecutionProfile,
+  LaunchCallerKind,
+  ContractRepository,
+  ExecutionContract,
+  ExecutionContractRecord,
   // Memory types
   MemoryType,
   MemoryFile,

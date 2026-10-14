@@ -614,7 +614,11 @@ adapter over the native session sandbox of
 (`sandbox_core::SessionSandbox`); no external sandbox binary is
 involved. ⚠ The REST server does not construct it yet: it boots
 without a delegated-agent session runtime, so the endpoints that need
-one answer 503 until that wiring lands.
+one answer 503 until that wiring lands. When it does, the runtime must be
+built with `SessionManager::with_admission`
+(`ah_rest_server::admission::DelegatedAgentAdmission`), so every new session
+is admitted and its execution contract persisted before anything is
+materialized ([Execution Profiles § Admission](Execution-Profiles.md#admission)).
 
 - **Profiles.** `default-tight` and `mastodon-egress` map to an
   isolated configuration: the session workspace is the only writable

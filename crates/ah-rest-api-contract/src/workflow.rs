@@ -502,6 +502,11 @@ pub struct OperationRecord {
     pub attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// The execution contract (`ExecutionContractRecord.id`) the bound
+    /// session was admitted and launched under. Set together with
+    /// `session_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_contract: Option<String>,
     /// Present ONLY when `status` is `succeeded` and the execution produced a
     /// result. Absent — not `null` — otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]

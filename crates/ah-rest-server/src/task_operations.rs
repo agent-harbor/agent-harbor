@@ -605,6 +605,7 @@ mod tests {
                 revision: 1,
                 attempts: 1,
                 session_id: Some("s-1".into()),
+                execution_contract: None,
                 result: None,
                 error: None,
                 receipts: Vec::new(),

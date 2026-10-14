@@ -410,6 +410,7 @@ fn operation_row(
             revision: 0,
             attempts: 0,
             session_id: None,
+            execution_contract: None,
             result: None,
             error: None,
             receipts: Vec::new(),

@@ -34,10 +34,10 @@ use ah_domain_types::scheduled_task::ScheduledTaskSpec;
 use ah_rest_api_contract::fleet::FleetConfig;
 use ah_rest_api_contract::{
     AgentChoice, BudgetUnit, ChannelOrigin, ContextFile, CreateTaskRequest, DeliveryConfig,
-    DeliveryMode, DiagnosticCode, ExtrasRequest, FieldDiagnostic, FieldOrigin, LlmProviderConfig,
-    ManagerRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
-    StatisticsConfig, SubSessionLaunchEnvelope, SubSessionSupervisor, TaskBudget,
-    TaskExecutorRequest, WebhookConfig, WorkspaceConfig,
+    DeliveryMode, DiagnosticCode, ExtrasRequest, FieldDiagnostic, FieldOrigin,
+    LaunchExecutionProfile, LlmProviderConfig, ManagerRequest, OutputConfig, RepoConfig, RepoMode,
+    RuntimeConfig, RuntimeType, StatisticsConfig, SubSessionLaunchEnvelope, SubSessionSupervisor,
+    TaskBudget, TaskExecutorRequest, WebhookConfig, WorkspaceConfig,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -125,6 +125,11 @@ pub struct TaskLaunchInput {
     pub parent_session_id: Option<String>,
     /// The supervisor of the sub-session envelope: bound at launch.
     pub sub_session_supervisor: Option<SubSessionSupervisor>,
+    /// The execution profile the launch names and its explicit overrides: the
+    /// launch's selection, which admission resolves together with the inline
+    /// fields. Neither a profile field nor launch input proper; carried so a
+    /// rebuilt request names what the original named.
+    pub execution_profile: Option<LaunchExecutionProfile>,
 }
 
 /// A launch split into its anonymous profile and caller-owned input.
@@ -222,6 +227,7 @@ pub fn normalize_create_task_request(
         with_desktop,
         allow_desktop_sharing,
         parent_session_id,
+        execution_profile,
     } = request;
 
     let mut diagnostics = Vec::new();
@@ -290,8 +296,13 @@ pub fn normalize_create_task_request(
         body.sudo = Some(sudo.clone());
         sources.push(("sudo", "sudo"));
     }
-    body.agents = Some(agents.clone());
-    sources.push(("agents", "agents"));
+    // `agents` is a required request field, and an empty list is how a
+    // request says it names no agent (`ah exec` workflow tasks, a launch that
+    // leaves the choice to its execution profile): no profile field.
+    if !agents.is_empty() {
+        body.agents = Some(agents.clone());
+        sources.push(("agents", "agents"));
+    }
     if let Some(delivery) = delivery {
         body.delivery = Some(ProfileDelivery {
             mode: match delivery.mode {
@@ -403,12 +414,15 @@ pub fn normalize_create_task_request(
             allow_desktop_sharing: *allow_desktop_sharing,
             parent_session_id: parent_session_id.clone(),
             sub_session_supervisor: supervisor,
+            execution_profile: execution_profile.clone(),
         },
     })
 }
 
 /// The agent selection of a profile: `agents`, or the `agent`/`model`
-/// shorthand (`agent = "claude"` or `"claude@1.2"`).
+/// shorthand (`agent = "claude"` or `"claude@1.2"`). A profile that names
+/// neither selects no agent — the REST request's empty `agents` list, which
+/// task creation answers with its own defaults or refuses.
 pub fn agent_selection(
     profile: &ExecutionProfileBody,
 ) -> Result<Vec<AgentChoice>, FieldDiagnostic> {
@@ -416,12 +430,7 @@ pub fn agent_selection(
         return Ok(agents.clone());
     }
     let Some(agent) = &profile.agent else {
-        return Err(FieldDiagnostic::error(
-            "agents",
-            DiagnosticCode::InvalidValue,
-            "the contract names no agent; set agent (and model) or agents",
-            Vec::new(),
-        ));
+        return Ok(Vec::new());
     };
     let (software, version) = match agent.split_once('@') {
         Some((software, version)) => (software, Some(version)),
@@ -627,6 +636,7 @@ pub fn launch_request(
         with_desktop: input.with_desktop.clone(),
         allow_desktop_sharing: input.allow_desktop_sharing,
         parent_session_id: input.parent_session_id.clone(),
+        execution_profile: input.execution_profile.clone(),
     };
     if diagnostics.is_empty() {
         Ok(request)

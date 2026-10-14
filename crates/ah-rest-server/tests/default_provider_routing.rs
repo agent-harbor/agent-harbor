@@ -61,6 +61,7 @@ impl Drop for TestLog {
 
 fn webui_task_request() -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,

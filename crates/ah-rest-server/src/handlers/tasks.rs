@@ -883,10 +883,86 @@ pub async fn create_task(
     Extension(team_ctx): Extension<TeamContext>,
     Extension(principal): Extension<crate::middleware::tenant::AuthenticatedTenantPrincipal>,
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     body_bytes: axum::body::Bytes,
 ) -> ServerResult<(StatusCode, Json<CreateTaskResponse>)> {
+    let idempotency_key = idempotency_key_header(&headers)?;
+    let (status, response) = create_task_from_body(
+        state,
+        tenant_ctx,
+        team_ctx,
+        principal,
+        &body_bytes,
+        crate::admission::TaskLaunchOrigin::manual(idempotency_key),
+    )
+    .await?;
+    Ok((status, Json(response)))
+}
+
+/// The `Idempotency-Key` header of a launch (`specs/REST-Service/API.md`
+/// § "API Conventions"): a retry with the same key and request returns the
+/// original task, created under the contract it was admitted with.
+fn idempotency_key_header(headers: &axum::http::HeaderMap) -> ServerResult<Option<String>> {
+    let Some(value) = headers.get("idempotency-key") else {
+        return Ok(None);
+    };
+    let key = value
+        .to_str()
+        .map_err(|_| ServerError::BadRequest("Idempotency-Key must be visible ASCII".into()))?
+        .trim();
+    if key.is_empty() || key.len() > 255 {
+        return Err(ServerError::BadRequest(
+            "Idempotency-Key must be 1 to 255 characters".into(),
+        ));
+    }
+    Ok(Some(key.to_string()))
+}
+
+/// The response for a task that already exists: a launch retried with its
+/// idempotency key.
+async fn existing_task_response(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+) -> ServerResult<CreateTaskResponse> {
+    let sessions = crate::handlers::sdk::task_sessions(state, tenant_ctx, task_id).await?;
+    let session_ids: Vec<String> = sessions.iter().map(|session| session.id.clone()).collect();
+    let first = session_ids.first().cloned().unwrap_or_default();
+    Ok(CreateTaskResponse {
+        task_id: task_id.to_string(),
+        session_ids,
+        status: sessions
+            .first()
+            .map(|session| session.status.clone())
+            .unwrap_or(SessionStatus::Queued),
+        links: TaskLinks {
+            self_link: format!("/api/v1/sessions/{first}"),
+            events: format!("/api/v1/sessions/{first}/events"),
+            logs: format!("/api/v1/sessions/{first}/logs"),
+        },
+        fleet: None,
+        phase: None,
+        executive_summary: None,
+        elapsed_ms: None,
+    })
+}
+
+/// Create a task from a `CreateTaskRequest` body: the whole of
+/// `POST /api/v1/tasks`, shared with the callers that create tasks in
+/// process (a schedule occurrence). The launch is admitted first
+/// ([`crate::admission::admit_task_request`]); everything after works on the
+/// request rebuilt from the admitted contract, and the contract is persisted
+/// before the task row exists.
+pub(crate) async fn create_task_from_body(
+    state: AppState,
+    tenant_ctx: TenantContext,
+    team_ctx: TeamContext,
+    principal: crate::middleware::tenant::AuthenticatedTenantPrincipal,
+    body_bytes: &[u8],
+    origin: crate::admission::TaskLaunchOrigin,
+) -> ServerResult<(StatusCode, CreateTaskResponse)> {
     // Debug: log raw request body before deserialization
-    let body_str = String::from_utf8_lossy(&body_bytes);
+    let body_str = String::from_utf8_lossy(body_bytes);
     tracing::debug!(
         raw_body_len = body_str.len(),
         "Raw task creation request body"
@@ -896,23 +972,80 @@ pub async fn create_task(
     } else {
         tracing::debug!("Request body does NOT contain acpStdioLaunchCommand");
     }
-    if request_claims_server_owned_provider_provenance(&body_bytes) {
+    if request_claims_server_owned_provider_provenance(body_bytes) {
         return Err(ServerError::BadRequest(
             "llmProvider.apiKeyIsPlaceholder is server-managed and cannot be supplied by a task caller"
                 .to_string(),
         ));
     }
-    if let Some(key) = misspelled_budget_field_in(&body_bytes) {
+    if let Some(key) = misspelled_budget_field_in(body_bytes) {
         return Err(ServerError::BadRequest(format!(
             "unknown field '{key}'. The spend ceiling is the typed field \"budget\": {{ \"total\": \
              <number>, \"unit\": \"tokens\" }}. Ignoring a near-miss would create an UNCAPPED task \
              and tell the caller nothing, which is the failure the ceiling exists to prevent"
         )));
     }
-    let request: CreateTaskRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
+    let request: CreateTaskRequest = serde_json::from_slice(body_bytes).map_err(|e| {
         tracing::error!(error = %e, body_len = body_bytes.len(), "Failed to deserialize CreateTaskRequest");
         ServerError::BadRequest(format!("Invalid request body: {e}"))
     })?;
+    reject_tenant_supplied_acp_launch_commands(&request, state.config.deployment_mode)?;
+    validate_sub_session_launch(&request, state.config.deployment_mode)?;
+
+    // ADMISSION (`specs/Execution-Profiles.md` § "Admission"): the request,
+    // the execution profile it names and its explicit overrides resolve to one
+    // contract, authorized against what holds now (workspace, sandbox
+    // profile, untrusted layers, the dependency closure against the
+    // repository grant, credential release). Everything below works on the
+    // request rebuilt from that contract — the placement and spending checks
+    // included — and the contract is persisted before the task row exists. A
+    // retry with the same idempotency key runs under the contract it was
+    // admitted with, never under defaults changed since.
+    // An inline workspace identity is checked first, with its own answers: a
+    // malformed one is `400`, one that is not the caller's team's is `404`.
+    if let Some(uid) = request.workspace.as_ref().and_then(|w| w.id.as_deref()) {
+        crate::handlers::workspaces::workspace_in_caller_scope(&state, &team_ctx, uid).await?;
+    }
+    let admission_scope = crate::admission::AdmissionScope {
+        org_id: tenant_ctx.org_id().as_ref().to_string(),
+        team_id: team_ctx.team().map(|team| team.as_str().to_string()),
+        principal: principal
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string),
+    };
+    let (request, mut prepared_contract, recovered_task_id) =
+        match crate::admission::admit_task_request(&state, &admission_scope, &request, &origin)
+            .await?
+        {
+            crate::admission::TaskAdmission::Fresh { request, prepared } => {
+                (*request, Some(prepared), None)
+            }
+            crate::admission::TaskAdmission::Retry { request, contract } => {
+                let task_id = contract.stored.task_id.clone().ok_or_else(|| {
+                    ServerError::Internal(format!(
+                        "execution contract {} names no task",
+                        contract.id
+                    ))
+                })?;
+                let exists = TaskStore::for_database(state.db.as_ref(), &tenant_ctx)
+                    .get(&TaskId(task_id.clone()))
+                    .await
+                    .map_err(|error| {
+                        ServerError::Internal(format!("read task {task_id}: {error}"))
+                    })?
+                    .is_some();
+                if exists {
+                    let response = existing_task_response(&state, &tenant_ctx, &task_id).await?;
+                    return Ok((StatusCode::OK, response));
+                }
+                // The launch stopped after its contract was persisted and
+                // before its task existed: finish it, under that contract.
+                (*request, None, Some(task_id))
+            }
+        };
     reject_tenant_supplied_acp_launch_commands(&request, state.config.deployment_mode)?;
     validate_sub_session_launch(&request, state.config.deployment_mode)?;
     // The workspace the task runs for, by its catalog identity (WA1). It must
@@ -1288,8 +1421,24 @@ pub async fn create_task(
         None
     };
 
-    // Generate a unique task ID (used as a logical grouping for sessions)
-    let task_id = uuid::Uuid::new_v4().to_string();
+    // Generate a unique task ID (used as a logical grouping for sessions),
+    // unless this finishes a launch whose contract already names its task.
+    let task_id = recovered_task_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    // PERSIST BEFORE DISPATCH: every check above passed, nothing exists yet.
+    // The contract is stored before the task row, so the executor — which
+    // may claim a session from the store's cache before the session's row is
+    // written — always finds it, and a launch that stops after this line is
+    // recovered by its idempotency key under this contract.
+    if let Some(prepared) = prepared_contract.take() {
+        let (contract, stored_here) = prepared.persist(&state.db, Some(&task_id), None).await?;
+        if !stored_here {
+            // A concurrent launch with the same key persisted first.
+            let task_id = contract.stored.task_id.clone().unwrap_or_default();
+            let response = existing_task_response(&state, &tenant_ctx, &task_id).await?;
+            return Ok((StatusCode::OK, response));
+        }
+    }
 
     // M19: fix this task's resource envelope HERE, at creation, and nowhere
     // else. `requires` is the capability bound every session of this task is
@@ -2176,7 +2325,7 @@ pub async fn create_task(
     // contradicted both.
     Ok((
         StatusCode::CREATED,
-        Json(CreateTaskResponse {
+        CreateTaskResponse {
             task_id: task_id.clone(),
             session_ids,
             status: SessionStatus::Queued,
@@ -2189,7 +2338,7 @@ pub async fn create_task(
             phase: None,
             executive_summary: None,
             elapsed_ms: None,
-        }),
+        },
     ))
 }
 

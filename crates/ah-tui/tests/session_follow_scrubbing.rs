@@ -122,6 +122,7 @@ async fn create_server(temp: &Path) -> anyhow::Result<RunningServer> {
 
 fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,

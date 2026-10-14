@@ -926,6 +926,7 @@ fn create_live_task_request(
     from_snapshot: String,
 ) -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: Some("live-local-vm-task-launch".to_string()),

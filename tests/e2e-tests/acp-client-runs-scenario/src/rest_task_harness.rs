@@ -1196,6 +1196,7 @@ impl RestTaskHarness {
             .context("Failed to parse working directory as URL")?;
 
         let request = CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             org_id: None,
             project_id: None,

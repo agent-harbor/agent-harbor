@@ -79,6 +79,7 @@ fn agent_choice() -> AgentChoice {
 
 fn task_request(workspace: Option<WorkspaceConfig>) -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: Some("tenant-demo".into()),
         project_id: Some("project-demo".into()),

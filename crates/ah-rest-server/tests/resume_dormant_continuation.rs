@@ -272,6 +272,7 @@ fn machinery(root: PathBuf, launcher: Arc<RecordingLauncher>) -> ProductionResum
 
 fn task_request() -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,

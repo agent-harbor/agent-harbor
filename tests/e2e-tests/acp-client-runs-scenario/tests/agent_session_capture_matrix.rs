@@ -316,6 +316,7 @@ async fn create_task_with_scenario(
     };
 
     let request = CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,
@@ -1239,6 +1240,7 @@ async fn run_real_agent_session_capture(config: RealAgentTestConfig) -> Result<(
     };
 
     let request = CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,

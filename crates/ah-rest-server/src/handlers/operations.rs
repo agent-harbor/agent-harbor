@@ -101,7 +101,7 @@ use serde_json::{Value, json};
 
 use crate::error::ServerError;
 use crate::handlers::sdk::{
-    SpawnSubSessionRequest, create_sub_session, ensure_sdk_task, observe_task_sessions,
+    SpawnSubSessionRequest, create_sub_session_admitted, ensure_sdk_task, observe_task_sessions,
     resolve_envelope_agent, task_record, task_sessions, validate_sub_session_role,
 };
 use crate::models::SessionStore;
@@ -424,6 +424,20 @@ impl<'a> OperationContext<'a> {
         TaskSnapshot::load(self.state, self.tenant_ctx, self.task_id).await
     }
 
+    /// The execution contract `session_id` launches under — its own, or its
+    /// task's — which the operation records next to the session it binds.
+    async fn session_contract(&self, session_id: &str) -> OpResult<Option<String>> {
+        crate::admission::contract_for_launch(
+            self.state.db.as_ref(),
+            self.tenant_ctx.org_id().as_ref(),
+            session_id,
+            Some(self.task_id),
+        )
+        .await
+        .map(|contract| contract.map(|contract| contract.id))
+        .map_err(|error| internal("execution contract", error))
+    }
+
     async fn reload(&self, operation_id: &str) -> OpResult<StoredOperation> {
         self.store
             .load(operation_id)
@@ -488,6 +502,8 @@ impl<'a> OperationContext<'a> {
                         // The claimed attempt's session exists: whoever
                         // created it, it IS the attempt. Bind it.
                         self.bind_recovered(stored, &session_id, claim.attempt);
+                        stored.record.execution_contract =
+                            self.session_contract(&session_id).await?;
                         self.settle(stored, snapshot)?;
                         return self.write(stored).await;
                     }
@@ -617,16 +633,19 @@ impl<'a> OperationContext<'a> {
         self.probe(DispatchPoint::Claimed, &stored.record.id, attempt).await?;
 
         let spawn = spawn_request(&stored.record, request, attempt);
-        let outcome = create_sub_session(self.state, self.tenant_ctx, self.task_id, spawn).await;
+        let outcome =
+            create_sub_session_admitted(self.state, self.tenant_ctx, self.task_id, spawn).await;
         if outcome.is_ok() {
             self.probe(DispatchPoint::SessionCreated, &stored.record.id, attempt).await?;
         }
         let now = now();
         match outcome {
-            Ok(info) => {
+            Ok((info, contract)) => {
                 stored.dispatch_claim = None;
                 stored.record.attempts = attempt;
                 stored.record.session_id = Some(info.id.clone());
+                // The contract the session was admitted and launches under.
+                stored.record.execution_contract = contract;
                 stored.record.status = OperationStatus::Running;
                 stored.record.error = None;
                 stored.record.settled_at = None;
@@ -1145,6 +1164,7 @@ pub async fn create_operation(
             revision: 0,
             attempts: 0,
             session_id: None,
+            execution_contract: None,
             result: None,
             error: None,
             receipts: Vec::new(),
@@ -1176,6 +1196,7 @@ pub async fn create_operation(
         // bindings followed by the insert could not decide that — nothing
         // would serialize the read with the other request's insert.
         ctx.adopt(&mut stored, adopt, &snapshot);
+        stored.record.execution_contract = ctx.session_contract(adopt).await?;
         ctx.settle(&mut stored, &snapshot)?;
     }
     match ctx.store.create(&mut stored).await? {

@@ -356,14 +356,22 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   UPDATE/DELETE trigger refuses any writer) and nothing deletes a binding,
 ///   so the request role gets SELECT and INSERT only. Their text keys have no
 ///   sequence.
+/// * `execution_contracts`: the execution contracts admission persisted
+///   before dispatch (Execution-Profiles.md "Admission"). `ExecutionContracts`
+///   inserts (insert-if-absent, keyed by contract, idempotency key, task and
+///   session) and reads in the owning org's signed tenant transaction, from
+///   task creation, sub-session creation and the executor's launch. Rows are
+///   immutable (an UPDATE/DELETE trigger refuses any writer), so the request
+///   role gets SELECT and INSERT only. Its text key has no sequence.
 ///
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 11] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 12] = [
     ("cloud_image_intents", "SELECT"),
     ("drafts", "SELECT, INSERT, UPDATE, DELETE"),
     ("events", "SELECT"),
+    ("execution_contracts", "SELECT, INSERT"),
     ("execution_profile_binding_revisions", "SELECT, INSERT"),
     ("execution_profile_bindings", "SELECT, INSERT"),
     ("execution_profile_revisions", "SELECT, INSERT"),

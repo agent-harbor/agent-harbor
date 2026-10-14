@@ -1409,6 +1409,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
 
         let request = CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             org_id: None,
             project_id: None,

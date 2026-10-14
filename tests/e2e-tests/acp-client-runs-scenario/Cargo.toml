@@ -445,6 +445,9 @@ reqwest = { version = "0.12", default-features = false, features = [
 ] }
 rusqlite = { workspace = true }
 sha2 = { workspace = true }
+# WA5: the admission e2e reads the server's own rows (task and contract
+# counts, a `task_operations` document) through its pool.
+sqlx = { version = "0.8", default-features = false, features = ["any"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -526,6 +529,11 @@ harness = true
 [[test]]
 name = "wa4_execution_profile_preview_e2e"
 path = "tests/wa4_execution_profile_preview_e2e.rs"
+harness = true
+
+[[test]]
+name = "wa5_admission_e2e"
+path = "tests/wa5_admission_e2e.rs"
 harness = true
 
 [[test]]

@@ -797,6 +797,7 @@ where
         };
 
         let request = ah_rest_api_contract::CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             org_id: None,
             project_id: None,

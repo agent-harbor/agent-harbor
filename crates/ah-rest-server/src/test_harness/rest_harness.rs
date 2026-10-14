@@ -360,6 +360,7 @@ impl RestHarness {
     /// Create a session and return its id.
     pub async fn create_session(&self) -> String {
         let request = CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             prompt: "terminal ws harness".to_string(),
             repo: RepoConfig {

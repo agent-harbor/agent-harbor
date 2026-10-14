@@ -640,6 +640,12 @@ mod tests {
                     "withDesktop": "auto",
                     "allowDesktopSharing": true,
                     "parentSessionId": "sess-parent",
+                    // The launch's selection: not a profile field, carried
+                    // through as launch input so the request round-trips.
+                    "executionProfile": {
+                        "profile": "triage",
+                        "overrides": { "max-runtime": "15m" },
+                    },
                 }),
             ),
             (

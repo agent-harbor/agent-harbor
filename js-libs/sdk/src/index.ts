@@ -198,6 +198,14 @@ export interface SpawnSessionRequest<S extends JsonSchema = JsonSchema> {
    */
   launchSlot?: string;
   /**
+   * What this session asks for of its task's execution contract, under the
+   * child narrowing rules: repositories, capabilities and credential
+   * references within the task's grants, a budget carved from what remains of
+   * the task's, a shorter `max-runtime`. Anything wider, or a change to an
+   * envelope field, is refused with field-level diagnostics.
+   */
+  execution?: Record<string, unknown>;
+  /**
    * The agent CLI this session runs.
    *
    * Absent, the server falls back to the task's first session and then to its

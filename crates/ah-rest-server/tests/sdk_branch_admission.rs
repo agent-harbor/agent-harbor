@@ -174,6 +174,7 @@ async fn settle_root_session(server: &RunningServer, root_session_id: &str) {
 
 fn task_request(workspace: &Path, ceiling: Option<f64>) -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: ceiling.map(|total| TaskBudget {
             unit: BudgetUnit::Tokens,
             total,

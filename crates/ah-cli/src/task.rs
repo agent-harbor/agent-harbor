@@ -1141,6 +1141,7 @@ impl TaskCreateArgs {
         labels: &[(String, String)],
     ) -> CreateTaskRequest {
         CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             org_id: None,
             project_id: None,
@@ -1702,12 +1703,23 @@ impl TaskCreateArgs {
             // substitutes the LOCAL task manager — it cannot override an
             // explicit request for the server route.
             if let TaskExecutionRoute::Server { base_url } = &execution_route {
-                let request = self.build_loop_driver_task_request(
+                let mut request = self.build_loop_driver_task_request(
                     &processed_prompt,
                     &prepared_workspace,
                     &agent_choices,
                     &label_vec,
                 );
+                // The task names the enrolled workspace it runs in, so its
+                // sessions record it and resolve its DB workspace layer
+                // (WA5). The local daemon's catalog holds this machine's
+                // enrollment records; a remote server is not told an
+                // identity it may not hold.
+                if let Some(workspace) =
+                    crate::workspace_enrollment::launch_workspace(repo.root(), base_url.is_none())
+                        .await
+                {
+                    request.workspace = Some(workspace);
+                }
                 let response =
                     self.launch_task_via_rest(&request, base_url.as_deref()).await?;
 

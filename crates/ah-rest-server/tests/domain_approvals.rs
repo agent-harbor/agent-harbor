@@ -97,6 +97,7 @@ async fn wait_for_health(base_url: &str) {
 /// via a request field.
 fn task_request(prompt: &str) -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,

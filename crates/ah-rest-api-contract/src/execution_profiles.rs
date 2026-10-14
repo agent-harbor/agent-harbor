@@ -151,6 +151,19 @@ pub enum DiagnosticCode {
     ClosureUnavailable,
     /// The dependency closure adds a repository outside the repository grant.
     ClosureOutsideGrant,
+    /// An untrusted-tier configuration layer (a repository's own
+    /// configuration, an unenrolled workspace file) set a field only a
+    /// configured or invoking-user layer may set (`sandbox-profile`,
+    /// `sandbox`, `sudo`, `secret-shielding`).
+    UntrustedLayer,
+    /// The materialization needs a credential the contract does not release.
+    CredentialNotReleased,
+    /// A grant the contract was admitted with no longer holds: revoked or
+    /// narrowed in configuration, or its workspace unenrolled or deleted.
+    GrantRevoked,
+    /// The caller may not launch in this scope (not an active member of the
+    /// team the launch runs for).
+    NotAuthorized,
 }
 
 impl DiagnosticCode {
@@ -175,6 +188,10 @@ impl DiagnosticCode {
             Self::RefusedForTenant => "refused-for-tenant",
             Self::ClosureUnavailable => "closure-unavailable",
             Self::ClosureOutsideGrant => "closure-outside-grant",
+            Self::UntrustedLayer => "untrusted-layer",
+            Self::CredentialNotReleased => "credential-not-released",
+            Self::GrantRevoked => "grant-revoked",
+            Self::NotAuthorized => "not-authorized",
         }
     }
 }
@@ -478,4 +495,224 @@ pub struct ExecutionProfileRevision {
     /// Whether this request stored it (`false`: an identical revision already
     /// existed, and it is returned unchanged).
     pub created: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Admission: the profile a launch names, and the contract it was admitted
+// under (`specs/Execution-Profiles.md` § "Admission")
+// ---------------------------------------------------------------------------
+
+/// The execution profile a launch runs under (`CreateTaskRequest.executionProfile`).
+///
+/// Resolved with the launch's inline fields exactly as a preview resolves
+/// them: the profile's layers (or the pinned `revision`), then `overrides`,
+/// then the inline fields.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LaunchExecutionProfile {
+    /// The profile, by name, resolved from live configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// A published revision to launch instead of the live configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// Explicit per-launch overrides, under the profile merge rules (a grant
+    /// can only be narrowed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<Object>))]
+    pub overrides: Option<ExecutionProfileBody>,
+}
+
+/// Which caller launched the work a contract was admitted for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum LaunchCallerKind {
+    /// `POST /api/v1/tasks` from the CLI, the WebUI, an SDK or any client.
+    Manual,
+    /// An occurrence of a scheduled task.
+    Schedule,
+    /// A delegated agent's session.
+    DelegatedAgent,
+    /// A sub-session an SDK program spawned inside a task (`spawnSession`).
+    SubSession,
+    /// A durable session operation (Graph Workflows GW1).
+    Operation,
+}
+
+impl LaunchCallerKind {
+    /// The stored spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Schedule => "schedule",
+            Self::DelegatedAgent => "delegated-agent",
+            Self::SubSession => "sub-session",
+            Self::Operation => "operation",
+        }
+    }
+
+    /// Parse the stored spelling.
+    pub fn parse(value: &str) -> Option<Self> {
+        [
+            Self::Manual,
+            Self::Schedule,
+            Self::DelegatedAgent,
+            Self::SubSession,
+            Self::Operation,
+        ]
+        .into_iter()
+        .find(|kind| kind.as_str() == value)
+    }
+}
+
+/// The caller of one admitted launch: caller-owned, outside the contract.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchCaller {
+    /// Which caller.
+    pub kind: LaunchCallerKind,
+    /// The caller's own identity of the launch: a schedule occurrence (its
+    /// run id), a delegated agent and scope key, an operation, a sub-session's
+    /// role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+}
+
+/// One repository of an admitted contract's dependency closure, pinned.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ContractRepository {
+    /// Stable repository ID.
+    pub id: String,
+    /// Path relative to the materialization root.
+    pub path: String,
+    /// The pinned commit.
+    pub commit: String,
+    /// Why it is in the closure.
+    pub reasons: Vec<String>,
+}
+
+/// The dependency closure an admitted contract pins.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ContractClosure {
+    /// The materializer that planned it.
+    pub materializer: String,
+    /// The resolution snapshot it was planned from.
+    pub snapshot_id: String,
+    /// The workspace source commit of that snapshot.
+    pub source_commit: String,
+    /// The requested projects.
+    pub projects: Vec<String>,
+    /// The closure, each repository at its commit.
+    pub repositories: Vec<ContractRepository>,
+}
+
+/// The grants an admitted contract holds, by reference (never a secret).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ContractGrants {
+    /// Repositories the run may see; absent: unconstrained by the profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repositories: Option<Vec<String>>,
+    /// Connector capabilities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
+    /// Credential references released to the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_refs: Option<Vec<String>>,
+    /// Credential references released to the materialization of the closure.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub materialization_credentials: Vec<String>,
+}
+
+/// The settings of the launch slot a sub-session took from its task's
+/// sub-session envelope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ContractLaunchSlot {
+    /// The slot name (`launchSlot`).
+    pub name: String,
+    /// The slot's settings, as the envelope declares them.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Object))]
+    pub settings: Value,
+}
+
+/// An admitted execution contract: what the run executes under. Caller-owned
+/// facts (who launched, the idempotency key, the parent) are outside it, so
+/// equivalent settings from any caller admit the same contract, with the same
+/// digest.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExecutionContract {
+    /// The contract schema version.
+    pub schema_version: u32,
+    /// The profile it was resolved from, when one was named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// The published revision it was resolved from, when pinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_revision: Option<String>,
+    /// The resolved fields, normalized: the workspace as its identity, grant
+    /// and requirement lists sorted.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Object))]
+    pub fields: ExecutionProfileBody,
+    /// The workspace, when the contract names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PreviewWorkspace>,
+    /// The sandbox profile pinned to its catalog revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<PinnedSandboxProfile>,
+    /// The dependency closure, each repository at its commit, when the
+    /// contract names projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure: Option<ContractClosure>,
+    /// The grants held, by reference.
+    pub grants: ContractGrants,
+    /// The launch slot a sub-session took.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_slot: Option<ContractLaunchSlot>,
+    /// `sha256:` of the admission rules and the configuration pins applied.
+    pub policy_revision: String,
+}
+
+/// A persisted admission: the contract and the launch it was admitted for.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionContractRecord {
+    /// The record identity (`ctr_…`).
+    pub id: String,
+    /// `sha256:` of the RFC 8785 canonical JSON of `contract`.
+    pub digest: String,
+    /// The contract.
+    pub contract: ExecutionContract,
+    /// Every resolved field's origins (caller-owned: they name the request
+    /// field or layer each value came from).
+    pub origins: BTreeMap<String, Vec<FieldOrigin>>,
+    /// Who launched.
+    pub caller: LaunchCaller,
+    /// The task the launch belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// The session a child launch (sub-session, operation, delegated agent)
+    /// admitted the contract for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// The contract a child launch was narrowed from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_contract_id: Option<String>,
+    /// The launch's idempotency key, when it sent one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// When it was admitted (RFC 3339).
+    pub created_at: String,
 }

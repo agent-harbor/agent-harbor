@@ -20,6 +20,7 @@ pub mod delegated_agents;
 pub mod dialect;
 pub mod enrollment;
 pub mod event_spool;
+pub mod execution_contracts;
 pub mod execution_profiles;
 pub mod executor_epoch;
 pub mod executor_features;
@@ -193,6 +194,9 @@ pub use config_files::{ConfigFile, ConfigFilesStore, FileScope, NewConfigFile};
 /// fragments plus their pins) for injection into `config_core`.
 pub use config_fragments::{
     ConfigFragment, ConfigFragmentsStore, FragmentScope, NewConfigFragment, assemble_documents,
+};
+pub use execution_contracts::{
+    CALLER_KINDS, ContractInsertOutcome, ExecutionContracts, NewContract, StoredContract,
 };
 pub use execution_profiles::{
     ActivationConflict, BindingRevision, ExecutionProfileRevisions, NewBinding, NewRevision,

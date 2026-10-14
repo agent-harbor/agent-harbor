@@ -145,6 +145,8 @@ export interface OperationRecord<R = unknown> {
   revision: number;
   attempts: number;
   sessionId?: string;
+  /** The execution contract (`ctr_…`) the bound session was admitted and launches under. */
+  executionContract?: string;
   /** ABSENT unless `status` is `succeeded`. */
   result?: R;
   error?: ContractErrorBody;

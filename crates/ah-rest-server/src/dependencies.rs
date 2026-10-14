@@ -93,11 +93,13 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// here: the orphan sweep's background read puts it outside this class
 /// ([`validate_real_hosted_task_operations_posture`]). The execution profile
 /// relations (published revisions, bindings, binding revisions) are immutable
-/// history: SELECT and INSERT only, and their text keys have no sequence.
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 11] = [
+/// history: SELECT and INSERT only, and their text keys have no sequence; so
+/// are the execution contracts admission persists before dispatch.
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 12] = [
     ("cloud_image_intents", "SELECT", ""),
     ("drafts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("events", "SELECT", ""),
+    ("execution_contracts", "INSERT,SELECT", ""),
     ("execution_profile_binding_revisions", "INSERT,SELECT", ""),
     ("execution_profile_bindings", "INSERT,SELECT", ""),
     ("execution_profile_revisions", "INSERT,SELECT", ""),
@@ -3402,6 +3404,12 @@ impl DefaultServerDependencies {
                     background_database_path,
                     Arc::clone(&branch_maintenance_service),
                 )
+                // Admission reads (the session's contract, and the grants it is
+                // re-authorized against at dispatch) run in the session's org's
+                // signed REQUEST transaction: on a real hosted cell
+                // `background_db` is the worker login, which holds no grant on
+                // `execution_contracts`, `workspaces` or `team_members`.
+                .with_admission_database(Arc::clone(&db))
                 .with_handoff_feedback_relay(feedback_relay)
                 .with_side_effects(Arc::clone(&side_effects)),
             );
@@ -3909,6 +3917,10 @@ fn build_default_task_executor(
         config.starting_point.as_ref(),
     ))
     .with_source_only_delta_applier(Arc::new(crate::executor::RestSourceOnlyDeltaApplier::new()));
+    let executor = match config.execution.max_concurrent_sessions {
+        Some(max) => executor.with_max_concurrent_tasks(max),
+        None => executor,
+    };
 
     let launch_layer4_build_service = launch_layer4_build_service_for_config(
         branch_maintenance_service,

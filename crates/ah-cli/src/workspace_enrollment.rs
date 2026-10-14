@@ -196,6 +196,54 @@ pub fn local_enrollment(workspace: &Workspace) -> Option<EnrolledSource> {
     record.as_ref().and_then(enrolled_source)
 }
 
+/// The enrolled workspace a task launched from `dir` names
+/// (`CreateTaskRequest.workspace.id`; `specs/Execution-Profiles.md`
+/// § "Caller adapters"): the `.ah-workspace` identity of the workspace `dir`
+/// belongs to, when this machine's record of it is in force (enrolled or
+/// provisional). The local daemon's catalog is that record's table, so the
+/// local daemon knows every identity this answers.
+///
+/// `None` for an unenrolled workspace (a path-derived id names nothing in a
+/// catalog), a revoked enrollment, or a record that cannot be read — the last
+/// reported, because the launch then resolves no DB workspace layer.
+pub async fn enrolled_workspace_id(dir: &std::path::Path) -> Option<String> {
+    let workspace = ah_core::workspace::detect_workspace(dir)?;
+    if workspace.id_kind != WorkspaceIdKind::Enrolled {
+        return None;
+    }
+    match local_record(&workspace.id).await {
+        Ok(Some(record)) if record.enrollment.state.is_active() => Some(record.uid),
+        Ok(_) => None,
+        Err(error) => {
+            warn_unreadable(&workspace.id, &format!("{error:#}"));
+            None
+        }
+    }
+}
+
+/// The `workspace` a task launched from `dir` sends (`CreateTaskRequest.workspace`;
+/// `specs/Execution-Profiles.md` § "Admission", callers): the enrolled
+/// workspace's identity when the task goes to the LOCAL daemon (`local`), whose
+/// catalog is this machine's record of it ([`enrolled_workspace_id`]); `None`
+/// otherwise. A remote server is not told an identity it may not hold.
+///
+/// Shared by every CLI caller that creates a task (`ah task`, the workflow
+/// task of `ah exec`), so they name the workspace the same way.
+pub async fn launch_workspace(
+    dir: &std::path::Path,
+    local: bool,
+) -> Option<ah_rest_api_contract::WorkspaceConfig> {
+    if !local {
+        return None;
+    }
+    enrolled_workspace_id(dir)
+        .await
+        .map(|uid| ah_rest_api_contract::WorkspaceConfig {
+            id: Some(uid),
+            snapshot_preference: Vec::new(),
+        })
+}
+
 /// The trust input of a record: its accepted source and revision while the
 /// enrollment is in force.
 pub fn enrolled_source(record: &CatalogWorkspace) -> Option<EnrolledSource> {

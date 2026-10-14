@@ -4877,6 +4877,7 @@ mod tests {
 
     fn resume_test_request() -> CreateTaskRequest {
         CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             org_id: None,
             project_id: None,

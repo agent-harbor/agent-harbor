@@ -2695,6 +2695,19 @@ pub struct CreateTaskRequest {
         default
     )]
     pub parent_session_id: Option<String>,
+
+    /// The execution profile this launch runs under, and the launch's explicit
+    /// overrides of it (`specs/Execution-Profiles.md` § "Admission").
+    ///
+    /// Not a profile field itself: it selects what the inline fields above are
+    /// resolved together with. A field set both inline and by the profile
+    /// without an explicit override is an `ambiguous-field` refusal.
+    #[serde(
+        rename = "executionProfile",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub execution_profile: Option<crate::execution_profiles::LaunchExecutionProfile>,
 }
 
 impl CreateTaskRequest {

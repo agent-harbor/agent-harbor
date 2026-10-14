@@ -314,6 +314,7 @@ async fn create_task(
 ) -> anyhow::Result<String> {
     fs::create_dir_all(workspace)?;
     let request = CreateTaskRequest {
+        execution_profile: None,
         budget: budget.map(serde_json::from_value).transpose()?,
         org_id: None,
         project_id: None,
