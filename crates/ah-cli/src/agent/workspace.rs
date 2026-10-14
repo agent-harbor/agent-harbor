@@ -935,11 +935,15 @@ impl WorkspacePrepareArgs {
                         );
                         repository_isolation.relocate(snapshot_root)?;
                     }
-                    prepare_task_branch_in_workspace(
+                    // `?` and `Ok` rather than the bare call: off Linux the
+                    // block above is compiled out, and a closure that only
+                    // forwards one call is `clippy::redundant_closure_call`.
+                    let task_branch = prepare_task_branch_in_workspace(
                         &workspace,
                         self.task_id.as_deref(),
                         self.base_branch.as_deref(),
-                    )
+                    )?;
+                    anyhow::Ok(task_branch)
                 })() {
                     Ok(task_branch) => task_branch,
                     Err(error) => {
@@ -1259,11 +1263,13 @@ impl WorkspacePrepareArgs {
                 isolation.relocate(&workspace.exec_path)?;
                 workspace.exec_path = isolation.cwd_in(&workspace.exec_path)?;
             }
-            prepare_task_branch_in_workspace(
+            // `?` and `Ok` for the reason given at the restore path above.
+            let task_branch = prepare_task_branch_in_workspace(
                 &workspace,
                 self.task_id.as_deref(),
                 self.base_branch.as_deref(),
-            )
+            )?;
+            anyhow::Ok(task_branch)
         })() {
             Ok(task_branch) => task_branch,
             Err(error) => {
