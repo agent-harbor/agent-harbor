@@ -4,6 +4,8 @@
 use super::*;
 use crate::config::{BackstoreMode, CopyUpMode, InterposeConfig, OverlayConfig};
 
+#[cfg(unix)]
+mod interpose_store;
 mod object_tables;
 // Every platform: the persistent store is what the REST server's snapshot
 // service and an executor's hosted-workspace snapshots run on, Windows
