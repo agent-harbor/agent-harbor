@@ -393,7 +393,11 @@ releases what the run allocated. The rules:
 
 The notification may carry counts and states that Agent Harbor computed itself — "6
 reviewers, 5 passed, 1 failed" is derived from structured verdicts and is therefore
-`Trust::Substrate`. It must **not** inline a worker's prose. A reviewer's summary
+`Trust::Substrate`. A single session's summary may also carry, per
+[Sub-Session-Reporting.md](Sub-Session-Reporting.md#how-the-result-reaches-the-parent):
+the cause of a failure (one bounded line, control characters removed); the
+report's `outcome:` as one word of a closed vocabulary in Agent Harbor's spelling,
+labelled as the agent's claim; and Agent Harbor's own annotation labels. It must **not** inline a worker's prose. A reviewer's summary
 quotes the repository under review, so it is attacker-influenceable whenever the
 reviewed content is; inlining it would put external text behind a substrate label.
 

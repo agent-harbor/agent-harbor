@@ -59,6 +59,7 @@ pub mod repository_isolation;
 // M13 — the identity an agent session runs as, and the fail-closed guard
 // that keeps a service-hosted daemon from spawning one with its own token.
 pub mod session_identity;
+pub mod session_report_file;
 pub mod session_writer;
 pub mod shim_event_adapter;
 pub mod slack_channel;

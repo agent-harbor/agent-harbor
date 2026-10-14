@@ -3489,6 +3489,17 @@ pub async fn list_sessions(
         apply_recording_reconciled_filters(&mut filtered_sessions, &filters);
     }
 
+    // Triage without opening every report: the `outcome:` each settled
+    // session's report states (`specs/Sub-Session-Reporting.md`). Only the
+    // page being returned, and only where the report store is this machine's.
+    if allow_unscoped {
+        attach_local_report_outcomes(
+            FsPath::new(&state.config.database_path),
+            &mut filtered_sessions,
+        )
+        .await;
+    }
+
     let response_total = session_list_response_total(total)?;
     Ok(Json(SessionListResponse {
         items: filtered_sessions,
@@ -3833,6 +3844,35 @@ fn legacy_recording_summary(
 /// Detached-run failures predate structured error events. Keep those reports
 /// inspectable through the session API without leaking a hosted tenant's file.
 async fn local_report_failure(database: &FsPath, session_id: &str) -> Option<String> {
+    local_report(database, session_id)
+        .await?
+        .get("failure")?
+        .as_str()
+        .filter(|reason| !reason.trim().is_empty())
+        .map(str::to_owned)
+}
+
+/// The `outcome:` word a settled session's stored report carries, validated
+/// against the closed vocabulary (`ReportedOutcome`) so nothing else a report
+/// file holds can reach a session listing.
+async fn local_report_outcome(database: &FsPath, session_id: &str) -> Option<String> {
+    let report = local_report(database, session_id).await?;
+    let word = report.get("reportedOutcome")?.as_str()?;
+    ah_notification_routing::ReportedOutcome::from_word(word).map(|outcome| outcome.as_str().into())
+}
+
+/// Fill each local session's reported outcome from its stored report.
+async fn attach_local_report_outcomes(database: &FsPath, sessions: &mut [Session]) {
+    for session in sessions {
+        if session.activity.reported_outcome.is_none() {
+            session.activity.reported_outcome = local_report_outcome(database, &session.id).await;
+        }
+    }
+}
+
+/// The stored `ah session report` document beside the daemon database, for a
+/// single-user local deployment; bounded and id-validated.
+async fn local_report(database: &FsPath, session_id: &str) -> Option<serde_json::Value> {
     if session_id.is_empty()
         || session_id.contains("..")
         || !session_id
@@ -3846,12 +3886,7 @@ async fn local_report_failure(database: &FsPath, session_id: &str) -> Option<Str
         return None;
     }
     let bytes = tokio::fs::read(path).await.ok()?;
-    let report: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    report
-        .get("failure")?
-        .as_str()
-        .filter(|reason| !reason.trim().is_empty())
-        .map(str::to_owned)
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Get a specific session
@@ -3867,6 +3902,13 @@ pub async fn get_session(
     {
         internal_session.session.activity.failure_reason =
             local_report_failure(FsPath::new(&state.config.database_path), &session_id).await;
+    }
+    if allow_unscoped_sessions(&state) {
+        attach_local_report_outcomes(
+            FsPath::new(&state.config.database_path),
+            std::slice::from_mut(&mut internal_session.session),
+        )
+        .await;
     }
     // Expose the authoritative Live/Dormant/Resuming liveness alongside the
     // session (Session-Lifecycle M0). A dormant session resolved here is fully
@@ -12345,6 +12387,45 @@ mod tests {
         assert!(
             !session.activity.awaiting_input,
             "a persisted terminal session cannot await input"
+        );
+    }
+
+    /// The `outcome:` a settled session's stored report carries reaches the
+    /// session view — `ah session list` and the WebUI card read it there —
+    /// and only as one of its four words (`specs/Sub-Session-Reporting.md` §
+    /// "How the result reaches the parent": "Triage without opening every
+    /// report").
+    #[tokio::test]
+    async fn a_stored_report_s_outcome_reaches_the_session_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("daemon.sqlite");
+        let reports = dir.path().join("session-reports");
+        std::fs::create_dir_all(&reports).unwrap();
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let write = |id: &str, outcome: &str| {
+            std::fs::write(
+                reports.join(format!("{id}.json")),
+                serde_json::json!({"subjectId": id, "reportedOutcome": outcome}).to_string(),
+            )
+            .unwrap();
+        };
+        write("ses-partial", "partial");
+        write("ses-forged", "done; and more words");
+        let mut sessions = vec![
+            test_session("ses-partial", SessionStatus::Completed, start),
+            test_session("ses-forged", SessionStatus::Completed, start),
+            test_session("ses-none", SessionStatus::Completed, start),
+            test_session("../ses-partial", SessionStatus::Completed, start),
+        ];
+        attach_local_report_outcomes(FsPath::new(&database), &mut sessions).await;
+        let outcomes: Vec<Option<&str>> = sessions
+            .iter()
+            .map(|session| session.activity.reported_outcome.as_deref())
+            .collect();
+        assert_eq!(outcomes, vec![Some("partial"), None, None, None]);
+        assert_eq!(
+            serde_json::to_value(&sessions[0]).unwrap()["reported_outcome"],
+            "partial"
         );
     }
 

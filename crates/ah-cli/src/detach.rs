@@ -802,6 +802,7 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
     }) {
         tracing::warn!("could not start the detached run's session report: {error:#}");
     }
+    record_launch_facts(&session_id, &workspace);
 
     let settle = |outcome: TerminalOutcome| {
         let sessions = sessions.as_ref();
@@ -879,7 +880,7 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
                 TerminalDetail {
                     failure: Some(&failure),
                     run_dir: Some(&run_dir),
-                    conclusion: None,
+                    ..TerminalDetail::default()
                 },
             )
             .await;
@@ -899,6 +900,44 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
                 }
             )
         }
+    }
+}
+
+/// Record on the run's stored report what its settlement will check against:
+/// the working copy and what was already uncommitted there, and the session the
+/// launching environment names as waiting on this one
+/// (`specs/Sub-Session-Reporting.md` § "Which launches are sub-session
+/// launches": `AH_SUPERVISOR_SESSION_ID`, else an enclosing `AH_SESSION_ID`).
+///
+/// Taken here, in the launcher, because this is the last process whose
+/// environment is the caller's: under the recorder `AH_SESSION_ID` names the
+/// session itself. Best-effort, like the report it amends.
+pub fn record_launch_facts(session_id: &str, workspace: &Path) {
+    let baseline: Vec<String> = crate::session_settle::check_working_copy(workspace)
+        .map(|state| state.uncommitted)
+        .unwrap_or_default()
+        .into_iter()
+        .take(crate::session_settle::BASELINE_MAX_PATHS)
+        .collect();
+    let parent = crate::session_progress::resolve_recipient_session(
+        None,
+        std::env::var(crate::session_progress::ENV_SESSION_ID).ok().as_deref(),
+        std::env::var(crate::session_progress::ENV_SUPERVISOR_SESSION_ID)
+            .ok()
+            .as_deref(),
+    )
+    .map(|recipient| recipient.session_id)
+    .filter(|parent| parent != session_id);
+    if let Err(error) = crate::session_report::reports_dir().and_then(|dir| {
+        crate::session_report::record_launch_facts(
+            &dir,
+            session_id,
+            Some(workspace),
+            &baseline,
+            parent.as_deref(),
+        )
+    }) {
+        tracing::warn!("could not record the detached run's launch facts: {error:#}");
     }
 }
 
@@ -951,6 +990,7 @@ impl DetachedChildSettlement {
             outcome,
             failure,
             conclusion,
+            background_terminated,
         } = settle_detached_run(result, self.run_dir.as_deref(), self.final_message);
         publish_terminal_state(
             self.sessions.as_ref(),
@@ -963,6 +1003,7 @@ impl DetachedChildSettlement {
                 failure: failure.as_deref(),
                 run_dir: self.run_dir.as_deref(),
                 conclusion: conclusion.as_deref(),
+                background_terminated,
             },
         )
         .await;
@@ -984,6 +1025,8 @@ struct TerminalDetail<'a> {
     run_dir: Option<&'a Path>,
     /// The agent's own final message, read from the log. External content.
     conclusion: Option<&'a str>,
+    /// Whether the agent said it terminated background work as its turn ended.
+    background_terminated: bool,
 }
 
 async fn publish_terminal_state(
@@ -1014,11 +1057,36 @@ async fn publish_terminal_state(
     };
     let finished =
         FinishedRun::session(session_id, unit, outcome, elapsed).with_run_steps(run_steps.to_vec());
-    if let Err(error) = crate::session_report::reports_dir()
-        .and_then(|dir| finish_detached_report(&dir, &finished, detail))
-    {
-        tracing::warn!("could not finish the detached run's report: {error:#}");
-    }
+    // The row's recorded spawners are the fact that makes this a sub-session,
+    // which was asked to write a report file.
+    let spawned_by = match sessions {
+        Some(sessions) => sessions.spawned_by().await,
+        None => Vec::new(),
+    };
+    let report_path = ah_core::session_report_file::session_report_file(session_id);
+    let finished = match crate::session_report::reports_dir().and_then(|dir| {
+        finish_detached_report(
+            &dir,
+            &finished,
+            detail,
+            report_path.as_deref(),
+            !spawned_by.is_empty(),
+        )
+    }) {
+        // What the stored report settled — the merged failure, the agent's
+        // `outcome:` and Agent Harbor's annotations — is what the event
+        // summarises, so the two cannot disagree.
+        Ok(report) => finished
+            .with_cause(report.failure.as_deref())
+            .with_reported_outcome(report.reported_outcome())
+            .with_annotations(
+                report.annotations.iter().map(|annotation| annotation.label.clone()).collect(),
+            ),
+        Err(error) => {
+            tracing::warn!("could not finish the detached run's report: {error:#}");
+            finished.with_cause(detail.failure)
+        }
+    };
     // `sessions` is `Some` exactly when this launch opened the session database
     // and ran its registration, so it is the honest answer to "does this run
     // have a registration to publish to". A launch that could not open the
@@ -1054,6 +1122,9 @@ struct SettledRun {
     /// stored report, under the `--detail` banner, and never into the
     /// `session.finished` event.
     conclusion: Option<String>,
+    /// Whether the failure is the agent terminating background work as its
+    /// turn ended.
+    background_terminated: bool,
 }
 
 /// Classify the child result together with the fatal diagnosis captured in its
@@ -1083,10 +1154,17 @@ fn settle_detached_run(
                 .and_then(|(format, tail)| parse_final_message(tail, format));
             (failure, conclusion)
         }
+        // A provider usage limit is the cause when the agent's output names
+        // one: the error `ah` itself exits with is only "the process it ran
+        // exited 1" (`specs/Sub-Session-Reporting.md` § "How the result
+        // reaches the parent": "The cause of a failure is named").
         Err(error) => (
             Some(
                 log.as_deref()
-                    .and_then(first_recorded_error)
+                    .and_then(|log| read_log_tail(log, SETTLEMENT_LOG_TAIL))
+                    .as_deref()
+                    .and_then(crate::session_settle::usage_limit_cause)
+                    .or_else(|| log.as_deref().and_then(first_recorded_error))
                     .unwrap_or_else(|| format!("{error:#}")),
             ),
             None,
@@ -1097,10 +1175,12 @@ fn settle_detached_run(
     } else {
         TerminalOutcome::Succeeded
     };
+    let background_terminated = failure.as_deref().is_some_and(is_background_wait_termination);
     SettledRun {
         outcome,
         failure,
         conclusion,
+        background_terminated,
     }
 }
 
@@ -1162,22 +1242,79 @@ fn read_log_tail(log: &Path, max: u64) -> Option<String> {
 ///   exits, possibly before the recorder has copied the agent's last bytes into
 ///   the log, while the outer one settles after the recorder and reads all of
 ///   it.
+///
+/// The agent-written section comes from the session's report file first
+/// (`$AH_SESSION_REPORT_FILE`, resolved by
+/// [`ah_core::session_report_file::session_report_file`]) and from the final
+/// message only when the file is absent; and the report carries Agent
+/// Harbor's annotations — see [`crate::session_settle`]. Each settlement
+/// recomputes both from what is on disk now, so the later one, which sees the
+/// most, is what stays.
+///
+/// `report_path` is the session's report file; `spawned_by_recorded` is
+/// whether the session row records a parent, which — with the parent the
+/// launcher's environment named — makes the session one that was asked to
+/// write a report file.
 fn finish_detached_report(
     dir: &Path,
     finished: &FinishedRun,
     detail: TerminalDetail<'_>,
-) -> Result<()> {
+    report_path: Option<&Path>,
+    spawned_by_recorded: bool,
+) -> Result<crate::session_report::SessionReport> {
+    use crate::session_settle::{ConclusionSource, ReportFile};
     // The detached log stays an artifact of the finished report: it is where
     // the whole of a failure is, and the report is where a reader is sent.
-    let artifacts: Vec<(&str, PathBuf)> = detail
+    let mut artifacts: Vec<(&str, PathBuf)> = detail
         .run_dir
         .map(|dir| vec![("detached log", dir.join(DETACHED_LOG_NAME))])
         .unwrap_or_default();
     let earlier = crate::session_report::load_report(dir, &finished.subject_id).ok();
     let failure = earlier.as_ref().and_then(|report| report.failure.as_deref()).or(detail.failure);
-    let conclusion = detail
-        .conclusion
-        .or(earlier.as_ref().and_then(|report| report.conclusion.as_deref()));
+
+    let report_file = report_path.map(crate::session_settle::read_report_file);
+    if let Some(path) = report_path.filter(|path| path.exists()) {
+        artifacts.push(("report file", path.to_path_buf()));
+    }
+    let (conclusion, conclusion_source, conclusion_truncated) = match &report_file {
+        Some(ReportFile::Written { text, truncated }) => (
+            Some(text.as_str()),
+            Some(ConclusionSource::ReportFile),
+            *truncated,
+        ),
+        _ => match detail.conclusion {
+            Some(message) => (Some(message), Some(ConclusionSource::FinalMessage), false),
+            None => match earlier.as_ref().filter(|report| report.conclusion.is_some()) {
+                Some(report) => (
+                    report.conclusion.as_deref(),
+                    report.conclusion_source.or(Some(ConclusionSource::FinalMessage)),
+                    report.conclusion_truncated,
+                ),
+                None => (None, None, false),
+            },
+        },
+    };
+
+    let working_copy = earlier.as_ref().and_then(|report| report.working_copy.clone());
+    let launch_uncommitted = earlier
+        .as_ref()
+        .map(|report| report.launch_uncommitted.clone())
+        .unwrap_or_default();
+    let parent_session = earlier.as_ref().and_then(|report| report.parent_session.clone());
+    let working_copy_state = working_copy.as_deref().map(crate::session_settle::check_working_copy);
+    let survivors = crate::session_settle::surviving_session_processes(&finished.subject_id);
+    let annotations = crate::session_settle::annotate(&crate::session_settle::SettleObservations {
+        reported_outcome: conclusion
+            .and_then(ah_notification_routing::ReportedOutcome::from_report),
+        working_copy: working_copy_state.as_ref(),
+        baseline: &launch_uncommitted,
+        report_expected: spawned_by_recorded || parent_session.is_some(),
+        report_path,
+        report_file: report_file.as_ref(),
+        survivors: survivors.as_deref(),
+        background_terminated: detail.background_terminated,
+    });
+
     crate::session_report::finish_report_with_progress(
         dir,
         finished,
@@ -1188,10 +1325,15 @@ fn finish_detached_report(
         &crate::session_report::ReportProgress {
             failure,
             conclusion,
+            conclusion_source,
+            conclusion_truncated,
+            annotations: &annotations,
+            working_copy: working_copy.as_deref(),
+            launch_uncommitted: &launch_uncommitted,
+            parent_session: parent_session.as_deref(),
             ..Default::default()
         },
     )
-    .map(|_| ())
 }
 
 /// The first fatal error a detached run's log recorded, flattened onto one line
@@ -1854,6 +1996,7 @@ mod tests {
                      I'll pick up once it reports."
                         .to_string()
                 ),
+                background_terminated: true,
             }
         );
         let failed = settle_detached_run(&Err(anyhow::anyhow!("exit 1")), Some(dir.path()), format);
@@ -1882,6 +2025,8 @@ mod tests {
                     conclusion,
                     ..TerminalDetail::default()
                 },
+                None,
+                false,
             )
             .expect("store the report");
             crate::session_report::load_report(store.path(), "ses_two")

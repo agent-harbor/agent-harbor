@@ -104,6 +104,7 @@ pub mod session_id_resolve;
 pub mod session_join;
 pub mod session_progress;
 pub mod session_report;
+pub mod session_settle;
 pub mod session_watch;
 pub mod show_execution;
 pub mod snapshot_cmd;

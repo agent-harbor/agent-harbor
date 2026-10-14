@@ -1,0 +1,717 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What Agent Harbor reads and checks when a session **settles**, beyond its
+//! exit status (`specs/Sub-Session-Reporting.md` § "How the result reaches the
+//! parent"):
+//!
+//! - the agent's own report, from `$AH_SESSION_REPORT_FILE`
+//!   ([`read_report_file`]) — the file first, the final-message capture only
+//!   when it is absent;
+//! - the facts it can observe that qualify the agent's claim, which become the
+//!   report's **Agent Harbor annotations** ([`ReportAnnotation`]): work left
+//!   uncommitted in the session's working copy ([`check_working_copy`]), a
+//!   report file that was asked for and never written, and a background job
+//!   that outlived the session ([`surviving_session_processes`]);
+//! - the cause of a failure when the agent's output names one — a provider
+//!   usage limit and its reset time ([`usage_limit_cause`]).
+//!
+//! ## Everything here runs outside the sandbox, on what a sandboxed agent wrote
+//!
+//! The settlement is Agent Harbor's own process, unsandboxed, reading a file
+//! and a working copy the agent controlled. Two confused-deputy paths follow,
+//! and both are closed here rather than trusted away:
+//!
+//! - the report file could be a symbolic or hard link to a file the sandbox
+//!   could not read; copying it into the report would hand that file to
+//!   whoever reads the report. So only a regular file with one link, opened
+//!   without following a final symlink, inside an artifacts directory that is
+//!   not itself a symlink, is read.
+//! - the working copy's `.git/config` could name an `fsmonitor` hook or a
+//!   filter driver, which `git status` would execute outside the sandbox. So
+//!   the check runs git with the hook and system/global configuration off, and
+//!   declines (saying so) for a repository that configures a filter driver.
+
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+
+/// How many lines of an agent's report the stored report keeps.
+pub const REPORT_LINES: usize = 200;
+
+/// How many bytes of an agent's report the stored report keeps.
+pub const REPORT_BYTES: usize = 16 * 1024;
+
+/// What the settlement found at `$AH_SESSION_REPORT_FILE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReportFile {
+    /// The agent wrote a report. `text` is inert and bounded to its first
+    /// [`REPORT_LINES`] lines and [`REPORT_BYTES`] bytes; `truncated` says
+    /// whether anything was cut.
+    Written {
+        /// The report, as stored.
+        text: String,
+        /// Whether the file held more than was kept.
+        truncated: bool,
+    },
+    /// No file, or one holding only whitespace (the launcher may create it
+    /// empty).
+    Absent,
+    /// A file is there and was deliberately not read; the reason is
+    /// substrate-authored.
+    Refused(String),
+}
+
+/// Read the agent's report out of `path`. See the module docs for why a link
+/// is refused.
+///
+/// The **head** of a long report is kept, not its tail: the report's contract
+/// puts the `outcome:` line first, and the spec's other sections follow it in
+/// order (`specs/Sub-Session-Reporting.md` § "What the sub-session is told").
+/// That differs on purpose from the final-message capture, which keeps the
+/// tail of a free-form message because that is where an agent says what is
+/// left.
+#[must_use]
+pub fn read_report_file(path: &Path) -> ReportFile {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return ReportFile::Absent,
+        Err(error) => {
+            return ReportFile::Refused(format!(
+                "the report file {} could not be inspected: {error}",
+                path.display()
+            ));
+        }
+    };
+    if let Some(dir) = path.parent() {
+        if std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return ReportFile::Refused(format!(
+                "the artifacts directory {} is a symbolic link, so its report was not read",
+                dir.display()
+            ));
+        }
+    }
+    if !metadata.file_type().is_file() {
+        return ReportFile::Refused(format!(
+            "the report file {} is not a regular file{}, so it was not read",
+            path.display(),
+            if metadata.file_type().is_symlink() {
+                " (it is a symbolic link)"
+            } else {
+                ""
+            }
+        ));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Between the `symlink_metadata` above and this open, the name could
+        // be swapped for a link; `O_NOFOLLOW` refuses one at open time.
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) => {
+            return ReportFile::Refused(format!(
+                "the report file {} could not be opened: {error}",
+                path.display()
+            ));
+        }
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        match file.metadata() {
+            Ok(opened) if !opened.is_file() => {
+                return ReportFile::Refused(format!(
+                    "the report file {} is not a regular file, so it was not read",
+                    path.display()
+                ));
+            }
+            Ok(opened) if opened.nlink() > 1 => {
+                return ReportFile::Refused(format!(
+                    "the report file {} has {} hard links, so it may be another file and was \
+                     not read",
+                    path.display(),
+                    opened.nlink()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return ReportFile::Refused(format!(
+                    "the report file {} could not be inspected: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    // One byte past the bound, so a file of exactly the bound is not reported
+    // as truncated.
+    let mut bytes = Vec::new();
+    if let Err(error) = file.take(REPORT_BYTES as u64 + 1).read_to_end(&mut bytes) {
+        return ReportFile::Refused(format!(
+            "the report file {} could not be read: {error}",
+            path.display()
+        ));
+    }
+    let mut truncated = bytes.len() > REPORT_BYTES;
+    bytes.truncate(REPORT_BYTES);
+    let text = crate::session_report::inert_text(&String::from_utf8_lossy(&bytes));
+    let lines: Vec<&str> = text.lines().collect();
+    truncated |= lines.len() > REPORT_LINES;
+    let text = lines[..lines.len().min(REPORT_LINES)].join("\n");
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return ReportFile::Absent;
+    }
+    ReportFile::Written { text, truncated }
+}
+
+/// Where the stored report's agent-written section came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConclusionSource {
+    /// `$AH_SESSION_REPORT_FILE`.
+    ReportFile,
+    /// The agent's final message, recovered from the detached log.
+    FinalMessage,
+}
+
+/// One thing Agent Harbor observed at settle that qualifies the agent's
+/// account. **Substrate-authored**: never the agent's words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportAnnotation {
+    /// What kind of observation this is, e.g. `uncommitted-changes`.
+    pub kind: String,
+    /// The full sentence, for the report.
+    pub text: String,
+    /// A few words, for the one-line `session.finished` summary.
+    pub label: String,
+}
+
+/// `uncommitted-changes`.
+pub const ANNOTATION_UNCOMMITTED: &str = "uncommitted-changes";
+/// `working-copy-unchecked`.
+pub const ANNOTATION_WORKING_COPY_UNCHECKED: &str = "working-copy-unchecked";
+/// `missing-report-file`.
+pub const ANNOTATION_MISSING_REPORT: &str = "missing-report-file";
+/// `report-file-refused`.
+pub const ANNOTATION_REPORT_REFUSED: &str = "report-file-refused";
+/// `background-job`.
+pub const ANNOTATION_BACKGROUND_JOB: &str = "background-job";
+
+/// The state of a working copy at one moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkingCopyState {
+    /// The repository's top level.
+    pub repository: PathBuf,
+    /// Every path `git status` lists — modified, staged, deleted, untracked —
+    /// relative to `repository`.
+    pub uncommitted: Vec<String>,
+}
+
+/// The most paths a launch-time baseline keeps.
+pub const BASELINE_MAX_PATHS: usize = 2000;
+
+/// `git` with nothing that could execute code from the repository's own
+/// configuration, and with no inherited environment that could point it at
+/// another repository.
+fn hardened_git(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    for inherited in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_EXTERNAL_DIFF",
+    ] {
+        command.env_remove(inherited);
+    }
+    command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.untrackedCache=false",
+        ])
+        .arg("-C")
+        .arg(dir)
+        .stdin(std::process::Stdio::null());
+    command
+}
+
+/// What `git status` says is uncommitted in the working copy at `path`, or why
+/// it was not checked (substrate-authored).
+///
+/// Submodules are compared by the commit they are at (`--ignore-submodules=dirty`):
+/// a submodule moved to a new commit is listed, uncommitted edits inside one
+/// are not, because reading them would run git inside each submodule with that
+/// submodule's own configuration.
+pub fn check_working_copy(path: &Path) -> Result<WorkingCopyState, String> {
+    if !path.is_dir() {
+        return Err(format!(
+            "the working copy {} no longer exists",
+            path.display()
+        ));
+    }
+    let run = |args: &[&str]| -> Result<std::process::Output, String> {
+        hardened_git(path)
+            .args(args)
+            .output()
+            .map_err(|error| format!("git could not be run in {}: {error}", path.display()))
+    };
+    let toplevel = run(&["rev-parse", "--show-toplevel"])?;
+    if !toplevel.status.success() {
+        return Err(format!("{} is not a git working copy", path.display()));
+    }
+    let repository =
+        PathBuf::from(String::from_utf8_lossy(&toplevel.stdout).trim_end_matches(['\n', '\r']));
+    // Reading configuration executes nothing. A filter driver is the one thing
+    // `git status` would run from it that the flags above cannot switch off by
+    // name, because its name is the repository's choice.
+    let filters = run(&["config", "--get-regexp", r"^filter\."])?;
+    if filters.status.success() && !filters.stdout.is_empty() {
+        return Err(format!(
+            "the repository {} configures a git filter driver, which Agent Harbor does not run \
+             outside the sandbox, so its working copy was not checked",
+            repository.display()
+        ));
+    }
+    let status = run(&[
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--ignore-submodules=dirty",
+    ])?;
+    if !status.status.success() {
+        return Err(format!(
+            "git status failed in {}: {}",
+            repository.display(),
+            crate::session_report::inert_text(String::from_utf8_lossy(&status.stderr).trim())
+        ));
+    }
+    Ok(WorkingCopyState {
+        repository,
+        uncommitted: parse_porcelain_z(&status.stdout),
+    })
+}
+
+/// The paths of `git status --porcelain=v1 -z`: `XY path\0`, where a rename or
+/// copy is followed by its original path as one more field.
+fn parse_porcelain_z(output: &[u8]) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut fields = output.split(|byte| *byte == 0).filter(|field| !field.is_empty());
+    while let Some(entry) = fields.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let (code, path) = entry.split_at(3);
+        paths.push(String::from_utf8_lossy(path).into_owned());
+        if matches!(code[0], b'R' | b'C') {
+            fields.next();
+        }
+    }
+    paths
+}
+
+/// A process that was still running when its session settled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurvivingProcess {
+    /// Its pid.
+    pub pid: u32,
+    /// Its kernel name (`comm`, at most 15 bytes), made inert.
+    pub name: String,
+}
+
+/// Processes of the session `session_id` that are still running: every live,
+/// non-zombie process whose environment carries `AH_SESSION_ID=<session_id>` —
+/// the variable the recorder gives the agent, which everything the agent
+/// starts inherits — other than this process, its ancestors, and any process
+/// running a binary from the directory this one was installed in (a daemon,
+/// monitor or proxy an `ah` command started is not the agent's job).
+///
+/// `None` where this cannot be observed: only Linux's `/proc` exposes another
+/// process's environment. A process that cleared or replaced `AH_SESSION_ID`,
+/// or that runs as another user, is not seen.
+#[must_use]
+pub fn surviving_session_processes(session_id: &str) -> Option<Vec<SurvivingProcess>> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(linux_surviving_session_processes(
+            Path::new("/proc"),
+            session_id,
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = session_id;
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_surviving_session_processes(proc_root: &Path, session_id: &str) -> Vec<SurvivingProcess> {
+    let needle = format!("AH_SESSION_ID={session_id}");
+    // Agent Harbor's own binaries are installed side by side; a process
+    // running one of them (a daemon, a monitor, a proxy an `ah` command
+    // started) is infrastructure, not the agent's job.
+    let own_dir = std::fs::read_link(proc_root.join("self").join("exe"))
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let mut excluded = std::collections::BTreeSet::new();
+    let mut pid = std::process::id();
+    // This process and its ancestors: the recorder that ran the agent carries
+    // the session's environment too.
+    while pid > 1 && excluded.insert(pid) {
+        match linux_parent_pid(proc_root, pid) {
+            Some(parent) => pid = parent,
+            None => break,
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        if excluded.contains(&pid) {
+            continue;
+        }
+        let dir = entry.path();
+        let Ok(environ) = std::fs::read(dir.join("environ")) else {
+            continue;
+        };
+        if !environ.split(|byte| *byte == 0).any(|var| var == needle.as_bytes()) {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(dir.join("stat")) else {
+            continue;
+        };
+        // `pid (comm) S ppid …`; the state follows the last `)`.
+        if stat.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('Z')) {
+            continue;
+        }
+        if let (Some(own_dir), Ok(exe)) = (own_dir.as_deref(), std::fs::read_link(dir.join("exe")))
+        {
+            if exe.parent() == Some(own_dir) {
+                continue;
+            }
+        }
+        let name = std::fs::read_to_string(dir.join("comm")).unwrap_or_default();
+        found.push(SurvivingProcess {
+            pid,
+            name: crate::session_report::inert_text(name.trim()),
+        });
+    }
+    found.sort_by_key(|process| process.pid);
+    found
+}
+
+#[cfg(target_os = "linux")]
+fn linux_parent_pid(proc_root: &Path, pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    stat.rsplit_once(") ")?.1.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// The provider usage limit a failed session's terminal output names, as a
+/// cause: `usage limit reached: <the provider's notice>`, or `None`.
+///
+/// The **last** such line of `log_tail` wins — it is the one closest to the
+/// end of the run. A line must *begin* with the provider's notice (after the
+/// `ERROR: ` / `Error: ` / `API Error: ` wrappers, see
+/// `ah_agents::acp_session::usage_limit_text`) and mention a limit, usage or
+/// credits, so a notice quoted inside prose — this repository's own tests
+/// quote several — is not a cause. Only a run that already failed is
+/// classified; this names its cause, it never fails a run.
+#[must_use]
+pub fn usage_limit_cause(log_tail: &str) -> Option<String> {
+    log_tail.lines().rev().find_map(|line| {
+        let line = crate::session_report::inert_text(line);
+        let mut text = line.trim();
+        for wrapper in ["Error: ", "ERROR: "] {
+            text = text.strip_prefix(wrapper).unwrap_or(text);
+        }
+        let text = text.strip_prefix("Usage limit reached: ").unwrap_or(text);
+        let notice = ah_agents::acp_session::usage_limit_text(text)?;
+        let lower = notice.to_ascii_lowercase();
+        (lower.contains("limit") || lower.contains("usage") || lower.contains("credits"))
+            .then(|| format!("usage limit reached: {}", notice.trim()))
+    })
+}
+
+/// What [`annotate`] is given.
+#[derive(Debug, Default)]
+pub struct SettleObservations<'a> {
+    /// The outcome the agent's report states, if it states one.
+    pub reported_outcome: Option<ah_notification_routing::ReportedOutcome>,
+    /// The working copy now, or why it could not be checked. `None` when the
+    /// session has no working copy to check.
+    pub working_copy: Option<&'a Result<WorkingCopyState, String>>,
+    /// The paths that were already uncommitted when the session started.
+    pub baseline: &'a [String],
+    /// Whether the session was asked to write a report file (a sub-session).
+    pub report_expected: bool,
+    /// Where the report file is, for the annotation's wording.
+    pub report_path: Option<&'a Path>,
+    /// What was found there.
+    pub report_file: Option<&'a ReportFile>,
+    /// Processes of the session still running at settle; `None` where that
+    /// cannot be observed.
+    pub survivors: Option<&'a [SurvivingProcess]>,
+    /// Whether the agent itself said it terminated background work when its
+    /// turn ended (Claude Code's print-mode diagnostic).
+    pub background_terminated: bool,
+}
+
+/// Agent Harbor's annotations for one settlement.
+#[must_use]
+pub fn annotate(observations: &SettleObservations<'_>) -> Vec<ReportAnnotation> {
+    let mut annotations = Vec::new();
+    match observations.working_copy {
+        Some(Ok(state)) if !state.uncommitted.is_empty() => {
+            let count = state.uncommitted.len();
+            let new = state
+                .uncommitted
+                .iter()
+                .filter(|path| !observations.baseline.contains(path))
+                .count();
+            let files = |n: usize| format!("{n} uncommitted file{}", if n == 1 { "" } else { "s" });
+            let claim = observations
+                .reported_outcome
+                .map(|outcome| format!("outcome says {outcome}; "))
+                .unwrap_or_default();
+            let baseline = if new == count {
+                String::new()
+            } else {
+                format!(
+                    " ({} of them already uncommitted when the session started)",
+                    count - new
+                )
+            };
+            let shown: Vec<&str> = state.uncommitted.iter().take(10).map(String::as_str).collect();
+            annotations.push(ReportAnnotation {
+                kind: ANNOTATION_UNCOMMITTED.to_string(),
+                text: format!(
+                    "{claim}the working copy has {}{baseline} in the repository {}: {}{}",
+                    files(count),
+                    state.repository.display(),
+                    shown.join(", "),
+                    if count > shown.len() {
+                        format!(", and {} more", count - shown.len())
+                    } else {
+                        String::new()
+                    },
+                ),
+                label: format!("{} in {}", files(count), state.repository.display()),
+            });
+        }
+        Some(Err(reason)) => annotations.push(ReportAnnotation {
+            kind: ANNOTATION_WORKING_COPY_UNCHECKED.to_string(),
+            text: format!("uncommitted changes were not checked: {reason}"),
+            label: "working copy not checked".to_string(),
+        }),
+        _ => {}
+    }
+    match observations.report_file {
+        Some(ReportFile::Absent) | None if observations.report_expected => {
+            annotations.push(ReportAnnotation {
+                kind: ANNOTATION_MISSING_REPORT.to_string(),
+                text: format!(
+                    "the agent wrote no report file{}; what follows, if anything, is its final \
+                     message as recovered from the log",
+                    observations
+                        .report_path
+                        .map(|path| format!(" ({})", path.display()))
+                        .unwrap_or_default()
+                ),
+                label: "no report file".to_string(),
+            });
+        }
+        Some(ReportFile::Refused(reason)) => annotations.push(ReportAnnotation {
+            kind: ANNOTATION_REPORT_REFUSED.to_string(),
+            text: reason.clone(),
+            label: "report file not read".to_string(),
+        }),
+        _ => {}
+    }
+    if let Some(survivors) = observations.survivors.filter(|survivors| !survivors.is_empty()) {
+        let listed: Vec<String> = survivors
+            .iter()
+            .take(10)
+            .map(|process| format!("{} (pid {})", process.name, process.pid))
+            .collect();
+        annotations.push(ReportAnnotation {
+            kind: ANNOTATION_BACKGROUND_JOB.to_string(),
+            text: format!(
+                "the session ended while {} process{} it started {} still running: {}{}",
+                survivors.len(),
+                if survivors.len() == 1 { "" } else { "es" },
+                if survivors.len() == 1 { "was" } else { "were" },
+                listed.join(", "),
+                if survivors.len() > listed.len() {
+                    format!(", and {} more", survivors.len() - listed.len())
+                } else {
+                    String::new()
+                },
+            ),
+            label: "a background job outlived it".to_string(),
+        });
+    } else if observations.background_terminated {
+        annotations.push(ReportAnnotation {
+            kind: ANNOTATION_BACKGROUND_JOB.to_string(),
+            text: "the agent's turn ended while background tasks it started were still running, \
+                   and the agent terminated them"
+                .to_string(),
+            label: "background tasks were terminated".to_string(),
+        });
+    }
+    annotations
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_notification_routing::ReportedOutcome;
+
+    #[test]
+    fn porcelain_paths_include_renames_once_and_untracked_files() {
+        let output = b" M src/lib.rs\0R  new.rs\0old.rs\0?? notes/a b.md\0A  added.rs\0";
+        assert_eq!(
+            parse_porcelain_z(output),
+            vec!["src/lib.rs", "new.rs", "notes/a b.md", "added.rs"]
+        );
+    }
+
+    /// The real 2026-10-12 failure: codex died at its usage limit and the
+    /// settlement knew only "failed after 1h32m".
+    #[test]
+    fn a_codex_usage_limit_line_is_the_cause() {
+        let tail = "\u{1b}[1mcodex\u{1b}[0m\r\nworking on it\r\n\u{1b}[31mERROR:\u{1b}[0m You've hit \
+                    your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro) or try again \
+                    at Oct 18th, 2026 6:58 AM.\r\n";
+        assert_eq!(
+            usage_limit_cause(tail).as_deref(),
+            Some(
+                "usage limit reached: You've hit your usage limit. Upgrade to Pro \
+                 (https://chatgpt.com/explore/pro) or try again at Oct 18th, 2026 6:58 AM."
+            )
+        );
+        // The ACP path's own reason, as `ah` prints it on exit.
+        assert_eq!(
+            usage_limit_cause(
+                "Error: Usage limit reached: You've hit your session limit \u{b7} resets 3pm\n"
+            )
+            .as_deref(),
+            Some("usage limit reached: You've hit your session limit \u{b7} resets 3pm")
+        );
+    }
+
+    #[test]
+    fn a_quoted_or_unrelated_line_is_not_a_usage_limit() {
+        for tail in [
+            "the test asserts \"You've hit your usage limit\"\n",
+            "You've used 3 tools so far\n",
+            "Error: Process exited with non-zero status: 1\n",
+        ] {
+            assert_eq!(usage_limit_cause(tail), None, "{tail:?}");
+        }
+    }
+
+    #[test]
+    fn uncommitted_files_are_annotated_against_the_claim_and_the_baseline() {
+        let state = Ok(WorkingCopyState {
+            repository: PathBuf::from("/work/repo"),
+            uncommitted: vec!["a.rs".into(), "b.rs".into(), "c.rs".into()],
+        });
+        let baseline = vec!["c.rs".to_string()];
+        let annotations = annotate(&SettleObservations {
+            reported_outcome: Some(ReportedOutcome::Done),
+            working_copy: Some(&state),
+            baseline: &baseline,
+            ..Default::default()
+        });
+        assert_eq!(annotations.len(), 1, "{annotations:?}");
+        assert_eq!(annotations[0].kind, ANNOTATION_UNCOMMITTED);
+        assert_eq!(
+            annotations[0].text,
+            "outcome says done; the working copy has 3 uncommitted files (1 of them already \
+             uncommitted when the session started) in the repository /work/repo: a.rs, b.rs, c.rs"
+        );
+        assert_eq!(annotations[0].label, "3 uncommitted files in /work/repo");
+    }
+
+    #[test]
+    fn a_missing_report_is_annotated_only_when_one_was_asked_for() {
+        let absent = ReportFile::Absent;
+        let observed = |expected| {
+            annotate(&SettleObservations {
+                report_expected: expected,
+                report_file: Some(&absent),
+                report_path: Some(Path::new("/r/s/artifacts/report.md")),
+                ..Default::default()
+            })
+        };
+        assert!(observed(false).is_empty());
+        let annotations = observed(true);
+        assert_eq!(annotations[0].kind, ANNOTATION_MISSING_REPORT);
+        assert!(annotations[0].text.contains("/r/s/artifacts/report.md"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_report_file_is_refused_and_a_long_one_keeps_its_head() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let secret = dir.path().join("secret");
+        std::fs::write(&secret, "outcome: done\nprivate key").expect("write");
+
+        let symlink = dir.path().join("symlink.md");
+        std::os::unix::fs::symlink(&secret, &symlink).expect("symlink");
+        assert!(matches!(read_report_file(&symlink), ReportFile::Refused(_)));
+
+        let hard = dir.path().join("hard.md");
+        std::fs::hard_link(&secret, &hard).expect("hard link");
+        assert!(matches!(read_report_file(&hard), ReportFile::Refused(_)));
+
+        let empty = dir.path().join("empty.md");
+        std::fs::write(&empty, " \n\t\n").expect("write");
+        assert_eq!(read_report_file(&empty), ReportFile::Absent);
+        assert_eq!(
+            read_report_file(&dir.path().join("missing.md")),
+            ReportFile::Absent
+        );
+
+        let long = dir.path().join("long.md");
+        let text: String = std::iter::once("outcome: partial — half done".to_string())
+            .chain((1..=300).map(|n| format!("line {n}")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&long, text).expect("write");
+        let ReportFile::Written { text, truncated } = read_report_file(&long) else {
+            panic!("a regular file is read");
+        };
+        assert!(truncated);
+        assert!(text.starts_with("outcome: partial"), "{text}");
+        assert_eq!(text.lines().count(), REPORT_LINES);
+    }
+}

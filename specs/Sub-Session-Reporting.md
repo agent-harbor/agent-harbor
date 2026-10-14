@@ -113,18 +113,59 @@ a launched session that raises a blocker is waiting for you.
   is the fallback, used only when the file is absent — which removes the
   dependency on scraping each agent's output format (today an interactive
   TUI, `codex exec --json` and ACP launches are not read at all).
+- **Where the file is.** One function maps a session id to its report file,
+  `ah_core::session_report_file::session_report_file`, and both the launcher
+  (which creates the directory and exports the two variables) and the
+  settlement (which reads the file back) call it:
+  `$AH_SESSION_ARTIFACTS_DIR` is `<recordings_root>/<session_id>/artifacts` and
+  `$AH_SESSION_REPORT_FILE` is `report.md` inside it, where `<recordings_root>`
+  is `AH_RECORDINGS_DIR`, else `AH_HOME/recordings`, else the platform data
+  directory's `agent-harbor/recordings` — the session directory the recorder
+  already owns for `recording.ahr`, keyed by the id `session.finished` names,
+  and outside the working copy, so the report is never itself an uncommitted
+  change. The launcher makes the directory writable inside the sandbox. The
+  settlement reads only a regular file with one link, opened without following
+  a final symlink, in an artifacts directory that is not a symlink, and keeps
+  its **first** 200 lines / 16 KiB (the `outcome:` line leads; the final-message
+  fallback keeps its last ones instead). An empty file is absent.
 - **Agent Harbor checks what it can.** At settle, AH compares the claim with
   what it can observe and annotates the report, never silently overriding the
   agent: uncommitted changes left in the session's working copy ("outcome says
   done; the working copy has N uncommitted files"), a missing report file, a
   session that ended while a background job it started was still running.
   These annotations appear in the report under a heading of their own,
-  authored by Agent Harbor, distinct from the agent's account.
+  authored by Agent Harbor, distinct from the agent's account. What is
+  observed, and how:
+  - _uncommitted changes_: `git status` of the working copy the session row
+    records, counting every listed path (staged, unstaged, untracked) and
+    naming the repository's top level; the paths already uncommitted at launch
+    are recorded then and reported separately. Git runs with system/global
+    configuration, the file-system-monitor hook and other hooks off, and a repository that configures
+    a filter driver is reported as _not checked_ rather than run unsandboxed;
+    submodules are compared by commit only.
+  - _a missing report file_: annotated for a sub-session — the row records a
+    parent, or the launcher's environment named one — and never for a
+    top-level launch, which was not asked to write one.
+  - _a background job still running_: on Linux, any live process whose
+    environment carries the session's `AH_SESSION_ID` when it settles, other
+    than the settling process, its ancestors and Agent Harbor's own binaries;
+    elsewhere, and for a job that cleared that variable, only Claude Code's own
+    "Background tasks still running … terminating" diagnostic is seen.
 - **The cause of a failure is named.** `session.finished` for a failed session
   carries the causal failure reason (for example a provider usage limit and its
-  reset time) in its summary, not only the duration.
+  reset time) in its summary, not only the duration. A usage limit is
+  recognised in the end of the failed session's log by the providers' own
+  notice prefixes (the list `ah_agents::acp_session::usage_limit_text` keeps),
+  at the start of a line, and named as `usage limit reached: <notice>`;
+  otherwise the cause is the first error the run recorded. It is one line of
+  at most 300 characters with control characters removed.
 - **Triage without opening every report.** The `outcome:` line is surfaced in
-  `session.finished`'s summary, `ah session list` and the WebUI.
+  `session.finished`'s summary, `ah session list` and the WebUI. Only the word
+  travels, parsed into a closed vocabulary —
+  `done | partial | blocked | failed` — and printed in Agent Harbor's spelling
+  as what the agent reports ("the agent reports outcome partial"), so no agent prose reaches a
+  substrate-labelled summary. Agent Harbor's annotations travel there too, as
+  short labels ("Agent Harbor notes: 3 uncommitted files in /repo").
 
 ## Tests
 
