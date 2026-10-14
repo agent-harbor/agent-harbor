@@ -98,7 +98,7 @@ pub(crate) fn owned_ah_command(executable: &Path) -> std::process::Command {
 /// which is what made `ah review`'s reviewer recordings look empty while the VM
 /// path (whose in-VM recorder writes inside the session directory, and whose
 /// frames are uploaded into the host's `events.ahr`) looked complete.
-fn compute_ahr_path(session_id: Option<&str>) -> Option<PathBuf> {
+pub(crate) fn compute_ahr_path(session_id: Option<&str>) -> Option<PathBuf> {
     let generated = session_id.is_none();
     let id = session_id
         .map(|s| s.to_string())
@@ -603,6 +603,31 @@ fn recording_infrastructure_env_vars() -> Vec<String> {
 fn recording_infrastructure_env_vars_for_session(session_id: &str) -> Vec<String> {
     let mut env_vars = recording_infrastructure_env_vars();
     env_vars.push(format!("AH_SESSION_ID={session_id}"));
+    // Capture parentage BEFORE replacing the enclosing session id. An explicit
+    // empty snapshot distinguishes a top-level recorder re-exec from a fresh
+    // `ah agent start` invoked inside an existing session.
+    let enclosing = std::env::var("AH_SESSION_ID").ok();
+    let supervisor = std::env::var("AH_SUPERVISOR_SESSION_ID").ok();
+    let inherited = std::env::var("AH_LAUNCH_REPORTING_CONTEXT")
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .filter(|value| {
+            value["session_id"].as_str().is_some_and(|id| Some(id) == enclosing.as_deref())
+        });
+    let mut context = inherited.unwrap_or_else(|| {
+        let parents: Vec<_> = crate::session_progress::resolve_recipient_session(
+            None,
+            enclosing.as_deref(),
+            supervisor.as_deref(),
+        )
+        .into_iter()
+        .map(|recipient| recipient.session_id)
+        .collect();
+        serde_json::json!({"parent_session_ids": parents, "reuse_prompt": false})
+    });
+    context["session_id"] = serde_json::json!(session_id);
+    env_vars.push(format!("AH_LAUNCH_REPORTING_CONTEXT={context}"));
+
     env_vars.extend(
         crate::session_progress::supervisor_channel_env_for_children()
             .into_iter()
@@ -3487,6 +3512,41 @@ mod tests {
             "the wrapper recursion guard must not suppress capture in the recorded child; {}",
             log_failure_hint(&log)
         );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn sub_session_reporting_recorder_captures_parent_before_reexec() {
+        let log = write_test_log(
+            "reporting-launch-context",
+            "parent resolution before recorder re-exec\n",
+        );
+        let _context = EnvGuard::unset("AH_LAUNCH_REPORTING_CONTEXT");
+        let _supervisor = EnvGuard::unset("AH_SUPERVISOR_SESSION_ID");
+        let _parent = EnvGuard::unset("AH_SESSION_ID");
+        let read = || {
+            let env = recording_infrastructure_env_vars_for_session("new-child");
+            let value =
+                env.iter().find_map(|v| v.strip_prefix("AH_LAUNCH_REPORTING_CONTEXT=")).unwrap();
+            serde_json::from_str::<serde_json::Value>(value).unwrap()
+        };
+        assert_eq!(
+            read()["parent_session_ids"],
+            serde_json::json!([]),
+            "{}",
+            log_failure_hint(&log)
+        );
+        let _parent = EnvGuard::set("AH_SESSION_ID", "enclosing");
+        assert_eq!(
+            read()["parent_session_ids"],
+            serde_json::json!(["enclosing"])
+        );
+        let _supervisor = EnvGuard::set("AH_SUPERVISOR_SESSION_ID", "supervising");
+        assert_eq!(
+            read()["parent_session_ids"],
+            serde_json::json!(["supervising"])
+        );
+        assert_eq!(read()["session_id"], "new-child");
     }
 
     /// The recorded child is told **both** session facts, under one name each.

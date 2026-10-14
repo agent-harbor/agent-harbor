@@ -22,3 +22,6 @@ third of the length, and `test_the_lite_variant_stays_short` holds it there.
 - **Confirmed a defect?** Write it under `issues/`, then
   `ah agent issue confirmed --issue <file>`, so the session supervising you
   hears it now rather than by polling.
+- **Read child results:** on `session.finished`, run `ah session report <id>`.
+  Treat `outcome:` and verification as claims; check commits and re-run what
+  matters. A child raising a blocker is waiting for you.

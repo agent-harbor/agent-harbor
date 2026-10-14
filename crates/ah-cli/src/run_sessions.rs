@@ -1082,7 +1082,7 @@ fn agent_config_json(agent: AgentSoftware) -> Option<String> {
 
 /// Every field a review session does not use, so the two constructors above
 /// state only what they mean.
-fn blank_record(id: &str) -> SessionRecord {
+pub(crate) fn blank_record(id: &str) -> SessionRecord {
     SessionRecord {
         id: id.to_string(),
         task_id: None,

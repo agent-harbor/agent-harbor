@@ -112,6 +112,7 @@ pub mod spec;
 pub mod spec_authoritative;
 pub mod ssh;
 pub mod starting_points;
+pub mod sub_session_reporting;
 pub mod supervisor_notify;
 pub mod system;
 pub mod table_utils;

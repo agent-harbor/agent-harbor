@@ -3968,6 +3968,19 @@ impl TaskExecutor {
             &mut env_vars,
         );
         extra_cli_args.extend(envelope.args.iter().cloned());
+        // Reporting is a resolved launch fact, even when this SDK session's
+        // ledger lives on a different host from its launcher. Scope the
+        // snapshot to this id so a nested launch cannot inherit it as its own.
+        env_vars.push((
+            "AH_LAUNCH_REPORTING_CONTEXT".into(),
+            serde_json::json!({
+                "session_id": session_id,
+                "parent_session_ids": internal_session.session.parent_session_ids,
+                "reuse_prompt": internal_session.session.forked_from.is_some()
+                    || internal_session.session.continues_from.is_some(),
+            })
+            .to_string(),
+        ));
 
         // Tell the launcher's task-event forwarder to stream structured
         // `SessionEvent`s directly to our `task_manager_socket_path` instead of

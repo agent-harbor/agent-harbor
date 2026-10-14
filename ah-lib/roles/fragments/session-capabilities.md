@@ -60,3 +60,7 @@ of kilobytes, so none of these is expensive.
   reads the artifact itself, so a confirmation asserted with nothing on disk is
   refused and publishes nothing — the push is admitted against the record, not
   against your word for it.
+- **Read and verify your children's results.** When a launched session's
+  `session.finished` arrives, read `ah session report <id>`. Its `outcome:` line
+  and verification are claims: check its commits and re-run what matters before
+  relying on them. A launched session that raises a blocker is waiting for you.
