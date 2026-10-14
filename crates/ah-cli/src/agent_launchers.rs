@@ -2264,6 +2264,7 @@ impl AgentLaunch {
         }
 
         let mut record_args = ah_tui::record::RecordArgs {
+            before_teardown: Some(crate::session_settle::observe_before_teardown),
             command,
             args,
             env_vars,

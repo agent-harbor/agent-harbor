@@ -37,6 +37,9 @@
 //! Stand-in agents require the launcher's exported reporting paths when they
 //! write an account. They never synthesize a fallback path, so these tests
 //! also detect a missing launch-side contract. No provider is contacted.
+//! The sandbox blocker test uses a local HTTP acknowledgement fixture to isolate
+//! the sandbox/CLI transport boundary from upstream provisioning. Peer routing
+//! and authorization are covered by ah-rest-server's `cross_agent_server_m3` tests.
 //!
 //! @tag ah-cli
 //! @tag integration
@@ -69,6 +72,7 @@ struct Harness {
     log: PathBuf,
     /// Pid files of background jobs a stand-in started, killed on drop.
     background_pids: Vec<PathBuf>,
+    sandbox: bool,
 }
 
 impl Harness {
@@ -95,6 +99,7 @@ impl Harness {
             daemon,
             log,
             background_pids: Vec::new(),
+            sandbox: false,
         }
     }
 
@@ -228,19 +233,16 @@ for line in sys.stdin:
         let mut command = self.ah();
         command
             .arg(agent)
-            .args([
-                "--detach",
-                "--no-monitoring",
-                "--no-sandbox",
-                "--working-copy",
-                "in-place",
-            ])
+            .args(["--detach", "--no-monitoring", "--working-copy", "in-place"])
             .arg("--cwd")
             .arg(&self.repo)
             .arg("--prompt-file")
             .arg(&prompt)
             .args(extra)
             .arg("--json");
+        if !self.sandbox {
+            command.arg("--no-sandbox");
+        }
         if let Some(parent) = parent {
             command.env("AH_SUPERVISOR_SESSION_ID", parent);
         }
@@ -510,41 +512,128 @@ fn uncommitted_changes_left_in_the_working_copy_are_annotated() {
     assert!(concise.contains("3 uncommitted files"), "{concise}");
 }
 
+/// Exercise the actual CLI inside the actual sandbox. The HTTP responder only
+/// acknowledges transport: peer routing/authorization is covered against the real
+/// server by ah-rest-server's cross_agent_server_m3 integration suite. No provider
+/// or external upstream is contacted by this deterministic command-boundary test.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sandboxed_sub_session_can_send_its_blocker_command() {
+    use std::io::{Read as _, Write as _};
+    let mut harness = Harness::new("sandboxed-blocker-command");
+    harness.sandbox = true;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut request = Vec::new();
+                    loop {
+                        let mut bytes = [0; 4096];
+                        let count = stream.read(&mut bytes).unwrap();
+                        if count == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&bytes[..count]);
+                        let text = String::from_utf8_lossy(&request);
+                        if let Some((headers, body)) = text.split_once("\r\n\r\n") {
+                            let length = headers
+                                .lines()
+                                .find_map(|line| {
+                                    line.to_ascii_lowercase()
+                                        .strip_prefix("content-length: ")
+                                        .and_then(|n| n.parse::<usize>().ok())
+                                })
+                                .unwrap();
+                            if body.len() >= length {
+                                break;
+                            }
+                        }
+                    }
+                    let body = r#"{"resolved":["parent-session-1"],"reply":null}"#;
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    return String::from_utf8(request).unwrap();
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(error) => return format!("no blocker request: {error}"),
+            }
+        }
+    });
+    let own_namespace = std::fs::read_link("/proc/self/ns/pid").unwrap();
+    harness.fake_agent("claude", &format!(
+        "set -e\n[ \"$(readlink /proc/self/ns/pid)\" != '{}' ]\nAH_REMOTE_SERVER=http://{address} '{}' agent command message \"$AH_SUPERVISOR_SESSION_ID\" --message 'need identity'\nwrite_report 'outcome: blocked — need identity'",
+        own_namespace.display(), env!("CARGO_BIN_EXE_ah")
+    ));
+    let id = harness.launch(
+        "claude",
+        &["--non-interactive", "--allow-network", "true"],
+        Some("parent-session-1"),
+    );
+    let stored = harness.settled(&id);
+    let request = server.join().unwrap();
+    harness.note(&request);
+    assert!(
+        request.starts_with(&format!("POST /api/v1/sessions/{id}/messages ")),
+        "{request}"
+    );
+    assert!(
+        request.contains("need identity") && request.contains("parent-session-1"),
+        "{request}"
+    );
+    assert_eq!(stored["reportedOutcome"], "blocked", "{stored}");
+}
+
 /// A session that ends while a background job it started is still running is
 /// annotated with the job — observed from the process tree, not from the
 /// agent's words.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_background_job_still_running_at_settle_is_annotated() {
-    let mut harness = Harness::new("background-job-annotation");
-    let pid_file = harness.tmp.path().join("background.pid");
-    harness.background_pids.push(pid_file.clone());
-    harness.fake_agent(
-        "claude",
-        &format!(
-            "(trap '' HUP; exec sleep 300) </dev/null >/dev/null 2>&1 &\n\
+    for detached in [false, true] {
+        let mut harness = Harness::new("background-job-annotation");
+        let pid_file = harness.tmp.path().join("background.pid");
+        harness.background_pids.push(pid_file.clone());
+        let job = if detached {
+            "setsid sh -c 'trap \"\" HUP TERM; exec sleep 300'"
+        } else {
+            "sh -c 'trap \"\" HUP TERM; exec sleep 300'"
+        };
+        harness.fake_agent(
+            "claude",
+            &format!(
+                "{job} </dev/null >/dev/null 2>&1 &\n\
              echo $! > '{}'\n\
              write_report 'outcome: done — tests are running'\necho started\nexit 0",
-            pid_file.display()
-        ),
-    );
-    let id = harness.launch("claude", &["--non-interactive"], Some("parent-session-1"));
-    let stored = harness.settled(&id);
-    let pid = std::fs::read_to_string(&pid_file).expect("the stand-in recorded its job");
-    let background = stored["annotations"]
-        .as_array()
-        .and_then(|annotations| {
-            annotations
-                .iter()
-                .find(|annotation| annotation["kind"] == "background-job")
-                .cloned()
-        })
-        .unwrap_or_else(|| panic!("no background-job annotation: {stored}"));
-    let text = background["text"].as_str().expect("text");
-    assert!(
-        text.contains(&format!("sleep (pid {})", pid.trim())),
-        "the job is named by pid: {text}"
-    );
+                pid_file.display()
+            ),
+        );
+        let id = harness.launch("claude", &["--non-interactive"], Some("parent-session-1"));
+        let stored = harness.settled(&id);
+        let pid = std::fs::read_to_string(&pid_file).expect("the stand-in recorded its job");
+        let background = stored["annotations"]
+            .as_array()
+            .and_then(|annotations| {
+                annotations
+                    .iter()
+                    .find(|annotation| annotation["kind"] == "background-job")
+                    .cloned()
+            })
+            .unwrap_or_else(|| panic!("no background-job annotation: {stored}"));
+        let text = background["text"].as_str().expect("text");
+        assert!(
+            text.contains(&format!("sleep (pid {})", pid.trim())),
+            "the job is named by pid: {text}"
+        );
+    }
 }
 
 /// A session that dies at a provider usage limit says so in its
@@ -566,7 +655,7 @@ fn a_usage_limit_failure_names_its_cause_in_session_finished() {
         Some(expected.as_str()),
         "{stored}"
     );
-    let events = harness.run(&["agent", "monitor", "--session", &id]);
+    let events = harness.run(&["agent", "monitor", "--session", "parent-session-1"]);
     let finished = events
         .lines()
         .find(|line| line.contains("session.finished"))
@@ -588,7 +677,7 @@ fn the_reported_outcome_is_surfaced_in_session_finished_and_session_list() {
     );
     let id = harness.launch("claude", &["--non-interactive"], Some("parent-session-1"));
     harness.settled(&id);
-    let events = harness.run(&["agent", "monitor", "--session", &id]);
+    let events = harness.run(&["agent", "monitor", "--session", "parent-session-1"]);
     let finished = events
         .lines()
         .find(|line| line.contains("session.finished"))
@@ -838,6 +927,176 @@ mod settlement {
         }
     }
 
+    /// Existing report nodes and storage failures must not block the agent or
+    /// grant access to an attacker-selected target on a retried session id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(ah_sub_session_settlement)]
+    async fn reporting_setup_refuses_links_and_remains_best_effort() {
+        let session =
+            Session::launched("reporting-setup-refusal", "claude", Some("waiting-parent")).await;
+        let _environment = Environment::set(&[
+            (
+                "AH_SUPERVISOR_SESSION_ID",
+                Some(std::ffi::OsStr::new("waiting-parent")),
+            ),
+            ("AH_LAUNCH_REPORTING_CONTEXT", None),
+        ]);
+        let path = ah_core::session_report_file::session_report_file(&session.id).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let target = session.home.join("must-not-create");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let mut config = ah_agents::AgentLaunchConfig::new("unused")
+            .working_dir(&session.repo)
+            .prompt("task");
+        ah_cli::sub_session_reporting::configure(
+            Some(&session.id),
+            ah_domain_types::AgentSoftware::Claude,
+            false,
+            true,
+            &ah_lib_loader::AhLib::default(),
+            &mut config,
+        )
+        .await
+        .expect("reporting is best effort");
+        assert!(!target.exists(), "launcher followed a report symlink");
+        assert!(ah_cli::sub_session_reporting::artifacts_dir(&config).is_none());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        ah_cli::sub_session_reporting::configure(
+            Some(&session.id),
+            ah_domain_types::AgentSoftware::Claude,
+            false,
+            true,
+            &ah_lib_loader::AhLib::default(),
+            &mut config,
+        )
+        .await
+        .expect("a non-regular report must not abort launch");
+        assert!(ah_cli::sub_session_reporting::artifacts_dir(&config).is_none());
+        std::fs::remove_dir(&path).unwrap();
+        use std::os::unix::ffi::OsStrExt as _;
+        let fifo = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the path is a valid NUL-terminated test-local name.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        ah_cli::sub_session_reporting::configure(
+            Some(&session.id),
+            ah_domain_types::AgentSoftware::Claude,
+            false,
+            true,
+            &ah_lib_loader::AhLib::default(),
+            &mut config,
+        )
+        .await
+        .expect("FIFO must not abort or block launch");
+        assert!(ah_cli::sub_session_reporting::artifacts_dir(&config).is_none());
+        std::fs::remove_file(&path).unwrap();
+        {
+            let invalid_db = session.home.join("missing/db/daemon.sqlite");
+            std::fs::write(session.home.join("missing"), "not a directory").unwrap();
+            let _broken_db =
+                Environment::set(&[("AH_DAEMON_DB_PATH", Some(invalid_db.as_os_str()))]);
+            ah_cli::sub_session_reporting::configure(
+                Some(&session.id),
+                ah_domain_types::AgentSoftware::Claude,
+                false,
+                true,
+                &ah_lib_loader::AhLib::default(),
+                &mut config,
+            )
+            .await
+            .expect("database errors must not abort launch");
+            assert!(ah_cli::sub_session_reporting::artifacts_dir(&config).is_none());
+        }
+        session.settle("claude", None, Ok(())).await;
+        assert!(
+            session.stored()["annotations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|note| note["kind"] == "report-file-refused"
+                    || note["kind"] == "missing-report-file")
+        );
+        session.note("symlink target not created; invalid report node does not fail launch");
+    }
+
+    #[test]
+    #[serial_test::serial(ah_sub_session_settlement)]
+    fn recorder_and_reporter_use_one_recordings_root() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-report/r4");
+        std::fs::create_dir_all(&root).unwrap();
+        let home = tempfile::tempdir_in(&root).unwrap();
+        let _environment = Environment::set(&[
+            ("AH_HOME", Some(home.path().as_os_str())),
+            ("AH_RECORDINGS_DIR", Some(std::ffi::OsStr::new(""))),
+        ]);
+        let expected = home.path().join("recordings");
+        let recorder = ah_server::recorder::default_recordings_dir();
+        let reporter = ah_core::session_report_file::session_recordings_root();
+        let log = root.join(format!("recordings-root-{}.log", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &log,
+            format!("recorder={recorder:?}; reporter={reporter:?}\n"),
+        )
+        .unwrap();
+        assert_eq!(recorder, expected, "{}", log.display());
+        assert_eq!(reporter, expected, "{}", log.display());
+    }
+
+    /// Real recorder lifecycle: its production pre-teardown observer must see
+    /// an ordinary job, then finalization kills it before settle. The full-launch
+    /// test above covers setsid too: the raw PTY recorder only retires its process
+    /// group, whereas the launcher owns the complete session process tree.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(ah_sub_session_settlement)]
+    async fn recorder_observation_survives_teardown_and_outer_settlement() {
+        use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorderConfig};
+        {
+            let session = Session::launched("recorder-background-job", "claude", None).await;
+            session.write_report("outcome: done — tests continue in the background\n");
+            session.write_log("");
+            let pid_file = session.dir.path().join("job.pid");
+            let body = "sh -c 'trap \"\" HUP TERM; exec sleep 300'";
+            let config = PassthroughRecorderConfig {
+                command: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    format!(
+                        "{body} </dev/null >/dev/null 2>&1 & echo $! > \"$PID_FILE\"; sleep 0.2; exit 0"
+                    ),
+                ],
+                env_vars: vec![
+                    ("AH_SESSION_ID".into(), session.id.clone()),
+                    ("PID_FILE".into(), pid_file.to_string_lossy().into_owned()),
+                ],
+                session_socket_grace_period_ms: 0,
+                before_teardown: Some((
+                    session.id.clone(),
+                    ah_cli::session_settle::observe_before_teardown,
+                )),
+                ..Default::default()
+            };
+            let mut recorder = PassthroughRecorder::start(config).await.unwrap();
+            recorder.run().await.unwrap();
+            let pid: u32 = std::fs::read_to_string(pid_file).unwrap().trim().parse().unwrap();
+            assert!(
+                ah_cli::session_settle::surviving_session_processes(&session.id)
+                    .unwrap()
+                    .is_empty(),
+                "recorder must terminate the fixture before settlement"
+            );
+            session.settle("claude", None, Ok(())).await;
+            session.settle("claude", None, Ok(())).await;
+            let stored = session.stored();
+            let notes = stored["annotations"].as_array().unwrap();
+            assert!(
+                notes.iter().any(|note| note["kind"] == "background-job"
+                    && note["text"].as_str().unwrap().contains(&format!("sleep (pid {pid})"))),
+                "{stored}"
+            );
+        }
+    }
+
     const REPORT: &str = "outcome: partial — REPORT-FILE-ACCOUNT\nopen items: the second half\n";
 
     /// What each launch mode leaves in its detached log, with the format the
@@ -970,6 +1229,10 @@ mod settlement {
         .await
         .expect("configure the sub-session");
         let env: std::collections::BTreeMap<_, _> = config.env_vars.into_iter().collect();
+        assert_eq!(
+            env.get("AH_SUPERVISOR_SESSION_ID").map(String::as_str),
+            Some("waiting-parent")
+        );
         let report = PathBuf::from(&env[ah_core::session_report_file::SESSION_REPORT_FILE_ENV]);
         let artifacts =
             PathBuf::from(&env[ah_core::session_report_file::SESSION_ARTIFACTS_DIR_ENV]);
@@ -1077,8 +1340,8 @@ mod settlement {
             annotation["text"].as_str().expect("text"),
             format!(
                 "outcome says done; the working copy has 3 uncommitted files (1 of them already \
-                 uncommitted when the session started) in the repository {}: README.md, \
-                 added-by-agent.txt, parents-edit.txt",
+                 uncommitted when the session started) in the repository {}: agent-supplied path names: \
+                 \"README.md\", \"added-by-agent.txt\", \"parents-edit.txt\"",
                 repository.trim()
             )
         );
@@ -1165,7 +1428,12 @@ mod settlement {
         );
         let finished = session.finished_event();
         let summary = finished["summary"].as_str().expect("summary");
-        assert!(summary.ends_with(&expected), "{summary}");
+        assert!(
+            summary.contains(&format!(
+                "observed failure text (agent-supplied, unverified): {expected:?}"
+            )),
+            "{summary}"
+        );
         assert!(
             summary.contains("try again at Oct 18th, 2026 6:58 AM"),
             "{summary}"

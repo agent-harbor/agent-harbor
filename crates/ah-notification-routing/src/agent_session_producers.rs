@@ -495,6 +495,11 @@ impl ReportedOutcome {
                 let rest = line[7..].trim_start_matches(['*', '_', '`']);
                 let value = rest.strip_prefix(':')?.trim_start_matches(decorated);
                 let word: String = value.chars().take_while(char::is_ascii_alphabetic).collect();
+                // Reject the copied choice list, while allowing a pipe in the
+                // explanatory sentence after a real outcome.
+                if value[word.len()..].trim_start_matches(decorated).starts_with('|') {
+                    return None;
+                }
                 Self::from_word(&word)
             })
     }
@@ -671,7 +676,9 @@ pub fn finished_summary(run: &FinishedRun) -> String {
     // the error its signalled tree ended with is not a cause.
     if run.outcome == TerminalOutcome::Failed {
         if let Some(cause) = &run.cause {
-            summary.push_str(&format!(": {cause}"));
+            summary.push_str(&format!(
+                "; observed failure text (agent-supplied, unverified): {cause:?}"
+            ));
         }
     }
     // Triage without opening the report: the agent's own `outcome:` word, in
@@ -2030,7 +2037,9 @@ mod tests {
         .with_cause(Some(cause));
         assert_eq!(
             finished_summary(&run),
-            format!("codex ses_codex failed after 1h32m: {cause}")
+            format!(
+                "codex ses_codex failed after 1h32m; observed failure text (agent-supplied, unverified): {cause:?}"
+            )
         );
 
         let mut cancelled = run.clone();
@@ -2045,7 +2054,7 @@ mod tests {
         let summary = finished_summary(&run.clone().with_cause(Some(&long)));
         assert!(!summary.chars().any(char::is_control), "{summary:?}");
         assert!(summary.contains("first second [2J x"), "{summary}");
-        assert!(summary.ends_with('…') && summary.len() < 450, "{summary}");
+        assert!(summary.ends_with("…\"") && summary.len() < 500, "{summary}");
     }
 
     /// Triage without opening the report: the agent's `outcome:` word and
@@ -2086,6 +2095,11 @@ mod tests {
                 Some(ReportedOutcome::Partial),
             ),
             ("outcome:done", Some(ReportedOutcome::Done)),
+            ("outcome: done | partial | blocked | failed", None),
+            (
+                "outcome: done — verified a | b",
+                Some(ReportedOutcome::Done),
+            ),
             ("outcome: finished", None),
             ("outcomes: done", None),
             ("I think the outcome: done", None),

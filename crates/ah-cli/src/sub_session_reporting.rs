@@ -23,6 +23,32 @@ pub async fn configure(
     lib: &ah_lib_loader::AhLib,
     config: &mut AgentLaunchConfig,
 ) -> anyhow::Result<()> {
+    let mut candidate = config.clone();
+    if let Err(error) = configure_inner(
+        session_id,
+        software,
+        acp,
+        runner_owned_session,
+        lib,
+        &mut candidate,
+    )
+    .await
+    {
+        tracing::warn!(%error, "sub-session reporting unavailable; continuing launch without a report file");
+    } else {
+        *config = candidate;
+    }
+    Ok(())
+}
+
+async fn configure_inner(
+    session_id: Option<&str>,
+    software: AgentSoftware,
+    acp: bool,
+    runner_owned_session: bool,
+    lib: &ah_lib_loader::AhLib,
+    config: &mut AgentLaunchConfig,
+) -> anyhow::Result<()> {
     let context: Option<serde_json::Value> = std::env::var("AH_LAUNCH_REPORTING_CONTEXT")
         .ok()
         .map(|raw| serde_json::from_str(&raw))
@@ -116,24 +142,55 @@ pub async fn configure(
         .unwrap_or_else(|| crate::run_sessions::blank_record(&id));
     SpawnParentage::from_ids(&parents).record_on(&mut row);
     row.workspace_path = Some(config.working_dir.to_string_lossy().into_owned());
-    let report = ah_core::session_report_file::session_report_file(&id)
-        .ok_or_else(|| anyhow::anyhow!("invalid reporting session id: {id}"))?;
-    let artifacts = report.parent().expect("report has an artifacts directory");
-    std::fs::create_dir_all(artifacts)?;
-    let artifacts = artifacts.canonicalize()?;
-    // Never truncate an account already written by the agent on a retry.
-    std::fs::OpenOptions::new().create(true).append(true).open(&report)?;
-    let report = report.canonicalize()?;
     if store.get(&id).await?.is_some() {
         store.update(&row).await?;
     } else {
         store.insert(&row).await?;
+    }
+    let report = ah_core::session_report_file::session_report_file(&id)
+        .ok_or_else(|| anyhow::anyhow!("invalid reporting session id: {id}"))?;
+    let artifacts = report.parent().expect("report has an artifacts directory");
+    std::fs::create_dir_all(artifacts)?;
+    anyhow::ensure!(
+        !std::fs::symlink_metadata(artifacts)?.file_type().is_symlink(),
+        "artifacts directory is a symlink"
+    );
+    let artifacts = artifacts.canonicalize()?;
+    let report = artifacts.join(ah_core::session_report_file::SESSION_REPORT_FILE_NAME);
+    // Never truncate an account already written by the agent on a retry.
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(&report)?;
+    anyhow::ensure!(file.metadata()?.is_file(), "report is not a regular file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        anyhow::ensure!(
+            file.metadata()?.nlink() == 1,
+            "report has multiple hard links"
+        );
     }
     // The base builder may already carry the enclosing session id. Replace it
     // rather than relying on adapters to agree about first/last-value wins.
     config
         .env_vars
         .retain(|(key, _)| !["AH_SESSION_ID", ARTIFACTS_ENV, REPORT_ENV].contains(&key.as_str()));
+    // These are routing coordinates, not access to the parent's ledger.
+    // Export deliberately through command env so the sandbox's inherited-env
+    // allowlist does not erase the parent named by the blocker command.
+    config.env_vars.retain(|(key, _)| key != "AH_SUPERVISOR_SESSION_ID");
+    config.env_vars.push(("AH_SUPERVISOR_SESSION_ID".into(), parents[0].clone()));
+    if let Ok(server) = std::env::var("AH_REMOTE_SERVER") {
+        if !server.trim().is_empty() {
+            config.env_vars.retain(|(key, _)| key != "AH_REMOTE_SERVER");
+            config.env_vars.push(("AH_REMOTE_SERVER".into(), server));
+        }
+    }
     config.env_vars.extend([
         ("AH_SESSION_ID".into(), id),
         (

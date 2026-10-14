@@ -13,11 +13,13 @@
 3. **Durable artifacts only.** Put anything the parent should read in
    `$AH_SESSION_ARTIFACTS_DIR`, never `/tmp`: the sandbox's private `/tmp` is
    discarded at session end.
-4. **Blocked? Say so now.** If the parent must provide credentials, identity,
-   a decision, or an unavailable dependency, raise a question while running,
-   or use `ah agent issue` for a confirmed defect. Wait for the parent rather
-   than ending. Work left uncommitted is `partial`, not `done`.
+4. **Blocked? Say so now.** With an upstream server, ask the parent using
+   `ah agent command message "$AH_SUPERVISOR_SESSION_ID" --message "<blocker and needed help>"`.
+   Peer replies arrive asynchronously; `--await` does not park for a parent.
+   Wait for its reply if interactive. In `--print` mode, send, write an
+   `outcome: blocked` report naming the needed help, and end the turn so the
+   parent can resume you. If messaging is unavailable, use that report fallback.
+   For a confirmed defect use `ah agent issue confirmed --issue <file>`.
+   Work left uncommitted is `partial`, unless the task said not to commit.
 5. **Stay in the foreground.** A background job dies when your turn ends;
    wait for long commands.
-6. **Progress:** during long work keep the session's executive summary current.
-   Normal progress is pulled state; do not emit events for it.

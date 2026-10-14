@@ -14,10 +14,10 @@ third of the length, and `test_the_lite_variant_stays_short` holds it there.
   change: `ah agent command fork --message "<the fix>"`. It inherits your
   context and is cheap (copy-on-write). `ah session branch` is the operator
   spelling; it cannot reach your session from here.
-- **Ask a peer, including one on another machine.** `ah agent command message
-<recipient> --message "<text>" [--await]` — a session id, `os=windows` or
-  `role:<name>`; needs an upstream server. `ah agent command switch-os` moves
-  your own work instead of delegating it.
+- **Ask a peer, local or remote.**
+  `ah agent command message <recipient> --message "<text>" [--await]` — a session
+  id, `os=windows` or `role:<name>`; needs an upstream server. Use
+  `ah agent command switch-os` to move your own work instead of delegating it.
 - **Confirmed a defect?** Write it under `issues/`, then
   `ah agent issue confirmed --issue <file>`, so the session supervising you
   hears it now rather than by polling.

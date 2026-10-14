@@ -75,6 +75,10 @@ pub enum ReportFile {
 /// left.
 #[must_use]
 pub fn read_report_file(path: &Path) -> ReportFile {
+    read_report_file_before_open(path, || {})
+}
+
+fn read_report_file_before_open(path: &Path, before_open: impl FnOnce()) -> ReportFile {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return ReportFile::Absent,
@@ -111,8 +115,9 @@ pub fn read_report_file(path: &Path) -> ReportFile {
         use std::os::unix::fs::OpenOptionsExt as _;
         // Between the `symlink_metadata` above and this open, the name could
         // be swapped for a link; `O_NOFOLLOW` refuses one at open time.
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    before_open();
     let file = match options.open(path) {
         Ok(file) => file,
         Err(error) => {
@@ -225,6 +230,8 @@ fn hardened_git(dir: &Path) -> Command {
     let mut command = Command::new("git");
     for inherited in [
         "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_ATTR_SOURCE",
         "GIT_WORK_TREE",
         "GIT_INDEX_FILE",
         "GIT_OBJECT_DIRECTORY",
@@ -244,9 +251,12 @@ fn hardened_git(dir: &Path) -> Command {
         )
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_ATTR_NOSYSTEM", "1")
         .args([
             "-c",
             "core.fsmonitor=false",
+            "-c",
+            "core.attributesFile=/dev/null",
             "-c",
             "core.hooksPath=/dev/null",
             "-c",
@@ -258,6 +268,65 @@ fn hardened_git(dir: &Path) -> Command {
     command
 }
 
+/// Inspect a private copy of the index with no repository-local configuration
+/// or info/attributes. GIT_ATTR_SOURCE alone does not disable info/attributes;
+/// a process still running could install both a driver and that file after the
+/// preflight check. Only object storage and the working tree are shared here.
+fn isolated_status_command(path: &Path) -> Result<(Command, tempfile::TempDir), String> {
+    let resolve = |args: &[&str]| -> Result<String, String> {
+        let output = hardened_git(path).args(args).output().map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err("git could not resolve the working copy metadata".into());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string())
+    };
+    let index = resolve(&["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+    let objects = resolve(&[
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "objects",
+    ])?;
+    let format = resolve(&["rev-parse", "--show-object-format"])?;
+    let root = crate::session_report::reports_dir().map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    let dir = tempfile::Builder::new()
+        .prefix("git-inspection-")
+        .tempdir_in(root)
+        .map_err(|error| error.to_string())?;
+    let prepare = || -> std::io::Result<()> {
+        std::fs::create_dir(dir.path().join("refs"))?;
+        std::fs::create_dir(dir.path().join("objects"))?;
+        let config = match format.as_str() {
+            "sha1" => "[core]\nrepositoryformatversion = 0\nbare = false\n",
+            "sha256" => {
+                "[core]\nrepositoryformatversion = 1\nbare = false\n[extensions]\nobjectFormat = sha256\n"
+            }
+            _ => return Err(std::io::Error::other("unsupported git object format")),
+        };
+        std::fs::write(dir.path().join("config"), config)?;
+        let head = resolve(&["rev-parse", "--verify", "HEAD"])
+            .unwrap_or_else(|_| "ref: refs/heads/inspection".into());
+        std::fs::write(dir.path().join("HEAD"), format!("{head}\n"))?;
+        match std::fs::copy(index, dir.path().join("index")) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    };
+    prepare().map_err(|error| format!("could not prepare safe git inspection: {error}"))?;
+    let mut command = hardened_git(path);
+    command
+        .arg("--git-dir")
+        .arg(dir.path())
+        .env("GIT_WORK_TREE", path)
+        .env("GIT_OBJECT_DIRECTORY", objects);
+    Ok((command, dir))
+}
+
 /// What `git status` says is uncommitted in the working copy at `path`, or why
 /// it was not checked (substrate-authored).
 ///
@@ -266,6 +335,13 @@ fn hardened_git(dir: &Path) -> Command {
 /// are not, because reading them would run git inside each submodule with that
 /// submodule's own configuration.
 pub fn check_working_copy(path: &Path) -> Result<WorkingCopyState, String> {
+    check_working_copy_before_status(path, || {})
+}
+
+fn check_working_copy_before_status(
+    path: &Path,
+    before_status: impl FnOnce(),
+) -> Result<WorkingCopyState, String> {
     if !path.is_dir() {
         return Err(format!(
             "the working copy {} no longer exists",
@@ -295,13 +371,18 @@ pub fn check_working_copy(path: &Path) -> Result<WorkingCopyState, String> {
             repository.display()
         ));
     }
-    let status = run(&[
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-        "--ignore-submodules=dirty",
-    ])?;
+    before_status();
+    let (mut status_command, _inspection) = isolated_status_command(&repository)?;
+    let status = status_command
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=dirty",
+        ])
+        .output()
+        .map_err(|error| format!("git status could not run: {error}"))?;
     if !status.status.success() {
         return Err(format!(
             "git status failed in {}: {}",
@@ -434,6 +515,33 @@ fn linux_parent_pid(proc_root: &Path, pid: u32) -> Option<u32> {
     stat.rsplit_once(") ")?.1.split_whitespace().nth(1)?.parse().ok()
 }
 
+/// Preserve AH's own observation before the recorder destroys the evidence.
+/// This writes the existing AH report, outside the agent-writable artifacts
+/// grant; final settlement merges this annotation, never agent-written files.
+pub fn observe_before_teardown(session_id: &str) {
+    let Some(survivors) = surviving_session_processes(session_id) else {
+        return;
+    };
+    if survivors.is_empty() {
+        return;
+    }
+    let result = (|| -> anyhow::Result<()> {
+        let dir = crate::session_report::reports_dir()?;
+        let mut report = crate::session_report::load_report(&dir, session_id)?;
+        let notes = annotate(&SettleObservations {
+            survivors: Some(&survivors),
+            ..Default::default()
+        });
+        report.annotations.retain(|note| note.kind != ANNOTATION_BACKGROUND_JOB);
+        report.annotations.extend(notes);
+        crate::session_report::store_report(&dir, &report)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        tracing::warn!(%error, session_id, "could not preserve pre-teardown process observation");
+    }
+}
+
 /// The provider usage limit a failed session's terminal output names, as a
 /// cause: `usage limit reached: <the provider's notice>`, or `None`.
 ///
@@ -509,11 +617,12 @@ pub fn annotate(observations: &SettleObservations<'_>) -> Vec<ReportAnnotation> 
                     count - new
                 )
             };
-            let shown: Vec<&str> = state.uncommitted.iter().take(10).map(String::as_str).collect();
+            let shown: Vec<String> =
+                state.uncommitted.iter().take(10).map(|path| format!("{path:?}")).collect();
             annotations.push(ReportAnnotation {
                 kind: ANNOTATION_UNCOMMITTED.to_string(),
                 text: format!(
-                    "{claim}the working copy has {}{baseline} in the repository {}: {}{}",
+                    "{claim}the working copy has {}{baseline} in the repository {}: agent-supplied path names: {}{}",
                     files(count),
                     state.repository.display(),
                     shown.join(", "),
@@ -594,6 +703,96 @@ mod tests {
     use super::*;
     use ah_notification_routing::ReportedOutcome;
 
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_swapped_in_before_open_does_not_block_settlement() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-report/r4");
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir_in(&root).unwrap();
+        let path = dir.path().join("report.md");
+        std::fs::write(&path, "report").unwrap();
+        let start = std::time::Instant::now();
+        let mut release = None;
+        let result = read_report_file_before_open(&path, || {
+            std::fs::remove_file(&path).unwrap();
+            let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: name is a valid NUL-terminated path in this test's directory.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            let path = path.clone();
+            release = Some(std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                // Open read/write so this cleanup cannot itself block if the
+                // settler correctly refused the FIFO before we arrived.
+                std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+            }));
+        });
+        let elapsed = start.elapsed();
+        release.unwrap().join().unwrap();
+        let log = root.join(format!("fifo-race-{}.log", uuid::Uuid::new_v4()));
+        std::fs::write(&log, format!("{result:?}; elapsed={elapsed:?}\n")).unwrap();
+        assert!(
+            matches!(result, ReportFile::Refused(_)),
+            "{}",
+            log.display()
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(400),
+            "open blocked: {}; {elapsed:?}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn hardened_status_cannot_run_a_filter_added_after_inspection() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-report/r4");
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir_in(&root).unwrap();
+        let git = |args: &[&str]| {
+            let result = Command::new("git").arg("-C").arg(dir.path()).args(args).output().unwrap();
+            assert!(result.status.success(), "{result:?}");
+        };
+        git(&["init", "--quiet"]);
+        std::fs::write(dir.path().join("tracked"), "before").unwrap();
+        git(&["add", "tracked"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-qm",
+            "init",
+        ]);
+        let result = check_working_copy_before_status(dir.path(), || {
+            // A survivor adds these after the real preflight inspection, before
+            // the real status command. This also pins production's use of the
+            // isolated command, not just the safety of an unused helper.
+            git(&["config", "filter.hostile.clean", "touch filter-ran; cat"]);
+            std::fs::write(
+                dir.path().join(".gitattributes"),
+                "tracked filter=hostile\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join(".git/info/attributes"),
+                "tracked filter=hostile\n",
+            )
+            .unwrap();
+            std::fs::write(dir.path().join("tracked"), "AFTER!").unwrap();
+        });
+        let log = root.join(format!("filter-race-{}.log", uuid::Uuid::new_v4()));
+        std::fs::write(&log, format!("{result:?}\n")).unwrap();
+        assert!(result.is_ok(), "{}", log.display());
+        assert!(
+            !dir.path().join("filter-ran").exists(),
+            "filter executed; {}",
+            log.display()
+        );
+    }
+
     #[test]
     fn porcelain_paths_include_renames_once_and_untracked_files() {
         let output = b" M src/lib.rs\0R  new.rs\0old.rs\0?? notes/a b.md\0A  added.rs\0";
@@ -656,7 +855,7 @@ mod tests {
         assert_eq!(
             annotations[0].text,
             "outcome says done; the working copy has 3 uncommitted files (1 of them already \
-             uncommitted when the session started) in the repository /work/repo: a.rs, b.rs, c.rs"
+             uncommitted when the session started) in the repository /work/repo: agent-supplied path names: \"a.rs\", \"b.rs\", \"c.rs\""
         );
         assert_eq!(annotations[0].label, "3 uncommitted files in /work/repo");
     }

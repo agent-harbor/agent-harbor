@@ -1303,17 +1303,31 @@ fn finish_detached_report(
     let parent_session = earlier.as_ref().and_then(|report| report.parent_session.clone());
     let working_copy_state = working_copy.as_deref().map(crate::session_settle::check_working_copy);
     let survivors = crate::session_settle::surviving_session_processes(&finished.subject_id);
-    let annotations = crate::session_settle::annotate(&crate::session_settle::SettleObservations {
-        reported_outcome: conclusion
-            .and_then(ah_notification_routing::ReportedOutcome::from_report),
-        working_copy: working_copy_state.as_ref(),
-        baseline: &launch_uncommitted,
-        report_expected: spawned_by_recorded || parent_session.is_some(),
-        report_path,
-        report_file: report_file.as_ref(),
-        survivors: survivors.as_deref(),
-        background_terminated: detail.background_terminated,
-    });
+    let mut annotations =
+        crate::session_settle::annotate(&crate::session_settle::SettleObservations {
+            reported_outcome: conclusion
+                .and_then(ah_notification_routing::ReportedOutcome::from_report),
+            working_copy: working_copy_state.as_ref(),
+            baseline: &launch_uncommitted,
+            report_expected: spawned_by_recorded || parent_session.is_some(),
+            report_path,
+            report_file: report_file.as_ref(),
+            survivors: survivors.as_deref(),
+            background_terminated: detail.background_terminated,
+        });
+
+    if !annotations
+        .iter()
+        .any(|note| note.kind == crate::session_settle::ANNOTATION_BACKGROUND_JOB)
+    {
+        annotations.extend(
+            earlier
+                .iter()
+                .flat_map(|report| report.annotations.iter())
+                .filter(|note| note.kind == crate::session_settle::ANNOTATION_BACKGROUND_JOB)
+                .cloned(),
+        );
+    }
 
     crate::session_report::finish_report_with_progress(
         dir,

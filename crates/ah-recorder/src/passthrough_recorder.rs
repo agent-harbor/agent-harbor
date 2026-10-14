@@ -215,9 +215,14 @@ pub fn retry_failed_start_retirement(error: &anyhow::Error) -> Option<Result<()>
     None
 }
 
+/// Observe a session's process exit before its remaining jobs are retired.
+pub type SessionExitObserver = fn(&str);
+
 /// Configuration for the passthrough recorder
 #[derive(Debug, Clone)]
 pub struct PassthroughRecorderConfig {
+    /// Observe an exited session before finalization terminates its remaining jobs.
+    pub before_teardown: Option<(String, SessionExitObserver)>,
     /// Require owned process-tree and capture-task retirement rather than
     /// best-effort recording finalization. Used for ACP terminal ownership;
     /// a release timeout must retain the still-running recorder and retry.
@@ -398,6 +403,7 @@ impl PassthroughRecorderShutdown {
 impl Default for PassthroughRecorderConfig {
     fn default() -> Self {
         Self {
+            before_teardown: None,
             require_confirmed_retirement: false,
             #[cfg(all(test, windows))]
             test_capture_failure_before_retirement: None,
@@ -2448,6 +2454,11 @@ impl PassthroughRecorder {
                     match pty_event {
                         Some(PtyEvent::Exit { code }) => {
                             exit_observed = true;
+                            // Capture before notifying followers or retiring the
+                            // process tree: either can destroy this evidence.
+                            if let Some((id, observe)) = &self.config.before_teardown {
+                                observe(id);
+                            }
                             info!(?code, "Process exited");
                             exit_status = ExitStatus { code };
                             // Notify followers that command has exited so they can terminate

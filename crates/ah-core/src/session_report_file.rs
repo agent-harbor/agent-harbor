@@ -50,10 +50,17 @@ pub fn session_recordings_root() -> PathBuf {
     non_empty("AH_RECORDINGS_DIR")
         .or_else(|| non_empty("AH_HOME").map(|home| home.join("recordings")))
         .unwrap_or_else(|| {
-            dirs::data_dir()
+            let base = dirs::data_dir()
+                .or_else(|| {
+                    crate::resolve_effective_user_home().map(|home| home.join(".local/share"))
+                })
                 .unwrap_or_else(|| PathBuf::from("."))
-                .join("agent-harbor")
-                .join("recordings")
+                .join("agent-harbor");
+            let base = match ah_domain_types::workspace::get_worktree_suffix() {
+                Some(suffix) => base.join(suffix),
+                None => base,
+            };
+            base.join("recordings")
         })
 }
 

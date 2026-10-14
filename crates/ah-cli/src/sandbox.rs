@@ -5627,6 +5627,7 @@ fn external_pty_relay_recorder_config(
     output_buffer: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
 ) -> ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
     ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
+        before_teardown: None,
         command: String::new(), // Not used for external PTY mode
         args: Vec::new(),
         env_vars: Vec::new(),

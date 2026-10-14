@@ -84,14 +84,15 @@ fixtures), otherwise prepended to the first user turn. In substance:
 4. **Blocked? Say so now.** If you cannot proceed without something the parent
    can provide (credentials, identity, a decision, a dependency you cannot
    fetch), raise it while you are running — a question, or `ah agent issue`
-   for a confirmed defect — and wait rather than ending. Work left uncommitted
-   is `partial`, not `done`.
+   for a confirmed defect — and wait rather than ending. With an upstream
+   server, use `ah agent command message "$AH_SUPERVISOR_SESSION_ID" --message "<blocker>"`.
+   Peer replies are asynchronous; `--await` does not park for a parent agent.
+   In `--print` mode, send, write a blocked report naming
+   the needed help, and end so the parent can resume the session. Use that
+   report fallback if messaging is unavailable. Work left uncommitted is
+   `partial`, unless the task said not to commit.
 5. **Stay in the foreground.** A background job dies when your turn ends; wait
    for long commands.
-6. **Progress.** During long work keep the session's executive summary current
-   ([Agent-Notification-Channel § Two ways a session tells its parent
-   something](Agent-Notification-Channel.md#two-ways-a-session-tells-its-parent-something-and-which-to-use));
-   do not emit events for normal progress.
 
 ## What the parent is told
 
@@ -120,17 +121,21 @@ a launched session that raises a blocker is waiting for you.
   `$AH_SESSION_ARTIFACTS_DIR` is `<recordings_root>/<session_id>/artifacts` and
   `$AH_SESSION_REPORT_FILE` is `report.md` inside it, where `<recordings_root>`
   is `AH_RECORDINGS_DIR`, else `AH_HOME/recordings`, else the platform data
-  directory's `agent-harbor/recordings` — the session directory the recorder
+  directory's `agent-harbor/recordings` (with the shared dev-mode worktree
+  suffix when applicable) — the session directory the recorder
   already owns for `recording.ahr`, keyed by the id `session.finished` names,
   and outside the working copy, so the report is never itself an uncommitted
-  change. Before sandbox entry, the launcher creates the directory and an
+  change. Reporting setup is best-effort: database or artifact errors warn and
+  leave the launch running; settlement annotates a missing report. The launcher
+  opens report files nonblocking without following final symlinks and refuses
+  non-regular files or files with multiple links. Before sandbox entry, the launcher creates the directory and an
   empty report without truncating an existing account, exports absolute paths,
   and makes only the artifacts directory writable inside the sandbox. Recorder
   re-exec preserves `AH_RECORDINGS_DIR` and `AH_HOME`; the detached settler
   inherits that same environment. No sidecar or runtime-config path copy is
   needed. These assets survive launch teardown. Forks and continuations reuse
   their prompt and neither create reporting assets nor receive the fragment. The
-  settlement reads only a regular file with one link, opened without following
+  settlement reads only a regular file with one link, opened nonblocking and without following
   a final symlink, in an artifacts directory that is not a symlink, and keeps
   its **first** 200 lines / 16 KiB (the `outcome:` line leads; the final-message
   fallback keeps its last ones instead). An empty file is absent.
@@ -144,19 +149,25 @@ a launched session that raises a blocker is waiting for you.
   observed, and how:
   - _uncommitted changes_: `git status` of the working copy the session row
     records, counting every listed path (staged, unstaged, untracked) and
-    naming the repository's top level; the paths already uncommitted at launch
+    naming the repository's top level; agent-supplied path names are quoted and
+    labelled separately from AH's own observation; the paths already uncommitted at launch
     are recorded then and reported separately. Git runs with system/global
     configuration, the file-system-monitor hook and other hooks off, and a repository that configures
     a filter driver is reported as _not checked_ rather than run unsandboxed;
-    submodules are compared by commit only.
+    status uses an isolated git directory with a copied index and no filter
+    configuration or info attributes, so a survivor cannot add a filter after
+    the check; submodules are compared by commit only.
   - _a missing report file_: annotated for a sub-session — the row records a
     parent, or the launcher's environment named one — and never for a
     top-level launch, which was not asked to write one.
   - _a background job still running_: on Linux, any live process whose
-    environment carries the session's `AH_SESSION_ID` when it settles, other
+    environment carries the session's `AH_SESSION_ID` after its main process
+    exits and before recorder teardown terminates remaining processes, other
     than the settling process, its ancestors and Agent Harbor's own binaries;
     elsewhere, and for a job that cleared that variable, only Claude Code's own
-    "Background tasks still running … terminating" diagnostic is seen.
+    "Background tasks still running … terminating" diagnostic is seen. AH saves
+    the pre-teardown observation in its report and preserves it across inner
+    and outer settlement.
 - **The cause of a failure is named.** `session.finished` for a failed session
   carries the causal failure reason (for example a provider usage limit and its
   reset time) in its summary, not only the duration. A usage limit is
@@ -164,11 +175,14 @@ a launched session that raises a blocker is waiting for you.
   notice prefixes (the list `ah_agents::acp_session::usage_limit_text` keeps),
   at the start of a line, and named as `usage limit reached: <notice>`;
   otherwise the cause is the first error the run recorded. It is one line of
-  at most 300 characters with control characters removed.
+  at most 300 characters with control characters removed, quoted and labelled
+  as observed, agent-supplied and unverified text; a log line is not proof of
+  its claimed cause.
 - **Triage without opening every report.** The `outcome:` line is surfaced in
   `session.finished`'s summary, `ah session list` and the WebUI. Only the word
   travels, parsed into a closed vocabulary —
-  `done | partial | blocked | failed` — and printed in Agent Harbor's spelling
+  `done | partial | blocked | failed` — with a copied template line treated as
+  no outcome — and printed in Agent Harbor's spelling
   as what the agent reports ("the agent reports outcome partial"), so no agent prose reaches a
   substrate-labelled summary. Agent Harbor's annotations travel there too, as
   short labels ("Agent Harbor notes: 3 uncommitted files in /repo").

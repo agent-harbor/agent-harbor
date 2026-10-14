@@ -411,7 +411,7 @@ impl SwitchOsArgs {
     /// the M0 synchronous AHR flush via the production [`UploaderFlusher`].
     pub async fn run(&self) -> Result<()> {
         let ctx = SessionContext::from_env()?;
-        let recordings_dir = resolve_recordings_dir(&ctx.session_id);
+        let recordings_dir = ah_core::session_report_file::session_recordings_root();
         let remote_server = ctx.remote_server.clone().with_context(|| {
             format!(
                 "session {} has no upstream server ({ENV_REMOTE_SERVER} unset); \
@@ -713,26 +713,6 @@ impl MessageArgs {
 
         dispatcher.dispatch(ctx, &request).await
     }
-}
-
-/// Resolve the recordings directory for the session, honoring the same
-/// isolation knobs as the recording store: `AH_RECORDINGS_DIR`, then
-/// `AH_HOME/recordings`, then the platform default.
-fn resolve_recordings_dir(_session_id: &str) -> std::path::PathBuf {
-    std::env::var_os("AH_RECORDINGS_DIR")
-        .filter(|value| !value.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("AH_HOME")
-                .filter(|value| !value.is_empty())
-                .map(|value| std::path::PathBuf::from(value).join("recordings"))
-        })
-        .unwrap_or_else(|| {
-            dirs::data_dir()
-                .unwrap_or_else(|| std::path::PathBuf::from("."))
-                .join("agent-harbor")
-                .join("recordings")
-        })
 }
 
 /// Which route served a fork, for the command's own output.

@@ -1354,32 +1354,7 @@ fn is_eof(err: &std::io::Error) -> bool {
 /// Default recordings root: honors `AH_RECORDINGS_DIR`, otherwise
 /// `${data_dir}/agent-harbor/recordings/`.
 pub fn default_recordings_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("AH_RECORDINGS_DIR") {
-        return PathBuf::from(p);
-    }
-    // An EMPTY `AH_HOME` is not a home: `PathBuf::from("").join("recordings")`
-    // is the relative path `recordings`, which silently roots every recording at
-    // the process cwd. Treat it as unset, matching `ah_core::user_home`.
-    if let Some(ah_home) =
-        std::env::var_os("AH_HOME").filter(|value| !value.is_empty()).map(PathBuf::from)
-    {
-        return ah_home.join("recordings");
-    }
-    // Recordings are state Agent Harbor writes, so the fallback must stay inside
-    // the home this process was told to use. `dirs::data_dir()` does follow a
-    // `USERPROFILE` override, but it returns `None` when `AppData\Roaming` is
-    // absent beneath the resolved profile — which is exactly what a freshly
-    // created isolated home looks like — and the old fallback then went through
-    // `dirs::home_dir()`, i.e. `SHGetKnownFolderPath(FOLDERID_Profile)`, which
-    // ignores `HOME`/`USERPROFILE` and hands back the developer's real profile.
-    // So on Windows the fallback fired precisely when isolation was in effect,
-    // and defeated it.
-    let base = dirs::data_dir()
-        .or_else(|| {
-            ah_core::resolve_effective_user_home().map(|home| home.join(".local").join("share"))
-        })
-        .unwrap_or_else(|| PathBuf::from("."));
-    crate::paths::with_worktree_isolation(base.join("agent-harbor")).join("recordings")
+    ah_core::session_report_file::session_recordings_root()
 }
 
 /// Default daemon-state SQLite path.  Honors `AH_DAEMON_DB_PATH`, then
