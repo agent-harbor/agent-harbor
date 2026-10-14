@@ -1,4 +1,4 @@
-#+TITLE: A detached `--no-record` agent launch never settles its session: the report stays `running` and no `session.finished` is published
+#+TITLE: An unsandboxed detached `--no-record` launch bypasses settlement
 
 * Issue
   :PROPERTIES:
@@ -23,18 +23,27 @@
   =session-reports/<id>.json= still read ="state": "running"= with no outcome. No
   =session.finished= was published, so a parent waiting on =ah agent monitor= is never told.
 
-  By code: without the recorder, the detached child runs =AgentLaunchArgs::run_in_this_process=
-  → =ah agent start=, which leaves through =std::process::exit(exit_code)= once the agent
-  exits (=crates/ah-cli/src/agent/start.rs=, after the agent-home and Extras teardown). That
-  never returns to =run_detachable=, so =DetachedChildSettlement::settle= — the only thing that
-  finishes the report, the session row and the notification for a detached launch — never
-  runs. With the recorder the outer process settles, which is why the default path works.
+  Correction (R7, 2026-10-15): the observation above explicitly used =--no-sandbox=.
+  It does not establish that all unrecorded launches bypass settlement. In the default
+  Linux sandbox path, =AgentStartArgs::run= returns to =DetachedChildSettlement::settle=.
+  R7 reproduced that settlement writing to the fallback store after =AH_HOME= and
+  =AH_DAEMON_DB_PATH= were scrubbed. The integration test
+  =settlement::r7_settlement_never_writes_a_fallback_store_after_scrub= failed on rebased
+  HEAD =9336ea0aa= with "settlement wrote stray fallback store". R7 captures the store
+  before the scrub and preserves the detached identity for unrecorded launches.
+
+  The unsandboxed path remains separate: code inspection at that same HEAD shows
+  =exec_agent_with_optional_request_capture= replacing/exiting the process, and the
+  desktop spawn/wait arm explicitly calling =std::process::exit=. These do not return
+  to =run_detachable=. This remaining mechanism has not been host-retested in R7;
+  retain this issue for the original unsandboxed reproducer rather than claiming that
+  fixing the sandbox store also fixes every =--no-record= mode.
 
 * Expected
 
   =specs/Auto-Daemonization.md= (body text of the section on the shared detach mechanism):
   "The run id *is* the session id for every detached launch — ... — and the child settles
-  that same session when it finishes, whichever way it finishes." A =--no-record= launch
+  that same session when it finishes, whichever way it finishes." The observed unsandboxed =--no-record= launch
   finishes without settling.
 
 * Suggested direction

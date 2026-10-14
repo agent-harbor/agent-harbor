@@ -725,6 +725,8 @@ where
 /// The detached half of [`run_detachable`].
 async fn hand_off(work: DetachableWork) -> Result<()> {
     let session_id = uuid::Uuid::new_v4().to_string();
+    let report_store = crate::session_report::launch_reports_dir();
+    let report_path = ah_core::session_report_file::session_report_file(&session_id);
     let run_dir = detached_run_dir(&session_id)?;
     std::fs::create_dir_all(&run_dir)
         .with_context(|| format!("failed to create run dir {}", run_dir.display()))?;
@@ -788,26 +790,33 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
             })
             .await;
     }
-    if let Err(error) = crate::session_report::reports_dir().and_then(|dir| {
-        crate::session_report::start_report(
-            &dir,
-            &session_id,
-            work.command.name,
-            "workers",
-            &[],
-            &std::collections::BTreeMap::new(),
-            &[("detached log", run_dir.join(DETACHED_LOG_NAME))],
-        )
-        .map(|_| ())
-    }) {
+    if let Err(error) =
+        report_store
+            .as_deref()
+            .context("launch report store unavailable")
+            .and_then(|dir| {
+                crate::session_report::start_report(
+                    dir,
+                    &session_id,
+                    work.command.name,
+                    "workers",
+                    &[],
+                    &std::collections::BTreeMap::new(),
+                    &[("detached log", run_dir.join(DETACHED_LOG_NAME))],
+                )
+                .map(|_| ())
+            })
+    {
         tracing::warn!("could not start the detached run's session report: {error:#}");
     }
-    record_launch_facts(&session_id, &workspace);
+    record_launch_facts(report_store.as_deref(), &session_id, &workspace);
 
     let settle = |outcome: TerminalOutcome| {
         let sessions = sessions.as_ref();
         let session_id = session_id.clone();
         let unit = work.command.name;
+        let report_store = report_store.as_deref();
+        let report_path = report_path.as_deref();
         async move {
             publish_terminal_state(
                 sessions,
@@ -816,7 +825,11 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
                 outcome,
                 Duration::ZERO,
                 &[],
-                TerminalDetail::default(),
+                TerminalDetail {
+                    report_store,
+                    report_path,
+                    ..TerminalDetail::default()
+                },
             )
             .await;
         }
@@ -880,6 +893,8 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
                 TerminalDetail {
                     failure: Some(&failure),
                     run_dir: Some(&run_dir),
+                    report_store: report_store.as_deref(),
+                    report_path: report_path.as_deref(),
                     ..TerminalDetail::default()
                 },
             )
@@ -912,7 +927,7 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
 /// Taken here, in the launcher, because this is the last process whose
 /// environment is the caller's: under the recorder `AH_SESSION_ID` names the
 /// session itself. Best-effort, like the report it amends.
-pub fn record_launch_facts(session_id: &str, workspace: &Path) {
+pub fn record_launch_facts(report_store: Option<&Path>, session_id: &str, workspace: &Path) {
     let baseline: Vec<String> = crate::session_settle::check_working_copy(workspace)
         .map(|state| state.uncommitted)
         .unwrap_or_default()
@@ -928,9 +943,9 @@ pub fn record_launch_facts(session_id: &str, workspace: &Path) {
     )
     .map(|recipient| recipient.session_id)
     .filter(|parent| parent != session_id);
-    if let Err(error) = crate::session_report::reports_dir().and_then(|dir| {
+    if let Err(error) = report_store.context("launch report store unavailable").and_then(|dir| {
         crate::session_report::record_launch_facts(
-            &dir,
+            dir,
             session_id,
             Some(workspace),
             &baseline,
@@ -960,6 +975,10 @@ pub struct DetachedChildSettlement {
     started: Instant,
     sessions: Option<crate::run_sessions::RunSessions>,
     final_message: Option<FinalMessageFormat>,
+    // Resolve before the body scrubs AH_HOME / AH_DAEMON_DB_PATH. Settlement
+    // can only use these captured paths, never the workload's environment.
+    report_store: Option<PathBuf>,
+    report_path: Option<PathBuf>,
 }
 
 impl DetachedChildSettlement {
@@ -972,6 +991,8 @@ impl DetachedChildSettlement {
     ) -> Option<Self> {
         let session_id = detached_child_session_id()?;
         let run_dir = detached_run_dir(&session_id).ok();
+        let report_store = crate::session_report::launch_reports_dir();
+        let report_path = ah_core::session_report_file::session_report_file(&session_id);
         let sessions = crate::run_sessions::RunSessions::open(&session_id).await;
         Some(Self {
             session_id,
@@ -980,6 +1001,8 @@ impl DetachedChildSettlement {
             started: Instant::now(),
             sessions,
             final_message,
+            report_store,
+            report_path,
         })
     }
 
@@ -1004,6 +1027,8 @@ impl DetachedChildSettlement {
                 run_dir: self.run_dir.as_deref(),
                 conclusion: conclusion.as_deref(),
                 background_terminated,
+                report_store: self.report_store.as_deref(),
+                report_path: self.report_path.as_deref(),
             },
         )
         .await;
@@ -1019,6 +1044,9 @@ impl DetachedChildSettlement {
 /// What a terminal publication knows beyond the outcome.
 #[derive(Default, Clone, Copy)]
 struct TerminalDetail<'a> {
+    /// Host paths resolved before the launch body can scrub its environment.
+    report_store: Option<&'a Path>,
+    report_path: Option<&'a Path>,
     /// The error that ended the run, when one did.
     failure: Option<&'a str>,
     /// The run directory, whose log stays an artifact of the finished report.
@@ -1063,31 +1091,31 @@ async fn publish_terminal_state(
         Some(sessions) => sessions.spawned_by().await,
         None => Vec::new(),
     };
-    let report_path = ah_core::session_report_file::session_report_file(session_id);
-    let finished = match crate::session_report::reports_dir().and_then(|dir| {
-        finish_detached_report(
-            &dir,
-            &finished,
-            detail,
-            report_path.as_deref(),
-            !spawned_by.is_empty(),
-        )
-    }) {
-        // What the stored report settled — the merged failure, the agent's
-        // `outcome:` and Agent Harbor's annotations — is what the event
-        // summarises, so the two cannot disagree.
-        Ok(report) => finished
-            .with_cause(report.failure.as_deref())
-            .with_agent_harbor_cause(report.agent_never_started())
-            .with_reported_outcome(report.reported_outcome())
-            .with_annotations(
-                report.annotations.iter().map(|annotation| annotation.label.clone()).collect(),
-            ),
-        Err(error) => {
-            tracing::warn!("could not finish the detached run's report: {error:#}");
-            finished.with_cause(detail.failure)
-        }
-    };
+    let finished =
+        match detail.report_store.context("launch report store unavailable").and_then(|dir| {
+            finish_detached_report(
+                dir,
+                &finished,
+                detail,
+                detail.report_path,
+                !spawned_by.is_empty(),
+            )
+        }) {
+            // What the stored report settled — the merged failure, the agent's
+            // `outcome:` and Agent Harbor's annotations — is what the event
+            // summarises, so the two cannot disagree.
+            Ok(report) => finished
+                .with_cause(report.failure.as_deref())
+                .with_agent_harbor_cause(report.agent_never_started())
+                .with_reported_outcome(report.reported_outcome())
+                .with_annotations(
+                    report.annotations.iter().map(|annotation| annotation.label.clone()).collect(),
+                ),
+            Err(error) => {
+                tracing::warn!("could not finish the detached run's report: {error:#}");
+                finished.with_cause(detail.failure)
+            }
+        };
     // `sessions` is `Some` exactly when this launch opened the session database
     // and ran its registration, so it is the honest answer to "does this run
     // have a registration to publish to". A launch that could not open the

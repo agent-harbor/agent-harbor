@@ -76,11 +76,41 @@ struct Harness {
     remote_server: Option<String>,
 }
 
+/// Keep sockets short and fixtures visible through the sandbox's private /tmp.
+/// Logs remain under target/ah-report; only disposable runtime state lives here.
+fn fixture_dir() -> tempfile::TempDir {
+    let base = std::env::var_os("AH_TEST_TMPDIR_BASE")
+        .or_else(|| std::env::var_os("HOME"))
+        .expect("a home filesystem for sandbox fixtures");
+    tempfile::Builder::new()
+        .prefix(".aht-")
+        .tempdir_in(base)
+        .expect("create short home fixture directory")
+}
+
+/// Walk isolated fallback roots instead of letting HOME/XDG isolation hide
+/// misplaced reports (including reports written under a different session id).
+fn assert_no_fallback_reports(root: &Path) {
+    if !root.exists() {
+        return;
+    }
+    for entry in std::fs::read_dir(root).expect("read fallback root") {
+        let entry = entry.expect("fallback entry");
+        assert_ne!(
+            entry.file_name(),
+            "session-reports",
+            "stray report store: {}",
+            entry.path().display()
+        );
+        if entry.file_type().expect("fallback type").is_dir() {
+            assert_no_fallback_reports(&entry.path());
+        }
+    }
+}
+
 impl Harness {
     fn new(name: &str) -> Self {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-report/r6");
-        std::fs::create_dir_all(&root).unwrap();
-        let tmp = tempfile::tempdir_in(root.canonicalize().unwrap()).expect("tempdir");
+        let tmp = fixture_dir();
         let repo = tmp.path().join("repo");
         init_repo(&repo);
         let home = tmp.path().join("h");
@@ -324,6 +354,8 @@ for line in sys.stdin:
                     // what it stored.
                     self.append_detached_log(id);
                     self.note(&format!("== stored report\n{report:#}"));
+                    assert_no_fallback_reports(&self.tmp.path().join("xdg-data"));
+                    assert_no_fallback_reports(&self.tmp.path().join(".local"));
                     return report;
                 }
             }
@@ -827,9 +859,7 @@ mod settlement {
         /// the launching environment names — and point this process's
         /// environment at it.
         async fn launched(name: &str, unit: &'static str, parent: Option<&str>) -> Self {
-            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-report/r6");
-            std::fs::create_dir_all(&root).unwrap();
-            let dir = tempfile::tempdir_in(root.canonicalize().unwrap()).expect("tempdir");
+            let dir = fixture_dir();
             let home = dir.path().join("h");
             std::fs::create_dir_all(&home).expect("create AH_HOME");
             std::fs::write(dir.path().join("config.toml"), "").expect("write an empty config");
@@ -900,7 +930,7 @@ mod settlement {
             )
             .expect("start the report");
             // The launcher's half, in the launcher's environment.
-            ah_cli::detach::record_launch_facts(&id, &repo);
+            ah_cli::detach::record_launch_facts(Some(&home.join("session-reports")), &id, &repo);
             std::env::remove_var("AH_SUPERVISOR_SESSION_ID");
             std::fs::create_dir_all(home.join("detached-runs").join(&id)).expect("run dir");
             Self {
@@ -1006,6 +1036,33 @@ mod settlement {
                 eprintln!("test log: {} ({size} bytes)", self.log.display());
             }
         }
+    }
+
+    /// A scrubbed environment must never redirect detached settlement.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(ah_sub_session_settlement)]
+    async fn r7_settlement_never_writes_a_fallback_store_after_scrub() {
+        let session = Session::launched("r7-store-scrub", "claude", Some("parent")).await;
+        session.write_report("outcome: done — retained launch store");
+        let settlement = DetachedChildSettlement::for_this_process("claude", None)
+            .await
+            .expect("detached settlement");
+        let _scrub = Environment::set(&[("AH_HOME", None), ("AH_DAEMON_DB_PATH", None)]);
+        let fallback = ah_cli::session_report::reports_dir().unwrap();
+        assert_ne!(fallback, session.home.join("session-reports"));
+        assert!(
+            !fallback.exists(),
+            "fixture must start without a fallback store"
+        );
+        settlement.settle(&Ok(())).await;
+        assert!(
+            !fallback.exists(),
+            "settlement wrote stray fallback store: {}",
+            fallback.display()
+        );
+        let stored = session.stored();
+        assert_eq!(stored["state"], "finished", "{stored}");
+        assert_eq!(stored["reportedOutcome"], "done", "{stored}");
     }
 
     /// Existing report nodes and storage failures must not block the agent or
@@ -1396,7 +1453,11 @@ mod settlement {
         // Launch again into a working copy the parent had already changed:
         // the launch facts are what record that baseline.
         std::fs::write(session.repo.join("parents-edit.txt"), "parent\n").expect("write");
-        ah_cli::detach::record_launch_facts(&session.id, &session.repo);
+        ah_cli::detach::record_launch_facts(
+            Some(&session.home.join("session-reports")),
+            &session.id,
+            &session.repo,
+        );
         // The agent's work.
         std::fs::write(session.repo.join("README.md"), "changed\n").expect("write");
         std::fs::write(session.repo.join("added-by-agent.txt"), "new\n").expect("write");

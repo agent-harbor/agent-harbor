@@ -2059,6 +2059,11 @@ impl AgentLaunch {
             .unwrap_or_default();
         common.resolve_llm_api_alias(&presets)?;
         let mut args = common.into_agent_start_args(agent)?;
+        // An unrecorded detached launch owns the launcher's advertised identity
+        // just as a recorded launch does; AH_SESSION_ID may still name its parent.
+        if let Some(id) = crate::detach::detached_child_session_id() {
+            args.session_id = Some(id);
+        }
         if let Some(p) = prompt {
             args.prompt = Some(p);
         }
