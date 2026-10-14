@@ -888,6 +888,7 @@ mod tests {
             task_manager_socket: None,
             skill_files: vec![],
             system_prompt: None,
+            compaction: None,
         }
     }
 

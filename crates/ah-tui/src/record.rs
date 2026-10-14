@@ -1540,6 +1540,30 @@ fn capture_artifact_encoder(out_dir: &Path) -> ah_llm_cost::ObservationEncoder {
     ah_llm_cost::ObservationEncoder::new(format!("capture-artifacts:{}", out_dir.display()))
 }
 
+/// The EP16 remote-compaction label of a captured request, mirroring
+/// `llm_api_proxy::compaction::remote_compaction` (this crate does not depend
+/// on the proxy): `responses_compact` for the `/responses/compact` endpoint,
+/// `compaction_trigger` for a Responses input carrying that item, else empty.
+fn remote_compaction_label(path: &str, request: Option<&serde_json::Value>) -> Vec<u8> {
+    let path = path.split('?').next().unwrap_or(path).trim_end_matches('/');
+    if path.ends_with("/responses/compact") {
+        return b"responses_compact".to_vec();
+    }
+    let triggered = request
+        .and_then(|body| body.get("input"))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("type").and_then(serde_json::Value::as_str) == Some("compaction_trigger")
+            })
+        });
+    if triggered {
+        b"compaction_trigger".to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
 fn llm_api_call_data_from_capture(
     capture: &RequestCaptureRecord,
     request_body: &[u8],
@@ -1611,6 +1635,9 @@ fn llm_api_call_data_from_capture(
         cache_write_5m_tokens: breakdown.cache_write_5m,
         cache_write_1h_tokens: breakdown.cache_write_1h,
         cache_observation_json,
+        // A remote compaction (EP16) is a Responses request to the compaction
+        // endpoint, or one whose input carries a `compaction_trigger` item.
+        remote_compaction: remote_compaction_label(&capture.path, request_json.as_ref()),
     })
 }
 
@@ -1956,6 +1983,31 @@ fn session_event_from_llm_api_call(
 #[cfg(test)]
 mod request_capture_record_tests {
     use super::*;
+
+    /// EP16: the recorder's reconstruction labels remote compactions as the
+    /// proxy does.
+    #[test]
+    fn remote_compaction_label_matches_the_proxy() {
+        assert_eq!(
+            remote_compaction_label("/v1/responses/compact", None),
+            b"responses_compact"
+        );
+        assert_eq!(
+            remote_compaction_label(
+                "/v1/responses",
+                Some(&serde_json::json!({"input": [{"type": "compaction_trigger"}]}))
+            ),
+            b"compaction_trigger"
+        );
+        assert!(
+            remote_compaction_label(
+                "/v1/responses",
+                Some(&serde_json::json!({"input": [{"type": "compaction", "encrypted_content": "x"}]}))
+            )
+            .is_empty()
+        );
+        assert!(remote_compaction_label("/v1/messages", None).is_empty());
+    }
 
     fn llm_call(
         raw_usage_json: serde_json::Value,

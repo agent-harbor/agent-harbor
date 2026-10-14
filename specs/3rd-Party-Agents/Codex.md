@@ -75,6 +75,30 @@ codex exec resume --last "Fix use-after-free issues"
 
 ## Support for custom hooks
 
+### Lifecycle hooks and compaction (0.154.0)
+
+Besides `notify`, Codex 0.154.0 runs lifecycle command hooks (`PreToolUse`,
+`PostToolUse`, `PreCompact`, `PostCompact`, `SessionStart`, `Stop`, ...)
+configured under `[hooks]` in a config layer or a `hooks.json`
+(`codex-rs/config/src/hook_config.rs`). A hook outside a managed layer runs only
+once **trusted**: `hooks.state."<source>:<event_key>:<group>:<handler>".trusted_hash`
+must equal the hook's normalised-identity hash (`codex-rs/hooks/src/engine/discovery.rs`,
+`hook_hash`). For `-c` overrides the source is `/<session-flags>/config.toml`.
+Agent Harbor passes its compaction observer hooks as one `-c hooks={...}` override
+together with their trust state (`ah_agents::agent_compaction::launch`), rather
+than `--dangerously-bypass-hook-trust`, which would also run any hook a repository
+ships. `PreCompact` and `PostCompact` carry `trigger` (`manual` / `auto`).
+
+Compaction is triggered by `/compact` in the TUI or `thread/compact/start` on the
+app-server, and is reported as a `contextCompaction` thread item. `compact_prompt`
+replaces the summarization prompt of a **local** compaction; with a provider that
+compacts remotely (the built-in OpenAI provider, Azure) Codex sends a
+`compaction_trigger` Responses request (or, with `remote_compaction_v2` disabled,
+`POST /responses/compact`) that does not carry it. See
+[Persistent Agents](../Persistent-Agents.md#bounding-an-accumulating-agent-compaction).
+
+### notify
+
 Codex provides an **official notification hook mechanism** via the `notify` configuration option. You can configure an external command to run when Codex emits supported events, and Codex passes a **JSON payload** to that command.
 
 ### Configuration

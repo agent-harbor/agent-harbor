@@ -118,6 +118,17 @@ pub struct AgentLaunchConfig {
     /// *before* launching — so a role prompt is never handed to an adapter that
     /// would silently drop it.
     pub system_prompt: Option<AgentSystemPrompt>,
+
+    /// Observe this session's context compactions, and carry their
+    /// instructions where the agent takes them at launch (Enabled Practices
+    /// EP16, [`crate::agent_compaction`]).
+    ///
+    /// Claude Code and Gemini CLI install their compaction hooks; Codex also
+    /// receives `compact_prompt`. Every other adapter **ignores this field**:
+    /// [`crate::agent_compaction::compaction_capability`] is how a caller finds
+    /// out before launching whether an agent can be observed and its
+    /// instructions carried.
+    pub compaction: Option<crate::agent_compaction::CompactionLaunch>,
 }
 
 /// A system prompt and the channel it travels on.
@@ -596,7 +607,15 @@ impl AgentLaunchConfig {
             task_manager_socket: None,
             skill_files: Vec::new(),
             system_prompt: None,
+            compaction: None,
         }
+    }
+
+    /// Observe this session's compactions (and carry launch-time compaction
+    /// instructions) as `launch` says.
+    pub fn compaction(mut self, launch: crate::agent_compaction::CompactionLaunch) -> Self {
+        self.compaction = Some(launch);
+        self
     }
 
     /// Deliver `text` as the agent's system prompt, appended or replacing.

@@ -1718,6 +1718,18 @@ test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "20s" }
 
 [[profile.default.overrides]]
+# EP16: `agent_compaction` drives real Claude Code, Codex and Gemini CLI TUIs
+# in PTYs (and Codex app-servers) through the LLM API Proxy: per agent, a
+# conversation of three or four turns with a triggered compaction, and with
+# the agent's own compaction at a lowered threshold. Each TUI step waits for
+# what the agent draws and lets the composer settle, so a test runs one to
+# two minutes. Serialized under acp-spawn-heavy so the TUIs do not starve
+# each other's rendering.
+filter = 'package(acp-client-runs-scenario) & binary(agent_compaction)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "20s" }
+
+[[profile.default.overrides]]
 # EG2b flagship: `egress_request_domain_e2e` drives the REAL `ah <agent>` binary
 # end-to-end through the LLM API Proxy for the dynamic domain-access (egress
 # broker) feature. It launches real agents multiple times per test (the

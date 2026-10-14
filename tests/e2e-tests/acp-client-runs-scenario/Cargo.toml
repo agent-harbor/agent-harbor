@@ -468,6 +468,12 @@ uuid = { version = "1.0", features = ["v4", "v7"] }
 wait-timeout = { workspace = true }
 which = "7.0"
 
+# EP16 (compaction): the terminal emulator the compaction harness renders a
+# real agent's PTY through (cursor-position replies), and the typed usage a
+# compaction record's context tokens are computed from.
+ah-llm-cost = { workspace = true }
+vt100 = { workspace = true }
+
 # File-locking for serialized AgentHarborFS-daemon spawn in test_filesystem_detection
 fs2 = "0.4"
 
@@ -568,4 +574,12 @@ harness = true
 [[test]]
 name = "agent_fork"
 path = "tests/agent_fork.rs"
+harness = true
+
+# EP16 (Enabled Practices): triggering and observing compaction in real agents
+# (Claude Code, Codex, Gemini CLI) against the scenario LLM mock, and the
+# per-agent, per-provider compaction capability matrix.
+[[test]]
+name = "agent_compaction"
+path = "tests/agent_compaction.rs"
 harness = true

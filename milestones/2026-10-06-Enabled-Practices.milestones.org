@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: EP8, EP10 and EP14 are complete (live legs opt-in and not yet run: EP8 needs AH_FORGE_LIVE_REPO/AH_FORGE_LIVE_TOKEN; EP10 live_agent_fork_cache_read needs AH_LIVE_AGENT_FORK=1; EP14 live_cost_predicted_hit_billed_as_hit needs AH_LIVE_COST=1 and a provider key); review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md; EP16 and EP17 can start in parallel; EP15 can start once EP11 lands; EP1 also waits on Extensions M2 and Workspace-and-Execution-Profiles WA1.
-  :last_updated: 2026-10-12
+  :next_steps: EP8, EP10, EP14 and EP16 are complete (live legs opt-in and not yet run: EP8 needs AH_FORGE_LIVE_REPO/AH_FORGE_LIVE_TOKEN; EP10 live_agent_fork_cache_read needs AH_LIVE_AGENT_FORK=1; EP14 live_cost_predicted_hit_billed_as_hit needs AH_LIVE_COST=1 and a provider key); review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md; EP17 can start; EP12 needs EP11 and EP17 besides EP14 and EP16; EP15 can start once EP11 lands; EP1 also waits on Extensions M2 and Workspace-and-Execution-Profiles WA1.
+  :last_updated: 2026-10-13
   :current_milestone: EP1
-  :executive_summary: EP8 forge client, EP10 fork capability, EP14 cost/cache accounting + usd budgets done (live legs opt-in, not run); practices, persistent agents, promotion pending.
+  :executive_summary: EP8 forge, EP10 forks, EP14 cost/cache, EP16 compaction trigger+observer done (live legs opt-in); practices, agents, promotion pending.
   :END:
 
 * Introduction
@@ -792,7 +792,7 @@
 
 ** EP16: Per-agent compaction trigger and observer
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: large
    :END:
@@ -802,25 +802,25 @@
    forks.
 
 *** Deliverables
-    - [ ] A compaction capability per agent driver: trigger a compaction carrying given instructions, and report when one starts and ends with its trigger (=manual= or =auto=). Claude Code: =/compact <instructions>= driven into the session's pty, observed by its =PreCompact= hook. Codex: =/compact= into the pty as Agent Harbor runs it today (=Op::Compact= or app-server =thread/compact/start= where the app-server is driven), instructions set at launch through =compact_prompt=, observed by its =PreCompact= and =PostCompact= hooks. Gemini CLI: =/compress=, which takes no instructions, observed by its =PreCompress= hook.
-    - [ ] Record per agent and provider whether the instructions are carried. Codex reads =compact_prompt= only for local compaction (=codex-rs/core/src/tasks/compact.rs= in the Codex source); with a remote-compaction provider (OpenAI's) the remote =/responses/compact= request does not read it, which the proxy records.
-    - [ ] Expose the capability per agent and provider (trigger, carried instructions, observer) for creation-time checks.
-    - [ ] Record each compaction as a session event with its trigger, instructions and context tokens before and after, the latter from EP14's typed usage once it lands and absent until then.
-    - [ ] Update the compaction table in =specs/Persistent-Agents.md= from the tests' results.
+    - [X] A compaction capability per agent driver: trigger a compaction carrying given instructions, and report when one starts and ends with its trigger (=manual= or =auto=). Claude Code: =/compact <instructions>= driven into the session's pty, observed by its =PreCompact= hook. Codex: =/compact= into the pty as Agent Harbor runs it today (=Op::Compact= or app-server =thread/compact/start= where the app-server is driven), instructions set at launch through =compact_prompt=, observed by its =PreCompact= and =PostCompact= hooks. Gemini CLI: =/compress=, which takes no instructions, observed by its =PreCompress= hook. Delivered as =ah_agents::agent_compaction= (=trigger_compaction= types the command into any raw-terminal =RunningAgent=; =CodexAppServerHost::compact_thread=; =AgentLaunchConfig::compaction= installs the observer hooks in the Claude Code, Codex and Gemini CLI launchers). Gemini CLI fires =PreCompress= before every automatic compression check and has no end hook, so its end is its TUI's compression notice (=ScreenSignalScanner=); Codex runs a non-managed hook only once trusted, so the launch passes the hooks' trust hash with them.
+    - [X] Record per agent and provider whether the instructions are carried. Codex reads =compact_prompt= only for local compaction (=codex-rs/core/src/tasks/compact.rs= in the Codex source); with a remote-compaction provider (OpenAI's) the remote =/responses/compact= request does not read it, which the proxy records. Measured on 0.154.0: the default remote protocol is =remote_compaction_v2=, a Responses request whose input ends with a =compaction_trigger= item; =/responses/compact= is used only with that feature disabled. Neither reads =compact_prompt=; both are recorded (=remote_compaction= on the capture and the scenario request log). Agent Harbor's own Codex launches pointed at an API server select custom providers and so compact locally; the provider is read from the launch's command line (=CompactionProvider::for_codex_args=).
+    - [X] Expose the capability per agent and provider (trigger, carried instructions, observer) for creation-time checks.
+    - [X] Record each compaction as a session event with its trigger, instructions and context tokens before and after, the latter from EP14's typed usage once it lands and absent until then. EP14 has landed: =attach_context_tokens= takes the prompt tokens of the last turn request before the compaction and the first after it, leaving the compaction's own requests out; =ah_local_db::compaction_events= appends the record (kind =compaction=). EP12, the first consumer, runs the observer in live sessions and reads the requests from the capture.
+    - [X] Update the compaction table in =specs/Persistent-Agents.md= from the tests' results.
 
 *** Verification
     - test_name: e2e_compaction_trigger_carries_instructions
       description: Per agent with a trigger, real binary against the scenario mock; the substrate triggers a compaction with fixed instructions; the mock receives the summarisation request containing those instructions where the matrix says they are carried; the next request after it is the compacted context.
-      status: pending
+      status: passing
     - test_name: e2e_compaction_observed_manual_and_auto
       description: A substrate-triggered compaction is recorded as =manual= and one the agent starts itself at its own threshold as =auto=, each with start and end and the instructions recorded.
-      status: pending
+      status: passing
     - test_name: e2e_compaction_capability_matrix
       description: The capability query reports trigger and carried instructions for Claude Code, a trigger without carried instructions for Gemini CLI and for Codex configured for a remote-compaction provider, and both for Codex on a local-compaction provider.
-      status: pending
+      status: passing
     - test_name: e2e_compaction_remote_observed_by_proxy
-      description: Codex against a mock serving =/responses/compact=; the proxy records the remote compaction request and the capability matrix marks the instructions as not carried.
-      status: pending
+      description: Codex against a mock serving =/responses/compact=; the proxy records the remote compaction request and the capability matrix marks the instructions as not carried. (Exercised for both 0.154.0 protocols: =/responses/compact= with =remote_compaction_v2= disabled, and the default =compaction_trigger= request.)
+      status: passing
 
 *** Key Source Files
     - specs/Persistent-Agents.md - Compaction policy and per-agent table
@@ -831,6 +831,10 @@
     - crates/ah-agents/src/gemini.rs - Gemini CLI launch
     - crates/llm-api-proxy/src/mitm.rs - Capture of the remote compaction request
     - tests/e2e-tests/acp-client-runs-scenario/ - Real-agent scenario harness
+    - crates/ah-agents/src/agent_compaction/ - Capability, launch hooks, trigger and observer (delivered)
+    - crates/ah-local-db/src/compaction_events.rs - Compaction session events (delivered)
+    - crates/llm-api-proxy/src/compaction.rs - Remote compaction recognition (delivered)
+    - tests/scenarios/agent-compaction/ - Compaction scenarios (=compaction: true= roles)
 
 ** EP17: Workspace event feed
    :PROPERTIES:
@@ -881,6 +885,7 @@
     - [ ] Subscribe the Coordinator to the EP17 workspace feed with its own consumption checkpoint.
     - [ ] Accumulating lifecycle: wakeups via =Session.deliver= batched to the cache lifetime EP14 observes, events of a kind the notification channel admits delivered at once with every other unread event, checkpointing, replay after restart, intervention deduplication by event and recipient.
     - [ ] Enforce the compaction budget, measured from the session's context tokens in EP14's typed usage, through EP16's trigger with the role's compaction instructions; refuse creation of an accumulating persistent agent on an agent and provider lacking EP16's trigger or carried instructions, naming what is missing.
+    - [ ] Run EP16's compaction observer in the Coordinator's live sessions and record their compactions. EP16 delivered the pieces and proved them against the scenario request log; no production session uses them yet. Launch with =AgentLaunchConfig::compaction=; tail the observer log with =HookLogTailer=, and for Gemini CLI scan the session's output with =ScreenSignalScanner=; pair the signals with =CompactionObserver=. Classify the session's captured provider requests with =is_compaction_request=, since the capture marks only remote compactions (=remote_compaction=) and a local compaction looks like a turn. Fill each record's context tokens with =attach_context_tokens= and append it through =ah_local_db::compaction_events=. The budget above is measured from the same turn-only context tokens, so a compaction's own summarisation request never counts toward it.
     - [ ] Retire the =coordinator= sub-session role label before the role gets a prompt: the milestone loop's coordination phase and the =loop-driver= planning strategy's reviewer-selection step launch =auditor=, =ah review='s conflict-resolution step launches =implementation=, and =SubSessionRole=, the =loop-driver= =SessionRole= and the server's sub-session role check drop =coordinator=. The =loop-driver= reviewer-selection prompt stops opening with "You are a Coordinator Agent", and the proxy's role detection by prompt prefix and the IDE scenario that matches that text follow it, so no request is attributed to the =coordinator= role except the oracle's.
     - [ ] Add the =coordinator= role prompt under =ah-lib/roles/coordinator/=: cited overviews, "I do not know", the intervention bar, interventions only through =ah agent command message=, and compaction instructions toward references with a re-read of them on wakeup.
     - [ ] Launch the Coordinator with the workspace's repositories read-only and only its =activity-index= workspace artifact (EP11) writable, stored as a new revision after each turn that changes it; refuse it session control and task creation.
@@ -894,7 +899,7 @@
       description: Events arriving within the cache lifetime are delivered together; an admitted notification-channel kind is delivered at once with the unread events before it.
       status: pending
     - test_name: e2e_coordinator_compaction_budget_enforced
-      description: Claude Code against the scenario mock; reaching =context-token-budget= triggers a compaction carrying the role's instructions, and the next delivery follows the compacted context.
+      description: Claude Code against the scenario mock; reaching =context-token-budget= triggers a compaction carrying the role's instructions, and the next delivery follows the compacted context; the session's events hold that compaction (kind =compaction=, =manual=, the role's instructions, context tokens before and after taken from the captured turn requests and not from the summarisation request).
       status: pending
     - test_name: e2e_coordinator_refused_without_compaction
       description: Enabling the practice with the Coordinator on Gemini CLI, or on Codex with a remote-compaction provider, creates no session and reports the missing capability; Claude Code is accepted.

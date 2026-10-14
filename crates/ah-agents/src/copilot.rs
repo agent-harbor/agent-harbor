@@ -836,6 +836,7 @@ mod tests {
             task_manager_socket: None,
             skill_files: vec![],
             system_prompt: None,
+            compaction: None,
         }
     }
 
@@ -1707,6 +1708,7 @@ mod tests {
             task_manager_socket: None,
             skill_files: vec![],
             system_prompt: None,
+            compaction: None,
         };
 
         let result = agent.prepare_launch(config).await;
@@ -1829,6 +1831,7 @@ mod tests {
             task_manager_socket: None,
             skill_files: vec![],
             system_prompt: None,
+            compaction: None,
         };
 
         let result = agent.prepare_launch(config).await;
@@ -1880,6 +1883,7 @@ mod tests {
             task_manager_socket: None,
             skill_files: vec![],
             system_prompt: None,
+            compaction: None,
         };
 
         let result = agent.prepare_launch(config).await;
