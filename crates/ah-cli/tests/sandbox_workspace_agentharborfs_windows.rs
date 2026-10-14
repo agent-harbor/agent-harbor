@@ -15964,6 +15964,142 @@ const BY_NAME_HANDLE_KEYS: [&str; 7] = [
 /// makes of its arguments.
 const BY_NAME_CLASS_KEYS: [&str; 4] = ["STAT", "STATLX", "CASE", "BASIC"];
 
+/// The objects whose name the probe takes while it holds handles on them
+/// (`drive_alias_probe by-name`'s `nameless-<how>:` items): label, how the
+/// name goes — `pending` (a delete disposition set through another open),
+/// `posix` (a delete with POSIX semantics through another open, which takes
+/// the name), `moved` (renamed on the host, outside the sandbox),
+/// `replaced` (renamed on the host and another file made at the name) —
+/// where it is (`CARVE:` / `RO:` / the workspace fixture directory), and
+/// whether it is a directory.
+const BY_NAME_NAMELESS: [(&str, &str, &str, bool); 14] = [
+    ("CFP", "pending", "CARVE:cfp.txt", false),
+    ("CFX", "posix", "CARVE:cfx.txt", false),
+    ("CFM", "moved", "CARVE:cfm.txt", false),
+    ("CFR", "replaced", "CARVE:cfr.txt", false),
+    ("CDP", "pending", "CARVE:cdp", true),
+    ("CDX", "posix", "CARVE:cdx", true),
+    ("CDM", "moved", "CARVE:cdm", true),
+    ("RFM", "moved", "RO:rfm.txt", false),
+    ("RFR", "replaced", "RO:rfr.txt", false),
+    ("RDM", "moved", "RO:rdm", true),
+    ("WFP", "pending", "wfp.txt", false),
+    ("WFX", "posix", "wfx.txt", false),
+    ("WDP", "pending", "wdp", true),
+    ("WDX", "posix", "wdx", true),
+];
+
+/// Make each [`BY_NAME_NAMELESS`] object where `where_is` puts it, and the
+/// signal directory `sig`; the probe's items for them.
+fn seed_nameless(where_is: &dyn Fn(&str) -> PathBuf, sig: &std::path::Path) -> Vec<String> {
+    std::fs::create_dir_all(sig).expect("signal dir");
+    let mut items: Vec<String> = BY_NAME_NAMELESS
+        .iter()
+        .map(|(label, how, rel, is_dir)| {
+            let path = where_is(rel);
+            if *is_dir {
+                std::fs::create_dir(&path).expect("nameless dir");
+            } else {
+                std::fs::write(&path, label.as_bytes()).expect("nameless file");
+            }
+            let how = if *how == "replaced" { "moved" } else { how };
+            format!("{label}=nameless-{how}:{}", path.display())
+        })
+        .collect();
+    items.push(format!("SIG=signal:{}", sig.display()));
+    items
+}
+
+/// Rename the `moved` and `replaced` [`BY_NAME_NAMELESS`] objects on the
+/// host — outside any sandbox — once the probe holds its handles on them
+/// (`<sig>\READY`), make another file at each `replaced` one's name, and let
+/// the probe go on (`<sig>\GO`). Gives up when `done` is set first (the
+/// probe never got that far; it reports `NL_MOVED`).
+fn move_nameless_on_the_host(
+    where_is: impl Fn(&str) -> PathBuf + Send + 'static,
+    sig: PathBuf,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        while !sig.join("READY").exists() {
+            if done.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        for (_, how, rel, _) in BY_NAME_NAMELESS {
+            if !matches!(how, "moved" | "replaced") {
+                continue;
+            }
+            let path = where_is(rel);
+            let mut moved = path.clone().into_os_string();
+            moved.push(".moved");
+            std::fs::rename(&path, &moved).expect("rename on the host");
+            if how == "replaced" {
+                std::fs::write(&path, b"ANOTHER OBJECT AT THE NAME").expect("replace");
+            }
+        }
+        std::fs::write(sig.join("GO"), b"GO").expect("GO");
+    })
+}
+
+/// What the probe reports of a nameless handle that must be compared with
+/// the host: the stat classes, `FileStatLxInformation` with `FILE_READ_EA`,
+/// `FileIdInformation`, `FileInternalInformation`, and `FileStatLxInformation`
+/// without `FILE_READ_EA` but on a workspace object, whose forwarded handle
+/// carries more access than the program asked (agent-harbor-pm
+/// `issues/2026-10-13-a-workspace-handle-answers-what-its-granted-access-does-not-allow.md`).
+fn nameless_handle_keys(label: &str) -> Vec<&'static str> {
+    BY_NAME_HANDLE_KEYS
+        .iter()
+        .copied()
+        .filter(|key| !(label.starts_with('W') && *key == "H_STATLX"))
+        .collect()
+}
+
+/// How a nameless handle's answer `post` differs from the same handle's
+/// answer `pre`, before its object lost its name, against what the host's
+/// does (`host_pre` → `host_post`, on an object of its own made the same
+/// way): `None` when they agree — the same status; for an answer, the same
+/// fields changed, and a changed `links` to the host's value. The access
+/// and change times are not compared: the rename made on the host moves
+/// them, and the host's object is another object.
+fn nameless_difference(host_pre: &str, host_post: &str, pre: &str, post: &str) -> Option<String> {
+    let status = |v: &str| {
+        if v.starts_with("OK:") {
+            "OK".to_string()
+        } else {
+            v.to_string()
+        }
+    };
+    if status(host_post) != status(post) {
+        return Some(format!("`{post}`, the host `{host_post}`"));
+    }
+    let (Some(hp), Some(hq)) = (by_name_fields(host_pre), by_name_fields(host_post)) else {
+        return None;
+    };
+    let (Some(sp), Some(sq)) = (by_name_fields(pre), by_name_fields(post)) else {
+        return Some(format!("before `{pre}`, after `{post}`"));
+    };
+    let changed = |a: &std::collections::BTreeMap<String, String>,
+                   b: &std::collections::BTreeMap<String, String>| {
+        a.keys()
+            .filter(|k| !matches!(k.as_str(), "atime" | "chtime") && a.get(*k) != b.get(*k))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let (host_changed, changed_here) = (changed(&hp, &hq), changed(&sp, &sq));
+    if host_changed != changed_here
+        || (host_changed.contains(&"links".to_string()) && hq.get("links") != sq.get("links"))
+    {
+        return Some(format!(
+            "`{pre}` -> `{post}` changed {changed_here:?}; the host's {host_changed:?} (links {:?})",
+            hq.get("links")
+        ));
+    }
+    None
+}
+
 /// **A query of an object by name reports what the host reports for it**
 /// (`Local-Sandboxing-on-Windows.md` § 1.2 transparency, "A query by
 /// name"; § 5.8 "File identity").
@@ -15985,6 +16121,14 @@ const BY_NAME_CLASS_KEYS: [&str; 4] = ["STAT", "STATLX", "CASE", "BASIC"];
 ///    the stat classes, `FileStatLxInformation` on a handle opened with and
 ///    without `FILE_READ_EA`, `FileIdInformation` and
 ///    `FileInternalInformation` must answer as the host's handle does;
+///  * a handle whose object loses its name while the handle is held — a
+///    delete pending on it, a delete with POSIX semantics, a rename on the
+///    host outside the sandbox, the same with another file made at the name
+///    ([`BY_NAME_NAMELESS`]: carve-out files and directories, read-only
+///    files and directories, workspace files and directories): every class
+///    answers as the host's handle on an object of its own made the same way
+///    does — the same status, the same fields changed (`NumberOfLinks` 0
+///    after a delete), the rest still the object's ([`nameless_difference`]);
 ///  * a name that is not there, a name below a missing directory and a file
 ///    the session deleted: the host's "not found" answers, name and path
 ///    told apart; a file with a delete pending: the host's
@@ -16019,6 +16163,16 @@ const BY_NAME_CLASS_KEYS: [&str; 4] = ["STAT", "STATLX", "CASE", "BASIC"];
 /// `FILE_READ_EA`) and `FileIdInformation` `STATUS_INVALID_PARAMETER` where
 /// the host answers: 20 of the 28 handle cells per transport (agent-harbor-pm
 /// `issues/2026-10-08-a-handle-on-a-carve-out-file-fails-the-stat-information-classes.md`,
+/// closed by that commit).
+///
+/// Until the nameless checks' commit that answer was the query by name of
+/// the handle's name, which a carve-out's or read-only object no longer has
+/// once its delete is pending (the answer then held none of the object's
+/// fields), a POSIX delete took it or the host renamed it
+/// (`STATUS_INVALID_PARAMETER`), or which another object holds (its
+/// answer): 52 of the 112 nameless cells per transport differed from the
+/// host, on NTFS and ReFS (agent-harbor-pm
+/// `issues/2026-10-13-a-handle-whose-carve-out-object-lost-its-name-fails-the-stat-classes.md`,
 /// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does() {
@@ -16060,8 +16214,31 @@ fn e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does() {
         format!("MISSP={}", host_only.path().join(r"nodir\x.txt").display()).as_ref(),
         format!("P=pending:{}", host_only.path().join("pend.txt").display()).as_ref(),
     ]);
+    // The host's answers through handles whose objects lose their names, on
+    // objects of its own made the same way.
+    let host_nameless = tempfile::tempdir().expect("host nameless dir");
+    let host_nameless_report = {
+        let root = host_nameless.path().to_path_buf();
+        let where_is = move |rel: &str| root.join(rel.rsplit(':').next().unwrap_or(rel));
+        let sig = host_nameless.path().join("sig");
+        let items = seed_nameless(&where_is, &sig);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mover = move_nameless_on_the_host(where_is, sig, done.clone());
+        let mut args: Vec<&std::ffi::OsStr> = vec!["by-name".as_ref(), "HOST".as_ref()];
+        args.extend(items.iter().map(|i| std::ffi::OsStr::new(i.as_str())));
+        let report = host_probe_report(&args);
+        done.store(true, std::sync::atomic::Ordering::Release);
+        mover.join().expect("host mover");
+        report
+    };
     let mut violations: Vec<String> = Vec::new();
     let mut contexts: Vec<String> = Vec::new();
+    if host_nameless_report.get("HOST_NL_MOVED").map(String::as_str) != Some("OK") {
+        violations.push(format!(
+            "(host) the nameless objects were not moved: {:?}",
+            host_nameless_report.get("HOST_NL_MOVED")
+        ));
+    }
     if host_only_report.get("HOST_P_PENDING_SET").map(String::as_str) != Some("OK")
         || host_only_report.get("HOST_P_NT_STAT").map(String::as_str) != Some("ERR:0xc0000056")
     {
@@ -16165,6 +16342,24 @@ fn e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does() {
             format!("NEWDIR={}", ws.join("newdir").display()),
             format!("BLINK={}", ws.join("blink").display()),
         ]);
+        let nameless_where = {
+            let (carve, ro, ws) = (
+                carveout.path().to_path_buf(),
+                readonly.path().to_path_buf(),
+                ws.clone(),
+            );
+            move |rel: &str| -> PathBuf {
+                if let Some(rest) = rel.strip_prefix("CARVE:") {
+                    carve.join(rest)
+                } else if let Some(rest) = rel.strip_prefix("RO:") {
+                    ro.join(rest)
+                } else {
+                    ws.join(rel)
+                }
+            }
+        };
+        let sig = carveout.path().join("sig");
+        session_items.extend(seed_nameless(&nameless_where, &sig));
         let python_call = match &python {
             Some(py) => format!(
                 "{} -I -c {} {}; ",
@@ -16210,7 +16405,11 @@ fn e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does() {
         if let Some(net) = safety_net {
             cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
         }
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mover = move_nameless_on_the_host(nameless_where, sig, done.clone());
         let output = bounded_command::output_bounded(cmd);
+        done.store(true, std::sync::atomic::Ordering::Release);
+        mover.join().expect("session mover");
         let capture = write_sandbox_capture_log(
             &format!("{TEST}-{}", label.replace('/', "-")),
             &output.stdout,
@@ -16299,6 +16498,39 @@ fn e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does() {
                     violations.push(format!(
                         "({label}) {key}: the sandbox reports `{s}`, the host `{h}`"
                     ));
+                }
+            }
+        }
+
+        // 1c. A handle whose object lost its name while it was held: what
+        //     the host's handle on an object made the same way answers.
+        if got("SB_NL_MOVED") != "OK" {
+            violations.push(format!(
+                "({label}) the nameless objects were not moved: {}",
+                got("SB_NL_MOVED")
+            ));
+        }
+        for (l, how, _, _) in BY_NAME_NAMELESS {
+            if how == "pending" || how == "posix" {
+                let set = format!("{l}_NL_SET");
+                if got(&format!("SB_{set}")) != "OK" {
+                    violations.push(format!("({label}) {set}={}", got(&format!("SB_{set}"))));
+                }
+            }
+            for key in nameless_handle_keys(l) {
+                let host_at = |k: &str| {
+                    host_nameless_report
+                        .get(&format!("HOST_{l}_{k}"))
+                        .map(String::as_str)
+                        .unwrap_or("<missing>")
+                };
+                if let Some(why) = nameless_difference(
+                    host_at(&format!("PRE_{key}")),
+                    host_at(key),
+                    got(&format!("SB_{l}_PRE_{key}")),
+                    got(&format!("SB_{l}_{key}")),
+                ) {
+                    violations.push(format!("({label}) {l} ({how}) {key}: {why}"));
                 }
             }
         }

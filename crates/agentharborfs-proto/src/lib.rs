@@ -8,6 +8,7 @@
 
 pub mod dot_entries;
 pub mod fuse_preflight;
+pub mod handle_query;
 pub mod host_identity;
 pub mod messages;
 pub mod reparse;

@@ -693,29 +693,62 @@ pub fn query_by_name(path: &Path, class: u32, length: usize) -> Result<Vec<u8>, 
         security_descriptor: std::ptr::null(),
         security_quality_of_service: std::ptr::null(),
     };
-    // `u64` storage keeps the reply 8-aligned, as the kernel requires.
-    let mut storage = vec![0u64; length.div_ceil(8)];
+    query_into(length, |iosb, buffer| {
+        // SAFETY: every pointer is live for the call; the buffer is
+        // writable for `length` bytes.
+        unsafe { query(&object, iosb, buffer, length as u32, class) }
+    })
+    .map(|(reply, _)| reply)
+}
+
+/// What `NtQueryInformationFile` reports through `handle` in the information
+/// class `class` into a buffer of `length` bytes: `Ok` with the bytes it
+/// returned, or `Err` with the `NTSTATUS` the host answered. A handle the
+/// caller holds is open on its object whatever has become of the object's
+/// name since — a delete pending on it, a delete with POSIX semantics that
+/// took the name, a rename — so this answers for that object where
+/// [`query_by_name`] can only answer for what is at a name now (the WinFsp
+/// adapter asks it of its own handle on an object a program holds open,
+/// `agentharborfs_proto::handle_query`).
+/// <https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryinformationfile>
+pub fn query_handle_class(
+    handle: BorrowedHandle<'_>,
+    class: u32,
+    length: usize,
+) -> Result<Vec<u8>, i32> {
+    let handle: HANDLE = handle.as_raw_handle();
+    query_into(length, |iosb, buffer| {
+        // SAFETY: `handle` is borrowed for the call; the buffer is writable
+        // for `length` bytes.
+        unsafe { NtQueryInformationFile(handle, iosb, buffer, length as u32, class) }
+    })
+    .map(|(mut reply, returned)| {
+        reply.truncate(returned);
+        reply
+    })
+}
+
+/// Make a query whose reply is `length` bytes: `call` is given the
+/// `IO_STATUS_BLOCK` and an 8-aligned buffer of that size (as the kernel
+/// requires of a query's buffer) and returns the `NTSTATUS`. `Ok` with the
+/// whole buffer and the number of bytes the call returned, or `Err` with the
+/// failing status.
+fn query_into(
+    length: usize,
+    call: impl FnOnce(&mut IoStatusBlock, *mut core::ffi::c_void) -> i32,
+) -> Result<(Vec<u8>, usize), i32> {
+    let mut storage = vec![0u64; length.div_ceil(8).max(1)];
     let mut iosb = IoStatusBlock {
         status: 0,
         information: 0,
     };
-    // SAFETY: every pointer is live for the call; `storage` is writable for
-    // at least `length` bytes.
-    let status = unsafe {
-        query(
-            &object,
-            &mut iosb,
-            storage.as_mut_ptr().cast(),
-            length as u32,
-            class,
-        )
-    };
+    let status = call(&mut iosb, storage.as_mut_ptr().cast());
     if status < 0 {
         return Err(status);
     }
     // SAFETY: plain bytes of the `u64` storage, at least `length` of them.
     let reply: &[u8] = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast(), length) };
-    Ok(reply.to_vec())
+    Ok((reply.to_vec(), iosb.information.min(length)))
 }
 
 /// `STATUS_NAME_TOO_LONG`.
