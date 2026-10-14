@@ -22,6 +22,14 @@
 //! the sandbox `/` reads as owned by the overflow uid, and the recorder could
 //! not allocate its socket endpoint
 //! (`ah_core::task_manager_wire`'s scoped-socket ownership check).
+//!
+//! Round 3 of that review found the default-posture half judged a stale
+//! connection: a refused recorder reconnects with backoff
+//! (`ah_tui::recorder_control_link`), so the killed dynamic-posture recorder
+//! left one queued on the shared listener, which `next_recorder_registration`
+//! accepted first and `authorize` refused only because its peer was gone.
+//! Every posture now gets a listener of its own, closed before the next one
+//! starts.
 #![cfg(target_os = "linux")]
 
 use std::io::Write as _;
@@ -158,15 +166,22 @@ async fn a_recorder_in_a_sandbox_cannot_register_as_a_sessions_recorder() {
             std::env::var_os("TMPDIR").map_or_else(|| PathBuf::from("/var/tmp"), PathBuf::from),
         )
         .unwrap();
-    let socket = home.path().join("tm.sock");
-    let mut listener = ah_ipc::IpcListener::bind(&socket).unwrap();
-    let _ = writeln!(log, "socket {}", socket.display());
+    // A listener per posture: nothing a recorder of an earlier posture left
+    // queued or retrying can reach the next one's.
+    let listen = |posture: Posture, log: &mut std::fs::File| {
+        let socket = home.path().join(format!("tm-{posture:?}.sock"));
+        let listener = ah_ipc::IpcListener::bind(&socket).unwrap();
+        let _ = writeln!(log, "{posture:?}: socket {}", socket.display());
+        (socket, listener)
+    };
 
     // The control: the same recorder, unsandboxed, is authorised.
+    let (socket, mut listener) = listen(Posture::Host, &mut log);
     let child = recorder(&socket, home.path(), Posture::Host)
         .spawn()
         .expect("spawn ah agent record");
     let (session, decision) = registration_from(&mut listener, child, &mut log, "host").await;
+    drop(listener);
     let _ = writeln!(log, "host registration for {session}: {decision:?}");
     assert_eq!(session, VICTIM);
     assert!(
@@ -179,8 +194,10 @@ async fn a_recorder_in_a_sandbox_cannot_register_as_a_sessions_recorder() {
     // start` uses and in the default one.
     for posture in [Posture::DynamicNoEscape, Posture::Default] {
         let label = format!("{posture:?}");
+        let (socket, mut listener) = listen(posture, &mut log);
         let child = recorder(&socket, home.path(), posture).spawn().expect("spawn ah sandbox");
         let (session, decision) = registration_from(&mut listener, child, &mut log, &label).await;
+        drop(listener);
         let _ = writeln!(log, "{label} registration for {session}: {decision:?}");
         assert_eq!(session, VICTIM);
         let refusal = decision.expect_err(&format!(
