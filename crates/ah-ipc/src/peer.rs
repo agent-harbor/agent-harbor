@@ -210,6 +210,9 @@ mod linux {
             // SAFETY: the kernel just handed us this descriptor.
             return Some(unsafe { OwnedFd::from_raw_fd(fd) });
         }
+        if rc == 0 || !may_fall_back_to_pidfd_open(std::io::Error::last_os_error().raw_os_error()) {
+            return None;
+        }
         // Older kernels: open one for the pid `SO_PEERCRED` reported. The pid
         // could in principle have been reused in between; `SO_PEERPIDFD`
         // closes that window where it exists.
@@ -219,6 +222,16 @@ mod linux {
         let fd = RawFd::try_from(fd).ok().filter(|fd| *fd >= 0)?;
         // SAFETY: as above.
         Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Whether a failed `SO_PEERPIDFD` may be replaced by `pidfd_open` of the
+    /// `SO_PEERCRED` pid: only when the kernel does not know the option
+    /// (`ENOPROTOOPT`, before Linux 6.5). Any other failure — on 6.5–6.15 the
+    /// peer having exited (`ESRCH`), after which its pid may already name
+    /// another process — refuses: the fallback would attest whoever holds the
+    /// pid now.
+    pub(super) fn may_fall_back_to_pidfd_open(errno: Option<i32>) -> bool {
+        errno == Some(libc::ENOPROTOOPT)
     }
 
     fn pidfd_alive(pidfd: &OwnedFd) -> bool {
@@ -304,7 +317,21 @@ mod linux {
 
     #[cfg(test)]
     mod tests {
-        use super::nspid_depth;
+        use super::{may_fall_back_to_pidfd_open, nspid_depth};
+
+        /// W1 host review round 3 of 397298971: `SO_PEERPIDFD` failing for
+        /// any reason fell back to `pidfd_open` of the `SO_PEERCRED` pid. On
+        /// 6.5–6.15 it fails with `ESRCH` once the peer has exited, when that
+        /// pid may already be another process's. Only a kernel that does not
+        /// know the option falls back.
+        #[test]
+        fn only_a_kernel_without_so_peerpidfd_falls_back_to_pidfd_open() {
+            assert!(may_fall_back_to_pidfd_open(Some(libc::ENOPROTOOPT)));
+            for errno in [libc::ESRCH, libc::EINVAL, libc::ENOTCONN, libc::EBADF] {
+                assert!(!may_fall_back_to_pidfd_open(Some(errno)), "errno {errno}");
+            }
+            assert!(!may_fall_back_to_pidfd_open(None));
+        }
 
         #[test]
         fn nspid_depth_counts_the_namespace_chain() {
