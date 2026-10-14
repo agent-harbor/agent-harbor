@@ -37,7 +37,7 @@ of kilobytes, so none of these is expensive.
   unusable, explore it in a fork rather than in place.
 - **`ah agent command fork` is the in-session spelling, and from an agent's own
   shell it is the only one that works.** `ah session moment` and
-  `ah session branch` are the *operator* spellings: they address the local
+  `ah session branch` are the _operator_ spellings: they address the local
   daemon by name, and your shell is deliberately not given the coordinates to
   reach it — so from in here they answer "Session Not Found", or cannot reach a
   daemon at all. `fork` goes through the capability your launch bound for you,
