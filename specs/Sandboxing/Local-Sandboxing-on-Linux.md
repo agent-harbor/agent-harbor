@@ -105,11 +105,16 @@
   worktree's `commondir` do not make those directories host carve-outs: they
   belong to the same snapshot as the worktree. The boundary is a snapshot's
   extent, never a bind. A sandbox binds writable the launch directory, which
-  remains the process cwd, and, each as its own bind, the worktree above it and
-  the Git directory, common directory and object store that lie outside it —
-  what Git needs, and nothing beside it. Their common ancestor is not bound: for
-  a linked worktree of a repository elsewhere it is the home directory, for a
-  repo-tool member the workspace with every other member. Where the ZFS
+  remains the process cwd, and, each as its own bind, the Git directory, common
+  directory and object store that lie outside it, and a repo-tool project's
+  `rr-cache` (linked into `.repo/project-objects` beside its object store) —
+  what Git needs to commit, and nothing beside it. Not the worktree above a
+  launch in a subdirectory: Git commits without writing it, and it holds every
+  repository nested in it (`~/m/dev` holds ~150). Hooks a repo-tool layout
+  links into `project-objects` stay read-only. The common ancestor of these
+  directories is not bound either: for a linked worktree of a repository
+  elsewhere it is the home directory, for a repo-tool member the workspace with
+  every other member. Where the ZFS
   dataset-root bind above already presents the boundary, it is that bind; where
   the bind would otherwise be narrower than the boundary (a Btrfs snapshot), the
   view is bound over the boundary, and the Git binds are then the view's
@@ -133,10 +138,18 @@
   ZFS or Btrfs workspace by `ah agent start`), the Git binds are live host
   directories that the launch directory's own `.git` names — and an earlier
   agent in that directory could have rewritten it. They are bound only when
-  none is at or above the home directory (or `/`), the Git directory is not a
-  `.git` directory of another checkout, and a linked worktree's Git directory
-  is one of its common directory's `worktrees/*` whose `gitdir` names this
-  worktree back. Otherwise, as when the boundary cannot be resolved, only the
+  none is at or above the home directory (or `/`), the Git directory names this
+  worktree back, and the object store is the common directory's own. The Git
+  directory names the worktree back when it is the worktree's own `.git`
+  directory, a linked worktree's `worktrees/*` entry whose `gitdir` names it, a
+  repo-tool `<top>/.repo/projects/<path>.git` of the worktree `<top>/<path>`,
+  or one whose `core.worktree` names it (a submodule's); an agent can retarget
+  its own `.git`, but cannot write those markers in another repository. The
+  object store is the common directory's own when it lies in the common
+  directory or is the repo-tool `.repo/project-objects/<path>.git/objects` of a
+  `.repo/projects/<path>.git` common directory: `objects` is a link in a Git
+  directory the agent can write, and Git accepts any directory there.
+  Otherwise, as when the boundary cannot be resolved, only the
   launch directory is bound, with a warning, and Git reports the problem
   itself.
 

@@ -551,3 +551,174 @@ fn an_agent_at_a_git_provider_worktree_without_its_provider_writes_only_its_work
     git_provider_workspace_is_contained(false, true);
     git_provider_workspace_is_contained(true, true);
 }
+
+/// Run `script` in a static in-place sandbox (`--fs-snapshots disable`) at
+/// `cwd` with the home directory `home`; the sandbox must succeed.
+fn in_place_static(cwd: &Path, home: &Path, script: &str, log: &mut fs::File) -> String {
+    let ah_home = tempfile::tempdir().unwrap();
+    let output = run_sandboxed(
+        cwd,
+        &[
+            ("AH_HOME", ah_home.path().to_str().unwrap()),
+            ("HOME", home.to_str().unwrap()),
+            ("AH_TEST_BINDS", "live:disable"),
+            ("AH_TEST_STATIC", "1"),
+            ("AH_TEST_SCRIPT", script),
+        ],
+    );
+    writeln!(log, "sandbox: {output:?}").unwrap();
+    assert!(output.status.success(), "sandbox failed: {output:?}");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn assert_probed(stdout: &str, outcome: &str, path: &Path, hint: &Path) {
+    assert!(
+        stdout.lines().any(|line| line == format!("{outcome} {}", path.display())),
+        "{} must be {outcome}: {}",
+        path.display(),
+        hint.display()
+    );
+}
+
+/// In place from a subdirectory of a repository, Git commits, and neither the
+/// worktree above the launch directory nor a repository nested in it is
+/// writable: `~/m/dev` is itself a repository holding ~150 others.
+#[test]
+fn an_in_place_launch_in_a_subdirectory_binds_no_nested_repository() {
+    let fixture = tempfile::Builder::new()
+        .prefix("git-subdirectory-in-place-")
+        .tempdir_in(fixture_dir())
+        .unwrap();
+    let (mut log, log_path) = test_log("sandbox-subdirectory-in-place");
+    let home = fixture.path().join("home");
+    let outer = home.join("dev");
+    init_repository(&outer, &mut log);
+    init_repository(&outer.join("sib"), &mut log);
+    let notes = outer.join("notes");
+    fs::create_dir(&notes).unwrap();
+    let script = format!(
+        "git -c core.hooksPath=/dev/null commit --allow-empty -qm sandbox; echo committed; {}{}{}",
+        probe(&notes.join("planted")),
+        probe(&outer.join("sib/planted")),
+        probe(&outer.join("planted")),
+    );
+    let stdout = in_place_static(&notes, &home, &script, &mut log);
+    assert!(
+        stdout.lines().any(|line| line == "committed"),
+        "Git must commit in place: {}",
+        log_path.display()
+    );
+    assert_probed(&stdout, "written", &notes.join("planted"), &log_path);
+    assert_probed(&stdout, "sealed", &outer.join("sib/planted"), &log_path);
+    assert_probed(&stdout, "sealed", &outer.join("planted"), &log_path);
+    assert_eq!(
+        git(&outer, &["log", "-1", "--format=%s"], &mut log),
+        "sandbox"
+    );
+}
+
+/// A repo-tool workspace with members `x` and `y`, each Git directory in
+/// `.repo/projects` with its `objects` and `rr-cache` linked into
+/// `.repo/project-objects`, as `repo` lays them out.
+fn repo_tool_workspace(dev: &Path, log: &mut fs::File) {
+    for project in ["x", "y"] {
+        let member = dev.join(project);
+        init_repository(&member, log);
+        let git_dir = dev.join(".repo/projects").join(format!("{project}.git"));
+        let store = dev.join(".repo/project-objects").join(format!("{project}.git"));
+        fs::create_dir_all(git_dir.parent().unwrap()).unwrap();
+        fs::create_dir_all(store.join("rr-cache")).unwrap();
+        fs::rename(member.join(".git"), &git_dir).unwrap();
+        fs::rename(git_dir.join("objects"), store.join("objects")).unwrap();
+        for name in ["objects", "rr-cache"] {
+            std::os::unix::fs::symlink(
+                format!("../../project-objects/{project}.git/{name}"),
+                git_dir.join(name),
+            )
+            .unwrap();
+        }
+        std::os::unix::fs::symlink(
+            format!("../.repo/projects/{project}.git"),
+            member.join(".git"),
+        )
+        .unwrap();
+    }
+}
+
+/// In place in a repo-tool member, Git commits and rerere can record: the
+/// project's `rr-cache` in `project-objects` is bound. Its siblings are not.
+#[test]
+fn an_in_place_repo_tool_member_binds_its_rr_cache() {
+    let fixture = tempfile::Builder::new()
+        .prefix("git-repo-tool-in-place-")
+        .tempdir_in(fixture_dir())
+        .unwrap();
+    let (mut log, log_path) = test_log("sandbox-repo-tool-in-place");
+    let home = fixture.path().join("home");
+    let dev = home.join("dev");
+    repo_tool_workspace(&dev, &mut log);
+    let x = dev.join("x");
+    let store = dev.join(".repo/project-objects/x.git");
+    let script = format!(
+        "git -c core.hooksPath=/dev/null commit --allow-empty -qm sandbox; echo committed; {}{}{}",
+        probe(&store.join("rr-cache/planted")),
+        probe(&store.join("planted")),
+        probe(&dev.join("y/planted")),
+    );
+    let stdout = in_place_static(&x, &home, &script, &mut log);
+    assert!(
+        stdout.lines().any(|line| line == "committed"),
+        "Git must commit in place: {}",
+        log_path.display()
+    );
+    assert_probed(
+        &stdout,
+        "written",
+        &store.join("rr-cache/planted"),
+        &log_path,
+    );
+    assert_probed(&stdout, "sealed", &store.join("planted"), &log_path);
+    assert_probed(&stdout, "sealed", &dev.join("y/planted"), &log_path);
+}
+
+/// An earlier in-place agent can rewrite the links in the Git directory it was
+/// given; Git accepts any directory as `objects`. The next in-place launch
+/// must not bind what they name: a directory of the home directory, another
+/// project's object store, or (through `.git`) another project's Git
+/// directory. Git then cannot write there, and nothing is planted.
+#[test]
+fn an_in_place_launch_does_not_bind_a_retargeted_object_store_or_git_directory() {
+    let fixture = tempfile::Builder::new()
+        .prefix("git-retargeted-in-place-")
+        .tempdir_in(fixture_dir())
+        .unwrap();
+    let (mut log, log_path) = test_log("sandbox-retargeted-in-place");
+    let home = fixture.path().join("home");
+    let secret = home.join("secret");
+    fs::create_dir_all(&secret).unwrap();
+
+    let plain = home.join("plain");
+    init_repository(&plain, &mut log);
+    fs::rename(plain.join(".git/objects"), home.join("plain-objects")).unwrap();
+    std::os::unix::fs::symlink(&secret, plain.join(".git/objects")).unwrap();
+    let stdout = in_place_static(&plain, &home, &probe(&secret.join("planted")), &mut log);
+    assert_probed(&stdout, "sealed", &secret.join("planted"), &log_path);
+
+    let dev = home.join("dev");
+    repo_tool_workspace(&dev, &mut log);
+    let x = dev.join("x");
+    let objects = dev.join(".repo/projects/x.git/objects");
+    let y_objects = dev.join(".repo/project-objects/y.git/objects");
+    fs::remove_file(&objects).unwrap();
+    std::os::unix::fs::symlink("../../project-objects/y.git/objects", &objects).unwrap();
+    let stdout = in_place_static(&x, &home, &probe(&y_objects.join("planted")), &mut log);
+    assert_probed(&stdout, "sealed", &y_objects.join("planted"), &log_path);
+
+    fs::remove_file(&objects).unwrap();
+    std::os::unix::fs::symlink("../../project-objects/x.git/objects", &objects).unwrap();
+    fs::remove_file(x.join(".git")).unwrap();
+    std::os::unix::fs::symlink("../.repo/projects/y.git", x.join(".git")).unwrap();
+    let y_git = dev.join(".repo/projects/y.git");
+    let stdout = in_place_static(&x, &home, &probe(&y_git.join("planted")), &mut log);
+    assert_probed(&stdout, "sealed", &y_git.join("planted"), &log_path);
+}
