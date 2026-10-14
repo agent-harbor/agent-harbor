@@ -167,6 +167,79 @@ branch, is replaced). A transport that hands the kernel or a process a
 descriptor onto content (FUSE passthrough, WinFsp, interposed `open`) gets
 a descriptor onto the stream's blob, after the copy-on-write clone above.
 
+### Moving interpose content into the store (proposed)
+
+Status: proposed, awaiting a decision between the options below. Nothing
+here is implemented; interpose cores are refused by `open_persistent`.
+
+**How interpose stores content today.** One upper directory per daemon,
+mirroring workspace paths (`<backstore root>/<path>`), is the only copy of
+the content of every file an interposed process wrote; file nodes carry no
+stream, and an empty stream map is what marks a node as passthrough. All
+branches a daemon serves share that directory, so dropping a branch has to
+delete its entries from disk. The shim sends path operations (open, stat,
+readdir, rename, unlink, mkdir, links, xattrs) to the daemon, but the
+process reads, writes and maps the descriptor it gets back natively, and
+the core learns sizes and new entries lazily (an `fstat` of a cached
+descriptor, a reconcile on `NotFound`, a union of the upper directory into
+readdir). On Linux the sandbox also bind-mounts the upper directory over
+the workspace, so whatever bypasses the shim (static binaries, raw
+syscalls, `exec`, the kernel's own name lookups) reads and writes the
+upper directory directly. Windows hands out handles onto the upper copy
+and rewrites the names the kernel reports for them.
+
+**Why blobs alone do not replace it.** Blobs are named by id, not by path.
+Whatever bypasses the shim needs a path tree that the kernel resolves, and
+a descriptor onto a blob that is shared with a snapshot can be written
+without the core seeing it, which would change the snapshot.
+
+Options:
+
+- **A. A file system mount replaces the bind mount (recommended).** On
+  Linux the sandbox mounts the branch through FUSE (the FUSE host, or
+  the daemon serving FUSE) instead of bind-mounting an upper directory,
+  so access that bypasses the shim also goes through the core. The shim
+  keeps its fast path: a hooked open gets a descriptor onto the stream's
+  blob after the copy-on-write clone (as FUSE passthrough already does).
+  On macOS, where nothing is bind-mounted, hooked opens get blob
+  descriptors and `exec` stages from the blob. On Windows the daemon
+  duplicates a handle onto the blob and the name rewriting maps the blob
+  back to its workspace name per handle. The upper directory, its
+  reconciliation, and the per-branch disk cleanup all go away. Cost: the
+  Linux sandbox needs FUSE (`/dev/fuse` inside it, and an unprivileged
+  FUSE mount in its user namespace, available since Linux 4.18), and
+  unhooked I/O pays FUSE's per-operation overhead.
+- **B. A per-branch working tree as a cache over blobs.** Each branch gets
+  its own path-mirrored tree (fixing the shared-upper problem). Files in
+  it are ingested into blobs at each commit or snapshot (a reflink where
+  the file system supports it, a copy otherwise). The bind mount stays.
+  Cost: a snapshot is O(changed files), not O(1); a crash loses writes
+  since the last ingestion even when they were `fsync`ed through an
+  unhooked descriptor; there are two sources of truth to keep consistent.
+- **C. Keep interpose scratch-only.** Interpose sessions stay on scratch
+  backstores, and persistent branches are served only through FUSE,
+  WinFsp and FSKit. This is the current state, written down as a
+  decision.
+
+Under A, the work splits into phases, each gated by real-process tests
+with no mocks:
+
+1. **Core.** In a persistent core, an interposed open returns a
+   descriptor onto the stream's blob (after the copy-on-write clone), and
+   new files get streams. Gate: the interpose end-to-end tests
+   (`agentharborfs-e2e-tests`, `interpose_end_to_end_*`) on a persistent
+   store, plus the Persistence § Testing cases over interpose.
+2. **Linux sandbox.** A FUSE mount replaces the bind mount. Gate: the
+   `ah-cli` `sandbox_workspace_agentharborfs_linux` tests, including
+   static binaries and `exec` of a file the sandbox created.
+3. **Windows.** Handles onto blobs and per-handle name mapping. Gate: the
+   WinFsp/interpose Windows tests on a Windows host (with AH9.5).
+4. **macOS.** Blob descriptors and `exec` staging from blobs. Gate: the
+   macOS interpose end-to-end tests on a macOS host.
+
+The upper directory and its reconciliation code are removed when the last
+platform has moved.
+
 ## Transactions and durability
 
 - Mutations accumulate in memory and are committed to the store in
