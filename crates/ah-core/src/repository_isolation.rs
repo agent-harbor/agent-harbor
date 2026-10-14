@@ -65,6 +65,35 @@ fn git_path(cwd: &Path, args: &[&str]) -> Result<PathBuf> {
     fs::canonicalize(&path).with_context(|| format!("resolve Git metadata {}", path.display()))
 }
 
+/// The worktree of the repository Git uses for the canonical directory `cwd`,
+/// or `None` when no `.git` marker is above it. Refuses a `.git` marker Git
+/// cannot open, or one Git resolves past to some enclosing repository (a
+/// dangling `x/.git -> ../.repo/projects/x.git` inside another checkout), and a
+/// directory inside a Git directory: in each case `git rev-parse` alone would
+/// silently answer with the wrong repository, or none.
+pub fn usable_worktree(cwd: &Path) -> Result<Option<PathBuf>> {
+    if let Some(git_dir) = cwd.ancestors().find(|dir| dir.file_name() == Some(".git".as_ref())) {
+        bail!(
+            "not a usable git repository at {}: it is inside the Git directory {}",
+            cwd.display(),
+            git_dir.display()
+        );
+    }
+    let marker = cwd.ancestors().find(|dir| fs::symlink_metadata(dir.join(".git")).is_ok());
+    let Some(marker) = marker else {
+        return Ok(None);
+    };
+    let worktree = git_path(cwd, &["rev-parse", "--show-toplevel"])?;
+    if worktree != marker {
+        bail!(
+            "not a usable git repository at {}: Git discovered {} instead",
+            marker.display(),
+            worktree.display()
+        );
+    }
+    Ok(Some(worktree))
+}
+
 impl RepositoryIsolation {
     /// The smallest directory holding the launch directory, its repository's
     /// worktree and every Git metadata directory — what Git needs, and nothing
@@ -74,25 +103,7 @@ impl RepositoryIsolation {
     /// enclosing, unrelated repository. No marker is fine for non-Git projects.
     pub fn discover(cwd: &Path) -> Result<Self> {
         let cwd = fs::canonicalize(cwd).context("resolve launch directory")?;
-        if let Some(git_dir) = cwd.ancestors().find(|dir| dir.file_name() == Some(".git".as_ref()))
-        {
-            bail!(
-                "not a usable git repository at {}: the launch directory is inside the Git \
-                 directory {}",
-                cwd.display(),
-                git_dir.display()
-            );
-        }
-        let marker = cwd.ancestors().find(|dir| fs::symlink_metadata(dir.join(".git")).is_ok());
-        let repository = if let Some(marker) = marker {
-            let worktree = git_path(&cwd, &["rev-parse", "--show-toplevel"])?;
-            if worktree != marker {
-                bail!(
-                    "not a usable git repository at {}: Git discovered {} instead",
-                    marker.display(),
-                    worktree.display()
-                );
-            }
+        let repository = if let Some(worktree) = usable_worktree(&cwd)? {
             let git_dir = git_path(&cwd, &["rev-parse", "--absolute-git-dir"])?;
             let common_dir = git_path(
                 &cwd,

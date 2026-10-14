@@ -1138,8 +1138,9 @@ export async function runReviewFanOut(
   try {
     execution = policy.resolveExecution(invocation, plan.reviewers, plan.launcher);
   } catch (err) {
-    events.emit({ event: 'settled', failed: true, attempts: [] });
-    console.error(`Error: ${errorText(err)}`);
+    const failure = errorText(err);
+    events.emit({ event: 'settled', failed: true, failure, attempts: [] });
+    console.error(`Error: ${failure}`);
     return 1;
   }
   const state: RunState = {
@@ -1169,7 +1170,7 @@ export async function runReviewFanOut(
     }
   } catch (err) {
     failure = errorText(err);
-    events.emit({ event: 'settled', failed: true, attempts: state.ledger.snapshot() });
+    events.emit({ event: 'settled', failed: true, failure, attempts: state.ledger.snapshot() });
   }
 
   if (failure !== undefined) {
@@ -1212,7 +1213,12 @@ async function runDirect(state: RunState, plans: ReviewerPlan[]): Promise<string
     console.log('All review agents completed with pass verdicts.');
     return undefined;
   });
-  events.emit({ event: 'settled', failed: error !== undefined, attempts: ledger.snapshot() });
+  events.emit({
+    event: 'settled',
+    failed: error !== undefined,
+    failure: error,
+    attempts: ledger.snapshot(),
+  });
   return error;
 }
 
@@ -1508,6 +1514,7 @@ async function runPrepared(
     verdicts,
     phases: phases.toJSON(),
     unexplainedReviewerFailure,
+    failure: runError,
     childrenReleased: teardownError === undefined || keep,
     keep,
     attempts: ledger.snapshot(),

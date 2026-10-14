@@ -507,6 +507,21 @@ PROMPT TEMPLATE AND PROJECT INSTRUCTION RULES
       only thing that names what a reconciler would have to reach, and the
       report says so rather than leaving it to a `sessions` query.
 
+  A subject checkout that is not a usable Git repository — Git cannot open its
+  `.git`, or resolves it to some enclosing repository, or the command runs
+  inside a Git directory — is refused before the run exists: before its run
+  directory, its session or any reviewer, like any other refused
+  configuration. The refusal names the checkout and Git's reason. It is decided
+  from the checkout's own `.git` marker, not from `git rev-parse
+  --show-toplevel`, which answers with the enclosing repository. Workspace
+  preparation likewise checks that each isolated checkout is a working
+  repository on its own (Local-Sandboxing-on-Linux.md § "Repository
+  boundary") before a reviewer is handed it. Every reviewer stays in the run's
+  worker tally whatever ended it: a reviewer's `fail` is reported as that
+  reviewer's failure, the peers it cancelled as cancelled, and a reviewer that
+  never started as cancelled. None of that is reported as a setup failure or
+  as "every worker passed".
+
 EXAMPLES
   # Review current changes
   ah review changes

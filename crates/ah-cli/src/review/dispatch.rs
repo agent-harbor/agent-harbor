@@ -201,6 +201,15 @@ fn resolve(
     ah_lib: &AhLib,
     command_line: &super::CommandLineAhLib,
 ) -> anyhow::Result<Option<Resolved>> {
+    // review.md § "WHAT A RUN REPORTS ABOUT ITSELF": a subject checkout Git
+    // cannot open is refused before the run exists. `git rev-parse` alone
+    // cannot tell: with a dangling `.git` link it answers with whatever
+    // repository encloses the checkout, and the review would run on that.
+    let cwd = std::env::current_dir()
+        .and_then(|cwd| cwd.canonicalize())
+        .context("failed to resolve the review's working directory")?;
+    ah_core::repository_isolation::usable_worktree(&cwd)
+        .context("refusing to review this checkout")?;
     let repo_root = git_repo_root()?;
     // `.ah/ah-lib-overlay` is the project convention prompts already honour
     // (`specs/CLI/review.md` § "PROMPT TEMPLATE AND PROJECT INSTRUCTION RULES").
