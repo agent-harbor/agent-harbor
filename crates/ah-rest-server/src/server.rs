@@ -3094,6 +3094,7 @@ async fn boot_real_hosted_cell(
         PreparedHostedServingParams, boot_prepared_hosted_serving_cell,
     };
     use ah_platform_api::third_party::flags::ThirdPartyFeatureFlagRequest;
+    use ah_platform_api::third_party::relay::topology::RelayStoreTopology;
 
     // The KEK + JWT trust were validated up front; surface a precise error if a
     // caller somehow reached here without them rather than panicking.
@@ -3174,6 +3175,11 @@ async fn boot_real_hosted_cell(
         // added to the params type cannot silently default this one.
         third_party_flags: ThirdPartyFeatureFlagRequest::none(),
         third_party_harness_dir: None,
+        // M26, closing M12 residual 3: the deployment topology the relay's three
+        // per-process stores are sound under. Spelled out rather than defaulted,
+        // because `RelayStoreTopology` has no `Default` — a deployment has to
+        // answer, and this access point serves one process.
+        relay_store_topology: RelayStoreTopology::SingleReplica,
     };
 
     boot_prepared_hosted_serving_cell(params).await.map_err(|err| {
