@@ -24,6 +24,20 @@
 //!
 //! Object versions are serialized as JSON documents in `objects.data`; a
 //! `NULL` document is a removal.
+//!
+//! # Reclaiming content
+//!
+//! `blob_refs` indexes which blobs each stored object version names, so a
+//! scope's removal can tell which of its blobs nothing else references any
+//! more without reading every other scope: [`Store::delete_branch`] and
+//! [`Store::delete_snapshot`] return those blobs, and the caller removes
+//! them once the transaction has committed. A crash in between leaves them
+//! for the sweep on the next open.
+//!
+//! A blob a branch stopped referencing (its file was replaced or unlinked)
+//! may still be open in that branch, so it is not removed then: `garbage`
+//! records it against the branch, and it is removed with the branch, or by
+//! the sweep on the next open, whichever comes first.
 
 use crate::config::{MaterializationMode, PathPolicyConfig};
 use crate::error::FsError;
@@ -39,7 +53,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Bumped on any incompatible change to the layout below.
-const FORMAT_VERSION: i64 = 1;
+///
+/// 2 added `blob_refs` and `garbage`; a format-1 store is upgraded when it
+/// is opened.
+const FORMAT_VERSION: i64 = 2;
 const LOCK_FILE: &str = "store.lock";
 const META_FILE: &str = "meta.sqlite";
 
@@ -378,17 +395,25 @@ impl Store {
                  scope TEXT NOT NULL, node INTEGER NOT NULL, data TEXT,
                  PRIMARY KEY (scope, node));
              CREATE TABLE IF NOT EXISTS branches (id TEXT PRIMARY KEY, record TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS snapshots (id TEXT PRIMARY KEY, record TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS snapshots (id TEXT PRIMARY KEY, record TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS blob_refs (
+                 scope TEXT NOT NULL, node INTEGER NOT NULL, blob INTEGER NOT NULL,
+                 PRIMARY KEY (scope, node, blob));
+             CREATE INDEX IF NOT EXISTS blob_refs_by_blob ON blob_refs(blob);
+             CREATE TABLE IF NOT EXISTS garbage (
+                 scope TEXT NOT NULL, blob INTEGER NOT NULL, PRIMARY KEY (scope, blob));",
         )
         .map_err(db_err)?;
-        let store = Self { conn, _lock: lock };
+        let mut store = Self { conn, _lock: lock };
         let version: Option<String> = store.meta("format_version")?;
         let Some(version) = version else {
             store.set_meta("format_version", &FORMAT_VERSION.to_string())?;
             store.set_meta("fingerprint", fingerprint)?;
             return Ok((store, None));
         };
-        if version != FORMAT_VERSION.to_string() {
+        if version == "1" {
+            store.upgrade_from_format_1()?;
+        } else if version != FORMAT_VERSION.to_string() {
             return Err(FsError::Io(std::io::Error::other(format!(
                 "AgentHarborFS store format {version} is not supported (expected {FORMAT_VERSION})"
             ))));
@@ -400,8 +425,66 @@ impl Store {
                  not {fingerprint:?}; refusing to reinterpret it"
             ))));
         }
+        store.tidy_on_open()?;
         let loaded = store.load()?;
         Ok((store, Some(loaded)))
+    }
+
+    /// Format 1 had no `blob_refs`: index every stored version's blobs.
+    fn upgrade_from_format_1(&mut self) -> FsResult<()> {
+        let txn = self.txn()?;
+        {
+            let mut select = txn
+                .prepare("SELECT scope, node, data FROM objects WHERE data IS NOT NULL")
+                .map_err(db_err)?;
+            let mut insert = txn
+                .prepare("INSERT OR IGNORE INTO blob_refs(scope, node, blob) VALUES (?1, ?2, ?3)")
+                .map_err(db_err)?;
+            let rows = select
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(db_err)?;
+            for row in rows {
+                let (scope, node, data) = row.map_err(db_err)?;
+                let p: PNode = serde_json::from_str(&data).map_err(json_err)?;
+                if let PKind::File(streams) = p.kind {
+                    for stream in streams {
+                        insert.execute(params![scope, node, stream.blob as i64]).map_err(db_err)?;
+                    }
+                }
+            }
+        }
+        txn.execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'format_version'",
+            params![FORMAT_VERSION.to_string()],
+        )
+        .map_err(db_err)?;
+        txn.commit().map_err(db_err)
+    }
+
+    /// Rows of a scope that no longer exists (a commit that raced the
+    /// scope's deletion in an older build) would keep their blobs alive.
+    /// `garbage` is cleared: no file is open any more, and the sweep that
+    /// follows every open removes every unreferenced blob.
+    fn tidy_on_open(&mut self) -> FsResult<()> {
+        let txn = self.txn()?;
+        txn.execute("DELETE FROM garbage", []).map_err(db_err)?;
+        txn.execute(
+            "DELETE FROM objects WHERE scope NOT IN (SELECT scope FROM scopes)",
+            [],
+        )
+        .map_err(db_err)?;
+        txn.execute(
+            "DELETE FROM blob_refs WHERE scope NOT IN (SELECT scope FROM scopes)",
+            [],
+        )
+        .map_err(db_err)?;
+        txn.commit().map_err(db_err)
     }
 
     fn meta(&self, key: &str) -> FsResult<Option<String>> {
@@ -551,14 +634,17 @@ impl Store {
     }
 
     /// Commit changed objects and the current branch records.
+    /// `released` names blobs branch versions stopped naming since the
+    /// last commit; those nothing references become the branch's garbage.
     pub(crate) fn commit(
         &mut self,
         changes: &[(BranchId, NodeId, Option<Node>)],
+        released: &[(BranchId, ContentId)],
         branches: &[Branch],
         next_node_id: u64,
     ) -> FsResult<()> {
         let txn = self.txn()?;
-        write_objects(&txn, changes)?;
+        write_objects(&txn, changes, released)?;
         write_branches(&txn, branches)?;
         txn.execute(
             "INSERT INTO meta(key, value) VALUES ('next_node_id', ?1)
@@ -603,7 +689,7 @@ impl Store {
         let b = scope_key(branch.into());
         let s = scope_key(snapshot.id.into());
         let txn = self.txn()?;
-        write_objects(&txn, changes)?;
+        write_objects(&txn, changes, &[])?;
         let base: Option<String> = txn
             .query_row(
                 "SELECT base FROM scopes WHERE scope = ?1",
@@ -624,6 +710,11 @@ impl Store {
         )
         .map_err(db_err)?;
         txn.execute(
+            "UPDATE blob_refs SET scope = ?1 WHERE scope = ?2",
+            params![s, b],
+        )
+        .map_err(db_err)?;
+        txn.execute(
             "INSERT INTO scopes(scope, base) VALUES (?1, ?2)
              ON CONFLICT(scope) DO UPDATE SET base = excluded.base",
             params![b, s],
@@ -637,10 +728,24 @@ impl Store {
         txn.commit().map_err(db_err)
     }
 
-    /// Forget a branch and its delta.
-    pub(crate) fn delete_branch(&mut self, branch: BranchId) -> FsResult<()> {
+    /// Forget a branch and its delta. Returns the blobs nothing references
+    /// any more; the caller removes them.
+    pub(crate) fn delete_branch(&mut self, branch: BranchId) -> FsResult<Vec<u64>> {
         let b = scope_key(branch.into());
         let txn = self.txn()?;
+        let mut candidates = blobs_of_scope(&txn, &b)?;
+        {
+            let mut stmt =
+                txn.prepare("SELECT blob FROM garbage WHERE scope = ?1").map_err(db_err)?;
+            let rows = stmt.query_map(params![b], |r| r.get::<_, i64>(0)).map_err(db_err)?;
+            for row in rows {
+                candidates.push(row.map_err(db_err)? as u64);
+            }
+        }
+        txn.execute("DELETE FROM garbage WHERE scope = ?1", params![b])
+            .map_err(db_err)?;
+        txn.execute("DELETE FROM blob_refs WHERE scope = ?1", params![b])
+            .map_err(db_err)?;
         txn.execute("DELETE FROM objects WHERE scope = ?1", params![b])
             .map_err(db_err)?;
         txn.execute("DELETE FROM scopes WHERE scope = ?1", params![b]).map_err(db_err)?;
@@ -649,13 +754,18 @@ impl Store {
             params![branch.to_string()],
         )
         .map_err(db_err)?;
-        txn.commit().map_err(db_err)
+        let unreferenced = unreferenced(&txn, candidates)?;
+        txn.commit().map_err(db_err)?;
+        Ok(unreferenced)
     }
 
     /// Forget a snapshot, folding its delta into every scope based on it.
-    pub(crate) fn delete_snapshot(&mut self, snapshot: SnapshotId) -> FsResult<()> {
+    /// Returns the blobs nothing references any more (those of versions
+    /// every dependent had replaced); the caller removes them.
+    pub(crate) fn delete_snapshot(&mut self, snapshot: SnapshotId) -> FsResult<Vec<u64>> {
         let s = scope_key(snapshot.into());
         let txn = self.txn()?;
+        let candidates = blobs_of_scope(&txn, &s)?;
         let base: Option<String> = txn
             .query_row(
                 "SELECT base FROM scopes WHERE scope = ?1",
@@ -672,7 +782,15 @@ impl Store {
             rows.collect::<Result<_, _>>().map_err(db_err)?
         };
         for child in &children {
-            // The child's own rows win over the snapshot's.
+            // The child's own rows win over the snapshot's. The references
+            // move first, while the child's own rows still tell which.
+            txn.execute(
+                "INSERT OR IGNORE INTO blob_refs(scope, node, blob)
+                 SELECT ?1, node, blob FROM blob_refs WHERE scope = ?2
+                 AND node NOT IN (SELECT node FROM objects WHERE scope = ?1)",
+                params![child, s],
+            )
+            .map_err(db_err)?;
             txn.execute(
                 "INSERT OR IGNORE INTO objects(scope, node, data)
                  SELECT ?1, node, data FROM objects WHERE scope = ?2",
@@ -685,6 +803,8 @@ impl Store {
             )
             .map_err(db_err)?;
         }
+        txn.execute("DELETE FROM blob_refs WHERE scope = ?1", params![s])
+            .map_err(db_err)?;
         txn.execute("DELETE FROM objects WHERE scope = ?1", params![s])
             .map_err(db_err)?;
         txn.execute("DELETE FROM scopes WHERE scope = ?1", params![s]).map_err(db_err)?;
@@ -693,32 +813,48 @@ impl Store {
             params![hex::encode(snapshot.0)],
         )
         .map_err(db_err)?;
-        txn.commit().map_err(db_err)
+        let unreferenced = unreferenced(&txn, candidates)?;
+        txn.commit().map_err(db_err)?;
+        Ok(unreferenced)
     }
 
     /// Every blob the stored objects reference.
     pub(crate) fn referenced_blobs(&self) -> FsResult<HashSet<u64>> {
-        let mut out = HashSet::new();
-        let mut stmt = self
-            .conn
-            .prepare("SELECT data FROM objects WHERE data IS NOT NULL")
-            .map_err(db_err)?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(db_err)?;
-        for row in rows {
-            let data = row.map_err(db_err)?;
-            if let PKind::File(streams) =
-                serde_json::from_str::<PNode>(&data).map_err(json_err)?.kind
-            {
-                out.extend(streams.iter().map(|s| s.blob));
-            }
-        }
-        Ok(out)
+        let mut stmt = self.conn.prepare("SELECT DISTINCT blob FROM blob_refs").map_err(db_err)?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0)).map_err(db_err)?;
+        rows.map(|r| r.map(|b| b as u64).map_err(db_err)).collect()
     }
+}
+
+/// The blobs the rows of `scope` name.
+fn blobs_of_scope(txn: &Transaction<'_>, scope: &str) -> FsResult<Vec<u64>> {
+    let mut stmt = txn
+        .prepare("SELECT DISTINCT blob FROM blob_refs WHERE scope = ?1")
+        .map_err(db_err)?;
+    let rows = stmt.query_map(params![scope], |r| r.get::<_, i64>(0)).map_err(db_err)?;
+    rows.map(|r| r.map(|b| b as u64).map_err(db_err)).collect()
+}
+
+/// Those of `candidates` no row references.
+fn unreferenced(txn: &Transaction<'_>, candidates: Vec<u64>) -> FsResult<Vec<u64>> {
+    let mut stmt = txn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM blob_refs WHERE blob = ?1)")
+        .map_err(db_err)?;
+    let mut out = Vec::new();
+    for blob in candidates {
+        let referenced: bool =
+            stmt.query_row(params![blob as i64], |r| r.get(0)).map_err(db_err)?;
+        if !referenced {
+            out.push(blob);
+        }
+    }
+    Ok(out)
 }
 
 fn write_objects(
     txn: &Transaction<'_>,
     changes: &[(BranchId, NodeId, Option<Node>)],
+    released: &[(BranchId, ContentId)],
 ) -> FsResult<()> {
     let mut stmt = txn
         .prepare_cached(
@@ -726,12 +862,55 @@ fn write_objects(
              ON CONFLICT(scope, node) DO UPDATE SET data = excluded.data",
         )
         .map_err(db_err)?;
+    let mut previous = txn
+        .prepare_cached("SELECT blob FROM blob_refs WHERE scope = ?1 AND node = ?2")
+        .map_err(db_err)?;
+    let mut forget = txn
+        .prepare_cached("DELETE FROM blob_refs WHERE scope = ?1 AND node = ?2")
+        .map_err(db_err)?;
+    let mut dropped: Vec<(String, u64)> =
+        released.iter().map(|(b, id)| (scope_key((*b).into()), id.0)).collect();
+    let mut refer = txn
+        .prepare_cached("INSERT OR IGNORE INTO blob_refs(scope, node, blob) VALUES (?1, ?2, ?3)")
+        .map_err(db_err)?;
     for (branch, id, node) in changes {
+        let scope = scope_key((*branch).into());
         // A removal is recorded as a NULL version: the object may come
         // from the branch's base, and must stay removed there.
         let data = node.as_ref().map(encode_node).transpose()?;
-        stmt.execute(params![scope_key((*branch).into()), id.0 as i64, data])
+        stmt.execute(params![scope, id.0 as i64, data]).map_err(db_err)?;
+        let old = previous
+            .query_map(params![scope, id.0 as i64], |r| r.get::<_, i64>(0))
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
             .map_err(db_err)?;
+        dropped.extend(old.into_iter().map(|b| (scope.clone(), b as u64)));
+        forget.execute(params![scope, id.0 as i64]).map_err(db_err)?;
+        if let Some(Node {
+            kind: NodeKind::File { streams },
+            ..
+        }) = node
+        {
+            for stream in streams.values() {
+                refer
+                    .execute(params![scope, id.0 as i64, stream.content_id.0 as i64])
+                    .map_err(db_err)?;
+            }
+        }
+    }
+    // Blobs no version names any more, once every change is written.
+    let mut referenced = txn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM blob_refs WHERE blob = ?1)")
+        .map_err(db_err)?;
+    let mut collect = txn
+        .prepare_cached("INSERT OR IGNORE INTO garbage(scope, blob) VALUES (?1, ?2)")
+        .map_err(db_err)?;
+    for (scope, blob) in dropped {
+        let still: bool =
+            referenced.query_row(params![blob as i64], |r| r.get(0)).map_err(db_err)?;
+        if !still {
+            collect.execute(params![scope, blob as i64]).map_err(db_err)?;
+        }
     }
     Ok(())
 }

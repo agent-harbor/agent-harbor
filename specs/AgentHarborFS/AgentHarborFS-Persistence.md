@@ -141,6 +141,22 @@ can reach it. `branch.delete` and `snapshot.delete` remove the root
 reference and reclaim what became unreachable; `snapshot.delete` of a
 snapshot that a live branch was created from is refused, as today.
 
+- The store indexes which blobs each stored object version names, so a
+  deletion finds the blobs nothing else references without reading other
+  branches and snapshots. The deletion commits first; the blobs are
+  removed after its transaction (a crash in between leaves them to the
+  sweep on the next open).
+- Deleting a branch reclaims everything the branch alone wrote, including
+  content it later replaced or unlinked. Deleting a snapshot reclaims the
+  content every branch built on it had replaced.
+- Content a live branch replaced or unlinked is not removed at once,
+  because the branch may still have it open. It is recorded against the
+  branch and removed when the branch is deleted, or by the sweep on the
+  next open, whichever comes first.
+- A blob that cannot be removed when it is reclaimed (open elsewhere on a
+  platform that refuses removing open files) is left to the sweep on the
+  next open.
+
 ## Transports
 
 Every transport reaches the same core and the same store; none changes how

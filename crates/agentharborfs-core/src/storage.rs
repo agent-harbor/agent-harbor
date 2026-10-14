@@ -274,9 +274,11 @@ impl InMemoryBackend {
     ///     Two branches then share one `ContentId` at refcount 1, so deleting
     ///     in either would free content the other is still reading.
     ///
-    /// The real gap is that bulk discard is not implemented either:
-    /// `FsCore::branch_delete` reclaims nothing (it has its own TODO), and
-    /// per-branch backing storage does not exist yet. Tracked as M7 in
+    /// Bulk discard exists for persistent stores: `FsCore::branch_delete`
+    /// and `snapshot_delete` remove the blobs no remaining branch or
+    /// snapshot references (specs/AgentHarborFS/AgentHarborFS-Persistence.md
+    /// § Reclaiming space). Scratch cores, this backend included, still
+    /// reclaim nothing; tracked as M7 in
     /// milestones/AgentHarborFS/Adapter-Thinning.milestones.org.
     #[allow(dead_code)]
     fn decrement_refcount(&self, id: ContentId) {

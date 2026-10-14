@@ -6586,7 +6586,12 @@ impl FsCore {
     }
 
     pub fn snapshot_delete(&self, snapshot_id: SnapshotId) -> FsResult<()> {
-        let mut store = self.persistence.as_ref().map(|p| p.lock_store());
+        self.snapshot_delete_reclaiming(snapshot_id).map(|_| ())
+    }
+
+    /// [`Self::snapshot_delete`], returning the bytes of content reclaimed.
+    fn snapshot_delete_reclaiming(&self, snapshot_id: SnapshotId) -> FsResult<u64> {
+        let mut store = self.persistence.as_ref().map(|p| p.lock_store_committed()).transpose()?;
         let mut snapshots = self.snapshots.lock().unwrap();
         let branches = self.branches.lock().unwrap();
 
@@ -6598,16 +6603,18 @@ impl FsCore {
         }
 
         if !snapshots.contains_key(&snapshot_id) {
-            return Ok(());
+            return Ok(0);
         }
-        if let Some(store) = store.as_mut() {
-            store.delete_snapshot(snapshot_id)?;
-        }
+        let unreferenced = match store.as_mut() {
+            Some(store) => store.delete_snapshot(snapshot_id)?,
+            None => Vec::new(),
+        };
         snapshots.remove(&snapshot_id);
         drop(branches);
         drop(snapshots);
         self.nodes.lock().unwrap().drop_table(snapshot_id);
-        Ok(())
+        drop(store);
+        Ok(self.persistence.as_ref().map_or(0, |p| p.reclaim(&unreferenced)))
     }
 
     // Branch operations
@@ -6944,17 +6951,22 @@ impl FsCore {
     /// (`branch_create_from_current`) once no branch is created from it any
     /// more. The branch it was taken of keeps its state: a persistent store
     /// folds the snapshot's delta back into it.
-    fn release_implicit_snapshot(&self, parent: Option<SnapshotId>) {
+    /// Returns the bytes of content reclaimed.
+    fn release_implicit_snapshot(&self, parent: Option<SnapshotId>) -> u64 {
         let Some(snapshot) = parent else {
-            return;
+            return 0;
         };
         let implicit = self.snapshots.lock().unwrap().get(&snapshot).is_some_and(|s| s.implicit);
         if !implicit {
-            return;
+            return 0;
         }
-        if let Err(error) = self.snapshot_delete(snapshot) {
-            if !matches!(error, FsError::Busy) {
-                warn!(%snapshot, ?error, "could not delete an implicit snapshot");
+        match self.snapshot_delete_reclaiming(snapshot) {
+            Ok(freed) => freed,
+            Err(error) => {
+                if !matches!(error, FsError::Busy) {
+                    warn!(%snapshot, ?error, "could not delete an implicit snapshot");
+                }
+                0
             }
         }
     }
@@ -6998,7 +7010,7 @@ impl FsCore {
     /// * `force` - If true, delete even if processes are bound to this branch
     ///
     /// # Returns
-    /// * `Ok(bytes_reclaimed)` - Number of bytes of storage reclaimed (placeholder for now)
+    /// * `Ok(bytes_reclaimed)` - Bytes of content reclaimed (a persistent store; 0 for scratch cores)
     /// * `Err(FsError::Busy)` - Processes are still bound to this branch (and force=false)
     /// * `Err(FsError::NotFound)` - Branch does not exist
     ///
@@ -7048,23 +7060,38 @@ impl FsCore {
         }
 
         // Remove the branch and its object table. Versions no other table
-        // holds are freed with it; their content is reclaimed by the store's
-        // reclamation pass (AgentHarborFS-Persistence.md).
-        if let Some(persistence) = &self.persistence {
-            persistence.lock_store().delete_branch(branch_id)?;
-        }
-        let mut branches = self.branches.lock().unwrap();
-        let parent = branches.remove(&branch_id).and_then(|b| b.parent_snapshot);
-        drop(branches);
-        self.nodes.lock().unwrap().drop_table(branch_id);
-        self.release_implicit_snapshot(parent);
-        let bytes_reclaimed = 0u64;
+        // holds are freed with it; in a persistent store, so is the content
+        // only they named (AgentHarborFS-Persistence.md § Reclaiming space).
+        let (parent, unreferenced) = self.remove_branch_and_table(branch_id)?;
+        let mut bytes_reclaimed = self.persistence.as_ref().map_or(0, |p| p.reclaim(&unreferenced));
+        bytes_reclaimed += self.release_implicit_snapshot(parent);
 
         debug!(
             "Deleted branch {:?}, reclaimed {} bytes",
             branch_id, bytes_reclaimed
         );
         Ok(bytes_reclaimed)
+    }
+
+    /// Remove a branch's record and object table, and its delta from the
+    /// store, as one step under the store lock: the store first takes every
+    /// pending change (so it knows every version the core holds), and no
+    /// commit can write the branch's objects again after it is gone.
+    /// Returns the branch's parent snapshot and the blobs nothing references
+    /// any more, for the caller to remove.
+    fn remove_branch_and_table(
+        &self,
+        branch_id: BranchId,
+    ) -> FsResult<(Option<SnapshotId>, Vec<u64>)> {
+        let mut store = self.persistence.as_ref().map(|p| p.lock_store_committed()).transpose()?;
+        let unreferenced = match store.as_mut() {
+            Some(store) => store.delete_branch(branch_id)?,
+            None => Vec::new(),
+        };
+        let parent =
+            self.branches.lock().unwrap().remove(&branch_id).and_then(|b| b.parent_snapshot);
+        self.nodes.lock().unwrap().drop_table(branch_id);
+        Ok((parent, unreferenced))
     }
 
     /// Walk every node reachable from `branch_id`'s root, invoking
@@ -7342,18 +7369,15 @@ impl FsCore {
             process_branches.retain(|_, bid| *bid != branch_id);
         }
 
-        // Drop the branch's object table: versions no other table holds
-        // are freed with it.
+        // Drop the branch, its object table and (in a persistent store) the
+        // content only it named.
+        let (parent, unreferenced) = self.remove_branch_and_table(branch_id)?;
         if let Some(persistence) = &self.persistence {
-            persistence.lock_store().delete_branch(branch_id)?;
+            persistence.reclaim(&unreferenced);
         }
-        self.nodes.lock().unwrap().drop_table(branch_id);
 
         self.remove_exclusive_interpose_backstore_paths(exclusive_interpose_paths);
 
-        // Finally remove the branch entry.
-        let parent =
-            self.branches.lock().unwrap().remove(&branch_id).and_then(|b| b.parent_snapshot);
         self.release_implicit_snapshot(parent);
 
         debug!(?branch_id, "drop_branch_with_hook complete");
