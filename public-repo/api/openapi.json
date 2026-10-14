@@ -9,7 +9,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "version": "0.6.8"
+    "version": "0.6.9"
   },
   "servers": [
     {
@@ -10198,7 +10198,7 @@
               "string",
               "null"
             ],
-            "description": "Size limit for isolated `/tmp` tmpfs mount.\n\nThe sandbox mounts a private tmpfs at `/tmp` with this size limit.\nAccepts size suffixes: k, m, g (case-insensitive).\nSet to \"0\" to disable `/tmp` isolation.\n\nCLI: `--tmpfs-size <SIZE>`\nEnv: `AH_SANDBOX_TMPFS_SIZE`\n\nDefault: \"256m\""
+            "description": "Size limit for isolated `/tmp` tmpfs mount.\n\nThe sandbox mounts a private tmpfs at `/tmp` with this size limit.\nAccepts size suffixes: k, m, g (case-insensitive).\nSet to \"0\" to disable `/tmp` isolation.\n\nCLI: `--tmpfs-size <SIZE>`\nEnv: `AH_SANDBOX_TMPFS_SIZE`\n\nDefault: half of the resolved `limits.memory-max`\n([`crate::sandbox_defaults`]). The tmpfs is charged to the sandbox's\nmemory cgroup, so it never exceeds the sandbox's memory budget."
           },
           "vm": {
             "type": [
@@ -10227,14 +10227,14 @@
       },
       "SandboxLimits": {
         "type": "object",
-        "description": "Resource limits for sandbox cgroups v2 integration.\n\nThese limits protect the host from runaway processes within the sandbox.\nAll limits are applied via the cgroup v2 interface.\n\nSee `specs/Sandboxing/Local-Sandboxing-on-Linux.md` Section 11 for details.",
+        "description": "Resource limits for sandbox cgroups v2 integration.\n\nThese limits protect the host from runaway processes within the sandbox.\nAll limits are applied via the cgroup v2 interface.\n\n`Default` leaves every key unset. Unset keys are resolved against the host\nthe sandbox runs on by [`crate::sandbox_defaults`], the one place that owns\nthe defaults (`specs/Configuration.md` § Host-relative resource defaults).\n\nSee `specs/Sandboxing/Local-Sandboxing-on-Linux.md` Section 11 for details.",
         "properties": {
           "cpu-max": {
             "type": [
               "string",
               "null"
             ],
-            "description": "CPU quota and period for the sandbox.\n\nFormat: \"quota period\" where quota is the maximum CPU time in microseconds\nallowed during each period (also in microseconds).\nCorresponds to cgroup v2 `cpu.max`.\n\nExample: \"80000 100000\" means 80ms of CPU time per 100ms period (80% of one core).\n\nDefault: \"80000 100000\""
+            "description": "CPU quota and period for the sandbox.\n\nFormat: \"quota period\" where quota is the maximum CPU time in microseconds\nallowed during each period (also in microseconds).\nCorresponds to cgroup v2 `cpu.max`.\n\nExample: \"1600000 100000\" means 1.6s of CPU time per 100ms period\n(16 CPUs' worth).\n\nDefault: unset (no quota). CPU is shared between sessions by the\nproportional `cpu.weight` of each sandbox's scope, which never idles a\ncore a build could use ([`crate::sandbox_defaults`])."
           },
           "io-max": {
             "type": [
@@ -10248,14 +10248,14 @@
               "string",
               "null"
             ],
-            "description": "Memory high watermark for the sandbox.\n\nWhen exceeded, memory reclaim is triggered but processes are not killed.\nCorresponds to cgroup v2 `memory.high`.\n\nAccepts size suffixes: k, m, g (case-insensitive).\n\nDefault: resolved by the runtime policy. REST task creation currently\nuses half of the resolved `memory-max` when this field is omitted."
+            "description": "Memory high watermark for the sandbox.\n\nWhen exceeded, memory reclaim is triggered but processes are not killed.\nCorresponds to cgroup v2 `memory.high`.\n\nAccepts size suffixes: k, m, g (case-insensitive).\n\nDefault: unset (no `memory.high`). With sandbox swap disabled, a\n`memory.high` below a build's working set throttles it\n([`crate::sandbox_defaults`])."
           },
           "memory-max": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Maximum memory limit for the sandbox.\n\nWhen this limit is exceeded, the OOM killer is invoked.\nCorresponds to cgroup v2 `memory.max`.\n\nAccepts size suffixes: k, m, g (case-insensitive).\n\nDefault: resolved by the runtime policy. REST task creation currently\nuses 80% of executor host physical memory when this field is omitted."
+            "description": "Maximum memory limit for the sandbox.\n\nWhen this limit is exceeded, the OOM killer is invoked.\nCorresponds to cgroup v2 `memory.max`.\n\nAccepts size suffixes: k, m, g (case-insensitive).\n\nDefault: 80% of the host's memory ([`crate::sandbox_defaults`])."
           },
           "pids-max": {
             "type": [
@@ -10263,7 +10263,7 @@
               "null"
             ],
             "format": "int32",
-            "description": "Maximum number of processes (PIDs) allowed in the sandbox.\n\nPrevents fork-bomb attacks. Corresponds to cgroup v2 `pids.max`.\n\nDefault: 1024",
+            "description": "Maximum number of processes (PIDs) allowed in the sandbox.\n\nPrevents fork-bomb attacks. Corresponds to cgroup v2 `pids.max`, which\ncounts threads as well as processes.\n\nDefault: 256 per available host CPU, at least 1024\n([`crate::sandbox_defaults`]).",
             "minimum": 0
           }
         }
@@ -10417,174 +10417,211 @@
         }
       },
       "Session": {
-        "type": "object",
-        "description": "Session information",
-        "required": [
-          "id",
-          "task",
-          "agent",
-          "runtime",
-          "workspace",
-          "vcs",
-          "status",
-          "createdAt",
-          "updatedAt",
-          "links"
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SessionActivity",
+            "description": "Bounded metadata reconstructed from the durable session events."
+          },
+          {
+            "type": "object",
+            "required": [
+              "id",
+              "task",
+              "agent",
+              "runtime",
+              "workspace",
+              "vcs",
+              "status",
+              "createdAt",
+              "updatedAt",
+              "links"
+            ],
+            "properties": {
+              "agent": {
+                "$ref": "#/components/schemas/AgentChoice"
+              },
+              "agentharborfsBranchId": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "AgentHarborFS branch backing this session's writable fork workspace."
+              },
+              "baseSnapshot": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SnapshotReference",
+                    "description": "Snapshot used as this session branch's base filesystem state."
+                  }
+                ]
+              },
+              "continuesFrom": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "If this session is a compaction continuation, the session it continues from.\n\nDistinct from `parent_session_ids`: continuations represent the same logical\nsession split due to context window limits, not a fork in the DAG."
+              },
+              "createdAt": {
+                "type": "string",
+                "format": "date-time",
+                "description": "Wall-clock time the session record was created.\n\nPart of the standard session object per the \"Session Object Structure\"\nsection of `specs/REST-Service/API.md`, which lists `createdAt`\nalongside `id`/`status`/`prompt`. Always present - distinct from\n[`Session::started_at`], which only becomes `Some` once the agent\nactually begins executing."
+              },
+              "ended_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "forkedFrom": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SessionForkPoint",
+                    "description": "Durable fork point metadata for sessions created by branching from a\npersisted timeline moment or AgentHarborFS snapshot."
+                  }
+                ]
+              },
+              "headSnapshot": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SnapshotReference",
+                    "description": "Current head snapshot for the backing AgentHarborFS branch when known."
+                  }
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "links": {
+                "$ref": "#/components/schemas/SessionLinks"
+              },
+              "llmProvider": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/LlmProviderConfig",
+                    "description": "LLM provider configuration for agent execution.\n\nWhen set, the executor uses this to configure agent environment variables:\n- OpenCode/Codex: `OPENAI_BASE_URL`, `OPENAI_API_KEY`/`CODEX_API_KEY`\n- Claude Code: `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`\n- Goose: `OPENAI_HOST`, `OPENAI_API_KEY`"
+                  }
+                ]
+              },
+              "org_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "parentSessionIds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Parent session IDs for DAG topology.\n\nSessions form a directed acyclic graph (DAG):\n- Empty for root sessions or parallel-start sessions\n- Single entry for simple branching (e.g., manager spawns implementation)\n- Multiple entries for merge nodes (e.g., supervisor merges impl + reviews)"
+              },
+              "project_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "runtime": {
+                "$ref": "#/components/schemas/RuntimeConfig"
+              },
+              "sandbox": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SandboxConfig",
+                    "description": "Sandbox configuration for this session's agent execution.\n\nControls security isolation settings including network access,\ncontainer/VM support, and resource limits."
+                  }
+                ]
+              },
+              "started_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "startingPointFallbackReason": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Human-readable reason why the starting-point resolver fell back away\nfrom an image-backed artifact."
+              },
+              "startingPointSelection": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/StartingPointSelection",
+                    "description": "First-class starting-point selection metadata derived from the selected\nstarting point, artifact identity, and fallback reason."
+                  }
+                ]
+              },
+              "status": {
+                "$ref": "#/components/schemas/SessionStatus"
+              },
+              "task": {
+                "$ref": "#/components/schemas/TaskInfo"
+              },
+              "updatedAt": {
+                "type": "string",
+                "format": "date-time",
+                "description": "Wall-clock time the session record was last mutated.\n\nPart of the standard session object per the \"Session Object Structure\"\nsection of `specs/REST-Service/API.md`. Equals `created_at` at\nconstruction and is advanced by every server-side mutation choke point\n(status transitions, event/log appends, liveness refreshes) via\n`InternalSession::touch`."
+              },
+              "vcs": {
+                "$ref": "#/components/schemas/VcsInfo"
+              },
+              "workspace": {
+                "$ref": "#/components/schemas/WorkspaceInfo"
+              }
+            }
+          }
         ],
+        "description": "Session information"
+      },
+      "SessionActivity": {
+        "type": "object",
+        "description": "Event-derived session metadata shared by show, list and REST clients.",
         "properties": {
-          "agent": {
-            "$ref": "#/components/schemas/AgentChoice"
+          "awaiting_input": {
+            "type": "boolean",
+            "description": "Whether the session is waiting for user input."
           },
-          "agentharborfsBranchId": {
+          "awaiting_input_source": {
             "type": [
               "string",
               "null"
             ],
-            "description": "AgentHarborFS branch backing this session's writable fork workspace."
+            "description": "Explicit hook/request identity or a clearly labelled heuristic."
           },
-          "baseSnapshot": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/SnapshotReference",
-                "description": "Snapshot used as this session branch's base filesystem state."
-              }
-            ]
-          },
-          "continuesFrom": {
+          "failure_reason": {
             "type": [
               "string",
               "null"
             ],
-            "description": "If this session is a compaction continuation, the session it continues from.\n\nDistinct from `parent_session_ids`: continuations represent the same logical\nsession split due to context window limits, not a fork in the DAG."
+            "description": "Provider or execution error for a failed session."
           },
-          "createdAt": {
-            "type": "string",
-            "format": "date-time",
-            "description": "Wall-clock time the session record was created.\n\nPart of the standard session object per the \"Session Object Structure\"\nsection of `specs/REST-Service/API.md`, which lists `createdAt`\nalongside `id`/`status`/`prompt`. Always present - distinct from\n[`Session::started_at`], which only becomes `Some` once the agent\nactually begins executing."
-          },
-          "ended_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "format": "date-time"
-          },
-          "forkedFrom": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/SessionForkPoint",
-                "description": "Durable fork point metadata for sessions created by branching from a\npersisted timeline moment or AgentHarborFS snapshot."
-              }
-            ]
-          },
-          "headSnapshot": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/SnapshotReference",
-                "description": "Current head snapshot for the backing AgentHarborFS branch when known."
-              }
-            ]
-          },
-          "id": {
-            "type": "string"
-          },
-          "links": {
-            "$ref": "#/components/schemas/SessionLinks"
-          },
-          "llmProvider": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/LlmProviderConfig",
-                "description": "LLM provider configuration for agent execution.\n\nWhen set, the executor uses this to configure agent environment variables:\n- OpenCode/Codex: `OPENAI_BASE_URL`, `OPENAI_API_KEY`/`CODEX_API_KEY`\n- Claude Code: `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`\n- Goose: `OPENAI_HOST`, `OPENAI_API_KEY`"
-              }
-            ]
-          },
-          "org_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "parentSessionIds": {
+          "recent_events": {
             "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "Parent session IDs for DAG topology.\n\nSessions form a directed acyclic graph (DAG):\n- Empty for root sessions or parallel-start sessions\n- Single entry for simple branching (e.g., manager spawns implementation)\n- Multiple entries for merge nodes (e.g., supervisor merges impl + reviews)"
-          },
-          "project_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "runtime": {
-            "$ref": "#/components/schemas/RuntimeConfig"
-          },
-          "sandbox": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/SandboxConfig",
-                "description": "Sandbox configuration for this session's agent execution.\n\nControls security isolation settings including network access,\ncontainer/VM support, and resource limits."
-              }
-            ]
-          },
-          "started_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "format": "date-time"
-          },
-          "startingPointFallbackReason": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Human-readable reason why the starting-point resolver fell back away\nfrom an image-backed artifact."
-          },
-          "startingPointSelection": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/StartingPointSelection",
-                "description": "First-class starting-point selection metadata derived from the selected\nstarting point, artifact identity, and fallback reason."
-              }
-            ]
-          },
-          "status": {
-            "$ref": "#/components/schemas/SessionStatus"
-          },
-          "task": {
-            "$ref": "#/components/schemas/TaskInfo"
-          },
-          "updatedAt": {
-            "type": "string",
-            "format": "date-time",
-            "description": "Wall-clock time the session record was last mutated.\n\nPart of the standard session object per the \"Session Object Structure\"\nsection of `specs/REST-Service/API.md`. Equals `created_at` at\nconstruction and is advanced by every server-side mutation choke point\n(status transitions, event/log appends, liveness refreshes) via\n`InternalSession::touch`."
-          },
-          "vcs": {
-            "$ref": "#/components/schemas/VcsInfo"
-          },
-          "workspace": {
-            "$ref": "#/components/schemas/WorkspaceInfo"
+            "items": {},
+            "description": "Last three public events, oldest first, for initial activity rendering."
           }
         }
       },
