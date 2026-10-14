@@ -1310,6 +1310,12 @@ fn finish_detached_report(
             working_copy: working_copy_state.as_ref(),
             baseline: &launch_uncommitted,
             report_expected: spawned_by_recorded || parent_session.is_some(),
+            agent_never_started: earlier.as_ref().is_some_and(|report| {
+                report
+                    .annotations
+                    .iter()
+                    .any(|note| note.kind == crate::session_settle::ANNOTATION_NOT_STARTED)
+            }),
             report_path,
             report_file: report_file.as_ref(),
             survivors: survivors.as_deref(),

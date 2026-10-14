@@ -34,6 +34,9 @@
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
+#[path = "common/failure_log.rs"]
+mod failure_log;
+use failure_log::FailureLog;
 
 use ah_cli::supervisor_notify::{
     PROTOCOL_VERSION, SupervisorNotifyEndpoint, SupervisorNotifyOp, SupervisorNotifyRequest,
@@ -72,6 +75,10 @@ struct Bound {
 
 impl Bound {
     async fn new() -> Self {
+        Self::with_server(None).await
+    }
+
+    async fn with_server(remote_server: Option<String>) -> Self {
         let root = tempfile::tempdir().expect("tempdir");
         let ah_home = root.path().join("ah-home");
         let workspace = root.path().join("workspace");
@@ -101,6 +108,7 @@ impl Bound {
             .expect("record the supervising session");
 
         let endpoint = SupervisorNotifyEndpoint::bind(SupervisorNotifyScope {
+            remote_server,
             recipient_session: SUPERVISOR.to_string(),
             database,
             org_id: ORG.to_string(),
@@ -600,5 +608,102 @@ async fn an_endpoint_retracts_only_once_the_artifact_is_gone() {
         2,
         "the standing entry plus its retraction, so a reader already past the first is told \
          too: {after:?}",
+    );
+}
+
+/// Parent messaging must not turn the carried socket into an arbitrary host
+/// HTTP proxy, or let a child attribute a request to a sibling.
+#[tokio::test]
+async fn r5_parent_message_rejects_changed_coordinates() {
+    let bound = Bound::new().await;
+    let mut log = FailureLog::new("r5", "parent-message-scope");
+    for (sender, recipient, reason) in [
+        ("sibling", SUPERVISOR, "fixed sender"),
+        (SUB_SESSION, "another-parent", "fixed recipient"),
+    ] {
+        let request = serde_json::json!({
+            "op": "message", "protocol": PROTOCOL_VERSION,
+            "sender": sender, "recipient": recipient, "message": "need identity",
+            "await_reply": false, "category": null, "advisory": false,
+        });
+        let responses = bound.raw(format!("{request}\n").as_bytes()).await;
+        log.note(&format!("{request}\n{responses:?}"));
+        assert_eq!(responses.len(), 1);
+        let response: SupervisorNotifyResponse = serde_json::from_str(&responses[0]).unwrap();
+        assert!(refusal(&response).contains(reason), "{response:?}");
+        assert!(bound.queue().await.is_empty());
+    }
+}
+
+/// The HTTP acknowledgement fixture isolates transport from server policy,
+/// already tested in cross_agent_server_m3. The CLI, Unix listener, scope and
+/// host dispatcher are real. An agent-supplied URL must not steer that host.
+#[tokio::test]
+async fn r5_parent_message_cli_uses_the_carried_socket_and_fixed_upstream() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut log = FailureLog::new("r5", "parent-message-transport");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let bound = Bound::with_server(Some(server)).await;
+    let response = tokio::spawn(async move {
+        let (mut stream, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        let mut request = Vec::new();
+        loop {
+            let mut bytes = [0; 4096];
+            let count = stream.read(&mut bytes).await.unwrap();
+            assert!(count > 0);
+            request.extend_from_slice(&bytes[..count]);
+            let text = String::from_utf8_lossy(&request);
+            if let Some((headers, body)) = text.split_once("\r\n\r\n") {
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length: ")
+                            .and_then(|value| value.parse::<usize>().ok())
+                    })
+                    .unwrap();
+                if body.len() >= length {
+                    break;
+                }
+            }
+        }
+        let body = r#"{"resolved":["ses_super"],"reply":null}"#;
+        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        String::from_utf8(request).unwrap()
+    });
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"))
+        .env("AH_HOME", bound._root.path().join("ah-home"))
+        .env("AH_SESSION_ID", SUB_SESSION)
+        .env("AH_SUPERVISOR_SESSION_ID", SUPERVISOR)
+        .env("AH_SUPERVISOR_NOTIFY_SOCKET", bound.socket())
+        .env("AH_REMOTE_SERVER", "http://127.0.0.1:9")
+        .args([
+            "agent",
+            "command",
+            "message",
+            SUPERVISOR,
+            "--message",
+            "need identity",
+        ])
+        .output()
+        .await
+        .unwrap();
+    log.output("parent message CLI", &output);
+    assert!(output.status.success(), "CLI failed");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("supervisor Unix endpoint"));
+    let request = response.await.unwrap();
+    log.note(&request);
+    assert!(
+        request.starts_with(&format!("POST /api/v1/sessions/{SUB_SESSION}/messages ")),
+        "{request}"
+    );
+    assert!(
+        request.contains(SUPERVISOR) && request.contains("need identity"),
+        "{request}"
     );
 }

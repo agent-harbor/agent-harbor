@@ -86,6 +86,8 @@ fixtures), otherwise prepended to the first user turn. In substance:
    fetch), raise it while you are running — a question, or `ah agent issue`
    for a confirmed defect — and wait rather than ending. With an upstream
    server, use `ah agent command message "$AH_SUPERVISOR_SESSION_ID" --message "<blocker>"`.
+   In a local sandbox this command uses the launch's carried Unix endpoint;
+   its host forwards only to the fixed parent through the existing server handler.
    Peer replies are asynchronous; `--await` does not park for a parent agent.
    In `--print` mode, send, write a blocked report naming
    the needed help, and end so the parent can resume the session. Use that
@@ -154,20 +156,29 @@ a launched session that raises a blocker is waiting for you.
     are recorded then and reported separately. Git runs with system/global
     configuration, the file-system-monitor hook and other hooks off, and a repository that configures
     a filter driver is reported as _not checked_ rather than run unsandboxed;
-    status uses an isolated git directory with a copied index and no filter
-    configuration or info attributes, so a survivor cannot add a filter after
+    status uses an isolated git directory with a copied index retaining its
+    timestamp (so Git still detects racy edits), `info/exclude`,
+    and an explicit allowlist of non-executing `core.*` settings (including
+    `core.excludesFile` and file-mode semantics), but no filter configuration or
+    info attributes, so a survivor cannot add a filter after
     the check; submodules are compared by commit only.
   - _a missing report file_: annotated for a sub-session — the row records a
     parent, or the launcher's environment named one — and never for a
-    top-level launch, which was not asked to write one.
+    top-level launch, which was not asked to write one. A launch that fails
+    before its agent runs is annotated as "the agent never started", not as
+    an agent that failed to write a report.
   - _a background job still running_: on Linux, any live process whose
     environment carries the session's `AH_SESSION_ID` after its main process
-    exits and before recorder teardown terminates remaining processes, other
+    exits and before the command supervisor terminates remaining processes, other
     than the settling process, its ancestors and Agent Harbor's own binaries;
     elsewhere, and for a job that cleared that variable, only Claude Code's own
     "Background tasks still running … terminating" diagnostic is seen. AH saves
     the pre-teardown observation in its report and preserves it across inner
-    and outer settlement.
+    and outer settlement. For PID namespaces the trusted setup helper observes
+    before retirement, while namespace init is still alive, and sends facts
+    over its private close-on-exec pipe. The workload cannot reopen helper
+    descriptors through `/proc`. Process names are quoted and labelled as
+    agent-supplied, and namespace PIDs are identified as such.
 - **The cause of a failure is named.** `session.finished` for a failed session
   carries the causal failure reason (for example a provider usage limit and its
   reset time) in its summary, not only the duration. A usage limit is
@@ -177,7 +188,8 @@ a launched session that raises a blocker is waiting for you.
   otherwise the cause is the first error the run recorded. It is one line of
   at most 300 characters with control characters removed, quoted and labelled
   as observed, agent-supplied and unverified text; a log line is not proof of
-  its claimed cause.
+  its claimed cause. The concise report's `next:` line applies the same label
+  and quotation rule.
 - **Triage without opening every report.** The `outcome:` line is surfaced in
   `session.finished`'s summary, `ah session list` and the WebUI. Only the word
   travels, parsed into a closed vocabulary —

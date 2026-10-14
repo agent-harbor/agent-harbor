@@ -5396,6 +5396,8 @@ impl AgentStartArgs {
 
     /// Run the agent start command.
     pub async fn run(mut self) -> anyhow::Result<()> {
+        let mut launch_preparation =
+            crate::session_settle::LaunchPreparation::new(self.session_id.clone());
         // TPWI M17: the third-party-grant policy floor is resolved BEFORE any
         // side effect — including the remote dispatch immediately below, which
         // sends the task to a server. See `enforce_third_party_policy_floor`.
@@ -5408,6 +5410,7 @@ impl AgentStartArgs {
         // auto-daemonization. This must be the first thing `run()` does so the
         // bypass is structural: nothing below can spawn or consult a daemon.
         if let Some(base_url) = self.direct_remote_base_url() {
+            launch_preparation.handoff();
             let response = self.dispatch_direct_remote(&base_url).await?;
             self.print_direct_remote_response(&base_url, &response)?;
             return Ok(());
@@ -5910,6 +5913,7 @@ impl AgentStartArgs {
             // test harness learn the branch path from the event, whichever
             // process prepared it.
             let reported_workspace = prepared_workspace.as_ref().or(handed_over_workspace.as_ref());
+            launch_preparation.handoff();
             let result = self.run_acp_with_socket_forwarding(config, reported_workspace).await;
 
             tracing::info!(
@@ -5971,6 +5975,7 @@ impl AgentStartArgs {
             tracing::info!("Devcontainer sandbox mode enabled");
             let agent_home_cleanup =
                 self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
+            launch_preparation.handoff();
             let result = self
                 .run_in_devcontainer(
                     config,
@@ -6002,6 +6007,7 @@ impl AgentStartArgs {
             tracing::info!("VM sandbox mode enabled");
             let agent_home_cleanup =
                 self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
+            launch_preparation.handoff();
             let result = self
                 .run_in_vm(
                     config,
@@ -6599,7 +6605,26 @@ impl AgentStartArgs {
                     config.working_dir
                 );
 
-                let exec_result = sandbox.exec_process().await;
+                let observation = self
+                    .session_id
+                    .as_ref()
+                    .map(|id| crate::session_settle::sandbox_workload_observer(id.clone()));
+                let observed_execution = observation.as_ref().zip(self.session_id.as_ref()).map(
+                    |((observer, _), id)| {
+                        (("AH_SESSION_ID".to_string(), id.clone()), observer.clone())
+                    },
+                );
+                launch_preparation.handoff();
+                let exec_result = sandbox.exec_process_observed(observed_execution).await;
+                if exec_result.is_err() {
+                    if let Some(((_, started), id)) =
+                        observation.as_ref().zip(self.session_id.as_ref())
+                    {
+                        if !started.load(std::sync::atomic::Ordering::SeqCst) {
+                            crate::session_settle::observe_agent_not_started(id);
+                        }
+                    }
+                }
 
                 tracing::debug!(
                     "Linux sandbox: exec_process completed with result: {:?}",
@@ -6846,6 +6871,7 @@ impl AgentStartArgs {
                 let interpose_dll_refs: Vec<&std::path::Path> =
                     interpose_dlls.iter().map(|p| p.as_path()).collect();
 
+                launch_preparation.handoff();
                 let exit_code = ah_sandbox_windows::run_in_job_object_with_dlls(
                     &full_cmd,
                     &config.working_dir,
@@ -6902,6 +6928,7 @@ impl AgentStartArgs {
                     )
                     .await?;
                 let mut child = command.spawn()?;
+                launch_preparation.handoff();
                 let status = child.wait().await?;
                 // desktop_lifecycle drops here, killing sway
                 drop(_desktop_lifecycle);
@@ -10313,6 +10340,9 @@ impl AgentStartArgs {
             return None;
         };
         let scope = SupervisorNotifyScope {
+            remote_server: std::env::var("AH_REMOTE_SERVER")
+                .ok()
+                .filter(|value| !value.trim().is_empty()),
             recipient_session: supervisor.session_id,
             database,
             org_id: std::env::var(crate::session_progress::ENV_TENANT_ID)

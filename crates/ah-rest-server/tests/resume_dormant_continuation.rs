@@ -589,9 +589,11 @@ async fn typed_durable_initial_and_followups_regenerate_native_continuation() {
         .await
         .expect("regenerate native session file through production machinery");
     assert_eq!(handle.session_id(), id);
-    let launched = launcher.launched.lock().unwrap();
-    assert_eq!(launched.len(), 1);
-    let path = launched[0].1.session_file_path.as_ref().expect("actual regenerated file");
+    let path = {
+        let launched = launcher.launched.lock().unwrap();
+        assert_eq!(launched.len(), 1);
+        launched[0].1.session_file_path.clone().expect("actual regenerated file")
+    };
     let contents = std::fs::read_to_string(path).unwrap();
     let records: Vec<serde_json::Value> =
         contents.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
@@ -620,7 +622,6 @@ async fn typed_durable_initial_and_followups_regenerate_native_continuation() {
         records.iter().any(|record| record["type"] == "agent_message"
             && record["content"] == "manager: existing manager message")
     );
-    drop(launched);
     handle.stop().await.unwrap();
 }
 

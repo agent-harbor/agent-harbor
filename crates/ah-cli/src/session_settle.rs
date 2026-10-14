@@ -203,6 +203,8 @@ pub struct ReportAnnotation {
 pub const ANNOTATION_UNCOMMITTED: &str = "uncommitted-changes";
 /// `working-copy-unchecked`.
 pub const ANNOTATION_WORKING_COPY_UNCHECKED: &str = "working-copy-unchecked";
+/// An execution failure known to precede the agent.
+pub const ANNOTATION_NOT_STARTED: &str = "agent-not-started";
 /// `missing-report-file`.
 pub const ANNOTATION_MISSING_REPORT: &str = "missing-report-file";
 /// `report-file-refused`.
@@ -289,6 +291,12 @@ fn isolated_status_command(path: &Path) -> Result<(Command, tempfile::TempDir), 
         "--git-path",
         "objects",
     ])?;
+    let exclude = resolve(&[
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "info/exclude",
+    ])?;
     let format = resolve(&["rev-parse", "--show-object-format"])?;
     let root = crate::session_report::reports_dir().map_err(|error| error.to_string())?;
     std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
@@ -299,6 +307,12 @@ fn isolated_status_command(path: &Path) -> Result<(Command, tempfile::TempDir), 
     let prepare = || -> std::io::Result<()> {
         std::fs::create_dir(dir.path().join("refs"))?;
         std::fs::create_dir(dir.path().join("objects"))?;
+        std::fs::create_dir(dir.path().join("info"))?;
+        match std::fs::copy(&exclude, dir.path().join("info/exclude")) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         let config = match format.as_str() {
             "sha1" => "[core]\nrepositoryformatversion = 0\nbare = false\n",
             "sha256" => {
@@ -310,8 +324,15 @@ fn isolated_status_command(path: &Path) -> Result<(Command, tempfile::TempDir), 
         let head = resolve(&["rev-parse", "--verify", "HEAD"])
             .unwrap_or_else(|_| "ref: refs/heads/inspection".into());
         std::fs::write(dir.path().join("HEAD"), format!("{head}\n"))?;
-        match std::fs::copy(index, dir.path().join("index")) {
-            Ok(_) => {}
+        match std::fs::File::open(index) {
+            Ok(mut source) => {
+                // Git rechecks contents when cached file stat data is as new
+                // as the index. A fresh copy timestamp would hide those edits.
+                let modified = source.metadata()?.modified()?;
+                let mut copied = std::fs::File::create(dir.path().join("index"))?;
+                std::io::copy(&mut source, &mut copied)?;
+                copied.set_times(std::fs::FileTimes::new().set_modified(modified))?;
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
@@ -319,6 +340,33 @@ fn isolated_status_command(path: &Path) -> Result<(Command, tempfile::TempDir), 
     };
     prepare().map_err(|error| format!("could not prepare safe git inspection: {error}"))?;
     let mut command = hardened_git(path);
+    // Preserve status semantics, never executable configuration. In particular
+    // fsmonitor, hooksPath, attributesFile, sshCommand and filter.* are absent.
+    // Values are separate argv elements, not text interpolated into a config.
+    for key in [
+        "core.filemode",
+        "core.ignorecase",
+        "core.symlinks",
+        "core.precomposeunicode",
+        "core.autocrlf",
+        "core.eol",
+        "core.safecrlf",
+        "core.checkstat",
+        "core.trustctime",
+        "core.ignorestat",
+        "core.excludesfile",
+    ] {
+        let output = hardened_git(path)
+            .args(["config", "--path", "--get", key])
+            .output()
+            .map_err(|error| error.to_string())?;
+        if output.status.success() {
+            let value = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
+            command.arg("-c").arg(format!("{key}={}", value.trim_end_matches('\n')));
+        } else if output.status.code() != Some(1) {
+            return Err(format!("git could not read safe status setting {key}"));
+        }
+    }
     command
         .arg("--git-dir")
         .arg(dir.path())
@@ -525,20 +573,106 @@ pub fn observe_before_teardown(session_id: &str) {
     if survivors.is_empty() {
         return;
     }
+    preserve_annotations(
+        session_id,
+        annotate(&SettleObservations {
+            survivors: Some(&survivors),
+            ..Default::default()
+        }),
+    );
+}
+
+/// Save a trusted exec failure before outer settlement loses its launch stage.
+pub fn observe_agent_not_started(session_id: &str) {
+    preserve_annotations(
+        session_id,
+        annotate(&SettleObservations {
+            agent_never_started: true,
+            ..Default::default()
+        }),
+    );
+}
+
+/// Persist observations from a trusted owner, outside the artifacts grant.
+fn preserve_annotations(session_id: &str, notes: Vec<ReportAnnotation>) {
     let result = (|| -> anyhow::Result<()> {
         let dir = crate::session_report::reports_dir()?;
         let mut report = crate::session_report::load_report(&dir, session_id)?;
-        let notes = annotate(&SettleObservations {
-            survivors: Some(&survivors),
-            ..Default::default()
-        });
-        report.annotations.retain(|note| note.kind != ANNOTATION_BACKGROUND_JOB);
+        report.annotations.retain(|note| !notes.iter().any(|new| new.kind == note.kind));
         report.annotations.extend(notes);
         crate::session_report::store_report(&dir, &report)?;
         Ok(())
     })();
     if let Err(error) = result {
         tracing::warn!(%error, session_id, "could not preserve pre-teardown process observation");
+    }
+}
+
+/// The sandbox helper's private lifecycle pipe preserves observations before
+/// namespace teardown. These PIDs are explicitly in the workload namespace.
+#[cfg(target_os = "linux")]
+pub(crate) fn sandbox_workload_observer(
+    session_id: String,
+) -> (
+    sandbox_core::process::workload_observation::WorkloadObserver,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use sandbox_core::process::workload_observation::WorkloadObservation;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    let started = Arc::new(AtomicBool::new(false));
+    let seen_started = started.clone();
+    let survivors = Mutex::new(Vec::new());
+    let observer = Arc::new(move |event| match event {
+        WorkloadObservation::Started => {
+            seen_started.store(true, Ordering::SeqCst);
+        }
+        WorkloadObservation::NotStarted => observe_agent_not_started(&session_id),
+        WorkloadObservation::Survivor { pid, name } => {
+            if let Ok(mut survivors) = survivors.lock() {
+                survivors.push(SurvivingProcess {
+                    pid,
+                    name: crate::session_report::inert_text(&name),
+                });
+            }
+        }
+        WorkloadObservation::ObservedExit => {
+            if let Ok(survivors) = survivors.lock() {
+                let mut notes = annotate(&SettleObservations {
+                    survivors: Some(&survivors),
+                    ..Default::default()
+                });
+                for note in &mut notes {
+                    note.text.push_str(" (PIDs are in the workload namespace)");
+                }
+                preserve_annotations(&session_id, notes);
+            }
+        }
+    });
+    (observer, started)
+}
+
+/// A preflight failure is a substrate fact, not an inference from agent text.
+/// Disarm when handing execution to a substrate that may run the agent. A
+/// successful exec replaces the image and does not drop this guard.
+pub(crate) struct LaunchPreparation(Option<String>);
+
+impl LaunchPreparation {
+    pub(crate) fn new(session_id: Option<String>) -> Self {
+        Self(session_id)
+    }
+    pub(crate) fn handoff(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for LaunchPreparation {
+    fn drop(&mut self) {
+        if let Some(id) = &self.0 {
+            observe_agent_not_started(id);
+        }
     }
 }
 
@@ -580,6 +714,8 @@ pub struct SettleObservations<'a> {
     pub baseline: &'a [String],
     /// Whether the session was asked to write a report file (a sub-session).
     pub report_expected: bool,
+    /// A trusted launch observer saw exec fail before the agent ran.
+    pub agent_never_started: bool,
     /// Where the report file is, for the annotation's wording.
     pub report_path: Option<&'a Path>,
     /// What was found there.
@@ -643,6 +779,13 @@ pub fn annotate(observations: &SettleObservations<'_>) -> Vec<ReportAnnotation> 
         _ => {}
     }
     match observations.report_file {
+        Some(ReportFile::Absent) | None if observations.agent_never_started => {
+            annotations.push(ReportAnnotation {
+                kind: ANNOTATION_NOT_STARTED.to_string(),
+                text: "the agent never started, so no report file was expected from it".to_string(),
+                label: "agent never started".to_string(),
+            });
+        }
         Some(ReportFile::Absent) | None if observations.report_expected => {
             annotations.push(ReportAnnotation {
                 kind: ANNOTATION_MISSING_REPORT.to_string(),
@@ -668,12 +811,12 @@ pub fn annotate(observations: &SettleObservations<'_>) -> Vec<ReportAnnotation> 
         let listed: Vec<String> = survivors
             .iter()
             .take(10)
-            .map(|process| format!("{} (pid {})", process.name, process.pid))
+            .map(|process| format!("{:?} (pid {})", process.name, process.pid))
             .collect();
         annotations.push(ReportAnnotation {
             kind: ANNOTATION_BACKGROUND_JOB.to_string(),
             text: format!(
-                "the session ended while {} process{} it started {} still running: {}{}",
+                "the session ended while {} process{} it started {} still running: agent-supplied process names: {}{}",
                 survivors.len(),
                 if survivors.len() == 1 { "" } else { "es" },
                 if survivors.len() == 1 { "was" } else { "were" },

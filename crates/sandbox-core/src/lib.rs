@@ -436,6 +436,18 @@ impl Sandbox {
     /// in the child process. This avoids the Linux kernel restriction that prevents
     /// combining CLONE_NEWUSER with CLONE_NEWPID in multi-threaded processes (like tokio).
     pub async fn exec_process(&mut self) -> Result<()> {
+        self.exec_process_observed(None).await
+    }
+
+    /// Execute while reporting trusted lifecycle facts from inside the PID
+    /// namespace, before remaining workload processes are retired.
+    pub async fn exec_process_observed(
+        &mut self,
+        observation: Option<(
+            (String, String),
+            process::workload_observation::WorkloadObserver,
+        )>,
+    ) -> Result<()> {
         info!("Executing process in sandbox: {:?}", self.process_config);
 
         // NOTE: We do NOT call enter_namespaces() here because we're in a tokio runtime
@@ -453,7 +465,11 @@ impl Sandbox {
             debug!("Sandbox cgroups initialized and current process attached");
         }
 
-        self.build_process_manager().exec_as_pid1()
+        let mut manager = self.build_process_manager();
+        if let Some((marker, observer)) = observation {
+            manager = manager.with_workload_observer(marker, observer);
+        }
+        manager.exec_as_pid1()
     }
 
     /// [`exec_process`](Self::exec_process), but reporting the command's own

@@ -113,6 +113,8 @@ pub mod spec_authoritative;
 pub mod ssh;
 pub mod starting_points;
 pub mod sub_session_reporting;
+/// Parent-only messaging over the supervisor capability.
+pub mod supervisor_message;
 pub mod supervisor_notify;
 pub mod system;
 pub mod table_utils;

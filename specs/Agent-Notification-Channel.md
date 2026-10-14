@@ -721,9 +721,15 @@ is bound and cannot be named in a request — the recipient session, the databas
 the organization, the session a confirmation is attributed to, and the workspace
 the artifact is looked for in. A request may narrow the workspace to a
 descendant of the launch's own and no further. The holder of such an endpoint
-can append one `issue.confirmed`, or retract one, and can do nothing else: it
-cannot read an event, write another kind, address another session, reach another
-database, or attribute a finding to a sibling.
+can append one `issue.confirmed`, retract one, or send a message to its fixed
+supervisor. The message operation forwards through the host's existing cross-agent
+messaging handler, retaining its authorization and delivery policy. Its sender,
+recipient and upstream URL are fixed at bind time; a request may repeat the sender
+and recipient but cannot change them. It does not grant access to arbitrary HTTP
+URLs or to host loopback. It cannot read an event, address another session, reach
+another database, or attribute a finding to a sibling. Parent messages use this
+carried Unix endpoint in the default sandbox posture; a refused endpoint never
+falls back to a broader transport.
 
 **The admission gate stays on the substrate's side of the boundary.** The
 endpoint re-validates the artifact's name and runs the same existence check

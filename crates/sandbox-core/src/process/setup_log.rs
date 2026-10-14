@@ -218,7 +218,11 @@ impl SetupLogForwarder {
     /// Start forwarding what the helper of the sandbox `sandbox_pid` writes
     /// to the pipe whose read end is `read`, through the dispatcher current
     /// on the calling thread (the launching thread's subscriber).
-    pub(super) fn start(read: OwnedFd, sandbox_pid: i32) -> std::io::Result<Self> {
+    pub(super) fn start(
+        read: OwnedFd,
+        sandbox_pid: i32,
+        observer: Option<super::workload_observation::WorkloadObserver>,
+    ) -> std::io::Result<Self> {
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let (done_tx, done) = std::sync::mpsc::channel();
         std::thread::Builder::new()
@@ -230,7 +234,16 @@ impl SetupLogForwarder {
                     // (cannot happen with this encoder) must not end the loop.
                     for line in reader.split(b'\n') {
                         let Ok(line) = line else { break };
-                        forward_line(&String::from_utf8_lossy(&line), sandbox_pid);
+                        let line = String::from_utf8_lossy(&line);
+                        if let Some(event) = line.strip_prefix("WORKLOAD\t") {
+                            if let (Some(observer), Ok(event)) =
+                                (&observer, serde_json::from_str(event))
+                            {
+                                observer(event);
+                            }
+                        } else {
+                            forward_line(&line, sandbox_pid);
+                        }
                     }
                 });
                 let _ = done_tx.send(());
@@ -245,6 +258,21 @@ impl SetupLogForwarder {
     /// thread then keeps forwarding on its own.
     pub(super) fn finish(self, bound: Duration) {
         let _ = self.done.recv_timeout(bound);
+    }
+}
+
+/// Emit a bounded lifecycle frame independently of the logging level. Only
+/// setup helpers hold this pipe; it is closed on the workload's exec.
+pub(super) fn write_observation(event: &super::workload_observation::WorkloadObservation) {
+    let fd = HELPER_SINK.load(Ordering::SeqCst);
+    if fd < 0 {
+        return;
+    }
+    if let Ok(json) = serde_json::to_string(event) {
+        let line = format!("WORKLOAD\t{json}\n");
+        if line.len() <= MAX_LINE {
+            write_line(fd, line.as_bytes());
+        }
     }
 }
 

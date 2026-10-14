@@ -616,7 +616,7 @@ impl SessionReport {
                 if let Some(failure) = self.failure.as_deref().map(inert_text) {
                     if self.outcome.as_deref() == Some(TerminalOutcome::Failed.as_str()) {
                         return format!(
-                            "next: it failed: {failure} — ah session report {} --artifacts has \
+                            "next: it failed; observed failure text (agent-supplied, unverified): {failure:?} — ah session report {} --artifacts has \
                              the run's full log",
                             self.subject_id
                         );
@@ -1343,7 +1343,7 @@ mod tests {
             )
             .expect("store the report");
             assert_eq!(
-                report.next_action().starts_with("next: it failed: Failed to start TUI session"),
+                report.next_action().starts_with("next: it failed; observed failure text (agent-supplied, unverified): \"Failed to start TUI session"),
                 says_failed,
                 "{outcome:?}: {}",
                 report.next_action()

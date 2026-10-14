@@ -228,7 +228,7 @@ pub struct InternalSession {
 
 impl InternalSession {
     pub fn non_interactive(&self) -> bool {
-        self.output.map_or(true, |output| output.non_interactive)
+        self.output.is_none_or(|output| output.non_interactive)
     }
 
     /// Creation timestamp of the wrapped contract session.
@@ -4648,7 +4648,7 @@ mod tests {
             assert_eq!(restored.output, output);
             assert_eq!(
                 restored.non_interactive(),
-                output.map_or(true, |mode| mode.non_interactive)
+                output.is_none_or(|mode| mode.non_interactive)
             );
             assert_eq!(
                 cold.get_session(&id).await?.expect("cached reload").output,
