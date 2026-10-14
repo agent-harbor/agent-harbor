@@ -1,0 +1,45 @@
+#+TITLE: An in-place agent can retarget its Git link at another repository and be bound to it on the next launch
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-13
+  :observed_in: agent-harbor @ fix/sandbox-keeps-the-git-dir (after 93e27f415); inferred from code, not measured
+  :area: crates/ah-core/src/repository_isolation.rs (=RepositoryIsolation::live_git_binds=), crates/ah-cli/src/sandbox.rs (=live_git_binds=)
+  :END:
+
+* Observed
+
+  A sandbox without its own snapshot (=--fs-snapshots disable=, =ah agent
+  start= in place or in a ZFS/Btrfs branch view) binds writable the Git
+  metadata that the launch directory's own =.git= names: the Git directory,
+  common directory and object store outside it, each on its own. An agent in
+  that directory can rewrite the =.git= gitfile or symlink (it is in the
+  writable worktree). It can also rewrite the =objects= link of a Git directory
+  that was bound for it. The next launch in that directory then binds whatever
+  those name.
+
+  =live_git_binds= refuses the cases it can recognise. It refuses a bind at or
+  above =$HOME=, a =.git= directory of another checkout, and a linked worktree
+  whose Git directory is not one of its common directory's =worktrees/*= naming
+  it back. A target that carries no such ownership marker is still accepted:
+
+  - a gitfile pointed at a bare repository (=~/repos/foo.git=) or at another
+    repo-tool member's =.repo/projects/y.git=;
+  - an =objects= symlink, in a Git directory the agent could write, pointed at
+    another repository's object store.
+
+  The next in-place launch then has write access to that repository's refs,
+  hooks and config. Hooks and =core.fsmonitor= run commands on the host when
+  the user next runs Git there.
+
+* Expected
+
+  =specs/Sandboxing/Local-Sandboxing-on-Linux.md= § "Repository boundary":
+  live Git binds are "live host directories that the launch directory's own
+  =.git= names — and an earlier agent in that directory could have rewritten
+  it". A live launch should bind only metadata it can show belongs to this
+  worktree. One way: record the resolved Git directories when the workspace is
+  created or first launched, and refuse a later launch whose =.git= resolves
+  elsewhere. Another: require the metadata to lie under the repo-tool
+  =.repo/projects/<path>.git= for this member's path.

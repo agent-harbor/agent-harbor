@@ -865,3 +865,68 @@ fn test_workspace_prepare_unavailable_provider_does_not_hang() {
     // Still verify it failed as expected
     assert!(!output.status.success());
 }
+
+/// The Git provider's worktree names its own metadata: repository-boundary
+/// discovery, which only a ZFS or Btrfs clone needs, must not refuse it
+/// (Local-Sandboxing-on-Linux.md § "Repository boundary": "The Git snapshot
+/// provider is outside this rule"). Here the Git directory is in another tree,
+/// so only the filesystem root would cover both.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_git_provider_branch_does_not_need_a_repository_boundary() {
+    let temp_repo = create_temp_git_repo();
+    let repo_path = temp_repo.path().canonicalize().unwrap();
+    let git_dir_home =
+        tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("Git directory elsewhere");
+    let git_dir = git_dir_home.path().canonicalize().unwrap().join("repo.git");
+    assert_eq!(
+        repo_path
+            .components()
+            .zip(git_dir.components())
+            .take_while(|(a, b)| a == b)
+            .count(),
+        1,
+        "only / covers {} and {}",
+        repo_path.display(),
+        git_dir.display()
+    );
+    let moved = Command::new("mv")
+        .arg(repo_path.join(".git"))
+        .arg(&git_dir)
+        .status()
+        .expect("move Git directory");
+    assert!(moved.success(), "move Git directory to another tree");
+    std::fs::write(
+        repo_path.join(".git"),
+        format!("gitdir: {}\n", git_dir.display()),
+    )
+    .expect("gitfile");
+    let ah_home = TempDir::new().expect("AH_HOME");
+    let ah_home_path = ah_home.path().to_path_buf();
+
+    let prepare = run_ah_with_home(
+        &[
+            "branch",
+            "create",
+            "--working-copy",
+            "worktree",
+            "--fs-snapshots",
+            "git",
+            "--cwd",
+            repo_path.to_str().unwrap(),
+            "--json",
+        ],
+        Some(&repo_path),
+        &ah_home_path,
+    );
+    assert!(
+        prepare.status.success(),
+        "Git provider branch failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&prepare.stdout),
+        String::from_utf8_lossy(&prepare.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&prepare.stdout).expect("workspace prepare JSON");
+    assert_eq!(json.get("provider").and_then(|v| v.as_str()), Some("git"));
+    cleanup_workspace(&json);
+}

@@ -29,7 +29,6 @@ use ah_local_db::{
 };
 use anyhow::Context;
 use clap::{Args, Subcommand};
-#[cfg(any(test, not(target_os = "linux")))]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -849,10 +848,6 @@ impl WorkspacePrepareArgs {
             repo_path.display()
         );
 
-        #[cfg(target_os = "linux")]
-        let repository_isolation =
-            ah_core::repository_isolation::RepositoryIsolation::discover(&repo_path)?;
-
         if let Some(ref selector) = self.from_snapshot {
             if let Some(record) = resolve_starting_point_record(selector, &repo_path).await? {
                 let snapshot = snapshot_ref_from_record(&record)?;
@@ -920,10 +915,12 @@ impl WorkspacePrepareArgs {
 
                 let task_branch = match (|| {
                     #[cfg(target_os = "linux")]
-                    if workspace.provider != ah_fs_snapshots::SnapshotProviderKind::Git {
-                        if is_native_snapshot(&workspace.provider) {
-                            repository_isolation.check_same_filesystem()?;
-                        }
+                    if is_native_snapshot(&workspace.provider) {
+                        let repository_isolation =
+                            ah_core::repository_isolation::RepositoryIsolation::discover(
+                                &repo_path,
+                            )?;
+                        repository_isolation.check_same_filesystem()?;
                         let depth = repository_isolation
                             .cwd
                             .strip_prefix(&repository_isolation.root)?
@@ -1165,19 +1162,26 @@ impl WorkspacePrepareArgs {
             }
         };
 
-        // Snapshot the workspace root widened to the repository's Git
-        // metadata, so the clone is a working repository on its own
-        // (Local-Sandboxing-on-Linux.md § "Repository boundary"). The agent's
-        // cwd is mapped back to the launch directory inside it below.
+        // A ZFS or Btrfs clone snapshots the workspace root widened to the
+        // repository's Git metadata, so the clone is a working repository on
+        // its own (Local-Sandboxing-on-Linux.md § "Repository boundary"). The
+        // agent's cwd is mapped back to the launch directory inside it below.
+        // Every other provider snapshots the launch directory, and the Git
+        // provider's worktree names its own metadata; an unusable `.git` is
+        // theirs to report.
         #[cfg(target_os = "linux")]
-        let repo_path = if provider.kind() != ah_fs_snapshots::SnapshotProviderKind::Git {
-            if is_native_snapshot(&provider.kind()) {
-                repository_isolation.check_same_filesystem()?;
-            }
-            repository_isolation.root.clone()
+        let repository_isolation = if is_native_snapshot(&provider.kind()) {
+            let isolation =
+                ah_core::repository_isolation::RepositoryIsolation::discover(&repo_path)?;
+            isolation.check_same_filesystem()?;
+            Some(isolation)
         } else {
-            repo_path
+            None
         };
+        #[cfg(target_os = "linux")]
+        let repo_path = repository_isolation
+            .as_ref()
+            .map_or(repo_path, |isolation| isolation.root.clone());
 
         // Prepare the isolated workspace
         tracing::debug!(
@@ -1246,10 +1250,14 @@ impl WorkspacePrepareArgs {
         // Validate and relocate inside the cleanup guard, before any ref/index
         // mutation. A bad snapshot is a setup failure, not an agent workspace.
         let task_branch = match (|| {
+            // An in-place workspace is the live tree; it has nothing to relocate.
             #[cfg(target_os = "linux")]
-            if workspace.provider != ah_fs_snapshots::SnapshotProviderKind::Git {
-                repository_isolation.relocate(&workspace.exec_path)?;
-                workspace.exec_path = repository_isolation.cwd_in(&workspace.exec_path)?;
+            if let Some(isolation) = repository_isolation
+                .as_ref()
+                .filter(|_| workspace.working_copy != WorkingCopyMode::InPlace)
+            {
+                isolation.relocate(&workspace.exec_path)?;
+                workspace.exec_path = isolation.cwd_in(&workspace.exec_path)?;
             }
             prepare_task_branch_in_workspace(
                 &workspace,
@@ -1294,13 +1302,16 @@ impl WorkspacePrepareArgs {
     }
 }
 
-/// ZFS and Btrfs clone one filesystem: metadata on another is not captured.
-#[cfg(target_os = "linux")]
+/// On Linux a ZFS or Btrfs clone captures the repository boundary
+/// (Local-Sandboxing-on-Linux.md § "Repository boundary"); it clones one
+/// filesystem, so metadata on another is not captured.
 fn is_native_snapshot(kind: &ah_fs_snapshots::SnapshotProviderKind) -> bool {
-    matches!(
-        kind,
-        ah_fs_snapshots::SnapshotProviderKind::Zfs | ah_fs_snapshots::SnapshotProviderKind::Btrfs
-    )
+    cfg!(target_os = "linux")
+        && matches!(
+            kind,
+            ah_fs_snapshots::SnapshotProviderKind::Zfs
+                | ah_fs_snapshots::SnapshotProviderKind::Btrfs
+        )
 }
 
 fn prepare_task_branch_in_workspace(
@@ -1317,11 +1328,12 @@ fn prepare_task_branch_in_workspace(
         base_branch,
         "Creating task branch in prepared workspace"
     );
-    #[cfg(not(target_os = "linux"))]
+    // A ZFS or Btrfs clone was relocated (`RepositoryIsolation::relocate`).
     if !matches!(
         workspace.provider,
         ah_fs_snapshots::SnapshotProviderKind::Git
-    ) {
+    ) && !is_native_snapshot(&workspace.provider)
+    {
         normalize_cloned_linked_worktree_gitdir(&workspace.exec_path)?;
     }
     ensure_task_branch(&workspace.exec_path, task_id, base_branch)?;
@@ -2261,7 +2273,6 @@ fn workspace_prepare_provider_error(
 /// would then rewrite the source worktree's HEAD/index and violate workspace
 /// isolation. Rehome that private gitdir into the cloned workspace while keeping
 /// the shared common object store/ref database.
-#[cfg(not(target_os = "linux"))]
 fn normalize_cloned_linked_worktree_gitdir(workspace: &Path) -> anyhow::Result<()> {
     let workspace = workspace
         .canonicalize()
@@ -2348,7 +2359,6 @@ fn normalize_cloned_linked_worktree_gitdir(workspace: &Path) -> anyhow::Result<(
 /// Strip the Windows `\\?\` verbatim-length prefix (and its `UNC\` sub-form)
 /// so paths written into git metadata files remain readable by both git and
 /// downstream shell tools. On non-Windows platforms this is the identity.
-#[cfg(not(target_os = "linux"))]
 fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
@@ -2363,7 +2373,6 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-#[cfg(not(target_os = "linux"))]
 fn resolve_gitdir_path(workspace: &Path, raw_gitdir: &str) -> anyhow::Result<PathBuf> {
     let path = PathBuf::from(raw_gitdir);
     let path = if path.is_absolute() {
@@ -2374,7 +2383,6 @@ fn resolve_gitdir_path(workspace: &Path, raw_gitdir: &str) -> anyhow::Result<Pat
     Ok(path.canonicalize()?)
 }
 
-#[cfg(not(target_os = "linux"))]
 fn resolve_linked_worktree_common_dir(gitdir: &Path) -> anyhow::Result<Option<PathBuf>> {
     let commondir_file = gitdir.join("commondir");
     if !commondir_file.is_file() {
@@ -2400,7 +2408,6 @@ fn resolve_linked_worktree_common_dir(gitdir: &Path) -> anyhow::Result<Option<Pa
     })?))
 }
 
-#[cfg(any(test, not(target_os = "linux")))]
 fn copy_dir_recursively(src: &Path, dst: &Path) -> anyhow::Result<()> {
     fs::create_dir_all(dst).with_context(|| format!("failed to create {}", dst.display()))?;
     for entry in fs::read_dir(src).with_context(|| format!("failed to read {}", src.display()))? {
@@ -2425,7 +2432,7 @@ fn copy_dir_recursively(src: &Path, dst: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(all(unix, any(test, not(target_os = "linux"))))]
+#[cfg(unix)]
 fn copy_symlink(src: &Path, dst: &Path) -> anyhow::Result<()> {
     let target =
         fs::read_link(src).with_context(|| format!("failed to read symlink {}", src.display()))?;

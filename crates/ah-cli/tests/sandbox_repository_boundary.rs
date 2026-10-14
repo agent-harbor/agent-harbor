@@ -11,25 +11,51 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output},
 };
 
-const SCRIPT: &str = "git rev-parse HEAD; git -c core.hooksPath=/dev/null commit --allow-empty -m sandbox; git log -1 --format=%s; touch ../sandbox-sibling; test \"$(basename \"$PWD\")\" = x";
+const SCRIPT: &str = "git rev-parse HEAD; git -c core.hooksPath=/dev/null commit --allow-empty -m sandbox; git log -1 --format=%s; if touch ../sandbox-sibling 2>/dev/null; then echo sibling-written; else echo sibling-sealed; fi; test \"$(basename \"$PWD\")\" = x";
+
+/// The writable binds production gives a sandbox in the child's cwd, by
+/// `AH_TEST_BINDS`: `view` is `ah sandbox` over a ZFS/Btrfs view of the
+/// repository boundary (`RepositoryIsolation::git_binds`); `live:<provider>`
+/// is a sandbox without its own snapshot, `ah agent start`'s
+/// (`ah_cli::sandbox::live_git_binds`).
+fn production_git_binds(cwd: &Path) -> Vec<PathBuf> {
+    let binds = std::env::var("AH_TEST_BINDS").unwrap();
+    if binds == "view" {
+        return ah_core::repository_isolation::RepositoryIsolation::discover(cwd)
+            .unwrap()
+            .git_binds();
+    }
+    let provider = match binds.strip_prefix("live:").unwrap() {
+        "none" => None,
+        "disable" => Some(ah_fs_snapshots::SnapshotProviderKind::Disable),
+        "git" => Some(ah_fs_snapshots::SnapshotProviderKind::Git),
+        other => panic!("unknown provider {other}"),
+    };
+    ah_cli::sandbox::live_git_binds(cwd, provider.as_ref())
+}
 
 // The real command entrypoint, in a fresh child process. In an AH sandbox the
 // user bus is deliberately hidden. Subdivide its already delegated cgroup and
 // retain the outer limits, without asking systemd for a scope outside it.
 #[test]
-#[ignore = "subprocess entrypoint exercised by the three isolation tests"]
+#[ignore = "subprocess entrypoint exercised by the isolation tests"]
 fn sandbox_command_child() {
     use ah_cli::sandbox::{SandboxArgs, create_sandbox};
     use sandbox_core::{
         AgentHarborFsOverlayConfig, CgroupConfig, CpuLimits, MemoryLimits, PidLimits, ProcessConfig,
     };
-    let repo = std::env::current_dir().unwrap();
-    // What `ah sandbox` binds: the repository boundary (worktree plus Git
-    // metadata), writable, with the view over it and the cwd unchanged.
-    let boundary = ah_core::repository_isolation::RepositoryIsolation::discover(&repo).unwrap();
+    let cwd = std::env::current_dir().unwrap();
+    // What production binds: the launch directory, writable, and each Git
+    // metadata directory outside it on its own; the cwd is unchanged.
+    let git_binds = production_git_binds(&cwd);
+    // The parent writes the child's stderr into the test log.
+    #[allow(clippy::disallowed_methods)]
+    {
+        eprintln!("git binds: {git_binds:?}");
+    }
     let membership = fs::read_to_string("/proc/self/cgroup").unwrap();
     let group = membership.lines().find_map(|line| line.strip_prefix("0::")).unwrap();
     let cgroup = CgroupConfig {
@@ -42,48 +68,56 @@ fn sandbox_command_child() {
             swap_max: None,
         },
     };
-    let view = std::env::var("AH_TEST_VIEW").unwrap();
+    // A view is bound over the boundary a provider snapshotted.
+    let overlay = std::env::var("AH_TEST_VIEW").ok().map(|view| {
+        let boundary = ah_core::repository_isolation::RepositoryIsolation::discover(&cwd).unwrap();
+        AgentHarborFsOverlayConfig {
+            fuse_mount_path: view.clone(),
+            branch_view_path: view,
+            branch_id: None,
+            bind_target: Some(boundary.root.to_string_lossy().into_owned()),
+            carried_host_paths: Vec::new(),
+        }
+    });
     let mut sandbox = create_sandbox(SandboxArgs {
         allow_network: false,
         allow_containers: false,
         allow_kvm: false,
         seccomp: false,
         seccomp_debug: false,
-        mount_rw: &[],
+        mount_rw: &git_binds,
         overlay: &[],
-        working_dir: Some(&boundary.root),
+        working_dir: Some(&cwd),
         tmpfs_size: None,
         cgroup,
-        static_mode: true,
+        static_mode: std::env::var("AH_TEST_STATIC").unwrap() == "1",
         blacklist: &[],
     })
     .unwrap()
     .with_process_config(ProcessConfig {
-        command: vec!["sh".into(), "-ec".into(), SCRIPT.into()],
-        working_dir: Some(repo.to_string_lossy().into_owned()),
+        command: vec![
+            "sh".into(),
+            "-ec".into(),
+            std::env::var("AH_TEST_SCRIPT").unwrap(),
+        ],
+        working_dir: Some(cwd.to_string_lossy().into_owned()),
         env: std::env::vars()
             .chain(std::iter::once((
                 "PWD".into(),
-                repo.to_string_lossy().into_owned(),
+                cwd.to_string_lossy().into_owned(),
             )))
             .collect(),
-        agentharborfs_overlay: Some(AgentHarborFsOverlayConfig {
-            fuse_mount_path: view.clone(),
-            branch_view_path: view,
-            branch_id: None,
-            bind_target: Some(boundary.root.to_string_lossy().into_owned()),
-            carried_host_paths: Vec::new(),
-        }),
+        agentharborfs_overlay: overlay,
         ..Default::default()
     });
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let result = runtime.block_on(sandbox.exec_process_status());
     sandbox.stop().unwrap();
     runtime.block_on(sandbox.cleanup()).unwrap();
-    assert!(result.unwrap().success(), "sandboxed Git command failed");
+    assert!(result.unwrap().success(), "sandboxed command failed");
 }
 
-fn nested_scope() -> Option<PathBuf> {
+fn nested_scope() -> PathBuf {
     let membership = fs::read_to_string("/proc/self/cgroup").unwrap();
     let current = membership.lines().find_map(|line| line.strip_prefix("0::")).unwrap();
     let scope = Path::new("/sys/fs/cgroup").join(current.trim_start_matches('/')).join(format!(
@@ -91,7 +125,7 @@ fn nested_scope() -> Option<PathBuf> {
         uuid::Uuid::new_v4().simple()
     ));
     fs::create_dir(&scope).expect("create child cgroup inside this test's delegation");
-    Some(scope)
+    scope
 }
 
 fn remove_scope(path: &Path) {
@@ -104,6 +138,61 @@ fn remove_scope(path: &Path) {
     fs::remove_dir(path).expect("remove empty test cgroup");
 }
 
+/// Run `sandbox_command_child` in `cwd`, in its own child cgroup.
+fn run_sandboxed(cwd: &Path, env: &[(&str, &str)]) -> Output {
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    let scope = nested_scope();
+    let procs = fs::OpenOptions::new().write(true).open(scope.join("cgroup.procs")).unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "sandbox_command_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(
+            "AH_INTERNAL_CGROUP_DELEGATED_SCOPE",
+            scope.file_name().unwrap(),
+        )
+        .current_dir(cwd);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    // Only async-signal-safe write(2) runs after fork; "0" moves this child.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::write(procs.as_raw_fd(), b"0".as_ptr().cast(), 1) == 1 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+    let output = command.output().unwrap();
+    remove_scope(&scope);
+    output
+}
+
+/// Where fixtures live: not under the host `/tmp`, which the sandbox
+/// replaces with a private tmpfs. A fixture there has writable tmpfs parents
+/// inside the sandbox, so a write beside the binds proves nothing.
+fn fixture_dir() -> &'static Path {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    assert!(
+        !dir.starts_with("/tmp"),
+        "fixtures under the private /tmp cannot show the seal: {}",
+        dir.display()
+    );
+    dir
+}
+
+fn test_log(name: &str) -> (fs::File, PathBuf) {
+    let path =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
+    (fs::File::create(&path).unwrap(), path)
+}
+
 fn git(repo: &Path, args: &[&str], log: &mut fs::File) -> String {
     let output = Command::new("git").arg("-C").arg(repo).args(args).output().unwrap();
     writeln!(log, "git {args:?}: {output:?}").unwrap();
@@ -114,27 +203,18 @@ fn git(repo: &Path, args: &[&str], log: &mut fs::File) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-fn external_git_directory(gitfile: bool, alternate: bool) {
-    // Stay on the workspace's snapshot-capable filesystem, not a /tmp tmpfs.
-    let root = tempfile::Builder::new()
-        .prefix("git-dir-regression-")
-        .tempdir_in(std::env::current_dir().unwrap())
-        .unwrap();
-    let log_path = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("sandbox-external-git-{}.log", uuid::Uuid::new_v4()));
-    let mut log = fs::File::create(&log_path).unwrap();
-    let repo = root.path().join("x");
-    fs::create_dir(&repo).unwrap();
-    git(&repo, &["init"], &mut log);
-    git(&repo, &["config", "user.name", "Sandbox test"], &mut log);
+fn init_repository(repo: &Path, log: &mut fs::File) -> String {
+    fs::create_dir_all(repo).unwrap();
+    git(repo, &["init"], log);
+    git(repo, &["config", "user.name", "Sandbox test"], log);
     git(
-        &repo,
+        repo,
         &["config", "user.email", "sandbox@example.invalid"],
-        &mut log,
+        log,
     );
-    git(&repo, &["config", "commit.gpgsign", "false"], &mut log);
+    git(repo, &["config", "commit.gpgsign", "false"], log);
     git(
-        &repo,
+        repo,
         &[
             "-c",
             "core.hooksPath=/dev/null",
@@ -143,9 +223,27 @@ fn external_git_directory(gitfile: bool, alternate: bool) {
             "-m",
             "host",
         ],
-        &mut log,
+        log,
     );
-    let head = git(&repo, &["rev-parse", "HEAD"], &mut log);
+    git(repo, &["rev-parse", "HEAD"], log)
+}
+
+/// A shell line that reports whether `path` could be created, then removes it.
+fn probe(path: &Path) -> String {
+    format!(
+        "if touch '{0}' 2>/dev/null; then rm -f '{0}'; echo 'written {0}'; else echo 'sealed {0}'; fi; ",
+        path.display()
+    )
+}
+
+fn external_git_directory(gitfile: bool, alternate: bool, static_mode: bool) {
+    let root = tempfile::Builder::new()
+        .prefix("git-dir-regression-")
+        .tempdir_in(fixture_dir())
+        .unwrap();
+    let (mut log, log_path) = test_log("sandbox-external-git");
+    let repo = root.path().join("x");
+    let head = init_repository(&repo, &mut log);
     fs::create_dir_all(root.path().join(".repo/projects")).unwrap();
     fs::rename(repo.join(".git"), root.path().join(".repo/projects/x.git")).unwrap();
     if gitfile {
@@ -190,7 +288,7 @@ fn external_git_directory(gitfile: bool, alternate: bool) {
     let home = tempfile::tempdir().unwrap();
     let snapshot = tempfile::Builder::new()
         .prefix("git-boundary-view-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir_in(fixture_dir())
         .unwrap();
     // The snapshot a provider takes: of the boundary production computes.
     let boundary = ah_core::repository_isolation::RepositoryIsolation::discover(&repo).unwrap();
@@ -202,45 +300,16 @@ fn external_git_directory(gitfile: bool, alternate: bool) {
         .output()
         .unwrap();
     assert!(copy.status.success(), "copy fixture view: {copy:?}");
-    let scope = nested_scope();
-    let mut command = if let Some(scope) = &scope {
-        use std::os::{fd::AsRawFd, unix::process::CommandExt};
-        let procs = fs::OpenOptions::new().write(true).open(scope.join("cgroup.procs")).unwrap();
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command
-            .args([
-                "--exact",
-                "sandbox_command_child",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env(
-                "AH_INTERNAL_CGROUP_DELEGATED_SCOPE",
-                scope.file_name().unwrap(),
-            );
-        // Only async-signal-safe write(2) runs after fork; "0" moves this child.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::write(procs.as_raw_fd(), b"0".as_ptr().cast(), 1) == 1 {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::last_os_error())
-                }
-            });
-        }
-        command
-    } else {
-        unreachable!("the test always allocates its own child cgroup")
-    };
-    let output = command
-        .current_dir(&repo)
-        .env("AH_HOME", home.path())
-        .env("AH_TEST_VIEW", snapshot.path())
-        .output()
-        .unwrap();
-    if let Some(scope) = scope {
-        remove_scope(&scope);
-    }
+    let output = run_sandboxed(
+        &repo,
+        &[
+            ("AH_HOME", home.path().to_str().unwrap()),
+            ("AH_TEST_VIEW", snapshot.path().to_str().unwrap()),
+            ("AH_TEST_BINDS", "view"),
+            ("AH_TEST_STATIC", if static_mode { "1" } else { "0" }),
+            ("AH_TEST_SCRIPT", SCRIPT),
+        ],
+    );
     writeln!(log, "sandbox: {output:?}").unwrap();
     let hint = format!(
         "{} ({} bytes)",
@@ -251,18 +320,23 @@ fn external_git_directory(gitfile: bool, alternate: bool) {
         output.status.success(),
         "sandbox must run Git and commit: {hint}"
     );
-    assert!(
-        String::from_utf8_lossy(&output.stdout).lines().any(|line| line == "sandbox"),
-        "{hint}"
-    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.lines().any(|line| line == "sandbox"), "{hint}");
     assert!(
         // libtest prints "test sandbox_command_child ... " before the
         // child's first line, so match the end of a line.
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .any(|line| line.ends_with(head.as_str())),
+        stdout.lines().any(|line| line.ends_with(head.as_str())),
         "wrong repository: {hint}"
     );
+    // Static mode binds the Git metadata, each directory on its own, never
+    // the boundary: a sibling of the launch directory stays sealed. The
+    // dynamic posture seals nothing; the sibling lands in the view.
+    let sibling = if static_mode {
+        "sibling-sealed"
+    } else {
+        "sibling-written"
+    };
+    assert!(stdout.lines().any(|line| line == sibling), "{hint}");
     assert!(
         !root.path().join("sandbox-sibling").exists(),
         "sibling write reached host: {hint}"
@@ -281,15 +355,199 @@ fn external_git_directory(gitfile: bool, alternate: bool) {
 
 #[test]
 fn sandbox_keeps_symlink_git_dir_isolated() {
-    external_git_directory(false, false);
+    external_git_directory(false, false, true);
 }
 
 #[test]
 fn sandbox_keeps_gitfile_git_dir_isolated() {
-    external_git_directory(true, false);
+    external_git_directory(true, false, true);
 }
 
 #[test]
 fn sandbox_keeps_git_dir_with_external_alternates_isolated() {
-    external_git_directory(false, true);
+    external_git_directory(false, true, true);
+}
+
+/// The dynamic posture (`ah agent start`'s) seals nothing; the view alone
+/// keeps the commit and the sibling write off the host.
+#[test]
+fn a_dynamic_sandbox_keeps_symlink_git_dir_isolated() {
+    external_git_directory(false, false, false);
+}
+
+#[test]
+fn a_dynamic_sandbox_keeps_gitfile_git_dir_isolated() {
+    external_git_directory(true, false, false);
+}
+
+/// In place (`--fs-snapshots disable`), a linked worktree whose repository is
+/// elsewhere under the home directory binds the repository's common directory,
+/// not their common ancestor (the home directory): Git commits, and nothing
+/// else under that ancestor is writable.
+#[test]
+fn an_in_place_linked_worktree_binds_its_git_metadata_not_the_home_directory() {
+    let fixture = tempfile::Builder::new()
+        .prefix("git-linked-in-place-")
+        .tempdir_in(fixture_dir())
+        .unwrap();
+    let (mut log, log_path) = test_log("sandbox-linked-in-place");
+    let home = fixture.path().join("home");
+    let repo = home.join("repo");
+    init_repository(&repo, &mut log);
+    let worktree = home.join("x");
+    git(
+        &repo,
+        &["worktree", "add", "-q", worktree.to_str().unwrap()],
+        &mut log,
+    );
+    let ah_home = tempfile::tempdir().unwrap();
+    let script = format!(
+        "git -c core.hooksPath=/dev/null commit --allow-empty -qm sandbox; echo committed; {}{}",
+        probe(&home.join("sandbox-sibling")),
+        probe(&repo.join("sandbox-main-worktree")),
+    );
+    let output = run_sandboxed(
+        &worktree,
+        &[
+            ("AH_HOME", ah_home.path().to_str().unwrap()),
+            ("HOME", home.to_str().unwrap()),
+            ("AH_TEST_BINDS", "live:disable"),
+            ("AH_TEST_STATIC", "1"),
+            ("AH_TEST_SCRIPT", &script),
+        ],
+    );
+    writeln!(log, "sandbox: {output:?}").unwrap();
+    let hint = log_path.display();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "sandbox failed: {hint}");
+    assert!(
+        stdout.lines().any(|line| line == "committed"),
+        "Git must commit in place: {hint}"
+    );
+    for path in [
+        home.join("sandbox-sibling"),
+        repo.join("sandbox-main-worktree"),
+    ] {
+        assert!(
+            stdout.lines().any(|line| line == format!("sealed {}", path.display())),
+            "{} must not be writable: {hint}",
+            path.display()
+        );
+    }
+    assert_eq!(
+        git(&worktree, &["log", "-1", "--format=%s"], &mut log),
+        "sandbox",
+        "{hint}"
+    );
+}
+
+/// `ah agent start` on the Git provider: in worktree mode the working
+/// directory is a linked worktree of the primary repository, in snapshot mode
+/// one of a shadow repository, both under the cache in the home directory.
+/// Their Git metadata's common ancestor with the worktree is the home
+/// directory or the whole cache; none of it is bound, so the sandbox can write
+/// the worktree and nothing beside it. `cache_known` false is a launch handed
+/// the provider (the sandbox cannot recognise the cache path); true one handed
+/// only the working directory (a daemon-started agent at a provider path).
+fn git_provider_workspace_is_contained(snapshot_mode: bool, cache_known: bool) {
+    use ah_fs_snapshots::{FsSnapshotProvider, WorkingCopyMode};
+    let fixture = tempfile::Builder::new()
+        .prefix("git-provider-agent-")
+        .tempdir_in(fixture_dir())
+        .unwrap();
+    let (mut log, log_path) = test_log("sandbox-git-provider");
+    let home = fixture.path().join("home");
+    let repo = home.join("repo");
+    init_repository(&repo, &mut log);
+    let cache = home.join(".cache");
+    let provider = ah_fs_snapshots::GitProvider::with_config(
+        cache.join("ah/git-shadows"),
+        cache.join("ah/git-worktrees"),
+        false,
+    );
+    let mut workspace =
+        provider.prepare_writable_workspace(&repo, WorkingCopyMode::Worktree).unwrap();
+    if snapshot_mode {
+        let snapshot = provider.snapshot_now(&workspace, Some("agent")).unwrap();
+        workspace = provider.branch_from_snapshot(&snapshot, WorkingCopyMode::Worktree).unwrap();
+    }
+    let worktree = workspace.exec_path.canonicalize().unwrap();
+    writeln!(log, "worktree: {}", worktree.display()).unwrap();
+    let common = PathBuf::from(git(
+        &worktree,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        &mut log,
+    ));
+    assert!(
+        common.starts_with(&home) && !common.starts_with(&worktree),
+        "the fixture's metadata lies outside the worktree: {}",
+        common.display()
+    );
+    let ah_home = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let probes = [
+        home.join("sandbox-sibling"),
+        repo.join("sandbox-primary-worktree"),
+        common.join("sandbox-common-dir"),
+        cache.join("ah/sandbox-cache"),
+    ];
+    let script = format!(
+        "{}{}",
+        probe(&worktree.join("sandbox-worktree")),
+        probes.iter().map(|path| probe(path)).collect::<String>()
+    );
+    let output = run_sandboxed(
+        &worktree,
+        &[
+            ("AH_HOME", ah_home.path().to_str().unwrap()),
+            ("HOME", home.to_str().unwrap()),
+            (
+                "AH_CACHE_HOME",
+                if cache_known {
+                    cache.to_str().unwrap()
+                } else {
+                    elsewhere.path().to_str().unwrap()
+                },
+            ),
+            (
+                "AH_TEST_BINDS",
+                if cache_known { "live:none" } else { "live:git" },
+            ),
+            ("AH_TEST_STATIC", "1"),
+            ("AH_TEST_SCRIPT", &script),
+        ],
+    );
+    writeln!(log, "sandbox: {output:?}").unwrap();
+    let hint = log_path.display();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "sandbox failed: {hint}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == format!("written {}", worktree.join("sandbox-worktree").display())),
+        "the worktree must be writable: {hint}"
+    );
+    for path in &probes {
+        assert!(
+            stdout.lines().any(|line| line == format!("sealed {}", path.display())),
+            "{} must not be writable: {hint}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn an_agent_on_the_git_provider_in_worktree_mode_writes_only_its_worktree() {
+    git_provider_workspace_is_contained(false, false);
+}
+
+#[test]
+fn an_agent_on_the_git_provider_in_snapshot_mode_writes_only_its_worktree() {
+    git_provider_workspace_is_contained(true, false);
+}
+
+#[test]
+fn an_agent_at_a_git_provider_worktree_without_its_provider_writes_only_its_worktree() {
+    git_provider_workspace_is_contained(false, true);
+    git_provider_workspace_is_contained(true, true);
 }

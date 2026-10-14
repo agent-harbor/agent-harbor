@@ -6286,15 +6286,23 @@ impl AgentStartArgs {
                         "Linux local sandbox reached construction without a delegated cgroup root"
                     )
                 })?;
-                // Bind the repository boundary, not only the cwd. Inside the
+                // Bind the Git metadata outside the working directory, each
+                // directory on its own, never their common ancestor. Inside the
                 // branch's view (`settle_launch_workspace` re-ran us there) a
                 // repo-tool member's `.git -> ../.repo/projects/x.git` is the
-                // branch's copy, but static mode seals everything else
-                // read-only, so Git could not write it; at a clone path under
-                // the private `/tmp` it would dangle
-                // (Local-Sandboxing-on-Linux.md § "Repository boundary"). The
-                // agent's cwd stays `config.working_dir`.
-                let sandbox_workspace = crate::sandbox::sandbox_bind_boundary(&config.working_dir);
+                // branch's copy; at a clone path under the private `/tmp` it
+                // would dangle (Local-Sandboxing-on-Linux.md § "Repository
+                // boundary"). Nothing is added for the Git provider, whose
+                // metadata is the primary repository's or a shadow repository's.
+                // The agent's cwd and workspace stay `config.working_dir`.
+                let workspace_provider = prepared_workspace
+                    .as_ref()
+                    .or(handed_over_workspace.as_ref())
+                    .map(|workspace| workspace.provider.clone());
+                extended_mount_rw.extend(crate::sandbox::live_git_binds(
+                    &config.working_dir,
+                    workspace_provider.as_ref(),
+                ));
                 let mut sandbox = crate::sandbox::create_sandbox_from_args_with_cgroup_root(
                     extras_effective_allow_network,
                     self.allow_containers.unwrap_or(true),
@@ -6303,7 +6311,7 @@ impl AgentStartArgs {
                     self.seccomp_debug.unwrap_or(false),
                     &extended_mount_rw,
                     &self.overlay,
-                    Some(&sandbox_workspace),
+                    Some(&config.working_dir),
                     delegated_cgroup_root,
                 )?;
 

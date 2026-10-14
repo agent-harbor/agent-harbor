@@ -24,7 +24,8 @@ struct Repository {
 /// Keep these separate: broadening the snapshot must never change the process cwd.
 #[derive(Debug)]
 pub struct RepositoryIsolation {
-    /// The source directory the provider must capture and the sandbox must bind.
+    /// The source directory a snapshot provider must capture. It is never
+    /// bound as a whole; see [`Self::git_binds`].
     pub root: PathBuf,
     /// The canonical launch directory, independent of the snapshot boundary.
     pub cwd: PathBuf,
@@ -180,6 +181,83 @@ impl RepositoryIsolation {
         Ok(())
     }
 
+    /// The directories Git writes for a process in the launch directory,
+    /// besides the launch directory itself, each to be bound on its own: the
+    /// worktree when the launch is below it, and the Git directory, common
+    /// directory and object store that lie outside it. `root`, their common
+    /// ancestor, is only ever a snapshot's extent. Bound, it would make
+    /// writable whatever lies between them: `$HOME` for a linked worktree of a
+    /// repository elsewhere, every member of a repo-tool workspace.
+    pub fn git_binds(&self) -> Vec<PathBuf> {
+        let Some(repo) = &self.repository else {
+            return Vec::new();
+        };
+        let mut binds: Vec<PathBuf> = Vec::new();
+        for path in [
+            &repo.worktree,
+            &repo.git_dir,
+            &repo.common_dir,
+            &repo.objects,
+        ] {
+            if path.starts_with(&self.cwd) || binds.iter().any(|bind| path.starts_with(bind)) {
+                continue;
+            }
+            binds.retain(|bind| !bind.starts_with(path));
+            binds.push(path.clone());
+        }
+        binds
+    }
+
+    /// [`Self::git_binds`] for a sandbox without a snapshot, where each one is
+    /// a live host directory the launch directory's own `.git` names — which an
+    /// earlier agent in that directory could have rewritten. Refuses a bind
+    /// at or above `home` (or `/`), a `.git` directory that belongs to another
+    /// checkout, and a linked worktree's Git directory that is not one of its
+    /// common directory's `worktrees/*` naming this worktree back (Git writes
+    /// that back pointer when it adds the worktree).
+    pub fn live_git_binds(&self, home: Option<&Path>) -> Result<Vec<PathBuf>> {
+        let Some(repo) = &self.repository else {
+            return Ok(Vec::new());
+        };
+        let binds = self.git_binds();
+        let home = home.map(|home| fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf()));
+        for bind in &binds {
+            if bind.parent().is_none() || home.as_ref().is_some_and(|home| home.starts_with(bind)) {
+                bail!(
+                    "Git metadata {} of {} is at or above the home directory; refusing to bind it writable",
+                    bind.display(),
+                    self.cwd.display()
+                );
+            }
+        }
+        if repo.git_dir.file_name() == Some(".git".as_ref())
+            && repo.git_dir.parent() != Some(repo.worktree.as_path())
+        {
+            bail!(
+                "Git directory {} of {} belongs to the checkout {}; refusing to bind it writable",
+                repo.git_dir.display(),
+                repo.worktree.display(),
+                repo.git_dir.parent().unwrap_or(&repo.git_dir).display()
+            );
+        }
+        if repo.git_dir != repo.common_dir
+            && (repo.git_dir.parent() != Some(repo.common_dir.join("worktrees").as_path())
+                || !pointer_resolves_to(
+                    &repo.git_dir.join("gitdir"),
+                    None,
+                    &repo.worktree.join(".git"),
+                ))
+        {
+            bail!(
+                "linked worktree {} has a Git directory {} its common directory {} does not record for it; refusing to bind them writable",
+                repo.worktree.display(),
+                repo.git_dir.display(),
+                repo.common_dir.display()
+            );
+        }
+        Ok(binds)
+    }
+
     /// The launch cwd in a materialized snapshot of `root`.
     pub fn cwd_in(&self, snapshot_root: &Path) -> Result<PathBuf> {
         Ok(snapshot_root.join(self.cwd.strip_prefix(&self.root)?))
@@ -247,21 +325,6 @@ impl RepositoryIsolation {
                 }
             }
         }
-        let resolves_to = |link: &Path, target: &Path| {
-            fs::canonicalize(link).is_ok_and(|resolved| resolved == target)
-        };
-        // A gitfile/commondir/gitdir names a path, relative to its own
-        // directory or absolute; read it the way Git does.
-        let pointer_resolves_to = |file: &Path, strip: Option<&str>, target: &Path| {
-            fs::read_to_string(file).is_ok_and(|text| {
-                let text = text.trim_end_matches(['\r', '\n']);
-                let Some(value) = strip.map_or(Some(text), |prefix| text.strip_prefix(prefix))
-                else {
-                    return false;
-                };
-                resolves_to(&file.parent().unwrap_or(file).join(value), target)
-            })
-        };
         let entry = worktree.join(".git");
         let metadata = fs::symlink_metadata(&entry)?;
         let entry_ok = if metadata.file_type().is_symlink() {
@@ -356,6 +419,22 @@ impl RepositoryIsolation {
         }
         Ok(())
     }
+}
+
+fn resolves_to(link: &Path, target: &Path) -> bool {
+    fs::canonicalize(link).is_ok_and(|resolved| resolved == target)
+}
+
+/// A gitfile/commondir/gitdir names a path, relative to its own directory or
+/// absolute; read it the way Git does.
+fn pointer_resolves_to(file: &Path, strip: Option<&str>, target: &Path) -> bool {
+    fs::read_to_string(file).is_ok_and(|text| {
+        let text = text.trim_end_matches(['\r', '\n']);
+        let Some(value) = strip.map_or(Some(text), |prefix| text.strip_prefix(prefix)) else {
+            return false;
+        };
+        resolves_to(&file.parent().unwrap_or(file).join(value), target)
+    })
 }
 
 /// Refuse a symlink below `dir` whose target lies outside `snapshot_root`.
@@ -649,6 +728,187 @@ mod tests {
         fs::create_dir(clone.join("shared-logs")).unwrap();
         std::os::unix::fs::symlink("../shared-logs", clone.join(".git/logs")).unwrap();
         isolation.relocate(&clone).unwrap();
+    }
+
+    /// Each Git metadata directory outside the launch directory is its own
+    /// bind; their common ancestor (`root`) is not. For a linked worktree of a
+    /// repository elsewhere that ancestor is the home directory; for a
+    /// repo-tool member it is the workspace with every other member.
+    #[test]
+    fn the_git_binds_are_the_metadata_directories_not_their_common_ancestor() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(fixture.path()).unwrap().join("home");
+        let repo = home.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]).unwrap();
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "t",
+            ],
+        )
+        .unwrap();
+        let worktree = home.join(".cache/ah/git-worktrees/x");
+        git(
+            &repo,
+            &["worktree", "add", "-q", worktree.to_str().unwrap()],
+        )
+        .unwrap();
+        let linked = RepositoryIsolation::discover(&worktree).unwrap();
+        assert_eq!(linked.root, home);
+        assert_eq!(linked.git_binds(), vec![repo.join(".git")]);
+        assert_eq!(
+            linked.live_git_binds(Some(&home)).unwrap(),
+            vec![repo.join(".git")]
+        );
+
+        let dev = home.join("dev");
+        let member = dev.join("x");
+        fs::create_dir_all(&member).unwrap();
+        fs::create_dir_all(dev.join("y")).unwrap();
+        git(&member, &["init", "-q"]).unwrap();
+        fs::create_dir_all(dev.join(".repo/projects")).unwrap();
+        fs::create_dir_all(dev.join(".repo/project-objects/x.git")).unwrap();
+        fs::rename(member.join(".git"), dev.join(".repo/projects/x.git")).unwrap();
+        fs::rename(
+            dev.join(".repo/projects/x.git/objects"),
+            dev.join(".repo/project-objects/x.git/objects"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../project-objects/x.git/objects",
+            dev.join(".repo/projects/x.git/objects"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../.repo/projects/x.git", member.join(".git")).unwrap();
+        fs::create_dir(member.join("src")).unwrap();
+        let isolation = RepositoryIsolation::discover(&member.join("src")).unwrap();
+        assert_eq!(isolation.root, dev);
+        assert_eq!(
+            isolation.git_binds(),
+            vec![
+                member.clone(),
+                dev.join(".repo/projects/x.git"),
+                dev.join(".repo/project-objects/x.git/objects"),
+            ]
+        );
+    }
+
+    /// A repository whose worktree is the home directory (a dotfiles
+    /// repository) would bind the whole home directory for a launch below it.
+    #[test]
+    fn a_live_bind_at_or_above_the_home_directory_is_refused() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(fixture.path()).unwrap();
+        git(&home, &["init", "-q"]).unwrap();
+        fs::create_dir(home.join("notes")).unwrap();
+        let isolation = RepositoryIsolation::discover(&home.join("notes")).unwrap();
+        assert_eq!(isolation.git_binds(), vec![home.clone()]);
+        let error = isolation.live_git_binds(Some(&home)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("at or above the home directory"),
+            "{error:#}"
+        );
+    }
+
+    /// An agent with the live worktree can rewrite its `.git`; the next
+    /// in-place launch must not bind whatever it names. Another checkout's
+    /// `.git`, or a linked worktree's `commondir` pointed at another
+    /// repository, is refused.
+    #[test]
+    fn a_retargeted_git_link_does_not_widen_the_next_live_launch() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(fixture.path()).unwrap().join("home");
+        let other = home.join("other");
+        fs::create_dir_all(&other).unwrap();
+        git(&other, &["init", "-q"]).unwrap();
+        let x = home.join("x");
+        fs::create_dir_all(&x).unwrap();
+        git(&x, &["init", "-q"]).unwrap();
+        fs::remove_dir_all(x.join(".git")).unwrap();
+        fs::write(
+            x.join(".git"),
+            format!("gitdir: {}\n", other.join(".git").display()),
+        )
+        .unwrap();
+        let error = RepositoryIsolation::discover(&x)
+            .unwrap()
+            .live_git_binds(Some(&home))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("belongs to the checkout"),
+            "{error:#}"
+        );
+
+        let repo = home.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]).unwrap();
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "t",
+            ],
+        )
+        .unwrap();
+        let worktree = home.join("wt");
+        git(
+            &repo,
+            &["worktree", "add", "-q", worktree.to_str().unwrap()],
+        )
+        .unwrap();
+        RepositoryIsolation::discover(&worktree)
+            .unwrap()
+            .live_git_binds(Some(&home))
+            .unwrap();
+        fs::write(
+            repo.join(".git/worktrees/wt/commondir"),
+            format!("{}\n", other.join(".git").display()),
+        )
+        .unwrap();
+        let error = RepositoryIsolation::discover(&worktree)
+            .unwrap()
+            .live_git_binds(Some(&home))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("does not record for it"),
+            "{error:#}"
+        );
+
+        // Nor is another linked worktree's Git directory: its back pointer
+        // names that worktree.
+        fs::write(repo.join(".git/worktrees/wt/commondir"), "../..\n").unwrap();
+        git(
+            &repo,
+            &["worktree", "add", "-q", home.join("wt2").to_str().unwrap()],
+        )
+        .unwrap();
+        fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", repo.join(".git/worktrees/wt2").display()),
+        )
+        .unwrap();
+        let error = RepositoryIsolation::discover(&worktree)
+            .unwrap()
+            .live_git_binds(Some(&home))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("does not record for it"),
+            "{error:#}"
+        );
     }
 
     /// Inside `.git` Git reports no worktree; that is refused, not widened.
