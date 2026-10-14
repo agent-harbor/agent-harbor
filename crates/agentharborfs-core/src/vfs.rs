@@ -628,6 +628,11 @@ type StreamKey = (BranchId, NodeId, String);
 /// Serializes writes to a single stream. See [`FsCore::stream_write_locks`].
 type StreamWriteLock = Arc<Mutex<()>>;
 
+thread_local! {
+    /// See [`FsCore::serve_vfs_paths_on_this_thread`].
+    static SERVES_VFS_PATHS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub struct FsCore {
     config: FsConfig,
     storage: Arc<dyn StorageBackend>,
@@ -2085,7 +2090,7 @@ impl FsCore {
     }
 
     fn record_interpose_backstore_tombstone(&self, pid: &PID, path: &Path) {
-        if self.config.interpose.enabled && self.backstore.is_some() {
+        if self.interposed() && self.backstore.is_some() {
             self.record_whiteout(pid, path);
         }
     }
@@ -3626,7 +3631,7 @@ impl FsCore {
         // shim refuses *creating* such a reparse point from inside the
         // sandbox; this covers whatever still reaches the volume (host-placed
         // reparse points, a future hook gap).
-        if self.config.interpose.enabled {
+        if self.interposed() {
             if let Ok(resolved) = std::fs::canonicalize(&path) {
                 let resolved =
                     Self::strip_verbatim_prefix(&Self::lexically_normalize_path(&resolved));
@@ -3650,7 +3655,7 @@ impl FsCore {
         // `mkdir csources_v3 && cd csources_v3` reach normal overlay logic.
         // Leading `..` is not classified here; later path resolution must
         // account for cwd/dirfd context before granting workspace access.
-        if self.config.interpose.enabled
+        if self.interposed()
             && path.is_relative()
             && !matches!(
                 path.components().next(),
@@ -3857,7 +3862,7 @@ impl FsCore {
     fn effective_vfs_path(&self, path: &Path) -> FsResult<PathBuf> {
         let normalized_path = Self::lexically_normalize_path(path);
 
-        if path.is_absolute() && self.config.interpose.enabled {
+        if path.is_absolute() && self.interposed() {
             if let Some(ref lower_root) = self.config.overlay.lower_root {
                 let normalized_lower_root = Self::lexically_normalize_path(lower_root);
                 if normalized_path == normalized_lower_root {
@@ -3881,7 +3886,34 @@ impl FsCore {
     /// through the core (`AgentHarborFS-Persistence.md` § The interpose
     /// transport).
     fn interpose_upper(&self) -> bool {
-        self.config.interpose.enabled && self.persistence.is_none()
+        self.interposed() && self.persistence.is_none()
+    }
+
+    /// Whether the calling thread serves the interpose transport: an
+    /// interpose core, called by a thread that has not declared that it
+    /// names objects by VFS path ([`Self::serve_vfs_paths_on_this_thread`]).
+    /// Interposed paths are host paths, classified against the workspace and
+    /// the path policy; a FUSE branch view of the same core names objects
+    /// in the branch, as every FUSE host does.
+    fn interposed(&self) -> bool {
+        self.config.interpose.enabled && !SERVES_VFS_PATHS.with(|serves| serves.get())
+    }
+
+    /// Declare that the calling thread serves a transport that names
+    /// objects by VFS path (a FUSE branch view), in a core that also serves
+    /// interposed processes (`AgentHarborFS-Persistence.md` § The interpose
+    /// transport, item 2). For the thread's lifetime.
+    pub fn serve_vfs_paths_on_this_thread() {
+        SERVES_VFS_PATHS.with(|serves| serves.set(true));
+    }
+
+    /// Run `f` as a transport that names objects by VFS path
+    /// ([`Self::serve_vfs_paths_on_this_thread`]), on this thread only.
+    pub fn with_vfs_paths<T>(f: impl FnOnce() -> T) -> T {
+        let previous = SERVES_VFS_PATHS.with(|serves| serves.replace(true));
+        let out = f();
+        SERVES_VFS_PATHS.with(|serves| serves.set(previous));
+        out
     }
 
     fn interpose_upper_path(&self, path: &Path) -> FsResult<Option<PathBuf>> {
@@ -3900,7 +3932,7 @@ impl FsCore {
     }
 
     fn lower_lookup_path_for_stat(&self, path: &Path) -> FsResult<PathBuf> {
-        if self.config.interpose.enabled {
+        if self.interposed() {
             self.effective_vfs_path(path)
         } else {
             Ok(path.to_path_buf())
@@ -4089,7 +4121,7 @@ impl FsCore {
                             // is released.  Elsewhere the kernel resolves
                             // links before FsCore sees a path, so this cannot
                             // be traversed.
-                            if !self.config.interpose.enabled {
+                            if !self.interposed() {
                                 return Err(FsError::NotADirectory);
                             }
                             crossed_link = true;
@@ -4292,7 +4324,7 @@ impl FsCore {
         follow_final: bool,
     ) -> FsResult<(PathBuf, u32)> {
         use std::path::Component;
-        if !self.config.interpose.enabled || !path.is_absolute() {
+        if !self.interposed() || !path.is_absolute() {
             return Ok((path.to_path_buf(), 0));
         }
         let lower_links = self.lower_links_followed(branch_id);
@@ -5372,7 +5404,7 @@ impl FsCore {
         expanded: &Path,
     ) -> Option<ObjectMetadata> {
         let branch = self.branch_for_process(pid);
-        if self.config.interpose.enabled {
+        if self.interposed() {
             match self.classify_path(branch, expanded) {
                 PathCategory::Blacklisted => return None,
                 PathCategory::Workspace => {}
@@ -5419,7 +5451,7 @@ impl FsCore {
         let file_index = self
             .workspace_object_identity(branch, pid, &expanded)
             .map_or(0, ObjectIdentity::file_index);
-        let category = if self.config.interpose.enabled {
+        let category = if self.interposed() {
             self.classify_path(branch, &expanded)
         } else {
             PathCategory::Workspace
@@ -9079,7 +9111,7 @@ impl FsCore {
     /// On Unix, this returns a raw file descriptor; on Windows, this would return a HANDLE.
     #[cfg(unix)]
     pub fn fd_open(&self, pid: u32, path: &Path, flags: u32, _mode: u32) -> Result<i64, String> {
-        if self.persistence.is_some() && self.config.interpose.enabled {
+        if self.persistence.is_some() && self.interposed() {
             let branch = self.branch_for_process(&PID::new(pid));
             if self.classify_path(branch, path) == PathCategory::Workspace {
                 return self.fd_open_from_store(pid, path, flags, _mode);
@@ -9205,7 +9237,7 @@ impl FsCore {
         }
 
         // Only support interpose mode
-        if !self.config.interpose.enabled {
+        if !self.interposed() {
             return Err("Interpose mode not enabled".to_string());
         }
 
@@ -10706,9 +10738,7 @@ impl FsCore {
         pid: &PID,
         path: &Path,
     ) -> Option<ObjectIdentity> {
-        if self.config.interpose.enabled
-            && self.classify_path(branch, path) != PathCategory::Workspace
-        {
+        if self.interposed() && self.classify_path(branch, path) != PathCategory::Workspace {
             return None;
         }
         let vfs_path = self.effective_vfs_path(path).ok()?;
@@ -10742,7 +10772,7 @@ impl FsCore {
         }
 
         // 2. Only support interpose-mode opens.
-        if !self.config.interpose.enabled {
+        if !self.interposed() {
             return Err(FsError::Unsupported);
         }
 
@@ -12066,7 +12096,7 @@ impl FsCore {
         // nim's `mkdir($XDG_CACHE_HOME/nim/<proj>_d)`, cargo's
         // registry mkdir, etc. work the same as they do without
         // interpose.
-        if self.config.interpose.enabled {
+        if self.interposed() {
             let branch_id = self.branch_for_process(pid);
             match self.classify_path(branch_id, path) {
                 PathCategory::Blacklisted => return Err(FsError::AccessDenied),
@@ -12591,7 +12621,7 @@ impl FsCore {
         // tree the sandbox created under `/tmp` failed on every
         // directory. Symmetric with the `unlink`/`mkdir` carve-out
         // branches. Blacklisted/read-only paths stay denied.
-        if self.config.interpose.enabled {
+        if self.interposed() {
             let branch_id = self.branch_for_process(pid);
             match self.classify_path(branch_id, path) {
                 PathCategory::Blacklisted => return Err(FsError::AccessDenied),
@@ -13011,7 +13041,7 @@ impl FsCore {
         // Path classification is only used in interpose mode where paths come from
         // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
         // all paths are VFS paths within the virtual filesystem.
-        if self.config.interpose.enabled {
+        if self.interposed() {
             let branch_id = self.branch_for_process(pid);
             let category = self.classify_path(branch_id, path);
 
@@ -14199,7 +14229,7 @@ impl FsCore {
         // parent are caller-owned. Route carve-out unlinks straight to the
         // host filesystem, mirroring the `WritableCarveout` branches in
         // `mkdir`/`rmdir`/`fd_open`. Blacklisted paths stay denied.
-        if self.config.interpose.enabled {
+        if self.interposed() {
             let branch_id = self.branch_for_process(pid);
             match self.classify_path(branch_id, path) {
                 PathCategory::Blacklisted => return Err(FsError::AccessDenied),
@@ -14662,7 +14692,7 @@ impl FsCore {
             // the target is a directory AND we are in interpose mode;
             // direct POSIX callers (Unix tests, etc.) must still be able to
             // legitimately strip search bits for security-policy testing.
-            if self.config.interpose.enabled && matches!(node.kind, NodeKind::Directory { .. }) {
+            if self.interposed() && matches!(node.kind, NodeKind::Directory { .. }) {
                 new_mode |= 0o111;
             }
             let old_mode = node.mode;
@@ -14815,7 +14845,7 @@ impl FsCore {
         // Path classification is only used in interpose mode where paths come from
         // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
         // all paths are VFS paths within the virtual filesystem.
-        if self.config.interpose.enabled {
+        if self.interposed() {
             let branch_id = self.branch_for_process(pid);
             let category = self.classify_path(branch_id, path);
 
@@ -15150,7 +15180,7 @@ impl FsCore {
         // Path classification is only used in interpose mode where paths come from
         // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
         // all paths are VFS paths within the virtual filesystem.
-        if self.config.interpose.enabled {
+        if self.interposed() {
             let branch_id = self.branch_for_process(pid);
             let category = self.classify_path(branch_id, path);
 
@@ -16683,7 +16713,7 @@ impl FsCore {
             return self.create_link_node_at(pid, target, linkpath, kind);
         }
         let linkpath = self.expand_links_for(pid, linkpath, false)?;
-        if self.config.interpose.enabled {
+        if self.interposed() {
             let branch_id = self.branch_for_process(pid);
             match self.classify_path(branch_id, &linkpath) {
                 PathCategory::Workspace => {}
@@ -16796,7 +16826,7 @@ impl FsCore {
     pub fn delete_link(&self, pid: &PID, path: &Path) -> FsResult<LinkKind> {
         let nscope = self.branch_for_process(pid);
         let path = self.expand_links_for(pid, path, false)?;
-        if self.config.interpose.enabled {
+        if self.interposed() {
             let branch_id = self.branch_for_process(pid);
             if self.classify_path(branch_id, &path) != PathCategory::Workspace {
                 // Only the branch holds link nodes; a host link is the host's.
@@ -17051,7 +17081,7 @@ impl FsCore {
         }
         if let Some(backstore) = &self.backstore {
             let to_backstore = |p: &Path| -> PathBuf {
-                let vfs_path = if self.config.interpose.enabled {
+                let vfs_path = if self.interposed() {
                     if let Some(ref lower_root) = self.config.overlay.lower_root {
                         if let Ok(relative) = p.strip_prefix(lower_root) {
                             PathBuf::from("/").join(relative)
