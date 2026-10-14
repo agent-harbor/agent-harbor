@@ -82,3 +82,37 @@ fn a_review_in_a_checkout_whose_git_dir_dangles_is_refused_not_run_on_the_enclos
         );
     }
 }
+
+/// `ah review milestone` gates the milestones of the checkout it runs in; a
+/// dangling `.git` is refused the same way, not resolved to the enclosing
+/// repository's milestones.
+#[test]
+fn a_milestone_review_in_a_checkout_whose_git_dir_dangles_is_refused() {
+    let fixture = tempfile::tempdir().expect("fixture");
+    let outer = fixture.path().join("dev");
+    std::fs::create_dir_all(outer.join("x")).expect("create checkout");
+    git(&outer, &["init", "-q"]);
+    std::os::unix::fs::symlink("../.repo/projects/x.git", outer.join("x/.git"))
+        .expect("dangling .git");
+    let home = tempfile::tempdir().expect("AH_HOME");
+    let output = Command::new(env!("CARGO_BIN_EXE_ah"))
+        .args(["review", "milestone", "M1"])
+        .current_dir(outer.join("x"))
+        .env("AH_HOME", home.path())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .expect("run ah review milestone");
+    let report = format!(
+        "status {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{report}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("not a usable git repository") && stderr.contains("Git discovered"),
+        "the refusal names Git's reason: {report}"
+    );
+}
