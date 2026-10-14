@@ -547,6 +547,7 @@ sandbox-core = { workspace = true, features = [
   "net",
   "devices",
 ] }
+sandbox-fs = { workspace = true }
 sandbox-seccomp = { workspace = true }
 schemars = "0.8"
 scopeguard = "1.2.0"

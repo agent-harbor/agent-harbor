@@ -1320,6 +1320,7 @@ dependencies = [
  "rustls-native-certs 0.8.4",
  "rustls-pemfile 2.2.0",
  "sandbox-core",
+ "sandbox-fs",
  "sandbox-seccomp",
  "schemars 0.8.22",
  "scopeguard",

@@ -2,26 +2,37 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Filesystem controls for sandboxing including mount planning, RO sealing, and overlays.
+//!
+//! Everything here is Linux-only except [`policy`]: the write-policy planner and
+//! the default tool-cache table are pure path logic, and the agent launcher on
+//! every platform reads that table (`ah-cli`'s `agent::managed_home_env`).
 
-#![cfg(target_os = "linux")]
-
+#[cfg(target_os = "linux")]
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
+#[cfg(target_os = "linux")]
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use tracing::{debug, info, warn};
 
+#[cfg(target_os = "linux")]
 pub mod error;
+#[cfg(target_os = "linux")]
 pub mod mount_api;
 pub mod policy;
 
+#[cfg(target_os = "linux")]
 pub type Result<T> = std::result::Result<T, error::Error>;
 
+#[cfg(target_os = "linux")]
 use crate::error::Error;
 
 /// Configuration for filesystem isolation
 ///
 /// Serializable because sandbox-core hands it to the freshly executed
 /// sandbox setup process (see `sandbox_core::process`).
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FilesystemConfig {
     /// Paths to make read-only
@@ -40,6 +51,7 @@ pub struct FilesystemConfig {
     pub static_mode: bool,
 }
 
+#[cfg(target_os = "linux")]
 impl Default for FilesystemConfig {
     fn default() -> Self {
         Self {
@@ -70,16 +82,19 @@ impl Default for FilesystemConfig {
 }
 
 /// Filesystem mount planner and executor
+#[cfg(target_os = "linux")]
 pub struct FilesystemManager {
     config: FilesystemConfig,
 }
 
+#[cfg(target_os = "linux")]
 impl Default for FilesystemManager {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(target_os = "linux")]
 impl FilesystemManager {
     /// Create a new filesystem manager with default configuration
     pub fn new() -> Self {
@@ -531,7 +546,7 @@ impl FilesystemManager {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use tempfile::TempDir;

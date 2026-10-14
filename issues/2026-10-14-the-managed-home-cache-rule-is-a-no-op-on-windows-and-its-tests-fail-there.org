@@ -1,0 +1,44 @@
+#+TITLE: The managed-home cache rule is a no-op on Windows and its tests fail there
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: low
+  :recorded: 2026-10-14
+  :observed_in: agent-harbor @ 95669fb4d (native Windows)
+  :area: crates/ah-cli/src/agent/managed_home_env.rs, crates/ah-cli/src/gc/agent_home_caches.rs, crates/sandbox-fs/src/policy.rs
+  :END:
+
+* Observed
+
+  =04de46903= (the managed home keeps the developer's build caches) imported
+  =sandbox_core::policy= into =ah-cli='s platform-neutral
+  =agent::managed_home_env=. =sandbox-core= and =sandbox-fs= are Linux-only
+  crates (=#![cfg(target_os = "linux")]=), so =ah-cli= stopped compiling on
+  Windows and macOS. The Batch P1 landing made =sandbox_fs::policy= (pure path
+  logic) build on every platform and imports it from there; that restores the
+  build only.
+
+  On Windows the rule then does nothing: =is_normalized_absolute= rejects a
+  path with a drive prefix (=C:\...=), so =developer_cache_env= passes on no
+  location. Six unit tests fail there (=cargo nextest run -p ah-cli --lib -E
+  'test(/managed_home_env|agent_home_caches/)'=):
+
+  - =managed_home_env::tests::{explicit_launcher_locations_are_passed_on,
+    relative_values_are_not_passed_on,
+    unset_xdg_cache_home_resolves_to_the_launchers_home_cache}=: POSIX path
+    literals are not absolute on Windows.
+  - =agent_home_caches::tests::{only_allow_listed_build_caches_are_suggested_for_removal,
+    reports_managed_home_caches_largest_first_and_suggests_only_dot_cache}=:
+    expected paths mix =/= and =\=.
+  - =agent_home_caches::tests::hard_links_are_counted_once=: a hard-linked file
+    is counted twice (2097152 vs 1048576).
+
+  =sandbox_fs::policy='s own tests are compiled only on Unix for the same
+  reason (POSIX inputs).
+
+* Expected
+
+  Either the rule is specified for Windows (which cache variables, which
+  notion of an absolute path) and the tests are portable, or the module and
+  its tests are explicitly scoped to Unix.

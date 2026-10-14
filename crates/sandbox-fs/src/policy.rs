@@ -267,7 +267,9 @@ pub fn session_runtime_dirs(uid: u32, xdg_runtime_dir: Option<&str>) -> Vec<Path
     dedup_ordered(dirs)
 }
 
-#[cfg(test)]
+// The planner's inputs are POSIX paths (`/home/...`), which are not absolute
+// on Windows.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
