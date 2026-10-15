@@ -945,6 +945,35 @@
         shellHook = mkDevShellHook "lean development environment";
       };
 
+      # Editor-plugin devShell: exactly what
+      # `just ide-check-editor-mirrors` and `just ide-publish-editor-mirrors`
+      # need, and nothing else.
+      #
+      # This exists because the mirror check used `devShells.default`, whose
+      # closure is the whole test infrastructure -- Electron, GTK, systemd,
+      # cryptsetup, terminal emulators, video tools. Realising that to
+      # byte-compile nineteen Elisp files took eight to twelve minutes and
+      # failed four times in two days on `cache.nixos.org` substituter
+      # timeouts, including the v0.6.10 release publish. `lean` is not an
+      # option: it deliberately drops the editors, which are the point here.
+      devShells.editor-plugins = pkgs.mkShell {
+        buildInputs = [
+          pkgs.just
+          pkgs.nodejs
+          pkgs.git
+          pkgs.rsync
+          pkgs.neovim
+          # `pkgs.emacs` directly rather than `textEditorsWithTerminal`: that
+          # set also carries vim and is reached through a `let` binding in
+          # nix/package-sets/tools.nix that legacyPackages does not export.
+          # Its `emacsWithEditorSupportPackages` is `pkgs.emacs` today, so this
+          # is the same Emacs the test suite uses.
+          pkgs.emacs
+          pkgs.cacert
+        ];
+        shellHook = mkDevShellHook "editor plugin environment";
+      };
+
       devShells.ci = ciShell;
 
       devShells.vm-review = ciShell;
