@@ -589,6 +589,10 @@ mod tests {
     /// it is held until the client's next request, so it reaches the client
     /// strictly after `prompt` has returned: a test of the exact rule then
     /// depends on no timing at all.
+    ///
+    /// A bash script: it, and the helpers below that drive it, serve only the
+    /// `cfg(unix)` tests.
+    #[cfg(unix)]
     const SCRIPTED_AGENT: &str = r#"
 tail_pending=0
 chunk() {
@@ -623,12 +627,14 @@ done
 "#;
 
     /// How [`SCRIPTED_AGENT`] sends the tail of its reply.
+    #[cfg(unix)]
     #[derive(Clone, Copy)]
     enum Tail {
         Delayed,
         OnNextRequest,
     }
 
+    #[cfg(unix)]
     async fn scripted_host(
         agent_name: &str,
         agent_version: &str,
@@ -661,6 +667,7 @@ done
     /// Shut the host down and check that [`SCRIPTED_AGENT`] left on its own:
     /// its read loop ends at stdin EOF, so it exits 0 long before the grace,
     /// and is never the one killed when the grace runs out.
+    #[cfg(unix)]
     async fn shut_down_cleanly(host: &AcpForkHost) -> Result<()> {
         let status = host.shutdown(Duration::from_secs(30)).await?;
         let status = status.context("the scripted agent had already been reaped")?;

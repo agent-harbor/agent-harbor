@@ -244,7 +244,7 @@ mod tests {
     #[test]
     fn a_real_onnx_runtime_is_accepted() {
         let Some(path) = std::env::var_os("AH_TEST_ONNXRUNTIME_DLL") else {
-            eprintln!("skipped: AH_TEST_ONNXRUNTIME_DLL is not set");
+            tracing::warn!("skipped: AH_TEST_ONNXRUNTIME_DLL is not set");
             return;
         };
         let path = PathBuf::from(path);
