@@ -792,6 +792,11 @@ pub(crate) async fn create_sub_session(
     let task_id = task_id.to_string();
     let tenant_ctx = tenant_ctx.clone();
     let state = state.clone();
+    // A hosted deployment places the sub-session on the task's executor fleet
+    // and never runs it here (Hosted-Tenant-Isolation.md "Hosted session
+    // placement"); one with no executor gateway runs nothing.
+    let hosted = crate::hosted_placement::refuse_unavailable_execution(&state.config)?
+        == crate::hosted_placement::SessionExecution::OrgExecutor;
     validate_sub_session_role(&request.role)?;
     if request.prompt.trim().is_empty() {
         return Err(ServerError::BadRequest(
@@ -1025,10 +1030,19 @@ pub(crate) async fn create_sub_session(
                 .map_err(ServerError::BadRequest)?,
             )
         }
-        Some(crate::sub_session_workspace::SubSessionWorkspaceRequest::Path(requested)) => Some(
-            crate::sub_session_workspace::resolve_path(requested, &workspace_path)
-                .map_err(ServerError::BadRequest)?,
-        ),
+        Some(crate::sub_session_workspace::SubSessionWorkspaceRequest::Path(requested)) => {
+            // Checking a named worktree canonicalizes the path and runs
+            // `git worktree list` in the task's workspace on THIS server. A
+            // hosted task's workspace is a tenant-chosen path on its executor.
+            crate::hosted_placement::refuse_server_filesystem(
+                &state.config,
+                "A sub-session workspace path",
+            )?;
+            Some(
+                crate::sub_session_workspace::resolve_path(requested, &workspace_path)
+                    .map_err(ServerError::BadRequest)?,
+            )
+        }
     };
     if let Some(resolved) = resolved_workspace.as_ref() {
         labels.extend(resolved.labels.clone());
@@ -1107,24 +1121,66 @@ pub(crate) async fn create_sub_session(
     );
     let mut scope =
         ah_local_db::placement::PlacementScope::org(tenant_ctx.org_id().as_ref().to_string());
-    if let Some(user_id) = requesting_user {
+    if let Some(user_id) = requesting_user.clone() {
         scope = scope.for_user(user_id);
     }
     // Fleet Connect M3: the capability match decides WHICH executors could do
     // the work; the presence registry decides which of those may be given new
     // work at all. §6.7.1 stops placement at `Degraded`, regardless of how the
     // executor was enrolled.
-    let executor_id = crate::placement::choose_executor(
-        state.db.as_ref(),
-        &required_features,
-        Some(state.executor_presence.as_ref()),
-        &crate::executor_presence::PresenceScope::for_request(
-            state.config.deployment_mode,
-            tenant_ctx.org_id().as_ref(),
-        ),
-        &scope,
-    )
-    .await?;
+    let executor_id = if hosted {
+        // The task's fleet: the org's executors serving the task's team, matched
+        // against the task's envelope and this work's own requirements, with
+        // the executor the task already runs on (whose filesystem holds the
+        // inherited workspace) preferred. Nothing qualifying is the SDK's
+        // `409 no_matching_executor`, before any session row exists.
+        let task_executor = crate::hosted_placement::task_executor(
+            &state,
+            &tenant_ctx,
+            &existing.iter().map(|session| session.id.clone()).collect::<Vec<_>>(),
+        )
+        .await?;
+        // `workingCopy: "inherit"` continues the predecessor's working tree,
+        // which exists only on the predecessor's executor: that executor, and
+        // no other, can run the continuation.
+        let predecessor_executor = match inherited.as_ref() {
+            Some((predecessor_id, _)) => Some(
+                crate::hosted_placement::placed_executor(&state, &tenant_ctx, predecessor_id)
+                    .await?
+                    .ok_or_else(|| {
+                        crate::hosted_placement::PlacementRefusal::NoConnectedExecutor {
+                            requested: None,
+                        }
+                        .into_no_matching_executor()
+                    })?,
+            ),
+            None => None,
+        };
+        let query = crate::hosted_placement::PlacementQuery {
+            team: owning_team.as_ref().map(TeamId::as_str),
+            required_executor: predecessor_executor.as_deref(),
+            preferred_executor: task_executor.as_deref(),
+            required_features: &required_features,
+            owner_user: requesting_user.as_deref(),
+        };
+        Some(
+            crate::hosted_placement::choose_executor(&state, &tenant_ctx, &query)
+                .await?
+                .map_err(crate::hosted_placement::PlacementRefusal::into_no_matching_executor)?,
+        )
+    } else {
+        crate::placement::choose_executor(
+            state.db.as_ref(),
+            &required_features,
+            Some(state.executor_presence.as_ref()),
+            &crate::executor_presence::PresenceScope::for_request(
+                state.config.deployment_mode,
+                tenant_ctx.org_id().as_ref(),
+            ),
+            &scope,
+        )
+        .await?
+    };
 
     let session = Session {
         id: session_id.clone(),
@@ -1219,65 +1275,106 @@ pub(crate) async fn create_sub_session(
             now.timestamp_millis() as u64,
         )],
         observed_timeline: None,
+        output: None,
         fleet_assignment: None,
     };
+    let hosted_job = match executor_id.as_ref().filter(|_| hosted) {
+        Some(executor_id) => {
+            // Hosted: an inherited workspace lives on the predecessor's
+            // executor (the placement above requires it), and this server's
+            // task controller holds no hosted workspace to hand over.
+            let record = crate::models::DatabaseSessionStore::record_for_insert(&internal, None)
+                .map_err(|err| {
+                    ServerError::Internal(format!("failed to create sub-session: {err}"))
+                })?;
+            let execute = crate::hosted_placement::execute_agent_request(
+                &session_id,
+                &session.agent.agent.software.to_string(),
+                &session.agent.model,
+                &prompt,
+                Some(session.workspace.mount_path.clone()),
+                Some(session.workspace.snapshot_provider.clone()),
+                Vec::new(),
+            );
+            Some(
+                crate::hosted_placement::place_session(
+                    &state,
+                    &tenant_ctx,
+                    crate::hosted_placement::PlacedSession {
+                        internal,
+                        record,
+                        launch_params: Some(launch_params),
+                        task_id: Some(task_id.clone()),
+                        team: owning_team.clone(),
+                        executor_id: executor_id.clone(),
+                        request: execute,
+                    },
+                )
+                .await?,
+            )
+        }
+        None => {
+            // Hand the inherited workspace's release over to the continuation BEFORE
+            // the continuation exists, so the workspace is held by exactly one session
+            // at a time: the one working in it. Without the hand-over, cancelling the
+            // predecessor would delete the tree from under its continuation; done
+            // after the row is inserted, a refused hand-over would leave a launched
+            // continuation sharing a tree with another one. The controller refuses a
+            // second hand-over of the same workspace, which also closes the window
+            // two concurrent `inherit` spawns have between the label check above and
+            // here.
+            let handed_over = match (inherited.as_ref(), state.task_controller.as_ref()) {
+            (Some((predecessor_id, _)), Some(controller)) => controller
+                .transfer_workspace(predecessor_id, &session_id)
+                .await
+                .map_err(|err| match err.downcast::<crate::dependencies::WorkspaceTransferRefused>() {
+                    Ok(refused) => ServerError::Conflict(refused.0),
+                    Err(err) => ServerError::Internal(format!(
+                        "failed to hand session '{predecessor_id}''s workspace to its continuation: \
+                         {err}"
+                    )),
+                })?,
+            _ => false,
+        };
 
-    // Hand the inherited workspace's release over to the continuation BEFORE
-    // the continuation exists, so the workspace is held by exactly one session
-    // at a time: the one working in it. Without the hand-over, cancelling the
-    // predecessor would delete the tree from under its continuation; done
-    // after the row is inserted, a refused hand-over would leave a launched
-    // continuation sharing a tree with another one. The controller refuses a
-    // second hand-over of the same workspace, which also closes the window
-    // two concurrent `inherit` spawns have between the label check above and
-    // here.
-    let handed_over = match (inherited.as_ref(), state.task_controller.as_ref()) {
-        (Some((predecessor_id, _)), Some(controller)) => controller
-            .transfer_workspace(predecessor_id, &session_id)
-            .await
-            .map_err(|err| match err.downcast::<crate::dependencies::WorkspaceTransferRefused>() {
-                Ok(refused) => ServerError::Conflict(refused.0),
-                Err(err) => ServerError::Internal(format!(
-                    "failed to hand session '{predecessor_id}''s workspace to its continuation: \
-                     {err}"
-                )),
-            })?,
-        _ => false,
+            if let Err(err) = state
+                .session_store
+                .insert_session_for_team(
+                    internal,
+                    Some(task_id.clone()),
+                    Some(launch_params),
+                    owning_team.as_ref(),
+                )
+                .await
+            {
+                // The continuation was never created: give the workspace back, so the
+                // predecessor still releases it.
+                if let (true, Some((predecessor_id, _)), Some(controller)) = (
+                    handed_over,
+                    inherited.as_ref(),
+                    state.task_controller.as_ref(),
+                ) {
+                    if let Err(revert) =
+                        controller.transfer_workspace(&session_id, predecessor_id).await
+                    {
+                        tracing::error!(
+                            predecessor = %predecessor_id,
+                            continuation = %session_id,
+                            error = %revert,
+                            "could not hand a workspace back after its continuation failed to be created"
+                        );
+                    }
+                }
+                return Err(ServerError::Internal(format!(
+                    "failed to create sub-session: {err}"
+                )));
+            }
+            None
+        }
     };
 
-    if let Err(err) = state
-        .session_store
-        .insert_session_for_team(
-            internal,
-            Some(task_id.clone()),
-            Some(launch_params),
-            owning_team.as_ref(),
-        )
-        .await
-    {
-        // The continuation was never created: give the workspace back, so the
-        // predecessor still releases it.
-        if let (true, Some((predecessor_id, _)), Some(controller)) = (
-            handed_over,
-            inherited.as_ref(),
-            state.task_controller.as_ref(),
-        ) {
-            if let Err(revert) = controller.transfer_workspace(&session_id, predecessor_id).await {
-                tracing::error!(
-                    predecessor = %predecessor_id,
-                    continuation = %session_id,
-                    error = %revert,
-                    "could not hand a workspace back after its continuation failed to be created"
-                );
-            }
-        }
-        return Err(ServerError::Internal(format!(
-            "failed to create sub-session: {err}"
-        )));
-    }
-
     for parent_session_id in &request.parent_session_ids {
-        state
+        let registered = state
             .session_store
             .register_parent_session(&session_id, parent_session_id)
             .await
@@ -1285,7 +1382,16 @@ pub(crate) async fn create_sub_session(
                 ServerError::Internal(format!(
                     "failed to register sub-session parent fan-out: {err}"
                 ))
-            })?;
+            });
+        if let Err(err) = registered {
+            if hosted_job.is_some() {
+                crate::hosted_placement::withdraw_placement(&state, &tenant_ctx, &session_id).await;
+            }
+            return Err(err);
+        }
+    }
+    if let Some(job) = hosted_job {
+        crate::hosted_placement::spawn_jobs(&state, &tenant_ctx, vec![job]);
     }
 
     // The record the SDK cannot read. It names the executor and the model,
@@ -1669,7 +1775,7 @@ async fn graph_path(
     task_id: &str,
 ) -> ServerResult<PathBuf> {
     let task = task_record(state, tenant_ctx, task_id).await?;
-    Ok(graph_file(&task_workspace(&task, task_id)?))
+    Ok(graph_file(&task_workspace(&state.config, &task, task_id)?))
 }
 
 /// The ETag covers the PLAN, not the node states.
@@ -2039,7 +2145,7 @@ pub async fn append_milestone_entry(
     ensure_sdk_task(&sdk, &task_id)?;
     validate_milestone_entry_type(&request.entry_type)?;
     let task = task_record(&state, &tenant_ctx, &task_id).await?;
-    let workspace = task_workspace(&task, &task_id)?;
+    let workspace = task_workspace(&state.config, &task, &task_id)?;
     let entry = format_milestone_entry(&request)?;
     let appended_bytes = entry.len();
 
@@ -2739,6 +2845,7 @@ async fn record_ask_session(
             ended_at.timestamp_millis() as u64,
         )],
         observed_timeline: None,
+        output: None,
         fleet_assignment: None,
     };
     state
@@ -2878,10 +2985,22 @@ pub(crate) async fn task_record(
         .ok_or_else(|| ServerError::TaskNotFound(task_id.to_string()))
 }
 
+/// The directory a task's `.ah/` state (loop state, graph, memory,
+/// milestones) lives in: the task's workspace on THIS server.
+///
+/// In a hosted deployment that workspace is a tenant-chosen path on the
+/// organization's executor, so the server-side copy at that path is a shadow
+/// no agent writes, and two organizations naming one path shared it. The
+/// task-state routes therefore refuse with `501` there, after the caller and
+/// the task are authorized, until they read the session's real workspace on
+/// its executor
+/// (`issues/2026-10-12-hosted-task-state-is-kept-at-a-tenant-chosen-path-on-the-server.org`).
 pub(crate) fn task_workspace(
+    config: &crate::config::ServerConfig,
     task: &ah_local_db::TaskRecord,
     task_id: &str,
 ) -> ServerResult<PathBuf> {
+    crate::hosted_placement::refuse_server_filesystem(config, "Task state (`.ah/`)")?;
     let Some(workspace) = task.workspace_path.as_ref() else {
         return Err(ServerError::BadRequest(format!(
             "Task {task_id} has no workspace path configured"
@@ -3290,7 +3409,11 @@ async fn loop_state_path(
     task_id: &str,
 ) -> ServerResult<PathBuf> {
     let task = task_record(state, tenant_ctx, task_id).await?;
-    Ok(loop_state_file(&task_workspace(&task, task_id)?))
+    Ok(loop_state_file(&task_workspace(
+        &state.config,
+        &task,
+        task_id,
+    )?))
 }
 
 async fn read_loop_state_file(path: &FsPath) -> ServerResult<(Value, String)> {
@@ -3461,7 +3584,7 @@ async fn memory_dir(
     task_id: &str,
 ) -> ServerResult<PathBuf> {
     let task = task_record(state, tenant_ctx, task_id).await?;
-    Ok(task_workspace(&task, task_id)?.join(".ah").join("memory"))
+    Ok(task_workspace(&state.config, &task, task_id)?.join(".ah").join("memory"))
 }
 
 async fn memory_file_path(

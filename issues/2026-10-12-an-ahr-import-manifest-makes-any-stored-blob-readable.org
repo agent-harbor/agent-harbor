@@ -1,0 +1,43 @@
+#+TITLE: An AHR import manifest makes any stored blob readable by its hash
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: medium
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ 8af42124e with Batch P1 applied
+  :area: crates/ah-rest-server/src/agentharborfs_snapshots.rs, handlers/agentharborfs.rs
+  :END:
+
+* Observed
+
+  The AgentHarborFS blob store (=cas/=) is shared by every tenant. A blob is
+  served to a tenant (=GET /api/v1/agentharborfs/blobs/b3/{hash}=, and the
+  import's =.../ahr= export) when =blob_visible_to_tenant= finds the hash in a
+  manifest the tenant can see, including the manifest of an import the
+  tenant uploaded itself. =POST /api/v1/agentharborfs/imports/ahr= records the
+  uploaded manifest without checking that the payload carries the blobs it
+  lists (=validate_full_ahr_payload= runs only on the URL import path). So a
+  tenant that knows or guesses a hash can upload a manifest naming it and
+  then read the bytes another tenant stored. =/status= and =/prefetch= of
+  such an import also answer whether any hash is present in the shared store,
+  an oracle for low-entropy content.
+
+  A separate, lower-relevance defect on servers without FUSE (the macOS
+  default): =materialize_static_import_tree= writes a manifest's file entries
+  through a symlink entry earlier in the same manifest (=a -> /dir=, then
+  =a/x=), outside the import's mount. Linux servers take the FUSE path.
+
+  Read from the code by the Batch P1 review; not reproduced.
+
+* Expected
+
+  Blobs are organization-scoped (=specs/Hosted-Tenant-Isolation.md= design
+  rule 1); a tenant reads only content it or its organization stored.
+
+* Suggested direction
+
+  Validate an uploaded AHR payload against its manifest, and make blob
+  visibility depend on blobs the tenant actually stored or pinned rather than
+  on hashes its manifest claims. Refuse manifest entries whose parent is a
+  symlink entry when materializing without FUSE.

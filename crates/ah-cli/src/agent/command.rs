@@ -411,7 +411,7 @@ impl SwitchOsArgs {
     /// the M0 synchronous AHR flush via the production [`UploaderFlusher`].
     pub async fn run(&self) -> Result<()> {
         let ctx = SessionContext::from_env()?;
-        let recordings_dir = resolve_recordings_dir(&ctx.session_id);
+        let recordings_dir = ah_core::session_report_file::session_recordings_root();
         let remote_server = ctx.remote_server.clone().with_context(|| {
             format!(
                 "session {} has no upstream server ({ENV_REMOTE_SERVER} unset); \
@@ -552,7 +552,7 @@ impl SwitchOsArgs {
 }
 
 /// The outcome of dispatching a cross-agent message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MessageOutcome {
     /// The correlation id tying a reply back to this request.
     pub correlation_id: String,
@@ -656,15 +656,24 @@ impl MessageArgs {
     /// Execute `ah agent command message`.
     pub async fn run(&self) -> Result<()> {
         let ctx = SessionContext::from_env()?;
-        let remote_server = ctx.remote_server.clone().with_context(|| {
-            format!(
-                "session {} has no upstream server ({ENV_REMOTE_SERVER} unset); \
+        let parent_socket = crate::supervisor_notify::endpoint_from_env().filter(|_| {
+            std::env::var("AH_SUPERVISOR_SESSION_ID").ok().is_none_or(|parent| {
+                self.recipient.strip_prefix("id:").unwrap_or(&self.recipient) == parent
+            })
+        });
+        let outcome = if let Some(socket) = parent_socket {
+            crate::supervisor_message::send(&socket, self, &ctx).await?
+        } else {
+            let remote_server = ctx.remote_server.clone().with_context(|| {
+                format!(
+                    "session {} has no upstream server ({ENV_REMOTE_SERVER} unset); \
                  `message` requires a server to resolve the recipient directory and dispatch",
-                ctx.session_id
-            )
-        })?;
-        let dispatcher = HttpMessageDispatcher::new(remote_server);
-        let outcome = self.run_with_dispatcher(&ctx, &dispatcher).await?;
+                    ctx.session_id
+                )
+            })?;
+            let dispatcher = HttpMessageDispatcher::new(remote_server);
+            self.run_with_dispatcher(&ctx, &dispatcher).await?
+        };
         #[allow(clippy::disallowed_methods)]
         {
             println!(
@@ -713,26 +722,6 @@ impl MessageArgs {
 
         dispatcher.dispatch(ctx, &request).await
     }
-}
-
-/// Resolve the recordings directory for the session, honoring the same
-/// isolation knobs as the recording store: `AH_RECORDINGS_DIR`, then
-/// `AH_HOME/recordings`, then the platform default.
-fn resolve_recordings_dir(_session_id: &str) -> std::path::PathBuf {
-    std::env::var_os("AH_RECORDINGS_DIR")
-        .filter(|value| !value.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("AH_HOME")
-                .filter(|value| !value.is_empty())
-                .map(|value| std::path::PathBuf::from(value).join("recordings"))
-        })
-        .unwrap_or_else(|| {
-            dirs::data_dir()
-                .unwrap_or_else(|| std::path::PathBuf::from("."))
-                .join("agent-harbor")
-                .join("recordings")
-        })
 }
 
 /// Which route served a fork, for the command's own output.

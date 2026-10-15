@@ -1644,6 +1644,7 @@ async fn record_vm_session_state(
                 logs: Vec::new(),
                 events,
                 observed_timeline: None,
+                output: None,
                 fleet_assignment: None,
             };
             let launch_params = task_launch_params_for_request(session_id, req);

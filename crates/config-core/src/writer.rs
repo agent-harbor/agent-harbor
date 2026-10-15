@@ -702,9 +702,15 @@ fn atomic_exchange(a: &Path, b: &Path) -> std::io::Result<()> {
     let cb = CString::new(b.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
 
+    // The raw syscall rather than libc's `renameat2()` wrapper: the `libc`
+    // crate declares that wrapper for glibc only, so calling it broke the
+    // static musl release builds (`cannot find function renameat2`, v0.6.9).
+    // glibc's wrapper is this same syscall, so glibc builds are unchanged.
+    // https://man7.org/linux/man-pages/man2/rename.2.html
     #[cfg(target_os = "linux")]
     let rc = unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             libc::AT_FDCWD,
             ca.as_ptr(),
             libc::AT_FDCWD,

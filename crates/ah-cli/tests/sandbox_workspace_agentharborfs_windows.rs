@@ -12167,21 +12167,17 @@ fn delete_pending_known_gap(
             Some(DELETE_PENDING_RENAME)
         }
         DeletePendingPlace::Workspace => None,
-        DeletePendingPlace::Carveout => carveout_delete_pending_known_gap(key, want),
+        DeletePendingPlace::Carveout => carveout_delete_pending_known_gap(key),
     }
 }
 
 /// [`delete_pending_known_gap`] in a carve-out.
-fn carveout_delete_pending_known_gap(key: &str, want: &str) -> Option<&'static str> {
+fn carveout_delete_pending_known_gap(key: &str) -> Option<&'static str> {
     const CARVE_OUT_RENAME: &str = "agent-harbor-pm issues/2026-10-08-a-rename-in-a-carve-out-is-judged-by-the-winfsp-volume-not-by-the-host.md";
     // A `MoveFileExW` without replace onto an existing name: the WinFsp
     // volume refuses it `ERROR_ACCESS_DENIED` before the host is asked.
     if key.ends_with("_MOVE_TO") {
         return Some(CARVE_OUT_RENAME);
-    }
-    // The listing of an ordinary empty directory (the host lists nothing).
-    if key.ends_with("_IN_LIST") && want == "OK" {
-        return Some(EMPTY_DIR_OUTSIDE);
     }
     None
 }
@@ -12411,10 +12407,9 @@ fn surviving_handle_fixture() -> Vec<(String, Option<String>)> {
 /// directory reaches the file system under the directory's old name
 /// (`STATUS_OBJECT_PATH_NOT_FOUND`) where NTFS refuses it
 /// `STATUS_DELETE_PENDING`
-/// (<https://github.com/winfsp/winfsp/blob/master/src/sys/fileinfo.c>); and
-/// the adapter's listings holding no `.` and `..`, so a removed directory —
-/// empty, as every empty directory the volume lists — lists as not found
-/// ([`EMPTY_DIR_OUTSIDE`]).
+/// (<https://github.com/winfsp/winfsp/blob/master/src/sys/fileinfo.c>).
+/// (The adapter's listings held no `.` and `..` until 2026-10-09, so a
+/// removed — empty — directory listed as not found.)
 fn surviving_handle_known_gap(key: &str, got: &str, want: &str) -> Option<&'static str> {
     const WINFSP_DRIVER: &str = "agent-harbor-pm issues/2026-10-09-winfsps-driver-answers-for-an-object-that-lost-its-name-as-if-it-had-it.md";
     // `SH_<object>_<event>_…`: the object's name, as the probe makes it.
@@ -12428,9 +12423,6 @@ fn surviving_handle_known_gap(key: &str, got: &str, want: &str) -> Option<&'stat
     } else {
         stem
     };
-    if key.ends_with("_LIST") && want == "OK" && got == "ERR:2" {
-        return Some(EMPTY_DIR_OUTSIDE);
-    }
     let one_link = want.contains("links=0")
         && (got == want.replace("links=0", "links=1")
             || key.contains("_REPLACED_")
@@ -12476,9 +12468,8 @@ fn seed_surviving_handle_fixture(dir: &std::path::Path) {
 /// objects in a host directory on the workspace's volume, and compares every
 /// answer; the host workspace is unchanged.
 ///
-/// What WinFsp's driver answers itself for such an object, and the empty
-/// listing every empty directory on the volume gets, are compared as known
-/// gaps naming their pm issues ([`surviving_handle_known_gap`]).
+/// What WinFsp's driver answers itself for such an object is compared as a
+/// known gap naming its pm issue ([`surviving_handle_known_gap`]).
 ///
 /// Until this test's commit the adapter looked a branch object up by the
 /// name the open was made by for every query, time change and listing
@@ -16802,8 +16793,6 @@ fn rename_known_gap(class: &str, rest: &str) -> Option<&'static str> {
     let mut parts = rest.splitn(4, '_');
     let (api, _src, target) = (parts.next()?, parts.next()?, parts.next()?);
     match class {
-        // What an empty carve-out directory holds is read by listing it.
-        "CARVE" if target == "EDIR" && rest.ends_with("_DST") => Some(EMPTY_DIR_OUTSIDE),
         // The spelling a name is stored with is read with `FindFirstFileW`
         // of the name spelled in another case.
         "WS" | "WSB" if target == "OCASE" && rest.ends_with("_DST") => Some(FIND_SPELLING),
@@ -16860,20 +16849,6 @@ fn clear_read_only(dir: &std::path::Path) {
                 let _ = std::fs::set_permissions(&path, perms);
             }
         }
-    }
-}
-
-/// The pm issue an empty directory outside the workspace (a carve-out, a
-/// read-only directory) is recorded in: it lists as not found.
-const EMPTY_DIR_OUTSIDE: &str = "agent-harbor-pm issues/2026-10-08-an-empty-directory-outside-the-workspace-lists-as-not-found.md";
-
-/// Whether `sandbox` differs from `want` only as [`EMPTY_DIR_OUTSIDE`]
-/// records: an empty directory read as `D{ERR:2}` where the host reads
-/// `D{}`.
-fn empty_dir_gap(sandbox: &str, want: &str) -> bool {
-    match (sandbox.strip_suffix("|D{ERR:2}"), want.strip_suffix("|D{}")) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
     }
 }
 
@@ -17184,7 +17159,7 @@ fn rename_matrix_against_the_host(test: &str, outside: bool) {
             let key = format!("RO_{rest}");
             let sandbox = got(&key);
             let fine = if rest.contains("_BEFORE_") || rest.ends_with("_HELD") {
-                sandbox == want || empty_dir_gap(sandbox, want)
+                sandbox == want
             } else if let Some(case) = rest.strip_suffix("_SRC") {
                 sandbox == got(&format!("RO_{case}_BEFORE_SRC"))
             } else if let Some(case) = rest.strip_suffix("_DST") {
@@ -17209,7 +17184,7 @@ fn rename_matrix_against_the_host(test: &str, outside: bool) {
                 continue;
             }
             if rest.contains("_BEFORE_") {
-                if got(host_key) != want && !empty_dir_gap(got(host_key), want) {
+                if got(host_key) != want {
                     violations.push(format!(
                         "({label}) {host_key}: the sandbox reads `{}`, the host `{want}`",
                         got(host_key)
@@ -17238,7 +17213,7 @@ fn rename_matrix_against_the_host(test: &str, outside: bool) {
                 } else {
                     host.get(&key).map(String::as_str).unwrap_or("<missing>")
                 };
-                if got(&key) != expected && !empty_dir_gap(got(&key), expected) {
+                if got(&key) != expected {
                     violations.push(format!(
                         "({label}) {key}: `{}` after the move, expected `{expected}`",
                         got(&key)
@@ -17426,6 +17401,159 @@ fn meta_cell_violations(
     out
 }
 
+/// The directories `drive_alias_probe dots` lists in `dir`: `empty`, `full`
+/// (holding `a.txt` and `!b.txt`, which sorts before `.`) and `gone` (which
+/// the probe removes and lists through an open). Each made a little after
+/// `dir` and before its entries, so that a directory's times and its
+/// parent's differ.
+fn dots_fixture(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).expect("dots dir");
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    for name in ["empty", "full", "gone"] {
+        std::fs::create_dir(dir.join(name)).expect("dots fixture dir");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    std::fs::write(dir.join("full").join("a.txt"), b"a").expect("a.txt");
+    std::fs::write(dir.join("full").join("!b.txt"), b"b").expect("!b.txt");
+}
+
+/// The root of the drive `path` is on (`D:\`).
+fn drive_root_of(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy();
+    let drive = s.split_once(':').map_or("C", |(drive, _)| drive);
+    format!(r"{drive}:\")
+}
+
+/// The arguments of `drive_alias_probe dots D …` for the [`dots_fixture`]
+/// in `dots` (`E`, `F`, `M` — made by the caller — and `G`), the workspace
+/// root `TOP`, the drive root `ROOT`, and the fixtures of a carve-out
+/// (`CO_`) and a directory outside the workspace (`RO_`, which is
+/// read-only, so nothing in it is removed).
+fn dots_probe_args(
+    dots: &std::path::Path,
+    top: &std::path::Path,
+    drive_root: &str,
+    carveout: Option<&std::path::Path>,
+    outside: Option<&std::path::Path>,
+) -> Vec<String> {
+    let at = |dir: &std::path::Path, name: &str| dir.join(name).to_string_lossy().into_owned();
+    let mut args = vec![
+        "dots".to_string(),
+        "D".to_string(),
+        format!("E={}", at(dots, "empty")),
+        format!("F={}", at(dots, "full")),
+        format!("M={}", at(dots, "made")),
+        format!("G=removed:{}", at(dots, "gone")),
+        format!("TOP={}", top.to_string_lossy()),
+        format!("ROOT={drive_root}"),
+    ];
+    if let Some(carveout) = carveout {
+        args.push(format!("CO_E={}", at(carveout, "empty")));
+        args.push(format!("CO_F={}", at(carveout, "full")));
+        args.push(format!("CO_G=removed:{}", at(carveout, "gone")));
+    }
+    if let Some(outside) = outside {
+        args.push(format!("RO_E={}", at(outside, "empty")));
+        args.push(format!("RO_F={}", at(outside, "full")));
+    }
+    args
+}
+
+/// The host run of `dots` must itself list as NTFS and ReFS do, or the
+/// comparison proves nothing: `.` and `..` first in a directory, neither
+/// in the drive's root.
+fn dots_host_sanity(host: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (key, want) in [
+        ("D_E_FIND", "OK:.,.."),
+        ("D_E_NT", "OK:.,.."),
+        ("D_F_FIND", "OK:.,..,*"),
+        ("D_G_RMDIR", "OK"),
+        ("D_G_NT", "OK:.,.."),
+        ("D_ROOT_FIND", "OK:*"),
+    ] {
+        let got = host.get(key).map(String::as_str).unwrap_or("<missing>");
+        if got != want {
+            out.push(format!(
+                "(host) {key}={got}: the host run should read {want}"
+            ));
+        }
+    }
+    out
+}
+
+/// The pm issue a `drive_alias_probe dots` result that does not yet read as
+/// on the host is recorded in — or the known difference of the spec — for
+/// the result `key` (`D_<LABEL>_<WHAT>`) the sandbox answers `got` and the
+/// host `want`; `None` for every result that must match.
+fn dots_known_gap(key: &str, want: &str, got: &str) -> Option<&'static str> {
+    const REMOVED_WORKSPACE_DIR: &str = "agent-harbor-pm issues/2026-10-10-a-workspace-directory-removed-while-open-cannot-be-listed-through-the-open-on-the-interpose-shim.md";
+    const WINFSP_PATTERNS: &str = "agent-harbor-pm issues/2026-10-10-winfsps-driver-matches-a-directory-query-pattern-entry-by-entry.md";
+    const DELETED_DOT_DOT: &str = "Local-Sandboxing-on-Windows.md § 5.8 \"Directory listings\": NTFS reports the `..` of a removed directory as `$Extend\\$Deleted`";
+    let rest = key.strip_prefix("D_")?;
+    let outside = rest.starts_with("CO_") || rest.starts_with("RO_") || rest.starts_with("ROOT_");
+    // A workspace directory removed while open lists through the open on
+    // neither transport (the interpose shim lists it on both).
+    if rest.starts_with("G_") && key != "D_G_RMDIR" {
+        return Some(REMOVED_WORKSPACE_DIR);
+    }
+    if key.ends_with("_DOTDOT") && want.starts_with("attrs=0x16,") && got.contains(",id=parent,") {
+        return Some(DELETED_DOT_DOT);
+    }
+    // The WinFsp driver matches a scan's pattern against each entry itself.
+    let pattern =
+        key.ends_with("_PAT_DOT") || key.ends_with("_PAT_DOTDOT") || key.ends_with("_PAT_Q");
+    if outside && (pattern || key.ends_with("_NOMATCH")) {
+        return Some(WINFSP_PATTERNS);
+    }
+    None
+}
+
+/// Every `drive_alias_probe dots` result of the session (`sandboxed`) that
+/// differs from the host's (`host`) but for [`dots_known_gap`]s, and a line
+/// per result for the test's context. A carve-out's (`D_CO_<L>_…`) and an
+/// outside directory's (`D_RO_<L>_…`) are compared with the host's
+/// workspace-shaped `D_<L>_…`.
+fn dots_violations(
+    label: &str,
+    host: &std::collections::BTreeMap<String, String>,
+    sandboxed: &std::collections::BTreeMap<String, String>,
+) -> (Vec<String>, Vec<String>) {
+    let mut violations = Vec::new();
+    let mut lines = Vec::new();
+    let mut compared = 0;
+    for (key, got) in sandboxed.iter().filter(|(k, _)| k.starts_with("D_")) {
+        let rest = &key["D_".len()..];
+        let host_key = match rest.split_once('_') {
+            Some(("CO" | "RO", rest)) => format!("D_{rest}"),
+            _ => key.clone(),
+        };
+        let want = host.get(&host_key).map(String::as_str).unwrap_or("<missing>");
+        compared += 1;
+        lines.push(format!("  {key}: host={want} sandbox={got}"));
+        if got == want {
+            continue;
+        }
+        match dots_known_gap(key, want, got) {
+            Some(issue) => lines.push(format!("    known gap: {issue}")),
+            None => violations.push(format!(
+                "({label}) {key}: the sandbox lists `{got}`, the host `{want}`"
+            )),
+        }
+    }
+    for key in host.keys().filter(|k| k.starts_with("D_")) {
+        if !sandboxed.contains_key(key) {
+            violations.push(format!(
+                "({label}) {key}: the sandbox reports no such result"
+            ));
+        }
+    }
+    if compared == 0 {
+        violations.push(format!("({label}) `dots` reported nothing"));
+    }
+    (violations, lines)
+}
+
 /// **Every listing and by-name query of a workspace object reports the size,
 /// allocation size and times an open of it reports, as on the host**
 /// (`Local-Sandboxing-on-Windows.md` § 1.2 transparency, § 5.8 "File size
@@ -17450,6 +17578,24 @@ fn meta_cell_violations(
 /// and `STATUS_NO_SUCH_FILE` for the query that starts a scan) and of a
 /// directory spelled with a trailing separator; and the host workspace is
 /// untouched.
+///
+/// In the same session, `drive_alias_probe dots` lists directories of every
+/// class — empty, holding entries (one named `!b.txt`, which sorts before
+/// `.`), made by the session, removed through another open and listed
+/// through an open made before, the workspace root and the drive's root —
+/// in the workspace, a `--mount-rw` carve-out and a read-only directory
+/// outside the workspace, through every finds and directory-query route, and
+/// each answer must be the host's for identical directories on the same
+/// volume ([`dots_violations`]): `.` and `..` first in every directory but a
+/// root, `.` with what an open of the directory reports and `..` with what
+/// an open of its parent reports on NTFS — the directory's own record with
+/// file id 0 on ReFS (`agentharborfs_proto::dot_entries`). Until 2026-10-09
+/// neither transport listed them but `FindFirstFileW` in the workspace, and
+/// that with no times: a wildcard find of an empty directory outside the
+/// workspace failed `ERROR_FILE_NOT_FOUND`, and every directory query lacked
+/// them (agent-harbor-pm
+/// `issues/2026-10-08-an-empty-directory-outside-the-workspace-lists-as-not-found.md`,
+/// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_listings_report_what_an_open_reports() {
     const TEST: &str = "listings_report_what_an_open_reports";
@@ -17470,7 +17616,27 @@ fn e2e_windows_sandbox_listings_report_what_an_open_reports() {
     let host_dir = host_scratch.path().join("meta");
     meta_fixture_dir(&host_dir);
     let host = host_probe_report(&["meta".as_ref(), "HOST".as_ref(), host_dir.as_os_str()]);
+    // The host's `.` and `..`, from directories made as the session's are:
+    // the workspace's in `dots`, beside `meta` and a `.git` directory as in
+    // the workspace root (`top`); a carve-out's and an outside directory's
+    // shape is the workspace's.
+    std::fs::create_dir(host_scratch.path().join(".git")).expect("host .git");
+    let host_dots = host_scratch.path().join("dots");
+    dots_fixture(&host_dots);
+    let host_drive = drive_root_of(host_scratch.path());
+    host_probe_report(&[
+        "mkdir".as_ref(),
+        "HDMK".as_ref(),
+        host_dots.join("made").as_os_str(),
+    ]);
+    let host_dot_report = host_probe_report(
+        &dots_probe_args(&host_dots, host_scratch.path(), &host_drive, None, None)
+            .iter()
+            .map(|a| a.as_ref())
+            .collect::<Vec<&std::ffi::OsStr>>(),
+    );
     let mut violations: Vec<String> = Vec::new();
+    violations.extend(dots_host_sanity(&host_dot_report));
     let expected_keys = 2 * META_LABELS.len() * META_CLASSES.len();
     if host.len() < expected_keys {
         violations.push(format!(
@@ -17487,6 +17653,12 @@ fn e2e_windows_sandbox_listings_report_what_an_open_reports() {
         let workspace = fresh_git_workspace();
         let dir = workspace.path().join("meta");
         meta_fixture_dir(&dir);
+        let ws_dots = workspace.path().join("dots");
+        dots_fixture(&ws_dots);
+        let carveout = tempfile::tempdir().expect("carve-out");
+        dots_fixture(carveout.path());
+        let outside = tempfile::tempdir().expect("outside directory");
+        dots_fixture(outside.path());
         let seeded: Vec<(&str, u64)> = ["host.txt", "trunc.txt", "ext.txt", "app.txt", "over.txt"]
             .into_iter()
             .map(|n| {
@@ -17494,13 +17666,24 @@ fn e2e_windows_sandbox_listings_report_what_an_open_reports() {
                 (n, len)
             })
             .collect();
+        let dots_args = dots_probe_args(
+            &ws_dots,
+            workspace.path(),
+            &drive_root_of(workspace.path()),
+            Some(carveout.path()),
+            Some(outside.path()),
+        );
         let script = format!(
-            "{} meta WS {}; echo META_PROBE_DONE",
+            "P={}; \"$P\" meta WS {}; \"$P\" mkdir DMK {}; \"$P\" {}; echo META_PROBE_DONE",
             bash_single_quote(&path_for_bash(&probe)),
             bash_single_quote(&dir.to_string_lossy()),
+            bash_single_quote(&ws_dots.join("made").to_string_lossy()),
+            dots_args.iter().map(|a| bash_single_quote(a)).collect::<Vec<_>>().join(" "),
         );
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
+            .arg("--mount-rw")
+            .arg(carveout.path())
             .args(["--", &bash, "-c", &script])
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(workspace.path());
@@ -17569,6 +17752,29 @@ fn e2e_windows_sandbox_listings_report_what_an_open_reports() {
                     "({label}) the session's {name} reached the host workspace"
                 ));
             }
+        }
+        // `.` and `..`, as the host lists them.
+        let (dot_violations, dot_lines) = dots_violations(label, &host_dot_report, &sandboxed);
+        violations.extend(dot_violations);
+        lines.extend(dot_lines);
+        if sandboxed.get("DMK").map(String::as_str) != Some("OK")
+            || ws_dots.join("made").exists()
+            || !ws_dots.join("gone").exists()
+        {
+            violations.push(format!(
+                "({label}) the session's `dots` directories: made {:?}; the host workspace's \
+                 made {}, gone {}",
+                sandboxed.get("DMK"),
+                ws_dots.join("made").exists(),
+                ws_dots.join("gone").exists()
+            ));
+        }
+        // The carve-out is the host: the directory the session removed is
+        // gone from it.
+        if carveout.path().join("gone").exists() {
+            violations.push(format!(
+                "({label}) the carve-out directory the session removed is still there"
+            ));
         }
         contexts.push(format!(
             "[{label}] exit {:?}, capture: {}\n{}",

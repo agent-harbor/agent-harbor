@@ -1678,6 +1678,14 @@ impl AgentExecutor for CodexAgent {
         };
 
         let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
+        // Codex 0.159.x accepts TOML config overrides and carries these in a
+        // developer message (recorded-agent-requests/codex/0.153.4).
+        if let Some(system) = &config.system_prompt {
+            cmd.arg("-c").arg(format!(
+                "developer_instructions={}",
+                toml::Value::String(system.text.clone())
+            ));
+        }
 
         // Configure MCP servers if provided. Written into the finalized
         // CODEX_HOME (above) so Extra-contributed servers surface to Codex.
@@ -2920,6 +2928,46 @@ mod tests {
             !args.iter().any(|arg| arg == "--model"),
             "Codex launch must not pass --model unless the user supplied one: {args:?}"
         );
+    }
+
+    /// The real adapter must put reporting on Codex's developer channel.
+    /// `true` stands in only for the optional CLI help probes; no provider runs.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn sub_session_reporting_uses_codex_developer_channel() {
+        let home = tempfile::tempdir().unwrap();
+        let agent = CodexAgent {
+            binary_path: "true".into(),
+        };
+        let text = "Your final report is your deliverable.\nQuotes: \"report\"; path: C:\\reports";
+        let config = AgentLaunchConfig::new(home.path())
+            .copy_credentials(false)
+            .api_server("http://127.0.0.1:1")
+            .interactive(true)
+            .prompt("task")
+            .system_prompt(text, true);
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<_> =
+            cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let overrides: Vec<_> = args
+            .windows(2)
+            .filter(|p| p[0] == "-c" && p[1].starts_with("developer_instructions="))
+            .collect();
+        assert_eq!(overrides.len(), 1, "{args:?}");
+        let parsed: toml::Value = toml::from_str(&overrides[0][1]).unwrap();
+        assert_eq!(parsed["developer_instructions"].as_str(), Some(text));
+        assert_eq!(
+            args.iter().filter(|a| a.contains("Your final report")).count(),
+            1
+        );
+        let dir =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-report");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(format!("codex-developer-{}.log", uuid::Uuid::new_v4())),
+            format!("{args:?}\nPASS\n"),
+        )
+        .unwrap();
     }
 
     /// Verifies monitored smoke launches can disable Codex WebSocket side

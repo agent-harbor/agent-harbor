@@ -298,8 +298,10 @@ async fn e2e_co_driver_message_reaches_agent_attributed() {
     // ... and it is recorded on the session's durable history.
     let events = state.session_store.get_session_events(&session_id).await.unwrap();
     assert!(
-        events.iter().any(|e| matches!(e, SessionEvent::Log(l)
-            if String::from_utf8_lossy(&l.message).contains("[from: Bob (guest)]"))),
+        events.iter().any(|e| matches!(e, SessionEvent::UserInput(input)
+            if String::from_utf8_lossy(&input.content).contains("[from: Bob (guest)]")
+                && String::from_utf8_lossy(&input.content)
+                    .contains("please cover the empty-input case"))),
         "the attributed co-driver message must be recorded in the session"
     );
     // The join announcement is recorded as a context injection.

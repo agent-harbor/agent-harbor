@@ -416,6 +416,71 @@ daemon what an enrolled executor is to a remote server.
 | Worker keeps host's environment            | Yes, the executor inherits the host's PATH/env                               | Yes, the agent inherits the terminal's PATH/env                                                                                        |
 | Coordinator is short-lived without workers | Server stays up serving REST                                                 | Daemon stays up; idles out after timeout                                                                                               |
 
+The coordinator → worker direction is a session's interactive input, so only
+the session's own recorder may carry it. No socket a recorder registers on is
+proof of that: every agent is handed one (the daemon's `task_manager_sock`, the
+REST executor's private `tm-*.sock`, or the local task manager's socket — it
+streams its own events and subscribes to prompts through it). Nor is anything
+on disk: a dynamic-posture Linux sandbox may write wherever the user may
+([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+§5.4.1). Every listener therefore applies one rule to a recorder's control
+connection (`RegisterRecorderControl`) and answers with `RecorderControlVerdict`
+before any other frame:
+
+- **Only an unsandboxed process may register.** The listener asks the kernel
+  who connected, never the peer. On Linux the peer must run as the listener's
+  user in the listener's own PID namespace: every Agent Harbor sandbox runs its
+  workload in a new user and PID namespace, which a process cannot leave. The
+  peer's pid comes from `SO_PEERCRED` and its namespace nesting from
+  `/proc/<pid>/status` (`NSpid`), read through a pidfd taken at accept and
+  counted only if that process is still alive afterwards. On macOS the peer
+  must run as the listener's user under no Seatbelt profile. A recorder always
+  runs outside its agent's sandbox (it starts the sandbox), so it qualifies; a
+  sandboxed agent never does, whatever session it names or bytes it presents.
+- **A live registration is replaced only by itself.** The registration carries
+  a capability — 256 random bits minted inside the recorder process — which the
+  listener keeps only as a digest, in memory. While a session's recorder is
+  connected, a registration with another capability is refused; the same
+  capability reconnecting replaces it. A refused recorder retries with backoff.
+- **A raw session-id opener is an event producer**, never a recorder.
+
+The rule runs the other way too. A sandboxed agent can bind a socket wherever
+its sandbox lets it write, so a client that sends a listener secrets or output,
+or acts on its answers, first asks the kernel who is listening: for a connected
+socket `SO_PEERCRED` and `SO_PEERPIDFD` name the process that called
+`listen(2)`. The recorder's control connection, the structured-prompt
+subscription, the CLI's daemon control connection and `ah session
+attach`/`view` connect only to a listener that runs as their user and in no
+sandbox nested below them (on Linux: the same test as above when the
+listener's pid is visible; a listener whose pid is not visible runs in an
+enclosing PID namespace, which is how a sandboxed client sees the daemon that
+runs its sandbox). Anything else gets a closed connection and nothing more. On
+top of that, the directory of every Agent Harbor socket an agent is handed is
+read-only inside its sandbox, in every posture, so it cannot bind a listener in
+the socket's place
+([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+§5.4.1).
+
+A recorder's follower socket (the session socket, `AH_CMDTRACE_SESSION_SOCKET`)
+applies the first rule to steering: `InjectInput`, `Signal`, `PtyResize` and
+`DeliverQuestionAnswer` are obeyed only from a connection the kernel attests
+unsandboxed; a sandboxed connection may follow the output and nothing more.
+
+Terminal frames (`PtyData`, `PtyResize`, `PtyExit`) reach a session's followers
+only from its authorised control connection, never from an event producer's
+connection. After a daemon restart the recorder reconnects, announces with
+`BacklogFloor` the PTY byte offset its stream resumes at, resends its most
+recent output so followers lose nothing between the recording and the live
+stream, and delivers an `ExitStatus` it could not send while disconnected.
+
+What the rule does not cover: processes running unsandboxed as the same user —
+an agent launched with `--no-sandbox`, or one started on the host by some
+service a sandbox can still reach (every posture hides the host's session bus
+and runtime directory, §5.4.1) — hold the user's own authority. They can
+already `ah session prompt` any session, read every recording and debug the
+recorder; the rule does not separate them from the user. On Windows a
+named-pipe peer cannot be attested yet, so the listener accepts it there.
+
 The wire format already exists. ACP's "TaskManager Event Pipeline"
 ([ACP.md](ACP.md):101–148) describes exactly this flow for ACP-aware
 agents: `--task-manager-socket <path>` plumbs a UDS through to the

@@ -1040,7 +1040,7 @@ tenant's `ScheduledTask` rows.
 
 | Column             | Description                                                                       |
 | ------------------ | --------------------------------------------------------------------------------- |
-| Status badge       | `●` Enabled (green) / `⏸` Paused (gray) / `✕` Disabled (red).                     |
+| Status badge       | `●` Enabled (green) / `⏸` Paused (gray) / `✕` Disabled (red).                    |
 | Name               | The scheduled task's name; clickable, navigates to the detail page.               |
 | Schedule echo      | Canonical echo of the schedule (`Cron 0 * * * * UTC`, `Interval PT2H UTC`, etc.). |
 | Timezone           | IANA timezone string.                                                             |

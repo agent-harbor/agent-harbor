@@ -2206,6 +2206,7 @@ fn legacy_internal_session_from_summary(
         logs: Vec::new(),
         events: Vec::new(),
         observed_timeline: None,
+        output: None,
         fleet_assignment: None,
     };
     reconcile_session_with_live_recorder_process(&mut internal.session);
@@ -2938,6 +2939,88 @@ async fn resolve_branch_snapshot(
     Ok(snapshot)
 }
 
+/// A session one of this module's creation paths places on an organization
+/// executor (see [`crate::hosted_placement`]).
+pub(crate) struct HostedSessionSpec {
+    pub(crate) internal: InternalSession,
+    pub(crate) record: ah_local_db::SessionRecord,
+    pub(crate) launch_params: Option<TaskLaunchParamsRecord>,
+    pub(crate) task_id: Option<String>,
+    pub(crate) team: Option<ah_local_db::TeamId>,
+    /// The workspace on the executor (`None`: the executor's default).
+    pub(crate) cwd: Option<String>,
+    pub(crate) fs_snapshots: Option<String>,
+    /// The principal the session is placed for, which unlocks that person's
+    /// own self-enrolled executors (Fleet Connect M1 §2.4.5).
+    pub(crate) owner_user: Option<String>,
+}
+
+/// Place a session created outside `POST /api/v1/tasks` (a direct
+/// `POST /api/v1/sessions`, or ACP `session/new`) on one of its organization's
+/// executors: the session's team scopes the candidates, and a session bound to
+/// a task prefers the executor the task already runs on (its workspace is a
+/// path there). Nothing connected is a `503`, as for `POST /api/v1/tasks`.
+///
+/// The returned job is started by the caller with
+/// [`crate::hosted_placement::spawn_jobs`] once the session's other records
+/// exist.
+pub(crate) async fn place_hosted_session(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    spec: HostedSessionSpec,
+) -> ServerResult<crate::hosted_placement::HostedByoExecutionJob> {
+    let preferred = match spec.task_id.as_ref() {
+        Some(task_id) => {
+            let sessions = TaskStore::for_database(state.db.as_ref(), tenant_ctx)
+                .get_sessions(&TaskId(task_id.clone()))
+                .await
+                .map_err(|err| {
+                    ServerError::Internal(format!("Failed to read the task's sessions: {err}"))
+                })?;
+            crate::hosted_placement::task_executor(
+                state,
+                tenant_ctx,
+                &sessions.into_iter().map(|session| session.id).collect::<Vec<_>>(),
+            )
+            .await?
+        }
+        None => None,
+    };
+    let query = crate::hosted_placement::PlacementQuery {
+        team: spec.team.as_ref().map(ah_local_db::TeamId::as_str),
+        preferred_executor: preferred.as_deref(),
+        owner_user: spec.owner_user.as_deref(),
+        ..Default::default()
+    };
+    let executor_id = crate::hosted_placement::choose_executor(state, tenant_ctx, &query)
+        .await?
+        .map_err(crate::hosted_placement::PlacementRefusal::into_unavailable)?;
+    let agent = &spec.internal.session.agent;
+    let execute = crate::hosted_placement::execute_agent_request(
+        &spec.record.id,
+        &agent.agent.software.to_string(),
+        &agent.model,
+        &spec.internal.session.task.prompt,
+        spec.cwd,
+        spec.fs_snapshots,
+        Vec::new(),
+    );
+    crate::hosted_placement::place_session(
+        state,
+        tenant_ctx,
+        crate::hosted_placement::PlacedSession {
+            internal: spec.internal,
+            record: spec.record,
+            launch_params: spec.launch_params,
+            task_id: spec.task_id,
+            team: spec.team,
+            executor_id,
+            request: execute,
+        },
+    )
+    .await
+}
+
 /// Create a new session within a task
 ///
 /// POST /api/v1/sessions
@@ -2970,6 +3053,7 @@ async fn resolve_branch_snapshot(
 pub async fn create_session(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(team_ctx): Extension<ah_local_db::TeamContext>,
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
     State(state): State<AppState>,
     Json(request): Json<CreateSessionRequest>,
 ) -> ServerResult<Json<CreateSessionResponse>> {
@@ -2987,13 +3071,21 @@ pub async fn create_session(
         ));
     }
     validate_create_session_acp_launch_command(&request, state.config.deployment_mode)?;
+    // A hosted deployment places this session on one of the org's own
+    // executors and never runs it here (Hosted-Tenant-Isolation.md "Hosted
+    // session placement"); one with no executor gateway refuses outright.
+    let hosted = crate::hosted_placement::refuse_unavailable_execution(&state.config)?
+        == crate::hosted_placement::SessionExecution::OrgExecutor;
 
     // Use workspace path from the request
+    let output = request.output.unwrap_or_default();
     let workspace_path = request.workspace_path.clone();
     let task_id = request.task_id.clone();
 
-    // Validate workspace path if provided
-    if let Some(ref ws_path) = workspace_path {
+    // Validate workspace path if provided. A hosted session's workspace is a
+    // path on its executor, which this server neither reads nor checks against
+    // its own filesystem layout (the same rule `POST /api/v1/tasks` applies).
+    if let Some(ws_path) = workspace_path.as_ref().filter(|_| !hosted) {
         validate_workspace_path(ws_path, &state.config.execution).map_err(|e| {
             tracing::warn!(
                 workspace_path = %ws_path,
@@ -3030,10 +3122,12 @@ pub async fn create_session(
     let runtime_config_json = {
         #[derive(serde::Serialize)]
         struct ExtendedRuntimeConfig {
+            output: OutputConfig,
             #[serde(skip_serializing_if = "Option::is_none")]
             sandbox: Option<SandboxConfig>,
         }
         let extended = ExtendedRuntimeConfig {
+            output,
             sandbox: request.sandbox.clone(),
         };
         Some(serde_json::to_string(&extended).map_err(|err| {
@@ -3118,10 +3212,12 @@ pub async fn create_session(
         starting_point_fallback_reason: None,
     };
 
-    session_store.insert(&session_record).await.map_err(|e| {
-        tracing::error!(error = %e, session_id = %session_id, "Failed to create session");
-        ServerError::Internal(format!("Failed to create session: {}", e))
-    })?;
+    if !hosted {
+        session_store.insert(&session_record).await.map_err(|e| {
+            tracing::error!(error = %e, session_id = %session_id, "Failed to create session");
+            ServerError::Internal(format!("Failed to create session: {}", e))
+        })?;
+    }
 
     // Create TaskLaunchParamsRecord with the prompt so the executor can run the agent.
     // This record is required by the TaskExecutor to get the prompt and other launch params.
@@ -3146,10 +3242,12 @@ pub async fn create_session(
         codex_workspace: None,
     };
 
-    task_store.insert(&task_launch_params).await.map_err(|e| {
-        tracing::error!(error = %e, session_id = %session_id, "Failed to create task launch params");
-        ServerError::Internal(format!("Failed to create task launch params: {}", e))
-    })?;
+    if !hosted {
+        task_store.insert(&task_launch_params).await.map_err(|e| {
+            tracing::error!(error = %e, session_id = %session_id, "Failed to create task launch params");
+            ServerError::Internal(format!("Failed to create task launch params: {}", e))
+        })?;
+    }
 
     let now = chrono::Utc::now();
     let internal_session = InternalSession {
@@ -3205,24 +3303,46 @@ pub async fn create_session(
         logs: Vec::new(),
         events: Vec::new(),
         observed_timeline: None,
+        output: Some(output),
         fleet_assignment: None,
     };
-    state
-        .session_store
-        .cache_persisted_session_for_team(
-            internal_session,
-            task_id.clone(),
-            team_ctx.team(),
+    let hosted_job = if hosted {
+        Some(
+            place_hosted_session(
+                &state,
+                &tenant_ctx,
+                HostedSessionSpec {
+                    internal: internal_session,
+                    record: session_record,
+                    launch_params: Some(task_launch_params),
+                    task_id: task_id.clone(),
+                    team: team_ctx.team().cloned(),
+                    cwd: workspace_path.clone(),
+                    fs_snapshots: None,
+                    owner_user: principal.and_then(|Extension(principal)| principal.user_id),
+                },
+            )
+            .await?,
         )
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, session_id = %session_id, "Failed to cache persisted session");
-            ServerError::Internal(format!("Failed to cache persisted session: {}", e))
-        })?;
+    } else {
+        state
+            .session_store
+            .cache_persisted_session_for_team(
+                internal_session,
+                task_id.clone(),
+                team_ctx.team(),
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, session_id = %session_id, "Failed to cache persisted session");
+                ServerError::Internal(format!("Failed to cache persisted session: {}", e))
+            })?;
+        None
+    };
 
     // Register parent-child relationship for event fan-out if parent_session_id is provided
     if let Some(ref parent_id) = request.parent_session_id {
-        state
+        let registered = state
             .session_store
             .register_parent_session(&session_id, parent_id)
             .await
@@ -3234,12 +3354,21 @@ pub async fn create_session(
                     "Failed to register parent session"
                 );
                 ServerError::Internal(format!("Failed to register parent session: {}", e))
-            })?;
+            });
+        if let Err(err) = registered {
+            if hosted_job.is_some() {
+                crate::hosted_placement::withdraw_placement(&state, &tenant_ctx, &session_id).await;
+            }
+            return Err(err);
+        }
         tracing::info!(
             session_id = %session_id,
             parent_session_id = %parent_id,
             "Registered parent-child session relationship for event fan-out"
         );
+    }
+    if let Some(job) = hosted_job {
+        crate::hosted_placement::spawn_jobs(&state, &tenant_ctx, vec![job]);
     }
 
     tracing::info!(
@@ -3358,6 +3487,17 @@ pub async fn list_sessions(
             &mut filtered_sessions,
         );
         apply_recording_reconciled_filters(&mut filtered_sessions, &filters);
+    }
+
+    // Triage without opening every report: the `outcome:` each settled
+    // session's report states (`specs/Sub-Session-Reporting.md`). Only the
+    // page being returned, and only where the report store is this machine's.
+    if allow_unscoped {
+        attach_local_report_outcomes(
+            FsPath::new(&state.config.database_path),
+            &mut filtered_sessions,
+        )
+        .await;
     }
 
     let response_total = session_list_response_total(total)?;
@@ -3704,6 +3844,35 @@ fn legacy_recording_summary(
 /// Detached-run failures predate structured error events. Keep those reports
 /// inspectable through the session API without leaking a hosted tenant's file.
 async fn local_report_failure(database: &FsPath, session_id: &str) -> Option<String> {
+    local_report(database, session_id)
+        .await?
+        .get("failure")?
+        .as_str()
+        .filter(|reason| !reason.trim().is_empty())
+        .map(str::to_owned)
+}
+
+/// The `outcome:` word a settled session's stored report carries, validated
+/// against the closed vocabulary (`ReportedOutcome`) so nothing else a report
+/// file holds can reach a session listing.
+async fn local_report_outcome(database: &FsPath, session_id: &str) -> Option<String> {
+    let report = local_report(database, session_id).await?;
+    let word = report.get("reportedOutcome")?.as_str()?;
+    ah_notification_routing::ReportedOutcome::from_word(word).map(|outcome| outcome.as_str().into())
+}
+
+/// Fill each local session's reported outcome from its stored report.
+async fn attach_local_report_outcomes(database: &FsPath, sessions: &mut [Session]) {
+    for session in sessions {
+        if session.activity.reported_outcome.is_none() {
+            session.activity.reported_outcome = local_report_outcome(database, &session.id).await;
+        }
+    }
+}
+
+/// The stored `ah session report` document beside the daemon database, for a
+/// single-user local deployment; bounded and id-validated.
+async fn local_report(database: &FsPath, session_id: &str) -> Option<serde_json::Value> {
     if session_id.is_empty()
         || session_id.contains("..")
         || !session_id
@@ -3717,12 +3886,7 @@ async fn local_report_failure(database: &FsPath, session_id: &str) -> Option<Str
         return None;
     }
     let bytes = tokio::fs::read(path).await.ok()?;
-    let report: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    report
-        .get("failure")?
-        .as_str()
-        .filter(|reason| !reason.trim().is_empty())
-        .map(str::to_owned)
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Get a specific session
@@ -3738,6 +3902,13 @@ pub async fn get_session(
     {
         internal_session.session.activity.failure_reason =
             local_report_failure(FsPath::new(&state.config.database_path), &session_id).await;
+    }
+    if allow_unscoped_sessions(&state) {
+        attach_local_report_outcomes(
+            FsPath::new(&state.config.database_path),
+            std::slice::from_mut(&mut internal_session.session),
+        )
+        .await;
     }
     // Expose the authoritative Live/Dormant/Resuming liveness alongside the
     // session (Session-Lifecycle M0). A dormant session resolved here is fully
@@ -3951,6 +4122,44 @@ async fn resolve_branch_envelope(
     }))
 }
 
+/// A hosted deployment does not branch a session on this server.
+///
+/// A branch forks its parent's workspace at a snapshot and runs there. Locally
+/// this server materializes the snapshot into a sibling directory of the
+/// parent's workspace (`materialize_snapshot`). A hosted session's workspace
+/// is a path on its organization's executor, and the server "does NOT mutate
+/// user filesystems" (`specs/REST-Service/API.md`, *Single-topology
+/// architecture*): materializing there would write a tenant-chosen path on the
+/// hosted server, and the session would then have to run on the PARENT's
+/// executor, which holds the workspace, not on this server.
+///
+/// The placement half is decided — a hosted branch runs on its parent's
+/// executor (`Hosted-Tenant-Isolation.md` §"Hosted session placement") — but
+/// the executor protocol cannot yet ask an executor to fork a workspace at a
+/// snapshot (`ExecuteAgent` carries no snapshot, and `ah agent start
+/// --from-snapshot` is not wired on remote executors), so until it can, a
+/// hosted branch is refused here, after the parent is authorized and before
+/// any filesystem, branch-registry or session side effect. See
+/// `issues/2026-10-10-a-hosted-session-cannot-be-branched-on-its-executor.org`.
+async fn refuse_hosted_branch(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    parent_session_id: &str,
+) -> ServerResult<()> {
+    if crate::hosted_placement::local_execution_allowed(&state.config) {
+        return Ok(());
+    }
+    let placement = crate::hosted_placement::placed_executor(state, tenant_ctx, parent_session_id)
+        .await?
+        .map(|_| "it runs on one of your organization's executors")
+        .unwrap_or("it has no executor placement");
+    Err(ServerError::NotImplemented(format!(
+        "Branching a hosted session is not available yet: {placement}, and a hosted branch \
+         must fork the parent's workspace on that executor, which the executor protocol \
+         cannot request yet. The hosted server never materializes or runs a branch itself"
+    )))
+}
+
 async fn create_session_branch_from_request(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -3964,6 +4173,7 @@ async fn create_session_branch_from_request(
     // needs it, not to decide whether the caller may have one — which is why
     // the two reads below may come back empty for a session this one admits.
     let parent = require_tenant_session(state, tenant_ctx, parent_session_id).await?;
+    refuse_hosted_branch(state, tenant_ctx, parent_session_id).await?;
     let parent_team = state
         .session_store
         .session_team_scope_for_tenant(
@@ -4183,6 +4393,7 @@ async fn create_session_branch_from_request(
         logs: vec![],
         events: vec![status_event],
         observed_timeline: None,
+        output: None,
         fleet_assignment: None,
     };
 
@@ -4411,6 +4622,7 @@ pub async fn create_session_fs_snapshot(
     Json(request): Json<CreateSessionFsSnapshotRequest>,
 ) -> ServerResult<(StatusCode, Json<SessionFsSnapshot>)> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    crate::hosted_placement::refuse_server_filesystem(&state.config, "A session snapshot")?;
     let label = request
         .label
         .filter(|label| !label.trim().is_empty())
@@ -4464,6 +4676,7 @@ pub async fn create_session_moment(
     Json(request): Json<CreateSessionMomentRequest>,
 ) -> ServerResult<(StatusCode, Json<SessionMoment>)> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    crate::hosted_placement::refuse_server_filesystem(&state.config, "A session moment")?;
     let label = request
         .label
         .filter(|label| !label.trim().is_empty())
@@ -4518,6 +4731,7 @@ pub async fn create_session_checkpoint(
     Json(request): Json<CreateSessionCheckpointRequest>,
 ) -> ServerResult<(StatusCode, Json<CreateSessionCheckpointResponse>)> {
     let mut internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    crate::hosted_placement::refuse_server_filesystem(&state.config, "A session checkpoint")?;
     let message = request
         .message
         .map(|message| message.trim().to_string())
@@ -4629,6 +4843,8 @@ pub async fn seek_session(
     Path(session_id): Path<String>,
     Json(request): Json<SessionSeekRequest>,
 ) -> ServerResult<Json<SessionSeekResponse>> {
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    crate::hosted_placement::refuse_server_filesystem(&state.config, "A session seek")?;
     let (data, snapshot, seek_time) = resolve_timeline_snapshot(
         &state,
         &tenant_ctx,
@@ -4659,6 +4875,10 @@ pub async fn branch_session_from_moment(
     Path(parent_session_id): Path<String>,
     Json(request): Json<SessionBranchFromMomentRequest>,
 ) -> ServerResult<(StatusCode, Json<SessionBranchFromMomentResponse>)> {
+    // Authorize, then refuse a hosted branch before resolving anything on this
+    // server's snapshot store (see `refuse_hosted_branch`).
+    require_tenant_session(&state, &tenant_ctx, &parent_session_id).await?;
+    refuse_hosted_branch(&state, &tenant_ctx, &parent_session_id).await?;
     let (data, snapshot, branch_from_ts) = resolve_timeline_snapshot(
         &state,
         &tenant_ctx,
@@ -5207,6 +5427,13 @@ async fn local_session_diff(
         .snapshots;
     let Some(first) = snapshots.first() else {
         let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
+        // The git-worktree fallback reads the session's workspace on THIS
+        // server. A hosted session's workspace is a tenant-chosen path on its
+        // executor, so a hosted deployment never falls back to it.
+        crate::hosted_placement::refuse_server_filesystem(
+            &state.config,
+            "Reading a session's workspace without its executor",
+        )?;
         let inspection =
             load_git_inspection(state.session_store.as_ref(), &internal_session.session).await?;
         let git_diff = run_durable_inspection_blocking(move || {
@@ -5281,6 +5508,12 @@ pub async fn resolve_session_path(
     Json(request): Json<ah_rest_api_contract::ResolvePathRequest>,
 ) -> ServerResult<Json<ah_rest_api_contract::ResolvePathResponse>> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    // A hosted session's workspace is a path on its executor: indexing it here
+    // would walk whatever this server holds at that tenant-chosen path.
+    crate::hosted_placement::refuse_server_filesystem(
+        &state.config,
+        "Resolving a path in a session's workspace",
+    )?;
     let workspace_root = PathBuf::from(&internal_session.session.workspace.mount_path);
 
     // Build the workspace filename index at the viewed snapshot (whole
@@ -5382,6 +5615,13 @@ async fn list_session_files_scoped(
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
             let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
+            // The git-worktree fallback reads the session's workspace on THIS
+            // server. A hosted session's workspace is a tenant-chosen path on its
+            // executor, so a hosted deployment never falls back to it.
+            crate::hosted_placement::refuse_server_filesystem(
+                &state.config,
+                "Reading a session's workspace without its executor",
+            )?;
             let inspection =
                 load_git_inspection(state.session_store.as_ref(), &internal_session.session)
                     .await?;
@@ -5915,6 +6155,13 @@ pub async fn get_session_file_metadata(
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
             let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+            // The git-worktree fallback reads the session's workspace on THIS
+            // server. A hosted session's workspace is a tenant-chosen path on its
+            // executor, so a hosted deployment never falls back to it.
+            crate::hosted_placement::refuse_server_filesystem(
+                &state.config,
+                "Reading a session's workspace without its executor",
+            )?;
             let inspection =
                 load_git_inspection(state.session_store.as_ref(), &internal_session.session)
                     .await?;
@@ -6107,6 +6354,13 @@ async fn read_session_file_content_scoped(
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
             let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
+            // The git-worktree fallback reads the session's workspace on THIS
+            // server. A hosted session's workspace is a tenant-chosen path on its
+            // executor, so a hosted deployment never falls back to it.
+            crate::hosted_placement::refuse_server_filesystem(
+                &state.config,
+                "Reading a session's workspace without its executor",
+            )?;
             // A5: the git-worktree fallback is now redaction-aware (scrubs the
             // body under a redacting policy; byte-identical on the owner path).
             let inspection =
@@ -6251,6 +6505,13 @@ async fn get_session_file_diff_scoped(
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
             let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
+            // The git-worktree fallback reads the session's workspace on THIS
+            // server. A hosted session's workspace is a tenant-chosen path on its
+            // executor, so a hosted deployment never falls back to it.
+            crate::hosted_placement::refuse_server_filesystem(
+                &state.config,
+                "Reading a session's workspace without its executor",
+            )?;
             let inspection =
                 load_git_inspection(state.session_store.as_ref(), &internal_session.session)
                     .await?;
@@ -9585,42 +9846,47 @@ fn history_replay_key(event: &SessionEvent) -> Vec<u8> {
 }
 
 /// Stream PTY output for a session (backlog + live) via SSE.
+///
+/// API.md § "Stream Session PTY": "Streams PTY backlog followed by live
+/// terminal output". The backlog has two sources: the in-memory one this server
+/// keeps while it relays the session, which is bounded and starts wherever the
+/// relay started (a daemon that restarted mid-session, a cap that evicted the
+/// oldest frames), and the session's own `recording.ahr`, which has everything
+/// the recorder has flushed. [`crate::pty_stream::PtyStream`] stitches them by
+/// PTY byte offset.
+///
+/// A session that has ended has no live output: its recording is the whole
+/// stream, and the stream ends after it instead of idling on keep-alives.
 pub async fn stream_session_pty(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Sse<SessionSseStream>> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     let controller = state
         .task_controller
         .as_ref()
         .ok_or_else(|| ServerError::NotImplemented("PTY streaming not available".into()))?;
 
-    let (backlog, receiver) = controller.subscribe_pty(&session_id).await.map_err(|_| {
+    let recording = match state.config.recordings_dir.as_ref() {
+        Some(recordings_dir) => {
+            crate::handlers::recording_rpc::held_recording_path(recordings_dir, &session_id)?
+        }
+        None => None,
+    };
+
+    let stream = crate::pty_stream::PtyStream::open(
+        Arc::clone(controller),
+        session_id,
+        recording,
+        session_has_ended(&session.session.status),
+    )
+    .await
+    .map_err(|_| {
         ServerError::NotImplemented("PTY streaming not available for this session".into())
     })?;
 
-    let history_stream = stream::iter(backlog.into_iter().map(pty_to_sse));
-    let live_stream = stream::unfold(receiver, move |mut rx| {
-        let session_id = session_id.clone();
-        async move {
-            match rx.recv().await {
-                Ok(msg) => Some((pty_to_sse(msg), rx)),
-                Err(RecvError::Lagged(skipped)) => {
-                    warn!(
-                        session_id = %session_id,
-                        skipped,
-                        "Evicting SSE PTY subscriber after lag"
-                    );
-                    None
-                }
-                Err(RecvError::Closed) => None,
-            }
-        }
-    });
-
-    let combined: SessionSseStream = Box::pin(history_stream.chain(live_stream));
-
+    let combined: SessionSseStream = Box::pin(stream.into_frames().map(pty_to_sse));
     Ok(Sse::new(combined)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
 }
@@ -10778,18 +11044,7 @@ async fn current_context_chars(
     session_id: &str,
     session: &Session,
 ) -> ServerResult<usize> {
-    let mut total = session.task.prompt.chars().count();
-    if let Ok(events) = state.session_store.get_session_events(session_id).await {
-        for event in events {
-            if let SessionEvent::Log(log) = event {
-                let msg = String::from_utf8_lossy(&log.message);
-                if let Some(stripped) = msg.strip_prefix("user: ") {
-                    total += stripped.chars().count();
-                }
-            }
-        }
-    }
-    Ok(total)
+    crate::session_delivery::current_context_chars(&state.session_store, session_id, session).await
 }
 
 /// Get session info (fleet membership, health, endpoints).
@@ -11838,6 +12093,7 @@ mod tests {
             logs: Vec::new(),
             events: Vec::new(),
             observed_timeline: Some(timeline),
+            output: None,
             fleet_assignment: None,
         };
         let snapshot = SnapshotMetadata {
@@ -12134,6 +12390,45 @@ mod tests {
         );
     }
 
+    /// The `outcome:` a settled session's stored report carries reaches the
+    /// session view — `ah session list` and the WebUI card read it there —
+    /// and only as one of its four words (`specs/Sub-Session-Reporting.md` §
+    /// "How the result reaches the parent": "Triage without opening every
+    /// report").
+    #[tokio::test]
+    async fn a_stored_report_s_outcome_reaches_the_session_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("daemon.sqlite");
+        let reports = dir.path().join("session-reports");
+        std::fs::create_dir_all(&reports).unwrap();
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let write = |id: &str, outcome: &str| {
+            std::fs::write(
+                reports.join(format!("{id}.json")),
+                serde_json::json!({"subjectId": id, "reportedOutcome": outcome}).to_string(),
+            )
+            .unwrap();
+        };
+        write("ses-partial", "partial");
+        write("ses-forged", "done; and more words");
+        let mut sessions = vec![
+            test_session("ses-partial", SessionStatus::Completed, start),
+            test_session("ses-forged", SessionStatus::Completed, start),
+            test_session("ses-none", SessionStatus::Completed, start),
+            test_session("../ses-partial", SessionStatus::Completed, start),
+        ];
+        attach_local_report_outcomes(FsPath::new(&database), &mut sessions).await;
+        let outcomes: Vec<Option<&str>> = sessions
+            .iter()
+            .map(|session| session.activity.reported_outcome.as_deref())
+            .collect();
+        assert_eq!(outcomes, vec![Some("partial"), None, None, None]);
+        assert_eq!(
+            serde_json::to_value(&sessions[0]).unwrap()["reported_outcome"],
+            "partial"
+        );
+    }
+
     #[test]
     fn session_summary_preserves_acknowledged_model() {
         let log = std::env::temp_dir().join(format!("model-summary-{}.log", uuid::Uuid::new_v4()));
@@ -12236,6 +12531,7 @@ mod tests {
             logs: Vec::new(),
             events: Vec::new(),
             observed_timeline: None,
+            output: None,
             fleet_assignment: None,
         };
 
@@ -12383,6 +12679,7 @@ mod tests {
             logs: Vec::new(),
             events: Vec::new(),
             observed_timeline: None,
+            output: None,
             fleet_assignment: None,
         };
 
@@ -12718,6 +13015,7 @@ mod tests {
             logs: Vec::new(),
             events: vec![event.clone()],
             observed_timeline: None,
+            output: None,
             fleet_assignment: None,
         };
 

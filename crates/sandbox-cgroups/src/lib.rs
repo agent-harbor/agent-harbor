@@ -493,15 +493,24 @@ impl CgroupManager {
     /// Set memory limits
     fn set_memory_limits(&self, cgroup_path: &Path) -> Result<()> {
         if let Some(high) = self.config.memory.high {
-            write_control_exact(&cgroup_path.join("memory.high"), &high.to_string())?;
+            write_control_exact(
+                &cgroup_path.join("memory.high"),
+                &canonical_memory_bytes(high),
+            )?;
             debug!("Set memory.high to {} bytes", high);
         }
         if let Some(max) = self.config.memory.max {
-            write_control_exact(&cgroup_path.join("memory.max"), &max.to_string())?;
+            write_control_exact(
+                &cgroup_path.join("memory.max"),
+                &canonical_memory_bytes(max),
+            )?;
             debug!("Set memory.max to {} bytes", max);
         }
         if let Some(swap_max) = self.config.memory.swap_max {
-            write_control_exact(&cgroup_path.join("memory.swap.max"), &swap_max.to_string())?;
+            write_control_exact(
+                &cgroup_path.join("memory.swap.max"),
+                &canonical_memory_bytes(swap_max),
+            )?;
             debug!("Set memory.swap.max to {} bytes", swap_max);
         }
         Ok(())
@@ -534,19 +543,40 @@ impl CgroupManager {
             verify_control(&cgroup_path.join("pids.max"), &max.to_string())?;
         }
         if let Some(high) = self.config.memory.high {
-            verify_control(&cgroup_path.join("memory.high"), &high.to_string())?;
+            verify_control(
+                &cgroup_path.join("memory.high"),
+                &canonical_memory_bytes(high),
+            )?;
         }
         if let Some(max) = self.config.memory.max {
-            verify_control(&cgroup_path.join("memory.max"), &max.to_string())?;
+            verify_control(
+                &cgroup_path.join("memory.max"),
+                &canonical_memory_bytes(max),
+            )?;
         }
         if let Some(swap_max) = self.config.memory.swap_max {
-            verify_control(&cgroup_path.join("memory.swap.max"), &swap_max.to_string())?;
+            verify_control(
+                &cgroup_path.join("memory.swap.max"),
+                &canonical_memory_bytes(swap_max),
+            )?;
         }
         if let Some(cpu) = &self.config.cpu.max {
             verify_control(&cgroup_path.join("cpu.max"), &canonical_cpu_max(cpu)?)?;
         }
         Ok(())
     }
+}
+
+/// A memory limit as the kernel stores it: cgroup v2 rounds `memory.high`,
+/// `memory.max` and `memory.swap.max` down to a whole number of pages
+/// (`page_counter_memparse`), so a limit computed from host memory (80% of
+/// `MemTotal`) reads back smaller than written unless it is rounded the same
+/// way first.
+fn canonical_memory_bytes(bytes: u64) -> String {
+    // SAFETY: sysconf has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page = if page > 0 { page as u64 } else { 4096 };
+    (bytes - bytes % page).to_string()
 }
 
 fn canonical_cpu_max(raw: &str) -> Result<String> {
@@ -773,6 +803,21 @@ fn process_start_time(pid: u32) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn memory_limits_are_rounded_down_to_whole_pages_as_the_kernel_stores_them() {
+        // SAFETY: sysconf has no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        // The host-relative default that failed on a 128 GiB host after a
+        // reboot changed MemTotal: 80% of it is not page-aligned.
+        assert_eq!(
+            canonical_memory_bytes(107_864_119_705),
+            (107_864_119_705 / page * page).to_string()
+        );
+        assert_eq!(canonical_memory_bytes(page * 3 + 1), (page * 3).to_string());
+        assert_eq!(canonical_memory_bytes(page * 3), (page * 3).to_string());
+    }
+
     use super::*;
 
     /// Verifies that CgroupConfig default values are correctly set for cgroup root path,

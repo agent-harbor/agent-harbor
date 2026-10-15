@@ -120,6 +120,16 @@ impl fmt::Debug for AgentCredentialEnv {
 // Request envelope
 // =============================================================================
 
+/// The [`PullRpcRequest::ExecuteAgent`] `agent` that runs the Agent Harbor
+/// manager harness (`packages/workspace-manager-harness`) on the executor.
+///
+/// A hosted deployment places `taskExecutor.engine: "manager-harness"` work on
+/// an organization's executor under this agent name; the executor launches the
+/// harness against the hosted API with the task-scoped SDK credentials the
+/// command carries (`AH_SDK_TOKEN`, `AH_SDK_BASE_URL`, `AH_TASK_ID`,
+/// `AH_PARENT_SESSION_ID`).
+pub const MANAGER_HARNESS_AGENT: &str = "manager-harness";
+
 /// One RPC the server may issue against the executor. The variant name is
 /// the method name from `Executor-Enrollment.plan.org §M15.Deliverables`;
 /// the fields carry just the inputs (output shapes live on

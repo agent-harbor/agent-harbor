@@ -1,0 +1,94 @@
+#+TITLE: A hosted session cannot be branched on its executor
+
+* Issue
+  :PROPERTIES:
+  :status: open (owner decision needed: how an executor forks a workspace at a snapshot)
+  :recorded: 2026-10-10
+  :observed_in: agent-harbor @ 853221c89 with Batch P1 applied
+  :area: ah-rest-server session branching, executor protocol, hosted multi-tenant mode
+  :END:
+
+* Observed
+
+  Batch P1 places every hosted session-creating path on the organization's
+  own executors. Session branches are the exception: in a hosted deployment
+  (`DeploymentMode::MultiTenant`, `platform.enabled`, and either
+  `platform.byo_executor_enabled` or no local identity fixtures), both branch
+  routes refuse with `501 Not Implemented`:
+
+  - `POST /api/v1/sessions/{id}/branch`
+  - `POST /api/v1/sessions/{id}/session-branch`
+
+  The refusal (`refuse_hosted_branch` in
+  `crates/ah-rest-server/src/handlers/sessions.rs`) comes after the parent is
+  authorized, so another organization still gets `404`. It comes before any
+  filesystem, branch-registry or session side effect.
+  `hosted_byo_session_branch_never_runs_or_materializes_on_the_server`
+  (`crates/ah-rest-server/tests/hosted_boot_pg.rs`) pins this behaviour.
+
+  Before P1, a hosted branch materialized the parent's snapshot on the hosted
+  server, in a sibling directory of the parent's workspace path
+  (`child_workspace_path`, `materialize_snapshot`). That workspace path is a
+  tenant-chosen path on the executor, which the server never validates. The
+  branch then wrote a `queued` session that the server's local executor ran.
+
+* Expected
+
+  Specified in part. The placement is decided: a branch inherits its parent's
+  placement, because "Snapshot, fleet, sandbox etc. are inherited from the
+  source session"
+  (`specs/Task-Orchestration-SDK.md`, /branchSession/). The executor role
+  materializes workspaces, and the server "Does NOT mutate user filesystems"
+  (`specs/REST-Service/API.md`, /Single-topology architecture/). So a hosted
+  branch runs on the parent's executor, from the parent's snapshot, which
+  lives there (Session-Sharing M15 delegation of the moment index).
+
+  What is missing is the mechanism. The executor protocol cannot ask an
+  executor to fork a workspace at a snapshot:
+
+  - `PullRpcRequest::ExecuteAgent`
+    (`crates/ah-executor-control-proto/src/lib.rs`) carries no snapshot.
+  - `ah agent start --from-snapshot` is explicitly "not wired" for remote VMs
+    and devcontainers (`crates/ah-cli/src/agent/start.rs`).
+  - The in-VM AgentHarborFS preparation (`prepare_agentharborfs_session` in
+    `crates/ah-cli/src/server/in_vm_local_services.rs`) branches the CURRENT
+    workspace, not a past snapshot.
+
+* Evidence
+
+  `hosted_byo_session_branch_never_runs_or_materializes_on_the_server`
+  (`crates/ah-rest-server/tests/hosted_boot_pg.rs`) runs on
+  `scripts/with-ephemeral-postgres.sh` with
+  `cargo nextest run -p ah-rest-server --profile single --test hosted_boot_pg`.
+  It shows `501` for both branch routes and `404` for another organization.
+  With the refusal reverted, the same request reaches the server's snapshot
+  store and answers `404 snapshot 'p1-snapshot' not found`. That is also the
+  unfixed tree's answer at 853221c89. The protocol gaps are read from the
+  code: `PullRpcRequest::ExecuteAgent` in
+  `crates/ah-executor-control-proto/src/lib.rs`, and the "not wired"
+  `--from-snapshot` refusals in `crates/ah-cli/src/agent/start.rs`.
+
+* Suggested direction
+
+  1. *Executor-side fork (spec-faithful).* Add a snapshot reference to
+     `ExecuteAgent`, or a dedicated verb, so that the executor materializes a
+     branch of the parent's snapshot in its own AgentHarborFS. The server then
+     places the child on the parent's executor
+     (`PlacementQuery::required_executor`, read with
+     `hosted_placement::placed_executor`) and records only the branch registry
+     entry. This needs executor-side work, and the AgentHarborFS daemon to test
+     it on Linux.
+  2. *Conversation-only fork.* Run the child on the parent's executor in an
+     isolated working copy of the parent's CURRENT workspace (`fs_snapshots`
+     selecting AgentHarborFS), and document that the fork point is the
+     conversation, not the filesystem. This is implementable now with
+     `hosted_placement::place_session`, but it silently drops the snapshot that
+     the request names.
+  3. *Keep refusing* until option 1 lands. This is the state after P1.
+
+* Related
+
+  The issue
+  `issues/2026-10-10-hosted-session-snapshots-cannot-run-on-the-sessions-executor.org`
+  is the same root, seen from the snapshot routes. Batch P1 is in
+  `specs/Hosted-Tenant-Isolation.md`, /Hosted session placement/.

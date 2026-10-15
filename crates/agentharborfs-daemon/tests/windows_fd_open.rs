@@ -1355,6 +1355,115 @@ fn test_daemon_windows_open_and_listing_report_each_objects_identity() {
     assert_eq!(plain.len(), listed.len());
 }
 
+/// The `DirEntry`s one `DirRead` of the dir stream `fd_id` returns.
+fn dir_read_entries(
+    stream: &mut SyncNamedPipeStream,
+    fd_id: u64,
+    with_dot_entries: bool,
+) -> Vec<agentharborfs_proto::messages::DirEntry> {
+    match send_request(
+        stream,
+        &Request::dir_read_windows(fd_id, true, with_dot_entries),
+    )
+    .expect("DirRead round-trip")
+    {
+        Response::DirRead(reply) => reply.entries,
+        other => panic!("expected DirRead, got {:?}", other),
+    }
+}
+
+/// `Local-Sandboxing-on-Windows.md` § 1.2, `agentharborfs_proto::dot_entries`:
+/// a Windows listing that asks for them leads with `.` and `..` — on the
+/// stream's first read only — each a directory with the identity and the
+/// record an open of its object reports: `.` the directory's, `..` its
+/// parent's on NTFS (the workspace's own parent for the workspace root),
+/// the directory's own with file id 0 on ReFS; a listing that does not ask
+/// holds neither. Until 2026-10-09 no daemon listing held them, and the
+/// interpose shim made up timeless ones for `FindFirstFileW` only.
+#[test]
+fn test_daemon_windows_listing_leads_with_dot_entries() {
+    const TEST: &str = "test_daemon_windows_listing_leads_with_dot_entries";
+    let Some(daemon_bin) = try_daemon_binary() else {
+        skip(TEST, "agentharborfs-daemon binary not found");
+        return;
+    };
+    let lower = tempfile::tempdir().expect("create lower tempdir");
+    let backstore = tempfile::tempdir().expect("create backstore tempdir");
+    std::fs::create_dir(lower.path().join("empty")).expect("seed empty");
+    std::fs::write(lower.path().join("a.txt"), b"A").expect("seed a.txt");
+    let Some((_daemon, pipe_path)) = start_daemon(&daemon_bin, lower.path(), backstore.path())
+    else {
+        skip(TEST, "agentharborfs-daemon failed to start");
+        return;
+    };
+    let mut stream = match connect_and_handshake(&pipe_path) {
+        Ok(s) => s,
+        Err(e) => {
+            skip(TEST, &format!("handshake failed: {e}"));
+            return;
+        }
+    };
+    let refs = agentharborfs_core::win_host_object::dot_dot_record(lower.path())
+        == agentharborfs_proto::dot_entries::DotDotRecord::DirectoryWithoutId;
+    let parent_of_workspace = lower.path().parent().expect("a parent");
+    for (dir, parent, others) in [
+        (
+            lower.path().join("empty"),
+            lower.path().to_path_buf(),
+            0usize,
+        ),
+        (
+            lower.path().to_path_buf(),
+            parent_of_workspace.to_path_buf(),
+            2,
+        ),
+    ] {
+        let fd_id = fd_open_reply(&mut stream, &dir, o::O_RDONLY).fd_id;
+        assert_ne!(fd_id, 0, "a directory open allocates a dir stream");
+        let first = dir_read_entries(&mut stream, fd_id, true);
+        let names: Vec<String> =
+            first.iter().map(|e| String::from_utf8_lossy(&e.name).into_owned()).collect();
+        assert_eq!(
+            names.get(..2),
+            Some(&[".".to_string(), "..".to_string()][..]),
+            "{names:?}"
+        );
+        assert_eq!(names.len(), 2 + others, "{}: {names:?}", dir.display());
+        let (dot, dot_dot) = (&first[0], &first[1]);
+        assert!(dot.kind == 1 && dot_dot.kind == 1, "both are directories");
+        assert_eq!(dot.file_index, host_file_index(&dir), "{}", dir.display());
+        let dot_record = dot.windows.expect("`.` carries its record");
+        assert_ne!(dot_record.creation_time, 0, "{}", dir.display());
+        if refs {
+            assert_eq!(
+                dot_dot.file_index,
+                0,
+                "{}: ReFS `..` has no id",
+                dir.display()
+            );
+            assert_eq!(dot_dot.windows, dot.windows, "{}", dir.display());
+        } else {
+            assert_eq!(
+                dot_dot.file_index,
+                host_file_index(&parent),
+                "{}",
+                dir.display()
+            );
+        }
+        // The stream is past them: a later read carries neither.
+        let rest = dir_read_entries(&mut stream, fd_id, true);
+        assert!(
+            rest.iter().all(|e| !matches!(&e.name[..], b"." | b"..")),
+            "{}: {rest:?}",
+            dir.display()
+        );
+        // A listing that does not ask for them holds neither.
+        let fd_id = fd_open_reply(&mut stream, &dir, o::O_RDONLY).fd_id;
+        let plain = dir_read_entries(&mut stream, fd_id, false);
+        assert_eq!(plain.len(), others, "{}: {plain:?}", dir.display());
+    }
+}
+
 /// `Local-Sandboxing-on-Windows.md` § 1.2: the daemon says whether an open
 /// made the workspace object it names (`FdOpenWindowsResponse::created`),
 /// which the shim reports as the host would — `CreateFileW`'s

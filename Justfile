@@ -2677,6 +2677,12 @@ test-umount-fuse-scope:
 test-zfs-test-delegation:
     @scripts/tests/test-zfs-test-delegation.sh
 
+# Verify that the test-suite wrapper hands Windows tests a PATH cmd.exe can
+# still search: duplicates and missing entries dropped, order and lookups
+# kept (scripts/lib/windows-search-path.sh). The identity elsewhere.
+test-windows-search-path:
+    scripts/tests/test-windows-search-path.sh
+
 # Run all spec linting/validation in one go
 lint-specs:
     scripts/lint-specs.sh

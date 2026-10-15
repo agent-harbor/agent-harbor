@@ -353,9 +353,6 @@ pub(crate) async fn list_executors_legacy(
         let mut known_ids: HashSet<String> =
             all_executors.iter().map(|executor| executor.id.clone()).collect();
         for gateway in gateways {
-            if !known_ids.insert(gateway.executor_id.clone()) {
-                continue;
-            }
             // Fleet Connect M2 §2.4.4: provenance comes off the issued SVID,
             // not off anything the executor claims. `owner_user_id` is written
             // at redemption from the signed bootstrap token's scope, and only
@@ -372,6 +369,17 @@ pub(crate) async fn list_executors_legacy(
             // may *use* the executor or is merely looking at somebody else's
             // laptop. Reading it twice would let the fleet listing and the
             // entitlement verdict disagree about the same row.
+            //
+            // Resolved BEFORE the de-duplication check below, because a
+            // self-enrolled executor can ALSO appear in the in-memory
+            // host/presence registry under the same id but WITHOUT provenance
+            // (that registry predates enrollment provenance and emits
+            // `source: null`). The gateway lease is the authoritative record of
+            // who enrolled the device, so a collision must FILL IN the
+            // provenance-less entry rather than drop the gateway's — otherwise a
+            // daemon self-enrolled executor (e.g. on a single-user server, where
+            // the machine the user just signed in on is both live-present and
+            // gateway-leased) would list without its `auto` origin.
             let owner_user_id = match gateway.svid_serial.as_deref() {
                 Some(serial) => match ah_local_db::IssuedSvidStore::get_by_serial_for_tenant_on(
                     &mut tx, org_id, serial,
@@ -400,6 +408,20 @@ pub(crate) async fn list_executors_legacy(
             )
             .as_wire_str()
             .map(str::to_string);
+
+            // A provenance-less registry/presence entry for the same id already
+            // exists: fill in its authoritative provenance instead of dropping
+            // this gateway row. A new id falls through to the full projection.
+            if !known_ids.insert(gateway.executor_id.clone()) {
+                if let Some(existing) =
+                    all_executors.iter_mut().find(|executor| executor.id == gateway.executor_id)
+                {
+                    if existing.source.is_none() {
+                        existing.source = source.clone();
+                    }
+                }
+                continue;
+            }
 
             // The executor's own advertised capabilities (Executor-Enrollment
             // §6.8), read in the SAME signed transaction as the gateway lease

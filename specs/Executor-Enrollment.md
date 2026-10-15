@@ -395,6 +395,17 @@ For that case there is **no enrollment ceremony at all**.
 > as the daemon runs. Nothing is typed, nothing is pasted, and no org
 > administrator is in the loop.
 
+**OSS single-user servers.** The "platform session" above does not require the
+hosted platform. Against an OSS single-user server (SQLite, API-key
+authentication) `ah login` obtains the same platform-shaped session by
+exchanging a configured API key for an HS256 session at
+`POST /api/v1/auth/api-key/session` (Self-Hosted-Fleet.md §3.1 and
+[CLI/login.md](CLI/login.md)). The session's subject is the deployment's fixed
+owner id, so the owner-scoping below applies to it unchanged, and **everything
+in §2.4.2 is identical** — the daemon self-enrolls with the session's bearer
+token, writes a `source = "auto"` row, redeems, and connects. The API key is
+used only for that one exchange and is never written into the session store.
+
 #### 2.4.1 What "as long as the daemon is running" means
 
 The auto-enrollment's lifetime is the **daemon's** lifetime, not the disk's.

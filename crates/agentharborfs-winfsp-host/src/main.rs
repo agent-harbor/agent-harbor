@@ -39,6 +39,7 @@ use {
     },
     agentharborfs_proto::{
         BranchInfo, Request, Response, SnapshotInfo,
+        dot_entries::{self, DotDotRecord},
         reparse::{
             STATUS_IO_REPARSE_TAG_MISMATCH, STATUS_NOT_A_REPARSE_POINT, SetReparseRoute,
             check_delete_reparse, reparse_data_buffer, reparse_substitute_name, reparse_tag_of,
@@ -105,8 +106,11 @@ struct Args {
     /// Backstore mode.  Default: `hostfs` (writes spill to the
     /// directory passed via `--backstore-root`, enabling the
     /// reflink/block-clone fast path on ReFS).  `in-memory` keeps
-    /// upper-layer state in RAM only.
-    #[arg(long, value_parser = ["hostfs", "in-memory"])]
+    /// upper-layer state in RAM only.  `persistent`: a store at
+    /// `--backstore-root` (default: the workspace's backstore root) whose
+    /// snapshots and branches the next host on the same root reopens
+    /// (`specs/AgentHarborFS/AgentHarborFS-Persistence.md`).
+    #[arg(long, value_parser = ["hostfs", "in-memory", "persistent"])]
     backstore: Option<String>,
 
     /// Backstore root directory.  Default:
@@ -254,6 +258,19 @@ impl ListEntry {
             None => object_attributes(self.is_dir, self.reparse_tag),
         }
     }
+}
+
+/// The `.` and `..` entries a listing of a directory holds ahead of its
+/// other entries, each with the whole record it reports — what an open of
+/// the object it stands for reports (`agentharborfs_proto::dot_entries`).
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone)]
+struct DotEntries {
+    /// `.`: the directory's own record.
+    dot: FileInfo,
+    /// `..`: its parent's, or its own without a file id
+    /// ([`DotDotRecord`]).
+    dot_dot: FileInfo,
 }
 
 #[cfg(target_os = "windows")]
@@ -499,10 +516,13 @@ fn open_carveout_handle(
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
     };
+    // A directory's handle lists it too (`FILE_LIST_DIRECTORY`): through it
+    // a directory another open removed is still listed, as on the host
+    // (`AgentHarborFsWinFsp::read_passthrough_dir_entries`).
     let base = if is_dir {
-        FILE_READ_ATTRIBUTES
+        FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY
     } else if write {
         GENERIC_READ | GENERIC_WRITE
     } else {
@@ -521,13 +541,32 @@ fn open_carveout_handle(
         options.open(host)
     };
     match open(base | DELETE_ACCESS) {
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => open(base),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => match open(base) {
+            // A directory the caller may not list is still opened as before.
+            Err(e) if is_dir && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                open(FILE_READ_ATTRIBUTES)
+            }
+            result => result,
+        },
         result => result,
     }
 }
 
 #[cfg(target_os = "windows")]
 impl PassthroughContext {
+    /// A read-only context for `host_path` holding no handle on it: the
+    /// object is reached by its name.
+    #[cfg(test)]
+    fn named(host_path: PathBuf) -> Self {
+        PassthroughContext {
+            host_path,
+            file: Mutex::new(None),
+            dir: Mutex::new(None),
+            writable: false,
+            delete_on_close: false,
+        }
+    }
+
     /// The context of a writable carve-out open: `handle` is the file's data
     /// handle, or the directory's own handle.
     fn carveout(
@@ -2025,7 +2064,26 @@ impl AgentHarborFsWinFsp {
     /// A link is listed as itself: a junction or directory symbolic link as
     /// a directory with its reparse tag (Windows-Sandbox-Transparency M4).
     fn read_host_dir_entries(host_path: &Path) -> std::io::Result<Vec<ListEntry>> {
-        Ok(win_host_object::list_dir(host_path)?
+        Ok(Self::host_list_entries(win_host_object::list_dir(
+            host_path,
+        )?))
+    }
+
+    /// [`Self::read_host_dir_entries`] of the host directory a writable
+    /// carve-out open `pt` holds a handle on — the directory it was opened
+    /// on, listed though another open has removed it, as the host lists it
+    /// through an open of it ([`win_host_object::list_dir_handle`]) — and by
+    /// its name when the open holds none that may list it.
+    fn read_passthrough_dir_entries(pt: &PassthroughContext) -> std::io::Result<Vec<ListEntry>> {
+        match pt.with_host_handle(win_host_object::list_dir_handle) {
+            Some(Ok(entries)) => Ok(Self::host_list_entries(entries)),
+            _ => Self::read_host_dir_entries(&pt.host_path),
+        }
+    }
+
+    /// Host directory entries in the [`ListEntry`] shape.
+    fn host_list_entries(entries: Vec<win_host_object::HostDirEntry>) -> Vec<ListEntry> {
+        entries
             .into_iter()
             .map(|entry| {
                 let is_dir = entry.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
@@ -2043,7 +2101,7 @@ impl AgentHarborFsWinFsp {
                     host_attributes: Some(entry.attributes),
                 }
             })
-            .collect())
+            .collect()
     }
 
     /// The resume point of a `ReadDirectory` call, as a plain string: the
@@ -2116,18 +2174,52 @@ impl AgentHarborFsWinFsp {
     /// Filling the buffer exactly leaves no room for the end marker; that is
     /// harmless — the next call starts past the last entry, emits nothing,
     /// and writes the marker then.
+    ///
+    /// # `.` and `..`
+    ///
+    /// `dots` are the directory's `.` and `..` entries, `None` for a volume
+    /// root's listing, which holds neither (`agentharborfs_proto::dot_entries`):
+    /// they are emitted first, ahead of every other entry whatever its name
+    /// (`!b.txt` sorts before `.`), as NTFS, ReFS and WinFsp's `memfs` list
+    /// them, and a marker naming one of them resumes past it — after `.` at
+    /// `..`, after `..` at the first other entry
+    /// ([`dot_entries::resume_after`]). Until 2026-10-09 no listing held
+    /// them, so a wildcard find of every empty directory on the volume failed
+    /// `ERROR_FILE_NOT_FOUND` where the host's succeeds (agent-harbor-pm
+    /// `issues/2026-10-08-an-empty-directory-outside-the-workspace-lists-as-not-found.md`).
     fn emit_dir_entries_after(
         entries: Vec<ListEntry>,
+        dots: Option<&DotEntries>,
         marker: Option<&str>,
         buffer: &mut [u8],
     ) -> WinFspResult<u32> {
         let mut cursor = 0;
+        let resume = dot_entries::resume_after(marker, dots.is_some());
+        if let Some(dots) = dots {
+            for (name, info, emit) in [
+                (dot_entries::DOT, &dots.dot, resume.dot),
+                (dot_entries::DOT_DOT, &dots.dot_dot, resume.dot_dot),
+            ] {
+                if !emit {
+                    continue;
+                }
+                let mut dir_info = DirInfo::<255>::new();
+                AgentHarborFsWinFsp::set_dir_entry_name(&mut dir_info, name)?;
+                *dir_info.file_info_mut() = info.clone();
+                if !dir_info.append_to_buffer(buffer, &mut cursor) {
+                    return Ok(cursor);
+                }
+            }
+        }
         let mut entries = entries;
+        // A listing's own `.` and `..` are `dots`; a name spelled so among
+        // the entries is none of the directory's.
+        entries.retain(|e| !dot_entries::is_dot_entry(&e.name));
         // Stable, so `dedup_by` keeps the first occurrence in caller order.
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         entries.dedup_by(|later, earlier| later.name == earlier.name);
 
-        let start = match marker {
+        let start = match resume.after {
             Some(m) => entries.partition_point(|e| e.name.as_str() <= m),
             None => 0,
         };
@@ -2157,16 +2249,17 @@ impl AgentHarborFsWinFsp {
     /// listing its host path would list the link's TARGET without that
     /// target being classified (Windows-Sandbox-Transparency M4).
     fn list_passthrough_dir(
-        host_path: &Path,
+        pt: &PassthroughContext,
+        dots: Option<&DotEntries>,
         marker: Option<&str>,
         buffer: &mut [u8],
     ) -> WinFspResult<u32> {
-        if Self::host_object(host_path).is_ok_and(|(_, tag)| tag != 0) {
-            return Self::emit_dir_entries_after(Vec::new(), marker, buffer);
+        if Self::host_object(&pt.host_path).is_ok_and(|(_, tag)| tag != 0) {
+            return Self::emit_dir_entries_after(Vec::new(), dots, marker, buffer);
         }
         let entries =
-            Self::read_host_dir_entries(host_path).map_err(|e| Self::passthrough_io_error(&e))?;
-        Self::emit_dir_entries_after(entries, marker, buffer)
+            Self::read_passthrough_dir_entries(pt).map_err(|e| Self::passthrough_io_error(&e))?;
+        Self::emit_dir_entries_after(entries, dots, marker, buffer)
     }
 
     fn now_filetime(ts_sec: i64, ts_nsec: u32) -> u64 {
@@ -2954,8 +3047,10 @@ impl AgentHarborFsWinFsp {
         entries
     }
 
+    /// The mount's root: a volume root, so its listing holds no `.` and
+    /// `..`.
     fn list_virtual_root(&self, marker: Option<&str>, buffer: &mut [u8]) -> WinFspResult<u32> {
-        Self::emit_dir_entries_after(self.virtual_root_entries(), marker, buffer)
+        Self::emit_dir_entries_after(self.virtual_root_entries(), None, marker, buffer)
     }
 
     /// `\branches`: one directory per branch, named by its 16-digit hex id
@@ -2973,8 +3068,13 @@ impl AgentHarborFsWinFsp {
     /// position in it (as this used to, and with an unconditional end marker)
     /// both truncated the listing after the first reply and could skip or
     /// repeat branches created between replies.
-    fn list_branches(&self, marker: Option<&str>, buffer: &mut [u8]) -> WinFspResult<u32> {
-        Self::emit_dir_entries_after(self.branch_entries(), marker, buffer)
+    fn list_branches(
+        &self,
+        dots: Option<&DotEntries>,
+        marker: Option<&str>,
+        buffer: &mut [u8],
+    ) -> WinFspResult<u32> {
+        Self::emit_dir_entries_after(self.branch_entries(), dots, marker, buffer)
     }
 
     /// Absolute host path of a branch-prefix ghost directory — the first
@@ -3076,6 +3176,7 @@ impl AgentHarborFsWinFsp {
         &self,
         branch_id: BranchId,
         depth: usize,
+        dots: Option<&DotEntries>,
         marker: Option<&str>,
         buffer: &mut [u8],
     ) -> WinFspResult<u32> {
@@ -3087,13 +3188,19 @@ impl AgentHarborFsWinFsp {
             .and_then(|host| Self::read_host_dir_entries(&host).ok())
             .unwrap_or_default();
         let entries = Self::merge_ghost_entries(host_entries, workspace_component);
-        Self::emit_dir_entries_after(entries, marker, buffer)
+        Self::emit_dir_entries_after(entries, dots, marker, buffer)
     }
 
-    fn list_control_dir(&self, marker: Option<&str>, buffer: &mut [u8]) -> WinFspResult<u32> {
+    fn list_control_dir(
+        &self,
+        dots: Option<&DotEntries>,
+        marker: Option<&str>,
+        buffer: &mut [u8],
+    ) -> WinFspResult<u32> {
         // One entry: the control file.
         Self::emit_dir_entries_after(
             vec![("control".to_string(), false, 0).into()],
+            dots,
             marker,
             buffer,
         )
@@ -3116,6 +3223,7 @@ impl AgentHarborFsWinFsp {
         handle: HandleId,
         dir: Option<(BranchId, &Path)>,
         index_numbers: &Mutex<Option<std::collections::HashMap<String, u64>>>,
+        dots: Option<&DotEntries>,
         marker: Option<&str>,
         buffer: &mut [u8],
     ) -> WinFspResult<u32> {
@@ -3142,7 +3250,7 @@ impl AgentHarborFsWinFsp {
                 entry.index_number = indexes.get(&entry.name).copied().unwrap_or(0);
             }
         }
-        Self::emit_dir_entries_after(entries, marker, buffer)
+        Self::emit_dir_entries_after(entries, dots, marker, buffer)
     }
 
     /// The file index WinFsp reports for the object `branch_path` names in a
@@ -3157,12 +3265,368 @@ impl AgentHarborFsWinFsp {
             .map_or(0, ObjectIdentity::file_index)
     }
 
-    /// The file index of a branch-prefix ghost directory: the host
-    /// directory's own, which the ghost passes through.
-    fn ghost_index_number(&self, branch_id: BranchId, depth: usize) -> u64 {
-        self.ghost_host_path(branch_id, depth)
-            .and_then(|host| win_host_object::query(&host).ok())
-            .map_or(0, |object| object.file_index)
+    /// What an open of a branch-prefix ghost directory reports: the host
+    /// directory it passes through — its attributes, times and file index
+    /// ([`Self::passthrough_file_info`]), as for every host object the
+    /// volume passes through (`Local-Sandboxing-on-Windows.md` § 1.2). A
+    /// plain directory with no times when the host cannot be asked.
+    ///
+    /// Until 2026-10-09 a ghost reported no times at all (1601-01-01),
+    /// which the `..` entry of a workspace's top directory — the ghost
+    /// above it — then carried.
+    fn ghost_file_info(&self, branch_id: BranchId, depth: usize) -> FileInfo {
+        match self
+            .ghost_host_path(branch_id, depth)
+            .and_then(|host| Self::host_object(&host).ok())
+        {
+            Some((meta, tag)) => Self::passthrough_file_info(&meta, tag),
+            None => FileInfo {
+                file_attributes: FILE_ATTRIBUTE_DIRECTORY,
+                ..FileInfo::default()
+            },
+        }
+    }
+
+    /// What `GetFileInfo` reports for the object `resolved` names through the
+    /// open `context` — **the record an open reports**, which the `.` entry
+    /// of a listing through the open reports too ([`Self::dot_entries`]).
+    fn object_file_info(
+        &self,
+        context: &FileContext,
+        resolved: ResolvedPath,
+    ) -> WinFspResult<FileInfo> {
+        // Every object but a passthrough one reports the identity taken when
+        // the handle was opened (`FileContext::index_number`).
+        let mut file_info = FileInfo {
+            index_number: context.index_number,
+            ..FileInfo::default()
+        };
+        match resolved {
+            ResolvedPath::Root | ResolvedPath::BranchesContainer | ResolvedPath::ControlDir => {
+                file_info.file_attributes = FILE_ATTRIBUTE_DIRECTORY;
+                Ok(file_info)
+            }
+            ResolvedPath::ControlFile => {
+                file_info.file_attributes = FILE_ATTRIBUTE_ARCHIVE;
+                Ok(file_info)
+            }
+            // The workspace is the drive's root: the branch's own root.
+            ResolvedPath::BranchRoot(branch_id)
+                if self.branch_prefix_components(branch_id).is_empty() =>
+            {
+                file_info.file_attributes = FILE_ATTRIBUTE_DIRECTORY;
+                Ok(file_info)
+            }
+            ResolvedPath::BranchRoot(branch_id) => Ok(self.ghost_file_info(branch_id, 0)),
+            ResolvedPath::BranchPrefixGhost(branch_id, depth) => {
+                Ok(self.ghost_file_info(branch_id, depth))
+            }
+            ResolvedPath::BranchPassthrough(branch_id, rel) => {
+                // A writable carve-out object is read through the adapter's
+                // handle on it, which answers while a delete is pending on
+                // it; the others by name.
+                let held = context.passthrough.as_ref().and_then(|pt| {
+                    pt.with_host_handle(|h| {
+                        win_host_object::query_handle(h).map(|object| {
+                            let tag = reparse::link_tag_of(object.attributes, object.reparse_tag);
+                            (object, tag)
+                        })
+                    })
+                });
+                let (meta, tag) = match held {
+                    Some(result) => result.map_err(|e| Self::passthrough_io_error(&e))?,
+                    None => {
+                        let host = self
+                            .passthrough_host_path(branch_id, &rel)
+                            .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
+                        Self::host_object(&host)
+                            .map_err(|e| Self::passthrough_path_error(&e, &host))?
+                    }
+                };
+                Ok(Self::passthrough_file_info(&meta, tag))
+            }
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                let pid = self.get_client_pid();
+                let attrs = match Self::branch_open(context) {
+                    Some(handle) => {
+                        self.core.getattr_by_handle(branch_id, &pid, handle, &branch_path)
+                    }
+                    None => self.core.getattr_in_branch(branch_id, &pid, &branch_path),
+                }
+                .map_err(AgentHarborFsWinFsp::map_fs_error)?;
+                let mut file_info = self.branch_file_info(branch_id, &pid, &branch_path, &attrs);
+                file_info.index_number = context.index_number;
+                Ok(file_info)
+            }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let attrs =
+                    self.core.getattr(&pid, &ws_path).map_err(AgentHarborFsWinFsp::map_fs_error)?;
+                let mut file_info = self.convert_file_info(&attrs);
+                file_info.index_number = context.index_number;
+                Ok(file_info)
+            }
+            ResolvedPath::NotFound => Self::fs_not_found(),
+        }
+    }
+
+    /// What a query of the object `resolved` names **by name** reports
+    /// (`GetDirInfoByName`) — what an open of it would — which the `..`
+    /// entry of a listing reports for the parent ([`Self::dot_entries`]).
+    fn named_object_file_info(&self, resolved: ResolvedPath) -> WinFspResult<FileInfo> {
+        match resolved {
+            ResolvedPath::Root | ResolvedPath::BranchesContainer | ResolvedPath::ControlDir => {
+                Ok(FileInfo {
+                    file_attributes: FILE_ATTRIBUTE_DIRECTORY,
+                    ..FileInfo::default()
+                })
+            }
+            ResolvedPath::BranchRoot(branch_id)
+                if self.branch_prefix_components(branch_id).is_empty() =>
+            {
+                let pid = self.get_client_pid();
+                Ok(FileInfo {
+                    file_attributes: FILE_ATTRIBUTE_DIRECTORY,
+                    index_number: self.branch_index_number(branch_id, &pid, Path::new("/")),
+                    ..FileInfo::default()
+                })
+            }
+            ResolvedPath::BranchRoot(branch_id) => Ok(self.ghost_file_info(branch_id, 0)),
+            ResolvedPath::BranchPrefixGhost(branch_id, depth) => {
+                Ok(self.ghost_file_info(branch_id, depth))
+            }
+            ResolvedPath::BranchPassthrough(branch_id, rel) => {
+                let host = self
+                    .passthrough_host_path(branch_id, &rel)
+                    .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
+                let (meta, tag) = Self::host_object(&host)
+                    .map_err(|e| Self::passthrough_path_error(&e, &host))?;
+                Ok(Self::passthrough_file_info(&meta, tag))
+            }
+            ResolvedPath::ControlFile => Ok(FileInfo {
+                file_attributes: FILE_ATTRIBUTE_ARCHIVE,
+                ..FileInfo::default()
+            }),
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                let pid = self.get_client_pid();
+                let attrs = self
+                    .core
+                    .getattr_in_branch(branch_id, &pid, &branch_path)
+                    .map_err(AgentHarborFsWinFsp::map_fs_error)?;
+                let mut file_info = self.branch_file_info(branch_id, &pid, &branch_path, &attrs);
+                file_info.index_number = self.branch_index_number(branch_id, &pid, &branch_path);
+                Ok(file_info)
+            }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let attrs =
+                    self.core.getattr(&pid, &ws_path).map_err(AgentHarborFsWinFsp::map_fs_error)?;
+                Ok(self.convert_file_info(&attrs))
+            }
+            ResolvedPath::NotFound => Self::fs_not_found(),
+        }
+    }
+
+    /// What `..` reports on the host volume the directory `resolved` names
+    /// is on ([`DotDotRecord::for_file_system`]): for a branch object, the
+    /// volume of the drive the branch stands for — the volume a program
+    /// compares it with — and for a host object passed through, its own.
+    /// [`DotDotRecord::Parent`] for the mount's own directories, and when
+    /// the volume cannot be asked ([`win_host_object::dot_dot_record`]).
+    fn dot_dot_record(&self, resolved: &ResolvedPath) -> DotDotRecord {
+        let host = match resolved {
+            ResolvedPath::BranchPassthrough(branch_id, rel) => {
+                self.passthrough_host_path(*branch_id, rel)
+            }
+            ResolvedPath::BranchPath(branch_id, _)
+            | ResolvedPath::BranchPrefixGhost(branch_id, _)
+            | ResolvedPath::BranchRoot(branch_id) => self.branch_drive_root(*branch_id),
+            _ => None,
+        };
+        host.map_or(DotDotRecord::Parent, |host| {
+            win_host_object::dot_dot_record(&host)
+        })
+    }
+
+    /// The `.` and `..` entries of a listing through `context` of the
+    /// directory `resolved` names — `None` for a volume root's, which holds
+    /// neither: the mount's root, and the branch root a redirected drive
+    /// letter's root is (`agentharborfs_proto::dot_entries`).
+    ///
+    /// `.` reports what an open of the directory reports — through this
+    /// open, so a directory another open removed or renamed reports itself
+    /// ([`Self::object_file_info`]). `..` reports what a query of its
+    /// parent by name reports ([`Self::named_object_file_info`]): the parent
+    /// of the name the directory has now (`listed_at`, a branch directory's
+    /// current path, when it still has one), else of the name it was opened
+    /// by — or, on a ReFS volume, the directory's own record without a file
+    /// id, as ReFS reports it ([`Self::dot_dot_record`]). A parent that
+    /// cannot be asked about (removed too, or not to be listed) is reported
+    /// as ReFS reports one, so that the listing — of the directory, which
+    /// is there — does not fail for it.
+    ///
+    /// NTFS reports the `..` of a directory removed while it is open as its
+    /// own `$Extend\$Deleted` directory, where it moved the object; no other
+    /// volume has one, and such a listing reports the parent the directory
+    /// was removed from instead (`Local-Sandboxing-on-Windows.md` § 5.8
+    /// "Directory listings").
+    fn dot_entries(
+        &self,
+        context: &FileContext,
+        resolved: &ResolvedPath,
+        listed_at: Option<&Path>,
+    ) -> WinFspResult<Option<DotEntries>> {
+        let is_volume_root = matches!(resolved, ResolvedPath::Root | ResolvedPath::BranchRoot(_));
+        if !dot_entries::lists_dot_entries(is_volume_root) {
+            return Ok(None);
+        }
+        let dot = self.object_file_info(context, resolved.clone())?;
+        let without_id = FileInfo {
+            index_number: 0,
+            ..dot.clone()
+        };
+        let dot_dot = match self.dot_dot_record(resolved) {
+            DotDotRecord::DirectoryWithoutId => without_id,
+            DotDotRecord::Parent => {
+                let parent = match resolved {
+                    ResolvedPath::BranchPath(branch_id, opened_at)
+                        if opened_at.parent().is_some() =>
+                    {
+                        listed_at
+                            .unwrap_or(opened_at)
+                            .parent()
+                            .map(|dir| ResolvedPath::BranchPath(*branch_id, dir.to_path_buf()))
+                    }
+                    _ => Self::context_virtual_path(context).parent().map(|dir| {
+                        resolve_winfsp_path(dir, |id| self.branch_prefix_components(id))
+                    }),
+                };
+                parent
+                    .filter(|parent| self.deny_if_blacklisted(parent).is_ok())
+                    .and_then(|parent| self.named_object_file_info(parent).ok())
+                    .unwrap_or(without_id)
+            }
+        };
+        Ok(Some(DotEntries { dot, dot_dot }))
+    }
+
+    /// The body of `ReadDirectory`: the reply to a listing through
+    /// `context` of the entries after `marker`
+    /// ([`Self::emit_dir_entries_after`]).
+    fn list_directory(
+        &self,
+        context: &FileContext,
+        marker: Option<&str>,
+        buffer: &mut [u8],
+    ) -> WinFspResult<u32> {
+        let virtual_path = Self::context_virtual_path(context);
+        let resolved = resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id));
+        // M3: Blacklisted read-time enforcement — enumeration of a
+        // blacklisted directory must fail, and no entries may leak.  We
+        // deny before we synthesize any DirInfo bytes into the buffer.
+        self.deny_if_blacklisted(&resolved)?;
+        // Where the directory a branch handle lists is named now (the core
+        // lists its own directory, wherever another open moved it); `None`
+        // once another open removed it, which lists nothing.
+        let listed_at = match (&resolved, context.handle_id) {
+            (ResolvedPath::BranchPath(branch_id, branch_path), Some(handle))
+                if !context.link_node =>
+            {
+                let pid = self.get_client_pid();
+                self.core
+                    .handle_path_in_branch(*branch_id, &pid, handle, branch_path)
+                    .map_err(AgentHarborFsWinFsp::map_fs_error)?
+            }
+            _ => None,
+        };
+        // `.` and `..` lead the listing: they are asked for only by the reply
+        // that may carry them — the first, or the one after either — and
+        // every later reply resumes by name past them alike
+        // ([`dot_entries::resume_after`]).
+        let dots = if matches!(marker, None | Some(dot_entries::DOT | dot_entries::DOT_DOT)) {
+            self.dot_entries(context, &resolved, listed_at.as_deref())?
+        } else {
+            None
+        };
+        let dots = dots.as_ref();
+        match resolved {
+            ResolvedPath::Root => self.list_virtual_root(marker, buffer),
+            ResolvedPath::BranchesContainer => self.list_branches(dots, marker, buffer),
+            ResolvedPath::ControlDir => self.list_control_dir(dots, marker, buffer),
+            ResolvedPath::BranchPrefixGhost(branch_id, depth) => {
+                self.list_branch_prefix_ghost(branch_id, depth, dots, marker, buffer)
+            }
+            ResolvedPath::BranchPassthrough(..) => {
+                let pt = context
+                    .passthrough
+                    .as_ref()
+                    .ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                Self::list_passthrough_dir(pt, dots, marker, buffer)
+            }
+            ResolvedPath::BranchRoot(branch_id) => {
+                // With a non-empty workspace prefix, the branch root is
+                // itself a depth-0 ghost dir: list the prefix chain plus
+                // the drive root's other (read-only passthrough) entries,
+                // and skip the AgentHarborFS readdir. A drive's root lists
+                // no `.` and `..` (`dots` is `None`).
+                if !self.branch_prefix_components(branch_id).is_empty() {
+                    return self.list_branch_prefix_ghost(branch_id, 0, dots, marker, buffer);
+                }
+                let handle =
+                    context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                self.list_branch_path(
+                    handle,
+                    Some((branch_id, Path::new("/"))),
+                    &context.listing_index_numbers,
+                    dots,
+                    marker,
+                    buffer,
+                )
+            }
+            // A directory link node opened as itself lists as empty but for
+            // `.` and `..`, as an NTFS or ReFS junction opened as itself
+            // does (M4).
+            ResolvedPath::BranchPath(_, _) if context.link_node => {
+                Self::emit_dir_entries_after(Vec::new(), dots, marker, buffer)
+            }
+            ResolvedPath::BranchPath(branch_id, _) => {
+                let handle =
+                    context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                // Its entries' identities are asked for where the directory
+                // is named now.
+                self.list_branch_path(
+                    handle,
+                    listed_at.as_deref().map(|dir| (branch_id, dir)),
+                    &context.listing_index_numbers,
+                    dots,
+                    marker,
+                    buffer,
+                )
+            }
+            ResolvedPath::WorkspacePath(_) => {
+                let handle =
+                    context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                self.list_branch_path(
+                    handle,
+                    None,
+                    &context.listing_index_numbers,
+                    dots,
+                    marker,
+                    buffer,
+                )
+            }
+            _ => Err(FspError::NTSTATUS(STATUS_NOT_A_DIRECTORY)),
+        }
+    }
+
+    /// The path `context` was opened by, rooted (`\branches\<id>\…`), as
+    /// `resolve_winfsp_path` takes it.
+    fn context_virtual_path(context: &FileContext) -> PathBuf {
+        PathBuf::from(if context.path.starts_with('\\') {
+            context.path.clone()
+        } else {
+            format!("\\{}", context.path)
+        })
     }
 }
 
@@ -3372,9 +3836,11 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 })
             }
             ResolvedPath::BranchPrefixGhost(branch_id, depth) => {
-                let index_number = self.ghost_index_number(branch_id, depth);
-                file_info.as_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
-                file_info.as_mut().index_number = index_number;
+                // The host directory the ghost passes through, as
+                // `GetFileInfo` reports it.
+                let info = self.ghost_file_info(branch_id, depth);
+                let index_number = info.index_number;
+                *file_info.as_mut() = info;
                 Ok(FileContext {
                     handle_id: None,
                     path: file_name.to_string_lossy(),
@@ -3392,9 +3858,9 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 // (handle-less) directory context so `read_directory`
                 // can synthesize the listing.
                 if !self.branch_prefix_components(branch_id).is_empty() {
-                    let index_number = self.ghost_index_number(branch_id, 0);
-                    file_info.as_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
-                    file_info.as_mut().index_number = index_number;
+                    let info = self.ghost_file_info(branch_id, 0);
+                    let index_number = info.index_number;
+                    *file_info.as_mut() = info;
                     return Ok(FileContext {
                         handle_id: None,
                         path: file_name.to_string_lossy(),
@@ -3981,12 +4447,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
             &context.path,
             context.passthrough.is_some(),
         );
-        let virtual_path = PathBuf::from(if context.path.starts_with('\\') {
-            context.path.clone()
-        } else {
-            format!("\\{}", context.path)
-        });
-
+        let virtual_path = Self::context_virtual_path(context);
         let resolved = resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id));
         // M3: Blacklisted read-time enforcement.  Metadata queries on a
         // blacklisted handle must fail — otherwise the caller can infer
@@ -3997,76 +4458,8 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         // reconfigured after the open (see the SECURITY note in
         // `classify_path`).
         self.deny_if_blacklisted(&resolved)?;
-        // Every object but a passthrough one reports the identity taken when
-        // the handle was opened (`FileContext::index_number`).
-        file_info.index_number = context.index_number;
-        match resolved {
-            ResolvedPath::Root | ResolvedPath::BranchesContainer | ResolvedPath::ControlDir => {
-                file_info.file_attributes = FILE_ATTRIBUTE_DIRECTORY;
-                file_info.file_size = 0;
-                file_info.allocation_size = 0;
-                Ok(())
-            }
-            ResolvedPath::ControlFile => {
-                file_info.file_attributes = FILE_ATTRIBUTE_ARCHIVE;
-                file_info.file_size = 0;
-                file_info.allocation_size = 0;
-                Ok(())
-            }
-            ResolvedPath::BranchRoot(_) | ResolvedPath::BranchPrefixGhost(_, _) => {
-                file_info.file_attributes = FILE_ATTRIBUTE_DIRECTORY;
-                file_info.file_size = 0;
-                file_info.allocation_size = 0;
-                Ok(())
-            }
-            ResolvedPath::BranchPassthrough(branch_id, rel) => {
-                // A writable carve-out object is read through the adapter's
-                // handle on it, which answers while a delete is pending on
-                // it; the others by name.
-                let held = context.passthrough.as_ref().and_then(|pt| {
-                    pt.with_host_handle(|h| {
-                        win_host_object::query_handle(h).map(|object| {
-                            let tag = reparse::link_tag_of(object.attributes, object.reparse_tag);
-                            (object, tag)
-                        })
-                    })
-                });
-                let (meta, tag) = match held {
-                    Some(result) => result.map_err(|e| Self::passthrough_io_error(&e))?,
-                    None => {
-                        let host = self
-                            .passthrough_host_path(branch_id, &rel)
-                            .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
-                        Self::host_object(&host)
-                            .map_err(|e| Self::passthrough_path_error(&e, &host))?
-                    }
-                };
-                *file_info = Self::passthrough_file_info(&meta, tag);
-                Ok(())
-            }
-            ResolvedPath::BranchPath(branch_id, branch_path) => {
-                let pid = self.get_client_pid();
-                let attrs = match Self::branch_open(context) {
-                    Some(handle) => {
-                        self.core.getattr_by_handle(branch_id, &pid, handle, &branch_path)
-                    }
-                    None => self.core.getattr_in_branch(branch_id, &pid, &branch_path),
-                }
-                .map_err(AgentHarborFsWinFsp::map_fs_error)?;
-                *file_info = self.branch_file_info(branch_id, &pid, &branch_path, &attrs);
-                file_info.index_number = context.index_number;
-                Ok(())
-            }
-            ResolvedPath::WorkspacePath(ws_path) => {
-                let pid = self.get_client_pid();
-                let attrs =
-                    self.core.getattr(&pid, &ws_path).map_err(AgentHarborFsWinFsp::map_fs_error)?;
-                *file_info = self.convert_file_info(&attrs);
-                file_info.index_number = context.index_number;
-                Ok(())
-            }
-            ResolvedPath::NotFound => Self::fs_not_found(),
-        }
+        *file_info = self.object_file_info(context, resolved)?;
+        Ok(())
     }
 
     fn read(
@@ -4241,81 +4634,8 @@ impl FileSystemContext for AgentHarborFsWinFsp {
             &context.path,
             context.passthrough.is_some(),
         );
-        let virtual_path = PathBuf::from(if context.path.starts_with('\\') {
-            context.path.clone()
-        } else {
-            format!("\\{}", context.path)
-        });
-
-        let resolved = resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id));
-        // M3: Blacklisted read-time enforcement — enumeration of a
-        // blacklisted directory must fail, and no entries may leak.  We
-        // deny before we synthesize any DirInfo bytes into the buffer.
-        self.deny_if_blacklisted(&resolved)?;
         let marker = Self::marker_name(&marker);
-        let marker = marker.as_deref();
-        match resolved {
-            ResolvedPath::Root => self.list_virtual_root(marker, buffer),
-            ResolvedPath::BranchesContainer => self.list_branches(marker, buffer),
-            ResolvedPath::ControlDir => self.list_control_dir(marker, buffer),
-            ResolvedPath::BranchPrefixGhost(branch_id, depth) => {
-                self.list_branch_prefix_ghost(branch_id, depth, marker, buffer)
-            }
-            ResolvedPath::BranchPassthrough(..) => {
-                let pt = context
-                    .passthrough
-                    .as_ref()
-                    .ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
-                Self::list_passthrough_dir(&pt.host_path, marker, buffer)
-            }
-            ResolvedPath::BranchRoot(branch_id) => {
-                // With a non-empty workspace prefix, the branch root is
-                // itself a depth-0 ghost dir: list the prefix chain plus
-                // the drive root's other (read-only passthrough) entries,
-                // and skip the AgentHarborFS readdir.
-                if !self.branch_prefix_components(branch_id).is_empty() {
-                    return self.list_branch_prefix_ghost(branch_id, 0, marker, buffer);
-                }
-                let handle =
-                    context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
-                self.list_branch_path(
-                    handle,
-                    Some((branch_id, Path::new("/"))),
-                    &context.listing_index_numbers,
-                    marker,
-                    buffer,
-                )
-            }
-            // A directory link node opened as itself lists as empty (M4).
-            ResolvedPath::BranchPath(_, _) if context.link_node => {
-                Self::emit_dir_entries_after(Vec::new(), marker, buffer)
-            }
-            ResolvedPath::BranchPath(branch_id, branch_path) => {
-                let handle =
-                    context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
-                // The directory the handle lists is its own, wherever it is
-                // named now (the core lists it so); its entries' identities
-                // are asked for there. One another open removed lists nothing.
-                let pid = self.get_client_pid();
-                let listed_at = self
-                    .core
-                    .handle_path_in_branch(branch_id, &pid, handle, &branch_path)
-                    .map_err(AgentHarborFsWinFsp::map_fs_error)?;
-                self.list_branch_path(
-                    handle,
-                    listed_at.as_deref().map(|dir| (branch_id, dir)),
-                    &context.listing_index_numbers,
-                    marker,
-                    buffer,
-                )
-            }
-            ResolvedPath::WorkspacePath(_) => {
-                let handle =
-                    context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
-                self.list_branch_path(handle, None, &context.listing_index_numbers, marker, buffer)
-            }
-            _ => Err(FspError::NTSTATUS(STATUS_NOT_A_DIRECTORY)),
-        }
+        self.list_directory(context, marker.as_deref(), buffer)
     }
 
     fn set_delete(
@@ -4433,11 +4753,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
     ) -> WinFspResult<()> {
         let _t = op_counters::timed(op_counters::Op::SetBasicInfo);
         op_counters::record(op_counters::Op::SetBasicInfo);
-        let virtual_path = PathBuf::from(if context.path.starts_with('\\') {
-            context.path.clone()
-        } else {
-            format!("\\{}", context.path)
-        });
+        let virtual_path = Self::context_virtual_path(context);
         // M4: `set_basic_info` changes timestamps / attributes — a
         // WRITE.  Consulted before we synthesize the FILETIME
         // conversions so a ROPassthrough utime never gets close to
@@ -4694,63 +5010,8 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         // presence/type of a blacklisted entry from the returned
         // attributes.
         self.deny_if_blacklisted(&resolved)?;
-        match resolved {
-            ResolvedPath::Root | ResolvedPath::BranchesContainer | ResolvedPath::ControlDir => {
-                out_dir_info.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
-                Ok(())
-            }
-            ResolvedPath::BranchRoot(branch_id) => {
-                let index_number = if self.branch_prefix_components(branch_id).is_empty() {
-                    let pid = self.get_client_pid();
-                    self.branch_index_number(branch_id, &pid, Path::new("/"))
-                } else {
-                    self.ghost_index_number(branch_id, 0)
-                };
-                let f = out_dir_info.file_info_mut();
-                f.file_attributes = FILE_ATTRIBUTE_DIRECTORY;
-                f.index_number = index_number;
-                Ok(())
-            }
-            ResolvedPath::BranchPrefixGhost(branch_id, depth) => {
-                let f = out_dir_info.file_info_mut();
-                f.file_attributes = FILE_ATTRIBUTE_DIRECTORY;
-                f.index_number = self.ghost_index_number(branch_id, depth);
-                Ok(())
-            }
-            ResolvedPath::BranchPassthrough(branch_id, rel) => {
-                let host = self
-                    .passthrough_host_path(branch_id, &rel)
-                    .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
-                let (meta, tag) = Self::host_object(&host)
-                    .map_err(|e| Self::passthrough_path_error(&e, &host))?;
-                *out_dir_info.file_info_mut() = Self::passthrough_file_info(&meta, tag);
-                Ok(())
-            }
-            ResolvedPath::ControlFile => {
-                out_dir_info.file_info_mut().file_attributes = FILE_ATTRIBUTE_ARCHIVE;
-                Ok(())
-            }
-            ResolvedPath::BranchPath(branch_id, branch_path) => {
-                let pid = self.get_client_pid();
-                let attrs = self
-                    .core
-                    .getattr_in_branch(branch_id, &pid, &branch_path)
-                    .map_err(AgentHarborFsWinFsp::map_fs_error)?;
-                *out_dir_info.file_info_mut() =
-                    self.branch_file_info(branch_id, &pid, &branch_path, &attrs);
-                out_dir_info.file_info_mut().index_number =
-                    self.branch_index_number(branch_id, &pid, &branch_path);
-                Ok(())
-            }
-            ResolvedPath::WorkspacePath(ws_path) => {
-                let pid = self.get_client_pid();
-                let attrs =
-                    self.core.getattr(&pid, &ws_path).map_err(AgentHarborFsWinFsp::map_fs_error)?;
-                *out_dir_info.file_info_mut() = self.convert_file_info(&attrs);
-                Ok(())
-            }
-            ResolvedPath::NotFound => Self::fs_not_found(),
-        }
+        *out_dir_info.file_info_mut() = self.named_object_file_info(resolved)?;
+        Ok(())
     }
 
     fn get_volume_info(&self, out_volume_info: &mut VolumeInfo) -> WinFspResult<()> {
@@ -5068,7 +5329,9 @@ impl FileSystemContext for AgentHarborFsWinFsp {
 /// (`issues/2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size.md`).
 #[cfg(target_os = "windows")]
 fn store_volume_space(config: &agentharborfs_core::FsConfig, bytes_held: u64) -> (u64, u64) {
-    if let agentharborfs_core::BackstoreMode::HostFs { root, .. } = &config.backstore {
+    if let agentharborfs_core::BackstoreMode::HostFs { root, .. }
+    | agentharborfs_core::BackstoreMode::Persistent { root } = &config.backstore
+    {
         if let Some(space) = host_disk_space(root) {
             return space;
         }
@@ -5219,6 +5482,13 @@ fn build_config_from_cli(
     match backstore_mode {
         "in-memory" => {
             config.backstore = agentharborfs_core::BackstoreMode::InMemory;
+        }
+        "persistent" => {
+            let root = args
+                .backstore_root
+                .clone()
+                .unwrap_or_else(|| agentharborfs_core::config::default_backstore_root(&workspace));
+            config.backstore = agentharborfs_core::BackstoreMode::Persistent { root };
         }
         "hostfs" => {
             let root = match args.backstore_root.clone() {
@@ -6483,6 +6753,7 @@ mod ghost_listing_tests {
             let mut buf = vec![0u8; FSD_READDIR_BUFFER];
             let len = AgentHarborFsWinFsp::emit_dir_entries_after(
                 entries.clone(),
+                None,
                 marker.as_deref(),
                 &mut buf,
             )
@@ -6522,16 +6793,20 @@ mod ghost_listing_tests {
         let entries: Vec<ListEntry> = vec![("only-entry.h".to_string(), false, 1u64).into()];
         let record = (DIR_INFO_HEADER + 2 * "only-entry.h".len() + 7) & !7;
         let mut buf = vec![0u8; record];
-        let len = AgentHarborFsWinFsp::emit_dir_entries_after(entries.clone(), None, &mut buf)
+        let len = AgentHarborFsWinFsp::emit_dir_entries_after(entries.clone(), None, None, &mut buf)
             .expect("emit") as usize;
         let (names, eof) = decode_reply(&buf, len);
         assert_eq!(names, vec!["only-entry.h".to_string()]);
         assert!(!eof, "the marker cannot fit in an exactly-full buffer");
 
         let mut buf = vec![0u8; FSD_READDIR_BUFFER];
-        let len =
-            AgentHarborFsWinFsp::emit_dir_entries_after(entries, Some("only-entry.h"), &mut buf)
-                .expect("emit") as usize;
+        let len = AgentHarborFsWinFsp::emit_dir_entries_after(
+            entries,
+            None,
+            Some("only-entry.h"),
+            &mut buf,
+        )
+        .expect("emit") as usize;
         assert_eq!(decode_reply(&buf, len), (Vec::new(), true));
     }
 
@@ -6764,7 +7039,7 @@ mod listing_paging_tests {
         let expected: Vec<String> =
             host.core.branch_list().iter().map(|b| format!("{:016x}", b.id.0)).collect();
         assert!(expected.len() > MANY);
-        let (received, replies) = page_through(|m, buf| host.list_branches(m, buf));
+        let (received, replies) = page_through(|m, buf| host.list_branches(None, m, buf));
         assert_complete("\\branches", &received, replies, expected);
     }
 
@@ -6796,15 +7071,17 @@ mod listing_paging_tests {
         create_files(&host, "/include", &names);
         let handle = host.core.opendir(&pid, Path::new("/include")).expect("opendir");
 
-        let (received, replies) =
-            page_through(|m, buf| host.list_branch_path(handle, None, &Mutex::default(), m, buf));
+        let (received, replies) = page_through(|m, buf| {
+            host.list_branch_path(handle, None, &Mutex::default(), None, m, buf)
+        });
         assert_complete("branch directory", &received, replies, names.clone());
 
         // A restart on the same handle — `FindFirstFile` after a previous
         // enumeration, `SL_RESTART_SCAN` — is a call with no marker, and
         // must list the directory again rather than find a spent cursor.
-        let (again, replies) =
-            page_through(|m, buf| host.list_branch_path(handle, None, &Mutex::default(), m, buf));
+        let (again, replies) = page_through(|m, buf| {
+            host.list_branch_path(handle, None, &Mutex::default(), None, m, buf)
+        });
         assert_complete("branch directory, restarted", &again, replies, names);
         host.core.close(&pid, handle).expect("closedir");
     }
@@ -6815,9 +7092,9 @@ mod listing_paging_tests {
     fn the_control_directory_lists_its_one_entry_then_ends() {
         let host = host_with(FsLimits::default());
         let mut buf = vec![0u8; FSD_READDIR_BUFFER];
-        let len = host.list_control_dir(None, &mut buf).expect("list") as usize;
+        let len = host.list_control_dir(None, None, &mut buf).expect("list") as usize;
         assert_eq!(decode_reply(&buf, len), (vec!["control".to_string()], true));
-        let len = host.list_control_dir(Some("control"), &mut buf).expect("list") as usize;
+        let len = host.list_control_dir(None, Some("control"), &mut buf).expect("list") as usize;
         assert_eq!(decode_reply(&buf, len), (Vec::new(), true));
     }
 }
@@ -7983,8 +8260,13 @@ mod reparse_point_tests {
         assert_eq!(&out[..n as usize], &data[..]);
         // Its handle lists as an empty directory, never as its target.
         let mut page = vec![0u8; 4096];
-        let n = AgentHarborFsWinFsp::list_passthrough_dir(&link, None, &mut page)
-            .expect("list the link itself") as usize;
+        let n = AgentHarborFsWinFsp::list_passthrough_dir(
+            &PassthroughContext::named(link.clone()),
+            None,
+            None,
+            &mut page,
+        )
+        .expect("list the link itself") as usize;
         assert_eq!(
             ghost_listing_tests::decode_reply(&page, n),
             (Vec::new(), true),
@@ -8210,7 +8492,7 @@ mod reparse_point_tests {
             ("plain.txt".to_string(), false, 5).into(),
         ];
         let mut buf = vec![0u8; 4096];
-        let len = AgentHarborFsWinFsp::emit_dir_entries_after(entries, None, &mut buf)
+        let len = AgentHarborFsWinFsp::emit_dir_entries_after(entries, None, None, &mut buf)
             .expect("emit") as usize;
         // `FSP_FSCTL_DIR_INFO`: `UINT16 Size`, padding, then
         // `FSP_FSCTL_FILE_INFO` at 8 — FileAttributes, ReparseTag,
@@ -8433,10 +8715,12 @@ mod file_identity_tests {
                     Some((self.branch, path)),
                     &context.listing_index_numbers,
                     None,
+                    None,
                     &mut buf,
                 ),
                 None => AgentHarborFsWinFsp::list_passthrough_dir(
-                    &context.passthrough.as_ref().expect("passthrough").host_path,
+                    context.passthrough.as_ref().expect("passthrough"),
+                    None,
                     None,
                     &mut buf,
                 ),
@@ -8586,6 +8870,235 @@ mod file_identity_tests {
                 ("new.txt".to_string(), node),
                 ("w.txt".to_string(), lower_index)
             ]
+        );
+    }
+
+    /// What a `FSP_FSCTL_DIR_INFO` reports of its object: attributes,
+    /// (creation, write, change) times and file index, by name, in reply
+    /// order (`FSP_FSCTL_FILE_INFO` at offset 8 of the entry).
+    fn decode_records(buf: &[u8], len: usize) -> Vec<(String, u32, [u64; 3], u64)> {
+        let at = |off: usize| u64::from_le_bytes(buf[off..off + 8].try_into().expect("8 bytes"));
+        let mut entries = Vec::new();
+        let mut off = 0;
+        while off + 2 <= len {
+            let size = usize::from(u16::from_le_bytes([buf[off], buf[off + 1]]));
+            if size < DIR_INFO_HEADER {
+                break;
+            }
+            let wide: Vec<u16> = buf[off + DIR_INFO_HEADER..off + size]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            entries.push((
+                String::from_utf16(&wide).expect("UTF-16"),
+                u32::from_le_bytes(buf[off + 8..off + 12].try_into().expect("4 bytes")),
+                [at(off + 32), at(off + 48), at(off + 56)],
+                at(off + 64),
+            ));
+            off += (size + 7) & !7;
+        }
+        entries
+    }
+
+    /// The whole reply of a listing through `context` from the start
+    /// (`ReadDirectory` without a marker), decoded.
+    fn listed_records(f: &Fixture, context: &FileContext) -> Vec<(String, u32, [u64; 3], u64)> {
+        let mut buf = vec![0u8; 64 * 1024];
+        let len = f.host.list_directory(context, None, &mut buf).expect("ReadDirectory");
+        decode_records(&buf, len as usize)
+    }
+
+    /// The record `GetFileInfo` reports, in [`decode_records`]'s shape.
+    fn record(info: &FileInfo) -> (u32, [u64; 3], u64) {
+        (
+            info.file_attributes,
+            [info.creation_time, info.last_write_time, info.change_time],
+            info.index_number,
+        )
+    }
+
+    /// **Every directory the volume lists but a root lists `.` and `..`
+    /// first, as NTFS and ReFS do** — a carve-out, a read-only directory
+    /// outside the workspace, the workspace and an empty directory in it —
+    /// `.` with what an open of the directory reports, `..` with what an
+    /// open of its parent reports on NTFS, or with the directory's own
+    /// record and file id 0 on ReFS (`agentharborfs_proto::dot_entries`,
+    /// the volume of the fixture's temporary directory decides which).
+    /// Until 2026-10-09 no listing held them, so a wildcard find of an
+    /// empty directory failed `ERROR_FILE_NOT_FOUND` (agent-harbor-pm
+    /// `issues/2026-10-08-an-empty-directory-outside-the-workspace-lists-as-not-found.md`).
+    #[test]
+    fn a_listing_leads_with_the_dot_entries_as_the_host_lists_them() {
+        let f = fixture();
+        std::fs::create_dir(f.carveout.join("empty")).expect("empty carve-out dir");
+        std::fs::create_dir(f.outside.join("empty")).expect("empty outside dir");
+        std::fs::create_dir(f.workspace.join("empty")).expect("empty workspace dir");
+        let root = f.workspace.parent().expect("the fixture's root").to_path_buf();
+        let refs = win_host_object::dot_dot_record(&root) == DotDotRecord::DirectoryWithoutId;
+        for dir in [
+            f.carveout.clone(),
+            f.outside.clone(),
+            f.workspace.clone(),
+            f.carveout.join("empty"),
+            f.outside.join("empty"),
+            f.workspace.join("empty"),
+        ] {
+            let (context, _) = f.open(&dir);
+            let own = record(&f.get_file_info(&context));
+            let parent_dir = dir.parent().expect("a parent");
+            let (parent_context, _) = f.open(parent_dir);
+            let parent = record(&f.get_file_info(&parent_context));
+            let listed = listed_records(&f, &context);
+            let names: Vec<&str> = listed.iter().map(|e| e.0.as_str()).collect();
+            assert_eq!(
+                names.get(..2),
+                Some(&[".", ".."][..]),
+                "{}: {names:?}",
+                dir.display()
+            );
+            assert_eq!(
+                names.iter().filter(|n| matches!(**n, "." | "..")).count(),
+                2,
+                "{}: {names:?}",
+                dir.display()
+            );
+            if dir.ends_with("empty") {
+                assert_eq!(names, [".", ".."], "{}", dir.display());
+            }
+            let dot = (listed[0].1, listed[0].2, listed[0].3);
+            let dot_dot = (listed[1].1, listed[1].2, listed[1].3);
+            assert_eq!(dot, own, "{}: `.` reports the directory", dir.display());
+            assert_ne!(own.2, 0, "{}: the directory has an identity", dir.display());
+            let want_dot_dot = if refs { (own.0, own.1, 0) } else { parent };
+            assert_eq!(
+                dot_dot,
+                want_dot_dot,
+                "{}: `..` reports {}",
+                dir.display(),
+                if refs {
+                    "the directory without its id (ReFS)"
+                } else {
+                    "the parent (NTFS)"
+                }
+            );
+            assert_ne!(dot_dot.1, [0; 3], "{}: `..` has times", dir.display());
+        }
+    }
+
+    /// The branch-prefix ghost directory above the workspace reports the
+    /// host directory it passes through — its times and identity, which a
+    /// workspace's top directory's `..` reports — where it reported none
+    /// until 2026-10-09.
+    #[test]
+    fn a_ghost_directory_reports_the_host_directory_it_passes_through() {
+        let f = fixture();
+        let root = f.workspace.parent().expect("the fixture's root").to_path_buf();
+        let want = host(&root);
+        let (context, opened) = f.open(&root);
+        for (what, info) in [("Open", opened), ("GetFileInfo", f.get_file_info(&context))] {
+            assert_eq!(
+                record(&info),
+                (
+                    host_object_attributes(want.attributes, true, 0),
+                    [want.creation_time, want.last_write_time, want.change_time],
+                    want.file_index
+                ),
+                "{what}"
+            );
+        }
+    }
+
+    /// A volume root lists neither `.` nor `..`: the mount's root and a
+    /// branch root, which a redirected drive letter's root is.
+    #[test]
+    fn a_root_lists_no_dot_entries() {
+        let f = fixture();
+        let (context, _) = f.open(&f.workspace);
+        for resolved in [ResolvedPath::Root, ResolvedPath::BranchRoot(f.branch)] {
+            assert!(
+                f.host.dot_entries(&context, &resolved, None).expect("dot entries").is_none(),
+                "{resolved:?}"
+            );
+        }
+    }
+
+    /// A carve-out directory another open removed is listed through the open
+    /// made before — `.` and `..` and nothing else — as the host lists it
+    /// through such an open, not refused by the name it no longer has.
+    #[test]
+    fn a_removed_carveout_directory_lists_through_its_open() {
+        let f = fixture();
+        let gone = f.carveout.join("gone");
+        std::fs::create_dir(&gone).expect("seed");
+        let (context, _) = f.open(&gone);
+        std::fs::remove_dir(&gone).expect("remove it on the host");
+        assert!(gone.symlink_metadata().is_err(), "the name is gone");
+        let listed = listed_records(&f, &context);
+        let names: Vec<&str> = listed.iter().map(|e| e.0.as_str()).collect();
+        assert_eq!(names, [".", ".."]);
+    }
+
+    /// Paging past the dot entries: a reply that ends after `.` resumes at
+    /// `..`, one that ends after `..` at the first other entry — `!b.txt`,
+    /// which sorts before `.` and would be skipped by a resume "after `..`"
+    /// by name — and the end marker comes after the last entry.
+    #[test]
+    fn a_listing_resumes_past_the_dot_entries() {
+        let dots = DotEntries {
+            dot: FileInfo {
+                file_attributes: FILE_ATTRIBUTE_DIRECTORY,
+                index_number: 7,
+                ..FileInfo::default()
+            },
+            dot_dot: FileInfo {
+                file_attributes: FILE_ATTRIBUTE_DIRECTORY,
+                index_number: 3,
+                ..FileInfo::default()
+            },
+        };
+        let entries = || -> Vec<ListEntry> {
+            vec![
+                ("a.txt".to_string(), false, 1).into(),
+                ("!b.txt".to_string(), false, 1).into(),
+            ]
+        };
+        // Room for one entry per reply.
+        let one = DIR_INFO_HEADER + 16;
+        let mut received = Vec::new();
+        let mut marker: Option<String> = None;
+        for _ in 0..8 {
+            let mut buf = vec![0u8; one];
+            let len = AgentHarborFsWinFsp::emit_dir_entries_after(
+                entries(),
+                Some(&dots),
+                marker.as_deref(),
+                &mut buf,
+            )
+            .expect("emit") as usize;
+            let (names, eof) = super::ghost_listing_tests::decode_reply(&buf, len);
+            if let Some(last) = names.last() {
+                marker = Some(last.clone());
+            }
+            received.extend(names);
+            if eof {
+                break;
+            }
+        }
+        assert_eq!(received, [".", "..", "!b.txt", "a.txt"]);
+        // The whole listing in one reply carries each record.
+        let mut buf = vec![0u8; 4096];
+        let len =
+            AgentHarborFsWinFsp::emit_dir_entries_after(entries(), Some(&dots), None, &mut buf)
+                .expect("emit") as usize;
+        let indexed = decode_indexed(&buf, len);
+        assert_eq!(indexed[0], (".".to_string(), 7));
+        assert_eq!(indexed[1], ("..".to_string(), 3));
+        // Without dot entries (a root) a marker spelled `.` is a name.
+        let len = AgentHarborFsWinFsp::emit_dir_entries_after(entries(), None, Some("."), &mut buf)
+            .expect("emit") as usize;
+        assert_eq!(
+            super::ghost_listing_tests::decode_reply(&buf, len),
+            (vec!["a.txt".to_string()], true)
         );
     }
 }

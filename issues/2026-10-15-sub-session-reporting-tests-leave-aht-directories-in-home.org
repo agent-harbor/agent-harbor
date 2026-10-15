@@ -1,0 +1,22 @@
+#+TITLE: The sub-session reporting integration tests leave =~/.aht-*= directories behind
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-15
+  :observed_in: agent-harbor 8e7f96752 (fix(sessions): pin detached settlement to the launch store), host review
+  :area: crates/ah-cli/tests/sub_session_reporting.rs fixtures
+  :END:
+
+* Observed
+
+  One host run of =ah-cli --test sub_session_reporting --test session_report --test
+  supervisor_notify_endpoint= left three =~/.aht-*= directories, each holding a finished
+  =h/session-reports/<id>.json=. A detached child appears to keep settling after the test's
+  temporary directory was dropped: some test does not wait for the child's last settlement before
+  cleaning up.
+
+* Expected
+
+  Each test waits for every detached child it started to settle (or kills it) before its fixture
+  root is removed, and leaves nothing under =$HOME=.

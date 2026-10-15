@@ -680,6 +680,17 @@ impl ProcessManager {
                         ));
                     }
 
+                    // DNS helpers inherit the setup pipe too. Protect it before
+                    // any such fork, so a workload cannot forge lifecycle frames
+                    // by opening a helper's /proc/<pid>/fd entry.
+                    if self.launch_options.observation_marker.is_some()
+                        && unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0
+                    {
+                        abort_sandbox_setup(format_args!(
+                            "cannot protect workload observation pipe"
+                        ));
+                    }
+
                     // Set up network isolation if network namespace is enabled
                     // We're now inside the new network namespace, so bring up loopback
                     let has_net_ns =
@@ -732,6 +743,16 @@ impl ProcessManager {
                                     "Failed to install per-host egress allowlist \
                                      firewall: {} — aborting session rather than \
                                      running with unrestricted network",
+                                    e
+                                ));
+                            }
+                            // slirp4netns kept the host loopback only for
+                            // these ports; narrow it to them (fail closed).
+                            if let Err(e) = self.setup_host_loopback_firewall() {
+                                abort_sandbox_setup(format_args!(
+                                    "Failed to narrow the host loopback to its allowed \
+                                     ports: {} — aborting session rather than exposing \
+                                     every local service of the host",
                                     e
                                 ));
                             }
@@ -897,6 +918,11 @@ impl ProcessManager {
         // In the PID namespace case, this is the grandchild (PID 1)
         // Without PID namespace, this is the first child
         // Note: this only returns on error (exec replaces the process on success)
+        if self.launch_options.observation_marker.is_some()
+            && self.namespace_config.as_ref().is_some_and(|config| config.pid_ns)
+        {
+            self.supervise_workload(&args, &child_env);
+        }
         let e = exec_with_env(&args, &child_env);
         error!("Failed to exec {}: {}", program, e);
         // POSIX shell convention, so a caller propagating this

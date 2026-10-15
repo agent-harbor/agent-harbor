@@ -1,0 +1,23 @@
+#+TITLE: =test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_precedence= fails on agents: "credential propagation must not choose a model"
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-15
+  :observed_in: agent-harbor origin/agents ac0872c9d (and every branch on it); reported failing at earlier bases too
+  :area: crates/ah-cli/src/agent/start.rs tests (~line 20436)
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-cli --lib test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_precedence=
+  fails on a clean worktree of origin/agents with the panic "credential propagation must not
+  choose a model" (start.rs:20436). PR CI runs =--lib=, so this test is red there too (or the
+  failure depends on the host, e.g. a model in the developer's Codex configuration leaking into the
+  test — not yet determined).
+
+* Expected
+
+  Determine whether credential propagation really chooses a model (a product defect against the
+  model-precedence rules of specs/Configuration.md) or the test reads ambient configuration
+  (isolate it), and fix accordingly.

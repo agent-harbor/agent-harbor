@@ -783,6 +783,7 @@ fn test_config_accessor() {
         blacklist_paths: vec!["/blacklist".to_string()],
         session_state_dir: Some("/session".to_string()),
         static_mode: true,
+        ipc_endpoint_dirs: Vec::new(),
     };
 
     let manager = FilesystemManager::with_config(custom_config);
@@ -940,6 +941,7 @@ async fn test_overlay_planning_integration() {
         blacklist_paths: vec!["/sensitive".to_string()],
         session_state_dir: Some(session_dir.to_string_lossy().to_string()),
         static_mode: false,
+        ipc_endpoint_dirs: Vec::new(),
     };
 
     let manager = FilesystemManager::with_config(config);

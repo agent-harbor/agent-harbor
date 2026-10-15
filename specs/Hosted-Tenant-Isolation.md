@@ -444,6 +444,35 @@ These are known and scheduled
   `current_org_id()`, or `ah_tenant_isolation` is scoped `TO` the roles that
   sign.
 
+- **A hosted session has no filesystem snapshots, moments, checkpoints or
+  seek views.** These routes once read the hosted server's own filesystem at
+  the session's tenant-chosen workspace path, and the blob route served the
+  content back. Seek wrote next to that path. This was critical and measured.
+  Since Batch P1 a hosted deployment refuses them with `501`
+  ([Hosted session placement](#hosted-session-placement)); taking them on the
+  session's executor is open. Filed as
+  `issues/2026-10-10-hosted-session-snapshots-cannot-run-on-the-sessions-executor.org`.
+- **A hosted task has no task state (`.ah/`): no SDK loop state, task graph,
+  memory, milestone append, context files or persisted thinking reports.**
+  These routes once read and wrote `.ah/` under the hosted task's
+  tenant-chosen workspace path on the hosted server, a shadow copy no agent
+  writes, and two organizations naming the same path shared it (critical,
+  measured). Since Batch P1 a hosted deployment refuses them with `501` and
+  the task routes' loop-state projections are absent
+  ([The server's own filesystem](#the-servers-own-filesystem)). Serving them
+  from the session's workspace on its executor is the next batch. Filed as
+  `issues/2026-10-12-hosted-task-state-is-not-served-from-the-sessions-executor.org`.
+- **ACP session methods other than `session/new` and `session/list` are not
+  bound to the caller's organization.** `session/load`, `prompt`, `cancel`,
+  `pause`, `resume` and the terminal methods look a session up by id alone.
+  Critical wherever the ACP gateway is enabled in a multi-tenant deployment.
+  Filed as
+  `issues/2026-10-12-acp-session-methods-are-not-bound-to-the-callers-organization.org`.
+- **An AHR import manifest makes any stored blob readable by its hash.** The
+  blob store is shared, and an uploaded manifest's hashes count as the
+  tenant's. Filed as
+  `issues/2026-10-12-an-ahr-import-manifest-makes-any-stored-blob-readable.org`.
+
 ## Known gaps
 
 | Relations                          | Why they are open                          | Closes in                                                    |
@@ -556,6 +585,229 @@ accessor can find them.
     request signed for the organization alone reaches none of them. The
     personal and organization vaults are the case in point
     ([Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md#hosted-vault-storage)).
+
+11. **A hosted server never runs a tenant's session.** Every path that
+    creates a session places it on one of the creating organization's own
+    executors, and the server's own executor claims nothing. See
+    [Hosted session placement](#hosted-session-placement).
+
+## Hosted session placement
+
+A hosted deployment runs every tenant session on one of the organization's
+own executors, never on the server. This follows from two specs:
+
+- Hosted executor isolation is mandatory: "a fresh VM/microVM (or equivalently
+  strong sandbox) per session", with per-session credentials delivered after
+  placement
+  ([Platform-Commercial.md](../platform/specs/Platform-Commercial.md),
+  _Hosted executor isolation is mandatory (no opt-out)_).
+- The server "does NOT mutate user filesystems"; the executor spawns agent
+  processes and materializes workspaces
+  ([API.md §Single-topology architecture](REST-Service/API.md#single-topology-architecture-persistent-executor--server)).
+
+The implementation is `crates/ah-rest-server/src/hosted_placement.rs`. It is
+the only code that decides where a hosted session runs, and the only code that
+runs a placed session's lifecycle.
+
+### Deployment modes
+
+| Mode          | Deployment                                                                                                    | Session creation                                    |
+| ------------- | ------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| `Local`       | Single-user; multi-tenant without the platform; the hosted shape's local identity fixtures                    | The server's executor runs the session              |
+| `OrgExecutor` | Multi-tenant platform deployment with `platform.byo_executor_enabled`                                         | Placed on an executor of the organization           |
+| `Unavailable` | Real hosted deployment (multi-tenant, platform, no identity fixtures) without `platform.byo_executor_enabled` | Refused with `503`; nothing can run a session there |
+
+In both hosted modes the server's `TaskExecutor` claims nothing and refuses to
+start or resume a session (`TaskExecutor::with_local_execution_allowed(false)`).
+This is defence in depth. A path that ever wrote an unplaced `queued` row would
+leave a session nobody runs, never one the hosted server runs. Before this,
+the R1 fix for O18 skipped only sessions with a placement mark or a
+`hosted_executor_assignments` row, so every unplaced path ran on the server.
+
+### Paths
+
+| Path                                                   | Candidates                                                                       | Preferred executor                                 | Nothing qualifies                            |
+| ------------------------------------------------------ | -------------------------------------------------------------------------------- | -------------------------------------------------- | -------------------------------------------- |
+| `POST /api/v1/tasks`, engine `native`                  | The org's live executors serving the active team, matching the task's `requires` | `agentHarbor.executorId` pins (the only candidate) | `503` (nothing connected), `409` (unmet)     |
+| `POST /api/v1/tasks`, engine `manager-harness`         | As `native`                                                                      | As `native`                                        | As `native`                                  |
+| `POST /api/v1/tasks`, engine `agent-harbor`            | Refused with `400`                                                               | —                                                  | —                                            |
+| `POST /api/v1/sessions`                                | The org's live executors serving the active team                                 | The executor the named task already runs on        | `503`                                        |
+| `POST /api/v1/tasks/{id}/sub-sessions`                 | The task team's executors, matching `requires` of the task AND the work          | The executor the task already runs on              | `409 no_matching_executor`                   |
+| Task-graph nodes (`GET`/`PUT .../graph`)               | Refused with the hosted task graph (`501`)                                       | —                                                  | —                                            |
+| `POST /api/v1/sessions/{id}/branch`, `/session-branch` | The parent's executor only (decided; not yet implemented)                        | —                                                  | `501` until the executor can fork; see below |
+| ACP `session/new`                                      | The org's live executors (org-level: ACP selects no team)                        | —                                                  | `503`                                        |
+
+The candidate set is read in the organization's signed transaction: the
+gateway presence resolver returns only the organization's own leases bound to
+its own issued SVIDs, and the capability matcher reads only its own inventory
+rows (design rule 8). Another organization's executor is never a candidate.
+Neither is another person's self-enrolled executor: every connected candidate
+passes the Fleet Connect M1 owner predicate
+([Executor-Enrollment.md §2.4.5](Executor-Enrollment.md)), applied to the
+placing principal. That principal is the task's owner for task work, and the
+authenticated user for `POST /api/v1/sessions` and ACP. The predicate runs
+even when the work names no requirement and the executor advertises no
+inventory.
+When nothing is connected, a sub-session's `409` names the pseudo-feature
+`executor.connected`. `unmet` names what is missing, never which executors were
+considered
+([Task-Orchestration-SDK.md §Requirements, not resources](Task-Orchestration-SDK.md#requirements-not-resources)).
+
+The workspace path of a placed session is a path on its executor. The server
+neither validates it against its own allowed prefixes nor reads it. That is
+why a sub-session prefers the executor its task already runs on: the workspace
+it inherits exists only there.
+
+### Placement is atomic with the session
+
+The `sessions` row, its `task_launch_params` row and its
+`hosted_executor_assignments` row commit in one signed transaction of the
+session's organization (`place_session`). No replica ever sees a `queued`
+session without the executor it was placed on, so the R1 window closes: the
+row was committed before its assignment, and only the creating replica's
+memory held the placement mark. A failed placement leaves no session behind.
+If a later step of the same request fails (marking the task `running`,
+registering parent fan-out, caching), the request withdraws its placements:
+the assignment becomes `cancelled`, so no replica dispatches it, the session
+ends `failed`, and so does the task.
+
+### Execution, finalization and recovery
+
+A placed session is dispatched through the durable command queue to its
+executor. The executor's `ExecuteAgent` result ends the **session**
+(`completed` when the agent exited 0, otherwise `failed`) and its assignment
+(`succeeded`/`failed`). The task is then reconciled from **all** of its
+sessions by the rule the local executor applies
+(`final_task_status_from_session_records`). A sub-session or
+task-bound `POST /api/v1/sessions` session that finishes while the task's own
+session still runs leaves the task running. A task already terminal (a user
+cancelled it) keeps its status. A task-less session has nothing to reconcile.
+
+Jobs start only after the session's other records exist. For a task, that
+means after the task is `running`; otherwise a session that finished first
+would reconcile a final status that the handler then overwrote.
+
+After a restart every replica resumes every incomplete assignment, task-bound
+or task-less (`recover_jobs`). Enqueue is idempotent by the assignment's
+command id, and terminal updates converge. A session whose task was cancelled,
+or which itself ended `cancelled` or `stopped`, has its command cancelled
+instead.
+
+### Engines
+
+`manager-harness` is placed like `native`. The executor runs the harness as
+its `manager-harness` agent (`ah_executor_control_proto::MANAGER_HARNESS_AGENT`),
+against the hosted API, with credentials the command carries after placement:
+
+- a task-scoped SDK token (`AH_SDK_TOKEN`);
+- the API base, which is the canonical front-door origin plus `/api/v1`, never
+  the server's loopback (`AH_SDK_BASE_URL`);
+- `AH_TASK_ID`;
+- the manager session as the fan-out parent (`AH_PARENT_SESSION_ID`).
+
+The harness's LLM endpoint is the executor host's
+(`AH_MANAGER_HARNESS_LLM_ENDPOINT`), because a hosted task request carries no
+provider credentials.
+
+`agent-harbor` runs the TypeScript loop driver inside the server process. It
+is superseded
+([Long-Horizon-Task-Execution.md §TypeScript Loop Driver](Long-Horizon-Task-Execution.md#typescript-loop-driver-orchestration)),
+so it is not ported to executors. A hosted deployment refuses it with `400`
+before any side effect, naming the workflow commands that replace it.
+
+### The server's own filesystem
+
+A hosted server never reads or writes its own filesystem for a tenant. The
+server-side AgentHarborFS routes act on a session's workspace path on THIS
+server: a session's `fs-snapshots`, `moments`, `checkpoint` and `seek`, and
+`POST /api/v1/snapshots`. A hosted session's workspace path names a directory
+on its executor and is never validated against the server. Reading it here
+handed whatever the hosted server held at that path to the tenant through the
+snapshot's manifest and blobs, and a seek materialized files next to it. In a
+hosted deployment these routes refuse with `501` after authorizing the caller
+and before any filesystem access (`refuse_server_filesystem`). In
+`POST /api/v1/snapshots`, the `workspacePath` form still admits the root of a
+repository the organization registered. A hosted session's workspace path
+does not let a tenant snapshot a server path, and no tenant-facing route
+writes a repository root.
+
+The same rule covers every other route that took a hosted task's or session's
+workspace path as a server directory. In a hosted deployment these refuse with
+`501`, after authorization:
+
+- `GET /api/v1/tasks/{id}/diff`, which ran `git diff` and `git add -N` there;
+- `GET /api/v1/tasks/{id}/milestones`, which walked it for milestone files;
+- `POST /api/v1/sessions/{id}/resolve-path`, which indexed it;
+- the git-worktree fallback of the session file and diff routes, reached when
+  a session has no executor route or an external share skips the executor;
+- the `workspacePath` filter of `GET /api/v1/snapshots` and
+  `GET /api/v1/branches`, which probed whether the directory existed;
+- the editor stash, and a sub-session's named worktree
+  (`workspace: { path }`), which ran git there.
+
+The session store does not record a hosted session's Git inspection either
+(`session_git`): at every status change it ran Git in the session's
+workspace path on the server and pinned the captured commits there with
+`git update-ref`, so a hosted session placed over a server checkout wrote
+refs and objects into it.
+
+Semantic search admits only a registered repository root, as
+`POST /api/v1/snapshots` does. Feedback content for a hosted task is kept in
+the server's own per-organization store, never under the task's workspace
+path.
+
+A task's `.ah/` state is workspace files that agents edit inside its sessions
+([Agent-Memory.md](Agent-Memory.md)); in a hosted deployment that workspace is
+on the executor. These task-state routes refuse with `501`, after the caller
+and the task are authorized, until they read the session's workspace on its
+executor:
+
+- `GET`/`PUT /api/v1/tasks/{id}/loop-state`, `GET`/`PUT /api/v1/tasks/{id}/graph`,
+  `GET`/`PUT`/`POST /api/v1/tasks/{id}/memory/{file}` (and its search) and
+  `POST /api/v1/tasks/{id}/milestones/append`;
+- `/api/v1/tasks/{id}/context-files[/{name}[/append]]`, and `taskContextFiles`
+  in `POST /api/v1/tasks`, refused before any record exists;
+- a thinking assistant's report persisted to the task's context or memory
+  file.
+
+A hosted task graph is refused with them: graph-node admission reads and
+writes the graph document. A node would be placed exactly like a sub-session.
+The loop-state projections of `GET /api/v1/tasks`, `GET /api/v1/tasks/{id}`,
+`GET /api/v1/tasks/{id}/sessions` and `GET /api/v1/tasks/{id}/features` are
+absent in a hosted deployment, never read from the server's disk, so the
+listings keep working. The forward plan is
+`issues/2026-10-12-hosted-task-state-is-not-served-from-the-sessions-executor.org`.
+
+### ACP tenant binding
+
+ACP `session/new` takes its organization from the authenticated identity only
+(the JWT `org_id` claim). A client-supplied `tenantId` is ignored and logged.
+In a multi-tenant deployment, an API key or an anonymous connection carries no
+organization and is refused. `session/list` likewise lists only the caller's
+organization in a multi-tenant deployment. In a real-hosted deployment both
+re-verify the caller's live organization membership on the hosted request
+pool, as the REST tenant middleware does
+(`ah_platform_api::middleware::get_member_role`): a token whose user has left
+the organization is refused. The other ACP session methods are not yet bound
+to the caller's organization (see [Enforcement gaps](#enforcement-gaps)).
+
+### Branches: decided placement, not yet implemented
+
+A hosted branch runs on its parent's executor. Its workspace is the parent's
+snapshot, which lives on that executor (Session-Sharing M15 delegation), and
+the
+[TaskOrchestrationSDK `branchSession`](Task-Orchestration-SDK.md#branchsession)
+inherits snapshot, fleet and sandbox from the source session. Locally the
+server materializes the snapshot into a sibling of the parent's workspace.
+Done on a hosted server, that would write a tenant-chosen path there.
+
+The executor protocol cannot yet ask an executor to fork a workspace at a
+snapshot: `ExecuteAgent` carries no snapshot, and remote `--from-snapshot` is
+not wired. Until it can, both branch routes refuse a hosted branch with `501`.
+The refusal comes after the parent is authorized (another org still gets
+`404`) and before any filesystem, branch-registry or session side effect.
+This is tracked in
+`issues/2026-10-10-a-hosted-session-cannot-be-branched-on-its-executor.org`.
 
 ## Resolved spec conflicts
 

@@ -476,6 +476,22 @@ describe('SessionCard ViewModel Tests', () => {
       expect(props.changeSummary).toBeUndefined();
     });
 
+    it('test_vm_view_props_reported_outcome: carries only the four outcome words', () => {
+      // specs/Sub-Session-Reporting.md: the report's `outcome:` line is
+      // surfaced on the session card for triage without opening the report.
+      const props = (reported?: string) =>
+        new SessionCardVM(
+          createTestConfig({
+            session: createTestSession({ reported_outcome: reported }),
+            sessionStatus: 'completed',
+          }),
+        ).viewProps;
+      expect(props('partial').reportedOutcome).toBe('partial');
+      expect(props('done').reportedOutcome).toBe('done');
+      expect(props(undefined).reportedOutcome).toBeUndefined();
+      expect(props('<img src=x onerror=alert(1)>').reportedOutcome).toBeUndefined();
+    });
+
     it('test_vm_view_props_change_summary: includes changeSummary when provided', () => {
       const vm = new SessionCardVM(
         createTestConfig({

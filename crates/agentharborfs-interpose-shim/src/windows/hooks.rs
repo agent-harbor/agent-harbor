@@ -45,6 +45,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::sync::Mutex;
 
+use agentharborfs_proto::dot_entries;
 use agentharborfs_proto::messages::{Request, Response, WindowsRename};
 use once_cell::sync::Lazy;
 use windows_sys::Win32::Foundation::{
@@ -2268,8 +2269,13 @@ unsafe fn dir_iter_open(abs_path: &str) -> Result<u64, u32> {
 
 /// Read one batch of dir entries.  Same set-error-from-caller contract
 /// as `dir_iter_open`.
-unsafe fn dir_iter_read(daemon_handle: u64) -> Result<Vec<FindEntry>, u32> {
-    let request = Request::dir_read(daemon_handle);
+///
+/// With `with_dot_entries`, the stream's first read leads with `.` and `..`, each
+/// with what an open of its object reports (`agentharborfs_proto::dot_entries`);
+/// a find whose mask cannot list them does not ask, so that the daemon does
+/// not look up the directory and its parent for nothing.
+unsafe fn dir_iter_read(daemon_handle: u64, with_dot_entries: bool) -> Result<Vec<FindEntry>, u32> {
+    let request = Request::dir_read_windows(daemon_handle, false, with_dot_entries);
     match send_daemon_request(request) {
         Some(Ok(Response::DirRead(resp))) => {
             let entries = resp
@@ -2294,16 +2300,28 @@ unsafe fn dir_iter_read(daemon_handle: u64) -> Result<Vec<FindEntry>, u32> {
     }
 }
 
+/// The entries a find for `mask` lists: those whose names it matches, and
+/// `.` and `..` both exactly when it matches `.`
+/// ([`find_mask_includes_dot_entries`]).
 fn filter_find_entries(entries: Vec<FindEntry>, mask: &str) -> Vec<FindEntry> {
+    let dots = find_mask_includes_dot_entries(mask);
     entries
         .into_iter()
-        .filter(|entry| matches_find_mask(&entry.name, mask))
+        .filter(|entry| {
+            if dot_entries::is_dot_entry(&entry.name) {
+                dots
+            } else {
+                matches_find_mask(&entry.name, mask)
+            }
+        })
         .collect()
 }
 
+/// Whether a find for `mask` lists `.` and `..`: NTFS and ReFS list both
+/// exactly when the mask matches `.` — `?` lists `..` too
+/// (`agentharborfs_proto::dot_entries::pattern_lists_dot_entries`).
 fn find_mask_includes_dot_entries(mask: &str) -> bool {
-    let mask = mask.trim();
-    mask.is_empty() || mask == "*" || mask == "*.*"
+    dot_entries::pattern_lists_dot_entries(matches_find_mask(".", mask))
 }
 
 /// Read until at least one entry matches the Win32 final-component mask, or
@@ -2313,7 +2331,8 @@ fn find_mask_includes_dot_entries(mask: &str) -> bool {
 /// child in the directory.
 unsafe fn dir_iter_read_matching(daemon_handle: u64, mask: &str) -> Result<Vec<FindEntry>, u32> {
     loop {
-        let entries = unsafe { dir_iter_read(daemon_handle)? };
+        let entries =
+            unsafe { dir_iter_read(daemon_handle, find_mask_includes_dot_entries(mask))? };
         if entries.is_empty() {
             return Ok(Vec::new());
         }
@@ -2423,7 +2442,7 @@ unsafe fn find_first_via_daemon(
         return Some(INVALID_HANDLE_VALUE);
     }
 
-    let mut entries = match dir_iter_read_matching(daemon_handle, &pattern.mask) {
+    let entries = match dir_iter_read_matching(daemon_handle, &pattern.mask) {
         Ok(e) => e,
         Err(code) => {
             log_hook_str(
@@ -2439,37 +2458,12 @@ unsafe fn find_first_via_daemon(
         }
     };
 
-    if find_mask_includes_dot_entries(&pattern.mask) {
-        // Native FindFirstFileW wildcard enumeration includes "." and "..".
-        // Git-for-Windows uses that behavior when deciding whether an
-        // existing clone destination is empty; returning ERROR_FILE_NOT_FOUND
-        // for an empty directory makes it report "already exists and is not
-        // an empty directory".
-        //
-        // API reference:
-        // https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-findfirstfilew
-        // `.` and `..` are directories, so size 0 is the correct report.
-        let mut with_dot_entries = vec![
-            FindEntry {
-                name: ".".to_string(),
-                kind: 1,
-                len: 0,
-                link_kind: 0,
-                attributes: 0,
-                windows: None,
-            },
-            FindEntry {
-                name: "..".to_string(),
-                kind: 1,
-                len: 0,
-                link_kind: 0,
-                attributes: 0,
-                windows: None,
-            },
-        ];
-        with_dot_entries.extend(entries);
-        entries = with_dot_entries;
-    }
+    // The daemon leads the listing with `.` and `..` (`dir_iter_read`):
+    // a wildcard find of an empty directory succeeds with them, as Git for
+    // Windows relies on when it asks whether a clone destination is empty
+    // (<https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-findfirstfilew>).
+    // Until 2026-10-09 the shim made them up here, as directories with no
+    // times, attributes or identity.
 
     if entries.is_empty() {
         log_hook_str(
@@ -4065,8 +4059,36 @@ mod tests {
         assert!(find_mask_includes_dot_entries("*"));
         assert!(find_mask_includes_dot_entries("*.*"));
         assert!(find_mask_includes_dot_entries(""));
+        // As NTFS and ReFS list them: both whenever the mask matches `.`.
+        assert!(find_mask_includes_dot_entries("?"));
+        assert!(find_mask_includes_dot_entries(".*"));
         assert!(!find_mask_includes_dot_entries("*.nim"));
         assert!(!find_mask_includes_dot_entries("README.md"));
+    }
+
+    /// `.` and `..` come from the daemon's listing and are filtered by the
+    /// mask as a pair: `?` keeps both though `..` is two characters long,
+    /// a mask that does not match `.` keeps neither.
+    #[test]
+    fn find_filters_the_dot_entries_as_a_pair() {
+        let entry = |name: &str| FindEntry {
+            name: name.to_string(),
+            kind: 1,
+            len: 0,
+            link_kind: 0,
+            attributes: 0x10,
+            windows: None,
+        };
+        let names = |mask: &str| {
+            filter_find_entries(vec![entry("."), entry(".."), entry("a.txt")], mask)
+                .into_iter()
+                .map(|e| e.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("*"), [".", "..", "a.txt"]);
+        assert_eq!(names("?"), [".", ".."]);
+        assert_eq!(names("a*"), ["a.txt"]);
+        assert_eq!(names("*.txt"), ["a.txt"]);
     }
 
     /// **Regression gate for zero-sized `FindFirstFileW` results.**

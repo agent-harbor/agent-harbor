@@ -47,7 +47,13 @@ async fn expect_session_log(
                 if let Some(sid) = value.pointer("/params/sessionId").and_then(|v| v.as_str()) {
                     assert_eq!(sid, session_id, "session/update leaked across clients");
                 }
-                if let Some(msg) = value.pointer("/params/event/message").and_then(|v| v.as_str()) {
+                // Delivered human prompts are typed user input (`content`);
+                // other records are logs (`message`).
+                let text = value
+                    .pointer("/params/event/content")
+                    .or_else(|| value.pointer("/params/event/message"))
+                    .and_then(|v| v.as_str());
+                if let Some(msg) = text {
                     if msg.contains(needle) {
                         return;
                     }

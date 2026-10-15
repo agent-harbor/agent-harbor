@@ -76,11 +76,11 @@ pub enum ConfinementProfile {
 
 `HostView` names how much of the host tree is visible besides the workspace:
 
-| Value    | Visible                                                                                                                                                                                                                                                                                                  |
-| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `full`   | The host tree, read-only (`static`) or approval-gated (`dynamic`).                                                                                                                                                                                                                                       |
-| `system` | The system runtime read view only (`sandbox_core::DEFAULT_SESSION_READABLE_PATHS`).                                                                                                                                                                                                                      |
-| `none`   | The workspace ([Local-Sandboxing-on-Linux.md § Repository boundary](Local-Sandboxing-on-Linux.md#51-baseline)) and a fresh scratch area only. This realizes the third-party "scratch-only filesystem" and [Delegated-Agent-Layer § Sandbox profile](../Delegated-Agent-Layer.md#sandbox-profile) item 3. |
+| Value    | Visible                                                                                                                                                                                                                              |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `full`   | The host tree, read-only (`static`) or approval-gated (`dynamic`).                                                                                                                                                                   |
+| `system` | The system runtime read view only (`sandbox_core::DEFAULT_SESSION_READABLE_PATHS`).                                                                                                                                                  |
+| `none`   | The [workspace](#workspace-write-boundary) and a fresh scratch area only. This realizes the third-party "scratch-only filesystem" and [Delegated-Agent-Layer § Sandbox profile](../Delegated-Agent-Layer.md#sandbox-profile) item 3. |
 
 Validation rules, each a typed parse error naming the offending key:
 
@@ -289,3 +289,32 @@ strings and per-command flag structs: `sandbox_type: String` in
 - `test_sandbox_crates_have_no_configuration_dependency`
   ([`dependency_boundary.rs`](../../crates/ah-domain-types/tests/dependency_boundary.rs)).
 - ☐ Planned: the Verification sections of SBP-M3 and SBP-M4.
+
+## Workspace write boundary
+
+Work items often span multiple repositories in a repro/repo-tool workspace.
+The sandbox therefore makes the **whole workspace writable**, in both static
+and dynamic posture, regardless of the launch directory. The launch directory
+remains the process cwd. This includes sibling and nested repositories, the
+manifest repository, and `.repo/` metadata.
+
+For a ZFS, Btrfs, or AgentHarborFS snapshot branch, the workspace is the branch
+root: the directory the branch was created from. In place (including
+`--fs-snapshots disable`), it is the enclosing workspace root identified by the
+workspace marker or manifest, as repro detects it; only outside a workspace
+is the Git toplevel the fallback (or the launch directory outside Git).
+
+`ah branch create` resolves and records the workspace root once. Every later
+entry, including `exec`, `enter`, `create --exec`, `agent start --branch`, and
+nested sandboxes, uses that recorded boundary. Adding or removing a marker in
+the live source cannot change it, and deleting the source cannot prevent entry
+into the surviving clone. Legacy records without a root derive it when possible;
+if the source no longer resolves, they warn with the source path and run at the
+recorded working-copy path inside the clone. Path-resolution errors name the path.
+
+Git metadata must come from the same snapshot as its worktree. Git pointer files,
+`commondir`, object stores, and alternates outside the workspace must never
+expand the writable boundary: refuse them or leave them unbound. Metadata
+inside the workspace needs no per-repository ownership check. Outside the
+workspace, the existing posture rules and explicit operator carve-outs apply;
+dynamic posture seals nothing in place.

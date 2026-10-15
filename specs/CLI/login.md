@@ -14,14 +14,19 @@ The authentication command group connects a machine to a central Agent Harbor co
 ### ah login
 
 ```text
-ah login [--server <NAME|URL>] [--device-name <NAME>] [--unlock <auto|password|os-keychain|tpm|passkey>] [--no-sync] [--browser | --device-code] [--passphrase-file <PATH>] [--json]
+ah login [--server <NAME|URL>] [--device-name <NAME>] [--unlock <auto|password|os-keychain|tpm|passkey>] [--no-sync] [--browser | --device-code] [--api-key-file <PATH>] [--passphrase-file <PATH>] [--json]
 
 DESCRIPTION
   Connect this machine to a central Agent Harbor control plane — by default the
   hosted platform at `https://agent-harbor.com`, or any self-hosted `ah server` via
   `--server`. Authenticates to the platform, stores a local platform session, and
-  prepares vault unlock/sync plumbing. It uses local-browser Authorization-Code + PKCE
-  when available unless `--device-code` is specified; otherwise falls back to device flow.
+  prepares vault unlock/sync plumbing. For the hosted platform the CLI auto-selects
+  its OAuth acquisition mode — local-browser Authorization-Code + PKCE when a usable
+  browser and a TTY are present, the device-authorization grant otherwise — which
+  `--browser`/`--device-code` force. For an OSS single-user (`api_key`) server it
+  exchanges the API key for a session instead (see "OSS single-user servers" below).
+  The adaptive default is stated normatively in
+  [Platform-Login-and-Credential-Sync.md](../Platform-Login-and-Credential-Sync.md).
 
 OPTIONS
   --server <NAME|URL>          Target platform server URL or alias (default: configured remote-server or hosted platform)
@@ -30,9 +35,31 @@ OPTIONS
   --no-sync                    Stop after authentication without enrolling local vault
   --browser                    Force browser-based Authorization Code + PKCE flow
   --device-code                Force OAuth2 device authorization code flow
+  --api-key-file <PATH>        Log in to an OSS single-user server by exchanging the API key in this file
   --passphrase-file <PATH>     Read vault unlock passphrase from file
   --json                       Emit machine-readable JSON session metadata
 ```
+
+#### OSS single-user servers (API-key login)
+
+The OSS edition of `ah server` (SQLite, API-key authentication) does not serve
+the hosted platform's browser/device OAuth endpoints. When `--server` resolves to
+a `[servers.<name>]` catalog entry whose `auth_mode = "api_key"` (with an
+`api_key_file`, preferred, or an inline `api_key`), `ah login` exchanges that key
+for a platform-shaped session at `POST /api/v1/auth/api-key/session` rather than
+running a browser or device flow (Self-Hosted-Fleet.md §3.1). The access + refresh
+token pair is stored in the session store exactly like an OAuth session, and the
+daemon then self-enrolls this machine as usual (Executor-Enrollment.md §2.4). The
+session's subject is the deployment's fixed owner id; a key the server attributes
+to a specific user (its per-user key table) yields that user's session instead, so
+the exchange never grants more than the key itself could. **The API key itself is
+never written to the session store.** A wrong or missing key fails the login with
+a clear `401`, and the server offers the exchange only when it runs single-user
+with a session signing key (JWT secret) configured.
+
+Without a catalog entry, `ah login --server <URL> --api-key-file <PATH>` logs in by
+URL and offers to save the server with `ah servers add`. Refreshing a stored OSS
+session uses `POST /api/v1/auth/token` with `grant_type=refresh_token`.
 
 **What logging in gets you:**
 

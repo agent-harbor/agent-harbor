@@ -289,7 +289,6 @@ struct SnapshotServiceState {
 
 struct WorkspaceGraph {
     core: FsCore,
-    _backstore_dir: tempfile::TempDir,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -516,13 +515,14 @@ impl AgentHarborFsSnapshotService {
     }
 
     fn ensure_workspace_graph<'a>(
+        &self,
         state: &'a mut SnapshotServiceState,
         workspace_key: &Path,
     ) -> ServerResult<&'a mut WorkspaceGraph> {
         if !state.workspaces.contains_key(workspace_key) {
             state.workspaces.insert(
                 workspace_key.to_path_buf(),
-                WorkspaceGraph::new(workspace_key)?,
+                WorkspaceGraph::new(&self.storage_root, workspace_key)?,
             );
         }
 
@@ -1323,15 +1323,14 @@ impl Default for AgentHarborFsSnapshotService {
 }
 
 impl WorkspaceGraph {
-    fn new(workspace_path: &Path) -> ServerResult<Self> {
-        let backstore_dir = tempfile::tempdir().map_err(|err| {
-            ServerError::Internal(format!("failed to create AgentHarborFS backstore: {}", err))
-        })?;
+    /// The workspace's AgentHarborFS core, over a persistent store under
+    /// `storage_root/stores/` (one per workspace): its snapshots and branches
+    /// survive the server (`AgentHarborFS-Persistence.md`).
+    fn new(storage_root: &Path, workspace_path: &Path) -> ServerResult<Self> {
+        let key = blake3::hash(workspace_path.to_string_lossy().as_bytes());
+        let store = storage_root.join("stores").join(&key.to_hex()[..32]);
         let config = FsConfig {
-            backstore: BackstoreMode::HostFs {
-                root: backstore_dir.path().to_path_buf(),
-                prefer_native_snapshots: false,
-            },
+            backstore: BackstoreMode::Persistent { root: store },
             overlay: OverlayConfig {
                 enabled: true,
                 lower_root: Some(workspace_path.to_path_buf()),
@@ -1343,7 +1342,6 @@ impl WorkspaceGraph {
 
         Ok(Self {
             core: FsCore::new(config).map_err(map_fs_error)?,
-            _backstore_dir: backstore_dir,
         })
     }
 
@@ -1380,7 +1378,7 @@ impl AgentHarborFsSnapshotManager for AgentHarborFsSnapshotService {
             .state
             .lock()
             .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
-        let graph = Self::ensure_workspace_graph(&mut state, &workspace_key)?;
+        let graph = self.ensure_workspace_graph(&mut state, &workspace_key)?;
         let snapshot_id = graph.create_materialized_snapshot(request.name.as_deref())?;
         let metadata = graph.core.snapshot_metadata(snapshot_id).map_err(map_fs_error)?;
         let content_path = self.persist_snapshot_content(graph, snapshot_id)?;
@@ -1528,8 +1526,14 @@ impl AgentHarborFsSnapshotManager for AgentHarborFsSnapshotService {
         let snapshot_id = SnapshotId::from_str(&record.local_id)
             .map_err(|err| ServerError::Internal(format!("invalid stored snapshot id: {}", err)))?;
 
-        if let Some(graph) = state.workspaces.get_mut(&record.workspace_key) {
-            graph.core.snapshot_delete(snapshot_id).map_err(map_fs_error)?;
+        // The workspace's store outlives the server, so its snapshot is
+        // deleted there even when nothing opened the store yet this run.
+        if Path::new(&record.workspace_key).is_dir() {
+            let graph = self.ensure_workspace_graph(&mut state, &record.workspace_key)?;
+            match graph.core.snapshot_delete(snapshot_id) {
+                Ok(()) | Err(agentharborfs_core::FsError::NotFound) => {}
+                Err(err) => return Err(map_fs_error(err)),
+            }
         }
 
         remove_file_if_exists(self.record_path(&record.local_id))?;
@@ -5613,6 +5617,56 @@ mod tests {
         let legacy = parse_import_url(url, None, true)
             .expect("single-user compatibility still accepts tokenized import URLs");
         assert_eq!(legacy.token.as_deref(), Some("url-token"));
+    }
+
+    /// The service's workspace cores are persistent stores under its storage
+    /// root: a snapshot taken by one service instance is deleted from the
+    /// store by the next one, so nothing accumulates across restarts.
+    #[test]
+    fn a_restarted_service_deletes_snapshots_from_the_persistent_store() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let storage = tempfile::tempdir().expect("storage tempdir");
+        fs::write(workspace.path().join("file.txt"), b"content\n").expect("write workspace file");
+        let request = |name: &str| CreateAgentHarborFsSnapshot {
+            workspace_path: workspace.path().to_string_lossy().to_string(),
+            session_id: None,
+            branch_id: None,
+            name: Some(name.to_string()),
+            org_id: None,
+        };
+        let (first, second) = {
+            let service =
+                AgentHarborFsSnapshotService::new_with_storage_root(storage.path().to_path_buf())
+                    .expect("service");
+            let first = service.create_snapshot(request("first")).expect("first snapshot");
+            let second = service.create_snapshot(request("second")).expect("second snapshot");
+            (first, second)
+        };
+        let stores = storage.path().join("stores");
+        assert_eq!(fs::read_dir(&stores).expect("stores dir").count(), 1);
+        let store = fs::read_dir(&stores).unwrap().next().unwrap().unwrap().path();
+
+        let service =
+            AgentHarborFsSnapshotService::new_with_storage_root(storage.path().to_path_buf())
+                .expect("restarted service");
+        service.delete_snapshot(&first.id).expect("delete the first snapshot");
+        drop(service);
+
+        // Only the second snapshot is left in the store.
+        let core = FsCore::new(FsConfig {
+            backstore: BackstoreMode::Persistent { root: store },
+            overlay: OverlayConfig {
+                enabled: true,
+                lower_root: Some(fs::canonicalize(workspace.path()).unwrap()),
+                materialization: MaterializationMode::Eager,
+                ..OverlayConfig::default()
+            },
+            ..FsConfig::default()
+        })
+        .expect("reopen the workspace store");
+        let ids: Vec<String> =
+            core.snapshot_list().into_iter().map(|(id, _)| id.to_string()).collect();
+        assert_eq!(ids, vec![second.id.clone()]);
     }
 
     #[test]

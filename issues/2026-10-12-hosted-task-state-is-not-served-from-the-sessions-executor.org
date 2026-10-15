@@ -1,0 +1,75 @@
+#+TITLE: Hosted task state is not served from the session's executor workspace
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: critical (the leak); closed by refusal in Batch P1, the feature is open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ 8af42124e with Batch P1 applied (and at 853221c89)
+  :area: crates/ah-rest-server handlers/sdk.rs, handlers/context_files.rs, handlers/tasks.rs, handlers/manager_thinking.rs
+  :END:
+
+* Observed
+
+  A task's `.ah/` state is workspace files: agents inside the task's sessions
+  edit them directly (`specs/Agent-Memory.md`: memory "is stored as markdown
+  files in the workspace's `.ah/memory/` directory"). In a hosted deployment
+  that workspace lives on the organization's executor. The task-state routes
+  instead read and wrote `.ah/` under the task's `workspace_path` on the
+  HOSTED SERVER, a path the tenant chooses and the server never validates
+  for hosted work:
+
+  - SDK loop state (`GET/PUT /api/v1/tasks/{id}/loop-state`,
+    `.ah/loop-state/loop-state.json`), task graph
+    (`GET/PUT /api/v1/tasks/{id}/graph`, `.ah/graph/graph.json`), memory
+    (`GET/PUT/POST /api/v1/tasks/{id}/memory/{file}`, `.ah/memory/`) and
+    milestone append (`POST /api/v1/tasks/{id}/milestones/append`), all
+    through `handlers::sdk::task_workspace`;
+  - context files (`/api/v1/tasks/{id}/context-files[/{name}[/append]]`) and
+    `taskContextFiles` in `POST /api/v1/tasks`;
+  - thinking-assistant reports persisted to the task's context and memory
+    files;
+  - the loop-state projections of `GET /api/v1/tasks`,
+    `GET /api/v1/tasks/{id}`, `GET /api/v1/tasks/{id}/sessions` and
+    `GET /api/v1/tasks/{id}/features`.
+
+  That server-side `.ah/` was a shadow copy no agent writes, and two
+  organizations naming the same path shared it. Measured on a served,
+  real-hosted, BYO-gated server (`ByoCell`, PostgreSQL 16.14) at 8af42124e
+  with Batch P1: organization A's task wrote SDK memory `notes.md`
+  ("org-a-private-memory"); organization B's task, created with the same
+  `workspace_path`, read it back with its own SDK token
+  (`200 {"content": "org-a-private-memory"}`), and the file was created on
+  the hosted server under the tenant-named path.
+
+* Resolution so far (Batch P1)
+
+  Interim owner decision 2026-10-13: refuse. In a hosted deployment the
+  routes above answer `501` after the caller and the task are authorized;
+  `taskContextFiles` is refused at task creation, before any record exists;
+  the loop-state projections are absent (the listings keep working). A hosted
+  task graph is therefore refused too: graph-node admission reads and writes
+  the graph document. The leak is closed. Regression:
+  `hosted_byo_workspace_routes_never_touch_the_servers_filesystem` (org A
+  writes, org B reads, both refused, the path never created) and
+  `hosted_byo_sub_sessions_run_on_the_tasks_fleet_and_the_graph_is_refused`.
+
+* Expected
+
+  Hosted task state is served from the session's real workspace on its
+  executor (`specs/Hosted-Tenant-Isolation.md` design rule 11 and
+  §/The server's own filesystem/; `specs/Agent-Memory.md`).
+
+* Suggested direction (next batch)
+
+  Read and write a hosted task's `.ah/` files through the executor protocol,
+  against the workspace of the task's session on its executor (the executor
+  the task's sessions are placed on, `hosted_placement::task_executor`).
+  Then lift the refusals route by route, graph first (it gates hosted
+  task-graph nodes, whose placement already goes through sub-session
+  creation).
+
+* Related
+
+  `issues/2026-10-10-hosted-session-snapshots-cannot-run-on-the-sessions-executor.org`,
+  `specs/Hosted-Tenant-Isolation.md` /Enforcement gaps/.

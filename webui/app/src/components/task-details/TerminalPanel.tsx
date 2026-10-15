@@ -16,6 +16,14 @@
  * The panel never resizes the shared agent PTY to fit the browser: it reports
  * the agent's fixed grid (cols×rows) upward via `onGrid` so the surrounding
  * column layout can adapt (see {@link ../../lib/terminal-layout}).
+ *
+ * A session that has ended has no live terminal to attach to: the WebSocket
+ * answers `409 no_live_execution` ("the session has ended; use the recording
+ * replay endpoints", specs/REST-Service/API.md § "Attach Session Terminal").
+ * For it the caller passes `recordingUrl` — the session's
+ * `GET /api/v1/sessions/{id}/pty` SSE stream, which for an ended session
+ * replays the terminal from its `recording.ahr` and then ends — and the panel
+ * plays that back instead of dialling the WebSocket.
  */
 
 import { Show, onCleanup, onMount, type JSX } from 'solid-js';
@@ -70,6 +78,13 @@ interface TerminalInstance {
   buffer?: { active: { baseY: number; cursorY: number } };
 }
 
+/** Minimal `EventSource` surface for the recorded-terminal playback. */
+export interface RecordingEventSource {
+  close(): void;
+  addEventListener(type: 'pty', handler: (event: { data: string }) => void): void;
+  addEventListener(type: 'error', handler: () => void): void;
+}
+
 /** Minimal socket surface so tests can inject a fake without a real WebSocket. */
 export interface TerminalSocket {
   send(data: string): void;
@@ -101,6 +116,13 @@ export interface TerminalPanelProps {
   class?: string;
   /** Test seam: build the socket (defaults to a real `WebSocket`). */
   createSocket?: (url: string) => TerminalSocket;
+  /**
+   * The session's `/pty` SSE URL, for a session that has ended. When set, the
+   * panel plays the recorded terminal from it and never opens `wsUrl`.
+   */
+  recordingUrl?: string;
+  /** Test seam: build the playback source (defaults to a real `EventSource`). */
+  createEventSource?: (url: string) => RecordingEventSource;
   /**
    * Terminal-source (`SPAN_TERMINAL`) link spans the executor emitted for this
    * session over the `/events` stream. The panel overlays them onto the xterm
@@ -136,6 +158,83 @@ function stringToBase64(text: string): string {
     binary += String.fromCharCode(byte);
   }
   return btoa(binary);
+}
+
+/**
+ * The session's `/pty` SSE URL, derived from its `/events` URL so it carries
+ * the same base and team scoping (`getSessionEventsUrl`).
+ */
+export function sessionPtyUrlFromEventsUrl(eventsUrl: string): string {
+  return eventsUrl.replace(/\/events(?=$|[?#])/, '/pty');
+}
+
+/**
+ * Play an ended session's recorded terminal from its `/pty` SSE stream into
+ * `term`. Returns the teardown.
+ *
+ * The stream ends after the recording; an `EventSource` would then reconnect
+ * and replay it again, so the first `error` (the end of the stream, or a
+ * failure) closes it for good.
+ */
+function playRecording(
+  term: TerminalInstance,
+  url: string,
+  anchorTracker: TerminalAnchorTracker,
+  linkDisposable: () => { dispose(): void } | undefined,
+  onGrid: ((grid: TerminalGridSize) => void) | undefined,
+  createEventSource?: (url: string) => RecordingEventSource,
+): () => void {
+  let source: RecordingEventSource | null = null;
+  if (createEventSource) {
+    source = createEventSource(url);
+  } else if (typeof EventSource !== 'undefined') {
+    source = new EventSource(url) as unknown as RecordingEventSource;
+  }
+  let ended = false;
+  source?.addEventListener('pty', event => {
+    let frame: Record<string, unknown>;
+    try {
+      frame = JSON.parse(event.data) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (frame['type'] === 'terminal' && typeof frame['data'] === 'string') {
+      anchorTracker.feed(base64ToBytes(frame['data']), (segment, done) =>
+        term.write(segment, done),
+      );
+    } else if (frame['type'] === 'terminal_resize') {
+      const nextCols = Number(frame['cols']);
+      const nextRows = Number(frame['rows']);
+      if (Number.isFinite(nextCols) && Number.isFinite(nextRows) && nextCols > 0 && nextRows > 0) {
+        term.resize(nextCols, nextRows);
+        onGrid?.({ cols: nextCols, rows: nextRows });
+      }
+    }
+  });
+  source?.addEventListener('error', () => {
+    if (ended) return;
+    ended = true;
+    source?.close();
+    term.write('\r\n\x1b[2m[end of recording]\x1b[0m\r\n');
+  });
+  return () => {
+    ended = true;
+    try {
+      source?.close();
+    } catch {
+      /* ignore */
+    }
+    try {
+      linkDisposable()?.dispose();
+    } catch {
+      /* ignore */
+    }
+    try {
+      term.dispose();
+    } catch {
+      /* ignore */
+    }
+  };
 }
 
 export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
@@ -242,6 +341,20 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         });
       }
 
+      const recordingUrl = props.recordingUrl;
+      if (recordingUrl) {
+        cleanup = playRecording(
+          term,
+          recordingUrl,
+          anchorTracker,
+          () => linkDisposable,
+          grid => props.onGrid?.(grid),
+          props.createEventSource,
+        );
+        if (disposed) cleanup();
+        return;
+      }
+
       // Forward keystrokes to the agent unless read-only.
       if (props.readOnly !== true) {
         term.onData((data: string) => {
@@ -334,6 +447,9 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           }
           case 'exit': {
             term.write('\r\n\x1b[2m[process exited]\x1b[0m\r\n');
+            // The agent is gone: the next attach would be refused with 409
+            // (the session has ended), so the drop that follows is final.
+            closedForGood = true;
             break;
           }
           default:

@@ -43,6 +43,12 @@ pub async fn list_branches(
     Query(query): Query<ListAgentHarborFsBranchesQuery>,
 ) -> ServerResult<Json<ListAgentHarborFsBranchesResponse>> {
     if let Some(workspace_path) = query.workspace_path.as_deref() {
+        // The filter canonicalizes the path on THIS server, which answers
+        // whether a tenant-named server directory exists.
+        crate::hosted_placement::refuse_server_filesystem(
+            &state.config,
+            "Filtering branches by workspace path",
+        )?;
         validate_workspace_path(workspace_path, &state.config.execution)
             .map_err(|err| ServerError::BadRequest(format!("Invalid workspace path: {}", err)))?;
     }

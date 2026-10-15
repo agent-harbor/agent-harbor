@@ -2133,14 +2133,17 @@ async fn connect_send_prompt_socket(
     socket_path: &str,
     session_id: &str,
 ) -> anyhow::Result<ah_core::task_manager_ipc::BoxedIpcStream> {
-    use ah_core::task_manager_ipc::connect as ipc_connect;
+    use ah_core::task_manager_ipc::connect_trusted;
     use ah_core::task_manager_wire::TaskManagerMessage;
 
     let socket_pathbuf = std::path::PathBuf::from(socket_path);
-    let mut stream = tokio::time::timeout(PROMPT_SOCKET_IO_TIMEOUT, ipc_connect(&socket_pathbuf))
-        .await
-        .map_err(|_| anyhow::anyhow!("structured-prompt socket connect timed out"))?
-        .context("connect structured-prompt socket")?;
+    // The task manager's prompts become the agent's turns: never take them
+    // from a listener a sandboxed process bound at this path.
+    let mut stream =
+        tokio::time::timeout(PROMPT_SOCKET_IO_TIMEOUT, connect_trusted(&socket_pathbuf))
+            .await
+            .map_err(|_| anyhow::anyhow!("structured-prompt socket connect timed out"))?
+            .context("connect structured-prompt socket")?;
     let registration = TaskManagerMessage::RegisterPromptSubscriber(session_id.as_bytes().to_vec());
     tokio::time::timeout(PROMPT_SOCKET_IO_TIMEOUT, registration.write_to(&mut stream))
         .await

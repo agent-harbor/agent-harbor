@@ -547,7 +547,7 @@ async fn e2e_compaction_capability_matrix() -> Result<()> {
             ensure!(records.len() == 1, "{records:?}");
             ensure!(records[0].remote == remote, "{records:?}");
             ensure!(
-                records[0].instructions.is_some() == !remote,
+                records[0].instructions.is_some() != remote,
                 "the record must say the instructions were carried exactly when they were: {records:?}"
             );
             let summary = if remote { "REMOTE-SUMMARY" } else { "CODEX-SUMMARY-1" };

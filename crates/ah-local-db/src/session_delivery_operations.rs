@@ -1680,6 +1680,35 @@ impl<'a> SessionDeliveryStore<'a> {
         Ok(operations)
     }
 
+    /// Read delivered input without recovering claims or changing delivery state.
+    /// Both the explicit organization predicate and the request transaction's
+    /// tenant context apply; background/local callers keep the same isolation.
+    pub async fn list_delivered_for_session(
+        &self,
+        session_id: &str,
+        org_id: &str,
+    ) -> SessionDeliveryStoreResult<Vec<SessionDeliveryOperation>> {
+        if self.org_id.as_deref().is_some_and(|scoped_org| scoped_org != org_id) {
+            return Err(SessionDeliveryStoreError::Invalid(
+                "delivered input organization differs from request scope".into(),
+            ));
+        }
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT {SELECT_COLUMNS} FROM session_delivery_operations \
+                 WHERE session_id = ? AND org_id = ? AND state = 'delivered' \
+                 ORDER BY delivery_sequence ASC"
+            ),
+        );
+        let rows = sqlx::query(&sql).bind(session_id).bind(org_id).fetch_all(tx.as_mut()).await?;
+        let operations =
+            rows.iter().map(Self::decode).collect::<SessionDeliveryStoreResult<Vec<_>>>()?;
+        tx.commit().await?;
+        Ok(operations)
+    }
+
     /// Delivered operations whose secondary cache/AHR projection has not yet
     /// completed. A startup worker replays these without invoking transport.
     pub async fn list_unprojected_delivered(

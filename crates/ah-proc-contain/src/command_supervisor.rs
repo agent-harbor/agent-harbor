@@ -87,11 +87,34 @@ pub struct Exit {
 /// (lifecycle signals stay blocked, so it may start logging threads) and exits
 /// with [`Exit::code`].
 pub fn run_if_requested() -> io::Result<Option<Exit>> {
+    run_if_requested_observed(|_| {})
+}
+
+/// Trusted lifecycle observations, delivered before descendant retirement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandEvent {
+    /// The command successfully crossed exec (Command::spawn's error pipe).
+    Started,
+    /// The command exited; remaining descendants have not been signalled yet.
+    BeforeTeardown,
+    /// The command could not be executed.
+    NotStarted,
+}
+
+/// As [`run_if_requested`], with an observer in the owning supervisor. The
+/// observer must finish promptly and must not spawn runtime threads.
+pub fn run_if_requested_observed(observer: impl FnMut(CommandEvent)) -> io::Result<Option<Exit>> {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some(std::ffi::OsStr::new(ARGUMENT)) {
         return Ok(None);
     }
-    supervise(args.collect()).map(Some)
+    let args: Vec<_> = args.collect();
+    let (program, arguments) = args
+        .split_first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing supervised command"))?;
+    let mut command = Command::new(program);
+    command.args(arguments);
+    supervise_command(command, observer).map(Some)
 }
 
 /// Executable for private re-exec. Linux's magic link keeps naming this image
@@ -135,10 +158,14 @@ fn not_started(program: &OsString, error: &io::Error) -> Exit {
     }
 }
 
-fn supervise(args: Vec<OsString>) -> io::Result<Exit> {
-    let (program, arguments) = args
-        .split_first()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing supervised command"))?;
+/// Run one configured command from a fresh, single-threaded supervisor.
+/// Used by the sandbox setup helper too, so both teardown boundaries deliver
+/// the same lifecycle observation. Never call from a multithreaded runtime.
+pub fn supervise_command(
+    mut command: Command,
+    mut observer: impl FnMut(CommandEvent),
+) -> io::Result<Exit> {
+    let program = command.get_program().to_os_string();
     let parent = unsafe { libc::getppid() };
     let inherited = Inherited::save()?;
     // An inherited SIG_IGN would auto-reap the root and lose its status; it
@@ -168,8 +195,6 @@ fn supervise(args: Vec<OsString>) -> io::Result<Exit> {
             return Err(io::Error::last_os_error());
         }
     }
-    let mut command = Command::new(program);
-    command.args(arguments);
     unsafe {
         let mut restore_dispositions = inherited.child_restore_hook();
         let mut restore_mask = signals.child_restore_hook();
@@ -180,8 +205,12 @@ fn supervise(args: Vec<OsString>) -> io::Result<Exit> {
     }
     let root = match command.spawn() {
         Ok(child) => child.id() as libc::pid_t,
-        Err(error) => return Ok(not_started(program, &error)),
+        Err(error) => {
+            observer(CommandEvent::NotStarted);
+            return Ok(not_started(&program, &error));
+        }
     };
+    observer(CommandEvent::Started);
     let mut root_status = None;
     let mut retirement: Option<Retirement> = None;
     let mut signal = 0;
@@ -192,6 +221,9 @@ fn supervise(args: Vec<OsString>) -> io::Result<Exit> {
             if reaped > 0 {
                 if reaped == root {
                     root_status = Some(status);
+                    // The recorder sees our exit only after retirement. Preserve
+                    // the evidence here, while adopted jobs are still alive.
+                    observer(CommandEvent::BeforeTeardown);
                 }
                 continue;
             }

@@ -909,6 +909,12 @@ export interface Session {
   awaiting_input?: boolean | undefined;
   awaiting_input_source?: string | undefined;
   failure_reason?: string | undefined;
+  /**
+   * The `outcome:` the session's own report states once it has settled —
+   * `done`, `partial`, `blocked` or `failed` (specs/Sub-Session-Reporting.md).
+   * The agent's claim; `ah session report <id>` has Agent Harbor's checks.
+   */
+  reported_outcome?: string | undefined;
 }
 
 /**

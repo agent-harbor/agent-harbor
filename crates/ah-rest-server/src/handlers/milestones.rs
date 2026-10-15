@@ -50,6 +50,9 @@ pub async fn get_task_milestones(
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to look up task: {e}")))?
         .ok_or_else(|| ServerError::TaskNotFound(task_id.clone()))?;
+    // The walk below reads the task's workspace on THIS server. A hosted task's
+    // workspace is a tenant-chosen path on its executor.
+    crate::hosted_placement::refuse_server_filesystem(&state.config, "Task milestones")?;
 
     let workspace_path = task.workspace_path.ok_or_else(|| {
         ServerError::BadRequest(format!("Task {task_id} has no workspace path configured"))

@@ -27,7 +27,7 @@ async fn read_response(
     panic!("response with id {} not received", target_id);
 }
 
-/// Verifies session/prompt round-trip echoes message in log event.
+/// Verifies session/prompt round-trip echoes the message as a typed user-input event.
 #[tokio::test]
 async fn acp_prompt_round_trip() {
     let (acp_url, handle) = spawn_acp_server_basic().await;
@@ -94,12 +94,14 @@ async fn acp_prompt_round_trip() {
                 let msg = msg.expect("frame");
                 if let WsMessage::Text(text) = msg {
                     let value: Value = serde_json::from_str(&text).expect("json");
+                    // An accepted human prompt is echoed as typed user input
+                    // (it keeps its role instead of a "user: " log line).
                     if value.get("method").and_then(|v| v.as_str()) == Some("session/update")
                         && value.pointer("/params/event/type").and_then(|v| v.as_str())
-                            == Some("log")
+                            == Some("user_input")
                     {
                         if let Some(message) =
-                            value.pointer("/params/event/message").and_then(|v| v.as_str())
+                            value.pointer("/params/event/content").and_then(|v| v.as_str())
                         {
                             if message.contains("please run the tests") {
                                 return value;
@@ -115,7 +117,12 @@ async fn acp_prompt_round_trip() {
 
     assert_eq!(
         update.pointer("/params/event/type").and_then(|v| v.as_str()),
-        Some("log")
+        Some("user_input")
+    );
+    assert_eq!(
+        update.pointer("/params/event/content").and_then(|v| v.as_str()),
+        Some("please run the tests"),
+        "the delivered prompt is echoed verbatim"
     );
 
     handle.abort();
@@ -207,12 +214,14 @@ async fn acp_prompt_carries_reviewer_schema_nudge_verbatim() {
                 let msg = msg.expect("frame");
                 if let WsMessage::Text(text) = msg {
                     let value: Value = serde_json::from_str(&text).expect("json");
+                    // An accepted human prompt is echoed as typed user input
+                    // (it keeps its role instead of a "user: " log line).
                     if value.get("method").and_then(|v| v.as_str()) == Some("session/update")
                         && value.pointer("/params/event/type").and_then(|v| v.as_str())
-                            == Some("log")
+                            == Some("user_input")
                     {
                         if let Some(message) =
-                            value.pointer("/params/event/message").and_then(|v| v.as_str())
+                            value.pointer("/params/event/content").and_then(|v| v.as_str())
                         {
                             if message.contains("System Error") {
                                 return value;
@@ -227,9 +236,10 @@ async fn acp_prompt_carries_reviewer_schema_nudge_verbatim() {
     .expect("session/update timeout while waiting for nudge echo");
 
     let echoed = update
-        .pointer("/params/event/message")
+        .pointer("/params/event/content")
         .and_then(|v| v.as_str())
-        .expect("session/update message");
+        .expect("session/update content");
+    assert_eq!(echoed, nudge, "nudge must be echoed verbatim");
     assert!(
         echoed.contains("System Error"),
         "nudge echo missing 'System Error' prefix: {echoed}"
@@ -325,19 +335,21 @@ async fn acp_prompt_rejects_on_context_limit() {
         .expect("usedChars");
     assert!(used > limit, "rejected prompt should exceed context budget");
 
-    // ensure the rejected prompt did not get echoed back as a log event
+    // ensure the rejected prompt did not get echoed back as delivered user input
     let echoed = tokio::time::timeout(Duration::from_millis(300), async {
         loop {
             if let Some(msg) = socket.next().await {
                 let msg = msg.expect("frame");
                 if let WsMessage::Text(text) = msg {
                     let value: Value = serde_json::from_str(&text).expect("json");
+                    // An accepted human prompt is echoed as typed user input
+                    // (it keeps its role instead of a "user: " log line).
                     if value.get("method").and_then(|v| v.as_str()) == Some("session/update")
                         && value.pointer("/params/event/type").and_then(|v| v.as_str())
-                            == Some("log")
+                            == Some("user_input")
                     {
                         if let Some(message) =
-                            value.pointer("/params/event/message").and_then(|v| v.as_str())
+                            value.pointer("/params/event/content").and_then(|v| v.as_str())
                         {
                             if message.contains("second-turn-too-long") {
                                 return Some(value);
@@ -353,7 +365,7 @@ async fn acp_prompt_rejects_on_context_limit() {
     .await;
     assert!(
         echoed.is_err(),
-        "rejected prompt should not be recorded as a session/update log"
+        "rejected prompt should not be recorded as session/update user input"
     );
 
     handle.abort();

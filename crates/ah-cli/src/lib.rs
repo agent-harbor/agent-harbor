@@ -104,6 +104,7 @@ pub mod session_id_resolve;
 pub mod session_join;
 pub mod session_progress;
 pub mod session_report;
+pub mod session_settle;
 pub mod session_watch;
 pub mod show_execution;
 pub mod snapshot_cmd;
@@ -111,6 +112,9 @@ pub mod spec;
 pub mod spec_authoritative;
 pub mod ssh;
 pub mod starting_points;
+pub mod sub_session_reporting;
+/// Parent-only messaging over the supervisor capability.
+pub mod supervisor_message;
 pub mod supervisor_notify;
 pub mod system;
 pub mod table_utils;

@@ -406,18 +406,62 @@ pub trait TaskController: Send + Sync {
     }
 
     /// Inject raw bytes into the PTY (no newline).
-    async fn inject_bytes(&self, _session_id: &str, _bytes: &[u8]) -> anyhow::Result<()> {
-        Ok(())
+    ///
+    /// The default errors, like [`Self::inject_message`]'s: a controller with
+    /// no terminal must not report keystrokes it dropped as written.
+    async fn inject_bytes(&self, session_id: &str, _bytes: &[u8]) -> anyhow::Result<()> {
+        anyhow::bail!("no terminal transport is available for session {session_id}")
     }
 
     /// Forward an explicit terminal resize (cols, rows) to the running agent's
     /// PTY. This is the opt-in "resize agent to fit" path used by the WebUI live
     /// terminal — it is never invoked automatically (see the M8 layout rule that
     /// the browser adapts to the agent's fixed grid rather than resizing it).
-    /// Default no-op for backends that do not expose PTY resize.
-    async fn inject_resize(&self, _session_id: &str, _cols: u16, _rows: u16) -> anyhow::Result<()> {
-        Ok(())
+    /// The default errors for backends that do not expose PTY resize.
+    async fn inject_resize(&self, session_id: &str, _cols: u16, _rows: u16) -> anyhow::Result<()> {
+        anyhow::bail!("no terminal transport is available for session {session_id}")
     }
+
+    /// Adopt the control connection of a PTY recorder that registered on a
+    /// listener this controller does not own — the per-user daemon's recording
+    /// aggregator, after reading its `RegisterRecorderControl` opener — so
+    /// [`Self::inject_message`], [`Self::inject_bytes`] and
+    /// [`Self::inject_resize`] reach a CLI-launched session's PTY.
+    ///
+    /// `claim` is what `ah_core::recorder_control::authorize` made of the
+    /// registration — only a process attested to run outside every sandbox
+    /// gets one. `sender` carries frames back to the recorder; on success the
+    /// accepted verdict has been queued on it ahead of anything else.
+    /// `session_socket` is the recorder's follower socket when it serves one.
+    /// A live registration is only ever replaced by the same owner
+    /// reconnecting, never by another one; a refusal here makes the aggregator
+    /// refuse the connection. A controller with no terminal registry refuses.
+    async fn attach_recorder_control(
+        &self,
+        claim: &ah_core::recorder_control::RecorderControlClaim,
+        _sender: tokio::sync::mpsc::UnboundedSender<TaskManagerMessage>,
+        _session_socket: Option<PathBuf>,
+    ) -> Result<(), ah_core::recorder_control::Refusal> {
+        Err(ah_core::recorder_control::Refusal::new(format!(
+            "this controller cannot adopt the recorder of session {}",
+            claim.session_id()
+        )))
+    }
+
+    /// Undo [`Self::attach_recorder_control`] if `sender` is still the
+    /// session's registered recorder.
+    async fn detach_recorder_control(
+        &self,
+        _session_id: &str,
+        _sender: &tokio::sync::mpsc::UnboundedSender<TaskManagerMessage>,
+    ) {
+    }
+
+    /// Fan a recorder's terminal frame (`PtyData`, `PtyResize`, `PtyExit`,
+    /// `CommandChunk`) out to the backlog and live receivers
+    /// [`Self::subscribe_pty`] serves. Default: discarded, for backends that
+    /// expose no PTY stream.
+    async fn publish_terminal_frame(&self, _session_id: &str, _frame: TaskManagerMessage) {}
 
     /// Optional follower session socket path for attaching terminals.
     async fn session_socket_path(&self, _session_id: &str) -> anyhow::Result<Option<PathBuf>> {
@@ -436,6 +480,21 @@ pub trait TaskController: Send + Sync {
         Err(anyhow::anyhow!(
             "PTY subscription not supported by this TaskController"
         ))
+    }
+
+    /// [`Self::subscribe_pty`] together with the PTY byte offset the backlog
+    /// starts at, so `/pty` can serve what precedes it from the session's
+    /// `recording.ahr`. The default knows no offsets (`floor: None`).
+    async fn subscribe_pty_from_floor(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<crate::task_socket::TerminalSubscription> {
+        let (backlog, receiver) = self.subscribe_pty(session_id).await?;
+        Ok(crate::task_socket::TerminalSubscription {
+            floor: None,
+            backlog,
+            receiver,
+        })
     }
 
     /// Forward an answer given on a relayed feedback request to the server
@@ -561,6 +620,27 @@ impl TaskController for TaskExecutor {
         Ok(TaskExecutor::session_socket_path(self, session_id).await)
     }
 
+    async fn attach_recorder_control(
+        &self,
+        claim: &ah_core::recorder_control::RecorderControlClaim,
+        sender: tokio::sync::mpsc::UnboundedSender<TaskManagerMessage>,
+        session_socket: Option<PathBuf>,
+    ) -> Result<(), ah_core::recorder_control::Refusal> {
+        TaskExecutor::attach_recorder_control(self, claim, sender, session_socket).await
+    }
+
+    async fn detach_recorder_control(
+        &self,
+        session_id: &str,
+        sender: &tokio::sync::mpsc::UnboundedSender<TaskManagerMessage>,
+    ) {
+        TaskExecutor::detach_recorder_control(self, session_id, sender).await;
+    }
+
+    async fn publish_terminal_frame(&self, session_id: &str, frame: TaskManagerMessage) {
+        TaskExecutor::publish_terminal_frame(self, session_id, frame).await;
+    }
+
     async fn subscribe_pty(
         &self,
         session_id: &str,
@@ -569,6 +649,13 @@ impl TaskController for TaskExecutor {
         broadcast::Receiver<TaskManagerMessage>,
     )> {
         TaskExecutor::subscribe_pty(self, session_id).await
+    }
+
+    async fn subscribe_pty_from_floor(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<crate::task_socket::TerminalSubscription> {
+        Ok(TaskExecutor::subscribe_pty_from_floor(self, session_id).await)
     }
 
     async fn respond_to_relayed_feedback(
@@ -3397,17 +3484,21 @@ impl DefaultServerDependencies {
         });
 
         let session_store = match (real_hosted, ahr_event_writers.as_ref()) {
-            (true, Some(writers)) => Arc::new(DatabaseSessionStore::with_ahr_writers_request(
-                Arc::clone(&db),
-                Arc::clone(writers),
-            )),
-            (true, None) => Arc::new(DatabaseSessionStore::new_request(Arc::clone(&db))),
-            (false, Some(writers)) => Arc::new(DatabaseSessionStore::with_ahr_writers(
-                Arc::clone(&db),
-                Arc::clone(writers),
-            )),
-            (false, None) => Arc::new(DatabaseSessionStore::new(Arc::clone(&db))),
+            (true, Some(writers)) => {
+                DatabaseSessionStore::with_ahr_writers_request(Arc::clone(&db), Arc::clone(writers))
+            }
+            (true, None) => DatabaseSessionStore::new_request(Arc::clone(&db)),
+            (false, Some(writers)) => {
+                DatabaseSessionStore::with_ahr_writers(Arc::clone(&db), Arc::clone(writers))
+            }
+            (false, None) => DatabaseSessionStore::new(Arc::clone(&db)),
         };
+        // A hosted deployment never runs Git in a session's workspace on this
+        // server: the path is the tenant's, on its executor. The background
+        // store below shares this setting.
+        let session_store = Arc::new(session_store.with_server_workspace_inspection(
+            crate::hosted_placement::local_execution_allowed(&config),
+        ));
 
         // Both the maintenance builder and the executor's launch-time Layer-4
         // service can spawn `ah vm starting-point`. Never propagate the
@@ -3994,7 +4085,7 @@ impl DefaultServerDependencies {
         if state.config.platform.byo_executor_enabled {
             let recovery_state = state.clone();
             let recovery = tokio::spawn(async move {
-                crate::handlers::tasks::recover_hosted_byo_jobs(recovery_state).await;
+                crate::hosted_placement::recover_jobs(recovery_state).await;
             });
             background_abort_handles.push(recovery.abort_handle());
         }
@@ -4053,7 +4144,8 @@ fn build_default_task_executor(
     .with_provider_native_image_launcher(default_provider_native_image_launcher(
         config.starting_point.as_ref(),
     ))
-    .with_source_only_delta_applier(Arc::new(crate::executor::RestSourceOnlyDeltaApplier::new()));
+    .with_source_only_delta_applier(Arc::new(crate::executor::RestSourceOnlyDeltaApplier::new()))
+    .with_local_execution_allowed(crate::hosted_placement::local_execution_allowed(config));
 
     let launch_layer4_build_service = launch_layer4_build_service_for_config(
         branch_maintenance_service,

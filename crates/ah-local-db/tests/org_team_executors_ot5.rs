@@ -470,3 +470,80 @@ async fn test_signed_transaction_readers_use_only_the_transaction_connection() {
         "the connection-scoped readers must answer exactly like the pool readers"
     );
 }
+
+/// Fleet Connect M1 §2.4.5 for a connected executor that need not advertise
+/// any inventory (Batch P1, hosted placement): an unowned executor is admitted
+/// for anyone, an owner-scoped one for its owner, or for a live member of a
+/// team it was widened to, and for no one when the caller names no principal.
+#[tokio::test]
+async fn test_owner_predicate_admits_connected_executors_without_inventory() {
+    use ah_local_db::placement::owner_admits_executor_on;
+    let db = Database::open_in_memory().await.unwrap();
+    let pool = db.pool();
+    let org = "org-owner";
+    insert_org(pool, org).await;
+    insert_team(pool, "team-owner", org).await;
+    for user in ["alice", "carol", "dave"] {
+        sqlx::query("INSERT INTO users (id, email, name) VALUES (?, ?, ?)")
+            .bind(user)
+            .bind(format!("{user}@owner.test"))
+            .bind(user)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO team_members (id, team_id, org_id, user_id, role, status) \
+         VALUES ('m-alice', 'team-owner', ?, 'alice', 'member', 'active')",
+    )
+    .bind(org)
+    .execute(pool)
+    .await
+    .unwrap();
+    for (executor, owner) in [
+        ("shared", None),
+        ("laptop", Some("dave")),
+        ("box", Some("carol")),
+    ] {
+        IssuedSvidStore::new(pool)
+            .record_issued(&IssuedSvidRow {
+                serial_hex: format!("s-{executor}"),
+                tenant: org.to_string(),
+                team_id: None,
+                owner_user_id: owner.map(str::to_string),
+                project: None,
+                vm_id: executor.to_string(),
+                spiffe_id: format!("spiffe://ah.local/ah/executor/{executor}"),
+                issued_at: 100,
+                expires_at: 10_000,
+                revoked_at: None,
+            })
+            .await
+            .unwrap();
+    }
+    // Carol widened her box to the team alice is a live member of.
+    ExecutorTeamAuthorizationStore::new(pool)
+        .authorize("box", org, "team-owner")
+        .await
+        .unwrap();
+
+    let mut conn = pool.acquire().await.unwrap();
+    let mut admitted = Vec::new();
+    for user in [Some("alice"), Some("dave"), None] {
+        for executor in ["shared", "laptop", "box"] {
+            if owner_admits_executor_on(&mut conn, org, executor, user).await.unwrap() {
+                admitted.push(format!("{}:{executor}", user.unwrap_or("-")));
+            }
+        }
+    }
+    assert_eq!(
+        admitted,
+        vec![
+            "alice:shared",
+            "alice:box",
+            "dave:shared",
+            "dave:laptop",
+            "-:shared",
+        ]
+    );
+}
