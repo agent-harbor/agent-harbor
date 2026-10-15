@@ -113,6 +113,25 @@ if command -v zfs >/dev/null 2>&1; then
         ah_zfs set mountpoint="$ZFS_NATIVE_MOUNT" "$ZFS_PARENT"
         MOUNTPOINT="$ZFS_NATIVE_MOUNT/test_dataset"
       fi
+
+      # A persisted dataset can be present but UNMOUNTED — the normal state
+      # after a reboot, because `zfs allow` grants survive in pool metadata
+      # while the mount does not. Nothing else here mounts it: the delegation
+      # helper only repairs grants, and its `chown` runs solely when the
+      # dataset was just created or a grant was repaired. So this branch used
+      # to print "already exists" and exit 0 while leaving the ZFS test
+      # filesystem unusable, and the first ZFS test to touch it failed instead.
+      #
+      # Mounting needs privilege even with the full delegation set: ZFS on
+      # Linux refuses it for a non-root user outside a zone (see
+      # docs/research/Unprivileged-ZFS-Branching-And-Namespace-Delegation.md,
+      # D4), so `ah_zfs` escalates here rather than taking the delegated path.
+      for ds in "$ZFS_PARENT" "$ZFS_DATASET"; do
+        if [ "$(zfs get -H -o value mounted "$ds" 2>/dev/null)" = "no" ]; then
+          echo "Mounting $ds (present but not mounted)..."
+          ah_zfs mount "$ds" || echo "Warning: could not mount $ds" >&2
+        fi
+      done
     fi
     ah_ensure_zfs_test_dataset_access \
       "$USER" "$GID" "$ZFS_DATASET" "$MOUNTPOINT" "$ZFS_DATASET_WAS_CREATED"
