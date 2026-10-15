@@ -944,7 +944,8 @@ mod tests {
             "a_native_image_runs_through_its_verified_descriptor_after_a_directory_swap",
             |log| {
                 use std::os::unix::fs::PermissionsExt;
-                let native = std::fs::read("/bin/sleep").map_err(|e| e.to_string())?;
+                let native =
+                    std::fs::read(crate::test_tools::tool("sleep")?).map_err(|e| e.to_string())?;
                 let (dir, plan) = planned_with(&native, &["30"])?;
                 let child = child(&plan)?;
                 let staged = imp::stage(child).map_err(|e| format!("{e:?}"))?;

@@ -1134,18 +1134,20 @@ fn a_reaper_executable_without_the_hook_fails_the_launch_loudly() {
         "a_reaper_executable_without_the_hook_fails_the_launch_loudly",
         |log| {
             let (_image, exec) = exec_of(Path::new("/bin/sh"), &["-c", "exit 0"])?;
-            for program in ["/bin/true", "/bin/sleep"] {
-                let resolved = ReaperProgram::resolve(&ReaperExecutable::Path(program.into()))
+            for name in ["true", "sleep"] {
+                let program = crate::test_tools::tool(name)?;
+                let shown = program.display().to_string();
+                let resolved = ReaperProgram::resolve(&ReaperExecutable::Path(program))
                     .map_err(|e| e.to_string())?;
                 let (reaper, started, _owner) = spawn_with(&exec, &resolved)?;
                 let pid = reaper.pid();
-                log.line(format!("{program}: {started:?}"));
+                log.line(format!("{shown}: {started:?}"));
                 ensure!(
                     log,
                     matches!(started, Started::NotAReaper(_)),
-                    "{program} was taken for a reaper: {started:?}"
+                    "{shown} was taken for a reaper: {started:?}"
                 );
-                ensure!(log, reaped(pid), "{program} was left unreaped");
+                ensure!(log, reaped(pid), "{shown} was left unreaped");
             }
             let missing = ReaperProgram::resolve(&ReaperExecutable::Path(
                 "/nonexistent/ah-plugin-host-reaper".into(),
@@ -2191,14 +2193,16 @@ fn a_replaced_owner_executable_is_recognised_and_classified() {
             );
             // Replaced by a program that does not answer: persistent, with a
             // restart diagnostic.
-            install(Path::new("/bin/true"))?;
+            let silent = crate::test_tools::tool("true")?;
+            let shown = silent.display().to_string();
+            install(&silent)?;
             let (gone, started, _owner) = spawn_with(&exec, &program)?;
             let Started::NotAReaper(why) = started else {
-                return Err(format!("/bin/true as the reaper: {started:?}"));
+                return Err(format!("{shown} as the reaper: {started:?}"));
             };
             ensure!(log, reaped(gone.pid()), "the non-reaper was left unreaped");
             let error = imp::not_a_reaper(&program, &why);
-            log.line(format!("replaced by /bin/true: {error:?}"));
+            log.line(format!("replaced by {shown}: {error:?}"));
             let persistent = match &error {
                 LaunchError::Containment(
                     error @ super::super::ContainmentError::OwnerExecutableReplaced(_),

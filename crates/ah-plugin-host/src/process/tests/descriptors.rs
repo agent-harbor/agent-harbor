@@ -109,7 +109,7 @@ fn owner(log: &UnitLog) -> Result<(), String> {
     // Built before the shortage: the runtime's own descriptors.
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let _entered = runtime.enter();
-    let native = std::fs::read("/bin/sleep").map_err(|e| e.to_string())?;
+    let native = std::fs::read(crate::test_tools::tool("sleep")?).map_err(|e| e.to_string())?;
     let (_dir, plan) = planned_with(&native, &["600"])?;
     let child = child(&plan)?;
     let reaper = ReaperExecutable::Path(crate::test_reaper::reaper_executable()?);
