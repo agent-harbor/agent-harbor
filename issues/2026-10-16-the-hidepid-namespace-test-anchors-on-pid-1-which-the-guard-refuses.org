@@ -1,0 +1,65 @@
+#+TITLE: =a_hidepid_proc_makes_a_dead_tree_unprovable_and_orphaned_children_are_killed= cannot pass: its inner process is PID 1, and =Guard::arm= refuses a PID-1 anchor
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-16
+  :observed_in: promotion PR #658, run 38801100941, Sandbox isolation | x86_64-linux
+  :area: crates/ah-plugin-host/src/process/tests/namespace.rs, crates/ah-proc-contain (Guard::arm)
+  :END:
+
+* Observed
+
+  =Sandbox isolation | x86_64-linux= -- one of the three jobs the =Rust tests= gate needs --
+  fails on =just test-plugin-host-namespaces=, =3 tests run: 2 passed, 1 failed=. The
+  failure is not about =hidepid= at all; the test never reaches the part that remounts
+  =/proc=. From the per-test log of the inner run:
+
+  #+begin_example
+  inner: pid 1, /proc options Some("3220 3198 0:92 / /proc
+      rw,nosuid,nodev,noexec,relatime - proc proc rw")
+  ok !walk::proc_restricted(): plain /proc already looks restricted
+  ok escapee_fd >= 0: pidfd_open(escapee 5) failed
+  FAILED: the guard did not arm
+  #+end_example
+
+  So inside the namespace =/proc= carries no =hidepid= (as that step expects),
+  =proc_restricted()= agrees, =pidfd_open= succeeded -- and then the guard refused to arm.
+
+  It refuses by design. The inner process is *PID 1*, because the test re-runs itself inside a
+  new PID namespace, and =Guard::arm= rejects that anchor outright:
+
+  #+begin_src rust
+  if !proc_is_own()
+      || anchor <= 1
+      || read_stat(anchor).is_none_or(|stat| stat.start != anchor_start)
+  {
+      return false;
+  }
+  #+end_src
+
+  =Guard::armed()= says the same thing from the other side (=self.anchor > 1=), and the
+  refusal is deliberate: nothing may anchor on =init=, or a PID-addressed signal could reach
+  =kill(1, ...)= or, through the group paths, every process. =Refusal::Reserved= and =admit=
+  guard the same boundary.
+
+  The consequence is that this test cannot pass as written, on any host. It is in the
+  =agents=-only =ah-plugin-host= crate, which no CI had ever run before this promotion (see
+  =issues/2026-10-15-no-workflow-runs-on-the-agents-branch-so-it-accumulates-breakage-invisibly.org=),
+  so the contradiction had never been exercised.
+
+* Expected
+
+  One of:
+
+  - *The test anchors on something other than the namespace's init.* Fork a child inside the
+    namespace and arm on that, leaving the product invariant untouched. This looks right: the
+    test is about a =hidepid= =/proc= hiding a tree, not about anchoring on =init=, so PID 1 is
+    incidental to what it covers.
+  - *The guard accepts a PID-1 anchor when that PID 1 is a PID namespace's init rather than
+    the host's.* This weakens a deliberate safety boundary and needs the namespace check to be
+    exactly right, so it should be a last resort.
+
+  Not attempted here: the test needs unprivileged user namespaces on Linux and cannot run on
+  the macOS host this was diagnosed from, so restructuring it blind -- in a process-supervision
+  crate whose invariants are the point -- would be a guess dressed as a fix.
