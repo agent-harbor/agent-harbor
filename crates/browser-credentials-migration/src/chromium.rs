@@ -334,6 +334,87 @@ impl ChromiumCookieStore {
         expanded.dedup();
         expanded
     }
+
+    /// Read all cookies from this Chromium cookie store without domain filtering.
+    pub fn read_all_cookies(&self) -> Result<Vec<Cookie>, CookieError> {
+        let conn = self.open_readonly()?;
+        let mut stmt = conn.prepare(
+            "SELECT host_key, name, value, encrypted_value, path, \
+                    expires_utc, is_secure, is_httponly, samesite, \
+                    creation_utc, last_access_utc \
+             FROM cookies",
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            let host_key: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let value: String = row.get(2)?;
+            let encrypted_value: Vec<u8> = row.get(3)?;
+            let path: String = row.get(4)?;
+            let expires_utc: i64 = row.get(5)?;
+            let is_secure: bool = row.get(6)?;
+            let is_httponly: bool = row.get(7)?;
+            let samesite: i32 = row.get(8)?;
+            let creation_utc: i64 = row.get(9)?;
+            let last_access_utc: i64 = row.get(10)?;
+
+            let cookie_value = if encrypted_value.is_empty() {
+                CookieValue::Plaintext(value)
+            } else {
+                CookieValue::ChromiumEncrypted {
+                    plaintext_field: value,
+                    encrypted_blob: encrypted_value,
+                }
+            };
+
+            let expires = if expires_utc == 0 {
+                CookieExpiry::Session
+            } else {
+                CookieExpiry::AtUnixSeconds(chromium_to_unix_seconds(expires_utc))
+            };
+
+            Ok(Cookie {
+                domain: host_key,
+                name,
+                path,
+                value: cookie_value,
+                expires,
+                secure: is_secure,
+                http_only: is_httponly,
+                same_site: SameSite::from_chromium(samesite),
+                created: chromium_to_unix_seconds(creation_utc),
+                last_accessed: chromium_to_unix_seconds(last_access_utc),
+            })
+        })?;
+
+        let mut cookies = Vec::new();
+        for row in rows {
+            match row {
+                Ok(cookie) => cookies.push(cookie),
+                Err(e) => warn!("Failed to read cookie row: {e}"),
+            }
+        }
+
+        Ok(cookies)
+    }
+
+    /// Read all cookies from this Chromium cookie store, decrypting any `v10`
+    /// encrypted cookie values into plaintext so the resulting cookies are
+    /// portable across machines/executors when sealed in the vault.
+    pub fn read_all_cookies_decrypted(&self) -> Result<Vec<Cookie>, CookieError> {
+        let mut cookies = self.read_all_cookies()?;
+        for cookie in &mut cookies {
+            if let CookieValue::ChromiumEncrypted { encrypted_blob, .. } = &cookie.value {
+                if let Some(plaintext) =
+                    decrypt_v10_value_for_host(encrypted_blob, Some(&cookie.domain))
+                {
+                    cookie.value =
+                        CookieValue::Plaintext(String::from_utf8_lossy(&plaintext).into_owned());
+                }
+            }
+        }
+        Ok(cookies)
+    }
 }
 
 impl CookieReader for ChromiumCookieStore {

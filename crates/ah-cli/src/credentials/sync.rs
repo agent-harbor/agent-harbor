@@ -158,6 +158,13 @@ pub async fn run_sync_command(
             )
             .await
             .context("seal registry credentials into the vault before pushing")?;
+            if let Ok(profiles_dir) = agent_browser_profiles::resolve_base_dir() {
+                if let Ok(bp_report) =
+                    vault_bridge::reconcile_browser_profiles_into_vault(&mut vault, &profiles_dir)
+                {
+                    bridge.merge(bp_report);
+                }
+            }
         } else {
             bridge.warnings.push(
                 "vault is locked, so credentials added or refreshed since they were last sealed \
@@ -179,10 +186,22 @@ pub async fn run_sync_command(
     let report = client.sync_once(&mut vault, direction).await?;
 
     if pulls && vault.is_unlocked() {
+        let mut to_materialize = report.pulled.clone();
+        if let Ok(profiles_dir) = agent_browser_profiles::resolve_base_dir() {
+            for id in &report.unchanged {
+                if let Some(rest) = id.strip_prefix("acct_") {
+                    if let Some(profile_name) = rest.strip_suffix("_browser-profile") {
+                        if !profiles_dir.join(profile_name).join("metadata.json").exists() {
+                            to_materialize.push(id.clone());
+                        }
+                    }
+                }
+            }
+        }
         let materialized = vault_bridge::materialize_into_registry(
             &mut vault,
             credentials_config,
-            &report.pulled,
+            &to_materialize,
             &previous,
             passphrase.as_deref(),
         )

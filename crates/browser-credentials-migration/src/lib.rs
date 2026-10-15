@@ -101,7 +101,7 @@ impl fmt::Display for BrowserFamily {
 /// value into a Chromium database, it goes into the `value` column with an
 /// empty `encrypted_value` — Chromium reads plaintext when no encrypted
 /// blob is present.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CookieValue {
     /// Plaintext value (from Firefox, or unencrypted Chromium).
     Plaintext(String),
@@ -129,7 +129,7 @@ impl CookieValue {
 // ---------------------------------------------------------------------------
 
 /// When a cookie expires.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CookieExpiry {
     /// Session cookie — expires when the browser closes.
     Session,
@@ -142,7 +142,7 @@ pub enum CookieExpiry {
 // ---------------------------------------------------------------------------
 
 /// The `SameSite` cookie attribute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SameSite {
     /// Not specified (Chromium value: -1).
     Unspecified,
@@ -191,7 +191,7 @@ impl SameSite {
 // ---------------------------------------------------------------------------
 
 /// A browser cookie in normalized, browser-agnostic form.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Cookie {
     /// Domain or host key (e.g., `.chatgpt.com`).
     pub domain: String,

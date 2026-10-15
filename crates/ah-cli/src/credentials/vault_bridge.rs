@@ -69,7 +69,7 @@ pub struct BridgeReport {
 }
 
 impl BridgeReport {
-    fn merge(&mut self, other: BridgeReport) {
+    pub fn merge(&mut self, other: BridgeReport) {
         self.sealed.extend(other.sealed);
         self.unchanged.extend(other.unchanged);
         self.materialized.extend(other.materialized);
@@ -97,6 +97,16 @@ pub fn account_label(name: &str, agent: &AgentSoftware) -> String {
 /// for the `acct/{account}/{agent}` mapping on the CLI side.
 pub fn registry_object_id(name: &str, agent: &AgentSoftware) -> String {
     object_id(name, agent.cli_arg())
+}
+
+/// The human label for an Agent Harbor managed browser profile in reports.
+pub fn browser_profile_label(profile_name: &str) -> String {
+    format!("{profile_name}/browser-profile")
+}
+
+/// The vault object id an Agent Harbor managed browser profile is sealed under.
+pub fn browser_profile_object_id(profile_name: &str) -> String {
+    object_id(profile_name, "browser-profile")
 }
 
 /// The advisory shown when a rotating OAuth credential is sealed for sync.
@@ -337,6 +347,17 @@ async fn materialize_one(
     let remote = match open_payload(vault, id) {
         Ok(Some(payload)) => payload,
         Ok(None) => {
+            if let Ok(Some(bp_payload)) = open_browser_profile_payload(vault, id) {
+                match agent_browser_profiles::resolve_base_dir() {
+                    Ok(base_dir) => {
+                        return materialize_browser_profile_in_dir(&base_dir, &bp_payload, id);
+                    }
+                    Err(e) => {
+                        report.skipped.push(format!("{id}: resolve browser profiles dir: {e}"));
+                        return Ok(report);
+                    }
+                }
+            }
             report.skipped.push(format!(
                 "{id}: not a registry credential envelope (legacy or non-account object)"
             ));
@@ -553,6 +574,228 @@ pub fn seal_after_store_note(outcome: &SealAfterStore) -> String {
             "Stored, but not sealed into the vault ({reason}). `ah credentials push` seals it later."
         ),
     }
+}
+
+/// Format tag for an Agent Harbor managed browser profile sealed in the vault.
+pub const BROWSER_PROFILE_VAULT_PAYLOAD_FORMAT: &str = "ah-browser-profile-session/v1";
+
+/// Sealed plaintext envelope for an Agent Harbor managed browser profile (`<profile>/metadata.json`
+/// plus normalized cookies from `<profile>/browsers/chromium/Default/Cookies`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BrowserProfileVaultPayload {
+    /// Always [`BROWSER_PROFILE_VAULT_PAYLOAD_FORMAT`].
+    pub format: String,
+    /// Profile name (`<base_dir>/<profile_name>`).
+    pub profile_name: String,
+    /// Profile metadata (`metadata.json`).
+    pub metadata: agent_browser_profiles::ProfileMetadata,
+    /// Normalized cookies stored in the profile's Chromium cookie database.
+    pub cookies: Vec<browser_credentials_migration::Cookie>,
+    /// Freshness mirror for `ah_vault_sync_client::conflict::resolve`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refresh: Option<String>,
+    /// Soonest persistent cookie expiry mirror for `ah_vault_sync_client::conflict::resolve`.
+    #[serde(default, rename = "expiresAt", skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+impl BrowserProfileVaultPayload {
+    /// Build a vault payload from an on-disk Agent Harbor browser profile directory.
+    pub fn from_profile_dir(profile_dir: &Path) -> std::result::Result<Self, String> {
+        let discovered = agent_browser_profiles::load_profile(profile_dir)
+            .map_err(|e| format!("cannot load profile metadata: {e}"))?;
+        let default_chromium = profile_dir.join("browsers").join("chromium").join("Default");
+        let root_chromium = profile_dir.join("browsers").join("chromium");
+        let store_dir =
+            if browser_credentials_migration::chromium::ChromiumCookieStore::new(&default_chromium)
+                .cookie_db_path()
+                .exists()
+            {
+                default_chromium
+            } else {
+                root_chromium
+            };
+        let store = browser_credentials_migration::chromium::ChromiumCookieStore::new(&store_dir);
+        if !store.cookie_db_path().exists() {
+            return Err("no Chromium Cookies database in profile".to_string());
+        }
+        let mut cookies = store
+            .read_all_cookies_decrypted()
+            .map_err(|e| format!("cannot read cookies: {e}"))?;
+        if cookies.is_empty() {
+            return Err("profile cookie database is empty".to_string());
+        }
+        cookies.sort_by(|a, b| (&a.domain, &a.name, &a.path).cmp(&(&b.domain, &b.name, &b.path)));
+
+        let now = Utc::now().timestamp();
+        let expires_at = cookies
+            .iter()
+            .filter_map(|c| match c.expires {
+                browser_credentials_migration::CookieExpiry::AtUnixSeconds(ts) if ts > now => {
+                    chrono::TimeZone::timestamp_opt(&Utc, ts, 0).single()
+                }
+                _ => None,
+            })
+            .min()
+            .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        let last_refresh = Some(
+            discovered
+                .metadata
+                .updated_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        );
+
+        Ok(Self {
+            format: BROWSER_PROFILE_VAULT_PAYLOAD_FORMAT.to_string(),
+            profile_name: discovered.name,
+            metadata: discovered.metadata,
+            cookies,
+            last_refresh,
+            expires_at,
+        })
+    }
+
+    /// Parse sealed plaintext as a [`BrowserProfileVaultPayload`].
+    pub fn parse(plaintext: &[u8]) -> Option<Self> {
+        let payload: Self = serde_json::from_slice(plaintext).ok()?;
+        (payload.format == BROWSER_PROFILE_VAULT_PAYLOAD_FORMAT).then_some(payload)
+    }
+
+    /// Serialize to bytes for sealing.
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(self)?)
+    }
+
+    /// Content-addressed equality check (ignores derived timestamps).
+    pub fn same_content(&self, other: &Self) -> bool {
+        self.profile_name == other.profile_name
+            && self.metadata.login_expectations == other.metadata.login_expectations
+            && self.metadata.platform_bindings == other.metadata.platform_bindings
+            && self.cookies == other.cookies
+    }
+}
+
+fn open_browser_profile_payload(
+    vault: &mut Vault,
+    id: &str,
+) -> Result<Option<BrowserProfileVaultPayload>> {
+    let Some(LocalObject::Personal(object)) = vault.read_object(id)? else {
+        return Ok(None);
+    };
+    let plaintext = vault.open_sealed_object(&object).with_context(|| {
+        format!("open vault object {id} (is this device enrolled in the same vault?)")
+    })?;
+    Ok(BrowserProfileVaultPayload::parse(&plaintext))
+}
+
+/// Seal one Agent Harbor managed browser profile directory into the unlocked vault.
+pub fn seal_browser_profile(vault: &mut Vault, profile_dir: &Path) -> Result<SealOutcome> {
+    let payload = BrowserProfileVaultPayload::from_profile_dir(profile_dir)
+        .map_err(|reason| anyhow::anyhow!("{reason}"))?;
+    let id = browser_profile_object_id(&payload.profile_name);
+    if let Some(existing) = open_browser_profile_payload(vault, &id)? {
+        if existing.same_content(&payload) {
+            return Ok(SealOutcome::Unchanged(id));
+        }
+    }
+    let bytes = payload.to_bytes()?;
+    let sealed = vault
+        .seal_registry_credential(&payload.profile_name, "browser-profile", &bytes)
+        .context("seal browser profile into the vault")?;
+    Ok(SealOutcome::Sealed(sealed))
+}
+
+/// Reconcile all Agent Harbor managed browser profiles under `base_dir` that hold
+/// non-empty cookie stores into the unlocked vault before a push.
+pub fn reconcile_browser_profiles_into_vault(
+    vault: &mut Vault,
+    base_dir: &Path,
+) -> Result<BridgeReport> {
+    let mut report = BridgeReport::default();
+    if !base_dir.is_dir() {
+        return Ok(report);
+    }
+    let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(base_dir)
+        .context("read browser profiles base dir")?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir() && p.join("metadata.json").is_file())
+        .collect();
+    entries.sort();
+
+    for profile_dir in entries {
+        let payload = match BrowserProfileVaultPayload::from_profile_dir(&profile_dir) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let label = browser_profile_label(&payload.profile_name);
+        let id = browser_profile_object_id(&payload.profile_name);
+        if let Some(existing) = open_browser_profile_payload(vault, &id)? {
+            if existing.same_content(&payload) {
+                report.unchanged.push(label);
+                continue;
+            }
+        }
+        let bytes = payload.to_bytes()?;
+        vault
+            .seal_registry_credential(&payload.profile_name, "browser-profile", &bytes)
+            .context("seal browser profile into the vault")?;
+        report.sealed.push(label);
+    }
+    Ok(report)
+}
+
+/// Materialize a pulled [`BrowserProfileVaultPayload`] into `base_dir/<profile_name>/`.
+pub fn materialize_browser_profile_in_dir(
+    base_dir: &Path,
+    remote: &BrowserProfileVaultPayload,
+    id: &str,
+) -> Result<BridgeReport> {
+    use browser_credentials_migration::CookieWriter;
+
+    let mut report = BridgeReport::default();
+    let label = browser_profile_label(&remote.profile_name);
+    if browser_profile_object_id(&remote.profile_name) != id {
+        report.skipped.push(format!(
+            "{id}: browser profile envelope names {label}, which does not map to this object id"
+        ));
+        return Ok(report);
+    }
+    if let Err(e) = agent_browser_profiles::validate_profile_name(&remote.profile_name) {
+        report.skipped.push(format!("{label}: invalid profile name ({e})"));
+        return Ok(report);
+    }
+
+    let profile_dir = base_dir.join(&remote.profile_name);
+    if let Ok(local) = BrowserProfileVaultPayload::from_profile_dir(&profile_dir) {
+        if local.same_content(remote) {
+            report.unchanged.push(label);
+            return Ok(report);
+        }
+    }
+
+    let chromium_root = profile_dir.join("browsers").join("chromium");
+    let chromium_default = chromium_root.join("Default");
+    std::fs::create_dir_all(&chromium_default)
+        .with_context(|| format!("create {}", chromium_default.display()))?;
+
+    let mut metadata = remote.metadata.clone();
+    metadata.profile_name = remote.profile_name.clone();
+    metadata
+        .write_to(profile_dir.join("metadata.json"))
+        .with_context(|| format!("write {}/metadata.json", profile_dir.display()))?;
+
+    let default_store =
+        browser_credentials_migration::chromium::ChromiumCookieStore::new(&chromium_default);
+    default_store
+        .write_cookies(&remote.cookies)
+        .with_context(|| format!("write cookies to {}", chromium_default.display()))?;
+
+    let root_store =
+        browser_credentials_migration::chromium::ChromiumCookieStore::new(&chromium_root);
+    let _ = root_store.write_cookies(&remote.cookies);
+
+    report.materialized.push(label);
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -972,5 +1215,85 @@ mod tests {
         assert!(report.materialized.is_empty(), "{report:?}");
         assert_eq!(report.skipped.len(), 2, "{report:?}");
         assert!(b.registry().await.accounts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sealed_browser_profile_materializes_on_a_second_device() {
+        use browser_credentials_migration::CookieWriter;
+
+        let _log = TestLog::new("vault_bridge_browser_profile_round_trip");
+        let (a, b) = two_devices();
+        let profiles_a = tempfile::tempdir().expect("profiles_a");
+        let profiles_b = tempfile::tempdir().expect("profiles_b");
+
+        let profile_dir_a = profiles_a.path().join("work-web");
+        let chromium_dir_a = profile_dir_a.join("browsers/chromium/Default");
+        std::fs::create_dir_all(&chromium_dir_a).unwrap();
+        let metadata = agent_browser_profiles::ProfileMetadata {
+            schema_version: 2,
+            profile_name: "work-web".to_string(),
+            description: Some("Synced browser profile".to_string()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            created_by: vec!["test".to_string()],
+            login_expectations: vec![agent_browser_profiles::LoginExpectation {
+                origins: vec!["https://claude.ai".to_string()],
+                username: None,
+            }],
+            ..Default::default()
+        };
+        metadata.write_to(profile_dir_a.join("metadata.json")).unwrap();
+
+        let store_a =
+            browser_credentials_migration::chromium::ChromiumCookieStore::new(&chromium_dir_a);
+        store_a
+            .write_cookies(&[browser_credentials_migration::Cookie {
+                domain: ".claude.ai".to_string(),
+                name: "sessionKey".to_string(),
+                path: "/".to_string(),
+                value: browser_credentials_migration::CookieValue::Plaintext(
+                    "sk-ant-sid01-test".to_string(),
+                ),
+                expires: browser_credentials_migration::CookieExpiry::AtUnixSeconds(
+                    Utc::now().timestamp() + 86400,
+                ),
+                secure: true,
+                http_only: true,
+                same_site: browser_credentials_migration::SameSite::Lax,
+                created: Utc::now().timestamp(),
+                last_accessed: Utc::now().timestamp(),
+            }])
+            .unwrap();
+
+        let mut vault_a = a.vault();
+        let reconcile_report =
+            reconcile_browser_profiles_into_vault(&mut vault_a, profiles_a.path()).unwrap();
+        assert_eq!(reconcile_report.sealed, vec!["work-web/browser-profile"]);
+
+        // Re-reconciling unchanged profile does not re-seal.
+        let again = reconcile_browser_profiles_into_vault(&mut vault_a, profiles_a.path()).unwrap();
+        assert_eq!(again.unchanged, vec!["work-web/browser-profile"]);
+
+        let id = browser_profile_object_id("work-web");
+        transfer(&a, &b, &id);
+
+        let mut vault_b = b.vault();
+        let opened = open_browser_profile_payload(&mut vault_b, &id)
+            .unwrap()
+            .expect("browser profile payload");
+        let mat_report =
+            materialize_browser_profile_in_dir(profiles_b.path(), &opened, &id).unwrap();
+        assert_eq!(mat_report.materialized, vec!["work-web/browser-profile"]);
+
+        let profile_dir_b = profiles_b.path().join("work-web");
+        assert!(profile_dir_b.join("metadata.json").is_file());
+        let check = agent_browser_profiles_utils::cookie_check::verify_profile_cookies(
+            &profile_dir_b,
+            &["Claude"],
+        );
+        assert!(
+            check.iter().any(|(svc, status)| svc == "Claude" && status.is_authenticated()),
+            "materialized profile must verify as authenticated for Claude: {check:?}"
+        );
     }
 }
