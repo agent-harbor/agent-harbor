@@ -462,10 +462,6 @@ These are known and scheduled
   ([The server's own filesystem](#the-servers-own-filesystem)). Serving them
   from the session's workspace on its executor is the next batch. Filed as
   `issues/2026-10-12-hosted-task-state-is-not-served-from-the-sessions-executor.org`.
-- **An AHR import manifest makes any stored blob readable by its hash.** The
-  blob store is shared, and an uploaded manifest's hashes count as the
-  tenant's. Filed as
-  `issues/2026-10-12-an-ahr-import-manifest-makes-any-stored-blob-readable.org`.
 
 ## Known gaps
 
@@ -585,7 +581,16 @@ accessor can find them.
     executors, and the server's own executor claims nothing. See
     [Hosted session placement](#hosted-session-placement).
 
-12. **Every surface that names a hosted resource by id binds it the way the
+12. **A content hash is not a capability.** The AgentHarborFS blob store is
+    content-addressed and shared by every organization, so naming a hash
+    proves nothing about who stored it. A tenant reads a blob only if a
+    snapshot or branch of its own contains it, or an import of its own holds
+    it: the upload carried it, or the import fetched it from its source and
+    verified it. A hash that an import's manifest merely names is never the
+    importer's, and neither are the store's presence answers for it
+    ([Cross-Machine-Branch-Sharing.md](AgentHarborFS/Cross-Machine-Branch-Sharing.md#lazy-blob-fetch)).
+
+13. **Every surface that names a hosted resource by id binds it the way the
     REST routes do.** The ACP gateway resolves its caller exactly as the REST
     tenant middleware does, membership re-verified on every method, and
     applies the REST session routes' ownership rule to every method that

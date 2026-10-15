@@ -84,8 +84,8 @@
   `DatabaseManager::get_or_create_repo`), so a tenant cannot name a server
   path through it. AgentHarborFS branches allocate in the server's own
   storage root (`workspace_path: None`) and their file routes validate
-  relative paths. Imports have a separate blob-visibility defect:
-  `issues/2026-10-12-an-ahr-import-manifest-makes-any-stored-blob-readable.org`.
+  relative paths. Imports had a separate blob-visibility defect, fixed by
+  Batch S1 (`specs/Hosted-Tenant-Isolation.md` design rule 12).
   The task-state routes are
   `issues/2026-10-12-hosted-task-state-is-not-served-from-the-sessions-executor.org`.
 

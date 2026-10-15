@@ -861,6 +861,12 @@
       =session/new= places the session under the caller's active team, as
       =POST /api/v1/sessions= does (Batch S1; measured before the fix: org B
       loaded, prompted, paused, resumed and cancelled org A's sessions).
+    - [X] An AHR import credits its importer only with blobs it holds (carried
+      in its upload, or fetched from its source and verified): the blob route,
+      the import's AHR export, its status and prefetch counts and a share of it
+      no longer serve another organization's blob a manifest merely names. An
+      import manifest with an entry under a file or symlink entry, or a path
+      named twice, is refused (Batch S1, HTI design rule 12).
     - [ ] Hosted snapshots, moments, checkpoints and seek on the session's
       executor
       ([[file:../issues/2026-10-10-hosted-session-snapshots-cannot-run-on-the-sessions-executor.org][issue]]).
@@ -877,6 +883,12 @@
       status: passing
     - test_name: hosted_byo_acp_session_methods_answer_another_orgs_session_as_not_found
       description: org B naming org A's ACP and task sessions in every session method gets exactly the not-found answer of a missing id, changes nothing and receives no update; a teamless member gets REST's 404 answer for a team session; a removed member is refused
+      status: passing
+    - test_name: an_uploaded_ahr_manifest_reads_only_the_blobs_its_upload_carried
+      description: a manifest naming another org's hash yields no blob, export, status, prefetch or share access to it; each org still reads what it stored
+      status: passing
+    - test_name: an_import_manifest_entry_under_a_symlink_entry_is_refused
+      description: a manifest entry under a symlink or file entry, or a path named twice, is refused with 400 before anything is materialized
       status: passing
     - test_name: hosted_byo_acp_session_new_binds_the_callers_org_and_is_placed
       description: ACP session/new ignores a forged tenantId and is placed on the caller's org's executor; a member removed from the organization is refused session/new and session/list over ACP, as over REST
