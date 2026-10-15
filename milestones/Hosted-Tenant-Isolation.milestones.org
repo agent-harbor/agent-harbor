@@ -867,6 +867,13 @@
       no longer serve another organization's blob a manifest merely names. An
       import manifest with an entry under a file or symlink entry, or a path
       named twice, is refused (Batch S1, HTI design rule 12).
+    - [X] The manager harness's SDK token is minted at dispatch, never stored
+      in its assignment row, expires with the dispatch, and a finished command
+      keeps no credential value; a recovered dispatch refreshes a still-queued
+      command's credentials (Batch S1, HTI design rule 14).
+    - [ ] An executor's credentials are not plaintext in its durable command
+      while it runs
+      ([[file:../issues/2026-10-14-an-executors-credentials-are-plaintext-in-its-durable-command-while-it-runs.org][issue]]).
     - [ ] Hosted snapshots, moments, checkpoints and seek on the session's
       executor
       ([[file:../issues/2026-10-10-hosted-session-snapshots-cannot-run-on-the-sessions-executor.org][issue]]).
@@ -883,6 +890,9 @@
       status: passing
     - test_name: hosted_byo_acp_session_methods_answer_another_orgs_session_as_not_found
       description: org B naming org A's ACP and task sessions in every session method gets exactly the not-found answer of a missing id, changes nothing and receives no update; a teamless member gets REST's 404 answer for a team session; a removed member is refused
+      status: passing
+    - test_name: hosted_byo_manager_harness_sdk_token_is_never_stored_in_plaintext
+      description: the assignment's stored request holds no SDK token; after a restart the queued command carries a token the restarted server accepts; the finished command keeps no credential value
       status: passing
     - test_name: an_uploaded_ahr_manifest_reads_only_the_blobs_its_upload_carried
       description: a manifest naming another org's hash yields no blob, export, status, prefetch or share access to it; each org still reads what it stored

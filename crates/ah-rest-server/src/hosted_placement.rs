@@ -380,6 +380,17 @@ pub async fn task_executor(
     Ok(None)
 }
 
+/// The credential a placed `manager-harness` session receives as
+/// `AH_SDK_TOKEN`: a task-scoped SDK bearer.
+///
+/// It is minted when the command is dispatched ([`dispatch_request`]) and is
+/// never part of a placed request: that request is persisted in the
+/// session's `hosted_executor_assignments` row so any replica can recover it,
+/// and a durable row must never become a standing credential store
+/// (`specs/Durable-Execution-State-and-HA.md` §4, "No long-lived secrets in
+/// durable payloads").
+pub const SDK_TOKEN_ENV: &str = "AH_SDK_TOKEN";
+
 /// The `ExecuteAgent` request a placed session's executor receives.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_agent_request(
@@ -459,6 +470,9 @@ pub async fn place_session(
         executor_id,
         request,
     } = placed;
+    // Whatever built the request, the persisted request and the job carry no
+    // dispatch-minted bearer: `dispatch_request` mints it at every dispatch.
+    let request = without_dispatch_minted_credentials(request);
     let session_id = record.id.clone();
     let org_id = tenant.org_id().as_ref().to_string();
     record.task_id = task_id.clone();
@@ -565,7 +579,7 @@ pub fn spawn_jobs(state: &AppState, tenant: &TenantContext, jobs: Vec<HostedByoE
 
 async fn run_job(state: AppState, tenant: TenantContext, job: HostedByoExecutionJob) {
     let session_id = job.session_id.clone();
-    execute_job(&state, job).await;
+    execute_job(&state, &tenant, job).await;
     if let Err(err) = reconcile_task(&state, &tenant, &session_id).await {
         tracing::error!(session_id, error = %err, "failed to reconcile hosted task outcome");
     }
@@ -592,10 +606,90 @@ async fn append_log(state: &AppState, session_id: &str, level: SessionLogLevel, 
     }
 }
 
+/// A placed request without the credentials minted at dispatch
+/// ([`SDK_TOKEN_ENV`]).
+fn without_dispatch_minted_credentials(mut request: PullRpcRequest) -> PullRpcRequest {
+    if let PullRpcRequest::ExecuteAgent { credential_env, .. } = &mut request {
+        credential_env.retain(|entry| entry.name != SDK_TOKEN_ENV);
+    }
+    request
+}
+
+/// The request a placed session's executor receives at this dispatch.
+///
+/// A `manager-harness` session is given a task-scoped SDK token minted now,
+/// by the replica that dispatches it, for the task the session's durable row
+/// names. Minting at dispatch keeps the bearer out of the assignment's stored
+/// request, and a dispatch recovered after a restart carries a token the
+/// recovering replica issued rather than one a stopped process signed. The
+/// token expires with the dispatch it serves
+/// ([`crate::executor_routing::EXECUTE_AGENT_TIMEOUT`]); the durable command
+/// that carries it to the executor has its credential values removed once it
+/// finishes (`DurableExecutorPullClient`).
+async fn dispatch_request(
+    state: &AppState,
+    tenant: &TenantContext,
+    job: &HostedByoExecutionJob,
+) -> anyhow::Result<PullRpcRequest> {
+    let mut request = without_dispatch_minted_credentials(job.request.clone());
+    let PullRpcRequest::ExecuteAgent {
+        agent,
+        credential_env,
+        ..
+    } = &mut request
+    else {
+        return Ok(request);
+    };
+    if agent.as_str() != ah_executor_control_proto::MANAGER_HARNESS_AGENT {
+        return Ok(request);
+    }
+    let session = ah_local_db::SessionStore::new(state.background_db.pool(), tenant)
+        .get(&job.session_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the manager-harness session has no durable row"))?;
+    let task_id = session
+        .task_id
+        .ok_or_else(|| anyhow::anyhow!("the manager-harness session belongs to no task"))?;
+    let token = state
+        .sdk_tokens
+        .expiring_in(crate::executor_routing::EXECUTE_AGENT_TIMEOUT)
+        .mint_manager_token_for_tenant(&task_id, Some(tenant.org_id().as_ref()))
+        .map_err(|err| anyhow::anyhow!("mint the manager harness SDK token: {err}"))?;
+    credential_env.insert(
+        0,
+        AgentCredentialEnv {
+            name: SDK_TOKEN_ENV.to_string(),
+            value: token,
+        },
+    );
+    Ok(request)
+}
+
 /// Dispatch a placed session to its executor through the durable command
 /// queue, and record the executor's result as the SESSION's outcome.
-async fn execute_job(state: &AppState, job: HostedByoExecutionJob) -> bool {
+async fn execute_job(state: &AppState, tenant: &TenantContext, job: HostedByoExecutionJob) -> bool {
     let assignment_store = HostedExecutorAssignmentStore::new(state.background_db.pool());
+    let request = match dispatch_request(state, tenant, &job).await {
+        Ok(request) => request,
+        Err(err) => {
+            tracing::error!(session_id = %job.session_id, error = %err, "failed to prepare the hosted dispatch");
+            append_log(
+                state,
+                &job.session_id,
+                SessionLogLevel::Error,
+                format!("Hosted execution failed: {err}"),
+            )
+            .await;
+            let _ = crate::handlers::tasks::update_background_session_status(
+                state,
+                &job.session_id,
+                SessionStatus::Failed,
+            )
+            .await;
+            let _ = assignment_store.set_status(&job.session_id, "failed").await;
+            return false;
+        }
+    };
     if let Err(err) = assignment_store.set_status(&job.session_id, "running").await {
         tracing::error!(session_id = %job.session_id, error = %err, "failed to mark hosted assignment running");
         return false;
@@ -615,7 +709,7 @@ async fn execute_job(state: &AppState, job: HostedByoExecutionJob) -> bool {
     let background_router =
         crate::executor_routing::DurableExecutorRouter::new(state.background_db.pool().clone());
     let result = match background_router.route_session(&job.session_id).await {
-        Some(ExecutorRoute::Executor { client, .. }) => client.call(job.request).await,
+        Some(ExecutorRoute::Executor { client, .. }) => client.call(request).await,
         Some(_) | None => Err(crate::executor_routing::PullClientError::Transport(
             "durable hosted executor assignment is not routable".to_string(),
         )),

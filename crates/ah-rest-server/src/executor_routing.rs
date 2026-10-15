@@ -296,6 +296,35 @@ pub trait ExecutorPullClient: Send + Sync {
     async fn call(&self, request: PullRpcRequest) -> Result<PullRpcResponse, PullClientError>;
 }
 
+/// How long a durable `ExecuteAgent` command may wait for its result: the
+/// command's TTL, and the lifetime of the credentials minted for it
+/// (`hosted_placement::dispatch_request`).
+pub const EXECUTE_AGENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// The value a finished `ExecuteAgent` command keeps in place of each
+/// credential it delivered.
+const REDACTED_CREDENTIAL: &str = "<redacted: delivered>";
+
+/// `request` with its credential values removed: what a durable command keeps
+/// once it no longer needs to deliver them.
+fn without_credential_values(request: &PullRpcRequest) -> PullRpcRequest {
+    let mut redacted = request.clone();
+    if let PullRpcRequest::ExecuteAgent {
+        credential_env,
+        credential_files,
+        ..
+    } = &mut redacted
+    {
+        for entry in credential_env.iter_mut() {
+            entry.value = REDACTED_CREDENTIAL.to_string();
+        }
+        for file in credential_files.iter_mut() {
+            file.contents_utf8 = REDACTED_CREDENTIAL.to_string();
+        }
+    }
+    redacted
+}
+
 /// Production router for the split hosted HTTP/gateway topology.
 ///
 /// A route lookup is a database read; an RPC is a durable command enqueue plus
@@ -314,7 +343,7 @@ impl DurableExecutorRouter {
             pool,
             request_database: None,
             command_timeout: std::time::Duration::from_secs(120),
-            execution_timeout: std::time::Duration::from_secs(24 * 60 * 60),
+            execution_timeout: EXECUTE_AGENT_TIMEOUT,
         }
     }
 
@@ -327,7 +356,7 @@ impl DurableExecutorRouter {
             pool: database.pool().clone(),
             request_database: Some(database),
             command_timeout: std::time::Duration::from_secs(120),
-            execution_timeout: std::time::Duration::from_secs(24 * 60 * 60),
+            execution_timeout: EXECUTE_AGENT_TIMEOUT,
         }
     }
 
@@ -385,6 +414,11 @@ impl ExecutorPullClient for DurableExecutorPullClient {
         let idempotent = !execute_agent;
         let verb = request.method_name().to_string();
         let payload = serde_json::json!({ "request": request }).to_string();
+        // What the command keeps once it is finished: an `ExecuteAgent`'s
+        // credentials are delivered, not stored.
+        let finished_payload = execute_agent.then(|| {
+            serde_json::json!({ "request": without_credential_values(&request) }).to_string()
+        });
         let store = if let Some(database) = self.request_database.as_deref() {
             CommandStore::for_database(database, &self.assignment.org_id)
         } else {
@@ -406,13 +440,26 @@ impl ExecutorPullClient for DurableExecutorPullClient {
                 // accepted epoch and therefore fences any older redelivery.
                 shard_epoch: 1,
                 verb,
-                payload: Some(payload),
+                payload: Some(payload.clone()),
                 idempotent,
                 priority: 0,
                 expires_in_secs: Some(timeout.as_secs() as i64),
             })
             .await
             .map_err(|err| PullClientError::Transport(err.to_string()))?;
+        if execute_agent {
+            // The launch identity is stable, so an `ExecuteAgent` re-entered
+            // after a restart finds its command already enqueued, carrying the
+            // credentials the stopped process minted. While it still waits for
+            // delivery it carries this dispatch's instead.
+            if let Err(err) = store.replace_queued_payload(&command_id, &payload).await {
+                tracing::warn!(
+                    command_id = %command_id,
+                    error = %err,
+                    "failed to refresh a queued command with this dispatch's payload"
+                );
+            }
+        }
 
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -420,6 +467,24 @@ impl ExecutorPullClient for DurableExecutorPullClient {
                 .state_of(&command_id)
                 .await
                 .map_err(|err| PullClientError::Transport(err.to_string()))?;
+            if let (Some(state), Some(finished_payload)) =
+                (state.as_ref(), finished_payload.as_ref())
+            {
+                if state.is_terminal() {
+                    // A finished command delivers nothing more: keep no
+                    // credential in it (Durable-Execution-State-and-HA.md §4,
+                    // "No long-lived secrets in durable payloads").
+                    if let Err(err) =
+                        store.redact_finished_payload(&command_id, finished_payload).await
+                    {
+                        tracing::warn!(
+                            command_id = %command_id,
+                            error = %err,
+                            "failed to remove the delivered credentials from a finished command"
+                        );
+                    }
+                }
+            }
             match state {
                 Some(CommandState::Succeeded) => {
                     let result = store

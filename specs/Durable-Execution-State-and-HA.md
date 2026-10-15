@@ -1035,6 +1035,15 @@ SKIP LOCKED`, setting `claim_owner` + a DB-time `claim_deadline`. If a
   encrypted and short-TTL. A durable queue row must never become a standing
   credential store.
 
+  Status: a hosted `manager-harness` session's SDK token is minted at
+  dispatch and never stored in its `hosted_executor_assignments` row, expires
+  with the dispatch, and every finished `ExecuteAgent` command has its
+  credential values removed
+  ([Hosted-Tenant-Isolation.md §Engines](Hosted-Tenant-Isolation.md#engines)).
+  While the command is in flight its credentials are still inlined in
+  plaintext, not as references or encrypted values
+  (`issues/2026-10-14-an-executors-credentials-are-plaintext-in-its-durable-command-while-it-runs.org`).
+
 ### Database is the consistency authority — make it actually HA (Finding)
 
 "Postgres behind replicas" is **not** HA unless Postgres itself is. The

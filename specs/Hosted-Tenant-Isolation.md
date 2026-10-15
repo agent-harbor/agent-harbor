@@ -462,6 +462,17 @@ These are known and scheduled
   ([The server's own filesystem](#the-servers-own-filesystem)). Serving them
   from the session's workspace on its executor is the next batch. Filed as
   `issues/2026-10-12-hosted-task-state-is-not-served-from-the-sessions-executor.org`.
+- **An executor's credentials travel inline in its durable command while the
+  command is in flight.** A placed `ExecuteAgent` carries its
+  `credential_env` and `credential_files` values, the manager harness's SDK
+  token among them, in the `commands` row until the executor's result
+  finishes the command. Since Batch S1 no assignment row stores the SDK token
+  (it is minted at dispatch), the token expires with its dispatch (24 hours),
+  and a finished command keeps no credential value ([Engines](#engines)). The
+  in-flight value is still plaintext, where
+  [Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md)
+  asks for a reference or an encrypted value. Filed as
+  `issues/2026-10-14-an-executors-credentials-are-plaintext-in-its-durable-command-while-it-runs.org`.
 
 ## Known gaps
 
@@ -597,6 +608,13 @@ accessor can find them.
     names a session. Another organization's resource answers exactly as a
     missing one ([ACP tenant binding](#acp-tenant-binding)).
 
+14. **No durable row stores a standing bearer.** A credential the server
+    mints for an executor is minted at dispatch, never kept in the row that
+    lets a replica recover the work, and removed from the command that
+    delivered it once the command finishes
+    ([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md),
+    "No long-lived secrets in durable payloads"; [Engines](#engines)).
+
 ## Hosted session placement
 
 A hosted deployment runs every tenant session on one of the organization's
@@ -705,7 +723,14 @@ instead.
 its `manager-harness` agent (`ah_executor_control_proto::MANAGER_HARNESS_AGENT`),
 against the hosted API, with credentials the command carries after placement:
 
-- a task-scoped SDK token (`AH_SDK_TOKEN`);
+- a task-scoped SDK token (`AH_SDK_TOKEN`), minted when the command is
+  dispatched, by the replica that dispatches it, for the task the session's
+  durable row names (`hosted_placement::dispatch_request`). It is never part
+  of the request the assignment stores for recovery. A dispatch recovered
+  after a restart mints its own, and a command still waiting for delivery
+  carries that one instead of the stopped server's. The token expires with
+  the dispatch (24 hours, the command's TTL), and the command keeps no
+  credential value once it finishes;
 - the API base, which is the canonical front-door origin plus `/api/v1`, never
   the server's loopback (`AH_SDK_BASE_URL`);
 - `AH_TASK_ID`;

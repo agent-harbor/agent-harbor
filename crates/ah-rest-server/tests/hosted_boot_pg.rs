@@ -11822,6 +11822,168 @@ async fn hosted_byo_task_engines_run_on_the_orgs_executor_or_are_refused() {
     cell.finish().await;
 }
 
+/// The manager harness's SDK bearer is never stored in plaintext (Batch S1,
+/// item 3; `specs/Hosted-Tenant-Isolation.md` design rule 14).
+///
+/// The token is minted when the command is dispatched, so the assignment's
+/// stored request never holds it. The durable command that delivers it holds
+/// it only until it finishes. Recovery after a restart still delivers a
+/// working token: the recovering server mints its own, and a command still
+/// waiting for delivery carries that one rather than the stopped server's.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_manager_harness_sdk_token_is_never_stored_in_plaintext() {
+    let mut cell = ByoCell::new("s1-sdk-token-at-rest", false).await;
+    let (status, body) = cell
+        .post(
+            "/api/v1/tasks",
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({
+                "prompt": "S1: a manager-harness task",
+                "repo": {"mode": "none"},
+                "runtime": {"type": "local"},
+                "workspace_path": executor_workspace("s1-manager"),
+                "output": {"format": "text", "flavor": "native"},
+                "agents": [{
+                    "agent": {"software": "Codex", "version": "latest"},
+                    "model": "s1-model",
+                    "count": 1,
+                    "settings": {}
+                }],
+                "taskExecutor": {"engine": "manager-harness"}
+            }),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create the manager-harness task: {body}"
+    );
+    let task_id = body["task_id"].as_str().expect("task id").to_string();
+    let session_id = body["session_ids"][0].as_str().expect("manager session").to_string();
+    let command_id = cell
+        .assignment(&session_id)
+        .await
+        .expect("the manager session is placed")
+        .command_id;
+
+    let command_payload = |admin: AnyPool, command_id: String| async move {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT payload FROM public.commands WHERE command_id = $1",
+        )
+        .bind(command_id)
+        .fetch_optional(&admin)
+        .await
+        .expect("read the durable command")
+        .flatten()
+    };
+    let stored_request = |admin: AnyPool, session_id: String| async move {
+        sqlx::query_scalar::<_, String>(
+            "SELECT request_payload FROM public.hosted_executor_assignments WHERE session_id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(&admin)
+        .await
+        .expect("read the assignment's stored request")
+    };
+    let sdk_token_in = |text: &str| -> Option<String> {
+        let value: serde_json::Value = serde_json::from_str(text).ok()?;
+        let request = value.get("request").unwrap_or(&value);
+        request["credential_env"].as_array()?.iter().find_map(|entry| {
+            (entry["name"] == "AH_SDK_TOKEN")
+                .then(|| entry["value"].as_str().map(str::to_string))
+                .flatten()
+        })
+    };
+
+    // The first dispatch enqueued the command for the executor.
+    let first_payload = loop {
+        if let Some(payload) = command_payload(cell.admin.clone(), command_id.clone()).await {
+            break payload;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let first_token = sdk_token_in(&first_payload)
+        .expect("the dispatched command delivers the harness its SDK token");
+    let stored = stored_request(cell.admin.clone(), session_id.clone()).await;
+    cell.record(format!(
+        "assignment request_payload={stored} | first command payload carries a token: {}",
+        !first_token.is_empty()
+    ));
+    let stored_token = sdk_token_in(&stored);
+    let stored_has_first = stored.contains(&first_token);
+
+    // The server restarts before the executor claims the command.
+    cell.stop().await;
+    cell.start().await;
+    let refreshed = {
+        let until = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let payload = command_payload(cell.admin.clone(), command_id.clone())
+                .await
+                .expect("the command survives the restart");
+            if payload != first_payload || tokio::time::Instant::now() >= until {
+                break payload != first_payload;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let (command, request) = cell.claim(&cell.a).await;
+    let PullRpcRequest::ExecuteAgent { credential_env, .. } = &request else {
+        panic!("the manager harness must be delivered as an agent launch: {request:?}");
+    };
+    let delivered = credential_env
+        .iter()
+        .find(|entry| entry.name == "AH_SDK_TOKEN")
+        .map(|entry| entry.value.clone())
+        .expect("the recovered dispatch delivers an SDK token");
+    let (recovered_status, recovered_body) = cell
+        .get(
+            &format!("/api/v1/tasks/{task_id}/budget"),
+            ByoAuth::Sdk(&delivered),
+        )
+        .await;
+
+    cell.complete(&command, 0).await;
+    cell.wait_session(&session_id, "completed").await;
+    let finished = command_payload(cell.admin.clone(), command_id.clone())
+        .await
+        .expect("the finished command is retained");
+    let stored_after = stored_request(cell.admin.clone(), session_id.clone()).await;
+    cell.record(format!(
+        "refreshed={refreshed} recovered token -> {recovered_status} {recovered_body} | \
+         finished command payload={finished} | assignment after={stored_after}"
+    ));
+    cell.finish().await;
+
+    assert_eq!(
+        stored_token, None,
+        "the assignment's stored request holds the SDK bearer"
+    );
+    assert!(
+        !stored_has_first
+            && !stored_after.contains(&first_token)
+            && !stored_after.contains(&delivered),
+        "the assignment's stored request holds a delivered SDK bearer"
+    );
+    assert!(
+        refreshed,
+        "the recovered dispatch left the stopped server's credential in the queued command"
+    );
+    assert_eq!(
+        recovered_status,
+        StatusCode::OK,
+        "the token a recovered dispatch delivers must work against the server that recovered it"
+    );
+    assert!(
+        !finished.contains(&first_token) && !finished.contains(&delivered),
+        "the finished command still holds the SDK bearer: {finished}"
+    );
+    assert!(
+        finished.contains("AH_TASK_ID") && finished.contains("manager-harness"),
+        "the finished command keeps what it was, only without credential values: {finished}"
+    );
+}
+
 /// Session branches (P1): a hosted branch never materializes its parent's
 /// snapshot on the hosted server and never creates a session the server could
 /// run. Until the executor protocol can fork a workspace on the parent's

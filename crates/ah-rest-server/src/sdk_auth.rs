@@ -102,6 +102,16 @@ impl SdkTokenIssuer {
         }
     }
 
+    /// The same issuer (same signing key), minting tokens that expire `ttl`
+    /// after they are minted instead of the default 30 days. A token that is
+    /// delivered through a durable row is bounded to the work it serves.
+    pub fn expiring_in(&self, ttl: std::time::Duration) -> Self {
+        Self {
+            secret: Arc::clone(&self.secret),
+            ttl_secs: i64::try_from(ttl.as_secs()).unwrap_or(DEFAULT_TOKEN_TTL_SECS),
+        }
+    }
+
     /// Mint a manager-scoped SDK token for one task.
     pub fn mint_manager_token(&self, task_id: &str) -> Result<String, ServerError> {
         self.mint_manager_token_for_tenant(task_id, None)
