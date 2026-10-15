@@ -797,11 +797,30 @@ impl Reaper {
         // SAFETY: one-byte buffer; owned socket.
         while unsafe { libc::recv(fd, (&mut byte as *mut u8).cast(), 1, libc::MSG_DONTWAIT) } == 1 {
         }
-        // SAFETY: one byte from a local; owned socket.
-        if unsafe { libc::send(fd, (&command as *const u8).cast(), 1, SEND_FLAGS) } != 1 {
-            return None;
-        }
         let deadline = Instant::now() + COMMAND_TIMEOUT;
+        // The owner's end is non-blocking outside Linux (see `socket_pair`),
+        // so even one byte is refused while the reaper is not reading. Bound
+        // it by the same timeout as the reply rather than blocking.
+        loop {
+            // SAFETY: one byte from a local; owned socket.
+            let written = unsafe { libc::send(fd, (&command as *const u8).cast(), 1, SEND_FLAGS) };
+            if written == 1 {
+                break;
+            }
+            let refused = io::Error::last_os_error();
+            if written >= 0
+                || !matches!(
+                    refused.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                )
+            {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || !wait_for(fd, libc::POLLOUT, remaining) {
+                return None;
+            }
+        }
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() || !wait_for(fd, libc::POLLIN, remaining) {
@@ -1190,6 +1209,23 @@ fn socket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
             )
         };
         if set != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Darwin's `send` IGNORES `MSG_DONTWAIT` on an `AF_UNIX` socket: it
+        // blocks until the whole buffer is queued, however the call asked.
+        // Measured on macOS 25 with a `socketpair`, 1 MiB at a time and no
+        // reader: with `MSG_DONTWAIT` the first `send` never returns, while
+        // `O_NONBLOCK` refuses with `EAGAIN` after 8192 bytes. So the flag
+        // has to live on the descriptor, or `Reaper::send_all` cannot honour
+        // its deadline and a launch plan sent to a reaper that stopped
+        // reading hangs the owner instead of timing out.
+        // SAFETY: plain syscalls on an owned fd.
+        let flags = unsafe { libc::fcntl(owner.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: as above.
+        if unsafe { libc::fcntl(owner.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
             return Err(io::Error::last_os_error());
         }
     }
