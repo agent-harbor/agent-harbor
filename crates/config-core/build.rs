@@ -352,6 +352,12 @@ mod schema {
         /// Self-hosted address template using `{slug}` and `{purpose}`, e.g.
         /// `agents+{slug}.{purpose}@example.com`. Mutually exclusive with `mail-domain`.
         pub address_template: Option<String>,
+        /// Largest raw message (bytes) the server's inbound message API accepts;
+        /// default 26214400 (25 MiB).
+        pub max_message_bytes: Option<u64>,
+        /// Allowed clock difference (seconds) of an inbound message API signature
+        /// timestamp; default 300.
+        pub signature_window_seconds: Option<u64>,
     }
 
     /// The root configuration schema

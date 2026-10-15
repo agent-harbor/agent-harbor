@@ -2190,6 +2190,15 @@ impl Server {
                 "/chat/email/relay-webhook/:secret",
                 post(handlers::email_relay::relay_webhook),
             )
+            // Inbound Email M2: the provider-neutral inbound message API.
+            // Adapters authenticate with their own request signature (the
+            // route is tenant-exempt) and the handler enforces its own,
+            // configurable size limit while streaming the body, so axum's
+            // default 2 MiB extractor limit is lifted here.
+            .route(
+                "/inbound-email/messages",
+                post(handlers::inbound_email::receive_message).layer(DefaultBodyLimit::disable()),
+            )
             // Email-Channel M3: admin listing of quarantined messages.
             .route(
                 "/chat/email/quarantine",

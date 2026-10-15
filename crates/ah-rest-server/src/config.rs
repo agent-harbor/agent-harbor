@@ -495,6 +495,21 @@ pub struct ServerConfig {
     /// channel tokens.  Production deployments **must** set this.
     pub token_encryption_key_path: Option<PathBuf>,
 
+    /// Inbound Email M2: the `[inbound-email]` section — the deployment's
+    /// inbound address model (`mail-domain` / `address-template`, used to
+    /// route envelope recipients) and the inbound message API's limits
+    /// (`max-message-bytes`, `signature-window-seconds`). Validated when the
+    /// server's dependencies are built.
+    pub inbound_email: ah_config_types::inbound_email::InboundEmailConfig,
+
+    /// Inbound Email M2: the inbound message API's adapter keys. Secrets, so
+    /// never read from the configuration file: the binary fills them from the
+    /// runtime-secret environment (`AH_INBOUND_EMAIL_KEYS`,
+    /// `AH_INBOUND_EMAIL_REVOKED_KEY_IDS`) with
+    /// [`Self::with_inbound_email_env`]. Empty by default, which refuses every
+    /// request. `Debug` lists key ids only.
+    pub inbound_email_keys: crate::inbound_email::keyring::InboundEmailKeyring,
+
     /// Where the shared platform-bot token is read from at startup (M2
     /// of the Telegram-Chat initiative).  When `None`, the server runs
     /// with no platform bot configured — useful for development against
@@ -927,6 +942,8 @@ impl Default for ServerConfig {
             rendezvous_url: None,
             workspace_root: None,
             token_encryption_key_path: None,
+            inbound_email: ah_config_types::inbound_email::InboundEmailConfig::default(),
+            inbound_email_keys: crate::inbound_email::keyring::InboundEmailKeyring::empty(),
             platform_bot_token_source: None,
             public_base_url: None,
             max_branded_bots_per_tenant: DEFAULT_MAX_BRANDED_BOTS_PER_TENANT,
@@ -1511,6 +1528,10 @@ pub struct TomlConfig {
 
     #[serde(default)]
     pub rendezvous: TomlRendezvousConfig,
+
+    /// `[inbound-email]`: inbound address model and inbound message API limits.
+    #[serde(default, rename = "inbound-email")]
+    pub inbound_email: Option<ah_config_types::inbound_email::InboundEmailConfig>,
 }
 
 /// Server section of TOML config
@@ -1688,6 +1709,31 @@ impl ServerConfig {
         self
     }
 
+    /// Install the inbound message API's adapter keys from the runtime-secret
+    /// environment values `AH_INBOUND_EMAIL_KEYS` and
+    /// `AH_INBOUND_EMAIL_REVOKED_KEY_IDS` (either may be absent). A malformed
+    /// value is an error, so a typo cannot silently disable or weaken a key.
+    pub fn with_inbound_email_env(
+        mut self,
+        keys: Option<&str>,
+        revoked_key_ids: Option<&str>,
+    ) -> Result<Self, String> {
+        self.inbound_email_keys =
+            crate::inbound_email::keyring::InboundEmailKeyring::from_env_values(
+                keys,
+                revoked_key_ids,
+            )?;
+        Ok(self)
+    }
+
+    /// [`Self::with_inbound_email_env`] over the process environment: what the
+    /// `ah-rest-server` binary and the `ah` daemon call at startup.
+    pub fn with_inbound_email_process_env(mut self) -> Result<Self, String> {
+        self.inbound_email_keys =
+            crate::inbound_email::keyring::InboundEmailKeyring::from_process_env()?;
+        Ok(self)
+    }
+
     /// Load configuration from a TOML file and merge with the current config.
     ///
     /// Values from the TOML file override the current configuration.
@@ -1804,6 +1850,10 @@ impl ServerConfig {
 
         if let Some(ref url) = toml.execution.default_llm_provider_url {
             config.execution.default_llm_provider_url = Some(url.clone());
+        }
+
+        if let Some(inbound_email) = &toml.inbound_email {
+            config.inbound_email = inbound_email.clone();
         }
 
         if let Some(starting_point) = &toml.starting_point {

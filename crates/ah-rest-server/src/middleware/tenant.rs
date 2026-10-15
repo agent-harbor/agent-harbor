@@ -384,6 +384,10 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         // the hosted cookie/JWT tenant resolver.
         || path == "/api/v1/executors/enroll"
         || path.starts_with("/api/v1/executors/bootstrap-pickup/")
+        // Inbound Email M2: mail adapters authenticate every request with
+        // their own HMAC signature (Communication-Channels.md "The inbound
+        // message API"); there is no user session or tenant to resolve.
+        || path == "/api/v1/inbound-email/messages"
         // M15: generic social provider start/callback (GitHub, Google, Apple,
         // Microsoft, GitLab) are pre-session like the github + SSO routes.
         || is_public_social_path(path)
@@ -1482,6 +1486,8 @@ mod tests {
         assert!(is_tenant_exempt_path("/api/v1/auth/logout"));
         assert!(is_tenant_exempt_path("/api/v1/auth/sso/acme/oidc/callback"));
         assert!(is_tenant_exempt_path("/api/v1/executors/enroll"));
+        assert!(is_tenant_exempt_path("/api/v1/inbound-email/messages"));
+        assert!(!is_tenant_exempt_path("/api/v1/inbound-email/messages/x"));
         assert!(is_tenant_exempt_path(
             "/api/v1/executors/bootstrap-pickup/executor-1"
         ));

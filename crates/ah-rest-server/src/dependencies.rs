@@ -3759,6 +3759,19 @@ impl DefaultServerDependencies {
         );
         let github_per_install_concurrency = config.github_per_install_concurrency;
         let enrollment_service = build_enrollment_service(&config, Arc::clone(&db)).await?;
+        // Inbound Email M2: the inbound message API keeps its replay state in
+        // the serving database (like the enrollment JTI store), so replicas
+        // sharing it share replay protection. A malformed `[inbound-email]`
+        // section refuses startup rather than running with surprising limits.
+        let inbound_email = Arc::new(
+            crate::inbound_email::InboundEmailApi::from_config(
+                &config.inbound_email,
+                config.inbound_email_keys.clone(),
+                Arc::clone(&db),
+            )
+            .map_err(anyhow::Error::msg)
+            .context("configuring the inbound message API")?,
+        );
         let executor_session_router: Option<
             Arc<dyn crate::executor_routing::ExecutorSessionRouter>,
         > = config.platform.byo_executor_enabled.then(|| {
@@ -3917,6 +3930,7 @@ impl DefaultServerDependencies {
             // DMARC enforcer pushes onto it; the admin endpoint reads
             // from it.
             email_quarantine: std::sync::Arc::new(crate::email_inbound::QuarantineStore::new()),
+            inbound_email,
             email_supervisor: None,
             // WhatsApp-Channel M1: dispatcher + per-row resolver
             // default to `None` so the webhook handler 200-accepts

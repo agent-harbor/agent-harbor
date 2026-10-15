@@ -4966,6 +4966,19 @@ not a marketplace-specific RPC.
     `remediationFile` (file reference) — reported under
     `disabled` — so a session in progress is never silently broken.
 
+#### Inbound Email
+
+- `POST /api/v1/inbound-email/messages` → the provider-neutral inbound message
+  API through which mail adapters (the hosted Cloudflare Email Worker, an
+  operator's MTA hook) deliver raw RFC 5322 messages, with the SMTP envelope in
+  `X-AH-Envelope-*` headers and an HMAC-SHA256 request signature
+  (`X-AH-Signature`) under a per-adapter key. Not a user endpoint: it is exempt
+  from session / tenant authentication and authenticates every request by its
+  signature. Answers `202`, `400`, `401`, `413` or a retryable `503`. The
+  authoritative contract — headers, canonical signing string with a test
+  vector, retry deduplication, sender verification — is
+  [Communication-Channels.md §"The inbound message API"](../Communication-Channels.md#inbound-email-agent-mailboxes).
+
 ### Authentication Examples
 
 - API Key: `Authorization: ApiKey <token>`

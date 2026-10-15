@@ -87,6 +87,7 @@ use utoipa::OpenApi;
         crate::handlers::execution_profiles::preview_execution_profile,
         crate::handlers::execution_profiles::publish_execution_profile,
         crate::handlers::execution_profiles::get_execution_profile_revision,
+        crate::handlers::inbound_email::receive_message,
     ),
     components(
         schemas(

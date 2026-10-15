@@ -16,7 +16,19 @@
 //!   single-user form `"{purpose}@ah.example.com"`, or plus-addressing on an
 //!   existing mailbox `"agents+{slug}.{purpose}@example.com"`.
 //!
-//! This crate only carries the raw strings so the schema can validate the
+//! Two further keys tune the server's provider-neutral inbound message API
+//! (`POST /api/v1/inbound-email/messages`, `Communication-Channels.md`
+//! §"The inbound message API"):
+//!
+//! * `inbound-email.max-message-bytes` — the largest raw message the API
+//!   accepts (default [`DEFAULT_MAX_MESSAGE_BYTES`], 25 MiB, the maximum
+//!   message size of Cloudflare Email Routing); larger requests are answered
+//!   `413`.
+//! * `inbound-email.signature-window-seconds` — how far a request's signature
+//!   timestamp may be from the server clock (default
+//!   [`DEFAULT_SIGNATURE_WINDOW_SECONDS`], five minutes).
+//!
+//! This crate only carries the raw values so the schema can validate the
 //! section's *shape*; the template grammar is parsed and enforced by
 //! `ah_credentials::inbound_address::AddressTemplate::from_config`, which also
 //! refuses a section that sets both keys. Neither key has a default: a
@@ -24,6 +36,27 @@
 //! minting addresses on somebody else's domain.
 
 use serde::{Deserialize, Serialize};
+
+/// Default of `inbound-email.max-message-bytes`: 25 MiB, the largest message
+/// Cloudflare Email Routing delivers
+/// (<https://developers.cloudflare.com/email-routing/limits/>).
+pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 25 * 1024 * 1024;
+
+/// Smallest accepted `inbound-email.max-message-bytes` (64 KiB).
+pub const MIN_MAX_MESSAGE_BYTES: u64 = 64 * 1024;
+
+/// Largest accepted `inbound-email.max-message-bytes` (100 MiB). The API holds
+/// one message in memory while it verifies it.
+pub const MAX_MAX_MESSAGE_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Default of `inbound-email.signature-window-seconds`: five minutes.
+pub const DEFAULT_SIGNATURE_WINDOW_SECONDS: u64 = 300;
+
+/// Smallest accepted `inbound-email.signature-window-seconds`.
+pub const MIN_SIGNATURE_WINDOW_SECONDS: u64 = 30;
+
+/// Largest accepted `inbound-email.signature-window-seconds` (one hour).
+pub const MAX_SIGNATURE_WINDOW_SECONDS: u64 = 3600;
 
 /// The `[inbound-email]` configuration section.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -47,6 +80,51 @@ pub struct InboundEmailConfig {
     /// Key: `inbound-email.address-template`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub address_template: Option<String>,
+
+    /// The largest raw message, in bytes, the inbound message API accepts;
+    /// larger requests are answered `413`. Between [`MIN_MAX_MESSAGE_BYTES`]
+    /// and [`MAX_MAX_MESSAGE_BYTES`]; defaults to [`DEFAULT_MAX_MESSAGE_BYTES`].
+    ///
+    /// Key: `inbound-email.max-message-bytes`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_message_bytes: Option<u64>,
+
+    /// How many seconds an inbound message API signature timestamp may differ
+    /// from the server clock, in either direction. Between
+    /// [`MIN_SIGNATURE_WINDOW_SECONDS`] and [`MAX_SIGNATURE_WINDOW_SECONDS`];
+    /// defaults to [`DEFAULT_SIGNATURE_WINDOW_SECONDS`].
+    ///
+    /// Key: `inbound-email.signature-window-seconds`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature_window_seconds: Option<u64>,
+}
+
+impl InboundEmailConfig {
+    /// The effective `max-message-bytes`, validated against its bounds.
+    pub fn effective_max_message_bytes(&self) -> Result<u64, String> {
+        let value = self.max_message_bytes.unwrap_or(DEFAULT_MAX_MESSAGE_BYTES);
+        if (MIN_MAX_MESSAGE_BYTES..=MAX_MAX_MESSAGE_BYTES).contains(&value) {
+            Ok(value)
+        } else {
+            Err(format!(
+                "inbound-email.max-message-bytes must be between {MIN_MAX_MESSAGE_BYTES} and \
+                 {MAX_MAX_MESSAGE_BYTES}, got {value}"
+            ))
+        }
+    }
+
+    /// The effective `signature-window-seconds`, validated against its bounds.
+    pub fn effective_signature_window_seconds(&self) -> Result<u64, String> {
+        let value = self.signature_window_seconds.unwrap_or(DEFAULT_SIGNATURE_WINDOW_SECONDS);
+        if (MIN_SIGNATURE_WINDOW_SECONDS..=MAX_SIGNATURE_WINDOW_SECONDS).contains(&value) {
+            Ok(value)
+        } else {
+            Err(format!(
+                "inbound-email.signature-window-seconds must be between \
+                 {MIN_SIGNATURE_WINDOW_SECONDS} and {MAX_SIGNATURE_WINDOW_SECONDS}, got {value}"
+            ))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -74,6 +152,33 @@ mod tests {
         }))
         .expect_err("snake_case spelling is an unknown key");
         assert!(err.to_string().contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn inbound_email_api_limits_default_and_validate() {
+        let cfg = InboundEmailConfig::default();
+        assert_eq!(
+            cfg.effective_max_message_bytes(),
+            Ok(DEFAULT_MAX_MESSAGE_BYTES)
+        );
+        assert_eq!(
+            cfg.effective_signature_window_seconds(),
+            Ok(DEFAULT_SIGNATURE_WINDOW_SECONDS)
+        );
+        let cfg: InboundEmailConfig = serde_json::from_value(serde_json::json!({
+            "max-message-bytes": 1024,
+            "signature-window-seconds": 7200,
+        }))
+        .expect("kebab-case keys parse");
+        assert!(cfg.effective_max_message_bytes().is_err());
+        assert!(cfg.effective_signature_window_seconds().is_err());
+        let cfg: InboundEmailConfig = serde_json::from_value(serde_json::json!({
+            "max-message-bytes": 1_048_576,
+            "signature-window-seconds": 60,
+        }))
+        .expect("kebab-case keys parse");
+        assert_eq!(cfg.effective_max_message_bytes(), Ok(1_048_576));
+        assert_eq!(cfg.effective_signature_window_seconds(), Ok(60));
     }
 
     #[test]

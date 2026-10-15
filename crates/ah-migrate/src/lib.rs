@@ -2360,6 +2360,10 @@ const SERVING_ALLOWED: &[&str] = &[
     "AH_EXECUTOR_SVID_CA_KEY_FILE",
     "AH_EXECUTOR_TRUST_DOMAIN",
     "AH_FRONT_DOOR_ORIGIN_HOSTS",
+    // Inbound message API adapter keys (Communication-Channels.md "The
+    // inbound message API").
+    "AH_INBOUND_EMAIL_KEYS",
+    "AH_INBOUND_EMAIL_REVOKED_KEY_IDS",
     "AH_JWT_AUDIENCE",
     "AH_JWT_ISSUER",
     "AH_JWT_SECRET",

@@ -323,7 +323,205 @@ X-AH-Signature: keyid=<id>, ts=<unix>, nonce=<random>, sig=<hex>
   infrastructure state.
 - Responses: `202` accepted for processing; `400` malformed; `401` signature
   failure; `413` over the size limit; `5xx` retryable (adapters retry with
-  backoff; the nonce makes retries safe to deduplicate).
+  backoff; the nonce makes retries safe to deduplicate). A `429` from the
+  server's front-door rate limiting is retryable like a `5xx`.
+
+Implementation: `ah_rest_server::inbound_email` (request verification, keys,
+replay store, dispatch seam), `handlers::inbound_email` (the route),
+`ah_bot_manager::adapters::email::authentication` (DKIM / DMARC). The rest of
+this part is the precise contract an adapter implements.
+
+**Request headers.** Header values are UTF-8 without control characters;
+surrounding spaces and tabs are not part of a value.
+
+| Header               | Occurrence                | Value                                                                                                                                                                                                                                                                                                                    |
+| -------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `Content-Type`       | once                      | `message/rfc822` (parameters are ignored)                                                                                                                                                                                                                                                                                |
+| `X-AH-Envelope-To`   | 1 to 50, one address each | one envelope recipient (RCPT TO) per field, in the order the provider reported them; a field holds a single `local@domain` of at most 254 octets, not a list. More recipients go in several requests, each with its own nonce (HTTP servers cap header counts; an Email Worker sees one recipient per invocation anyway) |
+| `X-AH-Envelope-From` | at most once              | MAIL FROM; empty, `<>` or absent for the null reverse-path                                                                                                                                                                                                                                                               |
+| `X-AH-Received-At`   | once                      | when the provider received the message, [RFC 3339](https://www.rfc-editor.org/rfc/rfc3339)                                                                                                                                                                                                                               |
+| `X-AH-Signature`     | once                      | `keyid=<id>, ts=<unix>, nonce=<random>, sig=<hex>` — comma-separated, optional spaces, each parameter exactly once in any order, no other parameters                                                                                                                                                                     |
+
+- `keyid`: 1-64 characters of `[A-Za-z0-9._-]`.
+- `ts`: the signing time in Unix seconds, 1-12 decimal digits.
+- `nonce`: 16-128 characters of `[A-Za-z0-9_-]`, chosen randomly (at least 96
+  bits) **once per delivery** and kept for every retry of that delivery.
+- `sig`: the HMAC-SHA256 ([RFC 2104](https://www.rfc-editor.org/rfc/rfc2104))
+  of the canonical signing string under the adapter key, as 64 hex digits.
+
+**Canonical signing string.** These fields joined by a single LF (`0x0A`), with
+no trailing LF; header values as sent (trimmed of surrounding spaces and tabs):
+
+```
+AH-INBOUND-EMAIL-V1
+<method>               uppercase: POST
+<path>                 the request path as sent on the request line, without the query string
+<ts>                   the ts= value
+<nonce>                the nonce= value
+<envelope-from>        the X-AH-Envelope-From value as sent, "<>" included (an empty line when absent)
+<received-at>          the X-AH-Received-At value
+<n>                    the number of X-AH-Envelope-To fields, in decimal
+<envelope-to 1>        each X-AH-Envelope-To value, in the order sent
+...
+<envelope-to n>
+<body-sha256>          lowercase hex SHA-256 of the request body
+```
+
+No field can contain a LF, so the string is unambiguous. The adapter key is the
+UTF-8 bytes of the configured secret.
+
+**Test vector.** Key `ah-inbound-email-test-vector-key-0001`; body (CRLF line
+endings) `From: Alice <alice@example.com>\r\nTo: alice@example.com\r\nSubject: Test vector\r\n\r\nHello.\r\n`,
+whose SHA-256 is
+`379d259df14389ab11096caf74595f3f54c750a31e3395b5a88cb42a9cba2032`; `POST
+/api/v1/inbound-email/messages`; `ts=1792065600`;
+`nonce=6f0d3c1e9a8b4f27b5d1c0e2a3f49876`; envelope sender
+`forwarder@example.com`; received at `2026-10-15T12:00:00Z`; recipients
+`alice.login-0123456789abcdefghijklmnoo@mail.agent-harbor.com` then
+`alice.manager@mail.agent-harbor.com`. The canonical string is
+
+```
+AH-INBOUND-EMAIL-V1
+POST
+/api/v1/inbound-email/messages
+1792065600
+6f0d3c1e9a8b4f27b5d1c0e2a3f49876
+forwarder@example.com
+2026-10-15T12:00:00Z
+2
+alice.login-0123456789abcdefghijklmnoo@mail.agent-harbor.com
+alice.manager@mail.agent-harbor.com
+379d259df14389ab11096caf74595f3f54c750a31e3395b5a88cb42a9cba2032
+```
+
+and the signature is
+`sig=b06684f85e7f29c832f372c8160efbb0f6c2ecc8fc8331592c947cd8ebdc8bf1`. The
+request digest (below) is
+`e522e18c71e188b2848655963ecb4103ced9cee95fc07dab72289a85b8293bd5`.
+`test_inbound_message_api_signing_string_vector`
+(`crates/ah-rest-server/tests/inbound_email_api.rs`) asserts these values.
+
+**Verification order.** Nothing about the message is examined before the
+request is authenticated:
+
+1. `Content-Type`, `X-AH-Signature` and the envelope headers are checked for
+   form: `400` (a missing `X-AH-Signature` is `401`).
+2. The key must be configured and not revoked, and `ts` within the window of
+   the server clock (`inbound-email.signature-window-seconds`, default ±300 s):
+   otherwise `401`. The body has not been read yet.
+3. The body is read up to `inbound-email.max-message-bytes` (default 25 MiB,
+   Cloudflare Email Routing's maximum message size; the existing relay webhooks
+   inherit the 2 MiB default of the HTTP framework): `413` beyond it, whether
+   declared by `Content-Length` or discovered while a chunked body streams. An
+   empty body is `400`. The HMAC is then compared in constant time: `401` on
+   mismatch.
+4. The nonce is claimed (retry semantics below).
+5. The body must parse as an RFC 5322 message with a header section (`400`);
+   the sender is verified (below) and the recipients routed through the address
+   model.
+6. The message is handed to the dispatch seam: `202 {"status":"accepted"}`.
+
+Every `401` has the same body (`{"error":"unauthorized"}`); the reason is
+logged with the key id, never the secret. `400`, `413` and `503` bodies carry a
+diagnostic. `503` carries `Retry-After`.
+
+**Retries and replays.** The replay store holds one claim per `(keyid, nonce)`
+with the **request digest** — the lowercase hex SHA-256 of the canonical
+signing string without its `<ts>` line, which identifies a delivery regardless
+of when it was signed:
+
+- a fresh nonce is claimed and the request processed;
+- the same nonce with the same digest, after the delivery was accepted, is
+  answered `202 {"status":"duplicate"}` without reprocessing — an identical
+  retry, a retry re-signed with a fresh `ts`, and a replay of captured bytes
+  within the window all land here and have no effect;
+- the same nonce with a different digest (other body, recipients, sender or
+  receipt time) is a replayed nonce: `401`;
+- the same nonce and digest while the first request is still being processed
+  is `503` (retry later);
+- a request answered `5xx` releases its claim, so the retry is processed; one
+  refused `400`/`401`/`413` before the claim never consumes the nonce. A claimed
+  request is processed to completion even if the adapter disconnects, so its
+  claim is always settled.
+
+A claim expires `signature-window-seconds` after the later of `ts` and its
+arrival — past the last instant a request with that `ts` could pass step 2 —
+and expired claims are pruned on later claims, so the store stays bounded by
+the request rate times the window. A retry after expiry needs a fresh `ts` and
+is processed again; dispatch of credential-bearing purposes is single-use
+anyway. Claims live in the server database (`inbound_email_nonces`), so
+replicas that share the hosted PostgreSQL share replay protection, and a
+restart does not reopen the window.
+
+**Adapter keys.** Runtime secrets, never configuration or infrastructure
+state: `AH_INBOUND_EMAIL_KEYS` holds comma-separated `<keyid>=<secret>`
+entries (secrets of 32-512 printable ASCII characters without spaces or commas,
+e.g. `openssl rand -hex 32`); several entries let an adapter rotate without
+downtime. `AH_INBOUND_EMAIL_REVOKED_KEY_IDS` lists key ids that are refused even
+while still listed. On the hosted platform both are variables of the serving
+environment file (allowed by `ah-migrate preflight`). A malformed value stops
+the server from starting; no keys means every request is `401`.
+
+**Sender verification (shared with every raw-message backend).** Agent Harbor
+verifies DKIM ([RFC 6376](https://www.rfc-editor.org/rfc/rfc6376)) itself and
+applies DMARC identifier alignment
+([RFC 7489](https://www.rfc-editor.org/rfc/rfc7489)); SPF is not used, because
+the connecting IP and envelope sender belong to the forwarder or adapter, not
+the author.
+
+- A message is **authenticated** when it has exactly one `From:` field naming
+  exactly one mailbox, and a `DKIM-Signature` whose `d=` is aligned with that
+  domain verifies. The authenticated identity is the `From:` domain — the value
+  `email_link` allowlists check.
+- Alignment follows the domain's DMARC `adkim=`: relaxed when it publishes no
+  policy, strict when the policy lookup failed transiently. Relaxed alignment
+  is approximated without a public-suffix list, by the subset that cannot let
+  one party authenticate as another: the signing domain must equal the From
+  domain or be a parent of it with at least two labels (whoever controls a
+  parent zone controls the child anyway). A signature by a **subdomain** of the
+  From domain is not aligned, because below a public suffix the subdomain
+  belongs to someone else (`user.duckdns.org` must not authenticate
+  `duckdns.org`); sibling subdomains are not aligned either. So the
+  approximation never authenticates a message DMARC would not.
+- The policy is looked up at `_dmarc.<From domain>` and then, if absent, its
+  parents (the DMARCbis DNS tree walk, at most 8 queries); a parent's record
+  applies its `sp=` and its `adkim=`. A message with more than 8
+  `DKIM-Signature` fields is not evaluated (unauthenticated), so one message
+  cannot cost an unbounded number of key lookups and body hashes.
+- An unauthenticated message from a domain whose policy is `p=reject` is
+  dropped (and still answered `202`: a retry cannot change the verdict) —
+  unless DMARC might pass it where the approximation cannot tell: a signature
+  whose domain shares the From domain's last two labels without being aligned
+  here (a Mailgun-style `d=mg.example.com` for `From: …@example.com`), or more
+  signatures than are evaluated. Such a message is delivered with disposition
+  `quarantine` instead. Every other unauthenticated message is delivered
+  marked unauthenticated, with the policy's disposition (`quarantine` / none);
+  handlers that act on mail refuse unauthenticated messages.
+- A transient DNS failure while fetching an aligned signature's key, with no
+  aligned signature passing, is `503` so the adapter retries. A key record
+  that cannot be used (including the empty `p=` of a revoked key) is a
+  permanent failure, not a retry.
+- Signatures with a body-length tag (`l=`) are verified over the signed
+  prefix as RFC 6376 specifies. Purpose dispatch must therefore not trust
+  content appended after that prefix; the verifier does not yet expose `l=`,
+  and purpose dispatch decides how credential-bearing purposes treat such
+  signatures.
+- The verifier is `ah_bot_manager::InboundMailAuthenticator`, built on the same
+  `cfdkim` invocation and DMARC record parser the Email Channel uses. The relay
+  webhooks and IMAP polling of the Email Channel still apply that channel's
+  per-install DMARC override to its own DKIM verdict (verified against the
+  RFC5322.From domain only); they move onto this verifier when they dispatch
+  through the purpose-dispatch path.
+
+**The dispatch seam.** An accepted message — raw bytes, envelope recipients
+with their routes (`Mailbox` with slug and purpose, `Invalid` on the mail
+domain, `ForeignDomain`, or `Unconfigured`), envelope sender, receipt time,
+adapter key id, nonce and the authentication result — is handed to an
+`InboundMessageSink`. The server's sink is a bounded in-process queue whose
+receiver purpose dispatch takes once at startup; a full queue is `503`. Purpose
+dispatch (login-link correlation, Email Channel handlers) consumes the queue
+and is not part of ingestion. Logs carry recipient counts, never addresses,
+because login addresses are secrets.
 
 **Adapters and sources** (downstream processing — DKIM verification by Agent
 Harbor itself, DMARC alignment, parsing, purpose dispatch — is shared, behind

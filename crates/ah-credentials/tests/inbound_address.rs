@@ -135,6 +135,7 @@ fn test_inbound_address_template_variants() {
             config: InboundEmailConfig {
                 mail_domain: Some(MAIL_DOMAIN.to_string()),
                 address_template: None,
+                ..InboundEmailConfig::default()
             },
             local_prefix: "alice.",
             domain: MAIL_DOMAIN,
@@ -145,6 +146,7 @@ fn test_inbound_address_template_variants() {
             config: InboundEmailConfig {
                 mail_domain: None,
                 address_template: Some("{slug}.{purpose}@ah.example.com".to_string()),
+                ..InboundEmailConfig::default()
             },
             local_prefix: "alice.",
             domain: "ah.example.com",
@@ -155,6 +157,7 @@ fn test_inbound_address_template_variants() {
             config: InboundEmailConfig {
                 mail_domain: None,
                 address_template: Some("{purpose}@ah.example.com".to_string()),
+                ..InboundEmailConfig::default()
             },
             local_prefix: "",
             domain: "ah.example.com",
@@ -165,6 +168,7 @@ fn test_inbound_address_template_variants() {
             config: InboundEmailConfig {
                 mail_domain: None,
                 address_template: Some("agents+{slug}.{purpose}@example.com".to_string()),
+                ..InboundEmailConfig::default()
             },
             local_prefix: "agents+alice.",
             domain: "example.com",
@@ -175,6 +179,7 @@ fn test_inbound_address_template_variants() {
             config: InboundEmailConfig {
                 mail_domain: None,
                 address_template: Some("agents+{purpose}@example.com".to_string()),
+                ..InboundEmailConfig::default()
             },
             local_prefix: "agents+",
             domain: "example.com",
@@ -243,6 +248,7 @@ fn test_inbound_address_template_variants() {
         AddressTemplate::from_config(&InboundEmailConfig {
             mail_domain: Some(MAIL_DOMAIN.to_string()),
             address_template: Some("{purpose}@ah.example.com".to_string()),
+            ..InboundEmailConfig::default()
         }),
         Err(InboundAddressError::ConflictingConfig)
     );

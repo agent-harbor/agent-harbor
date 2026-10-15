@@ -2768,6 +2768,12 @@ pub struct AppState {
     /// `GET /api/v1/chat/email/quarantine` reads from it.
     pub email_quarantine: std::sync::Arc<crate::email_inbound::QuarantineStore>,
 
+    /// Inbound Email M2: the provider-neutral inbound message API
+    /// (`POST /api/v1/inbound-email/messages`) — adapter keys, replay store,
+    /// sender authentication and the dispatch seam. Always populated; with no
+    /// adapter keys configured every request fails authentication.
+    pub inbound_email: std::sync::Arc<crate::inbound_email::InboundEmailApi>,
+
     /// Email-Channel M3: multi-tenant mailbox poll supervisor.
     /// `None` when no email installs are active.  Owns one
     /// per-install poll worker per `chat_org_installs` row whose

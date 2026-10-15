@@ -3238,6 +3238,7 @@ dependencies = [
  "fuser",
  "futures",
  "hex",
+ "hmac",
  "httpdate",
  "hyper 1.10.1",
  "jsonschema 0.29.1",
@@ -3293,6 +3294,7 @@ dependencies = [
  "windows-sys 0.60.2",
  "wiremock",
  "x509-parser 0.16.0",
+ "zeroize",
 ]
 
 [[package]]

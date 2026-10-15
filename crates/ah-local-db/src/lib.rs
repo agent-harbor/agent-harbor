@@ -31,6 +31,7 @@ pub mod fork_sessions;
 pub mod hook_consent;
 pub mod hosted_executor_assignments;
 pub mod image_gc_reconciliation;
+pub mod inbound_email_nonces;
 pub mod instance_leases;
 pub mod migrations;
 pub mod models;
@@ -127,6 +128,9 @@ pub use enrollment::{
     BootstrapPickupRow, BootstrapPickupStore, ConsumeJtiOutcome, EnrollmentJtiStore, IssuedSvidRow,
     IssuedSvidStore, PickupRedeemOutcome,
 };
+
+/// Replay / retry state of the provider-neutral inbound message API.
+pub use inbound_email_nonces::{InboundEmailNonceStore, NonceClaim, NonceState};
 
 /// Delegated Agent audit-log row (re-exported from the domain-types
 /// crate where the canonical definition lives; surfaced here so

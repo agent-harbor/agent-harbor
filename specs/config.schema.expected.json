@@ -476,6 +476,24 @@
             "string",
             "null"
           ]
+        },
+        "max-message-bytes": {
+          "description": "Largest raw message (bytes) the server's inbound message API accepts; default 26214400 (25 MiB).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "signature-window-seconds": {
+          "description": "Allowed clock difference (seconds) of an inbound message API signature timestamp; default 300.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "type": [

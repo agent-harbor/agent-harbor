@@ -54,17 +54,76 @@ pub async fn verify_dkim_with_resolver(
         Err(_) => return DkimResult::Fail,
     };
 
-    let logger = Logger::root(slog::Discard, slog::o!());
-    let outcome = cfdkim::verify_email_with_resolver(&logger, from_domain, &parsed, resolver).await;
-    match outcome {
-        Ok(result) => match result.summary() {
-            "pass" => DkimResult::Pass,
-            "fail" => DkimResult::Fail,
-            "neutral" => DkimResult::Neutral,
-            _ => DkimResult::Neutral,
-        },
-        Err(_err) => DkimResult::Fail,
+    match verify_signatures_for_domain(&parsed, from_domain, resolver).await {
+        DkimDomainOutcome::Pass => DkimResult::Pass,
+        DkimDomainOutcome::Fail(_) | DkimDomainOutcome::TempError(_) => DkimResult::Fail,
+        DkimDomainOutcome::NoSignature => DkimResult::Neutral,
     }
+}
+
+/// Result of verifying the `DKIM-Signature` headers that name one signing
+/// domain (`d=`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DkimDomainOutcome {
+    /// At least one signature for the domain verified
+    /// ([RFC 6376 §6.1](https://www.rfc-editor.org/rfc/rfc6376#section-6.1)).
+    Pass,
+    /// Signatures for the domain were present and none verified; the string
+    /// is the verifier's last reason (no key material, no message content).
+    Fail(String),
+    /// The public key could not be retrieved because DNS failed transiently
+    /// (RFC 6376 §6.1.2 TEMPFAIL); the verdict may change on retry.
+    TempError(String),
+    /// No signature names the domain.
+    NoSignature,
+}
+
+/// Verify every `DKIM-Signature` header of `parsed` whose `d=` tag is
+/// `signing_domain`, using `resolver` for the `<selector>._domainkey.<d>`
+/// key records. The single place the email adapter invokes `cfdkim`, shared by
+/// the chat-channel path ([`verify_dkim_with_resolver`]) and the inbound-mail
+/// authenticator ([`super::authentication`]).
+pub async fn verify_signatures_for_domain(
+    parsed: &mailparse::ParsedMail<'_>,
+    signing_domain: &str,
+    resolver: Arc<dyn Lookup>,
+) -> DkimDomainOutcome {
+    let logger = Logger::root(slog::Discard, slog::o!());
+    match cfdkim::verify_email_with_resolver(&logger, signing_domain, parsed, resolver).await {
+        Ok(result) => match result.summary() {
+            "pass" => DkimDomainOutcome::Pass,
+            "fail" => match result.error() {
+                // cfdkim reports a transient DNS failure as KeyUnavailable
+                // (see `cfdkim::dns::from_tokio_resolver`), but also a key
+                // record it cannot decode, which is permanent.
+                Some(DKIMError::KeyUnavailable(reason)) if !is_unusable_key_record(&reason) => {
+                    DkimDomainOutcome::TempError(reason)
+                }
+                Some(err) => DkimDomainOutcome::Fail(err.to_string()),
+                None => DkimDomainOutcome::Fail("signature did not verify".to_string()),
+            },
+            _ => DkimDomainOutcome::NoSignature,
+        },
+        Err(err) => DkimDomainOutcome::Fail(err.to_string()),
+    }
+}
+
+/// Message prefixes with which `cfdkim` 0.3 reports a published key record it
+/// cannot decode as [`DKIMError::KeyUnavailable`] (`cfdkim/src/public_key.rs`).
+/// The empty `p=` of a revoked key
+/// ([RFC 6376 §3.6.1](https://www.rfc-editor.org/rfc/rfc6376#section-3.6.1))
+/// lands here too. These are PERMFAIL (RFC 6376 §6.1.2), not DNS trouble:
+/// retrying cannot change them, so they must not be reported as transient.
+const UNUSABLE_KEY_RECORD_PREFIXES: &[&str] = &[
+    "failed to decode public key",
+    "failed to parse public key",
+    "failed to convert public key",
+];
+
+/// Whether a `KeyUnavailable` reason describes an unusable key record rather
+/// than a failed DNS query.
+fn is_unusable_key_record(reason: &str) -> bool {
+    UNUSABLE_KEY_RECORD_PREFIXES.iter().any(|prefix| reason.starts_with(prefix))
 }
 
 /// Quick scan for the DKIM-Signature header.  Avoids paying for a

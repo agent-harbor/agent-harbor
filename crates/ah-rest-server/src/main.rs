@@ -84,6 +84,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("AH_API_KEY").ok(),
     );
 
+    // Inbound Email M2: adapter keys of the inbound message API arrive as
+    // runtime secrets (the serving environment file), never in the TOML.
+    config = config
+        .with_inbound_email_process_env()
+        .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
+
     // Real-hosted platform-plane environment. Resolve the three serving-only DSNs
     // and reject every legacy migration/owner variable before `Server::new`
     // constructs dependencies (and therefore before any database connection).
