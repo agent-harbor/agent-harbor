@@ -12143,6 +12143,23 @@ async fn hosted_byo_executor_credentials_reach_the_executor_only_through_a_singl
         );
     }
 
+    // The assignment row a recovering replica re-dispatches from never holds
+    // the SDK token (Batch S1): the token is minted at each dispatch.
+    let stored_request = |admin: AnyPool, session_id: String| async move {
+        sqlx::query_scalar::<_, String>(
+            "SELECT request_payload FROM public.hosted_executor_assignments WHERE session_id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(&admin)
+        .await
+        .expect("read the assignment's stored request")
+    };
+    let stored_before = stored_request(cell.admin.clone(), session_id.clone()).await;
+    assert!(
+        !stored_before.contains("AH_SDK_TOKEN"),
+        "the assignment's stored request holds the SDK token: {stored_before}"
+    );
+
     // A restart while the command still waits for delivery re-mints it.
     cell.stop().await;
     cell.start().await;
@@ -12323,6 +12340,11 @@ async fn hosted_byo_executor_credentials_reach_the_executor_only_through_a_singl
     assert!(
         !finished.contains(&reference) && !finished.contains(&token),
         "the finished command still holds its reference or token: {finished}"
+    );
+    let stored_after = stored_request(cell.admin.clone(), session_id.clone()).await;
+    assert!(
+        !stored_after.contains("AH_SDK_TOKEN"),
+        "the assignment's stored request holds the SDK token after recovery: {stored_after}"
     );
     assert!(
         finished.contains("manager-harness"),
