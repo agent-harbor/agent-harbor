@@ -99,8 +99,14 @@ not exist:
 
 1. ✓ Give each `workspaces` row a `uid` holding the ULID; existing integer IDs remain
    internal keys so `sessions.workspace_id` and the extras-defaults DB scope keep
-   working. Replace the global `UNIQUE(name)` with uniqueness per owning team, so
-   two teams may use the same name ([Workspaces](Workspaces.md#multi-tenant-scoping)).
+   working. Replace **both** name-uniqueness constraints — the global `UNIQUE(name)`
+   (the named constraint `workspaces_name_key` on PostgreSQL) and the
+   per-organization `idx_workspaces_tenant_unique_name` — with uniqueness per owning
+   team, so two teams of one organization may use the same name
+   ([Workspaces](Workspaces.md#multi-tenant-scoping)). The replacement keys on
+   `COALESCE(team_id, '')`, because `team_id` is NULL for an organization-level
+   workspace and NULLs are distinct in a plain unique index, which would exempt
+   those rows from the constraint entirely.
    Done by `20261011000001_workspace_catalog`; rows that predate it get random
    identities in ULID form.
 2. ✓ Map `tasks.workspace_path` and `sessions.workspace_path` values to workspace IDs
