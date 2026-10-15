@@ -313,9 +313,21 @@ fn rust_plugin_host_restart_generation_and_stable_recovery() {
                 .filter(|(_, _, probe)| *probe)
                 .map(|(_, delay, _)| *delay)
                 .collect();
+            // Two conditions, reported apart: a run that observed too few
+            // probe cool-downs says nothing about the jitter source, and
+            // conflating them reports "jitter varies between restarts" for a
+            // schedule whose delays plainly differ. On the Linux runners this
+            // failed with exactly two delays, 2.5308s and 2.7042s -- not
+            // constant jitter at all, just one probe short.
             check!(
                 log,
-                probe_delays.len() >= 3 && probe_delays.windows(2).any(|pair| pair[0] != pair[1]),
+                probe_delays.len() >= 3,
+                "a jitter judgement needs at least three probe cool-downs, got {}: {probe_delays:?}",
+                probe_delays.len()
+            );
+            check!(
+                log,
+                probe_delays.windows(2).any(|pair| pair[0] != pair[1]),
                 "jitter varies between restarts: {probe_delays:?}"
             );
             let episodes: std::collections::BTreeSet<u64> = sink
