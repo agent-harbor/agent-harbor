@@ -59,9 +59,25 @@
      process whose =/proc/<pid>/stat= is =Hidden= or =Unknown= — one unreadable process
      anywhere in the table is enough, and a busy GPU host has many processes of other users.
 
-  Falsified on the way, so that nobody repeats it: the =/proc/<pid>/stat= parser is *not*
-  confused by a =comm= containing parentheses (systemd's =(sd-pam)=). Both =parse_stat= and
-  =parse_state= take =rposition= of =b')'=, which is correct.
+  =Walker::verify_dead= refuses in five ways, and three of them are ruled out by reading,
+  so that nobody re-walks them:
+
+  - =!guard.members_complete()= -- the guard losing a member it proved. Not this: members are
+    lost only when =Guard::record= has no room, =INITIAL_MEMBERS= is 4096, and these trees have
+    two or three members.
+  - the entries buffer exhausted -- =push_listed= clears =complete= for a =Probe::Live= it has
+    no room for. Not this either: the reaper's walk is built with room for 32768 processes and
+    =with_capacity= sets no limit, so it grows.
+  - a process exiting during the walk. Not this: =push_listed= answers =Probe::Gone => true=
+    ("exited since it was listed: it is not part of the table"), by design, which is what makes
+    a busy host's churn harmless.
+
+  Falsified on the way too: the =/proc/<pid>/stat= parser is *not* confused by a =comm=
+  containing parentheses (systemd's =(sd-pam)=). Both =parse_stat= and =parse_state= take
+  =rposition= of =b')'=, which is correct.
+
+  So what remains is exactly =Probe::Hidden= or =Probe::Unknown= for some process -- the two
+  the diagnostic below distinguishes.
 
   Also not the cause: the runner is =gpu-server-002-agent-harbor-001=, a persistent bare-metal
   runner, not one of the ephemeral GARM guests, so this is unrelated to

@@ -1577,7 +1577,17 @@ fn a_plan_larger_than_the_socket_buffer_is_streamed() {
     logged("a_plan_larger_than_the_socket_buffer_is_streamed", |log| {
         let image = File::open("/bin/sh").map_err(|e| e.to_string())?;
         let identity = FileIdentity::of_fd(image.as_raw_fd()).ok_or("fstat failed")?;
-        let mut env = BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
+        // Inherit the development environment's `PATH`, as `exec_of` does:
+        // this script ends in `exec sleep 600`, and a Nix host provides no
+        // `sleep` under `/usr/bin` or `/bin`. With the hardcoded pair the
+        // root exited 127 ("command not found") on the Linux runners, which
+        // the test read as a short environment -- though 127 rather than its
+        // own `exit 3` is precisely the proof that both 100 KiB values DID
+        // arrive, and only `sleep` was missing.
+        let mut env = BTreeMap::from([(
+            "PATH".to_owned(),
+            std::env::var("PATH").map_err(|error| error.to_string())?,
+        )]);
         for index in 0..10 {
             env.insert(format!("AHPH_BIG_{index}"), "x".repeat(100 << 10));
         }
