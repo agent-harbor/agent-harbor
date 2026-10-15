@@ -29,7 +29,8 @@
 //!    verified — DKIM and DMARC alignment, by Agent Harbor itself
 //!    ([`ah_bot_manager::InboundMailAuthenticator`]) — and its envelope
 //!    recipients routed through the address model;
-//! 6. it is handed to the dispatch seam ([`sink`]) and acknowledged `202`. A
+//! 6. it is handed to the dispatch seam ([`sink`]) and acknowledged `202`;
+//!    purpose dispatch ([`dispatch`], [`handlers`]) consumes it from there. A
 //!    message whose From domain's DMARC policy is `p=reject` and which is not
 //!    authenticated is dropped instead (still `202`: retrying cannot change the
 //!    verdict).
@@ -38,7 +39,10 @@
 //! fetching a DKIM key, a full dispatch queue) are `503` with `Retry-After`,
 //! and release the nonce so the retry is processed.
 
+pub mod audit;
+pub mod dispatch;
 pub mod envelope;
+pub mod handlers;
 pub mod keyring;
 pub mod nonce;
 pub mod signature;
@@ -207,16 +211,29 @@ impl InboundEmailApi {
             tracing::warn!(error = %err, "inbound email: no system DNS configuration; sender verification will fail until it is available");
             InboundMailAuthenticator::unavailable("no system DNS configuration")
         });
-        let (queue, receiver) = InboundMessageQueue::new(DEFAULT_QUEUE_CAPACITY);
-        let mut api = Self::new(
+        Ok(Self::with_queue(
             settings,
             keyring,
             Arc::new(DbInboundNonceStore::new(db)),
             authenticator,
-            Arc::new(queue),
-        );
+            DEFAULT_QUEUE_CAPACITY,
+        ))
+    }
+
+    /// A service handing accepted messages to an in-process queue of
+    /// `capacity`, whose receiver purpose dispatch takes with
+    /// [`Self::take_receiver`] (the server does so at startup).
+    pub fn with_queue(
+        settings: InboundEmailSettings,
+        keyring: InboundEmailKeyring,
+        nonces: Arc<dyn InboundNonceStore>,
+        authenticator: InboundMailAuthenticator,
+        capacity: usize,
+    ) -> Self {
+        let (queue, receiver) = InboundMessageQueue::new(capacity);
+        let mut api = Self::new(settings, keyring, nonces, authenticator, Arc::new(queue));
         api.receiver = Mutex::new(Some(receiver));
-        Ok(api)
+        api
     }
 
     /// A service with no adapter keys: every request is refused `401` before
@@ -238,8 +255,8 @@ impl InboundEmailApi {
         &self.settings
     }
 
-    /// Take the default queue's receiver (once). Purpose dispatch calls this
-    /// at startup and drains it.
+    /// Take the default queue's receiver (once). The server calls this at
+    /// startup and drains it with purpose dispatch ([`dispatch`]).
     pub fn take_receiver(&self) -> Option<InboundMessageReceiver> {
         self.receiver.lock().ok().and_then(|mut slot| slot.take())
     }
@@ -442,9 +459,10 @@ impl InboundEmailApi {
                 ));
             }
         };
-        let (verdict, reason) = match &authentication.verdict {
-            MailAuthVerdict::Authenticated { .. } => ("authenticated", ""),
-            MailAuthVerdict::Unauthenticated { reason, .. } => ("unauthenticated", reason.as_str()),
+        let verdict = authentication.verdict_label();
+        let reason = match &authentication.verdict {
+            MailAuthVerdict::Authenticated { .. } => "",
+            MailAuthVerdict::Unauthenticated { reason, .. } => reason.as_str(),
         };
         if authentication.dmarc_rejects() {
             tracing::info!(key_id, nonce, reason, from_domain = ?authentication.from_domain, "inbound email: dropped by the sender's DMARC policy");

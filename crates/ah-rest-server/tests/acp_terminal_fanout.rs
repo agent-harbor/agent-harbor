@@ -169,6 +169,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, JoinHandl
         inbound_email: std::sync::Arc::new(
             ah_rest_server::inbound_email::InboundEmailApi::unconfigured(),
         ),
+        inbound_login_mailboxes: std::sync::Arc::default(),
         email_supervisor: None,
         whatsapp_dispatcher: None,
         whatsapp_api_per_row: None,

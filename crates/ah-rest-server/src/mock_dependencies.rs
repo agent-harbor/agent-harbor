@@ -418,6 +418,7 @@ impl MockServerDependencies {
             inbound_email: std::sync::Arc::new(
                 crate::inbound_email::InboundEmailApi::unconfigured(),
             ),
+            inbound_login_mailboxes: std::sync::Arc::default(),
             email_supervisor: None,
             whatsapp_dispatcher: None,
             whatsapp_api_per_row: None,
@@ -2276,6 +2277,7 @@ impl RealAgentDependencies {
             inbound_email: std::sync::Arc::new(
                 crate::inbound_email::InboundEmailApi::unconfigured(),
             ),
+            inbound_login_mailboxes: std::sync::Arc::default(),
             email_supervisor: None,
             whatsapp_dispatcher: None,
             whatsapp_api_per_row: None,

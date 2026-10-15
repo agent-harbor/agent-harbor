@@ -22,29 +22,24 @@
 //! returns for NXDOMAIN, can simulate a transient resolver failure, and records
 //! every query so a test can prove a refused request never reached sender
 //! verification. The DKIM signatures themselves are real: messages are signed
-//! with a fixed Ed25519 test key (RFC 8463) by `cfdkim`'s signer.
+//! with a fixed Ed25519 test key (RFC 8463) by `cfdkim`'s signer. The fixtures
+//! are shared with the M3 dispatch tests (`inbound_email_support`).
 //!
 //! One test (`test_inbound_message_api_store_unavailable_is_retryable`) also
 //! injects a replay store whose claims fail, because a real database outage
 //! cannot be produced on demand; it asserts the `503` contract only.
 
-use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::Write as _;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+mod inbound_email_support;
+
+use std::sync::Arc;
 
 use ah_bot_manager::{
     DmarcVerdict, InboundMailAuthenticator, MailAuthVerdict, UnauthenticatedReason,
 };
 use ah_config_types::inbound_email::InboundEmailConfig;
-use ah_credentials::inbound_address::AddressTemplate;
 use ah_local_db::NonceClaim;
-use ah_rest_server::Server;
 use ah_rest_server::config::ServerConfig;
-use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_rest_server::inbound_email::envelope::RecipientRoute;
-use ah_rest_server::inbound_email::keyring::InboundEmailKeyring;
 use ah_rest_server::inbound_email::nonce::{DbInboundNonceStore, InboundNonceStore};
 use ah_rest_server::inbound_email::signature::{
     SignedRequest, body_sha256_hex, compute_signature, format_signature_header,
@@ -52,208 +47,27 @@ use ah_rest_server::inbound_email::signature::{
 use ah_rest_server::inbound_email::sink::{
     AcceptedInboundMessage, InboundMessageQueue, InboundMessageReceiver,
 };
-use ah_rest_server::inbound_email::{INBOUND_MESSAGES_PATH, InboundEmailApi, InboundEmailSettings};
-use base64::Engine as _;
-use cfdkim::DKIMError;
-use cfdkim::DkimPrivateKey;
-use futures::future::BoxFuture;
+use ah_rest_server::inbound_email::{INBOUND_MESSAGES_PATH, InboundEmailApi};
+use inbound_email_support::*;
 use reqwest::StatusCode;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-const KEY_ID: &str = "cf-worker-2026";
-const SECRET: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a6978";
-const REVOKED_KEY_ID: &str = "cf-worker-2025";
-const REVOKED_SECRET: &str = "revoked-secret-revoked-secret-revoked-secret";
-const MAIL_DOMAIN: &str = "mail.agent-harbor.com";
-const LOGIN_RCPT: &str = "alice.login-0123456789abcdefghijklmnoo@mail.agent-harbor.com";
-const MANAGER_RCPT: &str = "alice.manager@mail.agent-harbor.com";
-const DKIM_SELECTOR: &str = "ahtest";
-const DKIM_SEED: [u8; 32] = [7u8; 32];
-
-// ---------------------------------------------------------------------------
-// Test log
-// ---------------------------------------------------------------------------
-
-struct TestLog {
-    path: PathBuf,
-    file: File,
-}
-
-impl TestLog {
-    fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "ah-rest-inbound-email-{name}-{}.log",
-            uuid::Uuid::new_v4()
-        ));
-        let file = File::create(&path).expect("create test log");
-        Self { path, file }
-    }
-
-    fn record(&mut self, message: impl AsRef<str>) {
-        writeln!(self.file, "{}", message.as_ref()).expect("write test log");
-    }
-}
-
-impl Drop for TestLog {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "test log: {} ({size} bytes)",
-                self.path.display()
-            );
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Fixture DNS (see the module documentation for why DNS is a fixture)
-// ---------------------------------------------------------------------------
-
-#[derive(Default)]
-struct FixtureDns {
-    records: Mutex<HashMap<String, Vec<String>>>,
-    failing: Mutex<HashSet<String>>,
-    queries: Mutex<Vec<String>>,
-}
-
-impl FixtureDns {
-    fn publish(&self, name: &str, record: &str) {
-        self.records.lock().unwrap().insert(name.to_string(), vec![record.to_string()]);
-    }
-
-    fn fail(&self, name: &str, failing: bool) {
-        let mut set = self.failing.lock().unwrap();
-        if failing {
-            set.insert(name.to_string());
-        } else {
-            set.remove(name);
-        }
-    }
-
-    fn queries(&self) -> Vec<String> {
-        self.queries.lock().unwrap().clone()
-    }
-}
-
-impl cfdkim::dns::Lookup for FixtureDns {
-    fn lookup_txt<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Vec<String>, DKIMError>> {
-        self.queries.lock().unwrap().push(name.to_string());
-        let result = if self.failing.lock().unwrap().contains(name) {
-            Err(DKIMError::KeyUnavailable(format!(
-                "fixture resolver failure for {name}"
-            )))
-        } else {
-            // Unknown names behave like NXDOMAIN through the production
-            // resolver (`cfdkim::dns::from_tokio_resolver`).
-            self.records
-                .lock()
-                .unwrap()
-                .get(name)
-                .cloned()
-                .ok_or(DKIMError::NoKeyForSignature)
-        };
-        Box::pin(async move { result })
-    }
-}
-
-fn dkim_signing_key() -> ed25519_dalek::SigningKey {
-    ed25519_dalek::SigningKey::from_bytes(&DKIM_SEED)
-}
-
-/// The `v=DKIM1` TXT record publishing the fixture key (RFC 8463 §4).
-fn dkim_key_record() -> String {
-    let public = dkim_signing_key().verifying_key().to_bytes();
-    format!(
-        "v=DKIM1; k=ed25519; p={}",
-        base64::engine::general_purpose::STANDARD.encode(public)
-    )
-}
-
-fn unsigned_message(from: &str, subject: &str, body: &str) -> String {
-    format!(
-        "From: Sender <{from}>\r\n\
-         To: Alice <alice@gmail.com>\r\n\
-         Subject: {subject}\r\n\
-         Message-ID: <{}@example.com>\r\n\
-         Date: Thu, 15 Oct 2026 12:00:00 +0000\r\n\
-         MIME-Version: 1.0\r\n\
-         Content-Type: text/plain; charset=utf-8\r\n\
-         \r\n\
-         {body}\r\n",
-        uuid::Uuid::new_v4().simple()
-    )
-}
-
-/// A message signed by `signing_domain` with the fixture key.
-fn dkim_signed_message(from: &str, signing_domain: &str, body: &str) -> String {
-    let raw = unsigned_message(from, "Sign in to Claude", body);
-    let parsed = mailparse::parse_mail(raw.as_bytes()).expect("parse before signing");
-    let logger = slog::Logger::root(slog::Discard, slog::o!());
-    let signer = cfdkim::SignerBuilder::new()
-        .with_signed_headers(&["from", "to", "subject", "date", "message-id"])
-        .expect("signed headers")
-        .with_selector(DKIM_SELECTOR)
-        .with_signing_domain(signing_domain)
-        .with_private_key(DkimPrivateKey::Ed25519(dkim_signing_key()))
-        .with_logger(&logger)
-        .build()
-        .expect("build signer");
-    let header = signer.sign(&parsed).expect("sign");
-    format!("{header}\r\n{raw}")
-}
 
 // ---------------------------------------------------------------------------
 // Server fixture
 // ---------------------------------------------------------------------------
 
 struct Fixture {
-    base: String,
-    client: reqwest::Client,
+    endpoint: Endpoint,
     receiver: InboundMessageReceiver,
     dns: Arc<FixtureDns>,
     _serve: tokio::task::JoinHandle<()>,
 }
 
-fn keyring() -> InboundEmailKeyring {
-    InboundEmailKeyring::empty()
-        .with_key(KEY_ID, SECRET)
-        .with_key(REVOKED_KEY_ID, REVOKED_SECRET)
-        .with_revoked(REVOKED_KEY_ID)
-}
+impl std::ops::Deref for Fixture {
+    type Target = Endpoint;
 
-fn settings(max_message_bytes: usize) -> InboundEmailSettings {
-    InboundEmailSettings {
-        max_message_bytes,
-        signature_window_secs: 300,
-        address_template: Some(AddressTemplate::for_mail_domain(MAIL_DOMAIN).expect("template")),
-    }
-}
-
-async fn start_server(
-    config: ServerConfig,
-    customize: impl FnOnce(&mut ah_rest_server::state::AppState),
-) -> (String, tokio::task::JoinHandle<()>) {
-    let mut state = DefaultServerDependencies::new(config.clone())
-        .await
-        .expect("server dependencies")
-        .into_state();
-    customize(&mut state);
-    let server = Server::with_state(config, state).await.expect("server");
-    let bound = server.bind().await.expect("bind");
-    let base = format!("http://{}", bound.local_addr());
-    let serve = tokio::spawn(async move {
-        let _ = bound.serve().await;
-    });
-    (base, serve)
-}
-
-fn base_config() -> ServerConfig {
-    ServerConfig {
-        bind_addr: "127.0.0.1:0".parse().unwrap(),
-        database_path: ":memory:".to_string(),
-        ..ServerConfig::default()
+    fn deref(&self) -> &Endpoint {
+        &self.endpoint
     }
 }
 
@@ -280,108 +94,11 @@ async fn start(
     })
     .await;
     Fixture {
-        base,
-        client: reqwest::Client::new(),
+        endpoint: Endpoint::new(base),
         receiver,
         dns,
         _serve: serve,
     }
-}
-
-// ---------------------------------------------------------------------------
-// Signed deliveries
-// ---------------------------------------------------------------------------
-
-#[derive(Clone)]
-struct Delivery {
-    key_id: String,
-    secret: String,
-    ts: i64,
-    nonce: String,
-    envelope_to: Vec<String>,
-    envelope_from: String,
-    received_at: String,
-    body: Vec<u8>,
-    content_type: String,
-}
-
-impl Delivery {
-    fn new(body: impl Into<Vec<u8>>) -> Self {
-        Self {
-            key_id: KEY_ID.to_string(),
-            secret: SECRET.to_string(),
-            ts: chrono::Utc::now().timestamp(),
-            nonce: fresh_nonce(),
-            envelope_to: vec![LOGIN_RCPT.to_string()],
-            envelope_from: "forwarder@gmail.com".to_string(),
-            received_at: "2026-10-15T12:00:00Z".to_string(),
-            body: body.into(),
-            content_type: "message/rfc822".to_string(),
-        }
-    }
-
-    fn signature_header(&self) -> String {
-        let ts = self.ts.to_string();
-        let body_hash = body_sha256_hex(&self.body);
-        let signed = SignedRequest {
-            method: "POST",
-            path: INBOUND_MESSAGES_PATH,
-            timestamp: &ts,
-            nonce: &self.nonce,
-            envelope_from: &self.envelope_from,
-            received_at: &self.received_at,
-            envelope_to: &self.envelope_to,
-            body_sha256_hex: &body_hash,
-        };
-        let sig = compute_signature(self.secret.as_bytes(), &signed.canonical_string());
-        format_signature_header(&self.key_id, &ts, &self.nonce, &sig)
-    }
-
-    /// The request without the signature header.
-    fn unsigned_request(&self, fx: &Fixture) -> reqwest::RequestBuilder {
-        let mut request = fx
-            .client
-            .post(format!("{}{INBOUND_MESSAGES_PATH}", fx.base))
-            .header("content-type", &self.content_type)
-            .header("x-ah-envelope-from", &self.envelope_from)
-            .header("x-ah-received-at", &self.received_at);
-        for rcpt in &self.envelope_to {
-            request = request.header("x-ah-envelope-to", rcpt);
-        }
-        request.body(self.body.clone())
-    }
-
-    async fn send(&self, fx: &Fixture) -> Reply {
-        let request = self.unsigned_request(fx).header("x-ah-signature", self.signature_header());
-        Reply::from_response(request.send().await.expect("request")).await
-    }
-}
-
-struct Reply {
-    status: StatusCode,
-    retry_after: Option<String>,
-    body: serde_json::Value,
-}
-
-impl Reply {
-    async fn from_response(response: reqwest::Response) -> Self {
-        let status = response.status();
-        let retry_after = response
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let body = response.json().await.unwrap_or(serde_json::Value::Null);
-        Self {
-            status,
-            retry_after,
-            body,
-        }
-    }
-}
-
-fn fresh_nonce() -> String {
-    uuid::Uuid::new_v4().simple().to_string()
 }
 
 fn take_all(receiver: &mut InboundMessageReceiver) -> Vec<AcceptedInboundMessage> {
@@ -1189,8 +906,7 @@ async fn test_inbound_message_api_config_from_env() {
 
     let (base, _serve) = start_server(config, |_| {}).await;
     let fx = Fixture {
-        base,
-        client: reqwest::Client::new(),
+        endpoint: Endpoint::new(base),
         receiver: InboundMessageQueue::new(1).1,
         dns: Arc::new(FixtureDns::default()),
         _serve: tokio::spawn(async {}),

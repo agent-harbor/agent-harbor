@@ -316,6 +316,17 @@ impl Server {
             dependency_tasks.push(expiry_sweeper.abort_handle());
         }
 
+        // Inbound Email M3: purpose dispatch consumes the inbound message
+        // API's queue for the lifetime of the server. Without it the queue
+        // fills and every later delivery is answered 503. A state built with
+        // its own sink (tests that hold the receiver) has nothing to take.
+        if let Some(receiver) = state.inbound_email.take_receiver() {
+            let dispatcher = std::sync::Arc::new(
+                crate::inbound_email::handlers::production_dispatcher(&state),
+            );
+            dependency_tasks.push(dispatcher.spawn(receiver).abort_handle());
+        }
+
         // Email-Channel M3: when an email dispatcher + per-row
         // resolver are wired, spawn the multi-tenant
         // `MailboxPollSupervisor`.  One worker per active install row
@@ -4110,8 +4121,8 @@ mod tests {
         let server = Server::new(config).await.expect("construct production dependencies");
         assert_eq!(
             server.dependency_tasks.handles.len(),
-            9,
-            "local Server::new must own the executor, durable-delivery recovery, five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, and the scheduled runner"
+            10,
+            "local Server::new must own the executor, durable-delivery recovery, five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the inbound email dispatcher, and the scheduled runner"
         );
         let handles = server.dependency_tasks.handles.clone();
         assert!(

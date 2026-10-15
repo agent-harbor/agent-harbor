@@ -3931,6 +3931,7 @@ impl DefaultServerDependencies {
             // from it.
             email_quarantine: std::sync::Arc::new(crate::email_inbound::QuarantineStore::new()),
             inbound_email,
+            inbound_login_mailboxes: std::sync::Arc::default(),
             email_supervisor: None,
             // WhatsApp-Channel M1: dispatcher + per-row resolver
             // default to `None` so the webhook handler 200-accepts

@@ -29,6 +29,13 @@
 //! connecting IP nor the envelope sender belongs to the author, and DMARC can
 //! pass only through aligned DKIM.
 //!
+//! A passing signature with a body-length tag (`l=`) covers only a prefix of
+//! the body, so whatever follows it is unauthenticated. Such a message is
+//! still `Authenticated` (it passes DKIM and DMARC and is never dropped on
+//! `p=reject`), flagged `body_length_limited`, and
+//! [`MailAuthentication::authenticated_domain`] — the identity handlers trust
+//! — is `None` for it.
+//!
 //! Alignment follows the domain's DMARC `adkim=` tag: relaxed when the domain
 //! publishes no policy, strict when the policy lookup failed transiently (an
 //! `adkim=s` cannot be ruled out). Strict alignment requires `d=` to equal the
@@ -164,6 +171,16 @@ pub enum MailAuthVerdict {
     Authenticated {
         /// The authenticated From domain.
         domain: String,
+        /// Whether a signature of the passing signing domain carries a
+        /// body-length tag (`l=`,
+        /// [RFC 6376 §3.5](https://www.rfc-editor.org/rfc/rfc6376#section-3.5)).
+        /// Such a signature covers only a prefix of the body, so content
+        /// after it may have been appended by anyone who relayed the message
+        /// ([RFC 6376 §8.2](https://www.rfc-editor.org/rfc/rfc6376#section-8.2)).
+        /// The message still passes DKIM and DMARC (it is not dropped on
+        /// `p=reject`), but [`MailAuthentication::authenticated_domain`] does
+        /// not vouch for it.
+        body_length_limited: bool,
     },
     /// The message is not authenticated.
     Unauthenticated {
@@ -192,14 +209,45 @@ pub struct MailAuthentication {
 }
 
 impl MailAuthentication {
-    /// The authenticated From domain, or `None` when the message is not
-    /// authenticated. This is the value `email_link::InboundEmail::authenticated_domain`
-    /// carries.
+    /// The From domain authenticated over the **whole** message, or `None`
+    /// when the message is not authenticated or its passing signature covers
+    /// only a prefix of the body (`l=`, see
+    /// [`MailAuthVerdict::Authenticated::body_length_limited`]). This is the
+    /// value `email_link::InboundEmail::authenticated_domain` carries, and the
+    /// only one a handler that acts on message content may trust.
     pub fn authenticated_domain(&self) -> Option<&str> {
         match &self.verdict {
-            MailAuthVerdict::Authenticated { domain } => Some(domain),
-            MailAuthVerdict::Unauthenticated { .. } => None,
+            MailAuthVerdict::Authenticated {
+                domain,
+                body_length_limited: false,
+            } => Some(domain),
+            MailAuthVerdict::Authenticated { .. } | MailAuthVerdict::Unauthenticated { .. } => None,
         }
+    }
+
+    /// A stable, lowercase label of the verdict for logs and audit records:
+    /// `authenticated`, `body_length_limited` or `unauthenticated`.
+    pub fn verdict_label(&self) -> &'static str {
+        match &self.verdict {
+            MailAuthVerdict::Authenticated {
+                body_length_limited: false,
+                ..
+            } => "authenticated",
+            MailAuthVerdict::Authenticated { .. } => "body_length_limited",
+            MailAuthVerdict::Unauthenticated { .. } => "unauthenticated",
+        }
+    }
+
+    /// Whether the message passed DKIM only through a signature limited to a
+    /// prefix of the body (`l=`).
+    pub fn body_length_limited(&self) -> bool {
+        matches!(
+            self.verdict,
+            MailAuthVerdict::Authenticated {
+                body_length_limited: true,
+                ..
+            }
+        )
     }
 
     /// Whether the From domain's DMARC policy asks for the message to be
@@ -347,7 +395,8 @@ impl InboundMailAuthenticator {
             }
         }
 
-        if checks.iter().any(|c| c.outcome == DkimCheckOutcome::Pass) {
+        if let Some(passed) = checks.iter().find(|c| c.outcome == DkimCheckOutcome::Pass) {
+            let body_length_limited = signs_body_prefix_only(&parsed, &passed.domain);
             return Ok(MailAuthentication {
                 from_domain: Some(from_domain.clone()),
                 dkim: checks,
@@ -355,6 +404,7 @@ impl InboundMailAuthenticator {
                 alignment,
                 verdict: MailAuthVerdict::Authenticated {
                     domain: from_domain,
+                    body_length_limited,
                 },
             });
         }
@@ -534,6 +584,36 @@ fn signing_domains(parsed: &mailparse::ParsedMail<'_>) -> Vec<String> {
     domains
 }
 
+/// Whether any of the evaluated `DKIM-Signature` fields of `signing_domain`
+/// carries a body-length tag (`l=`).
+///
+/// `cfdkim` reports only that *a* signature of the domain verified, not which
+/// one, so the check is conservative: when the domain has several signatures
+/// and any of them is length-limited, the verified one may be that one. A
+/// precise answer — whether `l=` happens to cover the whole canonicalized body
+/// — would need the body canonicalization `cfdkim` keeps private; legitimate
+/// senders rarely use `l=` (RFC 6376 §8.2 discourages it), so the narrower
+/// rule costs little.
+fn signs_body_prefix_only(parsed: &mailparse::ParsedMail<'_>, signing_domain: &str) -> bool {
+    parsed
+        .headers
+        .get_all_headers("DKIM-Signature")
+        .into_iter()
+        .take(MAX_DKIM_SIGNATURES)
+        .any(|header| {
+            let value = String::from_utf8_lossy(header.get_value_raw()).into_owned();
+            let Ok((_, tags)) = cfdkim::parse_tag_list(&value) else {
+                return false;
+            };
+            let signs_domain = tags
+                .iter()
+                .find(|t| t.name == "d")
+                .and_then(|t| normalize_domain(&t.value))
+                .is_some_and(|d| d == signing_domain);
+            signs_domain && tags.iter().any(|t| t.name == "l")
+        })
+}
+
 /// DKIM identifier alignment of `signing_domain` with `from_domain` under
 /// `mode`. Relaxed accepts only `signing_domain` equal to, or a parent (of at
 /// least two labels) of, `from_domain` — never a subdomain of it (module
@@ -638,6 +718,17 @@ mod tests_unit {
 
         let none = mailparse::parse_mail(b"Subject: hi\r\n\r\nbody").unwrap();
         assert_eq!(single_from_domain(&none), None);
+    }
+
+    #[test]
+    fn body_length_tag_is_detected_for_the_signing_domain_only() {
+        let raw = "DKIM-Signature: v=1; a=rsa-sha256; d=Example.COM; s=s; l=12; h=from; bh=x; b=y\r\n\
+                   DKIM-Signature: v=1; a=rsa-sha256; d=other.example; s=s; h=from; bh=x; b=y\r\n\
+                   From: a@example.com\r\n\r\nbody";
+        let parsed = mailparse::parse_mail(raw.as_bytes()).unwrap();
+        assert!(signs_body_prefix_only(&parsed, "example.com"));
+        assert!(!signs_body_prefix_only(&parsed, "other.example"));
+        assert!(!signs_body_prefix_only(&parsed, "unrelated.example"));
     }
 
     #[test]

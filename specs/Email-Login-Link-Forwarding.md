@@ -43,15 +43,18 @@ alternative** and its **automated multi-provider setup**:
 
 ## Implementation Status
 
-| Component                                                                                 | Status | Notes                                                                                                 |
-| ----------------------------------------------------------------------------------------- | ------ | ----------------------------------------------------------------------------------------------------- |
-| `InboundAddress` minting/rotation, `PendingLinkStore` nonce correlation, single-use guard | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)               |
-| `EmailLinkAuthenticator` + `PlusEmail` autonomy gating + secret-free audit events         | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)               |
-| Opt-in IMAP polling source (`ImapEmailSource`)                                            | ✓      | [`crates/ah-credentials/src/email_imap_source.rs`](../crates/ah-credentials/src/email_imap_source.rs) |
-| Real Email-Channel inbound bridge (Cloudflare Email Worker / SMTP webhook with DKIM/SPF)  | ☐      | Planned (M23 / CM4; see [Communication-Channels.md](Communication-Channels.md))                       |
-| `ForwardingSetupSession` inbound auto-confirmation for mail-provider verification emails  | ☐      | Planned (M23 / CM5)                                                                                   |
-| Tier-1 deterministic forwarding playbooks (Gmail, Outlook/M365, Fastmail, Proton Mail)    | ☐      | Planned (M23 / CM5)                                                                                   |
-| Tier-2 interactive agent-driven forwarding setup (`ah browser` / `ah desktop`)            | ☐      | Planned (M23 / CM5)                                                                                   |
+| Component                                                                                      | Status | Notes                                                                                                                                                                                                    |
+| ---------------------------------------------------------------------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `InboundAddress` minting/rotation, `PendingLinkStore` nonce correlation, single-use guard      | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)                                                                                                                  |
+| `EmailLinkAuthenticator` + `PlusEmail` autonomy gating + secret-free audit events              | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)                                                                                                                  |
+| Opt-in IMAP polling source (`ImapEmailSource`)                                                 | ✓      | [`crates/ah-credentials/src/email_imap_source.rs`](../crates/ah-credentials/src/email_imap_source.rs)                                                                                                    |
+| Inbound bridge: inbound message API, DKIM/DMARC verification, purpose dispatch to `email_link` | ✓      | [`crates/ah-credentials/src/login_mailboxes.rs`](../crates/ah-credentials/src/login_mailboxes.rs), [`crates/ah-rest-server/src/inbound_email/`](../crates/ah-rest-server/src/inbound_email/) (M23 / CM4) |
+| Hosted adapter: Cloudflare Email Routing + Email Worker on `mail.agent-harbor.com`             | ☐      | Planned (Inbound Email M6, M7)                                                                                                                                                                           |
+| Login addresses registered and pending logins opened by the running credential broker          | ☐      | The bridge exposes `AppState::inbound_login_mailboxes`; no login driver uses it yet (M23 / CM5)                                                                                                          |
+| Login registry and pending logins shared by every server replica                               | ☐      | Per-process today; the hosted deployment runs two replicas behind one Cloudflare Tunnel (Inbound Email M7)                                                                                               |
+| `ForwardingSetupSession` inbound auto-confirmation for mail-provider verification emails       | ☐      | Planned (M23 / CM5)                                                                                                                                                                                      |
+| Tier-1 deterministic forwarding playbooks (Gmail, Outlook/M365, Fastmail, Proton Mail)         | ☐      | Planned (M23 / CM5)                                                                                                                                                                                      |
+| Tier-2 interactive agent-driven forwarding setup (`ah browser` / `ah desktop`)                 | ☐      | Planned (M23 / CM5)                                                                                                                                                                                      |
 
 ## Runtime Login-Link Flow
 
@@ -67,12 +70,18 @@ Serves: CRED-AREQ4.
    that triggers an email challenge, it registers a `PendingLinkRequest` in `PendingLinkStore`
    recording an initiation timestamp, a short validity window, the expected authenticated sender
    domain allowlist, and subject/shape expectations.
-3. **Receipt & Verification:** Forwarded mail arrives at Agent Harbor's Email-Channel inbound
-   surface ([Communication-Channels.md](Communication-Channels.md) §"Email Channel"), which verifies
-   DKIM/SPF alignment and routes the message to `EmailLinkAuthenticator`. If and only if the
-   authenticated sender domain is on the account's allowlist and the message matches an open,
-   unexpired `PendingLinkRequest`, Agent Harbor extracts the one-time magic link or verification
-   code.
+3. **Receipt & Verification:** Forwarded mail arrives through the provider-neutral inbound message
+   API ([Communication-Channels.md](Communication-Channels.md) §"Inbound email: agent mailboxes"),
+   which verifies DKIM and DMARC alignment itself (SPF is not used: forwarders own the connecting
+   IP and envelope sender). Purpose dispatch routes it by its envelope recipient: a
+   `login-<token>` recipient goes to the login mailboxes (`ah_credentials::login_mailboxes`), which
+   accept it only when the token and slug belong to a registered `InboundAddress`, the message is
+   authenticated over its whole body (a DKIM signature with a body-length tag `l=` does not count),
+   and it correlates to an open, unexpired `PendingLinkRequest` of that address's account — sender
+   domain on the request's allowlist, subject shape, window. Accepted mail is held in memory, at
+   most one message per pending request, until that account's `EmailLinkAuthenticator` polls it
+   (`LoginMailboxes::source`); everything else is dropped and audited without content. The
+   authenticator then extracts the one-time magic link or verification code.
 4. **Single-Use Completion:** The login driver follows the magic link or submits the verification
    code inside the executor's browser context, marks the `PendingLinkRequest` consumed (preventing
    replay), and seals the freshly minted soft credential (`LongLivedIssuedToken` or `SessionBundle`)
@@ -187,15 +196,22 @@ controls:
 - **Address secrecy and rotation:** `InboundAddress` tokens are 128-bit+ cryptographically random
   values, never logged in cleartext, and rotatable on demand (`InboundAddress::rotate`) or on
   suspected compromise.
-- **DKIM/SPF sender authentication:** `EmailLinkAuthenticator` accepts only messages whose
-  DKIM/SPF-authenticated sender domain is on the per-provider allowlist (`mail.anthropic.com`, etc.)
-  and silently drops all other mail.
+- **DKIM/DMARC sender authentication:** only messages whose DKIM-authenticated, DMARC-aligned
+  RFC5322.From domain is on the pending request's per-provider allowlist (`mail.anthropic.com`,
+  etc.) are acted on; all other mail is dropped. A signature that covers only a prefix of the body
+  (`l=`) does not authenticate the message for this purpose, because the unsigned tail could carry
+  an attacker's link.
 - **Initiation correlation:** A forwarded link or code is consumed **only** when it correlates to an
   open `PendingLinkRequest` that Agent Harbor itself initiated within the active time window.
   Unsolicited login emails — even from a genuine provider domain — are rejected as `Uncorrelated`,
   defeating attacker-initiated login-fixation attacks.
 - **Single-use and short TTL:** Each `PendingLinkRequest` is consumed at most once and expires
-  after a short window (default 5 minutes); replayed messages are rejected.
+  after a short window (default 5 minutes); replayed messages are rejected. Correlation is scoped to
+  the account the inbound address belongs to, so one account's mail cannot consume another
+  account's pending login.
+- **Discard after processing:** the raw message is never persisted and its buffer is wiped after
+  dispatch; the extracted text of an accepted login mail lives only in memory until it is consumed
+  or its request closes, and is wiped when dropped.
 - **Agent isolation:** Both `EmailLinkAuthenticator` and `ForwardingSetupSession` run inside the
   trusted credential broker outside the coding LLM agent's sandbox. A task coding agent never sees
   the inbound address, raw emails, or login links; even an interactive Tier-2 setup agent only
@@ -220,9 +236,12 @@ Confirmed sender domains and message mechanics consumed by `EmailLinkAuthenticat
 Tracked in
 [`milestones/Credential-Automation.milestones.org`](../milestones/Credential-Automation.milestones.org):
 
-- ☐ **M23 (CM4)**: Production Email-Channel inbound bridge (Cloudflare Email Worker webhook with
-  HMAC + timestamp + nonce, plus self-hosted IMAP/webhook backends) feeding `EmailLinkAuthenticator`
-  and `ForwardingSetupSession`.
+- ✓ **M23 (CM4)**: Inbound bridge feeding `EmailLinkAuthenticator`: the provider-neutral inbound
+  message API (adapter HMAC + timestamp + nonce), DKIM/DMARC verification and purpose dispatch to the
+  login mailboxes ([Inbound Email milestones](../milestones/2026-10-15-Inbound-Email.milestones.org)
+  M1-M3).
+- ☐ **M23 (CM4)**: The hosted Cloudflare Email Worker adapter (Inbound Email M6/M7), the self-hosted
+  IMAP / relay backends on the same dispatch path (Inbound Email M8), and `ForwardingSetupSession`.
 - ☐ **M23 (CM5)**: `ForwardingSetupSession` auto-confirmation handler, Tier-1 deterministic
   forwarding playbooks (Gmail consumer browser-UI + `gmail.settings.basic` API, Google Workspace
   service-account API, Outlook/M365, Fastmail, Proton Mail), and Tier-2 interactive agent-driven
@@ -237,6 +256,12 @@ Tracked in
   `EmailLinkAuditEvent`, and `InboundEmailSource` trait.
 - [`crates/ah-credentials/src/email_imap_source.rs`](../crates/ah-credentials/src/email_imap_source.rs):
   opt-in IMAP inbound source (`ImapEmailSource`).
+- [`crates/ah-credentials/src/login_mailboxes.rs`](../crates/ah-credentials/src/login_mailboxes.rs):
+  `LoginMailboxes` (registered login addresses, correlated mail held per pending request) and
+  `LoginMailboxSource`, the production `InboundEmailSource`.
+- [`crates/ah-rest-server/src/inbound_email/dispatch.rs`](../crates/ah-rest-server/src/inbound_email/dispatch.rs)
+  and [`handlers.rs`](../crates/ah-rest-server/src/inbound_email/handlers.rs): purpose dispatch of
+  the inbound message API, the authentication gate, and the login handler.
 - [`crates/ah-credentials/src/two_factor.rs`](../crates/ah-credentials/src/two_factor.rs):
   `AutonomyLevel::PlusEmail` policy gating and `LoginRequest` escalation fallback.
 
@@ -246,3 +271,8 @@ Tracked in
   `e2e_email_magic_link_completes_login_against_mock`,
   `test_email_link_rejects_uncorrelated_and_replayed`, and
   `test_email_link_gated_by_autonomy_raises_login_request`.
+- [`crates/ah-rest-server/tests/inbound_email_dispatch.rs`](../crates/ah-rest-server/tests/inbound_email_dispatch.rs):
+  `test_inbound_login_link_consumed_once` (a DKIM-signed Claude login mail posted to the inbound
+  message API is consumed once through `email_link`; repeats and unsolicited mail are dropped),
+  `test_inbound_login_unauthenticated_not_consumed`, and
+  `test_inbound_body_length_tag_not_trusted`.

@@ -35,11 +35,12 @@
 //!   [`EmailLinkAuditEvent`] that structurally cannot carry the link/code.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 use crate::error::{Error, Result};
 use crate::inbound_address::{AddressTemplate, InboundAddressError, LoginToken, Purpose, UserSlug};
@@ -173,12 +174,16 @@ impl std::fmt::Debug for InboundAddress {
 
 /// A forwarded email as delivered to AH's **Email-Channel inbound** surface.
 ///
-/// The real Email Channel performs DKIM/SPF verification and sets
-/// [`Self::authenticated_domain`] to the cryptographically-authenticated sending
-/// domain (or `None` when authentication failed). This module trusts that field
-/// as the sender-authentication signal and layers correlation / single-use /
-/// timing on top — it does not re-implement DKIM.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The inbound bridge performs DKIM verification and DMARC alignment and sets
+/// [`Self::authenticated_domain`] to the cryptographically-authenticated
+/// RFC5322.From domain (or `None` when authentication failed or covered only a
+/// prefix of the body). This module trusts that field as the
+/// sender-authentication signal and layers correlation / single-use / timing on
+/// top — it does not re-implement DKIM.
+///
+/// The body carries a bearer credential, so the text fields are wiped from
+/// memory when the value is dropped, and `Debug` prints sizes instead of them.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboundEmail {
     /// The DKIM/SPF-authenticated sending domain, or `None` if authentication
     /// failed (an unauthenticated message is never acted on).
@@ -195,9 +200,32 @@ pub struct InboundEmail {
     pub received_at: DateTime<Utc>,
 }
 
-/// The brokered Email-Channel inbound surface. In production this is the Email
-/// Channel's DKIM/SPF-verified inbound bridge scoped to an [`InboundAddress`];
-/// it runs outside the LLM agent's reach. Tests use [`RecordingInboundSource`].
+impl Drop for InboundEmail {
+    fn drop(&mut self) {
+        // Best effort: copies made while parsing the raw message (by the MIME
+        // parser) are freed by their owners, not wiped.
+        self.body.zeroize();
+        self.subject.zeroize();
+        self.from.zeroize();
+    }
+}
+
+impl std::fmt::Debug for InboundEmail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InboundEmail")
+            .field("authenticated_domain", &self.authenticated_domain)
+            .field("subject_len", &self.subject.len())
+            .field("body_len", &self.body.len())
+            .field("received_at", &self.received_at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The brokered Email-Channel inbound surface, scoped to one account's
+/// [`InboundAddress`]; it runs outside the LLM agent's reach. In production
+/// this is [`crate::login_mailboxes::LoginMailboxSource`], fed by the inbound
+/// message API's purpose dispatch (or [`crate::email_imap_source`] for an IMAP
+/// mailbox). Tests use [`RecordingInboundSource`].
 pub trait InboundEmailSource: Send + Sync {
     /// Take the next delivered inbound message for the bound address, if any.
     fn poll(&self) -> Option<InboundEmail>;
@@ -256,7 +284,7 @@ impl PendingLinkRequest {
 /// Why an inbound link was refused. Refusals are silent to the outside world
 /// (the spec drops non-matching mail); the reason is for audit / tests only and
 /// never contains the link or code.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
 pub enum EmailLinkError {
     /// The message failed DKIM/SPF authentication (no verified domain).
     #[error("inbound message was not DKIM/SPF authenticated")]
@@ -273,6 +301,19 @@ pub enum EmailLinkError {
     /// No one-time link/code could be extracted from the message body.
     #[error("no one-time login link or code found in the message")]
     NoLink,
+}
+
+impl EmailLinkError {
+    /// A stable, lowercase identifier for logs and audit records.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unauthenticated => "unauthenticated",
+            Self::SenderNotAllowed => "sender_not_allowed",
+            Self::Uncorrelated => "uncorrelated",
+            Self::Expired => "expired",
+            Self::NoLink => "no_link",
+        }
+    }
 }
 
 /// The extracted one-time material from a correlated, authenticated email.
@@ -334,13 +375,71 @@ impl PendingLinkStore {
         self.open.lock().expect("pending store poisoned").contains_key(&nonce)
     }
 
-    /// Correlate `email` to an open request, enforcing DKIM/SPF authentication,
-    /// the sender allowlist, the subject shape, the time window, and single-use.
-    /// On success the matching request is **consumed** (removed from open, added
-    /// to consumed) so a replay is refused, and the extracted one-time material
-    /// is returned.
+    /// Whether a nonce is open and its window has not elapsed at `now`.
+    pub fn is_live(&self, nonce: Uuid, now: DateTime<Utc>) -> bool {
+        self.open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&nonce)
+            .is_some_and(|req| now <= req.expires_at)
+    }
+
+    /// Correlate `email` to an open request of **any** account, enforcing
+    /// DKIM/SPF authentication, the sender allowlist, the subject shape, the
+    /// time window, and single-use. On success the matching request is
+    /// **consumed** (removed from the open set) so a replay is refused, and the
+    /// extracted one-time material is returned.
+    ///
+    /// Prefer [`Self::consume_matching_for_account`] whenever the account the
+    /// message is for is known (a store shared by several accounts must not
+    /// let one account's mail consume another account's request).
     pub fn consume_matching(
         &self,
+        email: &InboundEmail,
+        now: DateTime<Utc>,
+    ) -> std::result::Result<ResolvedLink, EmailLinkError> {
+        self.consume(None, email, now)
+    }
+
+    /// [`Self::consume_matching`] restricted to the open requests of
+    /// `account` — what [`EmailLinkAuthenticator`] uses, because the inbound
+    /// address a message arrived on identifies the account it is for.
+    pub fn consume_matching_for_account(
+        &self,
+        account: &str,
+        email: &InboundEmail,
+        now: DateTime<Utc>,
+    ) -> std::result::Result<ResolvedLink, EmailLinkError> {
+        self.consume(Some(account), email, now)
+    }
+
+    /// Check, without consuming anything, that `email` would correlate to an
+    /// open, unexpired request of `account`, and return that request's nonce.
+    ///
+    /// The inbound bridge uses this to refuse mail nothing is waiting for at
+    /// the door, so credential-bearing mail is never held for a login that was
+    /// not initiated. An expired request found this way is removed, exactly as
+    /// [`Self::consume_matching`] would.
+    pub fn peek_matching(
+        &self,
+        account: &str,
+        email: &InboundEmail,
+        now: DateTime<Utc>,
+    ) -> std::result::Result<Uuid, EmailLinkError> {
+        let domain =
+            email.authenticated_domain.as_deref().ok_or(EmailLinkError::Unauthenticated)?;
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let nonce = correlate(&open, Some(account), domain, email)?;
+        if open.get(&nonce).is_some_and(|req| now > req.expires_at) {
+            open.remove(&nonce);
+            return Err(EmailLinkError::Expired);
+        }
+        Ok(nonce)
+    }
+
+    fn consume(
+        &self,
+        account: Option<&str>,
         email: &InboundEmail,
         now: DateTime<Utc>,
     ) -> std::result::Result<ResolvedLink, EmailLinkError> {
@@ -348,51 +447,22 @@ impl PendingLinkStore {
         let domain =
             email.authenticated_domain.as_deref().ok_or(EmailLinkError::Unauthenticated)?;
 
-        let mut open = self.open.lock().expect("pending store poisoned");
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
 
-        // 2. Correlate: an open request whose allowlist includes this
-        //    authenticated domain AND whose subject shape matches. Prefer the
-        //    most recently issued such request.
-        let candidate = open
-            .values()
-            .filter(|req| req.domain_allowed(domain))
-            .filter(|req| match &req.subject_contains {
-                Some(s) => email.subject.contains(s.as_str()),
-                None => true,
-            })
-            .max_by_key(|req| req.issued_at)
-            .map(|req| req.nonce);
+        // 2. Correlate to an open request (allowlist + subject shape).
+        let nonce = correlate(&open, account, domain, email)?;
 
-        let Some(nonce) = candidate else {
-            // Compute a precise (audit-only, leak-free) refusal reason from the
-            // current open set while still holding the lock.
-            let no_open = open.is_empty();
-            let domain_on_allowlist = open.values().any(|req| req.domain_allowed(domain));
-            return Err(if no_open {
-                // Nothing was ever initiated for this: an unsolicited link.
-                EmailLinkError::Uncorrelated
-            } else if !domain_on_allowlist {
-                // Requests are open, but none permits this sender domain.
-                EmailLinkError::SenderNotAllowed
-            } else {
-                // Domain allowed by some open request, but the shape didn't match.
-                EmailLinkError::Uncorrelated
-            });
+        // 3. Timing window, and 4. single-use: the request leaves the open set
+        //    either way, so it can never be correlated again — an expired one
+        //    cannot be retried, and a replay of a consumed one is inherently
+        //    refused (as `Uncorrelated`).
+        let Some(req) = open.remove(&nonce) else {
+            return Err(EmailLinkError::Uncorrelated);
         };
-
-        let req = open.get(&nonce).cloned().expect("candidate nonce is present");
-
-        // 3. Timing window: expire it out so it cannot be retried.
+        drop(open);
         if now > req.expires_at {
-            open.remove(&nonce);
             return Err(EmailLinkError::Expired);
         }
-
-        // 4. Single-use: remove the request from the open set. Once removed it can
-        //    never be correlated again, so a replay of the same forwarded link is
-        //    inherently refused (as `Uncorrelated`).
-        open.remove(&nonce);
-        drop(open);
 
         // 5. Extract the one-time link / code.
         let url = extract_link(&email.body);
@@ -407,6 +477,40 @@ impl PendingLinkStore {
             sender_domain: domain.to_string(),
         })
     }
+}
+
+/// Find the open request `email` correlates to: one (of `account`, when
+/// given) whose allowlist includes the authenticated `domain` and whose
+/// subject shape matches, preferring the most recently issued. The refusal
+/// reason is precise but leak-free (audit / tests only).
+fn correlate(
+    open: &HashMap<Uuid, PendingLinkRequest>,
+    account: Option<&str>,
+    domain: &str,
+    email: &InboundEmail,
+) -> std::result::Result<Uuid, EmailLinkError> {
+    let mut scoped =
+        open.values().filter(|req| account.is_none_or(|a| req.account == a)).peekable();
+    if scoped.peek().is_none() {
+        // Nothing was initiated for this: an unsolicited link.
+        return Err(EmailLinkError::Uncorrelated);
+    }
+    let allowed: Vec<&PendingLinkRequest> =
+        scoped.filter(|req| req.domain_allowed(domain)).collect();
+    if allowed.is_empty() {
+        // Requests are open, but none permits this sender domain.
+        return Err(EmailLinkError::SenderNotAllowed);
+    }
+    allowed
+        .into_iter()
+        .filter(|req| match &req.subject_contains {
+            Some(s) => email.subject.contains(s.as_str()),
+            None => true,
+        })
+        .max_by_key(|req| req.issued_at)
+        .map(|req| req.nonce)
+        // Domain allowed by some open request, but the shape didn't match.
+        .ok_or(EmailLinkError::Uncorrelated)
 }
 
 /// Extract the first `http(s)` URL from an email body (the one-time login link).
@@ -546,7 +650,7 @@ impl<'a, S: InboundEmailSource> EmailLinkAuthenticator<'a, S> {
 
         let resolved = self
             .store
-            .consume_matching(&email, now)
+            .consume_matching_for_account(&self.account, &email, now)
             .map_err(|e| Error::LoginFlow(format!("email link refused: {e}")))?;
 
         // Mandatory audit on a consumed link — metadata only, never the link/code.
@@ -630,6 +734,54 @@ mod tests {
         let debug = format!("{a:?}");
         assert!(!debug.contains(a.token().as_str()), "{debug}");
         assert!(debug.contains("<redacted>"), "{debug}");
+    }
+
+    /// A store shared by several accounts (the server's login mailboxes share
+    /// one) must never let one account's authenticator consume another
+    /// account's pending login, even for mail that would otherwise correlate.
+    #[test]
+    fn authenticator_never_consumes_another_accounts_pending_login() {
+        let now = Utc::now();
+        let store = PendingLinkStore::new();
+        let bob_nonce = store.open(
+            "bob",
+            vec!["mail.anthropic.com".into()],
+            Some("Sign in".into()),
+            Duration::minutes(5),
+            now,
+        );
+        let mail = || InboundEmail {
+            authenticated_domain: Some("mail.anthropic.com".into()),
+            from: "no-reply@mail.anthropic.com".into(),
+            subject: "Sign in to Claude".into(),
+            body: "Open https://claude.ai/magic-link#abc to sign in.".into(),
+            received_at: now,
+        };
+        assert_eq!(
+            store.peek_matching("alice", &mail(), now),
+            Err(EmailLinkError::Uncorrelated)
+        );
+        assert_eq!(
+            store.consume_matching_for_account("alice", &mail(), now),
+            Err(EmailLinkError::Uncorrelated)
+        );
+
+        let mut policy = AutonomyPolicy::new(AutonomyLevel::StoredFactors);
+        policy.set_account("alice", AutonomyLevel::PlusEmail);
+        let source = RecordingInboundSource::new();
+        source.deliver(mail());
+        let requests = crate::two_factor::RecordingLoginRequestSink::new();
+        let audit = RecordingEmailLinkAudit::new();
+        let alice =
+            EmailLinkAuthenticator::new("alice", &source, &store, &policy, &requests, &audit);
+        assert!(alice.resolve(now).is_err(), "alice cannot take bob's login");
+        assert!(store.is_open(bob_nonce), "bob's pending login is untouched");
+        assert_eq!(audit.len(), 0);
+
+        assert_eq!(
+            store.consume_matching_for_account("bob", &mail(), now).map(|r| r.nonce),
+            Ok(bob_nonce)
+        );
     }
 
     #[test]

@@ -502,10 +502,16 @@ the author.
   that cannot be used (including the empty `p=` of a revoked key) is a
   permanent failure, not a retry.
 - Signatures with a body-length tag (`l=`) are verified over the signed
-  prefix as RFC 6376 specifies. Purpose dispatch must therefore not trust
-  content appended after that prefix; the verifier does not yet expose `l=`,
-  and purpose dispatch decides how credential-bearing purposes treat such
-  signatures.
+  prefix as RFC 6376 specifies, so content appended after that prefix is not
+  authenticated ([RFC 6376 §8.2](https://www.rfc-editor.org/rfc/rfc6376#section-8.2)).
+  A message whose passing signature domain carries `l=` (conservatively: any
+  evaluated signature of that domain) is still DKIM- and DMARC-authenticated —
+  never dropped on `p=reject` — but is flagged `body_length_limited`, and the
+  authenticated identity handlers trust (`authenticated_domain`) is empty for
+  it. Purpose dispatch therefore treats it as unauthenticated for every
+  purpose. Deciding whether `l=` happens to cover the whole body would take the
+  body canonicalization `cfdkim` keeps private; legitimate senders rarely use
+  `l=`, so the narrower rule costs little.
 - The verifier is `ah_bot_manager::InboundMailAuthenticator`, built on the same
   `cfdkim` invocation and DMARC record parser the Email Channel uses. The relay
   webhooks and IMAP polling of the Email Channel still apply that channel's
@@ -519,9 +525,60 @@ domain, `ForeignDomain`, or `Unconfigured`), envelope sender, receipt time,
 adapter key id, nonce and the authentication result — is handed to an
 `InboundMessageSink`. The server's sink is a bounded in-process queue whose
 receiver purpose dispatch takes once at startup; a full queue is `503`. Purpose
-dispatch (login-link correlation, Email Channel handlers) consumes the queue
-and is not part of ingestion. Logs carry recipient counts, never addresses,
-because login addresses are secrets.
+dispatch consumes the queue and is not part of ingestion. Logs carry recipient
+counts, never addresses, because login addresses are secrets.
+
+**Purpose dispatch.** The server (`ah-rest-server`, and the `ah` daemon,
+which runs the same server) starts the dispatcher when it starts; it drains the
+queue for the server's lifetime. Each envelope recipient of a message is
+dispatched **independently** — its own gate, handler and outcome; a handler
+that fails or panics costs only its own recipient:
+
+| Recipient route                            | Handler                                                                                                                                                                                                                                                            |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `Mailbox` with `login-<token>`             | the login mailboxes in front of `email_link`: the token (and slug) must belong to a registered login address, and the message must correlate to an open, unexpired pending login of that address's account — sender domain on its allowlist, subject shape, window |
+| `Mailbox` with a named purpose             | the Email Channel: the active `email` install whose `bot_email_address` is the recipient, through that install's dispatcher (slash commands, sender bindings, thread replies)                                                                                      |
+| `Invalid`, `ForeignDomain`, `Unconfigured` | none: dropped                                                                                                                                                                                                                                                      |
+
+- **Authentication gate.** Every purpose acts on content, so a recipient
+  reaches a handler only when the message is authenticated over its whole body
+  (`authenticated_domain`): unauthenticated and `body_length_limited` messages
+  are dropped for every purpose. Handlers add their own sender checks — the
+  login purpose accepts only the sender domains the pending login expects (for
+  Claude, `mail.anthropic.com`), the Email Channel only bound senders.
+- **Unknown mailboxes.** A well-formed address with nothing behind it — an
+  unknown purpose or slug (no install claims it; two claiming one mailbox is
+  refused as ambiguous), a login token nobody registered — is dropped.
+- **Tenant boundary.** The recipient address is the only routing key, so the
+  install lookup for a named purpose spans tenants. Tenants therefore cannot
+  claim an agent mailbox of the deployment's mail domain: the IMAP install
+  endpoint (`POST /api/v1/chat/email/install`) refuses such a
+  `bot_email_address`. Provisioning named mailboxes for tenants is not
+  implemented; when it is, it must bind the slug to its tenant.
+- **One server.** The login registry and pending logins live in the memory of
+  the server that opened the login; on a deployment with several replicas the
+  mail must reach that replica (planned before the hosted acceptance, Inbound
+  Email M7).
+- **Single use.** At most one message is held per pending login; a second
+  delivery is dropped while the first waits, and as uncorrelated once the
+  login consumed it. An unsolicited login mail (no pending login) is never
+  held.
+- **Audit.** Every recipient, delivered or dropped, writes one row to the
+  server's audit log (`audit_events`, `event_type` `inbound_email_dispatch`,
+  default tenant): adapter key id, nonce, recipient position, route, slug and
+  purpose name (`login`, never the token), the sender verdict, the From domain,
+  the receipt time and the outcome (`delivered`, `handler_failed`, or a drop
+  reason such as `unknown_mailbox`, `unknown_login_address`, `uncorrelated`,
+  `duplicate`, `sender_not_allowed`, `unauthenticated`, `body_length_limited`,
+  `foreign_domain`, `invalid_address`). No row carries message content or a
+  recipient address.
+
+Implementation: `ah_rest_server::inbound_email::dispatch` (the dispatcher, the
+`PurposeHandler` interface, the gate and the audit record),
+`inbound_email::handlers` (login and Email Channel handlers),
+`inbound_email::audit` (the audit-log sink), `ah_credentials::login_mailboxes`
+(the registry of login addresses and held login mail — the production
+`InboundEmailSource` of the login-link authenticator).
 
 **Adapters and sources** (downstream processing — DKIM verification by Agent
 Harbor itself, DMARC alignment, parsing, purpose dispatch — is shared, behind
@@ -535,7 +592,13 @@ the `InboundEmailSource` seam):
 | IMAP                                         | a dedicated or catch-all mailbox polled over IMAP (`email_imap_source`), inside Agent Harbor                                                                       | simplest self-hosted setup; Google Workspace / Gmail catch-all mailboxes                |
 
 **Retention.** Credential-bearing messages are processed and discarded;
-everything else follows the channel's normal retention.
+everything else follows the channel's normal retention. The raw message is
+never written to disk by ingestion or dispatch; once every recipient is
+dispatched its buffer is wiped (when the dispatcher holds the only reference).
+For a login mailbox only the parsed text is kept, in memory, while its pending
+login waits; it is wiped when the login consumes it, when the login closes or
+expires (held mail is purged at the next delivery or poll), and on drop. Copies
+the MIME parser makes while extracting the text are freed, not wiped.
 
 ### Voice Channel
 
