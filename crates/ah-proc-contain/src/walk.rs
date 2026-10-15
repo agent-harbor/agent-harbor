@@ -2112,9 +2112,25 @@ pub(crate) enum StateRead {
 pub(crate) fn decide_probe(bsd_info: StateRead, kinfo: impl FnOnce() -> StateRead) -> Probe {
     match bsd_info {
         StateRead::Read(stat) => Probe::Live(stat),
-        StateRead::Failed(libc::ESRCH) => Probe::Gone,
-        // Another user's process: read it without the same-user check.
-        StateRead::Failed(libc::EPERM | libc::EACCES) => match kinfo() {
+        // `proc_pidinfo` refuses two kinds of process that do exist: another
+        // user's (`EPERM`/`EACCES`) and a ZOMBIE of any user, including the
+        // caller's own unreaped child, which XNU reports as `ESRCH`. Both are
+        // read without the same-user check through `sysctl(KERN_PROC_PID)`,
+        // which serves every user and keeps serving a zombie (its `p_stat` is
+        // `SZOMB` -- the `Z` that `ps` shows). So `ESRCH` here means "not
+        // readable this way", never "gone": only `sysctl` agreeing that the
+        // PID is unknown makes it [`Probe::Gone`].
+        //
+        // Treating `ESRCH` as gone outright lost the parent of every zombie,
+        // and with it the proof that a dying tree's root descends from the
+        // reaper -- so `Guard::signal_group` refused the macOS process-group
+        // kill (`Refusal::NotDescendant`) exactly when the root had already
+        // exited. That kill is the only containment that reaches a descendant
+        // the walk cannot attribute (its own parent exited, so macOS
+        // reparented it to `launchd` while it kept the root's process group),
+        // and its refusal is discarded by the caller, so the descendant
+        // silently survived its tree.
+        StateRead::Failed(libc::ESRCH | libc::EPERM | libc::EACCES) => match kinfo() {
             StateRead::Read(stat) => Probe::Live(stat),
             // Exited in between.
             StateRead::Empty | StateRead::Failed(libc::ESRCH) => Probe::Gone,
