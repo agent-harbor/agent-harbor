@@ -135,9 +135,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.platform.serving_database_url = Some(url);
     }
 
-    // The deployment-shared SDK token key (Batch S2). It is env-only (never
-    // read from TOML) and exactly 32 bytes as hex or base64. A value that does
-    // not decode leaves the key unset, so a real-hosted boot refuses with a
+    // The deployment-shared keys of Batch S2. Each is env-only (never read
+    // from TOML) and exactly 32 bytes as hex or base64. A value that does not
+    // decode leaves the key unset, so a real-hosted boot refuses with a
     // precise message rather than serving with a key of its own.
     if let Some(raw) = std::env::var(ah_rest_server::sdk_auth::SDK_TOKEN_HMAC_KEY_ENV)
         .ok()
@@ -148,6 +148,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tracing::error!(
                 "{} is set but does not decode to a 32-byte hex/base64 key; leaving it unset",
                 ah_rest_server::sdk_auth::SDK_TOKEN_HMAC_KEY_ENV
+            );
+        }
+    }
+    if let Some(raw) = std::env::var(ah_local_db::EXECUTOR_CREDENTIAL_KEY_ENV)
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        config.platform.executor_credential_key = ah_local_db::ExecutorCredentialKey::decode(&raw);
+        if config.platform.executor_credential_key.is_none() {
+            tracing::error!(
+                "{} is set but does not decode to a 32-byte hex/base64 key; leaving it unset",
+                ah_local_db::EXECUTOR_CREDENTIAL_KEY_ENV
             );
         }
     }

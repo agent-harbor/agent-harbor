@@ -787,6 +787,7 @@ impl AgentSessionDispatcher for QuicExecuteAgentDispatcher {
             fs_snapshots: Some(args.fs_snapshots.as_config_str().to_string()),
             credential_files: Vec::new(),
             credential_env: Vec::new(),
+            credential_reference: None,
             output_files: args.collect_output_files_as_wire_paths()?,
         };
         tracing::info!(

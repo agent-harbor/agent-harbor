@@ -1592,6 +1592,7 @@ name = "ah-connectivity"
 version = "0.6.11"
 dependencies = [
  "ah-domain-types",
+ "ah-executor-control-proto",
  "ah-identity-provider",
  "ah-logging",
  "ah-ssh-bridge",

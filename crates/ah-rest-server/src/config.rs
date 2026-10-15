@@ -176,6 +176,16 @@ pub struct PlatformConfig {
     #[serde(skip)]
     pub sdk_token_key: Option<crate::sdk_auth::SdkTokenKey>,
 
+    /// The deployment-shared key that seals executor credential grants: the
+    /// values a durable `ExecuteAgent` command references instead of carrying
+    /// (Durable-Execution-State-and-HA.md §4). The executor gateways hold the
+    /// same key to open a grant their executor redeems; no database holds it.
+    /// Sourced only from `AH_EXECUTOR_CREDENTIAL_KEY` (exactly 32 bytes, hex or
+    /// base64); never from TOML. Required in a real-hosted deployment. Its
+    /// `Debug` implementation redacts the key.
+    #[serde(skip)]
+    pub executor_credential_key: Option<ah_local_db::ExecutorCredentialKey>,
+
     /// The enterprise-SSO key-encryption key (KEK) `(kek_bytes, kek_id)` used to
     /// envelope-encrypt per-org SSO client secrets (M15-G2). Decoded from
     /// `SSO_SECRETS_KEK` (hex/base64 32 bytes) + `SSO_SECRETS_KEK_ID`. The

@@ -22,6 +22,7 @@ pub mod dialect;
 pub mod enrollment;
 pub mod event_spool;
 pub mod execution_profiles;
+pub mod executor_credential_grants;
 pub mod executor_epoch;
 pub mod executor_features;
 pub mod executor_gateways;
@@ -381,6 +382,18 @@ pub use executor_gateways::{
     verify_executor_gateway_database,
 };
 pub use executor_team_authorizations::{ExecutorTeamAuthorization, ExecutorTeamAuthorizationStore};
+
+/// Executor credential grants (Durable-Execution-State-and-HA §4, "No
+/// long-lived secrets in durable payloads"): the sealed, single-use grant a
+/// durable `ExecuteAgent` command references instead of carrying credential
+/// values, redeemed by the executor over its SVID-authenticated connection.
+pub use executor_credential_grants::{
+    CREDENTIAL_REFERENCE_PREFIX, CredentialGrantInstall, CredentialRedemptionError,
+    CredentialSealError, EXECUTOR_CREDENTIAL_KEY_ENV, ExecutorCredentialGrantStore,
+    ExecutorCredentialKey, GrantBinding, HOSTED_CREDENTIAL_GRANTS_DELIVERY_POLICY,
+    HOSTED_CREDENTIAL_GRANTS_GATEWAY_POLICY, HOSTED_CREDENTIAL_GRANTS_GATEWAY_UPDATE_COLUMNS,
+    NewCredentialGrant, SealedCredentialGrant, reference_sha256, seal_credential_grant,
+};
 pub use hosted_executor_assignments::{
     HostedExecutorAssignment, HostedExecutorAssignmentStore, NewHostedExecutorAssignment,
 };

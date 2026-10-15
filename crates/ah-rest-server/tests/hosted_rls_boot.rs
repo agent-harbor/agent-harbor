@@ -371,6 +371,7 @@ fn hosted_config(
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -2996,6 +2997,7 @@ async fn hosted_server_refuses_drifted_executor_gateway_control_plane() {
     let gateway_policy = ah_local_db::HOSTED_EXECUTOR_GATEWAY_POLICY;
     let svid_policy = ah_local_db::HOSTED_ISSUED_SVIDS_GATEWAY_POLICY;
     let commands_policy = ah_local_db::HOSTED_COMMANDS_GATEWAY_POLICY;
+    let grants_gateway_policy = ah_local_db::HOSTED_CREDENTIAL_GRANTS_GATEWAY_POLICY;
     let presence = format!(
         "public.{}()",
         ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION
@@ -3151,6 +3153,50 @@ async fn hosted_server_refuses_drifted_executor_gateway_control_plane() {
                    USING (state = 'queued')"
             ),
             "DROP POLICY ah_gateway_extra ON public.commands".to_string(),
+        ),
+        // Batch S2: the executor credential grants. The request role, the
+        // platform worker and the gateway beyond its read-and-burn hold
+        // nothing; the forced floor and the two constant policies stay exact.
+        (
+            "relation `executor_credential_grants`",
+            format!("GRANT SELECT ON TABLE public.executor_credential_grants TO {request}"),
+            format!("REVOKE SELECT ON TABLE public.executor_credential_grants FROM {request}"),
+        ),
+        (
+            "relation `executor_credential_grants`",
+            format!("GRANT SELECT ON TABLE public.executor_credential_grants TO {worker}"),
+            format!("REVOKE SELECT ON TABLE public.executor_credential_grants FROM {worker}"),
+        ),
+        (
+            "relation `executor_credential_grants`",
+            "ALTER TABLE public.executor_credential_grants NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.executor_credential_grants FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "relation `executor_credential_grants`",
+            format!("DROP POLICY {grants_gateway_policy} ON public.executor_credential_grants"),
+            format!(
+                "CREATE POLICY {grants_gateway_policy} ON public.executor_credential_grants TO {gateway} USING (true) WITH CHECK (true)"
+            ),
+        ),
+        (
+            "relation `executor_credential_grants`",
+            format!(
+                "GRANT UPDATE (secret_sha256) ON TABLE public.executor_credential_grants TO {gateway}"
+            ),
+            format!(
+                "REVOKE UPDATE (secret_sha256) ON TABLE public.executor_credential_grants FROM {gateway}"
+            ),
+        ),
+        (
+            "relation `executor_credential_grants`",
+            format!("GRANT DELETE ON TABLE public.executor_credential_grants TO {gateway}"),
+            format!("REVOKE DELETE ON TABLE public.executor_credential_grants FROM {gateway}"),
+        ),
+        (
+            "relation `executor_credential_grants`",
+            format!("REVOKE DELETE ON TABLE public.executor_credential_grants FROM {delivery}"),
+            format!("GRANT DELETE ON TABLE public.executor_credential_grants TO {delivery}"),
         ),
         (
             "executor_gateway_presence",

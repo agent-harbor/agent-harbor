@@ -212,6 +212,7 @@ through inheritance. "gated" means maintenance reads only through
 | `vault_team_members`                  | `org_id`                                    | R     | yes        | S/I + U(4 columns)    | —             | —                            | —                     | S (gated)        | organization team directory, readable organization-wide; RESTRICTIVE `ah_vault_owner_insert` and `ah_vault_owner_update` (request): a request writes only its own user's entries; UPDATE of the two keys, `is_refresher`, `updated_at` only; key `(org_id, user_id, team_id, member_id)`                                                  |
 | `workspaces`                          | `org_id`                                    | R     | yes        | S + U(`team_id`)      | —             | —                            | —                     | S (gated)        | no grant on its sequence                                                                                                                                                                                                                                                                                                                  |
 | `executor_features`                   | `org_id`                                    | G     | yes        | S                     | —             | —                            | S/I/D + U(3 columns)  | S (gated)        | gateway `ah_gateway_inventory` (`true`); key `(executor_id, feature_name, org_id)`; gateway UPDATE of `health`, `health_detail`, `updated_at` only                                                                                                                                                                                        |
+| `executor_credential_grants`          | `org_id`                                    | G     | yes        | —                     | —             | S/I/U/D                      | S + U(2 columns)      | S (gated)        | sealed single-use credential grants of credentialed commands (Batch S2); key `command_id`, deleted with the command; background login `ah_session_delivery_worker` (`true`) installs and deletes them; gateway `ah_executor_gateway_credential_redeem` (`true`), UPDATE of `sealed_bundle` and `redeemed_at` only                         |
 | `executor_gateways`                   | `org_id`                                    | G     | yes        | —                     | —             | —                            | S/I/U                 | S (gated)        | gateway `ah_executor_gateway` (`true`); key `(cell_id, executor_id, org_id)`; `ah_schema_owner` SELECT policy and grant for `executor_gateway_presence`                                                                                                                                                                                   |
 | `issued_svids`                        | `tenant`                                    | G     | yes        | S/I + U(`revoked_at`) | —             | —                            | S                     | S (gated)        | gateway `ah_executor_gateway_svid_lookup` (SELECT, `true`); `ah_schema_owner` SELECT grant for `executor_gateway_presence`                                                                                                                                                                                                                |
 | `agents`                              | `org_id`                                    | U     | yes        | —                     | —             | —                            | —                     | S (gated)        | local SQLite stores only; no grant on its sequence                                                                                                                                                                                                                                                                                        |
@@ -357,7 +358,8 @@ Four mechanisms keep the catalog at the posture above.
      owner policies included, and the exact table and column grants;
    - `validate_real_hosted_executor_features_relation` and
      `validate_real_hosted_executor_gateway_control_plane` on class G, the
-     gateway's slice of `commands`, `executor_gateways` and `server_nodes`;
+     gateway's slice of `commands`, `executor_gateways`,
+     `executor_credential_grants` and `server_nodes`;
    - `validate_real_hosted_ported_background_worker` on the worker login's
      platform registries.
 
@@ -462,17 +464,6 @@ These are known and scheduled
   ([The server's own filesystem](#the-servers-own-filesystem)). Serving them
   from the session's workspace on its executor is the next batch. Filed as
   `issues/2026-10-12-hosted-task-state-is-not-served-from-the-sessions-executor.org`.
-- **An executor's credentials travel inline in its durable command while the
-  command is in flight.** A placed `ExecuteAgent` carries its
-  `credential_env` and `credential_files` values, the manager harness's SDK
-  token among them, in the `commands` row until the executor's result
-  finishes the command. Since Batch S1 no assignment row stores the SDK token
-  (it is minted at dispatch), the token expires with its dispatch (24 hours),
-  and a finished command keeps no credential value ([Engines](#engines)). The
-  in-flight value is still plaintext, where
-  [Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md)
-  asks for a reference or an encrypted value. Filed as
-  `issues/2026-10-14-an-executors-credentials-are-plaintext-in-its-durable-command-while-it-runs.org`.
 
 ## Known gaps
 
@@ -608,11 +599,15 @@ accessor can find them.
     names a session. Another organization's resource answers exactly as a
     missing one ([ACP tenant binding](#acp-tenant-binding)).
 
-14. **No durable row stores a standing bearer.** A credential the server
-    mints for an executor is minted at dispatch, never kept in the row that
-    lets a replica recover the work, and removed from the command that
-    delivered it once the command finishes
-    ([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md),
+14. **No durable row stores a usable credential.** A credential the server
+    mints for an executor is minted at dispatch and never kept in the row that
+    lets a replica recover the work. No durable command carries a credential
+    value at all: the command carries a single-use reference to a grant that
+    holds the credentials sealed with a key no database holds, bound to the
+    command, its executor and its organization. The executor redeems it over
+    its own SVID-authenticated connection when the run starts, the first
+    redemption burns it, and it expires with the command
+    ([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways),
     "No long-lived secrets in durable payloads"; [Engines](#engines)).
 
 ## Hosted session placement
@@ -726,18 +721,31 @@ against the hosted API, with credentials the command carries after placement:
 - a task-scoped SDK token (`AH_SDK_TOKEN`), minted when the command is
   dispatched, by the replica that dispatches it, for the task the session's
   durable row names (`hosted_placement::dispatch_request`). It is never part
-  of the request the assignment stores for recovery. A dispatch recovered
-  after a restart mints its own, and a command still waiting for delivery
-  carries that one instead of the stopped server's. The token expires with
-  the dispatch (24 hours, the command's TTL), and the command keeps no
-  credential value once it finishes. Every replica signs SDK tokens with the
-  deployment's `AH_SDK_TOKEN_HMAC_KEY`, so a token verifies on whichever
-  replica the front door routes the harness to, and after a restart; a
-  hosted server refuses to boot without the key;
+  of the request the assignment stores for recovery, and it expires with the
+  dispatch (24 hours, the command's TTL). Every replica signs SDK tokens with
+  the deployment's `AH_SDK_TOKEN_HMAC_KEY`, so a token verifies on whichever
+  replica the front door routes the harness to, and after a restart; a hosted
+  server refuses to boot without the key;
 - the API base, which is the canonical front-door origin plus `/api/v1`, never
   the server's loopback (`AH_SDK_BASE_URL`);
 - `AH_TASK_ID`;
 - the manager session as the fan-out parent (`AH_PARENT_SESSION_ID`).
+
+None of these is in the durable command. The dispatch seals all of them into
+an executor credential grant (`executor_credential_grants`, class G) bound to
+the command, its executor and its organization, with the deployment's
+`AH_EXECUTOR_CREDENTIAL_KEY`; the command carries only the grant's single-use
+reference (`executor_routing::seal_execute_agent_credentials`). When the
+executor starts the run it redeems the reference over its own
+SVID-authenticated connection; the executor gateway, which holds the same key,
+releases the credentials only for that executor and organization, only while
+the command is in flight and unexpired, and only once
+(`ah_local_db::ExecutorCredentialGrantStore::redeem`). A dispatch recovered
+after a restart re-seals and re-references a command still waiting for
+delivery, and the stopped server's reference no longer redeems; a delivered
+command keeps the reference its executor holds. A finished command keeps
+neither its reference nor its grant. The regression is
+`hosted_byo_executor_credentials_reach_the_executor_only_through_a_single_use_reference`.
 
 The harness's LLM endpoint is the executor host's
 (`AH_MANAGER_HARNESS_LLM_ENDPOINT`), because a hosted task request carries no

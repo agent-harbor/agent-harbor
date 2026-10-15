@@ -670,6 +670,26 @@ const ISSUED_SVIDS_REQUEST_COLUMN_PRIVILEGES: &str = "UPDATE (revoked_at)";
 /// is the session workflow's signed write through the delivery worker.
 const COMMANDS_GATEWAY_PRIVILEGES: &str = "SELECT, DELETE";
 
+/// Table-level privileges of the executor-gateway login on
+/// `executor_credential_grants`, the sealed single-use credential grants a
+/// durable `ExecuteAgent` command references instead of carrying credential
+/// values (Durable-Execution-State-and-HA.md §4, "No long-lived secrets in
+/// durable payloads"). The gateway redeems a grant for the executor whose
+/// connection it terminates: it reads the grant together with its command
+/// (SELECT) and burns it, which writes only
+/// [`ah_local_db::HOSTED_CREDENTIAL_GRANTS_GATEWAY_UPDATE_COLUMNS`]. It never
+/// creates, rebinds or deletes one (deleting a command cascades to its grant
+/// as the owner).
+const CREDENTIAL_GRANTS_GATEWAY_PRIVILEGES: &str = "SELECT";
+
+/// Privileges of the product background login (`ah_session_delivery_worker`)
+/// on `executor_credential_grants`. It dispatches hosted commands across
+/// organizations: it installs a command's grant with the command (INSERT, and
+/// the replacing upsert of a recovered dispatch, whose conflict target needs
+/// SELECT and UPDATE) and deletes it when the command finishes (DELETE). The
+/// request role holds nothing: no request path seals or redeems a grant.
+const CREDENTIAL_GRANTS_DELIVERY_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELETE";
+
 /// Revoke the complete direct ACL of `table`: PUBLIC and every non-owner
 /// grantee, including roles left behind by an older or interrupted rollout,
 /// and every role that holds only column privileges. Revoking only today's
@@ -1420,6 +1440,17 @@ async fn converge_org_resource_ledger_clear(
 ///   [`ah_local_db::HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS`] only), so it can
 ///   neither enqueue a command nor retarget one's executor, organization,
 ///   fencing tuple, verb or payload.
+/// * `executor_credential_grants`, the sealed single-use credential grants
+///   of credentialed commands: the forced tenant floor keyed on `org_id`,
+///   maintenance's gated SELECT, the gateway's
+///   [`ah_local_db::HOSTED_CREDENTIAL_GRANTS_GATEWAY_POLICY`] with
+///   [`CREDENTIAL_GRANTS_GATEWAY_PRIVILEGES`] plus UPDATE of the burn columns
+///   [`ah_local_db::HOSTED_CREDENTIAL_GRANTS_GATEWAY_UPDATE_COLUMNS`] only, and
+///   the product background login's
+///   [`ah_local_db::HOSTED_CREDENTIAL_GRANTS_DELIVERY_POLICY`] with
+///   [`CREDENTIAL_GRANTS_DELIVERY_PRIVILEGES`]. The request role and the
+///   platform worker hold nothing. The gateway's statement names the
+///   organization and executor of the connection's validated SVID.
 /// * the presence resolver
 ///   [`ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION`], through
 ///   which a signed request reads its own organization's gateway rows.
@@ -1436,8 +1467,9 @@ async fn converge_org_resource_ledger_clear(
 /// non-constant gateway policy would leave the call in the plan and fail every
 /// gateway statement with "permission denied for function current_org_id".
 ///
-/// `schema`, `security_schema`, `owner`, `request`, `maintenance` and
-/// `gateway` must already be quoted identifiers.
+/// `schema`, `security_schema`, `owner`, `request`, `maintenance`,
+/// `delivery_worker` and `gateway` must already be quoted identifiers.
+#[allow(clippy::too_many_arguments)]
 async fn converge_executor_gateway_control_plane(
     connection: &mut sqlx::PgConnection,
     schema: &str,
@@ -1445,6 +1477,7 @@ async fn converge_executor_gateway_control_plane(
     owner: &str,
     request: &str,
     maintenance: &str,
+    delivery_worker: &str,
     gateway: &str,
 ) -> Result<(), sqlx::Error> {
     use ah_local_db::{
@@ -1519,6 +1552,33 @@ async fn converge_executor_gateway_control_plane(
            USING (true) WITH CHECK (true); \
          GRANT {COMMANDS_GATEWAY_PRIVILEGES} ON TABLE {commands} TO {gateway}; \
          GRANT UPDATE ({update_columns}) ON TABLE {commands} TO {gateway}"
+    ))
+    .execute(&mut *connection)
+    .await?;
+
+    let credential_grants = format!("{schema}.\"executor_credential_grants\"");
+    converge_forced_tenant_isolation(
+        connection,
+        &credential_grants,
+        "org_id",
+        security_schema,
+        maintenance,
+    )
+    .await?;
+    let burn_columns = ah_local_db::HOSTED_CREDENTIAL_GRANTS_GATEWAY_UPDATE_COLUMNS.join(", ");
+    sqlx::raw_sql(&format!(
+        "CREATE POLICY {gateway_policy} ON {credential_grants} TO {gateway} \
+           USING (true) WITH CHECK (true); \
+         CREATE POLICY {delivery_policy} ON {credential_grants} TO {delivery_worker} \
+           USING (true) WITH CHECK (true); \
+         GRANT {CREDENTIAL_GRANTS_GATEWAY_PRIVILEGES} ON TABLE {credential_grants} \
+           TO {gateway}; \
+         GRANT UPDATE ({burn_columns}) ON TABLE {credential_grants} TO {gateway}; \
+         GRANT {CREDENTIAL_GRANTS_DELIVERY_PRIVILEGES} ON TABLE {credential_grants} \
+           TO {delivery_worker}; \
+         GRANT SELECT ON TABLE {credential_grants} TO {maintenance}",
+        gateway_policy = ah_local_db::HOSTED_CREDENTIAL_GRANTS_GATEWAY_POLICY,
+        delivery_policy = ah_local_db::HOSTED_CREDENTIAL_GRANTS_DELIVERY_POLICY,
     ))
     .execute(&mut *connection)
     .await?;
@@ -2108,6 +2168,7 @@ async fn converge_session_delivery_policy(
                     &owner,
                     &request,
                     &maintenance,
+                    &delivery_worker,
                     &gateway,
                 )
                 .await?;
@@ -2355,6 +2416,7 @@ const SERVING_ALLOWED: &[&str] = &[
     "AH_BILLING_URL",
     "AH_BYO_EXECUTOR_ENABLED",
     "AH_CANONICAL_ORIGIN",
+    "AH_EXECUTOR_CREDENTIAL_KEY",
     "AH_EXECUTOR_GATEWAY_URL",
     "AH_EXECUTOR_SVID_CA_CERT_FILE",
     "AH_EXECUTOR_SVID_CA_KEY_FILE",
@@ -2393,6 +2455,9 @@ const SERVING_REQUIRED: &[&str] = &[
     // Signs SDK tokens, so every replica verifies every other replica's,
     // before and after a restart (specs/Task-Orchestration-SDK.md).
     "AH_SDK_TOKEN_HMAC_KEY",
+    // Seals executor credential grants; the executor gateways hold the same
+    // key to open them (Durable-Execution-State-and-HA.md §4).
+    "AH_EXECUTOR_CREDENTIAL_KEY",
 ];
 const SERVING_FORBIDDEN: &[&str] = &[
     "DATABASE_URL",
@@ -2801,12 +2866,14 @@ mod tests {
                  AH_MAINTENANCE_DATABASE_URL=postgresql://jit:{secret}@db/app\n\
                  {ORG_CONTEXT_HMAC_KEY_ENV}={TEST_ORG_CONTEXT_KEY_HEX}\n\
                  AH_SDK_TOKEN_HMAC_KEY={secret}\n\
+                 AH_EXECUTOR_CREDENTIAL_KEY={secret}\n\
                  AH_JWT_SECRET={secret}\n"
             ),
         );
-        // Batch S2: every replica signs SDK tokens with one key; a serving
-        // file without it is refused before anything starts.
-        for required in ["AH_SDK_TOKEN_HMAC_KEY"] {
+        // Batch S2: every replica signs SDK tokens with one key and seals
+        // executor credential grants with another; a serving file without
+        // either is refused before anything starts.
+        for required in ["AH_SDK_TOKEN_HMAC_KEY", "AH_EXECUTOR_CREDENTIAL_KEY"] {
             let without = env_file(
                 &directory,
                 &format!("serving-without-{required}.env"),

@@ -1734,6 +1734,20 @@ short marker on a unidirectional stream and its `Hello` carries no
 features (the executor-side half of milestone M8.d in
 [Executor-Enrollment.plan.org](../milestones/Executor-Enrollment.plan.org)).
 
+The executor also opens a stream of its own to redeem the credentials of an
+`ExecuteAgent` it is starting: a durable command carries a single-use
+reference instead of credential values
+([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways),
+"No long-lived secrets in durable payloads"). It writes a `RedeemCredentials`
+(`commandId`, `reference`) and the access point answers on the same stream
+with `CredentialsRedeemed` (the credential bundle) or
+`CredentialRedemptionRefused` (`credentials_refused`, the same answer for
+every refusal). The message names no executor or organization: the access
+point redeems only a grant bound to the executor id the connection's
+certificate proved and the organization its issued SVID authorizes
+(`redeem_executor_credentials` in `crates/ah-cli/src/agent/access_point.rs`),
+opening it with the deployment's `AH_EXECUTOR_CREDENTIAL_KEY`.
+
 #### Executor-side manifest
 
 A YAML file at `/etc/agent-harbor/executor-features.yaml` (Linux/macOS)

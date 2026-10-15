@@ -797,6 +797,7 @@ fn distinct_worker_config(
             maintenance_database_url: Some(maintenance_url.to_string()),
             org_context_signer: Some(test_support::org_context_signer_for_tests()),
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
             sso_secrets_kek: Some(test_sso_kek()),
             ..Default::default()
         },
@@ -2470,6 +2471,7 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -2712,6 +2714,7 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
             fs_snapshots,
             credential_files,
             credential_env,
+            credential_reference,
             output_files,
         } => {
             assert_eq!(delivered_session.as_deref(), Some(session_id.as_str()));
@@ -2724,6 +2727,9 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
             assert_eq!(fs_snapshots.as_deref(), Some("in_place"));
             assert!(credential_files.is_empty());
             assert!(credential_env.is_empty());
+            // A native task carries no credential, so its command references
+            // no grant.
+            assert!(credential_reference.is_none());
             assert!(output_files.is_empty());
         }
         other => panic!("hosted BYO command delivered wrong request: {other:?}"),
@@ -4421,6 +4427,7 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         enable_webui: browser_e2e,
@@ -6657,6 +6664,7 @@ async fn rest_server_executor_share_runs_in_one_signed_org_transaction() {
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -7523,6 +7531,7 @@ async fn rest_server_places_work_on_the_orgs_own_executors_in_the_signed_org_con
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -8023,6 +8032,7 @@ async fn rest_server_selects_hosted_byo_executors_in_the_signed_org_context() {
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -8864,6 +8874,7 @@ async fn hosted_executor_inventory_endpoints_read_in_the_signed_org_context() {
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -10372,6 +10383,9 @@ impl ByoCell {
                 managed_executor_enabled: false,
                 self_enroll_mints_per_minute: None,
                 sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+                executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(
+                    &[0x6eu8; 32],
+                ),
             },
             hosted_pg_names: Some(names.clone()),
             ..Default::default()
@@ -10553,6 +10567,101 @@ impl ByoCell {
             .sdk_tokens
             .mint_manager_token_for_tenant(task_id, Some(&tenant.org_id))
             .expect("mint a task-scoped SDK token")
+    }
+
+    /// `POST /api/v1/tasks` for a `manager-harness` task of `tenant`; returns
+    /// the task and its manager session.
+    async fn create_manager_task(&self, tenant: &ByoTenant, prompt: &str) -> (String, String) {
+        let (status, body) = self
+            .post(
+                "/api/v1/tasks",
+                ByoAuth::Member(tenant),
+                serde_json::json!({
+                    "prompt": prompt,
+                    "repo": {"mode": "none"},
+                    "runtime": {"type": "local"},
+                    "workspace_path": executor_workspace("s2-manager"),
+                    "output": {"format": "text", "flavor": "native"},
+                    "agents": [{
+                        "agent": {"software": "Codex", "version": "latest"},
+                        "model": "s2-model",
+                        "count": 1,
+                        "settings": {}
+                    }],
+                    "taskExecutor": {"engine": "manager-harness"}
+                }),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "create the manager-harness task: {body}"
+        );
+        let task_id = body["task_id"].as_str().expect("task id").to_string();
+        let session_id = body["session_ids"][0].as_str().expect("manager session").to_string();
+        (task_id, session_id)
+    }
+
+    /// Redeem `reference` as the executor gateway does for a connection whose
+    /// validated SVID names `executor_id` in `org_id`
+    /// (`ah_cli::agent::access_point::redeem_executor_credentials` over the
+    /// gateway login), and decode the credentials it releases.
+    async fn redeem_as(
+        &self,
+        org_id: &str,
+        executor_id: &str,
+        command_id: &str,
+        reference: &str,
+    ) -> Result<ah_executor_control_proto::CredentialBundle, ah_local_db::CredentialRedemptionError>
+    {
+        let key = self
+            .config
+            .platform
+            .executor_credential_key
+            .clone()
+            .expect("the cell is configured with the deployment's executor credential key");
+        let result = ah_local_db::ExecutorCredentialGrantStore::new(&self.gateway)
+            .redeem(
+                &key,
+                &ah_local_db::GrantBinding {
+                    org_id,
+                    executor_id,
+                    command_id,
+                },
+                reference,
+            )
+            .await
+            .map(|plaintext| {
+                serde_json::from_slice::<ah_executor_control_proto::CredentialBundle>(&plaintext)
+                    .expect("a redeemed bundle decodes")
+            });
+        self.record(format!(
+            "redeem org={org_id} executor={executor_id} command={command_id} -> {}",
+            match &result {
+                Ok(bundle) => format!("released {} variables", bundle.credential_env.len()),
+                Err(error) => format!("refused: {error}"),
+            }
+        ));
+        result
+    }
+
+    /// The tenant's executor redeems the claimed command's credential
+    /// reference over its own connection.
+    async fn redeem(
+        &self,
+        tenant: &ByoTenant,
+        command: &ah_local_db::ClaimedCommand,
+        request: &PullRpcRequest,
+    ) -> ah_executor_control_proto::CredentialBundle {
+        let reference = credential_reference_of(request);
+        self.redeem_as(
+            &tenant.org_id,
+            &tenant.executor_id,
+            &command.command_id,
+            &reference,
+        )
+        .await
+        .expect("the command's own executor redeems its credential reference")
     }
 
     async fn send(
@@ -10870,6 +10979,37 @@ where
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
+}
+
+/// The single-use credential reference a delivered `ExecuteAgent` carries,
+/// asserting it carries no credential value beside it.
+fn credential_reference_of(request: &PullRpcRequest) -> String {
+    let PullRpcRequest::ExecuteAgent {
+        credential_env,
+        credential_files,
+        credential_reference,
+        ..
+    } = request
+    else {
+        panic!("expected an agent launch: {request:?}");
+    };
+    assert!(
+        credential_env.is_empty() && credential_files.is_empty(),
+        "a durable command must carry no credential value: {request:?}"
+    );
+    credential_reference
+        .clone()
+        .unwrap_or_else(|| panic!("the command carries no credential reference: {request:?}"))
+}
+
+/// The value of credential variable `name` in a redeemed bundle.
+fn bundle_env(bundle: &ah_executor_control_proto::CredentialBundle, name: &str) -> String {
+    bundle
+        .credential_env
+        .iter()
+        .find(|entry| entry.name == name)
+        .map(|entry| entry.value.clone())
+        .unwrap_or_else(|| panic!("the redeemed credentials carry no {name}"))
 }
 
 /// A workspace path that is absolute on this host. A hosted server never checks
@@ -11827,7 +11967,6 @@ async fn hosted_byo_task_engines_run_on_the_orgs_executor_or_are_refused() {
         agent,
         prompt,
         cwd,
-        credential_env,
         session_id: delivered,
         ..
     } = &request
@@ -11838,13 +11977,10 @@ async fn hosted_byo_task_engines_run_on_the_orgs_executor_or_are_refused() {
     assert_eq!(delivered.as_deref(), Some(session_id.as_str()));
     assert_eq!(prompt.as_deref(), Some("P1: a manager-harness task"));
     assert_eq!(cwd.as_deref(), Some(manager_workspace.as_str()));
-    let env = |name: &str| {
-        credential_env
-            .iter()
-            .find(|entry| entry.name == name)
-            .map(|entry| entry.value.clone())
-            .unwrap_or_else(|| panic!("the harness command carries no {name}"))
-    };
+    // The command carries a single-use reference (Batch S2); the executor
+    // redeems it for the harness's credentials over its own connection.
+    let credentials = cell.redeem(&cell.a, &command, &request).await;
+    let env = |name: &str| bundle_env(&credentials, name);
     assert_eq!(env("AH_TASK_ID"), task_id);
     assert_eq!(env("AH_PARENT_SESSION_ID"), session_id);
     assert!(
@@ -11883,44 +12019,33 @@ async fn hosted_byo_task_engines_run_on_the_orgs_executor_or_are_refused() {
     cell.finish().await;
 }
 
-/// The manager harness's SDK bearer is never stored in plaintext (Batch S1,
-/// item 3; `specs/Hosted-Tenant-Isolation.md` design rule 14).
+/// An executor's credentials reach it only through a single-use reference
+/// (Batch S2, item 1; `specs/Durable-Execution-State-and-HA.md` §4, "No
+/// long-lived secrets in durable payloads"; `specs/Hosted-Tenant-Isolation.md`
+/// design rule 14).
 ///
-/// The token is minted when the command is dispatched, so the assignment's
-/// stored request never holds it. The durable command that delivers it holds
-/// it only until it finishes. Recovery after a restart still delivers a
-/// working token: the recovering server mints its own, and a command still
-/// waiting for delivery carries that one rather than the stopped server's.
-#[tokio::test(flavor = "multi_thread")]
-async fn hosted_byo_manager_harness_sdk_token_is_never_stored_in_plaintext() {
-    let mut cell = ByoCell::new("s1-sdk-token-at-rest", false).await;
-    let (status, body) = cell
-        .post(
-            "/api/v1/tasks",
-            ByoAuth::Member(&cell.a),
-            serde_json::json!({
-                "prompt": "S1: a manager-harness task",
-                "repo": {"mode": "none"},
-                "runtime": {"type": "local"},
-                "workspace_path": executor_workspace("s1-manager"),
-                "output": {"format": "text", "flavor": "native"},
-                "agents": [{
-                    "agent": {"software": "Codex", "version": "latest"},
-                    "model": "s1-model",
-                    "count": 1,
-                    "settings": {}
-                }],
-                "taskExecutor": {"engine": "manager-harness"}
-            }),
-        )
-        .await;
-    assert_eq!(
-        status,
-        StatusCode::CREATED,
-        "create the manager-harness task: {body}"
-    );
-    let task_id = body["task_id"].as_str().expect("task id").to_string();
-    let session_id = body["session_ids"][0].as_str().expect("manager session").to_string();
+/// The durable command carries an opaque reference and no credential value or
+/// name. The grant it references is bound to the command, its executor and its
+/// organization, expires with the command, holds the credentials sealed with a
+/// key no database holds, and stores only the reference's hash. A server
+/// restart while the command waits for delivery re-mints the reference, and the
+/// stopped server's no longer redeems. Another executor, another organization,
+/// another command, a tampered reference and a stale one are refused without
+/// spending the grant; the executor's own redemption releases the credentials
+/// (a working SDK token among them) once, and a replay is refused. No table
+/// ever holds the token or the reference in the clear, the finished command
+/// keeps neither, and its grant is deleted. A command that finished, or whose
+/// TTL ran out, before its executor redeemed redeems nothing.
+#[test]
+fn hosted_byo_executor_credentials_reach_the_executor_only_through_a_single_use_reference() {
+    run_large_scenario(hosted_byo_executor_credentials_reach_the_executor_only_through_a_single_use_reference_scenario);
+}
+
+async fn hosted_byo_executor_credentials_reach_the_executor_only_through_a_single_use_reference_scenario()
+ {
+    let mut cell = ByoCell::new("s2-credential-reference", false).await;
+    let (task_id, session_id) =
+        cell.create_manager_task(&cell.a, "S2: a manager-harness task").await;
     let command_id = cell
         .assignment(&session_id)
         .await
@@ -11937,112 +12062,320 @@ async fn hosted_byo_manager_harness_sdk_token_is_never_stored_in_plaintext() {
         .expect("read the durable command")
         .flatten()
     };
-    let stored_request = |admin: AnyPool, session_id: String| async move {
-        sqlx::query_scalar::<_, String>(
-            "SELECT request_payload FROM public.hosted_executor_assignments WHERE session_id = $1",
+    type GrantRow = (
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+    );
+    let grant_row = |admin: AnyPool, command_id: String| async move {
+        sqlx::query_as::<_, GrantRow>(
+            "SELECT org_id, executor_id, secret_sha256, sealed_bundle, expires_at, redeemed_at \
+             FROM public.executor_credential_grants WHERE command_id = $1",
         )
-        .bind(session_id)
-        .fetch_one(&admin)
+        .bind(command_id)
+        .fetch_optional(&admin)
         .await
-        .expect("read the assignment's stored request")
+        .expect("read the credential grant")
     };
-    let sdk_token_in = |text: &str| -> Option<String> {
-        let value: serde_json::Value = serde_json::from_str(text).ok()?;
-        let request = value.get("request").unwrap_or(&value);
-        request["credential_env"].as_array()?.iter().find_map(|entry| {
-            (entry["name"] == "AH_SDK_TOKEN")
-                .then(|| entry["value"].as_str().map(str::to_string))
-                .flatten()
-        })
+    let decode_request = |payload: &str| -> PullRpcRequest {
+        let envelope: serde_json::Value =
+            serde_json::from_str(payload).expect("decode the durable command envelope");
+        serde_json::from_value(envelope["request"].clone()).expect("decode the delivered request")
     };
 
-    // The first dispatch enqueued the command for the executor.
+    // The queued command: a reference and nothing else.
     let first_payload = loop {
         if let Some(payload) = command_payload(cell.admin.clone(), command_id.clone()).await {
             break payload;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    let first_token = sdk_token_in(&first_payload)
-        .expect("the dispatched command delivers the harness its SDK token");
-    let stored = stored_request(cell.admin.clone(), session_id.clone()).await;
-    cell.record(format!(
-        "assignment request_payload={stored} | first command payload carries a token: {}",
-        !first_token.is_empty()
-    ));
-    let stored_token = sdk_token_in(&stored);
-    let stored_has_first = stored.contains(&first_token);
+    let first_reference = credential_reference_of(&decode_request(&first_payload));
+    for name in [
+        "AH_SDK_TOKEN",
+        "AH_TASK_ID",
+        "AH_SDK_BASE_URL",
+        "AH_PARENT_SESSION_ID",
+    ] {
+        assert!(
+            !first_payload.contains(name),
+            "the durable command names a credential ({name}): {first_payload}"
+        );
+    }
+    let (grant_org, grant_executor, grant_hash, grant_sealed, grant_expires, grant_redeemed) =
+        grant_row(cell.admin.clone(), command_id.clone())
+            .await
+            .expect("the command's credentials are granted");
+    let command_expires: Option<String> =
+        sqlx::query_scalar("SELECT expires_at FROM public.commands WHERE command_id = $1")
+            .bind(&command_id)
+            .fetch_one(&cell.admin)
+            .await
+            .expect("read the command's expiry");
+    assert_eq!(
+        grant_org, cell.a.org_id,
+        "the grant is bound to the command's org"
+    );
+    assert_eq!(
+        grant_executor, cell.a.executor_id,
+        "the grant is bound to its executor"
+    );
+    assert_eq!(
+        Some(grant_expires.as_str()),
+        command_expires.as_deref(),
+        "the grant expires with its command"
+    );
+    assert_eq!(grant_redeemed, None);
+    assert_eq!(
+        grant_hash,
+        ah_local_db::reference_sha256(&first_reference),
+        "the grant stores the reference's hash"
+    );
+    let grant_sealed = grant_sealed.expect("the credentials are sealed in the grant");
+    assert!(!grant_sealed.contains(&first_reference));
+    for name in ["AH_SDK_TOKEN", "AH_TASK_ID"] {
+        assert!(
+            !grant_sealed.contains(name),
+            "the grant holds {name} in the clear"
+        );
+    }
 
-    // The server restarts before the executor claims the command.
+    // A restart while the command still waits for delivery re-mints it.
     cell.stop().await;
     cell.start().await;
-    let refreshed = {
-        let until = tokio::time::Instant::now() + Duration::from_secs(60);
-        loop {
-            let payload = command_payload(cell.admin.clone(), command_id.clone())
-                .await
-                .expect("the command survives the restart");
-            if payload != first_payload || tokio::time::Instant::now() >= until {
-                break payload != first_payload;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+    let until = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let payload = command_payload(cell.admin.clone(), command_id.clone())
+            .await
+            .expect("the command survives the restart");
+        if payload != first_payload {
+            break;
         }
-    };
+        assert!(
+            tokio::time::Instant::now() < until,
+            "the recovered dispatch left the stopped server's reference in the queued command"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let (command, request) = cell.claim(&cell.a).await;
-    let PullRpcRequest::ExecuteAgent { credential_env, .. } = &request else {
-        panic!("the manager harness must be delivered as an agent launch: {request:?}");
-    };
-    let delivered = credential_env
-        .iter()
-        .find(|entry| entry.name == "AH_SDK_TOKEN")
-        .map(|entry| entry.value.clone())
-        .expect("the recovered dispatch delivers an SDK token");
-    let (recovered_status, recovered_body) = cell
+    let reference = credential_reference_of(&request);
+    assert_ne!(
+        reference, first_reference,
+        "the recovered dispatch re-minted the reference"
+    );
+
+    // Refused, and nothing spent: a stale reference, another executor,
+    // another organization, another command, a tampered reference.
+    let refusals = [
+        (
+            "the stopped server's reference",
+            cell.a.org_id.clone(),
+            cell.a.executor_id.clone(),
+            command_id.clone(),
+            first_reference.clone(),
+        ),
+        (
+            "another executor",
+            cell.a.org_id.clone(),
+            cell.b.executor_id.clone(),
+            command_id.clone(),
+            reference.clone(),
+        ),
+        (
+            "another organization",
+            cell.b.org_id.clone(),
+            cell.a.executor_id.clone(),
+            command_id.clone(),
+            reference.clone(),
+        ),
+        (
+            "another command",
+            cell.a.org_id.clone(),
+            cell.a.executor_id.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            reference.clone(),
+        ),
+        (
+            "a tampered reference",
+            cell.a.org_id.clone(),
+            cell.a.executor_id.clone(),
+            command_id.clone(),
+            format!("{}A", reference),
+        ),
+    ];
+    let mut released = Vec::new();
+    for (what, org, executor, command_for, presented) in &refusals {
+        if cell.redeem_as(org, executor, command_for, presented).await.is_ok() {
+            released.push(*what);
+        }
+    }
+    assert!(
+        released.is_empty(),
+        "credentials were released to: {released:?}"
+    );
+    assert!(
+        ah_local_db::ExecutorCredentialGrantStore::new(&cell.admin)
+            .is_live(&command_id)
+            .await
+            .expect("read the grant"),
+        "a refused redemption spent the grant"
+    );
+
+    // The executor's own redemption: the credentials, once.
+    let credentials = cell
+        .redeem_as(&cell.a.org_id, &cell.a.executor_id, &command_id, &reference)
+        .await
+        .expect("the command's own executor redeems its reference");
+    let token = bundle_env(&credentials, "AH_SDK_TOKEN");
+    assert_eq!(bundle_env(&credentials, "AH_TASK_ID"), task_id);
+    assert_eq!(bundle_env(&credentials, "AH_PARENT_SESSION_ID"), session_id);
+    assert!(bundle_env(&credentials, "AH_SDK_BASE_URL").ends_with("/api/v1"));
+    let replay = cell
+        .redeem_as(&cell.a.org_id, &cell.a.executor_id, &command_id, &reference)
+        .await;
+    assert!(
+        replay.is_err(),
+        "a second redemption released the credentials again"
+    );
+    let (status, budget) = cell
         .get(
             &format!("/api/v1/tasks/{task_id}/budget"),
-            ByoAuth::Sdk(&delivered),
+            ByoAuth::Sdk(&token),
         )
         .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the redeemed SDK token must work: {budget}"
+    );
+    let (_, _, _, burned_sealed, _, burned_at) = grant_row(cell.admin.clone(), command_id.clone())
+        .await
+        .expect("the redeemed grant is kept as a spent record");
+    assert_eq!(
+        burned_sealed, None,
+        "a redeemed grant still holds its sealed credentials"
+    );
+    assert!(
+        burned_at.is_some(),
+        "a redeemed grant records when it was spent"
+    );
 
+    // No table holds the token in the clear, and none but the in-flight
+    // command (whose reference is the point) holds a reference.
+    let scans = [
+        (
+            "SELECT COALESCE(payload, '') || COALESCE(result, '') FROM public.commands",
+            false,
+        ),
+        (
+            "SELECT CAST(t AS TEXT) FROM public.executor_credential_grants t",
+            true,
+        ),
+        (
+            "SELECT request_payload FROM public.hosted_executor_assignments",
+            true,
+        ),
+        (
+            "SELECT CAST(payload AS TEXT) FROM public.session_events",
+            true,
+        ),
+        ("SELECT CAST(t AS TEXT) FROM public.audit_events t", true),
+    ];
+    let mut leaked = Vec::new();
+    for (scan, references_forbidden) in scans {
+        let rows: Vec<Option<String>> = sqlx::query_scalar(scan)
+            .fetch_all(&cell.admin)
+            .await
+            .unwrap_or_else(|error| panic!("scan `{scan}`: {error}"));
+        for row in rows.into_iter().flatten() {
+            if row.contains(token.as_str()) {
+                leaked.push(format!("the SDK token in `{scan}`"));
+            }
+            for presented in [&reference, &first_reference] {
+                if references_forbidden && row.contains(presented.as_str()) {
+                    leaked.push(format!("a reference in `{scan}`"));
+                }
+            }
+        }
+    }
+    assert!(
+        leaked.is_empty(),
+        "a secret is stored in the clear: {leaked:?}"
+    );
+
+    // The run finishes: its grant is deleted, and its command keeps no reference.
     cell.complete(&command, 0).await;
     cell.wait_session(&session_id, "completed").await;
+    let until = tokio::time::Instant::now() + Duration::from_secs(60);
+    while grant_row(cell.admin.clone(), command_id.clone()).await.is_some() {
+        assert!(
+            tokio::time::Instant::now() < until,
+            "the finished command's credential grant was never deleted"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let finished = command_payload(cell.admin.clone(), command_id.clone())
         .await
         .expect("the finished command is retained");
-    let stored_after = stored_request(cell.admin.clone(), session_id.clone()).await;
-    cell.record(format!(
-        "refreshed={refreshed} recovered token -> {recovered_status} {recovered_body} | \
-         finished command payload={finished} | assignment after={stored_after}"
-    ));
-    cell.finish().await;
+    assert!(
+        !finished.contains(&reference) && !finished.contains(&token),
+        "the finished command still holds its reference or token: {finished}"
+    );
+    assert!(
+        finished.contains("manager-harness"),
+        "the finished command keeps what it was"
+    );
 
-    assert_eq!(
-        stored_token, None,
-        "the assignment's stored request holds the SDK bearer"
-    );
+    // A run that ends before its executor redeems: nothing to redeem.
+    let (_, ended_session) = cell.create_manager_task(&cell.a, "S2: ends unredeemed").await;
+    let (ended_command, ended_request) = cell.claim(&cell.a).await;
+    let ended_reference = credential_reference_of(&ended_request);
+    cell.complete(&ended_command, 1).await;
+    cell.wait_session(&ended_session, "failed").await;
     assert!(
-        !stored_has_first
-            && !stored_after.contains(&first_token)
-            && !stored_after.contains(&delivered),
-        "the assignment's stored request holds a delivered SDK bearer"
+        cell.redeem_as(
+            &cell.a.org_id,
+            &cell.a.executor_id,
+            &ended_command.command_id,
+            &ended_reference
+        )
+        .await
+        .is_err(),
+        "a finished command's reference was redeemed"
     );
+
+    // A command whose TTL ran out: its grant expired with it.
+    let (_, _expired_session) = cell.create_manager_task(&cell.a, "S2: expires unredeemed").await;
+    let (expired_command, expired_request) = cell.claim(&cell.a).await;
+    let expired_reference = credential_reference_of(&expired_request);
+    let past = (chrono::Utc::now() - chrono::Duration::hours(1))
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    for table in ["commands", "executor_credential_grants"] {
+        sqlx::query(&format!(
+            "UPDATE public.{table} SET expires_at = $1 WHERE command_id = $2"
+        ))
+        .bind(&past)
+        .bind(&expired_command.command_id)
+        .execute(&cell.admin)
+        .await
+        .expect("let the command's TTL run out");
+    }
     assert!(
-        refreshed,
-        "the recovered dispatch left the stopped server's credential in the queued command"
+        cell.redeem_as(
+            &cell.a.org_id,
+            &cell.a.executor_id,
+            &expired_command.command_id,
+            &expired_reference
+        )
+        .await
+        .is_err(),
+        "an expired command's reference was redeemed"
     );
-    assert_eq!(
-        recovered_status,
-        StatusCode::OK,
-        "the token a recovered dispatch delivers must work against the server that recovered it"
-    );
-    assert!(
-        !finished.contains(&first_token) && !finished.contains(&delivered),
-        "the finished command still holds the SDK bearer: {finished}"
-    );
-    assert!(
-        finished.contains("AH_TASK_ID") && finished.contains("manager-harness"),
-        "the finished command keeps what it was, only without credential values: {finished}"
-    );
+    cell.finish().await;
 }
 
 /// An SDK token verifies on every replica of its deployment and after a

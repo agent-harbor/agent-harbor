@@ -2341,6 +2341,60 @@ async fn validate_real_hosted_executor_gateway_control_plane(
     )
     .await?;
 
+    // Executor credential grants (Durable-Execution-State-and-HA.md §4, "No
+    // long-lived secrets in durable payloads"): the forced tenant floor; the
+    // product background login installs and deletes them with their command;
+    // the gateway reads one with its command and burns it (UPDATE of the burn
+    // columns only); the request role and the platform worker hold nothing.
+    let grant_predicate = format!("org_id={}.current_org_id", names.sec_schema);
+    let mut grant_policies = vec![
+        format!(
+            "{}|*|{gateway_role}|true|true",
+            ah_local_db::HOSTED_CREDENTIAL_GRANTS_GATEWAY_POLICY
+        ),
+        format!(
+            "{}|*|{delivery_worker_role}|true|true",
+            ah_local_db::HOSTED_CREDENTIAL_GRANTS_DELIVERY_POLICY
+        ),
+        format!(
+            "ah_maintenance_read|r|{}|current_setting'ah.maintenance'::text,true='on'::text|<null>",
+            names.maintenance
+        ),
+        format!("ah_tenant_isolation|*|PUBLIC|{grant_predicate}|{grant_predicate}"),
+    ];
+    grant_policies.sort();
+    require_exact_relation_posture(
+        pool,
+        &principals,
+        "executor_credential_grants",
+        RelationPosture {
+            flags: "rls=true forced=true owner_safe=true".to_string(),
+            policies: grant_policies,
+            acl: sorted(vec![
+                format!("{gateway_role}:SELECT"),
+                format!("{}:SELECT", names.maintenance),
+                format!("{delivery_worker_role}:DELETE"),
+                format!("{delivery_worker_role}:INSERT"),
+                format!("{delivery_worker_role}:SELECT"),
+                format!("{delivery_worker_role}:UPDATE"),
+            ]),
+            column_acl: sorted(
+                ah_local_db::HOSTED_CREDENTIAL_GRANTS_GATEWAY_UPDATE_COLUMNS
+                    .iter()
+                    .map(|column| format!("{column}:{gateway_role}:UPDATE"))
+                    .collect(),
+            ),
+            effective: vec![
+                format!("{}=", names.request),
+                format!("{}=SELECT", names.maintenance),
+                format!("{}=", names.worker),
+                format!("{delivery_worker_role}=DELETE,INSERT,SELECT,UPDATE"),
+                format!("{gateway_role}=SELECT"),
+            ],
+        },
+    )
+    .await?;
+
     // `commands` belongs to the platform registry: only the gateway's slice
     // is product-owned, so only that slice is pinned here.
     // The platform owns (and audits) the PUBLIC tenant policy's expression;
