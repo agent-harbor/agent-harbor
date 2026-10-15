@@ -570,37 +570,45 @@ only the visible view. An agent cannot restore a parked repository; expanding th
 selection is a new preparation with a new recorded contract. Placement refuses
 dependencies/capabilities unavailable on the chosen executor.
 
-**Per-repository LLM provider and account restrictions over the reduced session view.**
+**Per-repository LLM provider and account restrictions over the reduced session view ☐**
+(_Serves: `RAR-AREQ1`, `RAR-AREQ2`, `RAR-AREQ3`, `RAR-AREQ5`_).
 Each repository in a workspace may carry metadata restricting which LLM providers
 (`allowed-providers`) and which specific named LLM credential accounts
-(`allowed-accounts`) are allowed to see its code, plus optional classification
+(`allowed-accounts`) are allowed to see its code, plus classification
 attributes (`classification` ∈ `open-source` | `personal` | `proprietary`,
-`organization`, `tags`) matched by declarative routing rules
+`organization`, `tags`) matched from trusted sources by declarative routing rules
 ([Credentials Management → Repository-Scoped Provider and Account Routing & Restrictions](Credentials-Management.md#repository-scoped-provider-and-account-routing--restrictions)).
 This metadata may be declared in `<repo>/.agents/config.toml` under
-`[repo.llm-policy]`, on the repository's entry in `.agents/projects.toml` /
-`.agents/workspace.toml` (`allowed-providers`, `allowed-accounts`,
-`classification`, `organization`, `tags`), in the DB repo configuration layer, or
-via user/org `[[credentials.routing.rules]]`.
+`[repo.llm-policy]` (monotonic narrowing only), on the repository's entry in the
+workspace's configured `membership-path` (e.g. `workspace/projects.toml`) or
+`.agents/workspace.toml`, in the DB repo configuration layer, or via trusted
+`[[credentials.routing.rules]]`.
 
 When a [Manager session](Manager-Agent.md) receives a task and reduces the set of
-repositories in the workspace for implementation agents (parking excluded
+repositories in the workspace for an implementation sub-session (parking excluded
 repositories in `<session-root>/.ah-parked/<repo-id>`), only the **remaining list
-of repositories** in the session's active view participates in LLM provider and
-account selection:
+of repositories** in the session's active view (together with any
+$\text{HistoryExposedRepos}(S)$ carried in inherited transcript history)
+participates in LLM provider and account selection:
 
 - The session's effective allowed providers and allowed accounts are the
-  **intersection** across the remaining repositories in the session view:
-  $\bigcap_{r \in \text{remaining\_repos}} \text{allowed\_providers}(r)$ and
-  $\bigcap_{r \in \text{remaining\_repos}} \text{allowed\_accounts}(r)$.
-- Parked repositories in `.ah-parked/` are hidden from the session by the sandbox
-  and are **excluded** from the intersection, so a workspace that mixes personal,
-  open-source, and company-governed repositories can still run implementation
-  sessions on a coherent subset whose allowed accounts intersect non-emptily.
-- Both session-start credential selection and runtime proxy credential switching
-  are constrained to this effective intersection; if the intersection is empty for
-  the requested agent, launch fails closed naming the conflicting repositories and
-  the configuration scopes that restricted them.
+  **intersection** across $\text{GovernedRepos}(S) = \text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$:
+  $\bigcap_{r \in \text{GovernedRepos}(S)} \text{AllowedProviders}(r)$ and
+  $\bigcap_{r \in \text{GovernedRepos}(S)} \text{AllowedAccounts}(r)$.
+- For a newly spawned implementation sub-session with a clean history
+  ($\text{HistoryExposedRepos}(S) = \emptyset$), parked repositories in `.ah-parked/`
+  are hidden by the sandbox and **excluded** from the intersection, so a workspace
+  that mixes personal, open-source, and company-governed repositories can run
+  implementation sessions on a coherent subset whose allowed accounts intersect
+  non-emptily.
+- Because an agent cannot restore a parked repository in place, expanding the
+  repository selection creates a **new preparation with a new recorded contract**.
+  If the expanded preparation carries parent transcript history (e.g. via fork or
+  `--seed-from`), the intersection covers the union of the parent's governed
+  repositories and the expanded set; if the parent's `associated_account` is
+  not permitted by that combined intersection, transcript-carrying continuation is
+  refused (`disjoint-repository-llm-policy`) and a fresh session without inherited
+  history must be started.
 
 ### Graph WebUI
 
