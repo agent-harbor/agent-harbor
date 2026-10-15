@@ -120,6 +120,19 @@
 /// (each pass stops every member it finds, so a well-behaved tree settles in
 /// two).
 const MAX_PASSES: usize = 16;
+
+/// How many times the macOS listing doubles its buffer before giving up and
+/// calling the listing partial (see [`Walker::list`]). Doubling stops as soon
+/// as the table fits, so this bounds the *worst* case, not the usual one, and
+/// the reaper's own walk is built with room for 32768 processes and never
+/// grows at all. It has to be generous enough for a walk built small to still
+/// reach a real process table: four doublings from a capacity of 2 reach 32,
+/// and a workstation runs hundreds of processes (883 on the host this was
+/// measured on), so such a walk could never report a complete listing -- and
+/// a listing that is not complete never proves a tree dead, by design. Linux
+/// has no equivalent bound: it reads `/proc` until the directory ends.
+#[cfg(target_os = "macos")]
+const MAX_LIST_GROWTHS: usize = 16;
 /// Ancestors (with their process groups) a guard records when armed.
 const MAX_EXCLUDED: usize = 64;
 /// Parent links followed when proving that a process descends from the
@@ -1244,15 +1257,16 @@ impl Walker {
 
     /// Snapshot the process table into `entries`, sorted by PID.
     /// `proc_listallpids` fills at most the buffer it is given and cannot say
-    /// whether more would have fitted, so a full buffer is grown and the call
-    /// repeated (a few times; a table that keeps outgrowing it, or a buffer
-    /// that cannot grow, makes the listing partial).
+    /// whether more would have fitted, so a full buffer is doubled and the
+    /// call repeated, up to [`MAX_LIST_GROWTHS`] times (a table that keeps
+    /// outgrowing it, a buffer that cannot grow, or a `limit` reached makes
+    /// the listing partial).
     #[cfg(target_os = "macos")]
     fn list(&mut self) -> Listing {
         self.entries.clear();
         let mut complete = false;
         let mut count = 0usize;
-        for _ in 0..4 {
+        for _ in 0..MAX_LIST_GROWTHS {
             let bytes = libc::c_int::try_from(self.pids.len().saturating_mul(4))
                 .unwrap_or(libc::c_int::MAX);
             // SAFETY: the buffer is valid for `bytes`.
