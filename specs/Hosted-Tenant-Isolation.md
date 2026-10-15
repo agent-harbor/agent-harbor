@@ -473,6 +473,13 @@ These are known and scheduled
   [Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md)
   asks for a reference or an encrypted value. Filed as
   `issues/2026-10-14-an-executors-credentials-are-plaintext-in-its-durable-command-while-it-runs.org`.
+- **ACP `session/list` is not scoped to the caller's active team.** It lists
+  every session of the caller's organization, where `GET /api/v1/sessions`
+  lists only the selected team's and the organization-level ones. Naming one
+  of the other teams' sessions in any other ACP method answers "not found"
+  ([ACP tenant binding](#acp-tenant-binding)); the listing still shows them.
+  Filed as
+  `issues/2026-10-15-acp-session-list-shows-teams-the-caller-has-not-selected.org`.
 
 ## Known gaps
 
