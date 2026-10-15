@@ -242,8 +242,10 @@ fn dropping_the_host_kills_its_trees_before_drop_returns() {
                     .any(|(_, _, telemetry)| telemetry == Telemetry::KillUnconfirmed);
                 check!(
                     log,
-                    !unconfirmed,
-                    "round {round}: a proven kill at drop was reported unconfirmed"
+                    unconfirmed != provable_proc(),
+                    "round {round}: the kill at drop reported unconfirmed {unconfirmed} on a \
+                     host whose /proc is provable: {}",
+                    provable_proc()
                 );
                 assert_heartbeat_stops(&beat, DEATH, &log).await;
             }

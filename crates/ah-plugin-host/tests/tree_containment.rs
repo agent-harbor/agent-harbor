@@ -184,8 +184,10 @@ async fn scenario(
                 .any(|(_, _, telemetry)| telemetry == ah_plugin_host::Telemetry::KillUnconfirmed);
             check!(
                 log,
-                !unconfirmed,
-                "the kill at the owner's drop was reported unconfirmed"
+                unconfirmed != provable_proc(),
+                "the kill at the owner's drop reported unconfirmed {unconfirmed} on a host \
+                 whose /proc is provable: {}",
+                provable_proc()
             );
         }
         Teardown::Unresponsive => {

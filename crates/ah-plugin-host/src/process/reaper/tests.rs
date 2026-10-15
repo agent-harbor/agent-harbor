@@ -95,6 +95,27 @@ fn spawn(exec: &Exec) -> Result<(Reaper, Started, [OwnedFd; 3]), String> {
     spawn_with(exec, &reaper_program()?)
 }
 
+/// Whether this host's `/proc` lets the walk prove a tree dead.
+///
+/// specs/Plugin-Framework.md makes a `hidepid` `/proc` decisive: the listing
+/// is always partial, "and a partial walk proves nothing, so ... behind a
+/// restricted `/proc`, a kill is never confirmed and a retirement is reported
+/// clean only by the subreaper's 'no child left' proof". The Linux CI runners
+/// mount `/proc` with `hidepid=invisible`, so the confirmed answers below are
+/// unreachable there and the degraded ones are the contract. Assert whichever
+/// the host can give, the way the containment tests branch on
+/// `TreeContainment` rather than assuming one platform.
+fn provable() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        !walk::proc_restricted()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 fn same_alive(pid: i32, start: u64) -> bool {
     walk::read_stat(pid).is_some_and(|stat| stat.start == start && !stat.zombie)
 }
@@ -271,7 +292,12 @@ fn kill_is_acknowledged_kills_the_tree_and_reports_the_root_exit() {
             log.line(format!(
                 "remember {remembered}, kill {ack:?}; tree dead {dead}; reaper alive {reaper_alive}"
             ));
-            ensure!(log, remembered && killed, "commands not confirmed");
+            ensure!(
+                log,
+                remembered && killed == provable(),
+                "commands not confirmed (a provable /proc: {})",
+                provable()
+            );
             // A killed process that is still an unreaped zombie of the reaper
             // (the root) has exited: the acknowledgement does not wait out
             // the reaper's 2 s settle bound for it. (Generous for a loaded
@@ -1555,8 +1581,9 @@ fn a_kill_is_acknowledged_only_once_a_slowly_exiting_process_is_gone() {
             reap(&reaper, log)?;
             ensure!(
                 log,
-                killed == KillAck::Confirmed,
-                "the kill was not confirmed: {killed:?}"
+                (killed == KillAck::Confirmed) == provable(),
+                "the kill answered {killed:?} on a host whose /proc is provable: {}",
+                provable()
             );
             ensure!(
                 log,
@@ -2172,8 +2199,10 @@ fn confirming_reaper(log: &UnitLog) -> Result<(), String> {
     reap(&mut second, &tree);
     ensure!(
         log,
-        reply == Some(KILLED),
-        "the kill of a dead tree was not confirmed"
+        (reply == Some(KILLED)) == provable(),
+        "the kill of a dead tree answered {:?} on a host whose /proc is provable: {}",
+        reply.map(char::from),
+        provable()
     );
     ensure!(
         log,
@@ -2395,8 +2424,10 @@ fn retiring_reaper(log: &UnitLog) -> Result<(), String> {
     log.line(format!("full walk: retired {proven:?}; alive {alive:?}"));
     ensure!(
         log,
-        proven.0 && proven.1 >= 1,
-        "a retirement of a dead, reaped tree was not reported clean"
+        proven.0 == provable() && proven.1 >= 1,
+        "a retirement of a dead, reaped tree reported {proven:?} on a host whose /proc is \
+         provable: {}",
+        provable()
     );
     ensure!(
         log,
