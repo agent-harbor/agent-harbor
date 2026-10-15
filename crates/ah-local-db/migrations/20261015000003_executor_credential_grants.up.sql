@@ -10,7 +10,7 @@
 -- its organization, and the command carries only an opaque single-use
 -- reference to it. When the executor starts the run it redeems the reference
 -- over its own SVID-authenticated connection; the gateway that terminates the
--- connection checks the binding and burns the grant in the same statement
+-- connection checks the binding and burns the grant in the same transaction
 -- that reads it.
 --
 -- * `command_id` is the grant's key and the command it belongs to. A command

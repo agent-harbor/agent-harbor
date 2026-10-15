@@ -334,3 +334,234 @@ async fn a_credential_grant_is_redeemed_once_by_its_own_executor_while_its_comma
     let postgres = open_postgres().await;
     scenario(&mut log, &postgres, "postgres").await;
 }
+
+/// How many redemptions of one reference race in
+/// [`concurrent_redemptions_of_one_reference_release_it_exactly_once`].
+const RACING_REDEMPTIONS: usize = 16;
+
+/// The lock that lines the racers of [`race_redemptions`] up on the burn:
+/// held by a connection outside the racers' pool until they all wait on it.
+enum RaceGate {
+    /// PostgreSQL: the grant's row lock (`SELECT ... FOR UPDATE`). Every
+    /// racer reads the grant unburned (a plain read does not wait for a row
+    /// lock) and then waits on the lock with its burn, so all of them have
+    /// passed the read when the first burn commits.
+    Postgres(Box<sqlx::PgConnection>),
+    /// SQLite: the database's writer lock (`BEGIN IMMEDIATE`). A write-first
+    /// redemption waits for it before it reads anything.
+    Sqlite(sqlx::pool::PoolConnection<sqlx::Any>),
+}
+
+impl RaceGate {
+    async fn close(db: &Database, command_id: &str) -> Self {
+        if db.backend() == ah_local_db::DatabaseBackend::Postgres {
+            use sqlx::Connection as _;
+            let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+            let mut connection =
+                sqlx::PgConnection::connect(&url).await.expect("connect the race gate");
+            sqlx::query("BEGIN").execute(&mut connection).await.expect("begin the gate");
+            sqlx::query(
+                "SELECT command_id FROM executor_credential_grants WHERE command_id = $1                  FOR UPDATE",
+            )
+            .bind(command_id)
+            .fetch_one(&mut connection)
+            .await
+            .expect("lock the grant's row");
+            RaceGate::Postgres(Box::new(connection))
+        } else {
+            let mut connection = db.pool().acquire().await.expect("acquire the race gate");
+            sqlx::query("BEGIN IMMEDIATE")
+                .execute(&mut *connection)
+                .await
+                .expect("take the SQLite writer lock");
+            RaceGate::Sqlite(connection)
+        }
+    }
+
+    /// Wait until `waiting` racers wait on the PostgreSQL row lock (bounded),
+    /// then open the gate.
+    async fn open(self, waiting: usize) -> String {
+        match self {
+            RaceGate::Postgres(mut connection) => {
+                use sqlx::Connection as _;
+                let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+                let mut observer =
+                    sqlx::PgConnection::connect(&url).await.expect("connect the observer");
+                let until = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+                let mut blocked = 0i64;
+                while tokio::time::Instant::now() < until {
+                    blocked = sqlx::query_scalar(
+                        "SELECT count(*) FROM pg_catalog.pg_stat_activity                          WHERE wait_event_type = 'Lock'                            AND query LIKE 'UPDATE executor_credential_grants%'",
+                    )
+                    .fetch_one(&mut observer)
+                    .await
+                    .expect("count the racers waiting on the burn");
+                    if blocked >= waiting as i64 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                sqlx::query("COMMIT").execute(&mut *connection).await.expect("open the gate");
+                observer.close().await.ok();
+                format!("{blocked} racers waited on the burn")
+            }
+            RaceGate::Sqlite(mut connection) => {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                sqlx::query("COMMIT").execute(&mut *connection).await.expect("open the gate");
+                "the racers waited for the writer lock".to_string()
+            }
+        }
+    }
+}
+
+/// Race [`RACING_REDEMPTIONS`] redemptions of one claimed command's reference
+/// on `db`, lined up on the burn ([`RaceGate`]); returns how many released the
+/// bundle.
+async fn race_redemptions(
+    log: &mut TestLog,
+    db: &Database,
+    backend: &str,
+    pool_size: usize,
+) -> usize {
+    let run = uuid::Uuid::new_v4().simple().to_string();
+    let executor = format!("executor-race-{run}");
+    let command_id = format!("{backend}-race-{run}");
+    let (reference, _) = enqueue(db, &executor, &command_id, b"raced-bundle").await;
+    claim(db, &executor, &command_id).await;
+    let gate = RaceGate::close(db, &command_id).await;
+    let mut racers = tokio::task::JoinSet::new();
+    for _ in 0..RACING_REDEMPTIONS {
+        let pool = db.pool().clone();
+        let (executor, command_id, reference) =
+            (executor.clone(), command_id.clone(), reference.clone());
+        racers.spawn(async move {
+            ExecutorCredentialGrantStore::new(&pool)
+                .redeem(
+                    &key(),
+                    &GrantBinding {
+                        org_id: ORG,
+                        executor_id: &executor,
+                        command_id: &command_id,
+                    },
+                    &reference,
+                )
+                .await
+        });
+    }
+    let opened = gate.open(pool_size.min(RACING_REDEMPTIONS)).await;
+    log.record(format!("{backend}: {opened}"));
+    let mut released = 0;
+    while let Some(outcome) = racers.join_next().await {
+        let outcome = outcome.expect("a racing redemption panicked");
+        log.record(format!("{backend}: racing redemption -> {outcome:?}"));
+        match outcome {
+            Ok(bundle) => {
+                assert_eq!(
+                    bundle, b"raced-bundle",
+                    "{backend}: released another bundle"
+                );
+                released += 1;
+            }
+            // A loser either matches nothing once the winner's burn commits,
+            // or (SQLite) is refused by the database while the winner holds the
+            // writer lock; either way it releases nothing.
+            Err(CredentialRedemptionError::NotRedeemable | CredentialRedemptionError::Db(_)) => {}
+            Err(other) => panic!("{backend}: unexpected refusal {other:?}"),
+        }
+    }
+    assert!(
+        !ExecutorCredentialGrantStore::new(db.pool()).is_live(&command_id).await.unwrap(),
+        "{backend}: the raced grant is still live"
+    );
+    released
+}
+
+/// Concurrent redemptions of one reference, on PostgreSQL and on a
+/// file-backed multi-connection SQLite database, release the credentials
+/// exactly once. On PostgreSQL the racers are lined up so that every one of
+/// them has read the grant unburned before the first burn commits: only the
+/// burn's own condition keeps the others from releasing it too. On SQLite the
+/// write-first redemptions run one after another behind the writer lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_redemptions_of_one_reference_release_it_exactly_once() {
+    let mut log = TestLog::new("executor_credential_grants_race");
+    let temp = tempfile::tempdir().expect("create SQLite test directory");
+    let sqlite = Database::open(
+        &format!("sqlite:{}", temp.path().join("grants.db").display()),
+        &PoolConfig {
+            min_connections: 1,
+            max_connections: 8,
+            ..PoolConfig::default()
+        },
+    )
+    .await
+    .expect("open file-backed SQLite");
+    let postgres = open_postgres().await;
+    // The SQLite pool keeps one connection for the gate.
+    let sqlite_released = race_redemptions(&mut log, &sqlite, "sqlite", 7).await;
+    let postgres_released = race_redemptions(&mut log, &postgres, "postgres", 4).await;
+    log.record(format!(
+        "released: sqlite={sqlite_released} postgres={postgres_released}"
+    ));
+    assert_eq!(
+        (sqlite_released, postgres_released),
+        (1, 1),
+        "a reference raced by {RACING_REDEMPTIONS} redemptions must release exactly once"
+    );
+}
+
+/// A redemption on SQLite takes the writer lock with its first statement
+/// (`specs/State-Persistence.md`, "A transaction that will write must write
+/// first"), so a concurrent writer that commits while it waits delays it
+/// instead of failing it. A redemption that read the grant first would hold a
+/// read snapshot the concurrent commit invalidates, and its burn would fail
+/// at once with `SQLITE_BUSY`, refusing the command's own executor.
+#[tokio::test]
+async fn a_redemption_waits_for_a_concurrent_sqlite_writer() {
+    let mut log = TestLog::new("executor_credential_grants_sqlite_writer");
+    let temp = tempfile::tempdir().expect("create SQLite test directory");
+    let db = Database::open(
+        &format!("sqlite:{}", temp.path().join("grants.db").display()),
+        &PoolConfig {
+            min_connections: 1,
+            max_connections: 2,
+            ..PoolConfig::default()
+        },
+    )
+    .await
+    .expect("open file-backed SQLite");
+    let executor = "executor-writer";
+    let command_id = "sqlite-writer-command";
+    let (reference, _) = enqueue(&db, executor, command_id, b"waited-bundle").await;
+    claim(&db, executor, command_id).await;
+
+    let mut blocker = db.pool().acquire().await.expect("acquire writer connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *blocker)
+        .await
+        .expect("acquire SQLite writer lock");
+    sqlx::query("UPDATE commands SET priority = priority WHERE command_id = ?")
+        .bind(command_id)
+        .execute(&mut *blocker)
+        .await
+        .expect("stage a concurrent write");
+    let redemption = redeem(&db, ORG, executor, command_id, &reference);
+    let release_writer = async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sqlx::query("COMMIT")
+            .execute(&mut *blocker)
+            .await
+            .expect("commit concurrent writer");
+    };
+    let (redeemed, ()) = tokio::join!(redemption, release_writer);
+    drop(blocker);
+    log.record(format!(
+        "redemption beside a concurrent writer -> {redeemed:?}"
+    ));
+    assert_eq!(
+        redeemed.unwrap_or_else(|error| panic!(
+            "a write-first redemption must wait for the active writer: {error}"
+        )),
+        b"waited-bundle"
+    );
+}

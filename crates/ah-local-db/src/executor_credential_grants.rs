@@ -34,9 +34,10 @@
 //! * its command is still in flight (`claimed` or `sent`) and unexpired, so a
 //!   finished, cancelled or dead-lettered run redeems nothing.
 //!
-//! The first redemption burns the grant: the same statement that admits it
-//! clears the sealed bundle and stamps `redeemed_at`, so a replay, a second
-//! redemption or a racing one finds nothing. Deleting the command deletes its
+//! The first redemption burns the grant: the transaction that admits it
+//! clears the sealed bundle and stamps `redeemed_at` with a conditional
+//! update only one redemption can satisfy, so a replay, a second redemption
+//! or a racing one finds nothing. Deleting the command deletes its
 //! grant, and the dispatch that sees the command finish deletes it at once
 //! ([`ExecutorCredentialGrantStore::revoke`]).
 //!
@@ -56,7 +57,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 use sqlx::{AnyPool, Row};
 
-use crate::db_time::db_now_conn;
+use crate::db_time::{conn_is_postgres, db_now_conn};
 use crate::dialect::portable_conn;
 
 /// The prefix of every credential reference: the format version. The wire
@@ -119,12 +120,6 @@ impl ExecutorCredentialKey {
             return Self::from_bytes(&hex::decode(raw).ok()?);
         }
         Self::from_bytes(&STANDARD.decode(raw).ok()?)
-    }
-
-    /// A random key for a process that keeps its grants to itself (a local,
-    /// single-user deployment). Grants it seals open in no other process.
-    pub fn ephemeral() -> Self {
-        Self(Arc::new(ah_vault_crypto::SymmetricKey::generate()))
     }
 }
 
@@ -241,9 +236,10 @@ pub enum CredentialRedemptionError {
         "no live credential grant is bound to this executor, organization, command and reference"
     )]
     NotRedeemable,
-    /// The grant matched and was burned, but its bundle does not open with
-    /// this gateway's key (a deployment whose replicas disagree on
-    /// `AH_EXECUTOR_CREDENTIAL_KEY`). Nothing is released.
+    /// The grant matched, but its bundle does not open with this gateway's
+    /// key (a deployment whose replicas disagree on
+    /// `AH_EXECUTOR_CREDENTIAL_KEY`). Nothing is released and the grant is
+    /// not spent.
     #[error("the credential grant does not open with this gateway's executor credential key")]
     Unseal,
     #[error("database error: {0}")]
@@ -289,6 +285,14 @@ impl<'a> ExecutorCredentialGrantStore<'a> {
     /// commits it holds the only release. The bundle is opened before the
     /// burn commits, so a gateway with the wrong key leaves the grant
     /// redeemable by one with the right key.
+    ///
+    /// On SQLite the transaction writes first (`specs/State-Persistence.md`,
+    /// "A transaction that will write must write first"): a deferred
+    /// transaction that read the grant before another connection committed
+    /// could not be promoted to a writer and would fail with `SQLITE_BUSY`
+    /// instead of waiting its turn. On PostgreSQL the conditional burn is the
+    /// serialization point: a racing redemption waits for the first one's
+    /// row lock and then matches nothing.
     pub async fn redeem(
         &self,
         key: &ExecutorCredentialKey,
@@ -305,6 +309,14 @@ impl<'a> ExecutorCredentialGrantStore<'a> {
         let secret_sha256 = reference_sha256(reference);
 
         let mut tx = self.pool.begin().await?;
+        if !conn_is_postgres(tx.as_mut()) {
+            // Take the writer lock before the read (see above).
+            sqlx::query(
+                "UPDATE executor_credential_grants SET redeemed_at = redeemed_at WHERE 1 = 0",
+            )
+            .execute(tx.as_mut())
+            .await?;
+        }
         let now = db_now_conn(tx.as_mut()).await?;
         let select = portable_conn(
             tx.as_mut(),
