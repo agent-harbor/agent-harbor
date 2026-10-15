@@ -104,8 +104,26 @@
     -- reads =image None= where it expects the moved path, so =/proc/<pid>/exe= could not be
     resolved for a process the same log shows running. It now fails at 0.328s rather than
     0.005s, because 4837fa2ad fixed the earlier =/bin/sleep= absence it used to die on.
-  - =restart_health rust_plugin_host_restart_generation_and_stable_recovery= --
-    "jitter varies between restarts: [2.5308s, 2.7042s]".
+  - =restart_health rust_plugin_host_restart_generation_and_stable_recovery= -- the host
+    schedules *attempt 1 twice*. The message used to read "jitter varies between restarts",
+    conflating two conditions; split apart (and with the full schedule in the log) the defect
+    is plain:
+
+    #+begin_example
+    restart schedule: [(1, 84.06ms, false), (1, 83ms, false), (2, 184.36ms, false),
+                       (3, 2.6904s, true), (4, 2.538s, true)]
+    check failed: probe_delays.len() >= 3 -- a jitter judgement needs at least three probe
+        cool-downs, got 2: [2.6904s, 2.538s]
+    #+end_example
+
+    Two entries for attempt 1, with *different* jittered delays (84.06ms and 83ms), so they
+    are two independent scheduling decisions rather than one event recorded twice. The
+    sequence therefore ends at attempt 4 instead of 5, and only attempts 3 and 4 are probes
+    (=probe == (attempt >= 3)=), leaving two probe cool-downs where the jitter judgement needs
+    three. =schedule.len() == 5= passes because the count is still five, and the per-attempt
+    probe check passes because each entry is individually consistent -- which is how a
+    duplicate attempt hid behind a message about jitter. The question for whoever owns
+    supervision: what schedules attempt 1 a second time.
 
 * Expected
 
