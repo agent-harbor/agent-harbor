@@ -1247,6 +1247,21 @@ async fn authenticated_acp_org(
     Ok(claimed)
 }
 
+/// The authenticated JWT claims of a multi-tenant ACP caller. An API key or an
+/// anonymous connection carries no organization, and a multi-tenant deployment
+/// has no default organization to fall back to, so both are refused.
+fn authenticated_acp_claims(ctx: &AcpSessionContext) -> ServerResult<&Claims> {
+    ctx.auth_claims
+        .as_ref()
+        .filter(|claims| claims.org_id.is_some())
+        .ok_or_else(|| {
+            ServerError::Auth(
+                "ACP sessions in a multi-tenant deployment require an authenticated organization"
+                    .to_string(),
+            )
+        })
+}
+
 /// Resolve the authenticated ACP caller exactly as the REST tenant middleware
 /// resolves a Bearer request ([`crate::middleware::tenant::resolve_jwt_caller`]):
 /// its organization, its role and live membership (on the hosted request pool,
@@ -1317,16 +1332,7 @@ async fn bind_acp_session(
             .await?
             .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()));
     }
-    let claims =
-        ctx.auth_claims
-            .as_ref()
-            .filter(|claims| claims.org_id.is_some())
-            .ok_or_else(|| {
-                ServerError::Auth(
-                "ACP sessions in a multi-tenant deployment require an authenticated organization"
-                    .to_string(),
-            )
-            })?;
+    let claims = authenticated_acp_claims(ctx)?;
     let (team_ctx, principal) = resolve_acp_caller(state, claims).await?;
     let request_principal = crate::middleware::tenant::RequestPrincipal(Some(claims.clone()));
     if !crate::handlers::sessions::caller_may_address_session(
@@ -1831,8 +1837,10 @@ async fn handle_session_list(
 ) -> ServerResult<Value> {
     let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
     let limit = params.get("limit").and_then(|v| v.as_u64());
+    let multi_tenant =
+        state.app_state.config.deployment_mode == crate::config::DeploymentMode::MultiTenant;
 
-    let filters = FilterQuery {
+    let mut filters = FilterQuery {
         status: params.get("status").and_then(|v| v.as_str()).map(|s| s.to_string()),
         agent: params.get("agent").and_then(|v| v.as_str()).map(|s| s.to_string()),
         project_id: params
@@ -1840,28 +1848,52 @@ async fn handle_session_list(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .or_else(|| ctx.auth_claims.as_ref().and_then(|c| c.project_id.clone())),
-        // A multi-tenant listing is the caller's organization's, never one the
-        // client names (see `authenticated_acp_org`).
-        org_id: if state.app_state.config.deployment_mode
-            == crate::config::DeploymentMode::MultiTenant
-        {
-            Some(
-                authenticated_acp_org(state, ctx, params.get("tenantId").and_then(|v| v.as_str()))
-                    .await?
-                    .unwrap_or_default(),
-            )
-        } else {
-            params
-                .get("tenantId")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .or_else(|| ctx.auth_claims.as_ref().and_then(|c| c.org_id.clone()))
-        },
+        org_id: None,
         task_id: params.get("taskId").and_then(|v| v.as_str()).map(|s| s.to_string()),
         ..FilterQuery::default()
     };
 
-    let sessions = state.app_state.session_store.list_sessions(&filters).await?;
+    let sessions = if multi_tenant {
+        // A multi-tenant listing is exactly the REST listing for the same
+        // caller (`handlers::sessions::list_sessions`): the caller is resolved
+        // as the REST tenant middleware resolves a Bearer request (the
+        // organization from the signed claim, live membership and the active
+        // team re-verified), and the store lists that organization's sessions
+        // narrowed to the selected team plus the organization-level ones
+        // (`SessionStore::list_sessions_for_team`). The organization is never
+        // one the client names, and before Batch S2 the listing ignored the
+        // active team and showed every team's sessions
+        // (`issues/2026-10-15-acp-session-list-shows-teams-the-caller-has-not-selected.org`).
+        let claims = authenticated_acp_claims(ctx)?;
+        if let Some(client_org) = params.get("tenantId").and_then(|v| v.as_str()) {
+            if claims.org_id.as_deref() != Some(client_org) {
+                warn!(
+                    client_org,
+                    "ignoring a client-supplied ACP tenantId: the organization comes from the \
+                     authenticated identity"
+                );
+            }
+        }
+        let (team_ctx, _principal) = resolve_acp_caller(state, claims).await?;
+        let org_id = team_ctx.tenant().org_id().as_str().to_string();
+        state
+            .app_state
+            .session_store
+            .list_sessions_for_team(
+                &filters,
+                &org_id,
+                team_ctx.team().map(|team| team.as_str()),
+                false,
+            )
+            .await?
+    } else {
+        filters.org_id = params
+            .get("tenantId")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| ctx.auth_claims.as_ref().and_then(|c| c.org_id.clone()));
+        state.app_state.session_store.list_sessions(&filters).await?
+    };
     let start = offset.min(sessions.len() as u64) as usize;
     let end = limit
         .map(|l| start.saturating_add(l as usize).min(sessions.len()))

@@ -473,13 +473,6 @@ These are known and scheduled
   [Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md)
   asks for a reference or an encrypted value. Filed as
   `issues/2026-10-14-an-executors-credentials-are-plaintext-in-its-durable-command-while-it-runs.org`.
-- **ACP `session/list` is not scoped to the caller's active team.** It lists
-  every session of the caller's organization, where `GET /api/v1/sessions`
-  lists only the selected team's and the organization-level ones. Naming one
-  of the other teams' sessions in any other ACP method answers "not found"
-  ([ACP tenant binding](#acp-tenant-binding)); the listing still shows them.
-  Filed as
-  `issues/2026-10-15-acp-session-list-shows-teams-the-caller-has-not-selected.org`.
 
 ## Known gaps
 
@@ -821,10 +814,15 @@ listings keep working. The forward plan is
 ACP `session/new` takes its organization from the authenticated identity only
 (the JWT `org_id` claim). A client-supplied `tenantId` is ignored and logged.
 In a multi-tenant deployment, an API key or an anonymous connection carries no
-organization and is refused. `session/list` likewise lists only the caller's
-organization in a multi-tenant deployment. In a real-hosted deployment both
-re-verify the caller's live organization membership on the hosted request
-pool, as the REST tenant middleware does
+organization and is refused. `session/list` lists exactly what
+`GET /api/v1/sessions` lists for the same caller: the caller is resolved as
+below, and the listing is the caller's organization's sessions of its active
+team plus the organization-level ones
+(`SessionStore::list_sessions_for_team`); before Batch S2 it listed every
+team's sessions
+(`hosted_byo_acp_session_list_is_scoped_to_the_callers_active_team`). In a
+real-hosted deployment both re-verify the caller's live organization
+membership on the hosted request pool, as the REST tenant middleware does
 (`ah_platform_api::middleware::get_member_role`): a token whose user has left
 the organization is refused. The session belongs to the caller's active team,
 resolved as below, exactly as a `POST /api/v1/sessions` session does (before

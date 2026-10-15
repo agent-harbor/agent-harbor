@@ -11984,6 +11984,129 @@ async fn hosted_byo_manager_harness_sdk_token_is_never_stored_in_plaintext() {
     );
 }
 
+/// ACP `session/list` lists what `GET /api/v1/sessions` lists for the same
+/// caller: its organization's sessions of the team it selected and the
+/// organization-level ones, never another team's (Batch S2, item 4;
+/// `issues/2026-10-15-acp-session-list-shows-teams-the-caller-has-not-selected.org`).
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_acp_session_list_is_scoped_to_the_callers_active_team() {
+    let cell = ByoCell::new("s2-acp-list-team", true).await;
+    // Org A: a session of the caller's team, an organization-level one, and
+    // one of a team the caller is not in. Org B: one of its own.
+    let own = format!("s2-own-team-{}", uniq());
+    seed_team_session_with_id(&cell.admin, &cell.a.org_id, &cell.a.team_id, &own, "s2-own").await;
+    let other_email = format!("s2-other-{}@example.test", uniq());
+    let other_user = create_user(&cell.admin, &other_email).await;
+    add_org_member(&cell.admin, &cell.a.org_id, &other_user, "member").await;
+    let other_team = uuid::Uuid::new_v4().to_string();
+    create_team(
+        &cell.admin,
+        &cell.a.org_id,
+        &other_user,
+        &other_team,
+        "S2 other team",
+        &format!("s2-other-team-{}", uniq()),
+        "active",
+    )
+    .await;
+    let other = format!("s2-other-team-{}", uniq());
+    seed_team_session_with_id(&cell.admin, &cell.a.org_id, &other_team, &other, "s2-other").await;
+    let org_level = format!("s2-org-level-{}", uniq());
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, team_id, status, started_at) \
+         VALUES ($1, $2::uuid, NULL, 'completed', NOW())",
+    )
+    .bind(&org_level)
+    .bind(&cell.a.org_id)
+    .execute(&cell.admin)
+    .await
+    .expect("seed an organization-level session");
+    let foreign = format!("s2-foreign-{}", uniq());
+    seed_team_session_with_id(
+        &cell.admin,
+        &cell.b.org_id,
+        &cell.b.team_id,
+        &foreign,
+        "s2-b",
+    )
+    .await;
+
+    // The other team's member works with its team's sessions on this
+    // replica, so the replica's session cache holds them too.
+    let other_listing = cell
+        .client
+        .get(format!(
+            "{}/api/v1/sessions?perPage=100",
+            cell.server().base
+        ))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::AUTHORIZATION,
+            bearer_for_org(&other_user, &other_email, &cell.a.org_id),
+        )
+        .header("X-AH-Tenant", &cell.a.org_id)
+        .header("X-AH-Team", &other_team)
+        .send()
+        .await
+        .expect("the other team's member lists its sessions");
+    let other_listing = other_listing.text().await.unwrap_or_default();
+    cell.record(format!("other team's member REST listing: {other_listing}"));
+    assert!(
+        other_listing.contains(&other),
+        "vacuity: the other team's member sees its team's session: {other_listing}"
+    );
+
+    let mut socket = acp_connect(&cell, &cell.a.bearer).await;
+    let (listed, _) = acp_exchange(&mut socket, 2, "session/list", serde_json::json!({})).await;
+    let (forged, _) = acp_exchange(
+        &mut socket,
+        3,
+        "session/list",
+        serde_json::json!({"tenantId": cell.b.org_id}),
+    )
+    .await;
+    drop(socket);
+    let (status, rest) = cell.get("/api/v1/sessions?perPage=100", ByoAuth::Member(&cell.a)).await;
+    assert_eq!(status, StatusCode::OK, "the REST reference listing: {rest}");
+    let ids = |items: Option<&Vec<serde_json::Value>>| -> std::collections::BTreeSet<String> {
+        items
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["id"].as_str().map(str::to_string))
+            .collect()
+    };
+    let rest_ids = ids(rest["items"].as_array());
+    cell.record(format!("rest={rest_ids:?} acp={listed} forged={forged}"));
+    let acp_ids = ids(listed.pointer("/result/items").and_then(|items| items.as_array()));
+    let forged_ids = ids(forged.pointer("/result/items").and_then(|items| items.as_array()));
+    cell.finish().await;
+
+    assert!(
+        rest_ids.contains(&own) && rest_ids.contains(&org_level) && !rest_ids.contains(&other),
+        "the REST reference changed: {rest_ids:?}"
+    );
+    assert!(
+        acp_ids.contains(&own) && acp_ids.contains(&org_level),
+        "ACP session/list lost the caller's own sessions: {acp_ids:?}"
+    );
+    assert!(
+        !acp_ids.contains(&other),
+        "ACP session/list showed a session of a team the caller has not selected: {acp_ids:?}"
+    );
+    assert!(
+        !acp_ids.contains(&foreign),
+        "ACP session/list crossed organizations"
+    );
+    assert_eq!(
+        acp_ids, rest_ids,
+        "ACP and REST list different sessions for one caller"
+    );
+    assert_eq!(
+        forged_ids, acp_ids,
+        "a client-named tenant changed the ACP listing"
+    );
+}
+
 /// Session branches (P1): a hosted branch never materializes its parent's
 /// snapshot on the hosted server and never creates a session the server could
 /// run. Until the executor protocol can fork a workspace on the parent's

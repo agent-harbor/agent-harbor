@@ -874,6 +874,8 @@
     - [ ] An executor's credentials are not plaintext in its durable command
       while it runs
       ([[file:../issues/2026-10-14-an-executors-credentials-are-plaintext-in-its-durable-command-while-it-runs.org][issue]]).
+    - [X] ACP =session/list= lists exactly the REST listing for the caller (its
+      active team and the organization-level sessions) (Batch S2).
     - [ ] Hosted snapshots, moments, checkpoints and seek on the session's
       executor
       ([[file:../issues/2026-10-10-hosted-session-snapshots-cannot-run-on-the-sessions-executor.org][issue]]).
@@ -893,6 +895,9 @@
       status: passing
     - test_name: hosted_byo_manager_harness_sdk_token_is_never_stored_in_plaintext
       description: the assignment's stored request holds no SDK token; after a restart the queued command carries a token the restarted server accepts; the finished command keeps no credential value
+      status: passing
+    - test_name: hosted_byo_acp_session_list_is_scoped_to_the_callers_active_team
+      description: ACP session/list returns exactly REST's listing for the caller, never another team's or org's session, whatever tenantId the client sends
       status: passing
     - test_name: an_uploaded_ahr_manifest_reads_only_the_blobs_its_upload_carried
       description: a manifest naming another org's hash yields no blob, export, status, prefetch or share access to it; each org still reads what it stored
