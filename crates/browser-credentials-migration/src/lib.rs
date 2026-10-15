@@ -414,7 +414,8 @@ pub fn migrate_cookies_decrypted(
     let mut not_v10 = 0usize;
     for cookie in &mut cookies {
         if let CookieValue::ChromiumEncrypted { encrypted_blob, .. } = &cookie.value {
-            match crate::chromium::decrypt_v10_value(encrypted_blob) {
+            match crate::chromium::decrypt_v10_value_for_host(encrypted_blob, Some(&cookie.domain))
+            {
                 Some(plaintext) => {
                     cookie.value =
                         CookieValue::Plaintext(String::from_utf8_lossy(&plaintext).into_owned());

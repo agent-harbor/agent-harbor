@@ -611,16 +611,17 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     return frame.evaluate(() => {
       // Read the visible text of an assistant message subtree, minus the UI
       // chrome ChatGPT renders inside it: the collapsed reasoning disclosure
-      // ("Thinking" / "Thought for 5s" / "Reasoned…") and source-citation chips
-      // (e.g. "Pasted markdown" for a pasted attachment). Both are leaf elements
-      // whose text would otherwise glue into the answer. Operates on a clone so
-      // the live DOM is untouched.
+      // ("Thinking" / "Thought for 5s" / "Reasoned…"), screen-reader headings
+      // ("ChatGPT said:"), and source-citation chips (e.g. "Pasted markdown").
+      // Operates on a clone so the live DOM is untouched.
       const cleanText = (el: Element): string => {
         const labelRe =
-          /^(Thinking|Thought\b|Thought for\b|Thought about\b|Reasoned\b|Reasoning\b)/;
+          /^(Thinking|Thought\b|Thought for\b|Thought about\b|Reasoned\b|Reasoning\b|ChatGPT said:|You said:)/i;
         const clone = el.cloneNode(true) as HTMLElement;
-        clone.querySelectorAll('.result-thinking').forEach(e => e.remove());
-        clone.querySelectorAll('button, summary, h1, h2, h3, span, div, a').forEach(e => {
+        clone
+          .querySelectorAll('.result-thinking, .sr-only, [data-conversation-role]')
+          .forEach(e => e.remove());
+        clone.querySelectorAll('button, summary, h1, h2, h3, h4, span, div, a').forEach(e => {
           if (e.querySelector('*') !== null) return; // leaf elements only
           const t = (e.textContent || '').trim();
           // Reasoning disclosure header, or a citation chip ("Pasted markdown").
@@ -630,13 +631,16 @@ export class ChatGptAdapter extends ChatServiceAdapter {
         });
         let text = (clone.textContent || '').trim();
         // Backstops for labels still glued on after leaf removal.
-        text = text.replace(/^Thinking(?=\S)/, '').trim();
+        text = text.replace(/^(?:ChatGPT said:\s*|Thinking(?=\S))/i, '').trim();
         text = text.replace(/\s*\bPasted markdown\b\s*/g, ' ').trim();
         return text;
       };
 
-      // Strategy 1: ChatGPT's data-message-author-role attribute
-      const assistantMessages = document.querySelectorAll('[data-message-author-role="assistant"]');
+      // Strategy 1: ChatGPT's data-message-author-role attribute or current
+      // data-markdown-text-style / data-chatgpt-search-unit-key attributes
+      const assistantMessages = document.querySelectorAll(
+        '[data-message-author-role="assistant"], [data-markdown-text-style="assistant-message"], [data-chatgpt-search-unit-key$=":assistant"], [data-content-search-unit-key$=":assistant"]',
+      );
       if (assistantMessages.length > 0) {
         const last = assistantMessages[assistantMessages.length - 1];
         // A reasoning ("Thinking") model renders its reasoning summary in a
@@ -646,7 +650,7 @@ export class ChatGptAdapter extends ChatServiceAdapter {
         // there is no such block yet → return '' and let the caller keep polling.
         const answerBlocks = Array.from(
           last.querySelectorAll(
-            '.markdown:not(.result-thinking), [class*="markdown"]:not(.result-thinking), .prose:not(.result-thinking)',
+            '.markdown:not(.result-thinking), [class*="markdown"]:not(.result-thinking), [class*="MarkdownRoot-"]:not(.result-thinking), [data-markdown-copy="contents"]:not(.result-thinking), .prose:not(.result-thinking)',
           ),
         );
         const answer = answerBlocks[answerBlocks.length - 1] as HTMLElement | undefined;
@@ -667,6 +671,9 @@ export class ChatGptAdapter extends ChatServiceAdapter {
       // Strategy 2: Look for assistant response containers
       const responseSelectors = [
         '[data-testid="conversation-turn-response"]',
+        '[data-markdown-text-style="assistant-message"]',
+        '[class*="DilResponseRoot-"]',
+        '[class*="MarkdownRoot-"]',
         '.agent-turn .markdown',
         '.group\\/conversation-turn .markdown',
       ];
@@ -674,16 +681,18 @@ export class ChatGptAdapter extends ChatServiceAdapter {
         const elements = document.querySelectorAll(sel);
         if (elements.length > 0) {
           const last = elements[elements.length - 1];
-          const text = last.textContent?.trim();
+          const text = cleanText(last);
           if (text) return text;
         }
       }
 
       // Strategy 3: Last markdown content block
-      const markdownBlocks = document.querySelectorAll('.markdown, .prose');
+      const markdownBlocks = document.querySelectorAll(
+        '.markdown, .prose, [class*="MarkdownRoot-"]',
+      );
       if (markdownBlocks.length > 0) {
         const last = markdownBlocks[markdownBlocks.length - 1];
-        const text = last.textContent?.trim();
+        const text = cleanText(last);
         if (text) return text;
       }
 
@@ -863,6 +872,27 @@ export class ChatGptAdapter extends ChatServiceAdapter {
         role,
         content,
         id,
+      });
+    }
+
+    if (messages.length > 0) {
+      return messages;
+    }
+
+    // Fallback for current ChatGPT UI where turns use data-user-message-bubble /
+    // data-markdown-text-style="assistant-message" instead of data-message-author-role
+    const fallbackElements = await frame
+      .$$('[data-user-message-bubble="true"], [data-markdown-text-style="assistant-message"]')
+      .catch(() => []);
+    for (const element of fallbackElements) {
+      const isUser = (await element.getAttribute('data-user-message-bubble')) === 'true';
+      const content = (await element.textContent())?.trim() ?? '';
+      if (!content) {
+        continue;
+      }
+      messages.push({
+        role: isUser ? MessageRole.User : MessageRole.Assistant,
+        content,
       });
     }
 

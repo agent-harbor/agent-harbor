@@ -23,6 +23,7 @@ import {
 } from 'electron';
 import { createInterface, Interface } from 'readline';
 import { createDecipheriv, createHmac, randomUUID } from 'crypto';
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 // `node:sqlite` is loaded lazily at call time (see loadDatabaseSyncCtor). It is a
 // Node.js 22.5+ / 24 stable builtin and does NOT exist in the Node.js runtime
@@ -659,6 +660,7 @@ interface ChromiumCookieRow {
   hasExpires: boolean;
   value: string;
   encryptedValueHex: string;
+  sameSite?: number;
 }
 
 // ============================================================================
@@ -2346,7 +2348,7 @@ export class AutomationRpcServer {
     // interstitials. Headed on Wayland needs the Ozone platform explicitly,
     // otherwise Chromium tries X11 and aborts with "Missing X server".
     const args = ['--password-store=basic', '--no-first-run', '--no-default-browser-check'];
-    if (headed) {
+    if (headed && process.platform === 'linux' && process.env.WAYLAND_DISPLAY) {
       args.push('--ozone-platform=wayland', '--enable-features=UseOzonePlatform');
     }
 
@@ -2362,6 +2364,7 @@ export class AutomationRpcServer {
     });
 
     try {
+      await primePlaywrightContextCookiesFromManagedProfile(context, directive.userDataDir);
       const page = context.pages()[0] ?? (await context.newPage());
       // Apply the same stealth/visibility init script the Electron path uses so
       // navigator.webdriver stealth and Page Visibility spoofing are consistent.
@@ -4171,20 +4174,33 @@ function readSqliteCookieRowCount(cookieDbPath: string): number | null {
     return null;
   }
   const DatabaseSync = loadDatabaseSyncCtor();
-  if (!DatabaseSync) {
-    return null;
+  if (DatabaseSync) {
+    try {
+      const db = new DatabaseSync(cookieDbPath, { readOnly: true });
+      try {
+        const row = db.prepare('SELECT COUNT(*) AS count FROM cookies').get() as
+          | { count: number }
+          | undefined;
+        return row?.count ?? 0;
+      } finally {
+        db.close();
+      }
+    } catch {
+      return null;
+    }
   }
 
   try {
-    const db = new DatabaseSync(cookieDbPath, { readOnly: true });
-    try {
-      const row = db.prepare('SELECT COUNT(*) AS count FROM cookies').get() as
-        | { count: number }
-        | undefined;
-      return row?.count ?? 0;
-    } finally {
-      db.close();
+    const out = execFileSync(
+      'sqlite3',
+      ['-json', cookieDbPath, 'SELECT COUNT(*) AS count FROM cookies'],
+      { encoding: 'utf8', timeout: 5000 },
+    ).trim();
+    if (!out) {
+      return 0;
     }
+    const parsed = JSON.parse(out) as Array<{ count?: number }>;
+    return Number(parsed[0]?.count ?? 0);
   } catch {
     return null;
   }
@@ -4212,60 +4228,132 @@ function decryptLinuxBasicChromiumCookieValue(encryptedHex: string): string | nu
   return value.toString('utf8');
 }
 
+function mapRawCookieRows(rows: Record<string, unknown>[]): ChromiumCookieRow[] {
+  return rows.map(row => ({
+    hostKey: String(row.hostKey ?? ''),
+    name: String(row.name ?? ''),
+    path: String(row.path ?? '/'),
+    isSecure: Boolean(row.isSecure),
+    isHttpOnly: Boolean(row.isHttpOnly),
+    expiresUtc: BigInt(String(row.expiresUtc ?? '0')),
+    hasExpires: Boolean(row.hasExpires),
+    value: String(row.value ?? ''),
+    encryptedValueHex: String(row.encryptedValueHex ?? ''),
+    sameSite:
+      row.sameSite !== undefined && row.sameSite !== null ? Number(row.sameSite) : undefined,
+  }));
+}
+
+function electronSameSiteFromChromium(
+  sameSite: number | undefined,
+): 'unspecified' | 'no_restriction' | 'lax' | 'strict' | undefined {
+  switch (sameSite) {
+    case 0:
+      return 'no_restriction';
+    case 1:
+      return 'lax';
+    case 2:
+      return 'strict';
+    case -1:
+      return 'unspecified';
+    default:
+      return undefined;
+  }
+}
+
+function playwrightSameSiteFromChromium(
+  sameSite: number | undefined,
+): 'None' | 'Lax' | 'Strict' | undefined {
+  switch (sameSite) {
+    case 0:
+      return 'None';
+    case 1:
+      return 'Lax';
+    case 2:
+      return 'Strict';
+    default:
+      return undefined;
+  }
+}
+
 function readLinuxChromiumCookieRows(cookieDbPath: string): ChromiumCookieRow[] {
   if (!isReasonableChromiumCookieDb(cookieDbPath)) {
     return [];
   }
+  const sqlWithSameSite = [
+    'SELECT',
+    'host_key AS hostKey,',
+    'name,',
+    'path,',
+    'is_secure AS isSecure,',
+    'is_httponly AS isHttpOnly,',
+    'CAST(expires_utc AS TEXT) AS expiresUtc,',
+    'has_expires AS hasExpires,',
+    'value,',
+    'hex(encrypted_value) AS encryptedValueHex,',
+    'samesite AS sameSite',
+    'FROM cookies',
+    `LIMIT ${MAX_CHROMIUM_COOKIE_ROWS}`,
+  ].join(' ');
+  const sqlFallback = [
+    'SELECT',
+    'host_key AS hostKey,',
+    'name,',
+    'path,',
+    'is_secure AS isSecure,',
+    'is_httponly AS isHttpOnly,',
+    'CAST(expires_utc AS TEXT) AS expiresUtc,',
+    'has_expires AS hasExpires,',
+    'value,',
+    'hex(encrypted_value) AS encryptedValueHex',
+    'FROM cookies',
+    `LIMIT ${MAX_CHROMIUM_COOKIE_ROWS}`,
+  ].join(' ');
+
   const DatabaseSync = loadDatabaseSyncCtor();
-  if (!DatabaseSync) {
-    return [];
+  if (DatabaseSync) {
+    try {
+      const db = new DatabaseSync(cookieDbPath, { readOnly: true });
+      try {
+        try {
+          const rows = db.prepare(sqlWithSameSite).all() as Record<string, unknown>[];
+          return mapRawCookieRows(rows);
+        } catch {
+          const rows = db.prepare(sqlFallback).all() as Record<string, unknown>[];
+          return mapRawCookieRows(rows);
+        }
+      } finally {
+        db.close();
+      }
+    } catch {
+      return [];
+    }
   }
 
-  try {
-    const db = new DatabaseSync(cookieDbPath, { readOnly: true });
+  for (const sql of [sqlWithSameSite, sqlFallback]) {
     try {
-      const rows = db
-        .prepare(
-          [
-            'SELECT',
-            'host_key AS hostKey,',
-            'name,',
-            'path,',
-            'is_secure AS isSecure,',
-            'is_httponly AS isHttpOnly,',
-            'CAST(expires_utc AS TEXT) AS expiresUtc,',
-            'has_expires AS hasExpires,',
-            'value,',
-            'hex(encrypted_value) AS encryptedValueHex',
-            'FROM cookies',
-            `LIMIT ${MAX_CHROMIUM_COOKIE_ROWS}`,
-          ].join(' '),
-        )
-        .all() as Record<string, unknown>[];
-      return rows.map(row => ({
-        hostKey: String(row.hostKey ?? ''),
-        name: String(row.name ?? ''),
-        path: String(row.path ?? '/'),
-        isSecure: Boolean(row.isSecure),
-        isHttpOnly: Boolean(row.isHttpOnly),
-        expiresUtc: BigInt(String(row.expiresUtc ?? '0')),
-        hasExpires: Boolean(row.hasExpires),
-        value: String(row.value ?? ''),
-        encryptedValueHex: String(row.encryptedValueHex ?? ''),
-      }));
-    } finally {
-      db.close();
+      const out = execFileSync('sqlite3', ['-json', cookieDbPath, sql], {
+        encoding: 'utf8',
+        timeout: 5000,
+        maxBuffer: 32 * 1024 * 1024,
+      }).trim();
+      if (!out) {
+        return [];
+      }
+      const rows = JSON.parse(out) as Record<string, unknown>[];
+      return Array.isArray(rows) ? mapRawCookieRows(rows) : [];
+    } catch {
+      // Fall back to query without samesite if column does not exist
     }
-  } catch {
-    return [];
   }
+  return [];
 }
 
 async function primeLinuxChromiumCookiesIntoSession(
   profileSession: Session,
   cookieDbPath: string,
 ): Promise<void> {
-  if (process.platform !== 'linux' || typeof profileSession.cookies?.set !== 'function') {
+  if (typeof profileSession.cookies?.set !== 'function') {
     return;
   }
 
@@ -4308,6 +4396,7 @@ async function primeLinuxChromiumCookiesIntoSession(
       continue;
     }
 
+    const sameSite = electronSameSiteFromChromium(row.sameSite);
     await profileSession.cookies
       .set({
         url: cookieUrlForChromiumRow(row),
@@ -4318,6 +4407,7 @@ async function primeLinuxChromiumCookiesIntoSession(
         secure: row.isSecure,
         httpOnly: row.isHttpOnly,
         expirationDate: row.hasExpires ? chromiumUtcToUnixSeconds(row.expiresUtc) : undefined,
+        ...(sameSite !== undefined ? { sameSite } : {}),
       })
       .catch(error => {
         writeProtocolSafeDiagnostic(
@@ -4330,6 +4420,89 @@ async function primeLinuxChromiumCookiesIntoSession(
     await profileSession.cookies.flushStore();
   } catch {
     // Best effort only; the in-memory session jar is enough for verifyLogin.
+  }
+}
+
+async function primePlaywrightContextCookiesFromManagedProfile(
+  context: BrowserContext,
+  userDataDir: string,
+): Promise<void> {
+  if (typeof context.addCookies !== 'function') {
+    return;
+  }
+  const candidatePaths = [
+    join(userDataDir, 'Default', 'Network', 'Cookies'),
+    join(userDataDir, 'Default', 'Cookies'),
+    join(userDataDir, 'Network', 'Cookies'),
+    join(userDataDir, 'Cookies'),
+  ];
+  const cookieDbPath = candidatePaths.find(p => existsSync(p));
+  if (!cookieDbPath) {
+    return;
+  }
+  const rows = readLinuxChromiumCookieRows(cookieDbPath);
+  const cookiesToAdd: Array<{
+    name: string;
+    value: string;
+    domain?: string;
+    path?: string;
+    url?: string;
+    expires?: number;
+    httpOnly?: boolean;
+    secure?: boolean;
+    sameSite?: 'Strict' | 'Lax' | 'None';
+  }> = [];
+
+  for (const row of rows) {
+    if (row.hasExpires && isExpiredChromiumCookie(row.expiresUtc)) {
+      continue;
+    }
+    if (!isValidChromiumCookieName(row.name) || !isValidChromiumCookieHost(row.hostKey)) {
+      continue;
+    }
+    let value = row.value;
+    if (!value) {
+      try {
+        value = decryptLinuxBasicChromiumCookieValue(row.encryptedValueHex) ?? '';
+      } catch {
+        continue;
+      }
+    }
+    if (!value || Buffer.byteLength(value, 'utf8') > MAX_CHROMIUM_COOKIE_VALUE_BYTES) {
+      continue;
+    }
+    const sameSite = playwrightSameSiteFromChromium(row.sameSite);
+    const isHostPrefix = row.name.startsWith('__Host-');
+    if (isHostPrefix) {
+      cookiesToAdd.push({
+        name: row.name,
+        value,
+        url: cookieUrlForChromiumRow({ ...row, isSecure: true, path: '/' }),
+        expires: row.hasExpires ? chromiumUtcToUnixSeconds(row.expiresUtc) : -1,
+        httpOnly: row.isHttpOnly,
+        secure: true,
+        ...(sameSite !== undefined ? { sameSite } : {}),
+      });
+    } else {
+      cookiesToAdd.push({
+        name: row.name,
+        value,
+        domain: row.hostKey,
+        path: row.path || '/',
+        expires: row.hasExpires ? chromiumUtcToUnixSeconds(row.expiresUtc) : -1,
+        httpOnly: row.isHttpOnly,
+        secure: row.isSecure,
+        ...(sameSite !== undefined ? { sameSite } : {}),
+      });
+    }
+  }
+
+  if (cookiesToAdd.length > 0) {
+    await context.addCookies(cookiesToAdd).catch(error => {
+      writeProtocolSafeDiagnostic(
+        `[AutomationRpcServer] Failed to prime Playwright context cookies: ${formatUnknownError(error)}`,
+      );
+    });
   }
 }
 

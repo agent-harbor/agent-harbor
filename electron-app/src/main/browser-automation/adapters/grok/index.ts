@@ -133,9 +133,14 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService {
   /** Primary URL for the Grok web interface */
   readonly primaryUrl = 'https://grok.com';
 
-  /** Grok conversations live at `/chat/{id}`. */
+  /** Grok conversations live at `/chat/{id}` or `/c/{id}`. */
   protected conversationUrlSegment(): string {
     return 'chat';
+  }
+
+  override conversationIdFromUrl(url: string): string | undefined {
+    const match = url.match(/\/(?:chat|c)\/([^/?#]+)/);
+    return match ? match[1] : undefined;
   }
 
   /**
@@ -271,7 +276,24 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService {
    * @returns Login status indicating authenticated, not_authenticated, or unknown
    */
   async verifyLogin(frame: Frame): Promise<LoginStatus> {
-    // Check for logged-in indicators (X profile image)
+    const currentUrl = typeof frame.url === 'function' ? frame.url() : '';
+
+    // Dismiss Grok's Terms of Service update gate (/tos-gate) when present
+    if (currentUrl.includes('/tos-gate') && typeof frame.evaluate === 'function') {
+      await frame
+        .evaluate(() => {
+          const btn = Array.from(document.querySelectorAll('button')).find(
+            b => (b.textContent || '').trim() === 'Got it',
+          );
+          if (btn) {
+            btn.click();
+          }
+        })
+        .catch(() => undefined);
+      await new Promise(resolve => setTimeout(resolve, 1500));
+    }
+
+    // Check for logged-in indicators (X profile image or Grok account menu)
     for (const selector of grokAuthSelectors.loggedIn) {
       try {
         const element = await frame.$(selector);
@@ -283,6 +305,28 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService {
       } catch {
         // Selector might fail, continue checking
         continue;
+      }
+    }
+
+    // If the session opened at x.com/i/grok without X authentication, check
+    // whether the profile has standalone grok.com session cookies (`sso`).
+    // If so, pivot the frame to https://grok.com and re-check there.
+    if (
+      currentUrl.includes('x.com') &&
+      typeof frame.goto === 'function' &&
+      typeof frame.page === 'function'
+    ) {
+      try {
+        const context = frame.page()?.context?.();
+        const cookies = context ? await context.cookies('https://grok.com') : [];
+        const hasGrokSession = cookies.some(c => c.name === 'sso' && Boolean(c.value));
+        if (hasGrokSession) {
+          await frame.goto('https://grok.com', { waitUntil: 'domcontentloaded' });
+          await new Promise(resolve => setTimeout(resolve, 2000));
+          return this.verifyLogin(frame);
+        }
+      } catch {
+        // Ignore fallback navigation errors
       }
     }
 
@@ -304,7 +348,7 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService {
   }
 
   /**
-   * Attempt to extract the username from the X profile area.
+   * Attempt to extract the username from the X or Grok profile area.
    * This is a best-effort operation; returns undefined if username cannot be found.
    *
    * @param frame - The Playwright Frame containing the Grok UI
@@ -326,10 +370,10 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService {
       if (accountButton) {
         const label = await accountButton.getAttribute('aria-label');
         if (label) {
-          // Extract name from patterns like "Account: @username"
-          const match = label.match(/@(\w+)/);
+          // Extract name from patterns like "Account: @username" or "Account menu, Name"
+          const match = label.match(/@(\w+)/) ?? label.match(/Account(?: menu)?[,:\s]+(.+)/i);
           if (match) {
-            return match[1];
+            return match[1].trim();
           }
         }
       }
@@ -379,11 +423,50 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService {
     // Generate a unique observer ID for this streaming session
     const observerId = `grok_observer_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
 
+    const initialAssistantCount =
+      typeof frame.evaluate === 'function'
+        ? await frame
+            .evaluate(
+              () =>
+                Array.from(
+                  document.querySelectorAll(
+                    '[data-testid="assistant-message"] .response-content-markdown, .message-bubble:not(.bg-surface-user-bubble) .response-content-markdown, [data-message-role="assistant"]',
+                  ),
+                ).filter(el => !el.closest('.bg-surface-user-bubble, [data-testid="user-message"]'))
+                  .length,
+            )
+            .catch(() => 0)
+        : 0;
+    const isRealGrokHost =
+      typeof frame.url === 'function' &&
+      frame.url().includes('grok.com') &&
+      (await frame
+        .$('[data-testid="response-container"], #messages')
+        .then(el => el === null)
+        .catch(() => false));
+
     // Step 1: Type the prompt into the input field (contenteditable)
     await this.typeIntoInput(frame, prompt);
 
-    // Step 2: Click the send button
-    await this.clickSubmit(frame);
+    // Step 2: Click the send button, fallback to pressing Enter
+    if (isRealGrokHost) {
+      const submitBtn = await frame
+        .$('button[aria-label="Submit"], [data-testid="send-button"], button[type="submit"]')
+        .catch(() => null);
+      if (submitBtn) {
+        await submitBtn.click().catch(async () => {
+          await frame.page().keyboard.press('Enter');
+        });
+      } else {
+        await frame.page().keyboard.press('Enter');
+      }
+    } else {
+      try {
+        await this.clickSubmit(frame);
+      } catch {
+        await frame.page().keyboard.press('Enter');
+      }
+    }
 
     // Step 3: Yield 'started' event
     const startedEvent: ChatStreamEvent = {
@@ -394,13 +477,16 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService {
 
     // Step 4: Set up MutationObserver on the response container
     const containerSelector =
-      '[data-testid="response-container"], #messages, .conversation-main, [role="presentation"]';
+      '[data-testid="response-container"], [data-testid="chat-transcript-scroller"], #messages, .conversation-main, [role="presentation"]';
 
     await this.setupStreamingObserver(frame, containerSelector, observerId);
 
     // Step 5: Poll for streaming events and yield events
+    const pollStartTime = Date.now();
     let lastContent = '';
     let lastThinkingContent = '';
+    let lastChangeTime = Date.now();
+    let responseAppeared = false;
 
     // Loop while streaming is active, checking for new mutations
     while (Date.now() - startTime < timeout) {
@@ -409,6 +495,30 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService {
 
       // Poll for new events from the MutationObserver
       const pollResult = await this.pollStreamingObserver(frame, observerId);
+
+      // On standalone grok.com, poll the assistant message DOM directly so
+      // MutationObserver mutations from the user's prompt bubble do not get
+      // mistaken for the assistant response.
+      if (isRealGrokHost && typeof frame.evaluate === 'function') {
+        pollResult.text.length = 0;
+        const domText = await frame
+          .evaluate(minCount => {
+            const assistantNodes = Array.from(
+              document.querySelectorAll(
+                '[data-testid="assistant-message"] .response-content-markdown, .message-bubble:not(.bg-surface-user-bubble) .response-content-markdown',
+              ),
+            ).filter(el => !el.closest('.bg-surface-user-bubble, [data-testid="user-message"]'));
+            if (assistantNodes.length <= minCount) {
+              return '';
+            }
+            const last = assistantNodes[assistantNodes.length - 1];
+            return (last.textContent || '').trim();
+          }, initialAssistantCount)
+          .catch(() => '');
+        if (domText && domText !== prompt) {
+          pollResult.text.push(domText);
+        }
+      }
 
       // Process text content
       for (const text of pollResult.text) {
@@ -427,6 +537,8 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService {
           }
 
           lastContent = text;
+          lastChangeTime = Date.now();
+          responseAppeared = true;
         }
       }
 
@@ -463,8 +575,19 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService {
         yield citationEvent;
       }
 
-      // If streaming has stopped, do one final poll and exit
+      // If streaming has stopped, do one final poll and exit (waiting for response on real grok.com)
       if (!isCurrentlyStreaming) {
+        if (isRealGrokHost) {
+          const settled = responseAppeared && Date.now() - lastChangeTime > 1500;
+          const timedOutWaiting = !responseAppeared && Date.now() - pollStartTime > 30000;
+          if (!settled && !timedOutWaiting) {
+            await new Promise(resolve =>
+              setTimeout(resolve, GrokAdapter.STREAMING_POLL_INTERVAL_MS),
+            );
+            continue;
+          }
+          break;
+        }
         const finalPoll = await this.pollStreamingObserver(frame, observerId);
         for (const text of finalPoll.text) {
           if (text && text !== lastContent) {
@@ -499,6 +622,7 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService {
     const completedEvent: ChatStreamEvent = {
       event: 'completed',
       durationMs,
+      ...(lastContent ? { content: lastContent } : {}),
     };
     yield completedEvent;
   }

@@ -61,13 +61,87 @@ fn unix_seconds_to_chromium(unix_s: i64) -> i64 {
 /// target read them. See `migrate_cookies_decrypted` and the Agent Browser
 /// Profiles spec ("Cookie encryption / OSCrypt password store").
 pub fn decrypt_v10_value(blob: &[u8]) -> Option<Vec<u8>> {
-    use aes::Aes128;
-    use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+    decrypt_v10_value_for_host(blob, None)
+}
+
+/// Derive a 16-byte AES-128 key using PBKDF2-HMAC-SHA1 (`dkLen = 16`).
+fn pbkdf2_hmac_sha1_16(password: &[u8], salt: &[u8], iterations: u32) -> Option<[u8; 16]> {
     use hmac::{Hmac, Mac};
     use sha1::Sha1;
 
-    // Only the Linux "v10" (basic/peanuts) scheme is handled here. "v11"
-    // (libsecret keyring) requires the live keyring secret and is out of scope.
+    if iterations == 0 {
+        return None;
+    }
+    let mut mac = Hmac::<Sha1>::new_from_slice(password).ok()?;
+    mac.update(salt);
+    mac.update(&1u32.to_be_bytes());
+    let mut u = mac.finalize().into_bytes();
+    let mut t = u;
+    for _ in 1..iterations {
+        let mut mac = Hmac::<Sha1>::new_from_slice(password).ok()?;
+        mac.update(&u);
+        u = mac.finalize().into_bytes();
+        for (ti, ui) in t.iter_mut().zip(u.iter()) {
+            *ti ^= *ui;
+        }
+    }
+    t[..16].try_into().ok()
+}
+
+/// Return cached macOS Chromium Safe Storage AES-128 keys derived from the user's
+/// login Keychain (`PBKDF2-HMAC-SHA1(password, "saltysalt", 1003, 16)`).
+fn macos_safe_storage_keys() -> &'static Vec<[u8; 16]> {
+    static KEYS: std::sync::OnceLock<Vec<[u8; 16]>> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        let mut keys = Vec::new();
+        if let Ok(env_pw) = std::env::var("AH_CHROME_SAFE_STORAGE_PASSWORD") {
+            let trimmed = env_pw.trim();
+            if !trimmed.is_empty() {
+                if let Some(key) = pbkdf2_hmac_sha1_16(trimmed.as_bytes(), b"saltysalt", 1003) {
+                    keys.push(key);
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for (account, service) in [
+                ("Chrome", "Chrome Safe Storage"),
+                ("Chromium", "Chromium Safe Storage"),
+                ("Brave", "Brave Safe Storage"),
+                ("Microsoft Edge", "Microsoft Edge Safe Storage"),
+            ] {
+                if let Ok(output) = std::process::Command::new("security")
+                    .args(["find-generic-password", "-w", "-a", account, "-s", service])
+                    .output()
+                {
+                    if output.status.success() {
+                        let pw = String::from_utf8_lossy(&output.stdout);
+                        let trimmed = pw.trim_end_matches(&['\r', '\n'][..]);
+                        if !trimmed.is_empty() {
+                            if let Some(key) =
+                                pbkdf2_hmac_sha1_16(trimmed.as_bytes(), b"saltysalt", 1003)
+                            {
+                                if !keys.contains(&key) {
+                                    keys.push(key);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        keys
+    })
+}
+
+/// Decrypt a Chromium `v10` cookie value (supporting both macOS Keychain
+/// Safe Storage and Linux basic/"peanuts" OSCrypt) and strip the 32-byte
+/// `SHA256(host_key)` domain-binding prefix introduced in Chromium cookie DB v24.
+pub fn decrypt_v10_value_for_host(blob: &[u8], host_key: Option<&str>) -> Option<Vec<u8>> {
+    use aes::Aes128;
+    use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+    use sha2::{Digest, Sha256};
+
     if blob.len() < 3 || &blob[0..3] != b"v10" {
         return None;
     }
@@ -76,26 +150,48 @@ pub fn decrypt_v10_value(blob: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
-    // Key = PBKDF2-HMAC-SHA1("peanuts", "saltysalt", iterations=1, dkLen=16).
-    // With a single iteration this is simply HMAC-SHA1(password, salt || 0x00000001)
-    // truncated to 16 bytes.
-    let mut mac = Hmac::<Sha1>::new_from_slice(b"peanuts").ok()?;
-    mac.update(b"saltysalt");
-    mac.update(&[0, 0, 0, 1]);
-    let derived = mac.finalize().into_bytes();
-    let key: [u8; 16] = derived[..16].try_into().ok()?;
-
-    // IV is 16 space bytes; AES-128-CBC with PKCS7 padding.
     let iv = [0x20u8; 16];
     type Dec = cbc::Decryptor<Aes128>;
-    let plaintext = Dec::new(&key.into(), &iv.into())
+    let expected_host_hash: Option<[u8; 32]> = host_key.map(|hk| {
+        let digest = Sha256::digest(hk.as_bytes());
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&digest);
+        arr
+    });
+
+    // 1. Try macOS Keychain Safe Storage keys (when on macOS or env override is set).
+    for key in macos_safe_storage_keys() {
+        if let Ok(plaintext) =
+            Dec::new(key.into(), &iv.into()).decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
+        {
+            if let Some(hash) = &expected_host_hash {
+                if plaintext.len() >= 32 && &plaintext[..32] == hash.as_slice() {
+                    return Some(plaintext[32..].to_vec());
+                }
+            }
+            if plaintext.len() >= 32
+                && std::str::from_utf8(&plaintext).is_err()
+                && std::str::from_utf8(&plaintext[32..]).is_ok()
+            {
+                return Some(plaintext[32..].to_vec());
+            }
+            if std::str::from_utf8(&plaintext).is_ok() {
+                return Some(plaintext);
+            }
+        }
+    }
+
+    // 2. Try Linux basic ("peanuts") OSCrypt key (1 iteration).
+    let peanuts_key = pbkdf2_hmac_sha1_16(b"peanuts", b"saltysalt", 1)?;
+    let plaintext = Dec::new(&peanuts_key.into(), &iv.into())
         .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
         .ok()?;
 
-    // Modern Chromium prepends a 32-byte SHA-256 of the cookie's domain to the
-    // plaintext before encryption (domain binding). Strip it to recover the
-    // actual value. Older cookies have no prefix; if the blob is shorter than
-    // 32 bytes there is nothing to strip.
+    if let Some(hash) = &expected_host_hash {
+        if plaintext.len() >= 32 && &plaintext[..32] == hash.as_slice() {
+            return Some(plaintext[32..].to_vec());
+        }
+    }
     if plaintext.len() >= 32 {
         Some(plaintext[32..].to_vec())
     } else {
@@ -257,18 +353,33 @@ impl CookieReader for ChromiumCookieStore {
             return Ok(Vec::new());
         }
 
+        let mut like_patterns: Vec<String> =
+            domains.iter().map(|d| format!("%.{}", d.trim_start_matches('.'))).collect();
+        like_patterns.sort();
+        like_patterns.dedup();
+
         let placeholders: Vec<&str> = expanded.iter().map(|_| "?").collect();
+        let like_clauses: Vec<&str> = like_patterns.iter().map(|_| "host_key LIKE ?").collect();
+        let where_clause = if like_clauses.is_empty() {
+            format!("host_key IN ({})", placeholders.join(", "))
+        } else {
+            format!(
+                "host_key IN ({}) OR {}",
+                placeholders.join(", "),
+                like_clauses.join(" OR ")
+            )
+        };
         let sql = format!(
             "SELECT host_key, name, value, encrypted_value, path, \
                     expires_utc, is_secure, is_httponly, samesite, \
                     creation_utc, last_access_utc \
-             FROM cookies WHERE host_key IN ({})",
-            placeholders.join(", ")
+             FROM cookies WHERE {where_clause}"
         );
 
         let mut stmt = conn.prepare(&sql)?;
-        let params: Vec<&dyn rusqlite::types::ToSql> =
+        let mut params: Vec<&dyn rusqlite::types::ToSql> =
             expanded.iter().map(|s| s as &dyn rusqlite::types::ToSql).collect();
+        params.extend(like_patterns.iter().map(|s| s as &dyn rusqlite::types::ToSql));
 
         let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
             let host_key: String = row.get(0)?;
@@ -335,6 +446,9 @@ impl CookieWriter for ChromiumCookieStore {
         let conn = self.open_readwrite()?;
         let mut written = 0;
 
+        let mut delete_stmt =
+            conn.prepare("DELETE FROM cookies WHERE host_key = ?1 AND name = ?2 AND path = ?3")?;
+
         // Use INSERT OR REPLACE to upsert cookies.
         let mut stmt = conn.prepare(
             "INSERT OR REPLACE INTO cookies (
@@ -353,6 +467,8 @@ impl CookieWriter for ChromiumCookieStore {
         )?;
 
         for cookie in cookies {
+            let _ = delete_stmt.execute(params![&cookie.domain, &cookie.name, &cookie.path]);
+
             let (value_field, encrypted_field): (String, Vec<u8>) = match &cookie.value {
                 CookieValue::Plaintext(v) => (v.clone(), Vec::new()),
                 CookieValue::ChromiumEncrypted {
@@ -367,7 +483,8 @@ impl CookieWriter for ChromiumCookieStore {
             };
 
             // source_scheme: 0 = unset, 1 = non-secure, 2 = secure
-            let source_scheme: i32 = if cookie.secure { 2 } else { 0 };
+            let source_scheme: i32 = if cookie.secure { 2 } else { 1 };
+            let source_port: i32 = if cookie.secure { 443 } else { 80 };
 
             let result = stmt.execute(params![
                 unix_seconds_to_chromium(cookie.created), // creation_utc
@@ -386,7 +503,7 @@ impl CookieWriter for ChromiumCookieStore {
                 1i32,                                     // priority (1 = medium)
                 cookie.same_site.to_chromium(),           // samesite
                 source_scheme,                            // source_scheme
-                -1i32,                                    // source_port (-1 = unset)
+                source_port,                              // source_port
                 unix_seconds_to_chromium(cookie.last_accessed), // last_update_utc
                 0i32,                                     // source_type (0 = unknown)
                 0i32,                                     // has_cross_site_ancestor

@@ -223,8 +223,14 @@ if (isAutomationMode) {
   //      Chromium that performed the login. Present a plain Chrome UA instead.
   app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
   const chromeMajor = process.versions.chrome?.split('.')[0] ?? '131';
+  const uaPlatform =
+    process.platform === 'darwin'
+      ? 'Macintosh; Intel Mac OS X 10_15_7'
+      : process.platform === 'win32'
+        ? 'Windows NT 10.0; Win64; x64'
+        : 'X11; Linux x86_64';
   app.userAgentFallback =
-    `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) ` +
+    `Mozilla/5.0 (${uaPlatform}) AppleWebKit/537.36 (KHTML, like Gecko) ` +
     `Chrome/${chromeMajor}.0.0.0 Safari/537.36`;
 
   const profilePath = getProfilePathFromArgs();

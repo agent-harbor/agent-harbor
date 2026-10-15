@@ -269,6 +269,8 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
     return getGeminiUsageInfo(frame);
   }
 
+  private readonly attemptedPassiveSsoFrames = new WeakSet<Frame>();
+
   /**
    * Verify the login status for Gemini.
    * Checks for Google Account indicators (avatar, account button) or
@@ -278,6 +280,30 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
    * @returns Login status indicating authenticated, not_authenticated, or unknown
    */
   async verifyLogin(frame: Frame): Promise<LoginStatus> {
+    const currentUrl = typeof frame.url === 'function' ? frame.url() : '';
+
+    // Dismiss inline Google cookie consent modal ("Before you continue to Google")
+    // if rendered directly on gemini.google.com.
+    if (currentUrl.includes('gemini.google.com') && typeof frame.evaluate === 'function') {
+      const dismissedConsent = await frame
+        .evaluate(() => {
+          const buttons = Array.from(document.querySelectorAll('button'));
+          const acceptBtn = buttons.find(b => {
+            const text = (b.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            return text === 'accept all' || text === 'i agree';
+          });
+          if (acceptBtn) {
+            acceptBtn.click();
+            return true;
+          }
+          return false;
+        })
+        .catch(() => false);
+      if (dismissedConsent) {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+      }
+    }
+
     // Check for logged-out indicators FIRST — "Sign in" button is a strong
     // negative signal and avoids false positives from Google infrastructure
     // elements that exist on the page regardless of login state.
@@ -285,6 +311,23 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
       try {
         const element = await frame.$(selector);
         if (element) {
+          // If the profile has active .google.com / accounts.google.com session
+          // cookies (imported from Chrome) but gemini.google.com has not yet
+          // minted its subdomain OSID cookie, trigger a one-shot passive SSO
+          // handshake through accounts.google.com.
+          if (
+            !this.attemptedPassiveSsoFrames.has(frame) &&
+            typeof frame.url === 'function' &&
+            frame.url().includes('gemini.google.com') &&
+            typeof frame.goto === 'function' &&
+            typeof frame.page === 'function'
+          ) {
+            this.attemptedPassiveSsoFrames.add(frame);
+            const ssoSucceeded = await this.tryPassiveGoogleSso(frame);
+            if (ssoSucceeded) {
+              return this.verifyLogin(frame);
+            }
+          }
           return { status: 'not_authenticated' };
         }
       } catch {
@@ -310,6 +353,62 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
 
     // Neither logged-in nor logged-out indicators found
     return { status: 'unknown' };
+  }
+
+  private async tryPassiveGoogleSso(frame: Frame): Promise<boolean> {
+    try {
+      const context = frame.page()?.context?.();
+      const cookies = context
+        ? await context.cookies(['https://www.google.com', 'https://accounts.google.com'])
+        : [];
+      const hasGoogleAuth = cookies.some(
+        c => (c.name === 'SID' || c.name === '__Secure-1PSID') && Boolean(c.value),
+      );
+      if (!hasGoogleAuth) {
+        return false;
+      }
+
+      await frame.goto(
+        'https://accounts.google.com/ServiceLogin?passive=true&continue=https%3A%2F%2Fgemini.google.com%2Fapp',
+        { waitUntil: 'domcontentloaded' },
+      );
+      await new Promise(resolve => setTimeout(resolve, 2500));
+
+      // If accounts.google.com presents an Account Chooser, click the first
+      // signed-in account entry.
+      if (frame.url().includes('accounts.google.com') && typeof frame.evaluate === 'function') {
+        const clickedAccount = await frame
+          .evaluate(() => {
+            const items = Array.from(
+              document.querySelectorAll('[data-identifier], [data-email]'),
+            ) as HTMLElement[];
+            const active = items.find(el => {
+              const rowText = (el.closest('li')?.textContent || el.textContent || '').toLowerCase();
+              return !rowText.includes('signed out');
+            });
+            if (active) {
+              active.click();
+              return true;
+            }
+            return false;
+          })
+          .catch(() => false);
+        if (clickedAccount) {
+          await new Promise(resolve => setTimeout(resolve, 3000));
+        }
+      }
+
+      if (frame.url().includes('gemini.google.com')) {
+        return true;
+      }
+
+      // Navigate back to Gemini so the frame is never left stranded on accounts.google.com
+      await frame.goto(this.primaryUrl, { waitUntil: 'domcontentloaded' });
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      return false;
+    } catch {
+      return false;
+    }
   }
 
   /**

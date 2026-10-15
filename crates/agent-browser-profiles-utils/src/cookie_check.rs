@@ -84,7 +84,7 @@ fn cookie_spec_for_service(service: &str) -> Option<ServiceCookieSpec> {
         }),
         "Grok" => Some(ServiceCookieSpec {
             host_keys: &[".x.com", "x.com", ".twitter.com", ".grok.com", "grok.com"],
-            session_cookie_names: &["auth_token", "ct0"],
+            session_cookie_names: &["auth_token", "ct0", "sso", "sso-rw"],
             min_matches: 1,
         }),
         _ => None,
@@ -134,7 +134,8 @@ fn check_service_cookies(conn: &Connection, spec: &ServiceCookieSpec) -> CookieV
 ///
 /// The `profile_path` should be the root profile directory (e.g.,
 /// `~/.local/share/agent-browser-profiles/chatgpt-main`). The Cookies
-/// database is expected at `{profile_path}/browsers/chromium/Default/Cookies`.
+/// database is expected at `{profile_path}/browsers/chromium/Default/Cookies`
+/// (falling back to `{profile_path}/browsers/chromium/Cookies`).
 ///
 /// Returns a vec of `(service_name, verification_result)` for each service
 /// that was checked.
@@ -142,8 +143,14 @@ pub fn verify_profile_cookies(
     profile_path: &Path,
     services: &[&str],
 ) -> Vec<(String, CookieVerification)> {
-    let cookie_db_path =
+    let default_db_path =
         profile_path.join("browsers").join("chromium").join("Default").join("Cookies");
+    let root_db_path = profile_path.join("browsers").join("chromium").join("Cookies");
+    let cookie_db_path = if default_db_path.exists() {
+        default_db_path
+    } else {
+        root_db_path
+    };
 
     if !cookie_db_path.exists() {
         return services
