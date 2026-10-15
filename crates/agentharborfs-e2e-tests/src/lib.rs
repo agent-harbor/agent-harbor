@@ -1135,6 +1135,139 @@ mod tests {
         // DaemonHandle cleanup happens automatically via Drop
     }
 
+    /// A store-backed interpose session: the daemon keeps the session in a
+    /// persistent store and mounts its branch view
+    /// (`specs/AgentHarborFS/AgentHarborFS-Persistence.md` § The interpose
+    /// transport). A real shell under the shim writes files, makes a
+    /// directory, lists it, changes into it and runs a script it made. The
+    /// content is in the branch, never in the workspace on the host, and it
+    /// is there again after the daemon is stopped and started.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interpose_end_to_end_persistent_store_and_branch_view() {
+        let _lock = match ENV_GUARD.lock() {
+            Ok(lock) => lock,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !std::path::Path::new("/dev/fuse").exists() {
+            ci_skip_tracker::record_skipped_test(
+                "interpose_end_to_end_persistent_store_and_branch_view",
+                "/dev/fuse is unavailable",
+            );
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("lower.txt"), "from the host\n").unwrap();
+        let store = dir.path().join("store");
+        let view = dir.path().join("view");
+        fs::create_dir(&view).unwrap();
+        let branch_dir = view.join("branches").join("0000000000000000");
+
+        let start = |name: &str| -> std::process::Child {
+            let socket = dir.path().join(format!("{name}.sock"));
+            let child = Command::new(find_daemon_path())
+                .arg(&socket)
+                .arg("--lower-dir")
+                .arg(&workspace)
+                .arg("--backstore-mode")
+                .arg("Persistent")
+                .arg("--backstore-root")
+                .arg(&store)
+                .arg("--branch-view")
+                .arg(&view)
+                .arg("--log-level")
+                .arg("debug")
+                .stdout(std::process::Stdio::null())
+                .stderr(fs::File::create(dir.path().join(format!("{name}.log"))).unwrap())
+                .spawn()
+                .expect("start the daemon");
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while !(socket.exists() && branch_dir.exists()) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the daemon did not come up: {}",
+                    fs::read_to_string(dir.path().join(format!("{name}.log"))).unwrap_or_default()
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+            child
+        };
+        let stop = |mut child: std::process::Child| {
+            unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+            let _ = child.wait();
+        };
+
+        let daemon = start("first");
+        let script = r#"set -e
+echo written > made.txt
+mkdir sub
+echo inner > sub/inner.txt
+ls sub
+cd sub
+cat inner.txt
+cd ..
+printf '#!/bin/sh\necho ran-from-the-branch\n' > run.sh
+chmod +x run.sh
+./run.sh
+cat lower.txt
+"#;
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .current_dir(&workspace)
+            // The shim takes the working directory from PWD, as the
+            // sandbox launcher sets it.
+            .env("PWD", &workspace)
+            .env(PRELOAD_ENV, find_shim_path())
+            .env(
+                "AGENTHARBORFS_INTERPOSE_SOCKET",
+                dir.path().join("first.sock"),
+            )
+            .env("AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT", &workspace)
+            .env("AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT", &branch_dir)
+            .env("AGENTHARBORFS_INTERPOSE_BRANCH_VIEW", &branch_dir)
+            .env("AGENTHARBORFS_INTERPOSE_ALLOWLIST", "*")
+            .env("AGENTHARBORFS_INTERPOSE_FAIL_FAST", "1")
+            .output()
+            .expect("run a shell under the shim");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "the shell failed: {}\nstdout: {stdout}\nstderr: {}\ndaemon log: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+            fs::read_to_string(dir.path().join("first.log")).unwrap_or_default()
+        );
+        assert_eq!(
+            stdout,
+            "inner.txt\ninner\nran-from-the-branch\nfrom the host\n"
+        );
+        for name in ["made.txt", "sub", "run.sh"] {
+            assert!(
+                !workspace.join(name).exists(),
+                "{name} reached the workspace"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(branch_dir.join("made.txt")).unwrap(),
+            "written\n"
+        );
+        stop(daemon);
+
+        let daemon = start("second");
+        assert_eq!(
+            fs::read_to_string(branch_dir.join("made.txt")).unwrap(),
+            "written\n"
+        );
+        assert_eq!(
+            fs::read_to_string(branch_dir.join("sub/inner.txt")).unwrap(),
+            "inner\n"
+        );
+        stop(daemon);
+    }
+
     /// Start daemon for testing and return daemon process and socket path
     fn start_daemon() -> (std::process::Child, std::path::PathBuf) {
         start_overlay_daemon_internal(None, None, None)

@@ -498,6 +498,7 @@ dependencies = [
  "ah-remote-session-daemon",
  "ah-test-paths",
  "anyhow",
+ "ci-skip-tracker",
  "core-foundation 0.10.1",
  "core-foundation-sys",
  "ethereum_ssz",

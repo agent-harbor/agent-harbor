@@ -38,6 +38,7 @@ impl BranchView {
         if unsafe { libc::geteuid() } == 0 {
             options.push(fuser::MountOption::AllowOther);
         }
+        ensure_fusermount_on_path();
         let session = fuser::spawn_mount2(filesystem, mount_point, &options)?;
         notifier.install(session.notifier());
         Ok(Self {
@@ -54,5 +55,25 @@ impl BranchView {
     /// The directory a branch's tree is served at.
     pub fn branch_root(&self, branch: &str) -> PathBuf {
         self.mount_point.join("branches").join(branch)
+    }
+}
+
+/// An unprivileged mount goes through the setuid `fusermount3` helper, which
+/// fuser runs from `PATH`. A daemon a supervisor starts may get a `PATH`
+/// without it (NixOS keeps it in `/run/wrappers/bin`), so the usual
+/// locations are added when `PATH` has none.
+fn ensure_fusermount_on_path() {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let found = std::env::split_paths(&path)
+        .any(|dir| dir.join("fusermount3").is_file() || dir.join("fusermount").is_file());
+    if found {
+        return;
+    }
+    let extra = ["/run/wrappers/bin", "/usr/bin", "/bin", "/usr/local/bin"]
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|dir| dir.join("fusermount3").is_file() || dir.join("fusermount").is_file());
+    if let Ok(joined) = std::env::join_paths(extra.chain(std::env::split_paths(&path))) {
+        std::env::set_var("PATH", joined);
     }
 }
