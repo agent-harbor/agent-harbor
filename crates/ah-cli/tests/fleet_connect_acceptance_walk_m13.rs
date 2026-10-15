@@ -272,6 +272,21 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
     let a_ids: Vec<String> = a_gateways.iter().map(|g| g.executor_id.clone()).collect();
     log.record(format!("A's gateways={a_ids:?}"));
 
+    // Both machines must be running the SAME `ah`. Host B's binary is staged by
+    // hand, so it silently goes stale: this gate once ran a months-old build on
+    // B and reported green on behaviour that build did not have. A version
+    // mismatch is a broken gate, not a product failure, and it says so.
+    let a_version = version_of(&host_a.run_ah(&["--version"], &mut log)?);
+    let b_version = version_of(&host_b.run_ah(&["--version"], &mut log)?);
+    step!(
+        log,
+        "both machines run the same ah",
+        a_version.is_some() && a_version == b_version,
+        "host A runs {a_version:?} and host B runs {b_version:?}. Stage the binary \
+         under test on B and point AH_WALK_REMOTE_AH at it; a gate that compares a \
+         new client against an old one proves nothing about either."
+    );
+
     let b_login = host_b.run_ah_against(
         &server_url,
         &["login", "--server", &server_url, "--device-code", "--json"],
@@ -462,21 +477,63 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
     // 6. Reboot-equivalent restart of B: it returns as the SAME executor
     // ---------------------------------------------------------------------
     let before = b_executor.clone();
+    let epoch_before = live_gateway(&db, &before)
+        .await?
+        .map(|g| g.epoch)
+        .context("host B must hold a live gateway before the restart")?;
+
     host_b.kill_daemon(&mut log)?;
+
+    // The kill must be observable before the restart means anything. Gateway
+    // ROWS are never deleted, so counting them proves nothing here -- what
+    // falls is liveness: `owner_node` stays pointing at the server replica that
+    // held the connection, and the lease it stopped renewing goes stale. That
+    // is the same predicate `ExecutorGatewayStore::list_active_for_team_on`
+    // applies, which is what makes a host part of the fleet.
+    // `harness::wait_until` takes a synchronous predicate, and this one has to
+    // query the database, so the poll is written out.
+    let went_stale = {
+        let deadline = std::time::Instant::now() + FLEET_TIMEOUT;
+        loop {
+            if live_gateway(&db, &before).await?.is_none() {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    step!(
+        log,
+        "B drops out of the fleet when its daemon dies",
+        went_stale,
+        "killing B's daemon must let its gateway lease go stale, but it is still live: {:?}",
+        live_gateway(&db, &before).await?
+    );
+
+    host_b.start_daemon(&mut log)?;
     let b_restart = host_b.run_ah_against(&server_url, &["enroll", "status"], &mut log)?;
     log.record(format!("B after restart: {}", b_restart.stdout));
 
-    let after_restart = wait_for_gateway_count(&db, 2, FLEET_TIMEOUT, &log).await?;
-    let b_again = after_restart
-        .iter()
-        .map(|g| g.executor_id.clone())
-        .find(|id| !a_ids.contains(id))
-        .context("host B must return to the fleet after a restart")?;
+    // Back in the fleet, under the SAME executor id and a NEW lease epoch. The
+    // epoch is what distinguishes a genuine reconnect from a row that was never
+    // cleaned up: a fresh claim increments it.
+    let b_live = wait_for_live_gateway(&db, &before, FLEET_TIMEOUT, &log).await?;
     step!(
         log,
         "B returns as the same executor",
-        b_again == before,
-        "a reboot must not mint a new fleet member: before={before} after={b_again}"
+        b_live.executor_id == before,
+        "a reboot must not mint a new fleet member: before={before} after={}",
+        b_live.executor_id
+    );
+    step!(
+        log,
+        "B's return is a fresh gateway claim",
+        b_live.epoch > epoch_before,
+        "the restart must claim the gateway again (epoch {epoch_before} -> {}), \
+         not inherit the dead daemon's lease",
+        b_live.epoch
     );
 
     // ---------------------------------------------------------------------
@@ -491,32 +548,54 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
         logout.stderr
     );
 
-    // "Removed from the fleet" means the gateway is RELEASED, not that the row
-    // is deleted. `executor_gateways` keeps a row per known executor and
-    // `owner_node` is the membership signal — M2's logout test polls exactly
-    // this (`SELECT owner_node ... WHERE executor_id = ?`, waiting for NULL).
-    // Asserting the row count drops instead waits forever: this walk did, for
-    // 180 seconds, against a server that had already done the right thing.
-    let deadline = std::time::Instant::now() + FLEET_TIMEOUT;
-    let mut released = false;
-    while std::time::Instant::now() < deadline {
-        let rows = harness::all_gateways(&db).await?;
-        if rows
-            .iter()
-            .find(|g| g.executor_id == before)
-            .is_none_or(|row| row.owner_node.is_none())
-        {
-            released = true;
-            break;
+    // "Removed from the fleet" means the gateway stops being LIVE, not that the
+    // row is deleted: `executor_gateways` keeps a row per known executor.
+    //
+    // M2's single-machine logout test can poll for `owner_node IS NULL`,
+    // because there the daemon is alive to be told and releases the lease
+    // cleanly on its way out. That is the better outcome and the walk prefers
+    // it, but it is not the only correct one: a daemon that is killed, or that
+    // loses the network, leaves `owner_node` pointing at the server replica it
+    // was talking to and simply stops renewing. Membership ends when the lease
+    // goes stale, which is exactly how the server reads it
+    // (`ExecutorGatewayStore::list_active_for_team_on`). Asserting the stricter
+    // half alone made this step fail for 180 seconds against a server that had
+    // already removed the machine from every fleet query a user can make.
+    let logged_out = {
+        let deadline = std::time::Instant::now() + FLEET_TIMEOUT;
+        loop {
+            if live_gateway(&db, &before).await?.is_none() {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    };
     let remaining = harness::all_gateways(&db).await?;
     step!(
         log,
         "B leaves the fleet on logout",
-        released,
-        "signing out must release the machine's gateway, but it is still owned: {remaining:?}"
+        logged_out,
+        "signing out must end the machine's gateway lease, but it is still live: {remaining:?}"
+    );
+
+    // The daemon was up for this logout, so the clean path is the one that
+    // should have run: a released lease, not merely an expired one. Checked
+    // separately so that a regression from "released" to "expired" is visible
+    // as its own failure rather than hiding behind the weaker assertion above.
+    let cleanly_released = harness::all_gateways(&db)
+        .await?
+        .iter()
+        .find(|g| g.executor_id == before)
+        .is_none_or(|row| row.owner_node.is_none());
+    step!(
+        log,
+        "B's logout releases the lease rather than letting it expire",
+        cleanly_released,
+        "a logout with a live daemon must hand the gateway back, but owner_node is \
+         still set: {remaining:?}"
     );
 
     // ---------------------------------------------------------------------
@@ -578,6 +657,80 @@ fn local_machine_id() -> Result<String> {
 /// fixed set of demo hosts and never reflects either real machine. The error is
 /// kept rather than discarded, so a failing query cannot be reported as a fleet
 /// that never filled.
+/// The version `ah --version` reported, or None if the output held no version.
+///
+/// Tolerant of the noise the binary prints on some hosts (an onnxruntime cpuid
+/// warning, for one), so it scans for the token rather than trusting line one.
+fn version_of(out: &HostOutput) -> Option<String> {
+    out.stdout
+        .split_whitespace()
+        .find(|token| {
+            token.chars().next().is_some_and(|c| c.is_ascii_digit()) && token.contains('.')
+        })
+        .map(str::to_string)
+}
+
+/// One gateway row, with the two columns that decide fleet membership.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct LiveGatewayRow {
+    executor_id: String,
+    epoch: i64,
+}
+
+/// The gateway for `executor_id` **if it is live**, which is what being in the
+/// fleet means.
+///
+/// The predicate is the server's own, from
+/// `ExecutorGatewayStore::list_active_for_team_on`: an owner AND an unexpired
+/// lease. Asserting `owner_node IS NULL` instead is wrong in both directions.
+/// It is too strict for a host whose daemon died -- nothing clears `owner_node`
+/// when a lease simply stops being renewed, because the column names the server
+/// replica that held the connection and the next claimant takes it over by
+/// deadline, not by finding it empty. And it is too weak as a liveness signal,
+/// since a row keeps its owner long after the process behind it is gone.
+///
+/// The comparison is evaluated on the database against database time, never
+/// against this host's clock: the walk's two machines do not share one.
+async fn live_gateway(pool: &sqlx::AnyPool, executor_id: &str) -> Result<Option<LiveGatewayRow>> {
+    let now = ah_local_db::db_time::db_now(pool).await.context("read database time")?;
+    sqlx::query_as(
+        "SELECT executor_id, epoch FROM executor_gateways \
+          WHERE executor_id = ? \
+            AND owner_node IS NOT NULL \
+            AND lease_deadline IS NOT NULL \
+            AND lease_deadline > ?",
+    )
+    .bind(executor_id)
+    .bind(&now)
+    .fetch_optional(pool)
+    .await
+    .context("read the executor's gateway liveness")
+}
+
+/// Poll until `executor_id` holds a live gateway, or fail saying what it held.
+async fn wait_for_live_gateway(
+    pool: &sqlx::AnyPool,
+    executor_id: &str,
+    timeout: Duration,
+    log: &TestLog,
+) -> Result<LiveGatewayRow> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(row) = live_gateway(pool, executor_id).await? {
+            return Ok(row);
+        }
+        if std::time::Instant::now() >= deadline {
+            let all = harness::all_gateways(pool).await?;
+            anyhow::bail!(
+                "executor {executor_id} never held a live gateway within {timeout:?}; \
+                 rows={all:?}; {}",
+                log.context()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 async fn wait_for_gateway_count(
     db: &sqlx::AnyPool,
     want: usize,
