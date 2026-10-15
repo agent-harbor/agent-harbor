@@ -292,7 +292,9 @@ impl MockServerDependencies {
             background_db: Arc::clone(&db_for_m2),
             config,
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
-            credentials: None,
+            credentials: Some(Arc::new(
+                crate::credentials_provider::InMemoryCredentialsProvider::new(),
+            )),
             session_store: session_store.clone(),
             background_session_store: Arc::clone(&session_store),
             agentharborfs_snapshots: Arc::new(
@@ -2149,7 +2151,9 @@ impl RealAgentDependencies {
             background_db: Arc::clone(&db_for_m2),
             config,
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
-            credentials: None,
+            credentials: Some(Arc::new(
+                crate::credentials_provider::InMemoryCredentialsProvider::new(),
+            )),
             session_store: Arc::new(session_store.clone()) as Arc<dyn SessionStore>,
             background_session_store: Arc::new(session_store.clone()) as Arc<dyn SessionStore>,
             agentharborfs_snapshots: Arc::new(

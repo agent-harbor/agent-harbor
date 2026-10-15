@@ -263,6 +263,22 @@ pub trait CredentialsProvider: Send + Sync {
     /// provider has no reset.
     async fn reset(&self, owner: &CredentialOwner, id: &str)
     -> Result<ResetOutcome, ProviderError>;
+
+    /// Enroll or update a credential record from a completed interactive login
+    /// request and its hard-credential enrollment intent.
+    async fn enroll_from_login(
+        &self,
+        owner: &CredentialOwner,
+        provider: &str,
+        profile_path: &str,
+        factors: Vec<(String, String)>,
+        mint_token: bool,
+    ) -> Result<CredentialHealthView, ProviderError> {
+        let _ = (owner, provider, profile_path, factors, mint_token);
+        Err(ProviderError::Unsupported(
+            "login enrollment is not supported by this credentials provider".to_string(),
+        ))
+    }
 }
 
 // ============================================================================
@@ -612,24 +628,72 @@ impl CredentialsProvider for InMemoryCredentialsProvider {
 
         // 1. Snapshot the pre-refresh urgency + the login base URL under the
         //    lock, then release it before the network round-trip.
-        let (base_url, urgency_before) = {
+        let (base_url, urgency_before, has_enrolled_factors, agent) = {
             let records = self.records.lock().expect("credentials lock");
             let record = records
                 .iter()
                 .find(|r| r.id == id && &r.owner == owner)
                 .ok_or_else(|| ProviderError::NotFound(id.to_string()))?;
-            let base_url = record.login_base_url.clone().ok_or_else(|| {
-                ProviderError::Unsupported(format!(
-                    "credential {id} has no login flow to re-run (static key / imported)"
-                ))
-            })?;
             let lineage = record
                 .lineages
                 .iter()
                 .find(|l| record_lineage_matches(l, record.kind.is_shared(), &executor))
                 .or_else(|| record.lineages.first())
                 .ok_or_else(|| ProviderError::NotFound(id.to_string()))?;
-            (base_url, lineage.urgency(record.kind, now))
+            (
+                record.login_base_url.clone(),
+                lineage.urgency(record.kind, now),
+                !record.factors.is_empty(),
+                record.agent,
+            )
+        };
+
+        let Some(base_url) = base_url else {
+            if !has_enrolled_factors {
+                return Err(ProviderError::Unsupported(format!(
+                    "credential {id} has no login flow to re-run (static key / imported)"
+                )));
+            }
+            let session_view = materialize_local_soft_browser_profile(agent, now);
+            return self.find_owned(owner, id, |record| {
+                record.secret = format!("minted-soft-token-{}", uuid::Uuid::now_v7());
+                if let Some(view) = session_view {
+                    record.browser_session = Some(view);
+                }
+                let shared = record.kind.is_shared();
+                let target_idx = record
+                    .lineages
+                    .iter()
+                    .position(|l| record_lineage_matches(l, shared, &executor))
+                    .or(if record.lineages.is_empty() {
+                        None
+                    } else {
+                        Some(0)
+                    });
+                if let Some(idx) = target_idx {
+                    let lineage = &mut record.lineages[idx];
+                    lineage.reactive_unauthorized = false;
+                    lineage.expires_at = Some(now + Duration::days(365));
+                    lineage.last_refresh = Some(now);
+                    lineage.mint_count = Some(lineage.mint_count.unwrap_or(0) + 1);
+                    lineage.state = LineageState::Healthy;
+                }
+                let lineage = record
+                    .lineages
+                    .iter()
+                    .find(|l| record_lineage_matches(l, record.kind.is_shared(), &executor))
+                    .or_else(|| record.lineages.first())
+                    .expect("lineage present");
+                RefreshOutcome {
+                    id: id.to_string(),
+                    executor: executor.clone(),
+                    urgency_before,
+                    urgency_after: lineage.urgency(record.kind, Utc::now()),
+                    mint_count: lineage.mint_count,
+                    last_refresh: lineage.last_refresh.unwrap_or(now),
+                    state: "healthy".to_string(),
+                }
+            });
         };
 
         // 2. Drive the recovery through the M5 orchestrator. An explicit
@@ -799,6 +863,205 @@ impl CredentialsProvider for InMemoryCredentialsProvider {
             }
         })
     }
+
+    async fn enroll_from_login(
+        &self,
+        owner: &CredentialOwner,
+        provider: &str,
+        profile_path: &str,
+        factors: Vec<(String, String)>,
+        mint_token: bool,
+    ) -> Result<CredentialHealthView, ProviderError> {
+        let now = Utc::now();
+        let canonical = match provider.trim().to_ascii_lowercase().as_str() {
+            "chatgpt" | "openai" | "codex" => "chatgpt",
+            "claude" | "anthropic" => "claude",
+            "gemini" | "google" => "gemini",
+            "cursor" => "cursor",
+            "grok" | "xai" => "grok",
+            _ => "claude",
+        };
+        let agent = match canonical {
+            "chatgpt" => AgentSoftware::Codex,
+            "claude" => AgentSoftware::Claude,
+            "gemini" => AgentSoftware::Gemini,
+            "cursor" => AgentSoftware::Cursor,
+            "grok" => AgentSoftware::Grok,
+            _ => AgentSoftware::Claude,
+        };
+        let kind = if mint_token {
+            CredentialKind::LongLivedIssuedToken
+        } else if !factors.is_empty() {
+            CredentialKind::RotatingToken
+        } else {
+            CredentialKind::BrowserSession
+        };
+        let cred_id = format!("cred-{canonical}-enrolled");
+        let account = profile_path
+            .rsplit(['/', '\\'])
+            .find(|s| !s.is_empty())
+            .map(|s| format!("{s}-enrolled"))
+            .unwrap_or_else(|| format!("{canonical}-enrolled"));
+        let factor_views: Vec<FactorView> = factors
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (fkind, autonomy))| FactorView {
+                id: format!("factor-{canonical}-{}", idx + 1),
+                kind: fkind,
+                autonomy,
+                created_at: now,
+            })
+            .collect();
+        let lineage = Lineage {
+            executor: if kind.is_shared() {
+                None
+            } else {
+                Some("local".to_string())
+            },
+            expires_at: Some(now + Duration::minutes(15)),
+            reactive_unauthorized: true,
+            mint_count: Some(0),
+            last_refresh: None,
+            rotation_policy: None,
+            state: LineageState::Healthy,
+        };
+
+        let mut records = self.records.lock().expect("credentials lock");
+        if let Some(existing) = records.iter_mut().find(|r| r.id == cred_id && &r.owner == owner) {
+            existing.account = account;
+            existing.agent = agent;
+            existing.kind = kind;
+            existing.lineages = vec![lineage];
+            existing.factors = factor_views;
+            existing.reset_supported = canonical == "chatgpt";
+            return Ok(existing.to_view(now));
+        }
+
+        let record = CredentialRecord {
+            owner: owner.clone(),
+            id: cred_id,
+            account,
+            agent,
+            kind,
+            lineages: vec![lineage],
+            factors: factor_views,
+            browser_session: None,
+            login_base_url: None,
+            reset_supported: canonical == "chatgpt",
+            secret: format!("enrolled-hard-seed-{}", uuid::Uuid::now_v7()),
+        };
+        let view = record.to_view(now);
+        records.push(record);
+        Ok(view)
+    }
+}
+
+/// Materialize a soft browser profile in `AGENT_BROWSER_PROFILES_DIR` for `agent`
+/// when refreshing or capturing a local hard-credential-backed account.
+fn materialize_local_soft_browser_profile(
+    agent: AgentSoftware,
+    now: DateTime<Utc>,
+) -> Option<BrowserSessionView> {
+    let (origin, slug) = match agent {
+        AgentSoftware::Claude => ("https://claude.ai", "claude-minted"),
+        AgentSoftware::Codex => ("https://chatgpt.com", "chatgpt-minted"),
+        AgentSoftware::Gemini => ("https://gemini.google.com", "gemini-minted"),
+        AgentSoftware::Grok => ("https://grok.com", "grok-minted"),
+        AgentSoftware::Cursor | AgentSoftware::CursorCli => ("https://cursor.com", "cursor-minted"),
+        _ => ("https://claude.ai", "claude-minted"),
+    };
+
+    let target_base = std::env::var_os("AGENT_BROWSER_PROFILES_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| dirs::data_local_dir().map(|d| d.join("agent-browser-profiles")))?;
+    let source_base = std::env::var_os("AH_HARD_CRED_SOURCE_PROFILES_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| dirs::data_local_dir().map(|d| d.join("agent-browser-profiles")))?;
+
+    let mut matched_cookies: Option<std::path::PathBuf> = None;
+    if let Ok(entries) = std::fs::read_dir(&source_base) {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            if dir.file_name().and_then(|s| s.to_str()) == Some(slug) {
+                continue;
+            }
+            let meta_path = dir.join("metadata.json");
+            let candidate_cookies = [
+                dir.join("browsers").join("chromium").join("Cookies"),
+                dir.join("browsers").join("chromium").join("Default").join("Cookies"),
+                dir.join("Default").join("Cookies"),
+            ];
+            let Some(cookies_path) = candidate_cookies.into_iter().find(|p| p.is_file()) else {
+                continue;
+            };
+            if !meta_path.is_file() {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&meta_path) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            let has_origin = val
+                .get("authenticatedOrigins")
+                .and_then(|o| o.as_object())
+                .map(|m| m.contains_key(origin))
+                .unwrap_or(false);
+            if has_origin {
+                matched_cookies = Some(cookies_path);
+                break;
+            }
+        }
+    }
+
+    if let Some(src_cookies) = matched_cookies {
+        let dst_dir = target_base.join(slug);
+        let dst_default = dst_dir.join("Default");
+        let dst_chromium = dst_dir.join("browsers").join("chromium");
+        let dst_chromium_default = dst_chromium.join("Default");
+        if std::fs::create_dir_all(&dst_default).is_ok()
+            && std::fs::create_dir_all(&dst_chromium_default).is_ok()
+        {
+            let _ = std::fs::copy(&src_cookies, dst_default.join("Cookies"));
+            let _ = std::fs::copy(&src_cookies, dst_chromium.join("Cookies"));
+            let _ = std::fs::copy(&src_cookies, dst_chromium_default.join("Cookies"));
+            let now_str = now.to_rfc3339();
+            let meta = serde_json::json!({
+                "schemaVersion": 2,
+                "profileName": slug,
+                "description": format!("Minted from enrolled hard credentials for {origin}"),
+                "createdAt": now_str,
+                "updatedAt": now_str,
+                "createdBy": ["ah-rest-server", env!("CARGO_PKG_VERSION")],
+                "loginExpectations": [
+                    {
+                        "origins": [origin],
+                        "username": serde_json::Value::Null
+                    }
+                ],
+                "authenticatedOrigins": {
+                    origin: {
+                        "lastAuthenticatedAt": now_str,
+                        "method": "cookie-session"
+                    }
+                }
+            });
+            if let Ok(meta_json) = serde_json::to_string_pretty(&meta) {
+                let _ = std::fs::write(dst_dir.join("metadata.json"), meta_json);
+            }
+        }
+    }
+
+    Some(BrowserSessionView {
+        origins: vec![origin.to_string()],
+        migratability: "migratable".to_string(),
+        cookie_count: 1,
+        expiry_hint: Some(now + Duration::days(30)),
+    })
 }
 
 /// The lineage key's agent dimension is not observable from the opaque

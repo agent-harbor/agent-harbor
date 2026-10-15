@@ -1107,6 +1107,7 @@ mod login_capabilities_tests {
 /// terminal state is rejected with a `400 Bad Request`.
 pub async fn transition_login_request(
     Extension(tenant_ctx): Extension<TenantContext>,
+    principal: Option<Extension<crate::middleware::tenant::AuthenticatedTenantPrincipal>>,
     State(state): State<AppState>,
     Path(login_id): Path<String>,
     Json(request): Json<TransitionLoginRequest>,
@@ -1149,6 +1150,51 @@ pub async fn transition_login_request(
     // needs no delivery. `Withdrawn` / `Expired` do not resume: the requester
     // observes them as a clean failure.
     if matches!(record.status, DbLoginStatus::Completed) {
+        if let Some(credentials) = state.credentials.as_ref() {
+            let user_id = principal
+                .and_then(|Extension(p)| p.user_id)
+                .unwrap_or_else(|| "local-operator".to_string());
+            let owner = crate::credentials_provider::CredentialOwner {
+                tenant: tenant_ctx.org_id().as_str().to_string(),
+                user_id,
+            };
+            let (factors, mint_token) = match load_enrollment_intent(&login_id) {
+                Some(intent) => {
+                    let autonomy = match intent.autonomy {
+                        LoginAutonomy::HumanAlways => "human-always",
+                        LoginAutonomy::StoredFactors => "stored-factors",
+                        LoginAutonomy::PlusEmail => "plus-email",
+                        LoginAutonomy::PlusSms => "plus-sms",
+                    };
+                    let mapped = intent
+                        .enroll
+                        .iter()
+                        .map(|f| {
+                            let kind = match f {
+                                EnrollFactor::Passkey => "passkey",
+                                EnrollFactor::Totp => "totp",
+                                EnrollFactor::EmailChannel => "email_channel",
+                            };
+                            (kind.to_string(), autonomy.to_string())
+                        })
+                        .collect();
+                    (
+                        mapped,
+                        matches!(intent.purpose, LoginPurpose::MintIssuedToken),
+                    )
+                }
+                None => (Vec::new(), false),
+            };
+            let _ = credentials
+                .enroll_from_login(
+                    &owner,
+                    &record.provider,
+                    &record.profile_path,
+                    factors,
+                    mint_token,
+                )
+                .await;
+        }
         deliver_login_completion_to_session(&state, &record).await;
     }
 

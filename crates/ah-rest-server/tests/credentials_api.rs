@@ -893,3 +893,107 @@ async fn test_credentials_browser_session_reset_and_delete_are_metadata_only() {
     harness.shutdown();
     mock_handle.abort();
 }
+
+#[tokio::test]
+async fn e2e_login_request_completion_enrolls_hard_credential_and_mints_soft_credential() {
+    let provider = Arc::new(InMemoryCredentialsProvider::new());
+    let harness =
+        RestHarness::start_with_credentials(Arc::new(TestTaskController::new()), provider).await;
+    let http = reqwest::Client::new();
+
+    // 1. Raise a login request with hard-credential enrollment intent (matching
+    //    the WebUI Add-account consent step).
+    let create_resp = http
+        .post(format!("{}/api/v1/login-requests", harness.rest_url))
+        .header("X-User-Id", "local-operator")
+        .json(&serde_json::json!({
+            "provider": "claude",
+            "profilePath": "~/.local/share/agent-browser-profiles/claude",
+            "purpose": "mint_issued_token",
+            "autonomy": "plus_email",
+            "enroll": ["email_channel"]
+        }))
+        .send()
+        .await
+        .expect("create login request");
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    let created: serde_json::Value = create_resp.json().await.expect("create json");
+    let login_id = created["id"].as_str().expect("login id");
+
+    // 2. Transition the login request to `completed` — this consumes the
+    //    enrollment intent sidecar and registers the account + hard factor in
+    //    the credentials provider.
+    let trans_resp = http
+        .post(format!(
+            "{}/api/v1/login-requests/{login_id}/transition",
+            harness.rest_url
+        ))
+        .header("X-User-Id", "local-operator")
+        .json(&serde_json::json!({ "status": "completed" }))
+        .send()
+        .await
+        .expect("transition login request");
+    assert_eq!(trans_resp.status(), StatusCode::OK);
+
+    // 3. Verify GET /api/v1/credentials now lists `cred-claude-enrolled` and
+    //    GET /api/v1/credentials/cred-claude-enrolled/2fa lists `email_channel`.
+    let creds: serde_json::Value = http
+        .get(format!("{}/api/v1/credentials", harness.rest_url))
+        .header("X-User-Id", "local-operator")
+        .send()
+        .await
+        .expect("list credentials")
+        .json()
+        .await
+        .expect("list json");
+    let enrolled = creds
+        .as_array()
+        .expect("array")
+        .iter()
+        .find(|c| c["id"] == serde_json::json!("cred-claude-enrolled"))
+        .expect("cred-claude-enrolled present");
+    assert_eq!(
+        enrolled["executors"][0]["urgency"],
+        serde_json::json!("reactive-invalidation")
+    );
+
+    let factors: serde_json::Value = http
+        .get(format!(
+            "{}/api/v1/credentials/cred-claude-enrolled/2fa",
+            harness.rest_url
+        ))
+        .header("X-User-Id", "local-operator")
+        .send()
+        .await
+        .expect("list factors")
+        .json()
+        .await
+        .expect("factors json");
+    let factor_arr = factors.as_array().expect("factors array");
+    assert_eq!(factor_arr.len(), 1);
+    assert_eq!(factor_arr[0]["kind"], serde_json::json!("email_channel"));
+    assert_eq!(factor_arr[0]["autonomy"], serde_json::json!("plus-email"));
+
+    // 4. Trigger POST /api/v1/credentials/cred-claude-enrolled/refresh to mint
+    //    the soft credential from the enrolled hard credential.
+    let refresh_resp = http
+        .post(format!(
+            "{}/api/v1/credentials/cred-claude-enrolled/refresh",
+            harness.rest_url
+        ))
+        .header("X-User-Id", "local-operator")
+        .send()
+        .await
+        .expect("refresh enrolled credential");
+    assert_eq!(refresh_resp.status(), StatusCode::OK);
+    let outcome: serde_json::Value = refresh_resp.json().await.expect("refresh outcome");
+    assert_eq!(
+        outcome["urgency_before"],
+        serde_json::json!("reactive-invalidation")
+    );
+    assert_eq!(outcome["urgency_after"], serde_json::json!("none"));
+    assert_eq!(outcome["mint_count"], serde_json::json!(1));
+    assert_eq!(outcome["state"], serde_json::json!("healthy"));
+
+    harness.shutdown();
+}
