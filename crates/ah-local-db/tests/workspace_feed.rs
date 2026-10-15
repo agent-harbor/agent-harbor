@@ -96,7 +96,7 @@ async fn checkpoint_before_restart(log: &mut TestLog, db: &Database, workspace: 
         "vacuity: five events are in the log"
     );
     assert_eq!(
-        seqs(&store.unacknowledged(workspace, "a", 100).await.unwrap()),
+        seqs(&store.unacknowledged("org", workspace, "a", 100).await.unwrap()),
         vec![1, 2, 3, 4, 5]
     );
     assert_eq!(
@@ -113,8 +113,8 @@ async fn checkpoint_before_restart(log: &mut TestLog, db: &Database, workspace: 
 /// exactly what it did not acknowledge, and the checkpoints stay independent.
 async fn checkpoint_after_restart(log: &mut TestLog, db: &Database, workspace: &str) {
     let store = WorkspaceFeedStore::new(db.pool());
-    let a = store.unacknowledged(workspace, "a", 100).await.expect("a replays");
-    let b = store.unacknowledged(workspace, "b", 100).await.expect("b replays");
+    let a = store.unacknowledged("org", workspace, "a", 100).await.expect("a replays");
+    let b = store.unacknowledged("org", workspace, "b", 100).await.expect("b replays");
     log.record(format!("after restart: a={:?} b={:?}", seqs(&a), seqs(&b)));
     assert_eq!(
         seqs(&a),
@@ -130,7 +130,7 @@ async fn checkpoint_after_restart(log: &mut TestLog, db: &Database, workspace: &
     assert_eq!(a[0].class, FeedClass::VersionControl);
     // A new subscriber starts from the beginning of the log.
     assert_eq!(
-        seqs(&store.unacknowledged(workspace, "c", 100).await.unwrap()),
+        seqs(&store.unacknowledged("org", workspace, "c", 100).await.unwrap()),
         vec![1, 2, 3, 4, 5]
     );
     // Acknowledging A to the head leaves it caught up while B is not; an
@@ -139,14 +139,14 @@ async fn checkpoint_after_restart(log: &mut TestLog, db: &Database, workspace: &
         store.acknowledge("org", workspace, "a", 5).await.unwrap(),
         5
     );
-    assert!(store.unacknowledged(workspace, "a", 100).await.unwrap().is_empty());
+    assert!(store.unacknowledged("org", workspace, "a", 100).await.unwrap().is_empty());
     store.append("org", workspace, &[commit_event(6)]).await.expect("append later");
     assert_eq!(
-        seqs(&store.unacknowledged(workspace, "a", 100).await.unwrap()),
+        seqs(&store.unacknowledged("org", workspace, "a", 100).await.unwrap()),
         vec![6]
     );
     assert_eq!(
-        seqs(&store.unacknowledged(workspace, "b", 100).await.unwrap()),
+        seqs(&store.unacknowledged("org", workspace, "b", 100).await.unwrap()),
         vec![2, 3, 4, 5, 6]
     );
     // Negative control: an acknowledgement past the head is refused and moves
@@ -156,7 +156,7 @@ async fn checkpoint_after_restart(log: &mut TestLog, db: &Database, workspace: &
         store.acknowledge("org", workspace, "a", 2).await.unwrap(),
         5
     );
-    assert_eq!(store.checkpoint(workspace, "b").await.unwrap(), 1);
+    assert_eq!(store.checkpoint("org", workspace, "b").await.unwrap(), 1);
 }
 
 /// A subscriber that acknowledges part of the log and restarts receives exactly
@@ -266,7 +266,7 @@ async fn session_producer_scenario(log: &mut TestLog, db: &Database, backend: &s
         .unwrap();
 
     let store = WorkspaceFeedStore::new(db.pool());
-    let feed = store.read_after(&workspace, 0, 100).await.expect("read");
+    let feed = store.read_after(&org, &workspace, 0, 100).await.expect("read");
     log.record(format!("{backend}: {feed:?}"));
     let kinds: Vec<&str> = feed.iter().map(|event| event.kind.as_str()).collect();
     assert_eq!(
@@ -314,7 +314,7 @@ async fn session_producer_scenario(log: &mut TestLog, db: &Database, backend: &s
             .unwrap(),
         None
     );
-    let feed = store.read_after(&workspace, 2, 100).await.expect("read");
+    let feed = store.read_after(&org, &workspace, 2, 100).await.expect("read");
     assert_eq!(feed.len(), 1);
     assert_eq!(feed[0].kind, "session.finished");
     assert_eq!(feed[0].artifact.session_id.as_deref(), Some("run-1"));
@@ -363,7 +363,7 @@ async fn concurrent_appends_keep_a_gap_free_workspace_order() {
         task.await.expect("writer");
     }
     let events = WorkspaceFeedStore::new(pg.pool())
-        .read_after(&workspace, 0, 1000)
+        .read_after("org", &workspace, 0, 1000)
         .await
         .unwrap();
     log.record(format!("{} events", events.len()));
@@ -427,7 +427,7 @@ async fn feed_failure_scenario(log: &mut TestLog, db: &Database, backend: &str) 
     );
     assert!(
         WorkspaceFeedStore::new(db.pool())
-            .read_after(&workspace, 0, 10)
+            .read_after(&org, &workspace, 0, 10)
             .await
             .unwrap()
             .is_empty(),
@@ -445,5 +445,109 @@ async fn a_refused_feed_row_never_loses_the_session_event() {
     sqlite.close().await;
     let pg = open_postgres().await;
     feed_failure_scenario(&mut log, &pg, "postgres").await;
+    pg.close().await;
+}
+
+/// The organization is part of every feed key (migration
+/// `20261015000002_workspace_feed_org_keys`): two organizations that name the
+/// same workspace identity keep apart logs, positions, dedup keys,
+/// checkpoints, baselines and branch tips, as a login that sees both (SQLite,
+/// the hosted background login) reads them.
+async fn organizations_keep_apart(log: &mut TestLog, db: &Database, backend: &str) {
+    use ah_local_db::{RefMove, RefUpdateOutcome};
+    use std::collections::BTreeMap;
+    let store = WorkspaceFeedStore::new(db.pool());
+    let workspace = uid();
+    let (a, b) = ("org-a", "org-b");
+    // The same fact under the same workspace identity, in each organization.
+    let first = store.append(a, &workspace, &[commit_event(1)]).await.unwrap();
+    let other = store.append(b, &workspace, &[commit_event(1)]).await.unwrap();
+    let replay = store.append(a, &workspace, &[commit_event(1)]).await.unwrap();
+    let next = store.append(a, &workspace, &[commit_event(2)]).await.unwrap();
+    log.record(format!(
+        "{backend}: {first:?} {other:?} {replay:?} {next:?}"
+    ));
+    assert_eq!(first, vec![FeedAppendOutcome::Appended(1)], "{backend}");
+    assert_eq!(
+        other,
+        vec![FeedAppendOutcome::Appended(1)],
+        "{backend}: another organization's fact is not a duplicate and takes its own position"
+    );
+    assert_eq!(replay, vec![FeedAppendOutcome::Duplicate], "{backend}");
+    assert_eq!(next, vec![FeedAppendOutcome::Appended(2)], "{backend}");
+    assert_eq!(store.head(a, &workspace).await.unwrap(), 2, "{backend}");
+    assert_eq!(store.head(b, &workspace).await.unwrap(), 1, "{backend}");
+    let a_log = store.read_after(a, &workspace, 0, 10).await.unwrap();
+    assert!(
+        a_log.iter().all(|event| event.org_id == a),
+        "{backend}: {a_log:?}"
+    );
+    assert_eq!(seqs(&a_log), vec![1, 2], "{backend}");
+    let keys = vec![
+        "commit:product:1".to_string(),
+        "commit:product:2".to_string(),
+    ];
+    assert_eq!(
+        store.recorded_keys(b, &workspace, &keys).await.unwrap().len(),
+        1,
+        "{backend}: B sees only its own dedup key"
+    );
+
+    // Checkpoints.
+    assert_eq!(store.acknowledge(a, &workspace, "sub", 2).await.unwrap(), 2);
+    assert_eq!(
+        store.checkpoint(b, &workspace, "sub").await.unwrap(),
+        0,
+        "{backend}"
+    );
+    assert!(
+        store.acknowledge(b, &workspace, "sub", 2).await.is_err(),
+        "{backend}: B cannot acknowledge past its own head"
+    );
+
+    // Baselines and branch tips.
+    let tips = |sha: &str| BTreeMap::from([("main".to_string(), sha.to_string())]);
+    assert!(store.record_baseline(a, &workspace, "repo", "url", &tips("a1")).await.unwrap());
+    assert!(
+        store.record_baseline(b, &workspace, "repo", "url", &tips("b1")).await.unwrap(),
+        "{backend}: B's baseline is its own, not a repeat of A's"
+    );
+    let moved = store
+        .record_ref_update(
+            a,
+            &workspace,
+            &RefMove {
+                repository: "repo",
+                ref_name: "main",
+                expected: Some("a1"),
+                new: Some("a2"),
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved, RefUpdateOutcome::Applied(Vec::new()), "{backend}");
+    assert_eq!(
+        store.ref_tips(a, &workspace, "repo").await.unwrap(),
+        tips("a2")
+    );
+    assert_eq!(
+        store.ref_tips(b, &workspace, "repo").await.unwrap(),
+        tips("b1"),
+        "{backend}: A's update leaves B's tip"
+    );
+}
+
+/// Two organizations naming one workspace identity never share a key of the
+/// feed, on both backends.
+#[tokio::test]
+async fn feed_keys_are_per_organization() {
+    let mut log = TestLog::new("feed_keys_are_per_organization");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = open_sqlite(&dir.path().join("feed.sqlite")).await;
+    organizations_keep_apart(&mut log, &sqlite, "sqlite").await;
+    sqlite.close().await;
+    let pg = open_postgres().await;
+    organizations_keep_apart(&mut log, &pg, "postgres").await;
     pg.close().await;
 }

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: WA2 has one open deliverable, added 2026-10-14: the plain Git membership's =track= key and =plan= reporting each repository's tracked branches (=e2e_wa2_membership_track_branches=); Enabled-Practices EP17 starts its commit sweep from it, and EP12 waits on EP17. WA5 is the main line: one admission path that resolves every existing caller with =ah_execution_profiles::resolve_contract= (inline fields through =normalize_create_task_request=), authorizes the resulting =ResolvedExecutionContract= against current grants, persists it before dispatch, and hands the profile's repository grant to =PlanAuthorization::granted_repositories= when it resolves and materializes the closure (the WA4 preview already reports =closure-outside-grant=). Callers bind profiles with =ExecutionProfileRevisions::create_binding= / =activate=. Callers that create tasks (=ah task= and the other launch paths) do not yet name the enrolled workspace in =CreateTaskRequest.workspace.id=; WA5 adapts them. WA3 can proceed in parallel; WA2b waits for the upstream reprobuild-pm commands and must pass the WA2 conformance suite unchanged (=ah-materializer-conformance=).
-  :last_updated: 2026-10-14
+  :next_steps: WA5 is the main line: one admission path that resolves every existing caller with =ah_execution_profiles::resolve_contract= (inline fields through =normalize_create_task_request=), authorizes the resulting =ResolvedExecutionContract= against current grants, persists it before dispatch, and hands the profile's repository grant to =PlanAuthorization::granted_repositories= when it resolves and materializes the closure (the WA4 preview already reports =closure-outside-grant=). Callers bind profiles with =ExecutionProfileRevisions::create_binding= / =activate=. Callers that create tasks (=ah task= and the other launch paths) do not yet name the enrolled workspace in =CreateTaskRequest.workspace.id=; WA5 adapts them. WA3 can proceed in parallel; WA2b waits for the upstream reprobuild-pm commands and must pass the WA2 conformance suite unchanged (=ah-materializer-conformance=); it also reports each repository's =track= as its repo fragment's =branch=, and makes the server plan through the materializer a workspace names (the workspace feed sweep of Enabled-Practices EP17 and previews select plain Git today), so the sweep follows those branches.
+  :last_updated: 2026-10-15
   :current_milestone: WA5
-  :executive_summary: Enrolled workspace identity and sources, project materializers (fetches unconfined until WA5; tracked-branch key planned), execution profiles with intersected grants, immutable revisions and a pure preview; admission next.
+  :executive_summary: Enrolled workspace identity and sources, project materializers with tracked branches (fetches unconfined until WA5), execution profiles with intersected grants, immutable revisions and a pure preview; admission next.
   :END:
 
 * Introduction
@@ -17,10 +17,10 @@
   WA1 and WA2 come first. WA2b, WA3 and WA4 then proceed in parallel: WA4
   needs WA1's catalog, because a profile names an enrolled workspace, and WA2's
   =plan=, because preview returns the dependency closure. WA5-WA8 build on
-  them. WA1 and WA4 are completed. WA2 is partially completed: its
-  protocol, plain Git adapter and conformance suite are delivered, and the
-  tracked-branch membership key (=track=), added 2026-10-14 for the
-  Enabled-Practices EP17 workspace event feed, is planned. Coverage is claimed only for the
+  them. WA1, WA2 and WA4 are completed: WA2's protocol, plain Git adapter and
+  conformance suite, and the tracked-branch membership key (=track=, added
+  2026-10-14 for the Enabled-Practices EP17 workspace event feed and delivered
+  2026-10-15). Coverage is claimed only for the
   deliverables ticked and the tests marked passing; everything else below is
   planned.
 
@@ -245,7 +245,7 @@
 
 ** WA2: Materializer protocol, plain Git adapter and conformance suite
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: WA1
    :complexity: medium
    :END:
@@ -257,7 +257,7 @@
     - [X] Plain Git adapter (TOML membership, no build hooks).
     - [X] Conformance suite runnable against any materializer executable.
     - [X] Shared multi-repository test fixture (see Introduction).
-    - [ ] Tracked branches for the workspace event feed (added 2026-10-14 for Enabled-Practices EP17): the plain Git membership accepts an optional per-repository =track = ["<branch>", ...]=, validated (branch names under =git check-ref-format --branch=, no =refs/= prefix, no glob characters, no duplicates; any other key still refused); without =track=, =resolve= tracks the repository's =ref= when the remote has it as a branch, the remote's =HEAD= branch when =ref= is absent, and nothing for a tag or commit. The snapshot records the tracked branches and =plan= reports each repository's =track=; the schema and goldens carry the field. See =specs/Workspace-Repositories.md= (Tracked branches).
+    - [X] Tracked branches for the workspace event feed (added 2026-10-14 for Enabled-Practices EP17): the plain Git membership accepts an optional per-repository =track = ["<branch>", ...]=, validated (branch names under =git check-ref-format --branch=, no =refs/= prefix, no glob characters, no duplicates; any other key still refused); without =track=, =resolve= tracks the repository's =ref= when the remote has it as a branch, the remote's =HEAD= branch when =ref= is absent, and nothing for a tag or commit. The snapshot records the tracked branches and =plan= reports each repository's =track=; the schema and goldens carry the field. See =specs/Workspace-Repositories.md= (Tracked branches). Delivered: =ah_project_materializer::track= (the branch-name rules, checked without running Git and compared with =git check-ref-format --branch= by its unit tests), =RepositoryEntry::track= and =SnapshotData::track= in =crates/ah-git-materializer=, =default_track= (=git ls-remote= of =refs/heads/<ref>= or of the remote =HEAD=), =PlannedRepository::track=; the schema allows an empty project selection, which answers the catalog alone (how the server learns every project before planning them all).
 
 *** Verification
     - test_name: test_materializer_schema_golden_v1
@@ -336,7 +336,7 @@
     - test_name: e2e_wa2_membership_track_branches
       description: Real Git adapter process against local bare remotes. A repository with =track = ["main", "release"]= plans with exactly those branches; one without =track= whose =ref= is a branch tracks that branch, one with no =ref= tracks the remote's =HEAD= branch, one pinned to a tag or a commit tracks nothing, and =track = []= tracks nothing. A listed branch the remote lacks is accepted. A =track= entry that is empty, starts with =refs/=, contains =*= or repeats another, and an unknown repository key, are each refused as a membership error.
       file: crates/ah-git-materializer/tests/wa2_materializer_e2e.rs
-      status: pending
+      status: passing 2026-10-15
       negative_control: The golden =plan= response with =track= validates against the schema; one with a non-string =track= entry does not.
 
 *** Modules to Study & Entry Points
@@ -344,7 +344,7 @@
     - =crates/ah-repo/src/test_helpers.rs=: =initialize_git_repo_with_config()= (fixture base).
     - =crates/ah-source-snapshot/src/lib.rs=: =IsolatedGitSnapshot= (self-contained clones without alternates; precedent for destination-only writes).
     - Name collision to avoid: =ah_delegated_agent_workspace::Materializer= is unrelated.
-    - Delivered: =crates/ah-project-materializer= (=protocol=, =schema=, =client= with sandboxed pure operations, =validate= (plan refusals), =verify= (result and on-disk checks), =invocation= (durable keys), =preparer=, =registry=, =adapter= (=serve=), =conformance= and the =ah-materializer-conformance= runner); =crates/ah-git-materializer= (adapter and the =ah-materializer-fixture= test fixture); =crates/ah-cli/src/workspace_materialize.rs=; =crates/ah-repo/src/test_helpers/multi_repo.rs= (=GitLayout=, projects, dependencies); =SessionSandbox::run_with_stdin= in =crates/sandbox-core/src/session.rs=.
+    - Delivered: =crates/ah-project-materializer= (=protocol=, =schema=, =track= (tracked-branch rules), =client= with sandboxed pure operations, =validate= (plan refusals), =verify= (result and on-disk checks), =invocation= (durable keys), =preparer=, =registry=, =adapter= (=serve=), =conformance= and the =ah-materializer-conformance= runner); =crates/ah-git-materializer= (adapter and the =ah-materializer-fixture= test fixture); =crates/ah-cli/src/workspace_materialize.rs=; =crates/ah-repo/src/test_helpers/multi_repo.rs= (=GitLayout=, projects, dependencies); =SessionSandbox::run_with_stdin= in =crates/sandbox-core/src/session.rs=.
 
 ** WA2b: Reprobuild adapter
    :PROPERTIES:
@@ -359,6 +359,7 @@
     - [ ] Preparation never touches the user's =.repro/workspace.toml=, the host-wide clones cache or its borrower list.
     - [ ] A pinned =repro= available to the test environment.
     - [ ] Report each repository's =track= as the =branch= its repo fragment declares (empty when it declares none), for the workspace event feed (Enabled-Practices EP17).
+    - [ ] A workspace names its materializer, and the server plans through it: the workspace feed sweep (=ah_rest_server::workspace_feed_sweep=) and execution profile previews both select the built-in plain Git materializer today, so a workspace resolved only by the Reprobuild adapter is not swept. A workspace whose materializer the server cannot run is logged and reported, not skipped. See =specs/Workspace-Repositories.md= (Tracked branches).
 
 *** Verification
     - test_name: e2e_wa2b_materializer_conformance_reprobuild_adapter
@@ -370,6 +371,9 @@
       vacuity_guard: The same checksums do change when the fixture runs =repro sync= directly (proves the probe sees writes).
     - test_name: e2e_wa2b_reprobuild_track_is_fragment_branch
       description: On the fixture workspace, =plan= reports each repository's =track= as its repo fragment's declared =branch=, and an empty =track= for a fragment without one.
+      status: pending
+    - test_name: e2e_wa2b_feed_sweep_plans_through_workspace_materializer
+      description: A real server over two enrolled workspaces, one naming the Reprobuild adapter and one naming a materializer the server cannot run: the sweep follows the first workspace's fragment branches, and reports the second (logged, and in the sweep's report) rather than skipping it silently.
       status: pending
 
 ** WA3: Full workspace baselines and parked-repo session views

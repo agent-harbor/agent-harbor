@@ -183,3 +183,32 @@ pub fn head_and_tree(dir: &Path) -> Result<(String, String), String> {
         _ => Err(format!("unexpected git rev-parse output {text:?}")),
     }
 }
+
+/// The branch the remote's `HEAD` names (`git ls-remote --symref <url> HEAD`
+/// prints `ref: refs/heads/<branch>\tHEAD`), or `None` when the remote's
+/// `HEAD` is detached or absent.
+/// <https://git-scm.com/docs/git-ls-remote#Documentation/git-ls-remote.txt---symref>
+pub fn remote_head_branch(dir: &Path, url: &str) -> Result<Option<String>, String> {
+    if url.starts_with('-') {
+        return Err("a URL may not start with '-'".to_string());
+    }
+    let listing = git(dir, &["ls-remote", "--symref", "--", url, "HEAD"])?;
+    Ok(listing.lines().find_map(|line| {
+        let (target, name) = line.strip_prefix("ref: ")?.split_once('\t')?;
+        (name == "HEAD").then(|| target.strip_prefix("refs/heads/").map(str::to_string))?
+    }))
+}
+
+/// Whether the remote has the branch `refs/heads/<branch>`. `ls-remote`
+/// matches patterns against the tail of each ref, so the listing is filtered
+/// for the exact ref.
+pub fn remote_has_branch(dir: &Path, url: &str, branch: &str) -> Result<bool, String> {
+    if url.starts_with('-') {
+        return Err("a URL may not start with '-'".to_string());
+    }
+    let reference = format!("refs/heads/{branch}");
+    let listing = git(dir, &["ls-remote", "--heads", "--", url, &reference])?;
+    Ok(listing
+        .lines()
+        .any(|line| line.split_once('\t').is_some_and(|(_, name)| name == reference)))
+}

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: EP8, EP10, EP14 and EP16 are complete (live legs opt-in and not yet run: EP8 needs AH_FORGE_LIVE_REPO/AH_FORGE_LIVE_TOKEN; EP10 live_agent_fork_cache_read needs AH_LIVE_AGENT_FORK=1; EP14 live_cost_predicted_hit_billed_as_hit needs AH_LIVE_COST=1 and a provider key); EP17 is partially completed: the tracked branches are declared by the workspace membership (plain Git =track=, else a branch =ref=; Reprobuild fragment =branch=), delivered by Workspace-and-Execution-Profiles WA2 (=e2e_wa2_membership_track_branches=); once it lands, build the TrackedRepositorySource from the catalog and the membership and start spawn_commit_sweep at server start (=e2e_feed_server_sweeps_declared_branches=); review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md; EP12 needs EP11 and EP17 besides EP14 and EP16, so it also waits on WA2 through EP17; EP15 can start once EP11 lands; EP1 also waits on Extensions M2 and Workspace-and-Execution-Profiles WA1.
-  :last_updated: 2026-10-14
-  :current_milestone: EP17
-  :executive_summary: EP8, EP10, EP14, EP16 done; EP17 feed log, checkpoints and producers done; server sweep waits on WA2's tracked-branch key.
+  :next_steps: EP8, EP10, EP14, EP16 and EP17 are complete (live legs opt-in and not yet run: EP8 needs AH_FORGE_LIVE_REPO/AH_FORGE_LIVE_TOKEN; EP10 live_agent_fork_cache_read needs AH_LIVE_AGENT_FORK=1; EP14 live_cost_predicted_hit_billed_as_hit needs AH_LIVE_COST=1 and a provider key). Next is EP1 (practice model), which waits on Extensions M2 and Workspace-and-Execution-Profiles WA1; EP11 (persistent-agent type) then waits on EP1, EP5, EP10 and Agent-Session-Supervision M1 and M5; EP12 (the Coordinator) then needs EP11 besides EP14, EP16 and EP17; EP15 can start once EP11 lands. The sweep plans with the built-in plain Git materializer; the Reprobuild adapter's tracked branches reach it once WA2b makes the server plan through the materializer a workspace names. Review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md.
+  :last_updated: 2026-10-15
+  :current_milestone: EP1
+  :executive_summary: EP8, EP10, EP14, EP16 and EP17 done: the workspace event feed (log, checkpoints, producers) is swept by the server over each enrolled workspace's tracked branches; practice model (EP1) next.
   :END:
 
 * Introduction
@@ -25,8 +25,8 @@
 
   Five milestones have no dependencies and can start at once: EP8 (forge write
   client), EP10 (fork capability matrix), EP14 (cost and cache accounting), EP16
-  (per-agent compaction trigger) and EP17 (workspace event feed); EP17's last
-  part, the server's commit sweep, waits on Workspace-and-Execution-Profiles WA2.
+  (per-agent compaction trigger) and EP17 (workspace event feed), whose server
+  commit sweep needed Workspace-and-Execution-Profiles WA2 (delivered 2026-10-15).
   EP1 (practice model) has no dependency in this file but waits on two external
   milestones. From EP1 follow EP2 (prompt assembly), then EP3 (standard
   practice content); EP5 (owned schedules); EP4 (Practices view, after EP2 and
@@ -69,8 +69,8 @@
   EP17 needs Workspace-and-Execution-Profiles WA1 (the catalog records each
   enrolled workspace and its accepted source revision) and WA2 (the membership's
   =track= key and =plan= reporting each repository's tracked branches), from
-  which the server builds the commit sweep's repositories. EP12 depends on
-  EP17, so the Coordinator waits on WA2 as well.
+  which the server builds the commit sweep's repositories. Both are delivered,
+  and EP17 is completed.
 
 * Milestones
 
@@ -844,7 +844,7 @@
 
 ** EP17: Workspace event feed
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on:
    :complexity: large
    :external_prereqs: 2026-10-06-Workspace-and-Execution-Profiles.milestones.org#WA1 2026-10-06-Workspace-and-Execution-Profiles.milestones.org#WA2
@@ -855,24 +855,22 @@
    plan or decision events. This milestone adds the producer and the log that
    =specs/Coordinator-Agent.md= (What it is fed) specifies.
 
-   Status 2026-10-14: the log, checkpoints, session producer, commit producer and
-   path derivation are delivered and tested. One part is left: the server does
-   not start the commit sweep. The tracked branches are now declared by the
-   workspace's repository membership (=specs/Workspace-Repositories.md=, Tracked
-   branches; =specs/Coordinator-Agent.md=, What it is fed): the plain Git
-   membership's per-repository =track= key, or the repository's =ref= when it
-   is a branch, and the Reprobuild repo fragment's =branch=, reported as each
-   repository's =track= by the materializer's =plan=. Workspace-and-Execution-Profiles
-   WA2 delivers that key and its =plan= output (WA2b the Reprobuild one); WA1's
-   catalog records the enrolled workspace and its accepted source revision. Once
-   WA2's deliverable lands, what remains here is a =TrackedRepositorySource=
-   built from the catalog and the membership, and a call to
-   =spawn_commit_sweep= at server start.
+   Status 2026-10-15: completed. The log, checkpoints, session producer,
+   commit producer and path derivation were delivered 2026-10-14; the server
+   now starts the commit sweep. The tracked branches come from the workspace's
+   repository membership (=specs/Workspace-Repositories.md=, Tracked branches),
+   delivered by Workspace-and-Execution-Profiles WA2 (the plain Git =track= key
+   and =plan= reporting each repository's =track=); the Reprobuild adapter's
+   =branch= follows with WA2b. The server's =CatalogTrackedRepositories= plans
+   every project of each enrolled workspace at its accepted commit, and
+   =start_commit_sweep= runs it from server start on the background login. The
+   hosted posture for the sweep, the network-only URL policy of a multi-tenant
+   server and the organization-led keys of every feed table landed with it.
 
 *** Deliverables
     - [X] A workspace-ordered event log with class, kind, the artifact named (session ID, commit SHA, path, milestone ID) and observation time, and durable per-subscriber consumption checkpoints with acknowledge and replay from the checkpoint; Postgres and SQLite migrations. Delivered as =ah_local_db::workspace_feed= (=WorkspaceFeedStore=: =append=, =read_after=, =acknowledge=, =checkpoint=, =unacknowledged=) and migration =20261014000001_workspace_feed= (SQLite and PostgreSQL). =seq= is allocated per workspace under a transaction-scoped append lock: an advisory lock on PostgreSQL, the writer lock on SQLite. So the order is also the commit order. Each event's =dedup_key= is unique per workspace, which makes appends exactly-once. Checkpoints only move forward, and an acknowledgement past the head is refused. Hosted PostgreSQL (=specs/Hosted-Tenant-Isolation.md=): =workspace_feed_events= is under the forced tenant floor with request SELECT/INSERT and the product background login SELECT/INSERT through its =ah_session_delivery_worker= policy, since the session producer appends from both; the other three tables are class U (no serving authority) until a hosted subscriber or sweep is wired; =ah-migrate= converges them and the real-hosted boot refuses drift.
     - [X] Session producer: append the session lifecycle events the server records (started, awaiting input, resumed, ended with its outcome) and the notification channel's session kinds to the workspace log. =workspace_feed::mirror_session_event= runs inside every =session_events= insert: =SessionEventStore::append= and =append_fenced=, and the delivery journal's two history projections. The session event and its feed event commit together. The session's workspace is the one recorded at task creation. =ProgressChannel= in =crates/ah-cli/src/session_progress.rs= mirrors =session.finished= and =session.slow= through =record_session_notification=, keyed by the queue entry. On hosted PostgreSQL the request-side session store appends in the session organization's signed tenant transaction (=SessionEventStore::for_database=), because the mirror reads the session's row under forced row-level security; a mirror that cannot see the session is a logged error (=SessionMirrorOutcome::Failed=), never a silent skip, and the session's own event is still recorded.
-    - [ ] Commit producer: on a periodic sweep, fetch the branches the workspace declares for each enrolled repository; record each ref update (branch created, advanced, deleted) and each newly reachable commit exactly once, a merge commit as a merge; survive restart and force-pushes without duplicates. Built as =ah_rest_server::workspace_feed::CommitProducer= with =spawn_commit_sweep=. Branches are names or =*= globs. Each repository is fetched into a bare cache with gc off, and the tips are recorded in =workspace_feed_refs=. The first sweep takes a baseline. Each ref update's events and its tip move commit in one transaction, guarded by the expected tip. A commit's events are keyed by its SHA. Open: build the =TrackedRepositorySource= from the workspace membership (each enrolled workspace's catalog record, its materializer's =plan= at the accepted source revision over every project of its catalog, each repository's URL and =track=) and start =spawn_commit_sweep= at server start. Waits on Workspace-and-Execution-Profiles WA2's =track= deliverable. The login that runs the hosted sweep then needs grants on =workspace_feed_repositories=, =workspace_feed_refs= and =workspace_feed_events=, which are class U or append-only today.
+    - [X] Commit producer: on a periodic sweep, fetch the branches the workspace declares for each enrolled repository; record each ref update (branch created, advanced, deleted) and each newly reachable commit exactly once, a merge commit as a merge; survive restart and force-pushes without duplicates. Built as =ah_rest_server::workspace_feed::CommitProducer= with =spawn_commit_sweep=. Branches are names or =*= globs. Each repository is fetched into a bare cache with gc off, and the tips are recorded in =workspace_feed_refs=. The first sweep takes a baseline. Each ref update's events and its tip move commit in one transaction, guarded by the expected tip. A commit's events are keyed by its SHA. Server wiring (2026-10-15): =ah_rest_server::workspace_feed_sweep::CatalogTrackedRepositories= lists every workspace whose enrollment is in force and accepted a revision (=WorkspaceCatalog::list_enrolled_with_revision=), plans every project of its catalog through the built-in plain Git materializer from the snapshot recorded for the accepted commit in the server's project materializer directory (the catalog records the commit, not the source's location, so the server plans what =ah workspace materialize= or a launch resolved, as previews do; an empty project selection answers the catalog), and sweeps each closure repository with a non-empty =track=; =start_commit_sweep= runs it on the background login at server start, every =workspace_feed_sweep_interval= (60 s). Hosted: the background login (=ah_session_delivery_worker=) gets SELECT/INSERT on =workspace_feed_repositories= and SELECT/INSERT/UPDATE/DELETE on =workspace_feed_refs= through constant-=true= =ah_session_delivery_worker= policies (class L, =WORKSPACE_FEED_SWEEP_PRIVILEGES=), SELECT of the enrolled =workspaces= that accepted a revision through =ah_workspace_feed_sweep=; =workspace_feed_checkpoints= stays class U (no hosted subscriber); =ah-migrate= converges it and the real-hosted boot refuses drift (=validate_real_hosted_workspace_feed_sweep_posture=, the =workspaces= worker read in =validate_real_hosted_signed_request_tenant_relation=). A multi-tenant server fetches network URLs only (=RepositoryUrlPolicy::NetworkOnly=: https, http, ssh, git and scp-like; never a local path, =file://= or a remote helper) and runs Git with =protocol.allow=never= plus those transports. Defense in depth: migration =20261015000002_workspace_feed_org_keys= (SQLite and PostgreSQL) leads every primary and unique key of the four feed tables with =org_id=, and every store statement and the append lock name the organization, so a signed request writing another organization's =workspace_uid= under its own =org_id= neither collides with nor reveals that workspace's positions or dedup keys.
     - [X] Derive the issue, plan and decision classes from each recorded commit's changed paths: =issues/= file added or deleted; =:status:= or =:executive_summary:= changed in =milestones/*.org=, through the shared milestone parser; entry added to =specs/Glossary.md=; file added under =specs/=. =workspace_feed::derive_path_events= reads non-merge commits. Plan facts come from =milestone_parser::plan_facts=. That parser now reads the IDs the Milestones-Files spec allows (=EP17=, =WA2b=, =IP-M1=); before, it read only =M<digits>=. It also reads milestones only from =* Milestones=. Glossary entries are =**Term**= lines and =### Term= headings.
 
 *** Verification
@@ -910,9 +908,30 @@
     - test_name: e2e_feed_server_sweeps_declared_branches
       description: A real server started over an enrolled workspace whose plain Git membership tracks =main= of one repository (=track=) and the branch =ref= of another, and pins a third to a tag, sweeps the first two without being asked: after a push to each tracked branch the log holds their =commit= and =branch.advanced= events; a push to an untracked branch of the first repository and to the third repository records nothing.
       file: crates/ah-rest-server/tests/workspace_feed_commits.rs
-      status: pending
+      status: passing 2026-10-15
       vacuity_guard: The baseline sweep of each tracked repository is recorded in =workspace_feed_refs= before the pushes.
-      falsifying_mutation: Not calling =spawn_commit_sweep= at server start leaves the log without the tracked pushes.
+      falsifying_mutation: Not calling =spawn_commit_sweep= at server start leaves the log without the tracked pushes. (run 2026-10-15: the baseline never appears and the test fails).
+    - test_name: a_network_only_sweep_refuses_local_repositories
+      description: A multi-tenant server's sweep (=RepositoryUrlPolicy::NetworkOnly=) refuses a bare remote named by its path and by a =file://= URL and records nothing for either; the single-tenant policy baselines the same repository. =network_only_refuses_local_and_helper_urls= covers the URL forms (local paths, =file://=, Windows drives, other schemes, remote helpers refused; https, http, ssh, git and scp-like accepted).
+      file: crates/ah-rest-server/tests/workspace_feed_commits.rs
+      status: passing 2026-10-15
+      negative_control: The =AnyUrl= producer baselines the same remote.
+    - test_name: feed_keys_are_per_organization
+      description: SQLite and PostgreSQL. Two organizations naming one workspace identity keep apart positions, dedup keys, heads, logs, checkpoints, baselines and branch tips through every store method.
+      file: crates/ah-local-db/tests/workspace_feed.rs
+      status: passing 2026-10-15 (SQLite and PostgreSQL)
+    - test_name: workspace_feed_keys_keep_organizations_apart
+      description: Hosted PostgreSQL through the real request login. Organization B's signed transaction inserts rows naming organization A's =workspace_uid= at A's recorded position and dedup key; both inserts succeed (no conflict reveals A's key), A's next append at the position B took still lands, A's replay of its own key is still deduplicated, and each organization's head and log show only its own rows.
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
+      status: passing 2026-10-15
+    - test_name: migrator_grants_the_workspace_feed_sweep_its_tables
+      description: Hosted PostgreSQL. =full-current= converges =workspace_feed_repositories= and =workspace_feed_refs= to the forced tenant floor with exactly the sweep's background-login privileges through =ah_session_delivery_worker= and repairs seeded drift; the background login runs the store's baseline, upsert and delete statements across organizations but cannot delete or rewrite a baseline or truncate the tips; the request login (signed or not) and the platform worker have nothing. =migrator_forces_tenant_isolation_on_workspaces= shows the background login reading only the enrolled workspace with a revision and writing nothing.
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
+      status: passing 2026-10-15
+    - test_name: hosted_server_refuses_drifted_workspace_feed_sweep
+      description: The real hosted server refuses to boot on each drift of the sweep tables (RLS not forced, a request SELECT or column SELECT, a background DELETE of a baseline or TRUNCATE of the tips, the background policy dropped or narrowed, a platform-worker SELECT) and boots once each is reverted; =hosted_server_refuses_drifted_workspaces_relation= adds the =workspaces= sweep policy widened, dropped, given an INSERT or its SELECT revoked.
+      file: crates/ah-rest-server/tests/hosted_rls_boot.rs
+      status: passing 2026-10-15
 
 *** Key Source Files
     - specs/Coordinator-Agent.md - Feed classes, producer and log
@@ -922,6 +941,9 @@
     - crates/ah-local-db/src/workspace_feed.rs - Log, checkpoints, producer state, session producer (delivered)
     - crates/ah-local-db/migrations/20261014000001_workspace_feed.up.sql - Feed tables, SQLite and PostgreSQL (delivered)
     - crates/ah-rest-server/src/workspace_feed.rs - Commit producer and path derivation (delivered)
+    - crates/ah-rest-server/src/workspace_feed_sweep.rs - =CatalogTrackedRepositories= and =start_commit_sweep= (delivered 2026-10-15)
+    - crates/ah-local-db/migrations/20261015000002_workspace_feed_org_keys.up.sql - Organization-led feed keys, SQLite and PostgreSQL (delivered 2026-10-15)
+    - crates/ah-migrate/src/lib.rs - =WORKSPACE_FEED_SWEEP_PRIVILEGES=, the =workspaces= sweep policy (delivered 2026-10-15)
 
 ** EP12: The Coordinator
    :PROPERTIES:

@@ -116,11 +116,12 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 11] = [
 /// with no serving authority (`UNSERVED_TENANT_TABLES` in
 /// `crates/ah-migrate/src/lib.rs`): the request role holds no table, column or
 /// sequence privilege, neither worker principal holds any, and maintenance
-/// keeps only its gated SELECT. The workspace event feed's checkpoints,
-/// repository baselines and branch tips (EP17) are here too: no hosted
-/// subscriber or commit sweep runs yet. The feed log itself has hosted
-/// writers ([`validate_real_hosted_workspace_feed_events_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 10] = [
+/// keeps only its gated SELECT. The workspace event feed's checkpoints (EP17)
+/// are here too: no hosted subscriber runs yet. The feed log itself has hosted
+/// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
+/// commit sweep's repository baselines and branch tips are the background
+/// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 8] = [
     "agents",
     "runtimes",
     "operations",
@@ -129,8 +130,6 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 10] = [
     "org_cell_route_cache",
     "org_cell_route_history",
     "workspace_feed_checkpoints",
-    "workspace_feed_repositories",
-    "workspace_feed_refs",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -1018,6 +1017,143 @@ async fn validate_real_hosted_workspace_feed_events_posture(
     Ok(())
 }
 
+/// The commit sweep's tables and the exact effective privileges the product
+/// background login holds on each, sorted and comma-separated
+/// (`WORKSPACE_FEED_SWEEP_PRIVILEGES` in `crates/ah-migrate/src/lib.rs`).
+const REAL_HOSTED_WORKSPACE_FEED_SWEEP_TABLES: [(&str, &str); 2] = [
+    ("workspace_feed_repositories", "INSERT,SELECT"),
+    ("workspace_feed_refs", "DELETE,INSERT,SELECT,UPDATE"),
+];
+
+/// Assert the workspace feed's commit-sweep tables (EP17;
+/// [`REAL_HOSTED_WORKSPACE_FEED_SWEEP_TABLES`]) carry exactly the posture
+/// `ah-migrate` converges: forced RLS; exactly the tenant floor's two policies
+/// plus the product background login's `ah_session_delivery_worker` policy
+/// (all commands, constant `true`); the background login exactly the table's
+/// privileges; maintenance SELECT; the request login and the platform worker
+/// nothing; no other grantee, no grant option and no column privilege. The
+/// sweep is the tables' only hosted accessor, so any request authority, or a
+/// background privilege beyond the sweep's statements, refuses startup.
+async fn validate_real_hosted_workspace_feed_sweep_posture(
+    pool: &sqlx::AnyPool,
+    names: &ah_platform_api::schema::PgNames,
+    delivery_worker_role: &str,
+) -> Result<()> {
+    for (table, delivery_privileges) in REAL_HOSTED_WORKSPACE_FEED_SWEEP_TABLES {
+        // The same eight checks, in the same order, as the feed log's.
+        let posture: Option<HostedSessionDeliveryPosture> = sqlx::query_as(
+            "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
+               relation_owner.rolname NOT IN ($2, $3, $5, $6), \
+               EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+                 WHERE policy.polrelid = relation.oid \
+                   AND policy.polname = 'ah_tenant_isolation' \
+                   AND policy.polcmd = '*' AND policy.polpermissive \
+                   AND policy.polroles = '{0}'::oid[] \
+                   AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
+                       IN (format('org_id::text=%s.current_org_id', $4), \
+                           format('org_id=%s.current_org_id', $4)) \
+                   AND translate(pg_get_expr(policy.polwithcheck, policy.polrelid), ' ()', '') \
+                       IN (format('org_id::text=%s.current_org_id', $4), \
+                           format('org_id=%s.current_org_id', $4))), \
+               EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+                 WHERE policy.polrelid = relation.oid \
+                   AND policy.polname = 'ah_session_delivery_worker' \
+                   AND policy.polcmd = '*' AND policy.polpermissive \
+                   AND policy.polroles = ARRAY[($3::name)::regrole::oid] \
+                   AND COALESCE(pg_get_expr(policy.polqual, policy.polrelid), '') \
+                       IN ('true', '(true)') \
+                   AND COALESCE(pg_get_expr(policy.polwithcheck, policy.polrelid), '') \
+                       IN ('true', '(true)')), \
+               EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+                 WHERE policy.polrelid = relation.oid \
+                   AND policy.polname = 'ah_maintenance_read' \
+                   AND policy.polcmd = 'r' AND policy.polpermissive \
+                   AND policy.polroles = ARRAY[($5::name)::regrole::oid] \
+                   AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
+                       = 'current_setting''ah.maintenance''::text,true=''on''::text'), \
+               (SELECT COUNT(*) = 3 FROM pg_catalog.pg_policy policy \
+                 WHERE policy.polrelid = relation.oid), \
+               NOT has_table_privilege($2, relation.oid, \
+                 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
+                 AND COALESCE((SELECT string_agg(privilege, ',' ORDER BY privilege) \
+                   FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', \
+                                     'REFERENCES', 'TRIGGER']) privilege \
+                   WHERE has_table_privilege($3, relation.oid, privilege)), '') = $8 \
+                 AND COALESCE((SELECT string_agg(privilege, ',' ORDER BY privilege) \
+                   FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', \
+                                     'REFERENCES', 'TRIGGER']) privilege \
+                   WHERE has_table_privilege($5, relation.oid, privilege)), '') = 'SELECT' \
+                 AND NOT has_table_privilege($6, relation.oid, \
+                   'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
+                 AND NOT has_any_column_privilege($2, relation.oid, \
+                                                  'SELECT, INSERT, UPDATE, REFERENCES') \
+                 AND NOT has_any_column_privilege($6, relation.oid, \
+                                                  'SELECT, INSERT, UPDATE, REFERENCES') \
+                 AND NOT EXISTS ( \
+                   SELECT 1 FROM aclexplode(COALESCE( \
+                     relation.relacl, acldefault('r', relation.relowner))) privilege \
+                   WHERE privilege.grantee <> relation.relowner \
+                     AND (privilege.grantee NOT IN ( \
+                            ($3::name)::regrole::oid, \
+                            ($5::name)::regrole::oid) \
+                          OR privilege.is_grantable)) \
+                 AND NOT EXISTS (SELECT 1 \
+                   FROM pg_catalog.pg_attribute attribute \
+                   CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
+                   WHERE attribute.attrelid = relation.oid \
+                     AND privilege.grantee <> relation.relowner) \
+             FROM pg_catalog.pg_class relation \
+             JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
+             JOIN pg_catalog.pg_roles relation_owner ON relation_owner.oid = relation.relowner \
+             WHERE namespace.nspname = $1 AND relation.relname = $7 \
+               AND relation.relkind IN ('r', 'p')",
+        )
+        .bind("public")
+        .bind(&names.request)
+        .bind(delivery_worker_role)
+        .bind(&names.sec_schema)
+        .bind(&names.maintenance)
+        .bind(&names.worker)
+        .bind(table)
+        .bind(delivery_privileges)
+        .fetch_optional(pool)
+        .await
+        .with_context(|| format!("inspect {table} hosted posture"))?;
+        let Some((
+            rls,
+            forced,
+            owner_safe,
+            tenant_policy,
+            worker_policy,
+            maintenance_policy,
+            exact_policy_set,
+            grants,
+        )) = posture
+        else {
+            anyhow::bail!("real-hosted `{table}` is absent; refusing production startup");
+        };
+        if !(rls
+            && forced
+            && owner_safe
+            && tenant_policy
+            && worker_policy
+            && maintenance_policy
+            && exact_policy_set
+            && grants)
+        {
+            anyhow::bail!(
+                "real-hosted `{table}` posture is unsafe \
+                 (rls={rls}, forced={forced}, owner_safe={owner_safe}, \
+                  tenant_policy={tenant_policy}, worker_policy={worker_policy}, \
+                  maintenance_policy={maintenance_policy}, \
+                  exact_policy_set={exact_policy_set}, grants={grants}); \
+                 refusing production startup"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Product-owned durable inbox added after the pinned platform registry.
 /// Until the platform submodule advances, the product boot path must validate
 /// this relation explicitly so a dropped policy cannot evade the otherwise
@@ -1491,7 +1627,7 @@ async fn validate_real_hosted_session_delivery_posture(
             TenantRelation::keyed_by_org_id(tenant_table),
             request_privileges,
             request_sequence_privileges,
-            None,
+            RelationAccess::default(),
         )
         .await?;
     }
@@ -1508,7 +1644,7 @@ async fn validate_real_hosted_session_delivery_posture(
             TenantRelation::keyed_by_org_id(unserved_table),
             "",
             "",
-            None,
+            RelationAccess::default(),
         )
         .await?;
     }
@@ -1523,7 +1659,10 @@ async fn validate_real_hosted_session_delivery_posture(
         TenantRelation::keyed_by_org_id("share_grants"),
         REAL_HOSTED_SHARE_GRANTS_REQUEST_PRIVILEGES,
         "",
-        Some(SHARE_GRANTS_OWNER_ACCESS),
+        RelationAccess {
+            owner: Some(SHARE_GRANTS_OWNER_ACCESS),
+            worker: None,
+        },
     )
     .await?;
     validate_real_hosted_share_grant_resolver(pool, names, delivery_worker_role).await?;
@@ -1551,12 +1690,15 @@ async fn validate_real_hosted_session_delivery_posture(
         },
         REAL_HOSTED_RESOURCE_INTENTS_REQUEST_PRIVILEGES,
         "",
-        Some(OwnerAccess {
-            policy: Some(ah_local_db::HOSTED_ORG_RESOURCE_LEDGER_CLEAR_POLICY),
-            policy_using: &ledger_policy_using,
-            table_privileges: "SELECT",
-            column_privileges: "",
-        }),
+        RelationAccess {
+            owner: Some(OwnerAccess {
+                policy: Some(ah_local_db::HOSTED_ORG_RESOURCE_LEDGER_CLEAR_POLICY),
+                policy_using: &ledger_policy_using,
+                table_privileges: "SELECT",
+                column_privileges: "",
+            }),
+            worker: None,
+        },
     )
     .await?;
 
@@ -1578,7 +1720,10 @@ async fn validate_real_hosted_session_delivery_posture(
         },
         REAL_HOSTED_RESOURCE_BRANCHES_REQUEST_PRIVILEGES,
         "",
-        Some(RESOURCE_BRANCHES_OWNER_ACCESS),
+        RelationAccess {
+            owner: Some(RESOURCE_BRANCHES_OWNER_ACCESS),
+            worker: None,
+        },
     )
     .await?;
     validate_real_hosted_org_resource_ledger_clear(
@@ -1592,11 +1737,14 @@ async fn validate_real_hosted_session_delivery_posture(
     // `workspaces` is read and moved between teams by the platform
     // team-management handlers, and created, registered, enrolled,
     // unenrolled and deleted by the product catalog API, all in the signed org
-    // transaction. A drift back to unforced RLS, a widened policy, any worker
-    // authority, a lost request DELETE, any UPDATE beyond `team_id` and the
-    // enrollment columns (a rename, an identity change or a re-homing), or any
-    // sequence authority beyond USAGE refuses startup rather than expose or
-    // let a request rewrite another organization's workspaces.
+    // transaction. The workspace feed's commit sweep reads the enrolled
+    // workspaces that accepted a revision on the background login, SELECT only,
+    // through its own policy. A drift back to unforced RLS, a widened policy
+    // (the sweep's included), any other worker authority, a lost request
+    // DELETE, any UPDATE beyond `team_id` and the enrollment columns (a rename,
+    // an identity change or a re-homing), or any sequence authority beyond USAGE
+    // refuses startup rather than expose or let a request rewrite another
+    // organization's workspaces.
     validate_real_hosted_signed_request_tenant_relation(
         pool,
         names,
@@ -1608,7 +1756,10 @@ async fn validate_real_hosted_session_delivery_posture(
         },
         REAL_HOSTED_WORKSPACES_REQUEST_PRIVILEGES,
         REAL_HOSTED_WORKSPACES_REQUEST_SEQUENCE_PRIVILEGES,
-        None,
+        RelationAccess {
+            owner: None,
+            worker: Some(WORKSPACES_SWEEP_ACCESS),
+        },
     )
     .await?;
 
@@ -2544,6 +2695,42 @@ impl<'a> TenantRelation<'a> {
     }
 }
 
+/// The read the product background login (the delivery worker) holds on a
+/// product tenant relation for a tenant-global background service (see
+/// [`validate_real_hosted_signed_request_tenant_relation`]): exactly
+/// [`WorkerAccess::table_privileges`], held directly and without grant
+/// option, through one SELECT-only policy scoped to that login alone.
+#[derive(Clone, Copy)]
+struct WorkerAccess<'a> {
+    /// The policy's name.
+    policy: &'a str,
+    /// Its `USING` expression, compared after
+    /// [`normalize_owner_policy_expression`].
+    policy_using: &'a str,
+    /// The login's exact effective table privileges, sorted and
+    /// comma-separated.
+    table_privileges: &'a str,
+}
+
+/// The authority beyond the request role's that
+/// [`validate_real_hosted_signed_request_tenant_relation`] admits on a relation:
+/// the schema owner's (for a SECURITY DEFINER that reads or clears it) and the
+/// background login's (for a tenant-global service). Both absent by default.
+#[derive(Clone, Copy, Default)]
+struct RelationAccess<'a> {
+    owner: Option<OwnerAccess<'a>>,
+    worker: Option<WorkerAccess<'a>>,
+}
+
+/// The background login's read of `workspaces` for the workspace feed's
+/// commit sweep: SELECT of the enrolled workspaces that accepted a revision,
+/// through [`ah_local_db::HOSTED_WORKSPACE_FEED_SWEEP_POLICY`].
+const WORKSPACES_SWEEP_ACCESS: WorkerAccess<'static> = WorkerAccess {
+    policy: ah_local_db::HOSTED_WORKSPACE_FEED_SWEEP_POLICY,
+    policy_using: ah_local_db::HOSTED_WORKSPACE_FEED_SWEEP_POLICY_USING,
+    table_privileges: "SELECT",
+};
+
 /// The authority the platform schema-owner role holds on a product tenant
 /// relation because it owns a SECURITY DEFINER function that reads or clears
 /// it (see [`validate_real_hosted_signed_request_tenant_relation`]).
@@ -2606,14 +2793,21 @@ const RESOURCE_BRANCHES_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
 /// non-owner authority beyond exactly `request_sequence_privileges`, held
 /// directly and without grant option by the request role.
 ///
-/// With `owner`, the platform schema-owner role that owns a SECURITY DEFINER
+/// With `access.owner`, the platform schema-owner role that owns a SECURITY DEFINER
 /// function reading or clearing the relation holds exactly
 /// [`OwnerAccess::table_privileges`] and [`OwnerAccess::column_privileges`]
 /// directly and without grant option (unless it owns the relation), and the
 /// relation carries exactly one more policy when [`OwnerAccess::policy`] names
 /// one: SELECT-only (no WITH CHECK), scoped to that role alone, with the
-/// expected `USING` expression. Without `owner`, the role holds nothing and no
+/// expected `USING` expression. Without it the role holds nothing and no
 /// third policy is allowed.
+///
+/// With `access.worker`, the product background login (`delivery_worker_role`) holds
+/// exactly [`WorkerAccess::table_privileges`] directly and without grant
+/// option, through exactly one more policy: SELECT-only (no WITH CHECK),
+/// scoped to that login alone, named [`WorkerAccess::policy`], with the
+/// expected `USING` expression. Without it the login holds nothing (the
+/// platform worker never holds anything either way).
 ///
 /// An empty `request_privileges` is the no-request-access mode used for
 /// [`REAL_HOSTED_UNSERVED_TENANT_TABLES`]: besides no table privilege, no
@@ -2633,8 +2827,9 @@ async fn validate_real_hosted_signed_request_tenant_relation(
     relation: TenantRelation<'_>,
     request_privileges: &str,
     request_sequence_privileges: &str,
-    owner: Option<OwnerAccess<'_>>,
+    access: RelationAccess<'_>,
 ) -> Result<()> {
+    let RelationAccess { owner, worker } = access;
     let TenantRelation {
         table: tenant_table,
         tenant_column,
@@ -2667,7 +2862,7 @@ async fn validate_real_hosted_signed_request_tenant_relation(
                AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
                    = 'current_setting''ah.maintenance''::text,true=''on''::text' \
                AND policy.polwithcheck IS NULL), \
-           NOT $8 OR EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+           (NOT $8 OR EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
              WHERE policy.polrelid = relation.oid \
                AND policy.polname = $9 \
                AND policy.polcmd = 'r' AND policy.polpermissive \
@@ -2675,8 +2870,19 @@ async fn validate_real_hosted_signed_request_tenant_relation(
                AND regexp_replace(regexp_replace( \
                      pg_get_expr(policy.polqual, policy.polrelid), \
                      '[[:space:]()\"]', '', 'g'), 'public[.]', '', 'g') = $14 \
-               AND policy.polwithcheck IS NULL), \
-           (SELECT COUNT(*) = CASE WHEN $8 THEN 3 ELSE 2 END FROM pg_catalog.pg_policy policy \
+               AND policy.polwithcheck IS NULL)) \
+             AND (NOT $17 OR EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+               WHERE policy.polrelid = relation.oid \
+                 AND policy.polname = $18 \
+                 AND policy.polcmd = 'r' AND policy.polpermissive \
+                 AND policy.polroles = ARRAY[($3::name)::regrole::oid] \
+                 AND regexp_replace(regexp_replace( \
+                       pg_get_expr(policy.polqual, policy.polrelid), \
+                       '[[:space:]()\"]', '', 'g'), 'public[.]', '', 'g') = $19 \
+                 AND policy.polwithcheck IS NULL)), \
+           (SELECT COUNT(*) = 2 + CASE WHEN $8 THEN 1 ELSE 0 END \
+                                + CASE WHEN $17 THEN 1 ELSE 0 END \
+              FROM pg_catalog.pg_policy policy \
              WHERE policy.polrelid = relation.oid), \
            COALESCE((SELECT string_agg(privilege, ',' ORDER BY privilege) \
                FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', \
@@ -2686,11 +2892,14 @@ async fn validate_real_hosted_signed_request_tenant_relation(
                FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', \
                                  'REFERENCES', 'TRIGGER']) privilege \
                WHERE has_table_privilege($5, relation.oid, privilege)), '') = 'SELECT' \
-             AND NOT has_table_privilege($3, relation.oid, \
-               'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
+             AND COALESCE((SELECT string_agg(privilege, ',' ORDER BY privilege) \
+               FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', \
+                                 'REFERENCES', 'TRIGGER']) privilege \
+               WHERE has_table_privilege($3, relation.oid, privilege)), '') = $20 \
              AND NOT has_table_privilege($6, relation.oid, \
                'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'), \
            (SELECT COUNT(*) = cardinality(string_to_array($7, ',')) + 1 \
+                              + cardinality(string_to_array($20, ',')) \
               FROM aclexplode(COALESCE( \
                 relation.relacl, acldefault('r', relation.relowner))) privilege \
               WHERE privilege.grantee <> relation.relowner \
@@ -2701,6 +2910,11 @@ async fn validate_real_hosted_signed_request_tenant_relation(
                    FROM aclexplode(COALESCE( \
                      relation.relacl, acldefault('r', relation.relowner))) privilege \
                    WHERE privilege.grantee = ($10::name)::regrole::oid), '') = $15) \
+             AND COALESCE((SELECT string_agg(privilege.privilege_type, ',' \
+                                             ORDER BY privilege.privilege_type) \
+                 FROM aclexplode(COALESCE( \
+                   relation.relacl, acldefault('r', relation.relowner))) privilege \
+                 WHERE privilege.grantee = ($3::name)::regrole::oid), '') = $20 \
              AND NOT EXISTS (SELECT 1 \
                FROM aclexplode(COALESCE( \
                  relation.relacl, acldefault('r', relation.relowner))) privilege \
@@ -2708,7 +2922,10 @@ async fn validate_real_hosted_signed_request_tenant_relation(
                  AND (privilege.is_grantable \
                       OR privilege.grantee NOT IN (($2::name)::regrole::oid, \
                                                    ($5::name)::regrole::oid, \
-                                                   ($10::name)::regrole::oid))), \
+                                                   ($10::name)::regrole::oid, \
+                                                   CASE WHEN $17 \
+                                                     THEN ($3::name)::regrole::oid \
+                                                     ELSE ($2::name)::regrole::oid END))), \
            NOT EXISTS (SELECT 1 \
              FROM pg_catalog.pg_depend dependency \
              JOIN pg_catalog.pg_class sequence ON sequence.oid = dependency.objid \
@@ -2778,6 +2995,12 @@ async fn validate_real_hosted_signed_request_tenant_relation(
     }))
     .bind(owner.map_or("", |owner| owner.table_privileges))
     .bind(owner.map_or("", |owner| owner.column_privileges))
+    .bind(worker.is_some())
+    .bind(worker.map_or("", |worker| worker.policy))
+    .bind(worker.map_or_else(String::new, |worker| {
+        normalize_owner_policy_expression(worker.policy_using)
+    }))
+    .bind(worker.map_or("", |worker| worker.table_privileges))
     .fetch_optional(pool)
     .await
     .with_context(|| format!("inspect {relation_kind} posture for {tenant_table}"))?;
@@ -3292,6 +3515,12 @@ impl DefaultServerDependencies {
             validate_real_hosted_task_operations_posture(db.pool(), &names, &delivery_worker_role)
                 .await?;
             validate_real_hosted_workspace_feed_events_posture(
+                db.pool(),
+                &names,
+                &delivery_worker_role,
+            )
+            .await?;
+            validate_real_hosted_workspace_feed_sweep_posture(
                 db.pool(),
                 &names,
                 &delivery_worker_role,

@@ -227,6 +227,13 @@ pub struct PlannedRepository {
     /// Credential reference needed to fetch it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<String>,
+    /// The branches the workspace event feed follows in this repository
+    /// (`specs/Workspace-Repositories.md` §"Tracked branches"), possibly
+    /// none. It affects neither the closure nor what is materialized. Optional
+    /// in the schema, so a materializer that predates it reports nothing
+    /// tracked; always written by this side.
+    #[serde(default)]
+    pub track: Vec<String>,
 }
 
 /// A project of the snapshot's catalog.
