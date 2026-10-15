@@ -24,7 +24,7 @@ strictly more capable than TOTP/passkey alone.
 ## How it works
 
 1. **Provisioning.** For an account, AH mints a secret, unguessable, per-account inbound address
-   (e.g. `login+<opaque-token>@in.agent-harbor.<domain>`). The user creates a **filter/forwarding
+   (e.g. `alice.login-<opaque-token>@mail.agent-harbor.com`; address model in [Communication-Channels.md](Communication-Channels.md) "Inbound email: agent mailboxes"). The user creates a **filter/forwarding
    rule** in their own mail provider that forwards messages matching the provider's login/verify
    senders (and only those) to that address. The user retains full control and can disable the rule
    at any time; the address is rotatable.

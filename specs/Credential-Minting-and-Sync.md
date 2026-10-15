@@ -173,7 +173,7 @@ account cannot add a forwarding address**. `users.settings.filters.create`
 address of the account. Two paths follow from this.
 
 **Primary for personal accounts: one manual step, then automated.**
-Because **AH owns the inbound address** (`login+<token>@in.agent-harbor.<domain>`)
+Because **AH owns the inbound address** (`{slug}.login-<token>@mail.agent-harbor.com` on the hosted platform; see [Communication-Channels.md](Communication-Channels.md) "Inbound email: agent mailboxes")
 and its mailserver, everything except adding the address is automatable:
 
 1. AH mints the inbound address and shows it; the **user adds it once** in Gmail

@@ -1,7 +1,7 @@
 ---
 title: Communication Channels
 status: Draft
-last_updated: 2026-10-09
+last_updated: 2026-10-15
 ---
 
 # Communication Channels
@@ -239,6 +239,62 @@ class EmailChannel implements CommunicationChannel {
   // Best for: daily digests, completion reports, error escalations
 }
 ```
+
+#### Inbound email: agent mailboxes
+
+Agents receive email at **mailboxes Agent Harbor owns**: replies to feedback
+requests, mail that starts sessions ([Inbound-Agent-Policies.md](Inbound-Agent-Policies.md)),
+login links and verification codes forwarded by the user
+([Email-Login-Link-Forwarding.md](Email-Login-Link-Forwarding.md)), and provider
+confirmation mail during credential setup
+([Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md) CM4/CM5).
+
+**Address model.** One dedicated mail domain per deployment, flat local parts:
+
+```
+{user-slug}.{purpose}@{mail-domain}
+```
+
+- Hosted platform: `{mail-domain}` is `mail.agent-harbor.com`, e.g.
+  `alice.manager@mail.agent-harbor.com`.
+- Self-hosted (OSS): an address template in configuration, e.g.
+  `"{slug}.{purpose}@ah.example.com"`; a single-user deployment may drop the
+  slug (`"{purpose}@ah.example.com"`) or use plus-addressing on an existing
+  mailbox (`"agents+{slug}.{purpose}@example.com"`).
+- Slugs are `[a-z0-9-]`; `.` separates slug and purpose, so the local part
+  always parses unambiguously; comparison is case-insensitive; the local part
+  stays within 64 characters (RFC 5321).
+- Per-user subdomains (`{purpose}@{slug}.{mail-domain}`) are deliberately not
+  used: for receive-only mailboxes they are cosmetic, and mail providers cap or
+  forbid per-subdomain/wildcard routing.
+
+**Guessable and secret purposes.** Purposes like `manager` are guessable and
+are acceptable only where the handler also authenticates the sender (sender
+allowlist, DKIM/DMARC). Purposes that carry credentials embed a high-entropy,
+rotatable token — `alice.login-<token>@mail.agent-harbor.com` — and are
+handled by the single-use correlation engine (`email_link`).
+
+**The routing key is the envelope recipient**, not the `To:` header: mail a
+user forwards with a mail-provider filter keeps the user's own address in
+`To:`. Every inbound backend must deliver the envelope recipient.
+
+**Backends** (all behind the `InboundEmailSource` seam; downstream processing
+— DKIM verification by Agent Harbor itself, DMARC alignment, parsing, purpose
+dispatch — is shared):
+
+| Backend                                      | How mail reaches Agent Harbor                                                                                                               | Fit                                                                         |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| Cloudflare Email Routing                     | catch-all on the mail domain → an Email Worker POSTs the raw message plus the envelope recipient to `POST /api/v1/inbound-email/cloudflare` | hosted platform (first backend); OSS users with a Cloudflare-managed domain |
+| Relay webhooks (Mailgun, SendGrid, Postmark) | provider inbound webhook with the provider's signature scheme                                                                               | OSS users already on those providers                                        |
+| IMAP                                         | a dedicated mailbox (or catch-all mailbox) polled over IMAP (`email_imap_source`)                                                           | simplest OSS setup; Google Workspace / Gmail catch-all mailboxes            |
+
+**Webhook authentication.** The Cloudflare Worker signs each POST with
+HMAC-SHA256 over timestamp, nonce and body hash; the server rejects stale
+timestamps and replayed nonces. The shared secret lives only in the Worker's
+secret store and the server's runtime secrets, never in infrastructure state.
+
+**Retention.** Credential-bearing messages are processed and discarded;
+everything else follows the channel's normal retention.
 
 ### Voice Channel
 
