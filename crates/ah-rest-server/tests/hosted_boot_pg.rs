@@ -12107,6 +12107,169 @@ async fn hosted_byo_acp_session_list_is_scoped_to_the_callers_active_team() {
     );
 }
 
+/// The notifications an ACP connection receives within `window`.
+async fn acp_notifications_within(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    window: Duration,
+) -> Vec<String> {
+    use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+    let mut notes = Vec::new();
+    let until = tokio::time::Instant::now() + window;
+    loop {
+        let remaining = until.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return notes;
+        }
+        match tokio::time::timeout(remaining, socket.next()).await {
+            Ok(Some(Ok(WsMessage::Text(text)))) => notes.push(text.to_string()),
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(_)) | None) | Err(_) => return notes,
+        }
+    }
+}
+
+/// An ACP subscription stops when its caller's membership is revoked (Batch
+/// S2, item 5;
+/// `issues/2026-10-15-acp-subscriptions-keep-streaming-after-the-callers-membership-is-revoked.org`).
+///
+/// Org A's owner subscribes to two of its sessions over ACP, and a second
+/// member of the session's team subscribes to the second one. The first
+/// session finishes while the owner is a member: its events reach the owner.
+/// Then the owner is removed from the organization, and the second session
+/// finishes: its events reach the member, so they were published, and never
+/// the removed owner.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_acp_subscription_stops_when_the_callers_membership_is_revoked() {
+    let cell = ByoCell::new("s2-acp-revoked-subscription", true).await;
+    let member_email = format!("s2-member-{}@example.test", uniq());
+    let member = create_user(&cell.admin, &member_email).await;
+    add_org_member(&cell.admin, &cell.a.org_id, &member, "member").await;
+    sqlx::query(
+        "INSERT INTO team_members (id, team_id, org_id, user_id, role, status) \
+         VALUES ($1, $2, $3::uuid, $4, 'member', 'active')",
+    )
+    .bind(format!("membership-{}", uniq()))
+    .bind(&cell.a.team_id)
+    .bind(&cell.a.org_id)
+    .bind(&member)
+    .execute(&cell.admin)
+    .await
+    .expect("add the member to the session's team");
+    let member_bearer = bearer_for_org(&member, &member_email, &cell.a.org_id);
+
+    let mut owner = acp_connect(&cell, &cell.a.bearer).await;
+    let mut sessions = Vec::new();
+    for (id, prompt) in [(2, "S2: finishes before"), (3, "S2: finishes after")] {
+        let (created, _) = acp_exchange(
+            &mut owner,
+            id,
+            "session/new",
+            serde_json::json!({"prompt": prompt, "agent": "sonnet"}),
+        )
+        .await;
+        sessions.push(
+            created
+                .pointer("/result/sessionId")
+                .and_then(|value| value.as_str())
+                .unwrap_or_else(|| panic!("ACP session/new failed: {created}"))
+                .to_string(),
+        );
+    }
+    let (before, after) = (sessions[0].clone(), sessions[1].clone());
+    let mut observer = acp_connect(&cell, &member_bearer).await;
+    let (loaded, _) = acp_exchange(
+        &mut observer,
+        2,
+        "session/load",
+        serde_json::json!({"sessionId": after}),
+    )
+    .await;
+    assert_eq!(
+        loaded.pointer("/result/session/id").and_then(|value| value.as_str()),
+        Some(after.as_str()),
+        "the team member must load the team's session: {loaded}"
+    );
+
+    // Both commands, keyed by their session.
+    let mut commands = std::collections::HashMap::new();
+    for _ in 0..2 {
+        let (command, request) = cell.claim(&cell.a).await;
+        let PullRpcRequest::ExecuteAgent {
+            session_id: Some(id),
+            ..
+        } = &request
+        else {
+            panic!("an ACP session runs as an agent launch: {request:?}");
+        };
+        commands.insert(id.clone(), command);
+    }
+
+    // While a member: the first session's events reach the owner.
+    let before_command = commands.remove(&before).expect("the first session's command");
+    cell.complete(&before_command, 0).await;
+    cell.wait_session(&before, "completed").await;
+    let before_marker = format!("p1 executor ran {}", before_command.command_id);
+    let mut owner_saw_before = false;
+    let until = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !owner_saw_before && tokio::time::Instant::now() < until {
+        owner_saw_before = acp_notifications_within(&mut owner, Duration::from_millis(500))
+            .await
+            .iter()
+            .any(|note| note.contains(&before_marker));
+    }
+
+    // Revoked: the owner leaves the organization.
+    sqlx::query(
+        "UPDATE public.org_members SET status = 'removed' WHERE org_id = $1::uuid AND user_id = $2",
+    )
+    .bind(&cell.a.org_id)
+    .bind(&cell.a.user_id)
+    .execute(&cell.admin)
+    .await
+    .expect("remove the owner from its organization");
+    // Longer than the subscription's re-verification interval.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+    let after_command = commands.remove(&after).expect("the second session's command");
+    cell.complete(&after_command, 0).await;
+    cell.wait_session(&after, "completed").await;
+    let after_marker = format!("p1 executor ran {}", after_command.command_id);
+    let mut observer_saw_after = false;
+    let until = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !observer_saw_after && tokio::time::Instant::now() < until {
+        observer_saw_after = acp_notifications_within(&mut observer, Duration::from_millis(500))
+            .await
+            .iter()
+            .any(|note| note.contains(&after_marker));
+    }
+    let owner_after = acp_notifications_within(&mut owner, Duration::from_secs(3)).await;
+    cell.record(format!(
+        "owner saw before={owner_saw_before} observer saw after={observer_saw_after} \
+         owner after revocation={owner_after:?}"
+    ));
+    drop(owner);
+    drop(observer);
+    cell.finish().await;
+
+    assert!(
+        owner_saw_before,
+        "the owner's subscription delivered nothing while it was a member"
+    );
+    assert!(
+        observer_saw_after,
+        "the second session's events were never published to a subscriber"
+    );
+    let leaked: Vec<&String> =
+        owner_after.iter().filter(|note| note.contains(after.as_str())).collect();
+    assert!(
+        leaked.is_empty(),
+        "a removed member's subscription kept streaming the session: {leaked:?}"
+    );
+}
+
 /// Session branches (P1): a hosted branch never materializes its parent's
 /// snapshot on the hosted server and never creates a session the server could
 /// run. Until the executor protocol can fork a workspace on the parent's

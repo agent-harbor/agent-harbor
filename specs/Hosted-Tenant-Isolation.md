@@ -852,6 +852,17 @@ session cache returned any organization's session
 closed by S1). The regression is
 `hosted_byo_acp_session_methods_answer_another_orgs_session_as_not_found`.
 
+A subscription that `session/new` or `session/load` opened is held to the same
+rule while it lives. Before a batch of events is delivered, the caller is
+resolved again and every subscribed session must still pass the ownership
+rule; a session that fails, or every session when the caller no longer
+resolves (its membership was revoked), loses its subscriptions and their
+undelivered events (`reverify_subscriptions`). The check runs only when an
+event is waiting, at most once a second per connection, so a revocation stops
+the stream within a second. Before Batch S2 a subscription streamed until the
+connection closed
+(`hosted_byo_acp_subscription_stops_when_the_callers_membership_is_revoked`).
+
 ### Branches: decided placement, not yet implemented
 
 A hosted branch runs on its parent's executor. Its workspace is the parent's
