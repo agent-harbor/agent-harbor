@@ -448,6 +448,23 @@ jobs:
         if: ${{ always() && runner.os == 'Linux' }}
         run: echo 'LD_LIBRARY_PATH=' >> "$GITHUB_ENV"
 
+      # Suites across this repo follow the AGENTS.md per-test-log convention:
+      # the body writes detail to `target/test-logs/<suite>/<test>-*.log` and a
+      # failure panics with only that path, so the console carries no reason at
+      # all. `sandbox-isolation` already uploads these; this job did not, which
+      # left every failure here ("full log: /var/lib/github-runner-work/...")
+      # undiagnosable without shell access to the runner.
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-${{ matrix.name }}-${{ matrix.shard }}
+          path: |
+            target/test-logs/
+            target/nextest/single/junit.xml
+            target/nextest/default/junit.xml
+          if-no-files-found: ignore
+
       - name: Upload skipped tests report
         if: always()
         uses: actions/upload-artifact@v4
