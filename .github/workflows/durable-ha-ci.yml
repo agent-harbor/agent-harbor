@@ -63,7 +63,37 @@ jobs:
       AH_DEV_MODE: '1'
 
     steps:
-      - uses: actions/checkout@v5
+      # These tests run `cargo nextest` over the workspace, and the workspace
+      # has a private `platform` submodule. Without it cargo cannot even read
+      # the manifest:
+      #   failed to load manifest for dependency `ah-platform-api`
+      #   failed to read .../platform/crates/ah-platform-api/Cargo.toml
+      # A plain checkout left that to chance: on a persistent runner the job
+      # passed whenever a previous job had left the submodule in the reused
+      # work directory, and failed once anything cleaned it or the job landed
+      # on a fresh ephemeral guest. The same runner
+      # (gpu-server-001-agent-harbor-001) both passed and failed this job on
+      # consecutive days for exactly that reason. Check out what the job needs
+      # instead of inheriting it.
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
