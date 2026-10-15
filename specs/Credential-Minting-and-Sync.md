@@ -162,26 +162,41 @@ rejected as the primary path. The least-privilege design is a **forwarding rule
 that only lets the Claude login mail leave the mailbox** — AH never sees anything
 else.
 
-**Primary: automated forwarding-rule creation (least privilege, one-click).**
-Because **AH owns the inbound address** (`login+<token>@in.agent-harbor.<domain>`)
-and its mailserver, AH can fully automate the setup that normally needs a human
-verification click:
+**API restriction (verified 2026-10-15 against the Gmail API reference).**
+`users.settings.forwardingAddresses.create` and `users.settings.updateAutoForwarding`
+are documented as "only available to service account clients that have been
+delegated domain-wide authority" — i.e. a Google Workspace domain admin's
+service account. An ordinary OAuth app on a **personal (consumer) Gmail
+account cannot add a forwarding address**. `users.settings.filters.create`
+(scope `gmail.settings.basic`) has no such restriction, and a filter's
+`forward` action targets an address that must already be a verified forwarding
+address of the account. Two paths follow from this.
 
-1. User OAuth-grants the scoped **settings** permission (Gmail:
-   `gmail.settings.sharing` + `gmail.settings.basic`; other providers: their
-   equivalent, or a manual rule).
-2. AH mints the inbound address and calls
-   `users.settings.forwardingAddresses.create(<inbound>)`. Gmail sends a
-   verification mail **to that inbound address**.
-3. **AH receives the verification mail on its own Email-Channel inbound and
+**Primary for personal accounts: one manual step, then automated.**
+Because **AH owns the inbound address** (`login+<token>@in.agent-harbor.<domain>`)
+and its mailserver, everything except adding the address is automatable:
+
+1. AH mints the inbound address and shows it; the **user adds it once** in Gmail
+   (Settings → Forwarding and POP/IMAP → "Add a forwarding address"). Gmail
+   sends a verification mail **to that inbound address**.
+2. **AH receives the verification mail on its own Email-Channel inbound and
    auto-confirms** it (follows the confirmation link / submits the code) — no
-   human step, because AH controls the target.
-4. AH calls `users.settings.filters.create` with criteria `from:mail.anthropic.com`
+   further human step, because AH controls the target. The confirmation-mail
+   handler only accepts Google's verification sender and only while a setup for
+   that address is pending.
+3. User OAuth-grants `gmail.settings.basic` only; AH calls
+   `users.settings.filters.create` with criteria `from:mail.anthropic.com`
    (login/verify shape) and action _forward to `<inbound>`_ — so **only** Claude
    login mail is ever forwarded. Revocable (delete the filter/forwarding address)
-   and rotatable (rotate the inbound token).
+   and rotatable (rotate the inbound token; the user re-adds the new address).
 
-Net result: a genuinely one-click, least-privilege channel — AH reads exactly the
+**Fully automated for Google Workspace domains the user administers.** With a
+service account granted domain-wide delegation for `gmail.settings.sharing` +
+`gmail.settings.basic`, AH calls `forwardingAddresses.create(<inbound>)`
+itself, auto-confirms as in step 2, then creates the filter as in step 3 — no
+manual step.
+
+Net result in both cases: a least-privilege channel — AH reads exactly the
 Claude magic-links and nothing else.
 
 **Fallbacks:**
@@ -196,9 +211,11 @@ Claude magic-links and nothing else.
 
 ### Gmail — what's net-new
 
-No Gmail/Google OAuth exists in the repo. The automated forwarding rule needs a
-Google OAuth app with `gmail.settings.sharing` (a sensitive scope → Google app
-verification) + `gmail.settings.basic`. The auto-confirm step depends on AH
+No Gmail/Google OAuth exists in the repo. Personal accounts need a Google OAuth
+app with `gmail.settings.basic` only (filter creation; publishing the app for
+other users needs Google app verification, a test-mode app works for its test
+users); Workspace domains additionally need a domain-wide-delegated service
+account with `gmail.settings.sharing` for `forwardingAddresses.create`. The auto-confirm step depends on AH
 owning the inbound domain + mailserver (the Email-Channel inbound bridge, which is
 itself net-new — see `Email-Login-Link-Forwarding.md`). The confirmation-mail
 handler reuses the `email_link` correlation engine (nonce/allowlist/single-use).
@@ -222,8 +239,10 @@ resume-on-refresh ignore stale/expired requests.
 - **CM4** — Email-Channel inbound bridge: AH-owned inbound domain/mailserver that
   receives forwarded mail + the verification mail, feeding the `email_link`
   correlation engine (replaces the test-double `InboundEmailSource`).
-- **CM5** — automated least-privilege forwarding rule (Gmail first): Google OAuth
-  app (`gmail.settings.sharing` + `.basic`) → `forwardingAddresses.create` →
-  AH auto-confirms via the CM4 inbound → `filters.create (from:mail.anthropic.com
-→ <inbound>)`. Manual-rule and (opt-in) IMAP-read as fallbacks.
+- **CM5** — least-privilege forwarding rule (Gmail first). Personal accounts:
+  user adds the inbound as a forwarding address once → AH auto-confirms via the
+  CM4 inbound → OAuth `gmail.settings.basic` → `filters.create
+(from:mail.anthropic.com → <inbound>)`. Workspace domains: a domain-wide
+  delegated service account also calls `forwardingAddresses.create` (the only
+  way that API may be called). Manual-rule and (opt-in) IMAP-read as fallbacks.
 - **CM6** — `LoginRequest` expiry sweeper + resume guard (stale-pending fix).
