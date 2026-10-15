@@ -5,7 +5,7 @@
   :next_steps: M1 address model; M4 SES bounce-domain move can start in parallel in the infra repository
   :last_updated: 2026-10-15
   :current_milestone: M1
-  :executive_summary: Give agents mailboxes Agent Harbor owns — {user-slug}.{purpose}@{mail-domain}, mail.agent-harbor.com on the hosted platform — received through Cloudflare Email Routing (catch-all to an Email Worker that posts the raw message and envelope recipient to Agent Harbor), with relay-webhook and IMAP backends for self-hosted deployments. Delivers the CM4 inbound bridge that login-link forwarding and credential setup depend on.
+  :executive_summary: Give agents mailboxes Agent Harbor owns — {user-slug}.{purpose}@{mail-domain}, mail.agent-harbor.com on the hosted platform — received through a provider-neutral inbound message API, fed on the hosted platform by a Cloudflare Email Routing catch-all and an adapter Email Worker, with relay-webhook and IMAP backends for self-hosted deployments. Delivers the CM4 inbound bridge that login-link forwarding and credential setup depend on.
   :END:
 
 * Introduction
@@ -60,7 +60,7 @@
       description: The configured template variants (with slug, slug-less, plus-addressing) produce and parse addresses consistently
       status: pending
 
-** M2: Cloudflare inbound webhook endpoint
+** M2: Provider-neutral inbound message API
    :PROPERTIES:
    :status: planned
    :depends_on: M1
@@ -69,15 +69,15 @@
    :END:
 
 *** Deliverables
-    - [ ] POST /api/v1/inbound-email/cloudflare accepting the raw message plus the envelope recipient, as a fourth relay provider next to Mailgun, SendGrid and Postmark.
-    - [ ] Authentication: HMAC-SHA256 over timestamp, nonce and body hash with a shared secret from the server's runtime secrets; stale timestamps and replayed nonces rejected.
+    - [ ] POST /api/v1/inbound-email/messages as specified in Communication-Channels.md ("The inbound message API"): raw RFC 5322 body (message/rfc822), envelope recipients and sender and receipt time in headers, 202/400/401/413/5xx semantics. No provider-specific types in the product core.
+    - [ ] Authentication: per-adapter keys (keyid) from the server's runtime secrets; HMAC-SHA256 over method, path, timestamp, nonce, envelope headers and body hash; unknown/revoked keys, stale timestamps and replayed nonces rejected; retries deduplicated by nonce.
     - [ ] Downstream processing shared with the other relays: Agent Harbor verifies DKIM itself and checks DMARC alignment before dispatch.
 
 *** Verification
-    - test_name: test_cloudflare_inbound_webhook_authentication
-      description: Correctly signed requests are accepted; bad signature, stale timestamp and replayed nonce are rejected without processing the body
+    - test_name: test_inbound_message_api_authentication
+      description: Correctly signed requests are accepted; bad signature, unknown or revoked key, stale timestamp and replayed nonce are rejected without processing the body
       status: pending
-    - test_name: test_cloudflare_inbound_webhook_dkim
+    - test_name: test_inbound_message_api_dkim
       description: A fixture message with a valid DKIM signature passes; a tampered body or unsigned message is rejected or marked unauthenticated per policy
       status: pending
 
@@ -147,7 +147,7 @@
    :END:
 
 *** Deliverables
-    - [ ] services/cloudflare/inbound-email-worker/: an Email Worker whose email() handler signs (HMAC over timestamp, nonce, body hash) and POSTs the raw message plus message.to to the M2 endpoint on the access point's origin hostname; unit tests in the repository's Worker test setup; runbook in docs/runbooks/.
+    - [ ] services/cloudflare/inbound-email-worker/: an adapter Email Worker whose email() handler translates the Cloudflare message (message.raw, message.to, message.from) into the M2 inbound message API on the access point's origin hostname, signing with its own adapter key and retrying 5xx with backoff; unit tests in the repository's Worker test setup; runbook in docs/runbooks/.
     - [ ] terraform/cloudflare/agent-harbor-prod: Email Routing for the subdomain mail.agent-harbor.com (MX and SPF records for Cloudflare Email Routing), a catch-all rule whose action is the Worker, the Worker script resource; census tests updated. The webhook secret is not written to Terraform state (wrangler secret put, matching the existing pattern) and reaches the access point through its runtime-secrets manifest.
     - [ ] Verified against current Cloudflare docs before merge: enabling routing for the subdomain does not change the apex MX that points to Google; the v5 resource names; the API token permissions needed.
     - [ ] Operator steps announced, not attempted: widening the Cloudflare plan/apply API tokens with Email Routing permissions and re-encrypting them; any dashboard-only enablement; setting the webhook secret.
@@ -169,7 +169,7 @@
 
 *** Deliverables
     - [ ] The deployed access point runs a build containing M1-M3 with the webhook secret configured.
-    - [ ] A DKIM-signed test mail to a pending <slug>.login-<token>@mail.agent-harbor.com is consumed once; a message forwarded by a Gmail filter is routed by its envelope recipient; mail to agent-harbor.com mailboxes still reaches Google Workspace; platform outbound mail still authenticates.
+    - [ ] A DKIM-signed test mail to a pending <slug>.login-<token>@mail.agent-harbor.com is consumed once through the Cloudflare adapter and the inbound message API; a message forwarded by a Gmail filter is routed by its envelope recipient; mail to agent-harbor.com mailboxes still reaches Google Workspace; platform outbound mail still authenticates.
     - [ ] The runbook and Communication-Channels.md record the validated setup.
 
 *** Verification

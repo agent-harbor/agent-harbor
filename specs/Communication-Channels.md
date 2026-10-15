@@ -278,20 +278,43 @@ handled by the single-use correlation engine (`email_link`).
 user forwards with a mail-provider filter keeps the user's own address in
 `To:`. Every inbound backend must deliver the envelope recipient.
 
-**Backends** (all behind the `InboundEmailSource` seam; downstream processing
-— DKIM verification by Agent Harbor itself, DMARC alignment, parsing, purpose
-dispatch — is shared):
+**The inbound message API (provider-neutral).** Every external mail provider
+reaches Agent Harbor through one endpoint; provider specifics live in small
+adapters outside the product core.
 
-| Backend                                      | How mail reaches Agent Harbor                                                                                                               | Fit                                                                         |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| Cloudflare Email Routing                     | catch-all on the mail domain → an Email Worker POSTs the raw message plus the envelope recipient to `POST /api/v1/inbound-email/cloudflare` | hosted platform (first backend); OSS users with a Cloudflare-managed domain |
-| Relay webhooks (Mailgun, SendGrid, Postmark) | provider inbound webhook with the provider's signature scheme                                                                               | OSS users already on those providers                                        |
-| IMAP                                         | a dedicated mailbox (or catch-all mailbox) polled over IMAP (`email_imap_source`)                                                           | simplest OSS setup; Google Workspace / Gmail catch-all mailboxes            |
+```
+POST /api/v1/inbound-email/messages
+Content-Type: message/rfc822            # the raw message, byte-for-byte
+X-AH-Envelope-To: alice.login-<token>@mail.agent-harbor.com   # repeatable
+X-AH-Envelope-From: forwarder@example.com                     # MAIL FROM, may be empty
+X-AH-Received-At: 2026-10-15T12:00:00Z
+X-AH-Signature: keyid=<id>, ts=<unix>, nonce=<random>, sig=<hex>
+```
 
-**Webhook authentication.** The Cloudflare Worker signs each POST with
-HMAC-SHA256 over timestamp, nonce and body hash; the server rejects stale
-timestamps and replayed nonces. The shared secret lives only in the Worker's
-secret store and the server's runtime secrets, never in infrastructure state.
+- The body is the unmodified RFC 5322 message, so Agent Harbor verifies DKIM
+  itself and no provider parsing leaks into the core.
+- The envelope recipients are the routing key; the envelope sender is
+  informational (forwarders rewrite it).
+- **Signature:** HMAC-SHA256 under the adapter's key (`keyid`) over the
+  method, path, timestamp, nonce, the envelope headers and the SHA-256 of the
+  body. The server rejects unknown or revoked keys, timestamps outside a short
+  window and replayed nonces. Each adapter has its own key, stored only in that
+  adapter's secret store and the server's runtime secrets, never in
+  infrastructure state.
+- Responses: `202` accepted for processing; `400` malformed; `401` signature
+  failure; `413` over the size limit; `5xx` retryable (adapters retry with
+  backoff; the nonce makes retries safe to deduplicate).
+
+**Adapters and sources** (downstream processing — DKIM verification by Agent
+Harbor itself, DMARC alignment, parsing, purpose dispatch — is shared, behind
+the `InboundEmailSource` seam):
+
+| Adapter / source                             | How mail reaches Agent Harbor                                                                                                                                      | Fit                                                                                     |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------- |
+| Cloudflare Email Worker                      | Email Routing catch-all on the mail domain → a Worker translates the Cloudflare message (`message.raw`, `message.to`, `message.from`) into the inbound message API | hosted platform (first adapter); self-hosted deployments on a Cloudflare-managed domain |
+| Other thin adapters                          | e.g. an SES receipt-rule Lambda or an MTA delivery hook calling the same API                                                                                       | added when a deployment needs them                                                      |
+| Relay webhooks (Mailgun, SendGrid, Postmark) | existing provider-specific endpoints with the providers' signature schemes; may later move to adapters of the inbound message API                                  | self-hosted deployments already on those providers                                      |
+| IMAP                                         | a dedicated or catch-all mailbox polled over IMAP (`email_imap_source`), inside Agent Harbor                                                                       | simplest self-hosted setup; Google Workspace / Gmail catch-all mailboxes                |
 
 **Retention.** Credential-bearing messages are processed and discarded;
 everything else follows the channel's normal retention.
