@@ -3453,6 +3453,9 @@ fn service_entry_url(service: &str) -> Result<String> {
         "claude" => "https://claude.ai".to_string(),
         "gemini" => "https://gemini.google.com".to_string(),
         "grok" => "https://grok.com".to_string(),
+        "gmail" => "https://mail.google.com".to_string(),
+        "yahoo" => "https://mail.yahoo.com".to_string(),
+        "outlook" => "https://outlook.live.com".to_string(),
         raw if raw.starts_with("http://") || raw.starts_with("https://") => raw.to_string(),
         _ => bail!("unknown browser service: {service}"),
     };

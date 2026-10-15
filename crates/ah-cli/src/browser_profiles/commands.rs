@@ -20,16 +20,44 @@ use crossterm::style::Stylize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
-/// AI service domains used for cookie discovery and migration.
+/// AI and webmail service domains used for cookie discovery and migration.
 const AI_SERVICE_DOMAINS: &[(&str, &[&str])] = &[
     ("ChatGPT", &[".chatgpt.com", ".openai.com"]),
     ("Claude", &[".claude.ai"]),
     ("Gemini", &[".google.com"]),
     ("Grok", &[".x.com", ".twitter.com", ".grok.com"]),
+    ("Gmail", &[".google.com", "mail.google.com"]),
+    (
+        "Yahoo",
+        &[
+            ".yahoo.com",
+            "mail.yahoo.com",
+            "login.yahoo.com",
+            ".yahoo.net",
+        ],
+    ),
+    (
+        "Outlook",
+        &[
+            ".live.com",
+            "outlook.live.com",
+            "login.live.com",
+            ".account.live.com",
+            "account.live.com",
+            ".microsoft.com",
+            "account.microsoft.com",
+            ".microsoftonline.com",
+            "login.microsoftonline.com",
+            ".office.com",
+            "outlook.office.com",
+        ],
+    ),
 ];
 
 /// Known services for cookie verification (display name to verification key).
-const KNOWN_SERVICES: &[&str] = &["ChatGPT", "Claude", "Gemini", "Grok"];
+const KNOWN_SERVICES: &[&str] = &[
+    "ChatGPT", "Claude", "Gemini", "Grok", "Gmail", "Yahoo", "Outlook",
+];
 
 #[derive(Debug, Clone, Args)]
 #[command(name = "browser-profiles")]
@@ -653,6 +681,9 @@ fn service_login_url(service: &str) -> Option<String> {
         "claude" => Some("https://claude.ai".to_string()),
         "gemini" => Some("https://gemini.google.com".to_string()),
         "grok" => Some("https://grok.com".to_string()),
+        "gmail" => Some("https://mail.google.com".to_string()),
+        "yahoo" => Some("https://mail.yahoo.com".to_string()),
+        "outlook" => Some("https://outlook.live.com".to_string()),
         _ => {
             eprintln!("Unknown service: {}", service);
             None
