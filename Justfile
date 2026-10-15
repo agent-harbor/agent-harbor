@@ -4098,6 +4098,10 @@ test-assert-webui-ps1:
 test-release-shell-tools:
     @"{{root-dir}}/tests/release-shell-tools-test"
 
+# Validate that collecting the Windows installers needs nothing beyond pwsh.
+test-collect-windows-artifacts:
+    @"{{root-dir}}/tests/collect-windows-artifacts-test"
+
 # Validate that every Windows ah.exe build compiles whisper.cpp's ggml portably.
 test-windows-ggml-portable:
     @python3 "{{root-dir}}/tests/windows_ggml_portable_contract.py"

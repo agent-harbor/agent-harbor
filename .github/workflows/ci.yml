@@ -113,6 +113,9 @@ jobs:
       - name: Verify the release shell carries the package extractors
         run: just test-release-shell-tools
 
+      - name: Verify Windows installer collection needs only pwsh
+        run: just test-collect-windows-artifacts
+
       - name: Verify Windows builds compile ggml for a portable CPU
         run: just test-windows-ggml-portable
 
