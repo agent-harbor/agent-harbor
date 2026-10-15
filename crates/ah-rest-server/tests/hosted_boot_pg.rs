@@ -11259,6 +11259,327 @@ async fn hosted_byo_acp_session_new_binds_the_callers_org_and_is_placed() {
     cell.finish().await;
 }
 
+/// An ACP WebSocket connection to a [`ByoCell`]'s gateway, authenticated with
+/// `bearer` and initialized.
+async fn acp_connect(
+    cell: &ByoCell,
+    bearer: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
+
+    let acp_url = cell.server().acp_url.clone().expect("the ACP gateway is bound");
+    let mut request = acp_url.into_client_request().expect("ACP URL");
+    request
+        .headers_mut()
+        .insert("Authorization", bearer.parse().expect("bearer header"));
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.expect("connect ACP");
+    socket
+        .send(WsMessage::Text(
+            serde_json::json!({"id": 1, "method": "initialize", "params": {"protocolVersion": "1.0"}})
+                .to_string(),
+        ))
+        .await
+        .expect("initialize");
+    acp_response(&mut socket, 1).await;
+    socket
+}
+
+/// Send ACP request `id` and return its response together with every
+/// notification the connection received before it.
+async fn acp_exchange(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    id: i64,
+    method: &str,
+    params: serde_json::Value,
+) -> (serde_json::Value, Vec<String>) {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    socket
+        .send(WsMessage::Text(
+            serde_json::json!({"id": id, "method": method, "params": params}).to_string(),
+        ))
+        .await
+        .expect("send an ACP request");
+    let mut notifications = Vec::new();
+    while let Some(frame) = socket.next().await {
+        if let WsMessage::Text(text) = frame.expect("ACP frame") {
+            let value: serde_json::Value = serde_json::from_str(&text).expect("ACP JSON");
+            if value["id"].as_i64() == Some(id) {
+                return (value, notifications);
+            }
+            notifications.push(text.to_string());
+        }
+    }
+    panic!("no ACP response to {method} ({id})");
+}
+
+/// What an ACP response says, with the request id dropped and `session_id`
+/// replaced by a placeholder, so the answers for two different session ids can
+/// be compared.
+fn acp_answer(response: &serde_json::Value, session_id: &str) -> String {
+    serde_json::json!({"result": response.get("result"), "error": response.get("error")})
+        .to_string()
+        .replace(session_id, "<session>")
+}
+
+/// ACP session methods are bound to the caller's organization and principal
+/// (Batch S1, item 1;
+/// `specs/Hosted-Tenant-Isolation.md` §ACP tenant binding).
+///
+/// Org B names org A's sessions in every ACP method that takes a session id:
+/// each answer must be exactly the answer a session that does not exist gets,
+/// and nothing about org A's sessions may change or reach org B's connection.
+/// Inside org A, a member who has not selected the owning team gets the same
+/// answer for a team's session that the REST session routes give it. A member
+/// removed from the organization no longer addresses even its own session.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_acp_session_methods_answer_another_orgs_session_as_not_found() {
+    use base64::Engine as _;
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let cell = ByoCell::new("s1-acp-cross-org", true).await;
+
+    // Org A's two kinds of session: one created over ACP (organization-level,
+    // held in this replica's session cache) and its task's session (owned by
+    // the team the task was created in).
+    let mut a_socket = acp_connect(&cell, &cell.a.bearer).await;
+    let (created, _) = acp_exchange(
+        &mut a_socket,
+        2,
+        "session/new",
+        serde_json::json!({"prompt": "S1: org A's ACP session", "agent": "sonnet"}),
+    )
+    .await;
+    cell.record(format!("org A session/new -> {created}"));
+    let a_acp_session = created
+        .pointer("/result/sessionId")
+        .and_then(|value| value.as_str())
+        .unwrap_or_else(|| panic!("org A's ACP session/new failed: {created}"))
+        .to_string();
+    let (_task_id, a_task_session) = cell.create_task(&cell.a, "S1: org A's task").await;
+
+    // The owner addresses its own session: the binding admits the caller's
+    // own organization.
+    let (own, _) = acp_exchange(
+        &mut a_socket,
+        3,
+        "session/load",
+        serde_json::json!({"sessionId": a_acp_session}),
+    )
+    .await;
+    cell.record(format!("org A session/load own -> {own}"));
+    assert_eq!(
+        own.pointer("/result/session/id").and_then(|value| value.as_str()),
+        Some(a_acp_session.as_str()),
+        "the organization's owner must load its own ACP session: {own}"
+    );
+
+    let event_count = |session_id: String| {
+        let admin = cell.admin.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM public.session_events WHERE session_id = $1",
+            )
+            .bind(session_id)
+            .fetch_one(&admin)
+            .await
+            .expect("count the session's events")
+        }
+    };
+    let mut before = Vec::new();
+    for session_id in [&a_acp_session, &a_task_session] {
+        before.push((
+            cell.session_status(session_id).await,
+            event_count(session_id.clone()).await,
+        ));
+    }
+
+    // Org B names org A's sessions in every method that takes a session id,
+    // and an id no session has, and compares the answers.
+    let mut b_socket = acp_connect(&cell, &cell.b.bearer).await;
+    let missing = uuid::Uuid::new_v4().to_string();
+    let terminal_bytes = base64::engine::general_purpose::STANDARD.encode(b"S1: org B types\n");
+    let methods = [
+        ("session/load", serde_json::json!({})),
+        (
+            "session/prompt",
+            serde_json::json!({"message": "S1: org B prompts org A's session"}),
+        ),
+        (
+            "_ah/terminal/write",
+            serde_json::json!({"data": terminal_bytes}),
+        ),
+        (
+            "_ah/terminal/follow",
+            serde_json::json!({"executionId": "s1-exec", "command": "echo s1"}),
+        ),
+        (
+            "_ah/terminal/detach",
+            serde_json::json!({"executionId": "s1-exec"}),
+        ),
+        ("session/pause", serde_json::json!({})),
+        ("session/resume", serde_json::json!({})),
+        ("session/cancel", serde_json::json!({})),
+    ];
+    let mut differences = Vec::new();
+    let mut leaked = Vec::new();
+    let mut id = 10;
+    for target in [&a_acp_session, &a_task_session] {
+        for (method, extra) in &methods {
+            let with = |session_id: &str| {
+                let mut params = extra.clone();
+                params["sessionId"] = serde_json::Value::String(session_id.to_string());
+                params
+            };
+            let (foreign, foreign_notes) =
+                acp_exchange(&mut b_socket, id, method, with(target.as_str())).await;
+            let (absent, absent_notes) =
+                acp_exchange(&mut b_socket, id + 1, method, with(missing.as_str())).await;
+            id += 2;
+            cell.record(format!(
+                "org B {method} org A's {target} -> {foreign} | missing -> {absent}"
+            ));
+            if acp_answer(&foreign, target) != acp_answer(&absent, &missing) {
+                differences.push(format!(
+                    "{method}: org A's session answered {foreign}, a missing one {absent}"
+                ));
+            }
+            for note in foreign_notes.iter().chain(&absent_notes) {
+                if note.contains(target.as_str()) {
+                    leaked.push(format!("{method}: {note}"));
+                }
+            }
+        }
+        // `session/cancel` as a notification has no answer; it must not act.
+        b_socket
+            .send(WsMessage::Text(
+                serde_json::json!({"method": "session/cancel", "params": {"sessionId": target}})
+                    .to_string(),
+            ))
+            .await
+            .expect("send the cancel notification");
+    }
+    // Every notification the cancels could have produced arrives before this.
+    let (_, trailing) =
+        acp_exchange(&mut b_socket, id, "session/list", serde_json::json!({})).await;
+    for note in &trailing {
+        if note.contains(a_acp_session.as_str()) || note.contains(a_task_session.as_str()) {
+            leaked.push(format!("after the cancel notifications: {note}"));
+        }
+    }
+
+    let mut after = Vec::new();
+    for session_id in [&a_acp_session, &a_task_session] {
+        after.push((
+            cell.session_status(session_id).await,
+            event_count(session_id.clone()).await,
+        ));
+    }
+    cell.record(format!("org A sessions before={before:?} after={after:?}"));
+
+    // Inside org A: a member who selected no team is answered for the team's
+    // session exactly as the REST session routes answer it, and that answer is
+    // "not found".
+    let member_email = format!("s1-member-{}@example.test", uniq());
+    let member = create_user(&cell.admin, &member_email).await;
+    add_org_member(&cell.admin, &cell.a.org_id, &member, "member").await;
+    let member_bearer = bearer_for_org(&member, &member_email, &cell.a.org_id);
+    let rest = cell
+        .client
+        .get(format!(
+            "{}/api/v1/sessions/{a_task_session}",
+            cell.server().base
+        ))
+        .header("host", "agent-harbor.com")
+        .header(reqwest::header::AUTHORIZATION, &member_bearer)
+        .header("X-AH-Tenant", &cell.a.org_id)
+        .send()
+        .await
+        .expect("REST reference request");
+    let rest_status = rest.status().as_u16();
+    cell.record(format!(
+        "org A member REST GET team session -> {rest_status} {}",
+        rest.text().await.unwrap_or_default()
+    ));
+    let mut m_socket = acp_connect(&cell, &member_bearer).await;
+    let (member_team, _) = acp_exchange(
+        &mut m_socket,
+        2,
+        "session/load",
+        serde_json::json!({"sessionId": a_task_session}),
+    )
+    .await;
+    let (member_missing, _) = acp_exchange(
+        &mut m_socket,
+        3,
+        "session/load",
+        serde_json::json!({"sessionId": missing}),
+    )
+    .await;
+    cell.record(format!(
+        "org A member session/load team session -> {member_team} | missing -> {member_missing}"
+    ));
+    drop(m_socket);
+
+    // A member removed from the organization still holds an unexpired token,
+    // and no longer addresses even its own session over ACP.
+    sqlx::query(
+        "UPDATE public.org_members SET status = 'removed' WHERE org_id = $1::uuid AND user_id = $2",
+    )
+    .bind(&cell.a.org_id)
+    .bind(&cell.a.user_id)
+    .execute(&cell.admin)
+    .await
+    .expect("remove org A's owner from its organization");
+    let (removed, _) = acp_exchange(
+        &mut a_socket,
+        4,
+        "session/load",
+        serde_json::json!({"sessionId": a_acp_session}),
+    )
+    .await;
+    cell.record(format!("removed owner session/load own -> {removed}"));
+    drop(a_socket);
+    drop(b_socket);
+    cell.finish().await;
+
+    assert!(
+        differences.is_empty(),
+        "org B told org A's sessions apart from missing ones:\n{}",
+        differences.join("\n")
+    );
+    assert!(
+        leaked.is_empty(),
+        "org B's connection received org A's session updates:\n{}",
+        leaked.join("\n")
+    );
+    assert_eq!(
+        after, before,
+        "org B changed org A's sessions (status, event count)"
+    );
+    assert_eq!(
+        rest_status, 404,
+        "the REST reference: a member who selected no team does not address the team's session"
+    );
+    assert_eq!(
+        acp_answer(&member_team, &a_task_session),
+        acp_answer(&member_missing, &missing),
+        "over ACP the member must get what REST gives it for the team's session: not found"
+    );
+    assert!(
+        removed
+            .pointer("/error/data")
+            .and_then(|data| data.as_str())
+            .is_some_and(|data| data.contains("not an active member")),
+        "a removed member loaded its session over ACP: {removed}"
+    );
+}
+
 /// Restart recovery for a task-less session (P1): a `POST /api/v1/sessions`
 /// session whose server stops while its executor still runs it is finished by
 /// the next server from the executor's result.

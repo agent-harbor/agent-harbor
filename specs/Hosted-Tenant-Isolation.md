@@ -462,12 +462,6 @@ These are known and scheduled
   ([The server's own filesystem](#the-servers-own-filesystem)). Serving them
   from the session's workspace on its executor is the next batch. Filed as
   `issues/2026-10-12-hosted-task-state-is-not-served-from-the-sessions-executor.org`.
-- **ACP session methods other than `session/new` and `session/list` are not
-  bound to the caller's organization.** `session/load`, `prompt`, `cancel`,
-  `pause`, `resume` and the terminal methods look a session up by id alone.
-  Critical wherever the ACP gateway is enabled in a multi-tenant deployment.
-  Filed as
-  `issues/2026-10-12-acp-session-methods-are-not-bound-to-the-callers-organization.org`.
 - **An AHR import manifest makes any stored blob readable by its hash.** The
   blob store is shared, and an uploaded manifest's hashes count as the
   tenant's. Filed as
@@ -591,6 +585,13 @@ accessor can find them.
     executors, and the server's own executor claims nothing. See
     [Hosted session placement](#hosted-session-placement).
 
+12. **Every surface that names a hosted resource by id binds it the way the
+    REST routes do.** The ACP gateway resolves its caller exactly as the REST
+    tenant middleware does, membership re-verified on every method, and
+    applies the REST session routes' ownership rule to every method that
+    names a session. Another organization's resource answers exactly as a
+    missing one ([ACP tenant binding](#acp-tenant-binding)).
+
 ## Hosted session placement
 
 A hosted deployment runs every tenant session on one of the organization's
@@ -635,7 +636,7 @@ the R1 fix for O18 skipped only sessions with a placement mark or a
 | `POST /api/v1/tasks/{id}/sub-sessions`                 | The task team's executors, matching `requires` of the task AND the work          | The executor the task already runs on              | `409 no_matching_executor`                   |
 | Task-graph nodes (`GET`/`PUT .../graph`)               | Refused with the hosted task graph (`501`)                                       | —                                                  | —                                            |
 | `POST /api/v1/sessions/{id}/branch`, `/session-branch` | The parent's executor only (decided; not yet implemented)                        | —                                                  | `501` until the executor can fork; see below |
-| ACP `session/new`                                      | The org's live executors (org-level: ACP selects no team)                        | —                                                  | `503`                                        |
+| ACP `session/new`                                      | The org's live executors serving the caller's active team                        | —                                                  | `503`                                        |
 
 The candidate set is read in the organization's signed transaction: the
 gateway presence resolver returns only the organization's own leases bound to
@@ -788,8 +789,33 @@ organization in a multi-tenant deployment. In a real-hosted deployment both
 re-verify the caller's live organization membership on the hosted request
 pool, as the REST tenant middleware does
 (`ah_platform_api::middleware::get_member_role`): a token whose user has left
-the organization is refused. The other ACP session methods are not yet bound
-to the caller's organization (see [Enforcement gaps](#enforcement-gaps)).
+the organization is refused. The session belongs to the caller's active team,
+resolved as below, exactly as a `POST /api/v1/sessions` session does (before
+Batch S1 every ACP session was organization-level, which a plain member could
+then not address).
+
+Every other ACP method that names a session is bound the same way:
+`session/load`, `session/prompt`, `session/cancel` (as a request and as a
+notification), `session/pause`, `session/resume`, and the extensions
+`_ah/terminal/write`, `_ah/terminal/follow` and `_ah/terminal/detach`
+([ACP.extensions.md](ACP.extensions.md#policy--security-hooks)). In a
+multi-tenant deployment the method resolves its caller from the authenticated
+JWT exactly as the REST tenant middleware resolves a Bearer request
+(`middleware::tenant::resolve_jwt_caller`: the organization from the signed
+claim, the role and live membership from the hosted request pool, the active
+team re-verified). The session must then pass the ownership rule of the REST
+session routes (`handlers::sessions::caller_may_address_session`): it belongs
+to that organization; a team-owned session needs the caller's selected team,
+an organization-level one organization authority. It is read through the
+organization-scoped lookup the REST routes use (`require_tenant_session`).
+All of this happens before the method reads, subscribes to, writes or
+controls anything. Another organization's session, or a team's session the
+caller has not selected, answers exactly as a session that does not exist.
+Before Batch S1 these methods looked the session up by id alone, and the
+session cache returned any organization's session
+(`issues/2026-10-12-acp-session-methods-are-not-bound-to-the-callers-organization.org`,
+closed by S1). The regression is
+`hosted_byo_acp_session_methods_answer_another_orgs_session_as_not_found`.
 
 ### Branches: decided placement, not yet implemented
 

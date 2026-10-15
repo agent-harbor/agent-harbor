@@ -246,6 +246,71 @@ fn session_share_capability_token(
     Some(token)
 }
 
+/// Whether the authenticated caller may address `session_id`: the ownership
+/// rule of every ordinary `/api/v1/sessions/{id}/...` route.
+///
+/// The session must belong to the caller's organization (`team_ctx`'s
+/// tenant). A team-owned session additionally requires that team to be the
+/// caller's selected team; an organization-level one requires organization
+/// authority (`org_level_session_authorized`). `false` is the answer for a
+/// session that does not exist, belongs to another organization or to a team
+/// the caller has not selected; callers answer all three as "not found" so a
+/// caller cannot tell them apart.
+///
+/// [`session_team_scope_middleware`] applies it at the HTTP boundary. The ACP
+/// gateway applies the same rule to every method that names a session
+/// (`acp::transport`), so the two surfaces cannot drift apart.
+pub(crate) async fn caller_may_address_session(
+    state: &AppState,
+    team_ctx: &ah_local_db::TeamContext,
+    principal: &AuthenticatedTenantPrincipal,
+    request_principal: &RequestPrincipal,
+    session_id: &str,
+) -> ServerResult<bool> {
+    let tenant_ctx = team_ctx.tenant();
+    let scope = state
+        .session_store
+        .session_team_scope_for_tenant(
+            session_id,
+            tenant_ctx.org_id().as_str(),
+            allow_unscoped_sessions(state),
+        )
+        .await
+        .map_err(|error| {
+            tracing::error!(
+                session_id,
+                error = %error,
+                "failed to resolve session team ownership"
+            );
+            ServerError::Internal("Session ownership authorization is unavailable".to_string())
+        })?;
+
+    match scope {
+        // A missing ordinary resource ends here. Allowing the handler to repeat
+        // the lookup would create a TOCTOU window: a differently-owned session
+        // could appear under the same id after this check and then be resolved by
+        // the org-only handler lookup. Single-user legacy recordings are the one
+        // explicit non-row representation and are verified before proceeding.
+        None if allow_unscoped_sessions(state) => {
+            legacy_session_material_exists(state, tenant_ctx, session_id).await
+        }
+        None => Ok(false),
+        Some(Some(owning_team)) => {
+            Ok(team_ctx.team().is_some_and(|selected| selected.as_str() == owning_team))
+        }
+        Some(None) => {
+            org_level_session_authorized(
+                state,
+                principal,
+                request_principal,
+                tenant_ctx,
+                session_id,
+            )
+            .await
+        }
+    }
+}
+
 /// Enforce the selected-team ownership contract before any session handler.
 ///
 /// This lives at the HTTP boundary rather than in selected handlers so native
@@ -337,57 +402,17 @@ pub(crate) async fn session_team_scope_middleware(
         .unwrap_or_default();
     let request_principal = req.extensions().get::<RequestPrincipal>().cloned().unwrap_or_default();
 
-    let scope = match state
-        .session_store
-        .session_team_scope_for_tenant(
-            &session_id,
-            tenant_ctx.org_id().as_str(),
-            allow_unscoped_sessions(&state),
-        )
-        .await
+    let authorized = match caller_may_address_session(
+        &state,
+        &team_ctx,
+        &principal,
+        &request_principal,
+        &session_id,
+    )
+    .await
     {
-        Ok(scope) => scope,
-        Err(error) => {
-            tracing::error!(
-                session_id,
-                error = %error,
-                "failed to resolve session team ownership"
-            );
-            return ServerError::Internal(
-                "Session ownership authorization is unavailable".to_string(),
-            )
-            .into_response();
-        }
-    };
-
-    let authorized = match scope {
-        // A missing ordinary resource ends here. Allowing the handler to repeat
-        // the lookup would create a TOCTOU window: a differently-owned session
-        // could appear under the same id after this check and then be resolved by
-        // the org-only handler lookup. Single-user legacy recordings are the one
-        // explicit non-row representation and are verified before proceeding.
-        None if allow_unscoped_sessions(&state) => {
-            match legacy_session_material_exists(&state, &tenant_ctx, &session_id).await {
-                Ok(exists) => exists,
-                Err(error) => return error.into_response(),
-            }
-        }
-        None => false,
-        Some(Some(owning_team)) => {
-            team_ctx.team().is_some_and(|selected| selected.as_str() == owning_team)
-        }
-        Some(None) => match org_level_session_authorized(
-            &state,
-            &principal,
-            &request_principal,
-            &tenant_ctx,
-            &session_id,
-        )
-        .await
-        {
-            Ok(authorized) => authorized,
-            Err(error) => return error.into_response(),
-        },
+        Ok(authorized) => authorized,
+        Err(error) => return error.into_response(),
     };
     if !authorized {
         tracing::warn!(

@@ -699,7 +699,25 @@ async fn resolve_tenant_from_request_credentials(
         .validate_jwt(token)
         .map_err(|e| TenantError::Unauthorized(format!("Invalid JWT token: {}", e)))?;
 
-    let tenant = extract_tenant_from_claims(&claims)?;
+    let (team, principal) = resolve_jwt_caller(&claims, hosted_request_pool).await?;
+    Ok((team, principal, Some(claims)))
+}
+
+/// Resolve the caller an already-validated JWT names, exactly as the
+/// multi-tenant REST tenant middleware does: the organization from the signed
+/// `org_id` claim; the role from live organization membership on the hosted
+/// request pool (refused when the user is no longer an active member) or, with
+/// no pool, from the token's roles; and the active team from the signed hint,
+/// re-verified against a live `team_members` row.
+///
+/// The REST middleware runs it on every Bearer request. The ACP gateway runs it
+/// on every method that names a session (`acp::transport`), so a token whose
+/// user left the organization stops acting in it on both surfaces at once.
+pub(crate) async fn resolve_jwt_caller(
+    claims: &Claims,
+    hosted_request_pool: Option<&sqlx::AnyPool>,
+) -> Result<(TeamContext, AuthenticatedTenantPrincipal), TenantError> {
+    let tenant = extract_tenant_from_claims(claims)?;
     let role = if let Some(pool) = hosted_request_pool {
         Some(
             ah_platform_api::middleware::get_member_role(
@@ -733,7 +751,6 @@ async fn resolve_tenant_from_request_credentials(
             user_id: Some(claims.sub.clone()),
             role,
         },
-        Some(claims),
     ))
 }
 
