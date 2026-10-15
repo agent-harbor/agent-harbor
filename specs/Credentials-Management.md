@@ -903,14 +903,16 @@ history).
     both API-key and subscription surfaces.
   - _Observation_: Verified by committed MITM probe measurements and hermetic two-account MITM
     tests (`RAR1`).
-- **`RAR-AREQ8` — Configurable 5-hour session limit wait-out before credential switching**:
+- **`RAR-AREQ8` — Configurable rate/usage-limit wait-out before credential switching**:
   - _Outcome_: The automated credential switcher can be configured (`wait-out-session-limit-up-to = N`
-    minutes) to wait out 5-hour rolling session limits when the limit reset is $\le N$ minutes away
-    (keeping the associated account), switch to a policy-permitted alternate account when the reset
-    is $> N$ minutes away, and wait out / park `Dormant` until reset when no alternate account is
-    permitted by repository policy.
+    minutes) to wait out rate/usage limits when the limit reset timestamp $t_{\text{reset}}$ is
+    $\le N$ minutes away — **regardless of whether the limit is a 5-hour session limit or a weekly
+    limit** (since both carry a specific reset time) — keeping the associated account, switch to a
+    policy-permitted alternate account when the reset is $> N$ minutes away, and wait out / park
+    `Dormant` until reset when no alternate account is permitted by repository policy.
   - _Rationale_: Avoids paying a cold prompt-cache write on a new account when the current account's
-    5-hour window resets shortly, and prevents unnecessary task failure when policy forbids switching.
+    limit (session or weekly) resets shortly, and prevents unnecessary task failure when policy
+    forbids switching.
   - _Observation_: Verified by rate-limit threshold unit tests and end-to-end proxy wait-out/switch
     tests (`RAR5`).
 
@@ -1220,60 +1222,72 @@ version-sensitive and must be updated whenever a supported third-party agent ver
 _Serves: `RAR-AREQ8`_
 
 Subscription plans (such as Claude Pro/Max and ChatGPT Plus/Pro) and tiered API accounts enforce
-rolling **5-hour session limits** (or similar short-horizon window caps) alongside longer 7-day
-weekly or monthly caps. When a session hits a 5-hour session limit mid-task, immediately switching
-to a second account has two costs:
+rolling **5-hour session limits** alongside **7-day weekly limits** (both of which report a specific
+reset timestamp $t_{\text{reset}}$). When a session hits a rate or usage limit mid-task, immediately
+switching to a second account has two costs:
 
 1. It breaks prompt-cache affinity with the session's `associated_account`, forcing the alternate
    account to pay a full cold-cache write on the entire conversation prefix; and
-2. It fragments concurrent load across accounts when the current account's 5-hour window was about
+2. It fragments concurrent load across accounts when the current account's limit window was about
    to reset in a few minutes anyway.
 
-Operators can configure the automated credential switcher to **wait out** 5-hour session limits up
-to $N$ minutes before switching the session's associated account:
+Operators can configure the automated credential switcher to **wait out** a limit up to $N$ minutes
+before switching the session's associated account. The wait-until-reset check evaluates the limit's
+reset timestamp ($\Delta t = t_{\text{reset}} - t_{\text{now}} \le N$) **regardless of whether the
+exhausted limit is a 5-hour session limit or a weekly limit**, because both come with a specific
+reset time:
 
 ```toml
 [credentials.switching]
-# Wait out a 5-hour session limit if its reset is at most N minutes away.
+# Wait out a session or weekly limit if its reset time is at most N minutes away.
 # If the reset is more than N minutes away, switch credentials immediately.
 # Accepts a duration string ("15m") or integer minutes (15).
 # Set to "0m" (or 0) to always switch immediately when an alternate is available.
 wait-out-session-limit-up-to = "15m"
 ```
 
-#### Distinguishing 5-Hour Session Limits from Weekly Caps and Auth Failures
+#### Extracting the Limit Reset Timestamp Across Session and Weekly Windows
 
-The wait-out threshold applies **only** to short-horizon rolling session limits (the 5-hour window
-or equivalent short rate-limit window) on pre-stream HTTP `429` responses — **never** to `401`/`403`
-authentication failures, mid-stream truncation errors after response headers have already been
-forwarded, or exhausted 7-day weekly / monthly spending caps:
+The wait-out threshold evaluates $\Delta t = t_{\text{reset}} - t_{\text{now}} \le N$ on pre-stream
+HTTP `429` rate/quota-limit responses that carry (or have cached in telemetry) a specific reset
+timestamp $t_{\text{reset}}$, **regardless of whether the limit is a 5-hour session limit or a
+7-day weekly limit** (if a weekly limit happens to reset within $N$ minutes, waiting it out
+preserves the account's warm prompt cache just like a short 5-hour reset; if a weekly limit resets
+hours or days later, $\Delta t > N$ naturally triggers an immediate switch). When multiple windows
+are exhausted simultaneously, $t_{\text{reset}}$ is the latest reset timestamp among the exhausted
+windows ($\max_{w \in \text{exhausted}} t_{\text{reset}}(w)$) so the account is usable when the
+wait completes. Only faults without a reset timestamp — `401`/`403` authentication failures,
+billing/credit deactivation with no reset time, or mid-stream truncation errors after response
+headers have already been forwarded — bypass the wait-out check:
 
 - **Anthropic (Claude OAuth & API)**: Inspect `anthropic-ratelimit-unified-representative-claim`
   and the window-specific headers `anthropic-ratelimit-unified-5h-status` /
-  `anthropic-ratelimit-unified-5h-reset` vs. `anthropic-ratelimit-unified-7d-status` /
+  `anthropic-ratelimit-unified-5h-reset` and `anthropic-ratelimit-unified-7d-status` /
   `anthropic-ratelimit-unified-7d-reset` (plus `anthropic-ratelimit-requests-reset` /
-  `anthropic-ratelimit-tokens-reset` and `Retry-After`). If `7d-status` is `rejected` (weekly cap
-  exhausted), the fault is a weekly limit and bypasses the 5-hour wait-out even if `5h-reset` is
-  $\le N$ minutes away. If only the 5-hour (or per-minute token/request) window is `rejected`,
-  $t_{\text{reset}}$ is taken from `anthropic-ratelimit-unified-5h-reset` (or `Retry-After`).
+  `anthropic-ratelimit-tokens-reset` and `Retry-After`). Take $t_{\text{reset}}$ from the reset
+  header of whichever window(s) are exhausted (`rejected`) — or $\max(t_{\text{5h}}, t_{\text{7d}})$
+  when both are `rejected` — and evaluate $\Delta t = t_{\text{reset}} - t_{\text{now}} \le N$
+  uniformly regardless of whether the rejected window is `5h` or `7d`.
 - **OpenAI / Codex (ChatGPT backend & Responses API)**: Inspect `x-codex-primary-used-percent` /
-  `x-codex-primary-reset-after-seconds` (5-hour primary window) vs. `x-codex-secondary-used-percent`
+  `x-codex-primary-reset-after-seconds` (5-hour primary window) and `x-codex-secondary-used-percent`
   / `x-codex-secondary-reset-after-seconds` (7-day secondary window), structured 429 body fields
-  (`resets_at`, `resets_in_seconds`, `retry_after`), and `x-ratelimit-reset-*`. If the secondary
-  (7-day) window is exhausted ($\ge 100\%$), bypass wait-out and switch immediately; if only the
-  primary (5-hour) window is exhausted, compute $\Delta t$ from the primary reset timestamp.
+  (`resets_at`, `resets_in_seconds`, `retry_after`), and `x-ratelimit-reset-*`. Take $t_{\text{reset}}$
+  from whichever window(s) are exhausted ($\ge 100\%$, taking the maximum if both are exhausted)
+  and evaluate $\Delta t = t_{\text{reset}} - t_{\text{now}} \le N$ uniformly regardless of whether
+  the primary (5-hour) or secondary (7-day) window triggered the `429`.
 - **Cached telemetry fallback**: When headers omit a timestamp, consult
-  `HealthTelemetry::rate_limits.reset_at` (`five_hour` window) in `accounts.toml`.
+  `HealthTelemetry::rate_limits.reset_at` in `accounts.toml`.
 
-#### Decision Rule on Session-Limit Faults
+#### Decision Rule on Rate/Usage-Limit Faults
 
-When the proxy (or session runner) receives a pre-stream 5-hour / short-window limit response:
+When the proxy (or session runner) receives a pre-stream rate/usage-limit response with a known
+reset timestamp $t_{\text{reset}}$ (whether a 5-hour session limit or a weekly limit):
 
 1. **Refresh primary home token first**: As documented above, check whether the agent refreshed its
    own primary token in the AH-managed home; if a fresher unread token exists for the current
    `associated_account`, retry with it first.
 2. **Determine time to limit reset ($\Delta t = t_{\text{reset}} - t_{\text{now}}$)** from the
-   5-hour window headers/body/telemetry above.
+   exhausted window's reset timestamp in the headers/body/telemetry above.
 3. **Evaluate $\Delta t$ against $N$ (`wait-out-session-limit-up-to`) and available policy-permitted alternates**:
    - **Case A — Wait out ($\Delta t \le N$ and $N > 0$)**:
      - Do **not** switch credentials. Keep the session's `associated_account` unchanged.
@@ -1296,13 +1310,13 @@ When the proxy (or session runner) receives a pre-stream 5-hour / short-window l
          arrives.
      - Upon completion of the wait (or cancellation), emit
        `SessionRateLimitWaitCompleted { session_id, account, outcome: Resumed | Cancelled }`.
-   - **Case B — Switch credentials ($\Delta t > N$, or $N = 0$, or the fault is a 7-day weekly cap /
-     `401`/`403` auth failure)**:
+   - **Case B — Switch credentials ($\Delta t > N$, or $N = 0$, or the fault has no reset timestamp /
+     is a `401`/`403` auth failure)**:
      - Reload dynamic alternates via `DynamicCredentialSource`, filter candidates by provider/auth
        compatibility **and** the session's effective repository policy
        ($\text{EffectiveProviders}(S) \cap \text{EffectiveAccounts}(S)$), and rank eligible
        alternates using `preferred-accounts` followed by `SelectionStrategy::Auto` (preferring
-       accounts with ample 5-hour headroom and low `concurrent_sessions`).
+       accounts with ample headroom and low `concurrent_sessions`).
      - **If an eligible alternate account $A_{\text{next}}$ is found**: switch the session's active
        credential to $A_{\text{next}}$, **atomically persist $A_{\text{next}}$ as the session's new
        `associated_account`** (updating `SessionRecord.associated_account` and emitting
@@ -1312,8 +1326,8 @@ When the proxy (or session runner) receives a pre-stream 5-hour / short-window l
        permitted accounts are currently rate-limited)**:
        - Never leak the request to a disallowed account.
        - If the current `associated_account` (or the earliest-resetting permitted account) has a
-         known reset timestamp $t_{\text{reset}}$ (and the fault is a temporary rate limit, not a
-         permanent `401`/`403` auth revocation), **fall back to waiting out / parking `Dormant`
+         known reset timestamp $t_{\text{reset}}$ (and the fault is a temporary rate/usage limit,
+         not a permanent `401`/`403` auth revocation), **fall back to waiting out / parking `Dormant`
          until $t_{\text{reset}}$** on that permitted account (emitting
          `SessionWaitingForRateLimitReset` with `reason: NoPermittedAlternateAvailable`) rather than
          failing the session over a temporary limit that will clear on its own.
