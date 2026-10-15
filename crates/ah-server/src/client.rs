@@ -14,6 +14,13 @@
 //! 5. After spawn, poll for the PID file and a connectable socket up to
 //!    `overall_timeout`. Return the connected stream on success.
 //!
+//! Every connect refuses a control socket whose listener is not attested to
+//! run outside every sandbox below this process
+//! (`ah_ipc::PeerProcess::trusted_listener`): a sandboxed agent that bound
+//! the path would otherwise receive this client's requests and answer them.
+//! The refusal is `PermissionDenied`, which is neither retried nor treated as
+//! a missing daemon.
+//!
 //! Behavior parity target: the probe-then-respawn-once retry loop in
 //! `crates/ah-cli/src/acp.rs:forward_uds`.
 
@@ -397,7 +404,7 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
     };
 
     if !needs_spawn {
-        match ah_ipc::connect(&opts.control_sock_path).await {
+        match ah_ipc::connect_trusted(&opts.control_sock_path).await {
             Ok(stream) => return Ok(stream),
             Err(err)
                 if matches!(
@@ -835,7 +842,7 @@ async fn wait_for_pid_file(path: &Path, deadline: Instant) -> Result<()> {
 
 async fn connect_with_retry(path: &Path, deadline: Instant) -> Result<BoxedIpcStream> {
     loop {
-        match ah_ipc::connect(path).await {
+        match ah_ipc::connect_trusted(path).await {
             Ok(stream) => return Ok(stream),
             Err(err)
                 if matches!(

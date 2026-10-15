@@ -60,7 +60,7 @@ use tokio::sync::broadcast::{self, error::TryRecvError};
 
 pub use acp_host::{AcpForkHost, AcpForkSupport, AcpHostConfig, probe_acp_session_fork};
 pub use codex_app_server::{
-    CodexAppServerConfig, CodexAppServerHost, ThreadForkOptions, ThreadRelease,
+    CodexAppServerConfig, CodexAppServerHost, ThreadCompaction, ThreadForkOptions, ThreadRelease,
 };
 pub use process::{ProcessForkKind, ProcessForkOutcome, ProcessForkSpec};
 

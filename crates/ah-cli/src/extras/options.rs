@@ -377,9 +377,8 @@ impl OptionsArgs {
                  requires an enrolled vault"
             );
         }
-        let pass =
-            crate::credentials::commands::resolve_vault_passphrase(self.vault_passphrase.clone())?;
-        vault.unlock(&pass).context("unlock vault")?;
+        crate::credentials::vault_unlock::unlock_vault(&mut vault, self.vault_passphrase.clone())
+            .context("unlock vault")?;
         Ok(vault)
     }
 }

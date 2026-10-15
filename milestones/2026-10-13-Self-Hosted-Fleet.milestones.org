@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 OSS login, M2 operator-token ergonomics; desktop interface M13-M17 after the session commands
-  :last_updated: 2026-10-13
-  :current_milestone: M1
+  :next_steps: M2 operator-token ergonomics; desktop interface M13-M17 after the session commands
+  :last_updated: 2026-10-14
+  :current_milestone: M2
   :executive_summary: Let one person enroll every machine they own as an executor of a self-hosted OSS Agent Harbor server (through ah login, or the operator path on headless machines), start and steer coding-agent sessions on any executor from any machine, attached to and driven from the user's terminal multiplexer through ah session attach, and run them with credentials synced through the blind vault relay.
   :END:
 
@@ -37,28 +37,57 @@
 
 ** M1: ah login against an OSS (API-key) server
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: medium
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] ah-rest-server: POST /api/v1/auth/api-key/session exchanges an ApiKey for an HS256 session JWT and refresh token whose subject is the deployment owner (Self-Hosted-Fleet.md §3.1); refresh_token grant on /api/v1/auth/token for these sessions.
-    - [ ] ah-cli: resolve_server resolves [servers.<name>] catalog entries; an api_key/api_key_file entry logs in through the exchange, stores the session in the SessionStore and pokes the daemon (ReconcileFleet).
-    - [ ] Self-enroll accepts the exchanged session on a SingleUser server; the daemon writes the auto enrollment row and connects.
-    - [ ] specs/CLI/login.md and Executor-Enrollment.md §2.4 document the OSS flow; the browser-vs-device default contradiction between CLI/login.md and Platform-Login-and-Credential-Sync.md is resolved.
+    - [X] ah-rest-server: POST /api/v1/auth/api-key/session exchanges an ApiKey for an HS256 session JWT and refresh token whose subject is the deployment owner (Self-Hosted-Fleet.md §3.1); refresh_token grant on /api/v1/auth/token for these sessions.
+    - [X] ah-cli: resolve_server resolves [servers.<name>] catalog entries; an api_key/api_key_file entry logs in through the exchange, stores the session in the SessionStore and pokes the daemon (ReconcileFleet).
+    - [X] Self-enroll accepts the exchanged session on a SingleUser server; the daemon writes the auto enrollment row and connects.
+    - [X] specs/CLI/login.md and Executor-Enrollment.md §2.4 document the OSS flow; the browser-vs-device default contradiction between CLI/login.md and Platform-Login-and-Credential-Sync.md is resolved.
 
 *** Verification
     - test_name: test_oss_api_key_session_exchange
+      file: crates/ah-rest-server/tests/oss_api_key_session.rs
       description: An ApiKey yields a JWT and refresh token; a wrong key yields 401; the API key never appears in the stored session
-      status: pending
+      status: passing
     - test_name: test_login_catalog_name_against_single_user_server
+      file: crates/ah-cli/tests/login_api_key_e2e.rs
       description: ah login --server <name> against an in-process SingleUser server stores a session from the catalog entry's api_key_file
-      status: pending
+      status: passing
     - test_name: test_login_self_enrolls_executor_on_single_user_server
+      file: crates/ah-cli/tests/login_api_key_e2e.rs
       description: After login the daemon self-enrolls, enrollments.toml has a source=auto row, and the server lists the executor as connected
-      status: pending
+      status: passing
+
+*** Implementation Details
+    - The exchange and the refresh_token grant are mounted only on a single-user, non-hosted
+      server (the hosted platform router owns /api/v1/auth/token there) and are tenant-exempt;
+      each route authenticates its own caller. Without a JWT secret both fail closed (503).
+    - The refresh token is an HS256 JWT signed with a key derived from the session secret and
+      marked token_use=oss_refresh, so it never validates as an access token, and an access
+      token is never spendable as a refresh token. The grant is stateless.
+    - resolve_login_target resolves [servers.<name>] catalog entries through the same
+      ServerEntry::resolve_api_key the credential-sync transport uses; --api-key-file overrides
+      the entry's key and enables a URL-only login. The key travels only in the exchange's
+      Authorization header and is never persisted.
+    - Root cause of the self-enroll listing gap: the executor listing dropped the gateway-backed
+      (source=auto) entry when the in-memory host registry already held the same executor id
+      without provenance; the gateway's provenance now fills that entry in.
+
+*** Key Source Files
+    - crates/ah-rest-server/src/handlers/api_key_session.rs - ApiKey to session exchange and the refresh_token grant
+    - crates/ah-rest-server/src/server.rs - single-user, non-hosted route mounting
+    - crates/ah-rest-server/src/middleware/tenant.rs - tenant exemption for the two routes
+    - crates/ah-rest-server/src/handlers/capabilities.rs - provenance fill-in on an executor id collision
+    - crates/ah-cli/src/login/api_key.rs - CLI exchange, session store write, daemon poke
+    - crates/ah-cli/src/login/mod.rs - resolve_login_target, catalog-name resolution, --api-key-file
+
+*** Outstanding Tasks
+    - [ ] The CLI does not yet renew a stored OSS session through the refresh_token grant (its existing refresh path calls the hosted platform's /api/v1/auth/refresh); re-running ah login re-exchanges the key. Wire it in the milestone that first needs a session to outlive its 1h access token.
 
 ** M2: Operator enrollment ergonomics
    :PROPERTIES:

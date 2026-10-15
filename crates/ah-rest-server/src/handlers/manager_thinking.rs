@@ -748,6 +748,15 @@ async fn persist_report_entry(
         .await
         .map_err(|err| ServerError::Internal(format!("failed to load task: {err}")))?
         .ok_or_else(|| ServerError::TaskNotFound(task_id.to_string()))?;
+    if assistant.context_file_name.is_some() || assistant.memory_filename.is_some() {
+        // The report is appended to the task's context and memory files in
+        // its workspace `.ah/` on THIS server. A hosted task's workspace is a
+        // tenant-chosen path on its executor; refused there.
+        crate::hosted_placement::refuse_server_filesystem(
+            &state.config,
+            "Persisting a thinking report to task files",
+        )?;
+    }
     let workspace = task.workspace_path.ok_or_else(|| {
         ServerError::BadRequest(format!("Task {task_id} has no workspace path configured"))
     })?;

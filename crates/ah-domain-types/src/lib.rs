@@ -16,6 +16,7 @@ pub mod browser_profile;
 pub mod canonical_json;
 pub mod cli;
 pub mod command_diagnostics;
+pub mod compaction;
 pub mod convergence;
 pub mod delegated_agent;
 pub mod desktop_artifacts;

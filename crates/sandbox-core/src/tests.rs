@@ -2042,3 +2042,413 @@ fn test_sandbox_escape_blocked_by_no_new_privs() {
         }
     }
 }
+
+/// W1 host review of 68cdafdf8, items 2 and 3, in a real mount namespace.
+///
+/// Item 3: from a dynamic-posture sandbox `systemd-run --user` reached the
+/// host over the user bus in the session runtime directory. Item 2: a
+/// process inside the sandbox bound a listener in the directory of the task
+/// manager's socket. In both postures the session runtime directory
+/// (`$XDG_RUNTIME_DIR`, here a test directory standing in for
+/// `/run/user/<uid>`) must be hidden — its "bus" unreachable — while every
+/// Agent Harbor endpoint directory, under it or not, stays connectable and
+/// cannot be bound in, written to or unlinked from.
+#[test]
+fn test_sandbox_hides_session_ipc_and_seals_endpoint_dirs_in_every_posture() {
+    use std::os::unix::net::UnixListener;
+    let scratch = tempfile::Builder::new()
+        .prefix("sbx-ipc-")
+        // Outside /tmp, which the sandbox replaces, and short enough for a
+        // socket path.
+        .tempdir_in("/var/tmp")
+        .expect("scratch dir");
+    let runtime = scratch.path().join("run-user");
+    let carried = runtime.join("ah");
+    let outside = scratch.path().join("sockets");
+    for dir in [&carried, &outside] {
+        std::fs::create_dir_all(dir).expect("endpoint dir");
+    }
+    let _bus = UnixListener::bind(runtime.join("bus")).expect("bind the user-bus stand-in");
+    // The sandbox takes the runtime directory to hide from the environment it
+    // inherits (the caller's), not from `ProcessConfig::env`.
+    // SAFETY: nextest runs each test in a process of its own; nothing else
+    // in this process reads the environment concurrently.
+    unsafe { std::env::set_var("XDG_RUNTIME_DIR", &runtime) };
+    let _task_manager = UnixListener::bind(carried.join("tm.sock")).expect("bind tm.sock");
+    let _endpoint = UnixListener::bind(outside.join("ep.sock")).expect("bind ep.sock");
+    // Host review round 3 of 397298971: the task-manager socket's directory
+    // holds every session's scoped endpoint directories; only this launch's
+    // own stays reachable.
+    let own = carried.join("fork-own");
+    let foreign = carried.join("rec-other");
+    for dir in [&own, &foreign] {
+        std::fs::create_dir_all(dir).expect("scoped endpoint dir");
+    }
+    let _own = UnixListener::bind(own.join("fork.sock")).expect("bind fork.sock");
+    let _foreign = UnixListener::bind(foreign.join("recorder.sock")).expect("bind recorder.sock");
+
+    for static_mode in [false, true] {
+        let out = scratch.path().join(format!("out-{static_mode}.txt"));
+        let script = format!(
+            r#"
+            py() {{ python3 -c "$1" "$2" "$3" >> {out} 2>/dev/null || echo "$2=error" >> {out}; }}
+            CONNECT='import socket,sys
+s=socket.socket(socket.AF_UNIX)
+try:
+  s.connect(sys.argv[2]); print(sys.argv[1]+"=ok")
+except OSError:
+  print(sys.argv[1]+"=failed")'
+            BIND='import socket,sys
+s=socket.socket(socket.AF_UNIX)
+try:
+  s.bind(sys.argv[2]); print(sys.argv[1]+"=allowed")
+except OSError:
+  print(sys.argv[1]+"=denied")'
+            py "$CONNECT" bus {runtime}/bus
+            py "$CONNECT" carried_connect {carried}/tm.sock
+            py "$BIND" carried_bind {carried}/squat.sock
+            py "$CONNECT" outside_connect {outside}/ep.sock
+            py "$CONNECT" own_session_connect {own}/fork.sock
+            py "$CONNECT" other_session_connect {foreign}/recorder.sock
+            py "$BIND" outside_bind {outside}/squat.sock
+            if ( echo x > {outside}/planted ) 2>/dev/null; then echo outside_write=allowed; else echo outside_write=denied; fi >> {out}
+            if rm -f {outside}/ep.sock 2>/dev/null && [ ! -e {outside}/ep.sock ]; then echo outside_unlink=allowed; else echo outside_unlink=denied; fi >> {out}
+            "#,
+            out = out.display(),
+            runtime = runtime.display(),
+            carried = carried.display(),
+            outside = outside.display(),
+            own = own.display(),
+            foreign = foreign.display(),
+        );
+        let scratch_str = scratch.path().to_string_lossy().to_string();
+        let config = ProcessConfig {
+            command: vec!["sh".to_string(), "-c".to_string(), script],
+            working_dir: Some(scratch_str.clone()),
+            env: vec![],
+            tmpfs_size: None,
+            net_isolation: true,
+            allow_internet: false,
+            agentharborfs_overlay: None,
+            agentharborfs_interpose_runtime_dir: None,
+            allow_containers: false,
+            init_files: vec![],
+            egress_allowlist_ips: vec![],
+            egress_allowlist_hosts: vec![],
+            dns_upstream: None,
+            dns_min_ttl_secs: None,
+            resolver_control_fd: None,
+        };
+        let filesystem = sandbox_fs::FilesystemConfig {
+            readonly_paths: Vec::new(),
+            bind_mounts: vec![(scratch_str.clone(), scratch_str.clone())],
+            working_dir: Some(scratch_str.clone()),
+            overlay_paths: Vec::new(),
+            blacklist_paths: Vec::new(),
+            session_state_dir: None,
+            static_mode,
+            ipc_endpoint_dirs: vec![
+                carried.to_string_lossy().to_string(),
+                outside.to_string_lossy().to_string(),
+                own.to_string_lossy().to_string(),
+            ],
+        };
+        let uid = nix::unistd::getuid().as_raw();
+        let gid = nix::unistd::getgid().as_raw();
+        let namespace_config = NamespaceConfig {
+            user_ns: true,
+            mount_ns: true,
+            pid_ns: true,
+            uts_ns: true,
+            ipc_ns: true,
+            net_ns: true,
+            time_ns: false,
+            uid_map: Some(format!("{uid} {uid} 1")),
+            gid_map: Some(format!("{gid} {gid} 1")),
+        };
+        let manager = ProcessManager::with_config(config)
+            .with_namespace_config(namespace_config)
+            .with_filesystem_config(filesystem);
+        manager
+            .exec_as_pid1()
+            .unwrap_or_else(|e| panic!("static_mode={static_mode}: {e}"));
+
+        let report = std::fs::read_to_string(&out).unwrap_or_default();
+        let value = |key: &str| {
+            report
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("{key}=")))
+                .map(str::to_string)
+        };
+        let expected = [
+            ("bus", "failed"),
+            ("carried_connect", "ok"),
+            ("carried_bind", "denied"),
+            ("outside_connect", "ok"),
+            ("outside_bind", "denied"),
+            ("outside_write", "denied"),
+            ("outside_unlink", "denied"),
+            ("own_session_connect", "ok"),
+            ("other_session_connect", "failed"),
+        ];
+        for (key, want) in expected {
+            assert_eq!(
+                value(key).as_deref(),
+                Some(want),
+                "static_mode={static_mode}: {key}; full report:\n{report}"
+            );
+        }
+        for leftover in [
+            carried.join("squat.sock"),
+            outside.join("squat.sock"),
+            outside.join("planted"),
+        ] {
+            assert!(
+                !leftover.exists(),
+                "static_mode={static_mode}: {} reached the host",
+                leftover.display()
+            );
+        }
+        assert!(
+            outside.join("ep.sock").exists(),
+            "static_mode={static_mode}: the endpoint was unlinked"
+        );
+    }
+}
+
+/// Every Unix socket below `dir` (symlinks not followed; unreadable
+/// directories skipped).
+fn unix_sockets_below(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    use std::os::unix::fs::FileTypeExt as _;
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_socket() {
+                found.push(entry.path());
+            }
+        }
+    }
+    found
+}
+
+/// W1 host review round 3 of 397298971, item 2, in a real mount namespace:
+/// from every posture the root-run Podman (`/run/podman/podman.sock`),
+/// Incus (`/var/lib/incus/unix.socket`) and libvirt daemons and systemd's
+/// `io.systemd.Manager` were reachable — the caller's groups are kept, so
+/// each was a root-equivalent way to start a host process. Inside the
+/// sandbox, no socket of the host's `/run` (or of the daemon directories
+/// elsewhere) may remain but those of the kept entries, while the kept
+/// entries — the NixOS system profile symlink first — look as on the host.
+#[test]
+fn test_sandbox_hides_root_run_daemons_in_every_posture() {
+    let kept = |path: &std::path::Path| {
+        sandbox_fs::policy::HOST_RUN_KEPT
+            .iter()
+            .map(std::path::PathBuf::from)
+            .chain(std::fs::canonicalize("/etc/resolv.conf"))
+            .any(|k| path.starts_with(k))
+    };
+    let host_sockets: Vec<_> = std::iter::once("/run")
+        .chain(sandbox_fs::policy::HOST_DAEMON_DIRS.iter().copied())
+        .flat_map(|dir| unix_sockets_below(std::path::Path::new(dir)))
+        .filter(|s| !kept(s))
+        .collect();
+    assert!(
+        !host_sockets.is_empty(),
+        "vacuous: the host has no socket below /run to hide"
+    );
+    let host_profile = std::fs::read_link("/run/current-system").ok();
+
+    let scratch = tempfile::Builder::new()
+        .prefix("sbx-run-")
+        .tempdir_in("/var/tmp")
+        .expect("scratch dir");
+    for static_mode in [false, true] {
+        let out = scratch.path().join(format!("sockets-{static_mode}.txt"));
+        let profile = scratch.path().join(format!("profile-{static_mode}.txt"));
+        let script = format!(
+            "find /run {daemon_dirs} -type s > {out} 2>/dev/null; \
+             readlink /run/current-system > {profile} 2>/dev/null; true",
+            daemon_dirs = sandbox_fs::policy::HOST_DAEMON_DIRS.join(" "),
+            out = out.display(),
+            profile = profile.display(),
+        );
+        let scratch_str = scratch.path().to_string_lossy().to_string();
+        let config = ProcessConfig {
+            command: vec!["sh".to_string(), "-c".to_string(), script],
+            working_dir: Some(scratch_str.clone()),
+            env: vec![],
+            tmpfs_size: None,
+            net_isolation: true,
+            allow_internet: false,
+            agentharborfs_overlay: None,
+            agentharborfs_interpose_runtime_dir: None,
+            allow_containers: true,
+            init_files: vec![],
+            egress_allowlist_ips: vec![],
+            egress_allowlist_hosts: vec![],
+            dns_upstream: None,
+            dns_min_ttl_secs: None,
+            resolver_control_fd: None,
+        };
+        let filesystem = sandbox_fs::FilesystemConfig {
+            readonly_paths: Vec::new(),
+            bind_mounts: vec![(scratch_str.clone(), scratch_str.clone())],
+            working_dir: Some(scratch_str.clone()),
+            overlay_paths: Vec::new(),
+            blacklist_paths: Vec::new(),
+            session_state_dir: None,
+            static_mode,
+            ipc_endpoint_dirs: Vec::new(),
+        };
+        let uid = nix::unistd::getuid().as_raw();
+        let gid = nix::unistd::getgid().as_raw();
+        let namespace_config = NamespaceConfig {
+            user_ns: true,
+            mount_ns: true,
+            pid_ns: true,
+            uts_ns: true,
+            ipc_ns: true,
+            net_ns: true,
+            time_ns: false,
+            uid_map: Some(format!("{uid} {uid} 1")),
+            gid_map: Some(format!("{gid} {gid} 1")),
+        };
+        ProcessManager::with_config(config)
+            .with_namespace_config(namespace_config)
+            .with_filesystem_config(filesystem)
+            .exec_as_pid1()
+            .unwrap_or_else(|e| panic!("static_mode={static_mode}: {e}"));
+
+        let inside = std::fs::read_to_string(&out)
+            .unwrap_or_else(|e| panic!("static_mode={static_mode}: no report: {e}"));
+        let reachable: Vec<&str> =
+            inside.lines().filter(|s| !kept(std::path::Path::new(s))).collect();
+        assert!(
+            reachable.is_empty(),
+            "static_mode={static_mode}: host sockets reachable inside the sandbox: \
+             {reachable:?}\n(host has {host_sockets:?})"
+        );
+        if let Some(host_profile) = &host_profile {
+            assert_eq!(
+                std::fs::read_to_string(&profile).unwrap_or_default().trim_end(),
+                host_profile.to_string_lossy(),
+                "static_mode={static_mode}: /run/current-system must stay the host's symlink"
+            );
+        }
+    }
+}
+
+/// W1 host review round 3 of 397298971, item 3: with internet access,
+/// slirp4netns ran without `--disable-host-loopback`, so `10.0.2.2` reached
+/// the host's `127.0.0.1` — `curl http://10.0.2.2:3001/api/v1/sessions`
+/// listed every session of the unauthenticated local Agent Harbor REST
+/// server. A launch reaches no host loopback port by default, and exactly the
+/// ports it names with `with_host_loopback_ports` otherwise (the control that
+/// the probe can reach the host at all).
+#[test]
+fn test_sandbox_reaches_only_the_host_loopback_ports_it_names() {
+    use std::net::TcpListener;
+    let allowed = TcpListener::bind("127.0.0.1:0").expect("bind the allowed host service");
+    let other = TcpListener::bind("127.0.0.1:0").expect("bind the other host service");
+    let allowed_port = allowed.local_addr().unwrap().port();
+    let other_port = other.local_addr().unwrap().port();
+    let scratch = tempfile::Builder::new()
+        .prefix("sbx-hostlo-")
+        .tempdir_in("/var/tmp")
+        .expect("scratch dir");
+
+    for (label, ports) in [("default", vec![]), ("named", vec![allowed_port])] {
+        let out = scratch.path().join(format!("out-{label}.txt"));
+        let script = format!(
+            r#"
+            py() {{ python3 -c "$1" "$2" "$3" >> {out} 2>/dev/null || echo "$2=error" >> {out}; }}
+            CONNECT='import socket,sys
+s=socket.socket(); s.settimeout(5)
+try:
+  s.connect(("{host}", int(sys.argv[2]))); print(sys.argv[1]+"=ok")
+except OSError:
+  print(sys.argv[1]+"=failed")'
+            py "$CONNECT" allowed {allowed_port}
+            py "$CONNECT" other {other_port}
+            "#,
+            host = crate::SLIRP_HOST_ADDR,
+            out = out.display(),
+        );
+        let scratch_str = scratch.path().to_string_lossy().to_string();
+        let config = ProcessConfig {
+            command: vec!["sh".to_string(), "-c".to_string(), script],
+            working_dir: Some(scratch_str.clone()),
+            env: vec![],
+            tmpfs_size: None,
+            net_isolation: true,
+            allow_internet: true,
+            agentharborfs_overlay: None,
+            agentharborfs_interpose_runtime_dir: None,
+            allow_containers: false,
+            init_files: vec![],
+            egress_allowlist_ips: vec![],
+            egress_allowlist_hosts: vec![],
+            dns_upstream: None,
+            dns_min_ttl_secs: None,
+            resolver_control_fd: None,
+        };
+        let filesystem = sandbox_fs::FilesystemConfig {
+            readonly_paths: Vec::new(),
+            bind_mounts: vec![(scratch_str.clone(), scratch_str.clone())],
+            working_dir: Some(scratch_str.clone()),
+            overlay_paths: Vec::new(),
+            blacklist_paths: Vec::new(),
+            session_state_dir: None,
+            static_mode: false,
+            ipc_endpoint_dirs: Vec::new(),
+        };
+        let uid = nix::unistd::getuid().as_raw();
+        let gid = nix::unistd::getgid().as_raw();
+        let namespace_config = NamespaceConfig {
+            user_ns: true,
+            mount_ns: true,
+            pid_ns: true,
+            uts_ns: true,
+            ipc_ns: true,
+            net_ns: true,
+            time_ns: false,
+            uid_map: Some(format!("{uid} {uid} 1")),
+            gid_map: Some(format!("{gid} {gid} 1")),
+        };
+        ProcessManager::with_config(config)
+            .with_namespace_config(namespace_config)
+            .with_filesystem_config(filesystem)
+            .with_host_loopback_ports(ports)
+            .exec_as_pid1()
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+
+        let report = std::fs::read_to_string(&out).unwrap_or_default();
+        let value = |key: &str| {
+            report
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("{key}=")))
+                .map(str::to_string)
+        };
+        let expected_allowed = if label == "named" { "ok" } else { "failed" };
+        assert_eq!(
+            value("allowed").as_deref(),
+            Some(expected_allowed),
+            "{label}: host loopback port {allowed_port}; full report:\n{report}"
+        );
+        assert_eq!(
+            value("other").as_deref(),
+            Some("failed"),
+            "{label}: host loopback port {other_port} must stay unreachable; full report:\n{report}"
+        );
+    }
+}

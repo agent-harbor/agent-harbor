@@ -29,3 +29,19 @@
   detected workspace root and the resolved =git rev-parse --git-common-dir=. If
   that is not possible, refuse when the git directory falls outside the bound
   subtree, as the closed issue proposed.
+
+* Update 2026-10-13 (fix/sandbox-keeps-the-git-dir)
+
+  The first draft of that branch bound an AgentHarborFS (or any other
+  provider's) view over the repository boundary, without the
+  =RepositoryIsolation::relocate= link checks or the same-filesystem check that
+  a ZFS or Btrfs clone gets. That was inferred, not measured, and was
+  withdrawn: AgentHarborFS and every provider other than ZFS and Btrfs again
+  snapshot only the launch directory (=ah sandbox= and =ah branch create=), and
+  no Git metadata outside it is bound. The Git provider binds none of its
+  metadata either (its worktree's =.git= names the primary repository's
+  =worktrees/= entry or a shadow repository, whose common ancestor with the
+  worktree is =$HOME= or the whole cache). So this issue stands as recorded.
+  Closing it needs, per provider, a measured snapshot of the boundary with
+  =relocate= applied to the view, then the separate Git binds
+  (=RepositoryIsolation::git_binds=).

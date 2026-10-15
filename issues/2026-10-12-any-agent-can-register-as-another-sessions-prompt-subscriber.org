@@ -1,0 +1,70 @@
+#+TITLE: Any agent can register as another session's structured-prompt subscriber and receive its prompts
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor fix/recorder-daemon-channel working tree (follow-up to the review of 6cf3770f6..425cb28da)
+  :area: crates/ah-server/src/recorder.rs (RecordingAggregator::handle_connection, RegisterPromptSubscriber arm), crates/ah-rest-server/src/executor.rs (handle_recorder_connection, serve_registered_prompt_subscriber), crates/ah-core/src/structured_prompt.rs (PromptSubscriberRegistry::register)
+  :END:
+
+* Observed
+
+  Read, not run. The per-user daemon's ~task_manager_sock~ accepts a
+  ~TaskManagerMessage::RegisterPromptSubscriber(session_id)~ opener from any
+  connection and hands it to ~TaskController::serve_prompt_subscriber~, which
+  calls ~PromptSubscriberRegistry::register(session_id)~:
+
+  #+begin_src rust
+  state.subscribers.insert(session_id, vec![PromptSubscriber { id, sender }]);
+  #+end_src
+
+  The insert replaces whatever subscriber the session had. The only check on
+  the opener is that the id is a safe path component. The socket is handed to
+  every agent (~AH_TASK_MANAGER_SOCKET~, propagated into the sandbox by
+  ~crates/ah-cli/src/agent/start.rs~), so the agent of session A can register
+  as session B's subscriber. ~ah session prompt B …~ is then delivered to, and
+  acknowledged by, A. B's own launcher silently stops receiving turns.
+
+  This is the same shape as the recorder-control takeover fixed on this branch
+  (~RegisterRecorderControl~ is now accepted only from a process the kernel
+  attests unsandboxed, see ~ah_core::recorder_control~). The prompt subscriber is outside that fix
+  because the subscriber is the ACP launcher, which runs inside the agent's own
+  sandbox. A secret the launcher holds cannot be hidden from "the agent". It
+  only has to be hidden from *other* sessions' agents.
+
+* Expected
+
+  ~specs/Session-Lifecycle.md~ § "Unified Delivery" routes a live session's
+  prompt to its structured consumer. Nothing specifies that another session's
+  process may become that consumer. Not specified. Proposed: a prompt
+  subscriber is accepted only for the session it was launched for (see below).
+  A live subscriber is replaced only by the same identity.
+
+* Suggested direction
+
+  The binding-file approach this used to suggest was dropped: a dynamic-posture
+  sandbox can write the user's files, so no file is an authority
+  (~specs/Auto-Daemonization.md~ § "The two-process model"). The recorder-control
+  rule (only an unsandboxed process) does not fit either, because the subscriber
+  legitimately runs sandboxed. What separates session A's agent from session B's
+  is the sandbox each runs in, and the kernel can say which one a peer is in:
+
+  - The session's recorder — unsandboxed, attested, and the parent of the
+    sandbox — registers, over its authorised control connection, the PID
+    namespace its agent's sandbox runs in (the ~/proc/<pid>/ns/pid~ inode of
+    the sandbox's init, which the recorder can read). The task manager accepts a
+    ~RegisterPromptSubscriber(B)~ only from a peer whose PID namespace (read
+    through the pidfd ~ah_ipc::PeerProcess~ already takes at accept) is the one
+    B's recorder registered, or a namespace nested below it.
+  - Alternatively a per-session subscriber secret minted by the recorder,
+    registered as a digest over the control connection, and passed only into
+    that session's sandbox environment. Weaker: it has to survive the sandbox's
+    environment allowlist, and any process in the session can read it.
+
+  Regression test: an ~ah-server~ lib test in the shape of
+  ~an_intruder_cannot_take_a_sessions_input_route_through_the_daemon~, with a
+  ~RegisterPromptSubscriber(B)~ from a process in a nested PID namespace other
+  than B's (~ah_ipc::peer::nested_namespace_peer::spawn~) that must not receive
+  B's ~SendPromptOperation~. The same binding would close
+  ~issues/2026-10-14-any-agent-can-write-events-into-another-session.org~.

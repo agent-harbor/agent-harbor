@@ -40,16 +40,16 @@ The session cookie is **not** the credential — it expires and is device-bound
 (`CredentialKind::BrowserSession`). The **hard credential** is whatever lets AH
 re-authenticate unattended when the session dies, and it is provider-specific:
 
-| Factor AH can hold | `CredentialKind` / store | Unattended re-auth |
-| --- | --- | --- |
-| TOTP seed | `TwoFactor` vault tier | ✓ generates codes |
-| AH-managed soft-passkey (non-attested) | vault-sealed private key | ✓ where the provider accepts a software passkey |
-| Email inbox channel (scoped forwarding / mailbox read) | channel (`InboundAddress`) | ✓ for magic-links / email OTP |
-| Long-lived issued token (API key, Claude `setup-token`) | `LongLivedIssuedToken` (shared) | ✓ (skips the browser login) |
-| Hardware/platform passkey, push-approval | not holdable | ✗ — always human |
+| Factor AH can hold                                      | `CredentialKind` / store        | Unattended re-auth                              |
+| ------------------------------------------------------- | ------------------------------- | ----------------------------------------------- |
+| TOTP seed                                               | `TwoFactor` vault tier          | ✓ generates codes                               |
+| AH-managed soft-passkey (non-attested)                  | vault-sealed private key        | ✓ where the provider accepts a software passkey |
+| Email inbox channel (scoped forwarding / mailbox read)  | channel (`InboundAddress`)      | ✓ for magic-links / email OTP                   |
+| Long-lived issued token (API key, Claude `setup-token`) | `LongLivedIssuedToken` (shared) | ✓ (skips the browser login)                     |
+| Hardware/platform passkey, push-approval                | not holdable                    | ✗ — always human                                |
 
-**Users never see those terms.** They see *what their agents gain* and *what access they
-grant*. The underlying factor is chosen by AH from the per-provider capability map and
+**Users never see those terms.** They see _what their agents gain_ and _what access they
+grant_. The underlying factor is chosen by AH from the per-provider capability map and
 disclosed only in a "what this means" expander.
 
 ### 1.2 Per-provider capability descriptor (the data behind the UI)
@@ -66,27 +66,27 @@ copy and available options are **data, not hardcoded UI**. Served by
   // The "keep signed in automatically" grant.
   "keepSignedIn": {
     "available": true,
-    "methods": ["passkey", "totp"],   // ordered by preference; [] when unavailable
-    "default": "passkey"
+    "methods": ["passkey", "totp"], // ordered by preference; [] when unavailable
+    "default": "passkey",
   },
   // The "mint a long-lived token" grant.
   "issuedToken": { "available": false },
   // Shown when a grant is not possible (e.g. Google/DBSC): a plain-language notice.
   "notice": null,
   // Default autonomy level when "keep signed in" is checked.
-  "defaultAutonomy": "stored_factors"
+  "defaultAutonomy": "stored_factors",
 }
 ```
 
 Provider matrix (initial; from Discovery D2):
 
-| provider | benefits (example) | keepSignedIn.methods | issuedToken | notice |
-| --- | --- | --- | --- | --- |
-| `chatgpt` | Deep Research, Pro models, Projects | `[passkey, totp]` | — | — |
-| `claude` | Claude Max limits, Projects, Claude Code | `[email, passkey]` | `setup-token` (~1yr) **recommended** | — |
-| `cursor` | Cursor Pro model pool | `[passkey, totp]` | `api-key` | — |
-| `grok` | SuperGrok models, DeepSearch | `[passkey, totp]` | — | — |
-| `gemini` | Gemini Advanced, Deep Research | `[]` | — | "Google requires you to approve sign-ins yourself. Agent Harbor will notify you when it needs a quick sign-in; it can't keep this account signed in unattended." |
+| provider  | benefits (example)                       | keepSignedIn.methods | issuedToken                          | notice                                                                                                                                                           |
+| --------- | ---------------------------------------- | -------------------- | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `chatgpt` | Deep Research, Pro models, Projects      | `[passkey, totp]`    | —                                    | —                                                                                                                                                                |
+| `claude`  | Claude Max limits, Projects, Claude Code | `[email, passkey]`   | `setup-token` (~1yr) **recommended** | —                                                                                                                                                                |
+| `cursor`  | Cursor Pro model pool                    | `[passkey, totp]`    | `api-key`                            | —                                                                                                                                                                |
+| `grok`    | SuperGrok models, DeepSearch             | `[passkey, totp]`    | —                                    | —                                                                                                                                                                |
+| `gemini`  | Gemini Advanced, Deep Research           | `[]`                 | —                                    | "Google requires you to approve sign-ins yourself. Agent Harbor will notify you when it needs a quick sign-in; it can't keep this account signed in unattended." |
 
 ### 1.3 The consent UX
 
@@ -113,17 +113,17 @@ Your agents will be able to use Deep Research, Pro models, Projects, and your pl
 - **Method is progressive disclosure.** "Keep signed in" auto-selects the most autonomous
   available method (`passkey > issued-token > totp > email`). An **Advanced ▾** expander
   lets the user override and names each plainly:
-  - *Register an Agent Harbor passkey* (recommended) — "One approval now; unattended
+  - _Register an Agent Harbor passkey_ (recommended) — "One approval now; unattended
     forever. Revoke by removing 'Agent Harbor' from your account's passkeys."
-  - *Save your authenticator (2FA) code* — "You'll scan a new code or paste your setup key."
-  - *Receive sign-in links by email* — "A private, revocable forwarding address, sign-in
+  - _Save your authenticator (2FA) code_ — "You'll scan a new code or paste your setup key."
+  - _Receive sign-in links by email_ — "A private, revocable forwarding address, sign-in
     emails only."
 - **Honest unavailability.** When `keepSignedIn.available == false`, the checkbox is
   replaced by the `notice` (Google/Gemini). The account still connects; re-login escalates
   to the user via the normal `LoginRequest` surface.
 - **Transparency expander** (required, because AH holds a login credential): what AH
   stores, what it will do (re-sign-in only; never changes account settings), how to revoke,
-  and the autonomy badge (*Notify me* / *Stored factors* / *+ SMS*).
+  and the autonomy badge (_Notify me_ / _Stored factors_ / _+ SMS_).
 
 ### 1.4 Contract additions
 
@@ -150,12 +150,12 @@ completion handler knows what to enroll. `LoginAutonomy` maps 1:1 onto the exist
 On the `completed` transition (or inline during the driven login), AH branches on
 `enroll` / `purpose`, performing each enrollment in the driven provider-origin browser:
 
-| selection | action | stored as |
-| --- | --- | --- |
-| `Passkey` | drive `navigator.credentials.create()` at the provider origin via a **CDP virtual authenticator** (`WebAuthn.addVirtualAuthenticator` + `addCredential`); user approves "add passkey"; seal `SoftTokenCredential` private key | vault (shareable) |
-| `Totp` | capture the TOTP seed when the user adds/enters an authenticator during sign-in | `VaultTwoFactorStore`, `SecretTier::TwoFactor` |
-| `EmailChannel` | mint an `InboundAddress`; set up scoped forwarding / mailbox read | `email_link.rs` channel record |
-| `MintIssuedToken` (purpose) | run the provider's mint (`claude setup-token`) | `store_shared_setup_token` → `LongLivedIssuedToken` |
+| selection                   | action                                                                                                                                                                                                                        | stored as                                           |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| `Passkey`                   | drive `navigator.credentials.create()` at the provider origin via a **CDP virtual authenticator** (`WebAuthn.addVirtualAuthenticator` + `addCredential`); user approves "add passkey"; seal `SoftTokenCredential` private key | vault (shareable)                                   |
+| `Totp`                      | capture the TOTP seed when the user adds/enters an authenticator during sign-in                                                                                                                                               | `VaultTwoFactorStore`, `SecretTier::TwoFactor`      |
+| `EmailChannel`              | mint an `InboundAddress`; set up scoped forwarding / mailbox read                                                                                                                                                             | `email_link.rs` channel record                      |
+| `MintIssuedToken` (purpose) | run the provider's mint (`claude setup-token`)                                                                                                                                                                                | `store_shared_setup_token` → `LongLivedIssuedToken` |
 
 After enrollment AH records the account's `CredentialKind` + autonomy so refresh
 orchestration (`refresh.rs`) takes over proactive verify/re-login.
@@ -184,12 +184,12 @@ CLI and UI flows.
 
 ### 2.2 What transfers, and how each kind is handled
 
-| `CredentialKind` | transferable? | notes |
-| --- | --- | --- |
-| `StaticKey`, `LongLivedIssuedToken` | ✓ shareable | the clean case — one sealed object, valid fleet-wide |
-| `BrowserSession` (cookies) | ⚠ only if not device-bound | DBSC-bound sessions (Google) are refused with a clear reason |
-| `TOTP seed`, soft-passkey | ✓ shareable factors | these are the point — they enable unattended re-login on the platform |
-| `RotatingToken` (Codex-style) | ✗ never live | per-executor lineage; transfer is refused — the platform must mint its own |
+| `CredentialKind`                    | transferable?               | notes                                                                      |
+| ----------------------------------- | --------------------------- | -------------------------------------------------------------------------- |
+| `StaticKey`, `LongLivedIssuedToken` | ✓ shareable                 | the clean case — one sealed object, valid fleet-wide                       |
+| `BrowserSession` (cookies)          | ⚠ only if not device-bound | DBSC-bound sessions (Google) are refused with a clear reason               |
+| `TOTP seed`, soft-passkey           | ✓ shareable factors         | these are the point — they enable unattended re-login on the platform      |
+| `RotatingToken` (Codex-style)       | ✗ never live                | per-executor lineage; transfer is refused — the platform must mint its own |
 
 ### 2.3 Transfer envelope
 
@@ -260,7 +260,7 @@ result rendered.
 ## Milestone slices
 
 - **H1** — contract fields (`purpose`/`autonomy`/`enroll`) + `GET /login-capabilities/{provider}`
-  + per-provider descriptor table + rest-client methods.
+  - per-provider descriptor table + rest-client methods.
 - **H2** — WebUI consent step (benefit headline, grant checkboxes, Advanced method picker,
   transparency expander, Google notice path), wired into the Add-account flow.
 - **H3** — post-login enrollment drivers: passkey (CDP virtual authenticator) + TOTP capture

@@ -209,6 +209,7 @@ fn proxy_llm_api_call_notification_decodes_with_core_client_wire_shape() {
             cache_write_5m_tokens: 0,
             cache_write_1h_tokens: 0,
             cache_observation_json: br#"{"schemaVersion":1}"#.to_vec(),
+            remote_compaction: b"compaction_trigger".to_vec(),
         },
     );
 

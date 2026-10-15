@@ -304,10 +304,12 @@ cloud-whisper = ["ah-voice/cloud-whisper"]
 neural-vad-onnx = ["ah-voice/neural-vad-onnx"]
 voice = ["local-whisper", "cloud-whisper", "neural-vad-onnx"]
 
-# M5 — link the platform-native OS keystore backends into ah-vault so
-# `ah credentials unlock-method set os-keychain` / `unlock` can select the real
-# OS keystore at runtime. Off by default because the native backends pull
-# platform store crates (and, on Linux, may require libdbus / Secret Service).
+# M5 — link the Linux OS keystore backends (Secret Service / kernel keyutils)
+# into ah-vault so `ah credentials unlock-method set os-keychain` and the shared
+# vault unlock can use them. macOS (Keychain) and Windows (Credential Manager)
+# always link their native store — ah-vault declares those as target
+# dependencies — so this feature is only the Linux opt-in: off by default there
+# because the Secret Service backend needs libdbus.
 vault-os-keychain = ["ah-vault/os-keychain-native"]
 
 # M5/M17 — passthrough to ah-vault's `tpm` feature so the TPM 2.0 sealing unlock
@@ -545,6 +547,7 @@ sandbox-core = { workspace = true, features = [
   "net",
   "devices",
 ] }
+sandbox-fs = { workspace = true }
 sandbox-seccomp = { workspace = true }
 schemars = "0.8"
 scopeguard = "1.2.0"

@@ -1657,3 +1657,259 @@ async fn session_list_without_daemon_autostarts_local_daemon() -> Result<()> {
     let _ = std::fs::remove_file(&env.webui_pid_file);
     Ok(())
 }
+
+/// Read `GET /api/v1/sessions/{id}/pty` (SSE) and accumulate the decoded
+/// `terminal` payloads until `needle` appears, the stream ends, or `timeout`
+/// elapses. Returns the decoded bytes (lossy UTF-8) and whether the server
+/// ended the stream on its own.
+///
+/// A `404` (the session row is not visible yet) is retried until the
+/// deadline, because the recorder registers its session asynchronously.
+async fn read_pty_stream_until(
+    rest: &RestEndpoint,
+    session_id: &str,
+    needle: &str,
+    timeout: Duration,
+) -> Result<(String, bool)> {
+    let url = format!(
+        "http://{}:{}/api/v1/sessions/{session_id}/pty",
+        rest.host, rest.port
+    );
+    let deadline = Instant::now() + timeout;
+    let client = reqwest::Client::new();
+    let mut last_status = String::new();
+    while Instant::now() < deadline {
+        let response = match client.get(&url).send().await {
+            Ok(response) => response,
+            Err(error) => {
+                last_status = format!("request error: {error}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        if !response.status().is_success() {
+            last_status = format!(
+                "{}: {}",
+                response.status(),
+                response.text().await.unwrap_or_default()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        }
+        let mut response = response;
+        let mut pending = String::new();
+        let mut decoded = Vec::<u8>::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok((String::from_utf8_lossy(&decoded).into_owned(), false));
+            }
+            let chunk = match tokio::time::timeout(remaining, response.chunk()).await {
+                Err(_) => return Ok((String::from_utf8_lossy(&decoded).into_owned(), false)),
+                Ok(Err(error)) => bail!("reading {url}: {error}"),
+                Ok(Ok(None)) => return Ok((String::from_utf8_lossy(&decoded).into_owned(), true)),
+                Ok(Ok(Some(chunk))) => chunk,
+            };
+            pending.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(newline) = pending.find('\n') {
+                let line: String = pending.drain(..=newline).collect();
+                let Some(data) = line.trim_end().strip_prefix("data:") else {
+                    continue;
+                };
+                let Ok(event) = serde_json::from_str::<Value>(data.trim()) else {
+                    continue;
+                };
+                if event["type"] == "terminal" {
+                    use base64::Engine as _;
+                    if let Some(b64) = event["data"].as_str() {
+                        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                            decoded.extend_from_slice(&bytes);
+                        }
+                    }
+                }
+            }
+            if String::from_utf8_lossy(&decoded).contains(needle) {
+                return Ok((String::from_utf8_lossy(&decoded).into_owned(), false));
+            }
+        }
+    }
+    bail!("timed out opening {url}; last response: {last_status}")
+}
+
+/// The recorder↔daemon channel for a CLI-launched session, on the real path:
+/// `ah agent record` (the full `ah_tui::record::execute` recorder every
+/// `ah <agent>` launch uses) connects to an in-process daemon's advertised
+/// `task_manager_sock`, and what its PTY prints must come back out of the
+/// daemon's `GET /sessions/{id}/pty`.
+///
+/// `specs/Auto-Daemonization.md` § "The two-process model": worker →
+/// coordinator events are "`TaskManagerMessage::SessionEvent` / `PtyData` /
+/// `PtyResize` / `ExitStatus`". Before the fix the recorder opened that socket
+/// with a raw length-prefixed session id the aggregator could not parse, so
+/// the aggregator dropped the connection ("reading RegisterSession
+/// handshake") and the recorder logged `Task manager socket read failed:
+/// early eof`; and even a framed connection had its `PtyData` discarded by
+/// the aggregator's `dispatch`, so `/pty` streamed nothing.
+///
+/// The second half restarts the daemon after the recorder has exited — the
+/// in-memory terminal backlog is gone — and asserts `/pty` still serves the
+/// recorded terminal from the session's `recording.ahr` and then ends,
+/// rather than hanging on a live stream that will never produce a byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn agent_record_terminal_reaches_daemon_pty_stream_live_and_after_restart() -> Result<()> {
+    let env = TestEnv::new();
+    let ah_home = env._tmp.path().join("ah-home");
+    let runtime_dir = socket_safe_tempdir("ah-daemon-rest-runtime-");
+    let data_home = env._tmp.path().join("data");
+    let socket_dir = socket_safe_tempdir("ah-daemon-rest-sockets-");
+    let recordings_dir = env._tmp.path().join("recordings");
+    for dir in [&ah_home, &data_home, &recordings_dir] {
+        std::fs::create_dir_all(dir)?;
+    }
+
+    let pid_file = ah_home.join("daemon.pid");
+    let control_sock = runtime_dir.path().join("agentharbor").join("daemon.sock");
+    let task_manager_sock = socket_dir.path().join("task-manager.sock");
+    let webui_pid_file = ah_home.join("webui.pid");
+    let serve_args = || {
+        let mut args = env.serve_args_with_rest(30);
+        args.pid_file = Some(pid_file.clone());
+        args.control_sock = Some(control_sock.clone());
+        args.webui_pid_file = Some(webui_pid_file.clone());
+        args.no_recording = false;
+        args.task_manager_sock = Some(task_manager_sock.clone());
+        args.recordings_dir = Some(recordings_dir.clone());
+        args
+    };
+
+    let handle = tokio::spawn(serve_args().run());
+    let pid = wait_for_pid_file_with_rest(&pid_file, DAEMON_READY_TIMEOUT)
+        .await
+        .context("daemon should advertise REST endpoint")?;
+    let rest = pid.rest.clone().context("REST endpoint")?;
+    wait_for_rest_health(&rest, DAEMON_READY_TIMEOUT).await?;
+    let advertised_tm_sock = pid
+        .task_manager_sock
+        .clone()
+        .context("daemon should advertise task manager socket")?;
+
+    let session_id = "recorder-channel-pty-session";
+    let marker = "recorder-channel-marker-7f3a";
+    let recording_file = recordings_dir.join(session_id).join("recording.ahr");
+    std::fs::create_dir_all(recording_file.parent().unwrap())?;
+    // Outside the tempdir so it survives a failure (AGENTS.md: each test
+    // writes a unique log file and failures name it).
+    let log_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("recorder-daemon-channel");
+    std::fs::create_dir_all(&log_dir)?;
+    let recorder_log = log_dir.join(format!("agent-record-pty-{}.log", std::process::id()));
+    let _ = std::fs::remove_file(&recorder_log);
+    // The child prints the marker, then stays alive long enough for the
+    // live stream to be read while the recorder is still connected.
+    let mut recorder = tokio::process::Command::new(assert_cmd::cargo::cargo_bin("ah"))
+        .args(["agent", "record", "--headless", "--session-id", session_id])
+        // Every `ah <agent>` launch names its agent; the recorder's session
+        // metadata event (which makes the session a REST session) needs it.
+        .args(["--agent-software", "claude"])
+        .arg("--task-manager-socket")
+        .arg(&advertised_tm_sock)
+        .arg("-o")
+        .arg(&recording_file)
+        .args(["--", "sh", "-c"])
+        .arg(format!("printf '%s\\n' {marker}; sleep 4"))
+        .env("AH_HOME", &ah_home)
+        .env("HOME", &ah_home)
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .env("XDG_DATA_HOME", &data_home)
+        .env("AH_SOCKET_DIR", socket_dir.path())
+        .env("AH_DAEMON_PID_FILE", &pid_file)
+        .env("AH_DAEMON_CONTROL_SOCK", &control_sock)
+        .env("AH_RECORDINGS_DIR", &recordings_dir)
+        .env("AH_LOG_FILE", &recorder_log)
+        .env("RUST_LOG", "ah_tui=debug")
+        .env_remove("AH_REST_PORT")
+        .env_remove("AH_REMOTE_SERVER")
+        .env_remove("AH_REST_BASE_URL")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("spawn ah agent record")?;
+
+    let live = read_pty_stream_until(&rest, session_id, marker, Duration::from_secs(30)).await;
+    let status = tokio::time::timeout(Duration::from_secs(60), recorder.wait()).await;
+    let recorder_log_text = std::fs::read_to_string(&recorder_log).unwrap_or_default();
+    let (live_bytes, _) = live.with_context(|| {
+        format!(
+            "reading the live /pty stream; recorder log: {} ({} bytes)",
+            recorder_log.display(),
+            recorder_log_text.len()
+        )
+    })?;
+    assert!(
+        live_bytes.contains(marker),
+        "the daemon's /pty must stream what the recorder's PTY printed; got {live_bytes:?}\n\
+         recorder log: {} ({} bytes)",
+        recorder_log.display(),
+        recorder_log_text.len()
+    );
+    assert!(
+        !recorder_log_text.contains("Task manager socket read failed"),
+        "the daemon must keep the recorder's control connection open while it runs; \
+         recorder log: {}",
+        recorder_log.display()
+    );
+    let status = status.context("recorder did not exit")??;
+    assert!(status.success(), "ah agent record failed: {status:?}");
+
+    // Restart: the in-memory backlog is gone, the recording is not.
+    terminate_daemon_from_pid_file(&pid_file).await;
+    handle.abort();
+    let _ = handle.await;
+    let _ = std::fs::remove_file(&control_sock);
+    let _ = std::fs::remove_file(&task_manager_sock);
+
+    let restarted = tokio::spawn(serve_args().run());
+    let restarted_pid = wait_for_pid_file_with_rest(&pid_file, DAEMON_READY_TIMEOUT)
+        .await
+        .context("restarted daemon should advertise REST endpoint")?;
+    let restarted_rest = restarted_pid.rest.clone().context("restarted REST endpoint")?;
+    wait_for_rest_health(&restarted_rest, DAEMON_READY_TIMEOUT).await?;
+    wait_for_session_status(
+        &ah_home,
+        &pid_file,
+        session_id,
+        "stopped",
+        Duration::from_secs(15),
+    )
+    .await
+    .ok();
+
+    let ended = read_pty_stream_until(
+        &restarted_rest,
+        session_id,
+        "\u{0}never-present\u{0}",
+        Duration::from_secs(20),
+    )
+    .await;
+
+    terminate_daemon_from_pid_file(&pid_file).await;
+    restarted.abort();
+    let _ = restarted.await;
+    let _ = std::fs::remove_file(&control_sock);
+    let _ = std::fs::remove_file(&task_manager_sock);
+    let _ = std::fs::remove_file(&webui_pid_file);
+
+    let (ended_bytes, stream_ended) = ended?;
+    assert!(
+        ended_bytes.contains(marker),
+        "an ended session's /pty must replay the recorded terminal from recording.ahr; \
+         got {ended_bytes:?}"
+    );
+    assert!(
+        stream_ended,
+        "an ended session's /pty must end after the recorded backlog instead of waiting \
+         for live output that can never come"
+    );
+    Ok(())
+}

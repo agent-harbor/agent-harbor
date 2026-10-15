@@ -85,8 +85,7 @@ fn open_unlocked_vault(
             "no vault on this device (run `ah login` first); service credentials require an enrolled vault"
         );
     }
-    let pass = super::commands::resolve_vault_passphrase(vault_passphrase)?;
-    vault.unlock(&pass)?;
+    super::vault_unlock::unlock_vault(&mut vault, vault_passphrase)?;
     Ok(vault)
 }
 

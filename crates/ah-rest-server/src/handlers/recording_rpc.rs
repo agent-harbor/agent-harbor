@@ -193,6 +193,16 @@ fn load_recording_from_path(path: &Path) -> ServerResult<LocalRecording> {
     Ok(LocalRecording::Held(replay_recording(replay)?))
 }
 
+/// Path of `session_id`'s held `recording.ahr`, or `None` when this server
+/// does not hold one.
+pub(crate) fn held_recording_path(
+    recordings_dir: &Path,
+    session_id: &str,
+) -> ServerResult<Option<std::path::PathBuf>> {
+    let path = recording_ahr_path_in(recordings_dir, session_id)?;
+    Ok(path.exists().then_some(path))
+}
+
 /// Resolve a session's recording from the server's configured `recordings_dir`.
 fn load_local_recording(state: &AppState, session_id: &str) -> ServerResult<LocalRecording> {
     let recordings_dir = state.config.recordings_dir.as_ref().ok_or_else(|| {

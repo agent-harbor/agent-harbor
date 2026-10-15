@@ -229,8 +229,8 @@ async fn e2e_input_route_dispatches_through_session_live() {
         "the delivered message must be persisted to the durable history"
     );
     assert!(
-        events_after.iter().any(|e| matches!(e, SessionEvent::Log(l)
-            if String::from_utf8_lossy(&l.message).contains("live prompt"))),
+        events_after.iter().any(|e| matches!(e, SessionEvent::UserInput(input)
+            if input.content == b"live prompt" && input.input_type == b"text")),
         "durable history must contain the delivered message, got: {events_after:?}"
     );
 }
@@ -280,8 +280,8 @@ async fn e2e_input_route_dispatches_through_session_dormant() {
     let events = store.get_session_events(&session_id).await.unwrap();
     log.record(format_args!("events={events:?}"));
     assert!(
-        events.iter().any(|e| matches!(e, SessionEvent::Log(l)
-            if String::from_utf8_lossy(&l.message).contains("resume me"))),
+        events.iter().any(|e| matches!(e, SessionEvent::UserInput(input)
+            if input.content == b"resume me" && input.input_type == b"text")),
         "the resumed session must consume the queued message, got: {events:?}"
     );
     let resumed_event = events
@@ -291,8 +291,7 @@ async fn e2e_input_route_dispatches_through_session_dormant() {
     let delivered_message = events
         .iter()
         .position(|event| {
-            matches!(event, SessionEvent::Log(log)
-            if String::from_utf8_lossy(&log.message).contains("resume me"))
+            matches!(event, SessionEvent::UserInput(input) if input.content == b"resume me")
         })
         .expect("dormant human delivery message");
     assert!(

@@ -1,0 +1,32 @@
+#+TITLE: Git metadata bound for an in-place agent can run commands on the host later
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-14
+  :observed_in: agent-harbor @ fix/sandbox-keeps-the-git-dir; inferred from code, not measured
+  :area: crates/ah-core/src/repository_isolation.rs (=RepositoryIsolation::live_git_binds=)
+  :END:
+
+* Observed
+
+  A sandbox without its own snapshot (=--fs-snapshots disable=, =ah agent
+  start= in place or in a ZFS/Btrfs branch view) binds the launch directory's
+  Git directory writable, so Git can commit. The agent can then write that Git
+  directory's =hooks/= and =config= (=core.fsmonitor=, =core.hooksPath=,
+  =alias.*=), or replace a repo-tool project's =hooks= link into
+  =.repo/project-objects= with a directory of its own. The commands they name
+  run outside the sandbox when the user next runs Git in that repository.
+
+  This predates the Git binds: a launch at the root of a plain repository has
+  always had its =.git= inside the writable launch directory. It is not a
+  retargeting problem; =live_git_binds= now refuses a Git directory that does
+  not name the worktree back and an object store outside the common directory.
+
+* Expected
+
+  An in-place agent's writes to its repository's hooks and command-running
+  configuration do not take effect on the host without the user's consent:
+  for example, bind =hooks= (and the repo-tool =hooks= link) read-only over the
+  writable Git directory, and report changes to command-running config keys
+  when the session ends.

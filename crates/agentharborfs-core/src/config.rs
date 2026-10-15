@@ -880,6 +880,14 @@ pub enum BackstoreMode {
         /// Whether to prefer native filesystem snapshots
         prefer_native_snapshots: bool,
     },
+    /// A persistent store: snapshots and branches survive the process that
+    /// serves them, and the next process to open the store gets them back
+    /// (`specs/AgentHarborFS/AgentHarborFS-Persistence.md`). One process
+    /// owns a store at a time.
+    Persistent {
+        /// The store directory (`store.lock`, `meta.sqlite`, `blobs/`).
+        root: PathBuf,
+    },
     /// Create and use a RAM disk with APFS filesystem
     RamDisk {
         /// Size of RAM disk in megabytes

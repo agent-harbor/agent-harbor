@@ -67,7 +67,7 @@ let
       ++ map (m: "${m}/package.json\n${builtins.readFile (../. + "/${m}/package.json")}") localMembers
     )
   );
-  expectedDependencyManifestFingerprint = "ec7571f2523a03179c03498384a4671ac5359aeab9916946e4573355365ac2d1";
+  expectedDependencyManifestFingerprint = "f9071caa3e41c5d3dc254c52e68f7f0a4b15ec5529915c7d0b6c80636bf39b56";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.

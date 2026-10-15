@@ -77,6 +77,11 @@ async fn build_listing(
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to look up task: {e}")))?
         .ok_or_else(|| ServerError::TaskNotFound(task_id.to_string()))?;
+    // Context files live in the task's workspace `.ah/` on THIS server. A
+    // hosted task's workspace is a tenant-chosen path on its executor, so the
+    // server-side copy is a shadow two organizations could share; refused
+    // until context files are read from the session's executor.
+    crate::hosted_placement::refuse_server_filesystem(&state.config, "Task context files")?;
 
     let registered = state.task_context_files.get(task_id).await.unwrap_or_default();
     let workspace_path = task.workspace_path.clone();

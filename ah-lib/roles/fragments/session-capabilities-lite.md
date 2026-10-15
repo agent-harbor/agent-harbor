@@ -16,7 +16,7 @@ third of the length, and `test_the_lite_variant_stays_short` holds it there.
   copy-on-write, so it is cheap. (`ah session branch` is the operator spelling
   and cannot reach your session from in here.)
 - **Ask a peer, including one on another machine.** `ah agent command message
-  <recipient> --message "<text>" [--await]` — a session id, `os=windows` or
+<recipient> --message "<text>" [--await]` — a session id, `os=windows` or
   `role:<name>`; needs an upstream server. `ah agent command switch-os` moves
   your own work instead of delegating it.
 - **Confirmed a defect?** Write it under `issues/`, then

@@ -1201,11 +1201,28 @@ impl AgentExecutor for ClaudeAgent {
         // ZFS host: hundreds of retained snapshots of the host's /home per day).
         // So in host-home mode the same settings are passed for this process
         // only, through `--settings`, and no file is written.
+        //
+        // The compaction observer hooks (EP16, `PreCompact`/`PostCompact`)
+        // follow the same rule for the same reason, merged into one settings
+        // document with the snapshot hook.
         let mut session_only_settings: Option<String> = None;
+        let mut hook_settings: Option<serde_json::Value> = None;
         if let Some(snapshot_cmd) = &config.snapshot_cmd {
             // Build the snapshot command with recorder socket parameter if available
             let full_snapshot_cmd = crate::snapshot::build_snapshot_command(snapshot_cmd);
-            let settings = snapshot_hook_settings(&full_snapshot_cmd);
+            hook_settings = Some(snapshot_hook_settings(&full_snapshot_cmd));
+        }
+        if let Some(compaction) = &config.compaction {
+            let observer =
+                crate::agent_compaction::launch::claude_hook_settings(&compaction.observer_log);
+            match &mut hook_settings {
+                Some(settings) => {
+                    crate::agent_compaction::launch::merge_settings(settings, &observer)
+                }
+                None => hook_settings = Some(observer),
+            }
+        }
+        if let Some(settings) = &hook_settings {
             let settings_json = serde_json::to_string_pretty(&settings).map_err(|e| {
                 AgentError::ConfigCreationFailed(format!(
                     "Failed to serialize Claude settings.json: {}",
@@ -2295,6 +2312,7 @@ mod tests {
             task_manager_socket: None,
             skill_files: vec![],
             system_prompt: None,
+            compaction: None,
         };
 
         // This should fail because no credentials are available
@@ -2355,6 +2373,7 @@ mod tests {
             task_manager_socket: None,
             skill_files: vec![],
             system_prompt: None,
+            compaction: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2480,6 +2499,7 @@ mod tests {
                 task_manager_socket: None,
                 skill_files: vec![],
                 system_prompt: None,
+                compaction: None,
             })
             .await
             .unwrap();
@@ -2654,6 +2674,7 @@ mod tests {
             task_manager_socket: None,
             skill_files: vec![],
             system_prompt: None,
+            compaction: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2718,6 +2739,7 @@ mod tests {
                 task_manager_socket: None,
                 skill_files: vec![],
                 system_prompt: None,
+                compaction: None,
             };
             let inherited_config = config.clone();
             let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2797,6 +2819,7 @@ mod tests {
             task_manager_socket: None,
             skill_files: vec![],
             system_prompt: None,
+            compaction: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2866,6 +2889,7 @@ mod tests {
             task_manager_socket: None,
             skill_files: vec![],
             system_prompt: None,
+            compaction: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2931,6 +2955,7 @@ mod tests {
             task_manager_socket: None,
             skill_files: vec![],
             system_prompt: None,
+            compaction: None,
         };
 
         let _cmd = agent.prepare_launch(config).await.unwrap();
@@ -2969,6 +2994,7 @@ mod tests {
             task_manager_socket: None,
             skill_files: vec![],
             system_prompt: None,
+            compaction: None,
         }
     }
 
@@ -3057,6 +3083,81 @@ mod tests {
             !cmd.as_std().get_args().any(|a| a == "--settings"),
             "isolated-HOME launch must not also pass --settings"
         );
+    }
+
+    /// EP16: the compaction observer hooks join the snapshot hook in the one
+    /// process-scoped settings document of a host-home launch, and never
+    /// reach the user's real settings file.
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_compaction_hooks_merge_with_the_snapshot_hook() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let real_home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let _home_guard = EnvVarGuard::set_home(real_home.path());
+        let _keychain_guard = EnvVarGuard::set("AH_DISABLE_KEYCHAIN_FALLBACK", "1");
+        let _anthropic_guard = EnvVarGuard::set("ANTHROPIC_API_KEY", "test-key");
+        let _recorder_guard = EnvVarGuard::remove("AH_RECORDER_IPC_SOCKET");
+
+        let log = work.path().join("compaction.log");
+        let mut config = snapshot_hook_launch_config(real_home.path(), work.path());
+        config.compaction = Some(crate::agent_compaction::CompactionLaunch::new(&log));
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let cmd = agent.prepare_launch(config).await.unwrap();
+
+        assert!(!real_home.path().join(".claude").join("settings.json").exists());
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let at = args.iter().position(|a| a == "--settings").expect("--settings");
+        let settings: serde_json::Value = serde_json::from_str(&args[at + 1]).unwrap();
+        assert!(settings["hooks"]["PostToolUse"].is_array(), "{settings}");
+        let observer = crate::agent_compaction::launch::hook_command(&log);
+        for event in ["PreCompact", "PostCompact"] {
+            assert_eq!(
+                settings["hooks"][event][0]["hooks"][0]["command"].as_str(),
+                Some(observer.as_str()),
+                "{event} in {settings}"
+            );
+        }
+    }
+
+    /// EP16: an isolated-HOME launch writes the compaction hooks into the
+    /// session HOME's settings file, with no snapshot hook needed.
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_isolated_home_writes_compaction_hooks() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let real_home = TempDir::new().unwrap();
+        let session_home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let _home_guard = EnvVarGuard::set_home(real_home.path());
+        let _keychain_guard = EnvVarGuard::set("AH_DISABLE_KEYCHAIN_FALLBACK", "1");
+        let _anthropic_guard = EnvVarGuard::set("ANTHROPIC_API_KEY", "test-key");
+        let _recorder_guard = EnvVarGuard::remove("AH_RECORDER_IPC_SOCKET");
+
+        let mut config = snapshot_hook_launch_config(session_home.path(), work.path());
+        config.snapshot_cmd = None;
+        config.compaction = Some(crate::agent_compaction::CompactionLaunch::new(
+            work.path().join("c.log"),
+        ));
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        agent.prepare_launch(config).await.unwrap();
+        let written = session_home.path().join(".claude").join("settings.json");
+        let settings: serde_json::Value =
+            serde_json::from_str(&tokio::fs::read_to_string(&written).await.unwrap()).unwrap();
+        assert!(settings["hooks"]["PreCompact"].is_array(), "{settings}");
+        assert!(settings["hooks"]["PostCompact"].is_array(), "{settings}");
+        assert!(settings["hooks"].get("PostToolUse").is_none());
     }
 
     /// Verifies status reports unavailable when Claude CLI is not found.
@@ -3646,6 +3747,7 @@ mod tests {
             task_manager_socket: None,
             skill_files: vec![],
             system_prompt: None,
+            compaction: None,
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -3719,6 +3821,7 @@ mod tests {
             task_manager_socket: None,
             skill_files: vec![],
             system_prompt: None,
+            compaction: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -3781,6 +3884,7 @@ mod tests {
             task_manager_socket: None,
             skill_files: vec![],
             system_prompt: None,
+            compaction: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -3852,6 +3956,7 @@ mod tests {
             task_manager_socket: None,
             skill_files: vec![],
             system_prompt: None,
+            compaction: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -3940,6 +4045,7 @@ mod tests {
             task_manager_socket: None,
             skill_files: vec![],
             system_prompt: None,
+            compaction: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -3992,6 +4098,7 @@ mod tests {
             task_manager_socket: None,
             skill_files: vec![],
             system_prompt: None,
+            compaction: None,
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4163,6 +4270,7 @@ mod tests {
                 task_manager_socket: None,
                 skill_files: vec![],
                 system_prompt: None,
+                compaction: None,
             })
             .await
             .expect("prepare_launch");

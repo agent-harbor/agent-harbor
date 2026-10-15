@@ -41,6 +41,7 @@ pub mod nodejs_interpreter;
 pub mod observed_events;
 pub mod onboard;
 pub mod push;
+pub mod recorder_control;
 pub mod remote_branches_enumerator;
 pub mod remote_repositories_enumerator;
 pub mod remote_workspace_files_enumerator;
@@ -52,6 +53,9 @@ pub mod server_lifecycle;
 pub mod session;
 pub mod session_forker;
 pub mod structured_prompt;
+// Compiled on every platform: `ah review` resolves its subject checkout
+// through it everywhere; only the Linux sandbox binds what it discovers.
+pub mod repository_isolation;
 // M13 — the identity an agent session runs as, and the fail-closed guard
 // that keeps a service-hosted daemon from spawning one with its own token.
 pub mod session_identity;

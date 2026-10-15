@@ -186,6 +186,20 @@ The following additional options are available (as of version 0.8.1):
 
 ### Support for custom hooks
 
+**Update (0.40.1):** Gemini CLI now has command hooks configured under `hooks` in
+`settings.json` (`BeforeTool`, `AfterTool`, `BeforeAgent`, `AfterAgent`,
+`BeforeModel`, `SessionStart`, `SessionEnd`, `PreCompress`, ...; enabled by
+`hooksConfig.enabled`, on by default). `PreCompress` carries `trigger` (`manual`
+for `/compress`, `auto`) and fires before every automatic compression **check**,
+including the ones that compress nothing; there is no end hook. A completed
+compression is shown in the TUI as "Chat history compressed from X to Y tokens."
+(`/compress`) or "Context compressed from X% to Y%." (automatic), and emitted as
+the `chat_compressed` stream event. `/compress` takes no argument and there is no
+compression-prompt setting. See
+[Persistent Agents](../Persistent-Agents.md#bounding-an-accumulating-agent-compaction).
+
+The rest of this section predates hooks:
+
 For Agent Time Travel feature (commands executed after every agent step), Gemini CLI does not appear to have built-in support for custom step-level hooks. However, it does support MCP-based extensibility and a rich extension system:
 
 1. **MCP Server Management**:

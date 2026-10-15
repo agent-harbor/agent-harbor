@@ -1,0 +1,95 @@
+#+TITLE: Hosted session snapshots cannot run on the session's executor
+
+* Issue
+  :PROPERTIES:
+  :status: open (the security defect is fixed by refusal in Batch P1; the hosted feature is missing)
+  :recorded: 2026-10-10
+  :observed_in: agent-harbor @ 853221c89 (defect measured); Batch P1 (refusal)
+  :area: ah-rest-server session snapshots, AgentHarborFS snapshot service, hosted multi-tenant mode
+  :END:
+
+* Observed
+
+  Since Batch P1 a hosted deployment refuses these routes with
+  `501 Not Implemented`. The refusal comes after the caller is authorized, so
+  another organization still gets `404`. It comes before any filesystem access
+  (`hosted_placement::refuse_server_filesystem`). The routes are:
+
+  - `POST /api/v1/sessions/{id}/fs-snapshots`, `/moments`, `/checkpoint` and
+    `/seek`;
+  - `POST /api/v1/snapshots`.
+
+  So a hosted session has no filesystem snapshots, moments, checkpoints or
+  seek views. `hosted_byo_session_snapshots_never_touch_the_servers_filesystem`
+  (`crates/ah-rest-server/tests/hosted_boot_pg.rs`) pins the refusal.
+
+  Before P1 the routes were a critical security defect. Measured at
+  853221c89 with scratch tests on the P1 `ByoCell` fixture: a served,
+  real-hosted, BYO-gated server, an ordinary member bearer, and a test-host
+  directory that holds `server-secret.txt`.
+
+  1. `POST /api/v1/tasks` with `workspace_path` set to that server directory.
+     A hosted session's workspace path names a directory on its executor, so
+     it is not checked against the server's filesystem.
+  2. `POST /api/v1/sessions/{id}/fs-snapshots` snapshotted the directory ON THE
+     SERVER (`201`).
+  3. `GET /api/v1/agentharborfs/snapshots/{id}/manifest` listed
+     `server-secret.txt`, and `GET /api/v1/agentharborfs/blobs/b3/{hash}`
+     returned its content (`200`).
+  4. `POST /api/v1/sessions/{id}/seek` materialized the snapshot under
+     `<parent of the path>/.ah-session-seek/…` on the server (`200`). That is a
+     write next to any server directory the process can write.
+
+  ```text
+  P1MEASURE2 fs-snapshots status=201 Created
+  P1MEASURE2 moments status=201 Created
+  P1MEASURE2 checkpoint status=201 Created
+  P1MEASURE2 blob status=200 OK contains_secret=true
+  P1MEASURE2 seek status=200 OK mount=C:/ah-temp/…/.tmpXCPk3g/.ah-session-seek/c092c71e-…/000001a122f85b960000000000000003 server_write=true
+  ```
+
+  With P1's fix reverted (control `c13_server_fs`), the regression fails at
+  the first route with `201` instead of `501`.
+
+* Expected
+
+  The server role "Does NOT mutate user filesystems". The executor role
+  materializes workspaces (`specs/REST-Service/API.md`, /Single-topology
+  architecture/). A hosted session's workspace, and therefore its snapshots,
+  live on its executor. Session-Sharing M15 already delegates a session's
+  recording moments to the executor over the pull-RPC channel.
+
+* Evidence
+
+  The measurements above were taken with scratch tests that are not
+  committed. Each used the `ByoCell` fixture in
+  `crates/ah-rest-server/tests/hosted_boot_pg.rs` and ran on
+  `scripts/with-ephemeral-postgres.sh` (PostgreSQL 16.14) at plain
+  853221c89. The committed regression is
+  `hosted_byo_session_snapshots_never_touch_the_servers_filesystem`. At
+  853221c89 it fails with `201` on the first route. With P1 it passes. It
+  fails again under control `c13_server_fs`, which disables the refusal.
+
+* Suggested direction
+
+  Take hosted snapshots, moments, checkpoints and seek views on the session's
+  executor. This needs pull-RPC verbs, together with the executor-side fork that
+  `issues/2026-10-10-a-hosted-session-cannot-be-branched-on-its-executor.org`
+  needs. The server keeps only the registry entry.
+
+  Reviewed for the same class (Batch P1 review, 2026-10-12): the
+  `workspacePath` form of `POST /api/v1/snapshots` admits only the root of a
+  repository registered to the organization, and no REST, ACP or gRPC path
+  writes a `repos` row (the only writer is the local CLI's
+  `DatabaseManager::get_or_create_repo`), so a tenant cannot name a server
+  path through it. AgentHarborFS branches allocate in the server's own
+  storage root (`workspace_path: None`) and their file routes validate
+  relative paths. Imports have a separate blob-visibility defect:
+  `issues/2026-10-12-an-ahr-import-manifest-makes-any-stored-blob-readable.org`.
+  The task-state routes are
+  `issues/2026-10-12-hosted-task-state-is-not-served-from-the-sessions-executor.org`.
+
+* Related
+
+  `specs/Hosted-Tenant-Isolation.md`, /Enforcement gaps/ and /Hosted session
+  placement/.

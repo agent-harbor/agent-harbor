@@ -11,6 +11,7 @@ pub mod admission;
 pub mod branch_workspaces;
 pub mod command_journal;
 pub mod commands;
+pub mod compaction_events;
 pub mod config_files;
 pub mod config_fragments;
 pub mod connection;

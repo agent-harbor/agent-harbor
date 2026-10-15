@@ -1760,11 +1760,28 @@ impl SessionStore {
     /// The session is automatically assigned to the tenant from the TenantContext.
     pub async fn insert(&self, record: &SessionRecord) -> crate::Result<()> {
         let mut tx = self.begin_operation().await?;
+        self.insert_on(tx.as_mut(), record).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// [`Self::insert`] on a caller-owned connection, normally the session
+    /// org's signed transaction ([`crate::Database::begin_tenant_tx`]), so the
+    /// row commits or rolls back together with the caller's other writes.
+    ///
+    /// A hosted session is placed this way: its row, its launch parameters and
+    /// its executor assignment are one transaction, so no replica ever sees a
+    /// `queued` session without the placement that says where it runs.
+    pub async fn insert_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        record: &SessionRecord,
+    ) -> crate::Result<()> {
         // The task handler and its polymorphic SessionStore can persist the same
         // session in either order. Use a portable, tenant-fenced UPSERT: unlike
         // SQLite's INSERT OR REPLACE it works on Postgres and does not delete the
         // existing row (which could trigger cascades).
-        let tenant_id_expression = if crate::db_time::conn_is_postgres(tx.as_mut()) {
+        let tenant_id_expression = if crate::db_time::conn_is_postgres(&mut *conn) {
             "CAST(? AS UUID)"
         } else {
             "?"
@@ -1818,7 +1835,7 @@ impl SessionStore {
             WHERE sessions.org_id = excluded.org_id
             "#
         );
-        let sql = portable_conn(tx.as_mut(), &template);
+        let sql = portable_conn(&mut *conn, &template);
         let result = sqlx::query(&sql)
             .bind(&record.id)
             .bind(self.tenant.org_id().as_str())
@@ -1854,14 +1871,13 @@ impl SessionStore {
             .bind(&record.starting_point_selection_kind)
             .bind(&record.starting_point_artifact_identity)
             .bind(&record.starting_point_fallback_reason)
-            .execute(tx.as_mut())
+            .execute(&mut *conn)
             .await?;
         if result.rows_affected() != 1 {
             return Err(crate::Error::generic(
                 "session id already belongs to another tenant",
             ));
         }
-        tx.commit().await?;
         Ok(())
     }
 
@@ -2677,7 +2693,20 @@ impl<'a> TaskLaunchParamsStore<'a> {
     /// The record is automatically assigned to the tenant from the TenantContext.
     pub async fn insert(&self, record: &TaskLaunchParamsRecord) -> crate::Result<i64> {
         let mut tx = self.begin_operation().await?;
-        let tenant_id_expression = if crate::db_time::conn_is_postgres(tx.as_mut()) {
+        let id = self.insert_on(tx.as_mut(), record).await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// [`Self::insert`] on a caller-owned connection, normally the org's signed
+    /// transaction, so the launch parameters commit together with the session
+    /// they belong to (see [`SessionStore::insert_on`]).
+    pub async fn insert_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        record: &TaskLaunchParamsRecord,
+    ) -> crate::Result<i64> {
+        let tenant_id_expression = if crate::db_time::conn_is_postgres(&mut *conn) {
             "CAST(? AS UUID)"
         } else {
             "?"
@@ -2688,7 +2717,7 @@ impl<'a> TaskLaunchParamsStore<'a> {
             VALUES ({tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
             "#
         );
-        let sql = portable_conn(tx.as_mut(), &template);
+        let sql = portable_conn(&mut *conn, &template);
         let row = sqlx::query(&sql)
             .bind(self.tenant.org_id().as_str())
             .bind(&record.session_id)
@@ -2703,10 +2732,9 @@ impl<'a> TaskLaunchParamsStore<'a> {
             .bind(&record.browser_profile)
             .bind(&record.chatgpt_username)
             .bind(&record.codex_workspace)
-            .fetch_one(tx.as_mut())
+            .fetch_one(&mut *conn)
             .await?;
         let id: i64 = row.try_get(0)?;
-        tx.commit().await?;
         Ok(id)
     }
 

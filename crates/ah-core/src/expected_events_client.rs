@@ -296,6 +296,12 @@ pub struct LlmApiCallData {
     /// JSON of the request's `ah_llm_cost::CacheObservation` (cache directives
     /// and prefix fingerprints); empty when the request body was not seen.
     pub cache_observation_json: Vec<u8>,
+    /// EP16: the remote compaction protocol the request used
+    /// (`llm_api_proxy::compaction::RemoteCompaction::label`:
+    /// `responses_compact` or `compaction_trigger`), UTF-8; empty for every
+    /// ordinary request, a local compaction included. A remote compaction
+    /// reads none of the substrate's compaction instructions.
+    pub remote_compaction: Vec<u8>,
 }
 
 impl LlmApiCallData {
@@ -773,6 +779,7 @@ mod tests {
             cache_write_5m_tokens: 100,
             cache_write_1h_tokens: 200,
             cache_observation_json: br#"{"schemaVersion":1}"#.to_vec(),
+            remote_compaction: b"compaction_trigger".to_vec(),
         };
         let request = ExpectedEventRequest::LlmApiCall(data.clone());
 

@@ -47,6 +47,9 @@ ah-credentials = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-extensions = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
+# EP16: a compaction record's context tokens are the prompt tokens of the
+# typed usage EP14's normaliser fills.
+ah-llm-cost = { workspace = true }
 ah-plugin-protocol = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-scenario-format = { workspace = true }

@@ -1054,6 +1054,79 @@ impl TaskExecutor for AgentHarborExecutor {
 /// Path to the manager harness CLI script relative to the installation root.
 const MANAGER_HARNESS_SCRIPT: &str = "packages/workspace-manager-harness/dist/cli.js";
 
+/// The manager harness script this host runs: `AH_MANAGER_HARNESS_SCRIPT` when
+/// it names an existing file, otherwise the development-checkout default
+/// (`packages/workspace-manager-harness/dist/cli.js`, relative to the working
+/// directory). The default is not part of any packaged install; a host that
+/// runs the harness outside a checkout sets the variable.
+pub fn resolve_manager_harness_script() -> PathBuf {
+    if let Ok(path) = std::env::var("AH_MANAGER_HARNESS_SCRIPT") {
+        let path = PathBuf::from(path);
+        if path.exists() {
+            tracing::debug!(path = %path.display(), "Using manager harness from AH_MANAGER_HARNESS_SCRIPT");
+            return path;
+        }
+        tracing::warn!(
+            path = %path.display(),
+            "AH_MANAGER_HARNESS_SCRIPT set but file not found, falling back to default"
+        );
+    }
+    PathBuf::from(MANAGER_HARNESS_SCRIPT)
+}
+
+/// One launch of the manager harness: the program, its arguments and the
+/// environment the interpreter itself needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagerHarnessInvocation {
+    /// The Node.js (or Electron-as-Node) interpreter.
+    pub program: PathBuf,
+    /// The harness script followed by its options.
+    pub args: Vec<String>,
+    /// Interpreter environment (for example `ELECTRON_RUN_AS_NODE=1`).
+    pub env: Vec<(String, String)>,
+}
+
+/// The command line that runs the manager harness for one task.
+///
+/// The ONE spelling of the harness's command line, shared by the in-server
+/// `manager-harness` engine ([`ManagerHarnessExecutor`]) and by an executor
+/// that runs the harness as its `manager-harness` agent when a hosted
+/// deployment places the task there. `api_url` is the REST base the harness
+/// calls (`.../api/v1`); `parent_session_id` is the session its sub-sessions
+/// fan their events out to.
+pub fn manager_harness_invocation(
+    nodejs: &NodejsCommand,
+    script: &Path,
+    task: &str,
+    workspace: &Path,
+    api_url: &str,
+    llm_endpoint: Option<&str>,
+    parent_session_id: Option<&str>,
+) -> ManagerHarnessInvocation {
+    let mut args = vec![
+        script.display().to_string(),
+        "--task".to_string(),
+        task.to_string(),
+        "--workspace".to_string(),
+        workspace.display().to_string(),
+        "--api-url".to_string(),
+        api_url.to_string(),
+    ];
+    if let Some(endpoint) = llm_endpoint {
+        args.push("--llm-endpoint".to_string());
+        args.push(endpoint.to_string());
+    }
+    if let Some(parent_id) = parent_session_id {
+        args.push("--parent-session-id".to_string());
+        args.push(parent_id.to_string());
+    }
+    ManagerHarnessInvocation {
+        program: nodejs.path.clone(),
+        args,
+        env: nodejs.env_vars.clone(),
+    }
+}
+
 /// Executor that runs the TypeScript manager harness.
 ///
 /// The manager harness gives an LLM programmatic access to Agent Harbor's
@@ -1111,26 +1184,10 @@ impl ManagerHarnessExecutor {
         self.server_port
     }
 
-    /// Resolve the path to the manager harness CLI JavaScript entry point.
-    ///
-    /// Resolution order:
-    /// 1. `AH_MANAGER_HARNESS_SCRIPT` environment variable (for dev/test overrides)
-    /// 2. Default path `packages/workspace-manager-harness/dist/cli.js` (development)
+    /// Resolve the path to the manager harness CLI JavaScript entry point
+    /// ([`resolve_manager_harness_script`]).
     fn resolve_harness_script_path(&self) -> ExecutorResult<PathBuf> {
-        if let Ok(path) = std::env::var("AH_MANAGER_HARNESS_SCRIPT") {
-            let path = PathBuf::from(path);
-            if path.exists() {
-                tracing::debug!(path = %path.display(), "Using manager harness from AH_MANAGER_HARNESS_SCRIPT");
-                return Ok(path);
-            }
-            tracing::warn!(
-                path = %path.display(),
-                "AH_MANAGER_HARNESS_SCRIPT set but file not found, falling back to default"
-            );
-        }
-
-        let path = PathBuf::from(MANAGER_HARNESS_SCRIPT);
-        Ok(path)
+        Ok(resolve_manager_harness_script())
     }
 }
 
@@ -1178,33 +1235,19 @@ impl TaskExecutor for ManagerHarnessExecutor {
         );
 
         // Step 3: Build the command
-        let mut cmd = Command::new(&self.nodejs_command.path);
-
-        cmd.arg(&harness_script_path);
-
-        // Add task configuration as command-line arguments.
-        cmd.arg("--task");
-        cmd.arg(&config.task_prompt);
-
-        cmd.arg("--workspace");
-        cmd.arg(&config.working_dir);
-
-        // Tell the manager harness where the REST API is.
-        cmd.arg("--api-url");
-        cmd.arg(format!("http://127.0.0.1:{}/api/v1", server_port));
-
-        // Add LLM provider configuration if specified
-        if let Some(ref llm) = config.llm_provider {
-            cmd.arg("--llm-endpoint").arg(llm.base_url.as_str());
-        }
-
-        // Add max turns (use default if not specified)
-        // The CLI defaults to 50, so only pass if we want to override.
-
-        // Add parent session ID for event fan-out
-        if let Some(ref parent_id) = config.parent_session_id {
-            cmd.arg("--parent-session-id").arg(parent_id);
-        }
+        let invocation = manager_harness_invocation(
+            &self.nodejs_command,
+            &harness_script_path,
+            &config.task_prompt,
+            &config.working_dir,
+            // Tell the manager harness where the REST API is.
+            &format!("http://127.0.0.1:{}/api/v1", server_port),
+            config.llm_provider.as_ref().map(|llm| llm.base_url.as_str()),
+            // Parent session ID for event fan-out
+            config.parent_session_id.as_deref(),
+        );
+        let mut cmd = Command::new(&invocation.program);
+        cmd.args(&invocation.args);
 
         // Set working directory — OS cwd and `$PWD` together. The loop driver is
         // a Node program that shells out to the project's own build/test
@@ -1215,7 +1258,7 @@ impl TaskExecutor for ManagerHarnessExecutor {
         scrub_agent_harbor_env(&mut cmd);
 
         // Add environment variables from the Node.js command (e.g., ELECTRON_RUN_AS_NODE)
-        for (key, value) in &self.nodejs_command.env_vars {
+        for (key, value) in &invocation.env {
             cmd.env(key, value);
         }
 

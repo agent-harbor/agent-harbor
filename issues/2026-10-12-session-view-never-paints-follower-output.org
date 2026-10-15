@@ -1,0 +1,49 @@
+#+TITLE: `ah session view` draws its first frame and never paints the session's terminal output
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor fix/recorder-daemon-channel working tree on 65cd9e60a
+  :area: crates/ah-tui/src/agent_session_loop.rs (run_session_viewer, follower deps), crates/ah-cli/src/session_cmd.rs (handle_session_view)
+  :END:
+
+* Observed
+
+  A plain recorded session with its own session socket — no daemon or
+  WebSocket in the path:
+
+  #+begin_src sh
+  ah agent record --headless --session-id viewsock01 --session-socket "$S" -o x.ahr -- \
+    sh -c 'i=0; while [ $i -lt 40 ]; do echo SOCKET-VIEW-MARKER $i; i=$((i+1)); done; sleep 30' &
+  script -q -f -e -c "stty cols 120 rows 40; exec ah session view viewsock01 --session-socket $S" view.txt
+  #+end_src
+
+  After 8 s the transcript is 7673 bytes: one frame (`┌Terminal (114x28)`,
+  the task-entry footer, `28/41 ↕`) and no occurrence of `SOCKET-VIEW-MARKER`.
+  The same session followed through the library entry points `ah session view`
+  uses (`resolve_session_view_stream` + `follow_session_view_stream`) delivers
+  the marker on the viewer's PTY channel within seconds
+  (`crates/ah-cli/tests/recorder_daemon_channel.rs`, `follow_through_daemon`),
+  so the bytes reach the viewer process and are not painted.
+
+* Expected
+
+  `specs/CLI/session.md` § "ah session view": "the native PTY-passthrough
+  viewer's byte source is the follower
+  (`show_execution::run_follower_with_options`), so live output is inherent
+  (there is no `--follow` flag)".
+
+* Evidence
+
+  Measured, not traced: the transcript stops growing after the first frame,
+  which suggests the viewer loop does not redraw on follower bytes (or feeds
+  them somewhere the pane does not read). `crates/ah-cli/tests/session_view.rs`
+  asserts only the channel, never a rendered frame, which is how this went
+  unnoticed.
+
+* Suggested direction
+
+  Add a rendered-frame assertion (the `script(1)` harness in
+  `recorder_daemon_channel.rs` already drives the real binary in a sized pty),
+  then find where `feed_pty_bytes` output fails to trigger a redraw.

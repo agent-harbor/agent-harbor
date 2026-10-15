@@ -1,0 +1,36 @@
+#+TITLE: A passing reviewer can leave execution warnings and unapplied fixes without an actionable run report
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: installed ah 0.6.7 (/nix/store/ss7hbc2j4amc7x7gm7cdlhqs2qhb1w18-agent-harbor-0.6.7), review run fcf02fda; still true by reading agent-harbor after fix/sandbox-keeps-the-git-dir
+  :area: the reviewer report schema (=warnings=, =fixes_applied=), crates/ah-cli/src/session_report.rs (SessionReport::next_action)
+  :END:
+
+* Observed
+
+  Follow-up to run =fcf02fda-449e-4de0-854e-14153b631c49=: its four
+  reviewers returned =pass= despite reporting that they could not execute
+  tests. Their JSON contained 22 warnings and an unapplied patch at
+  =target/ah-review/<run>/concurrency-defer-termination.patch=. The report
+  said "next: nothing — every worker passed".
+
+  The fix that closed
+  =2026-10-12-a-review-whose-reviewers-could-not-run-anything-reports-every-worker-passed.org=
+  added a setup check of the subject repository and kept failed and cancelled
+  reviewer outcomes. That fixes the repository failure and the wrong tally. They do not interpret
+  execution warnings or enumerate uncommitted fix artifacts when the reviewer
+  explicitly returns =pass=.
+
+* Expected
+
+  =specs/CLI/review.md= names =ah session report= as the single advertised way
+  to read a run. It should expose actionable warnings and unapplied fixes, and
+  distinguish verified passes from reviews unable to execute required checks.
+
+* Suggested direction
+
+  Introduce a structured execution/verification outcome in reviewer reports;
+  surface warnings and fix artifact paths in the run report and next action.
+  Do not infer authoritative failure state by parsing the reviewer's prose.

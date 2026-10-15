@@ -17,7 +17,7 @@
 //!
 //! The rule implemented here: the agent sees the launcher's cache locations.
 //! Only the cache locations listed by the sandbox's default tool-cache table
-//! ([`sandbox_core::policy::DEFAULT_TOOL_CACHE_DIRS`], Local-Sandboxing-on-Linux
+//! ([`sandbox_fs::policy::DEFAULT_TOOL_CACHE_DIRS`], Local-Sandboxing-on-Linux
 //! §5.4.1) that are named by an environment variable are considered:
 //!
 //! - `XDG_CACHE_HOME` is always set: the launcher's value, or the launcher's
@@ -43,7 +43,9 @@
 
 use std::path::{Path, PathBuf};
 
-use sandbox_core::policy::{DEFAULT_TOOL_CACHE_DIRS, is_normalized_absolute};
+// From `sandbox-fs` directly: `sandbox-core` (which re-exports it) is Linux-only,
+// and the managed home exists on every platform.
+use sandbox_fs::policy::{DEFAULT_TOOL_CACHE_DIRS, is_normalized_absolute};
 
 /// The XDG base directory for non-essential, regenerable data.
 pub const XDG_CACHE_HOME: &str = "XDG_CACHE_HOME";

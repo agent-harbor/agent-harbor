@@ -1,0 +1,41 @@
+#+TITLE: Inside a sandbox, a socket-path directory owned by another host user passes as root-owned
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-14
+  :observed_in: agent-harbor fix/recorder-daemon-channel (W1 host review round 3 of 397298971, warning 1), read from the source
+  :area: crates/ah-core/src/task_manager_wire.rs (validate_scoped_socket_directory, owner_is_unmapped_in_this_user_namespace)
+  :END:
+
+* Observed
+
+  ~validate_scoped_socket_directory~ accepts a path component owned by root,
+  by the current user, or — since 6f065c02e — by the overflow uid when this
+  process runs in a user namespace that does not map it. Inside an Agent
+  Harbor sandbox (~uid_map = "<uid> <uid> 1"~) the kernel reports *every*
+  unmapped host owner as the overflow uid: host root (~/~, ~/run~,
+  ~/var/tmp~, which is why the exception exists) but equally a directory
+  owned by host ~nobody~ or by another host user. Such a directory is then
+  trusted like a root-owned one, although its owner can rename or replace
+  entries in it (a sticky directory owned by another user passes the mode
+  check too).
+
+  Exploiting it needs another host account (or a service account) to own an
+  ancestor of the socket directory a sandboxed ~ah~ allocates — the caller's
+  host-side launch refuses the same path, but a socket base chosen inside the
+  sandbox (~AH_SOCKET_DIR~, a nested ~ah agent record~) is checked only there.
+
+* Expected
+
+  Trust an unmapped owner only where the host-side owner is root.
+
+* Why it is not fixed in round 3
+
+  From inside the user namespace the host owner cannot be read: ~stat~,
+  ~statx~ and ~/proc~ all report the overflow uid, and the sandbox has no
+  view of the parent namespace's processes. A fix needs the unsandboxed
+  launcher to vouch for the path — for example, hand the sandbox an
+  ~O_PATH~ descriptor of a socket base it validated host-side and make the
+  scoped allocator create its directories relative to that descriptor
+  (~openat~/~mkdirat~), so no ancestor is resolved inside the sandbox at all.

@@ -23,7 +23,7 @@ use crate::viewer::{
 };
 use ah_agents::{CommandTraceBridge, CommandTraceBridgeConfig};
 use ah_core::task_manager::SessionEvent as CoreSessionEvent;
-use ah_core::task_manager_ipc::{BoxedIpcStream, IpcListener, connect as ipc_connect};
+use ah_core::task_manager_ipc::{IpcListener, connect as ipc_connect};
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_recorder::{
@@ -83,7 +83,6 @@ use std::sync::{
 };
 use std::thread;
 use tokio::io::AsyncWriteExt;
-type OwnedWriteHalf = tokio::io::WriteHalf<BoxedIpcStream>;
 #[cfg(unix)]
 use tokio::signal;
 use tokio::{
@@ -1723,6 +1722,30 @@ fn capture_artifact_encoder(out_dir: &Path) -> ah_llm_cost::ObservationEncoder {
     ah_llm_cost::ObservationEncoder::new(format!("capture-artifacts:{}", out_dir.display()))
 }
 
+/// The EP16 remote-compaction label of a captured request, mirroring
+/// `llm_api_proxy::compaction::remote_compaction` (this crate does not depend
+/// on the proxy): `responses_compact` for the `/responses/compact` endpoint,
+/// `compaction_trigger` for a Responses input carrying that item, else empty.
+fn remote_compaction_label(path: &str, request: Option<&serde_json::Value>) -> Vec<u8> {
+    let path = path.split('?').next().unwrap_or(path).trim_end_matches('/');
+    if path.ends_with("/responses/compact") {
+        return b"responses_compact".to_vec();
+    }
+    let triggered = request
+        .and_then(|body| body.get("input"))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("type").and_then(serde_json::Value::as_str) == Some("compaction_trigger")
+            })
+        });
+    if triggered {
+        b"compaction_trigger".to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
 fn llm_api_call_data_from_capture(
     capture: &RequestCaptureRecord,
     request_body: &[u8],
@@ -1794,6 +1817,9 @@ fn llm_api_call_data_from_capture(
         cache_write_5m_tokens: breakdown.cache_write_5m,
         cache_write_1h_tokens: breakdown.cache_write_1h,
         cache_observation_json,
+        // A remote compaction (EP16) is a Responses request to the compaction
+        // endpoint, or one whose input carries a `compaction_trigger` item.
+        remote_compaction: remote_compaction_label(&capture.path, request_json.as_ref()),
     })
 }
 
@@ -2139,6 +2165,31 @@ fn session_event_from_llm_api_call(
 #[cfg(test)]
 mod request_capture_record_tests {
     use super::*;
+
+    /// EP16: the recorder's reconstruction labels remote compactions as the
+    /// proxy does.
+    #[test]
+    fn remote_compaction_label_matches_the_proxy() {
+        assert_eq!(
+            remote_compaction_label("/v1/responses/compact", None),
+            b"responses_compact"
+        );
+        assert_eq!(
+            remote_compaction_label(
+                "/v1/responses",
+                Some(&serde_json::json!({"input": [{"type": "compaction_trigger"}]}))
+            ),
+            b"compaction_trigger"
+        );
+        assert!(
+            remote_compaction_label(
+                "/v1/responses",
+                Some(&serde_json::json!({"input": [{"type": "compaction", "encrypted_content": "x"}]}))
+            )
+            .is_empty()
+        );
+        assert!(remote_compaction_label("/v1/messages", None).is_empty());
+    }
 
     fn llm_call(
         raw_usage_json: serde_json::Value,
@@ -4655,10 +4706,13 @@ async fn setup_session_socket(
                     }
                     continue;
                 }
-                accepted = listener.accept() => accepted,
+                accepted = listener.accept_with_peer() => accepted,
             };
             match accepted {
-                Ok(stream) => {
+                Ok((stream, peer)) => {
+                    // Anyone who can reach the socket may follow the output;
+                    // only an unsandboxed process may steer the session.
+                    let steering = ah_core::recorder_control::authorize_steering(&peer);
                     let session_socket = session_socket_main.clone();
                     let inject_tx = inject_tx.clone();
                     let signal_tx = signal_tx.clone();
@@ -4743,6 +4797,19 @@ async fn setup_session_socket(
                                 }
                                 message = TaskManagerMessage::read_from(&mut reader) => message,
                             };
+                            if let (
+                                Ok(
+                                    TaskManagerMessage::InjectInput(_)
+                                    | TaskManagerMessage::Signal(_)
+                                    | TaskManagerMessage::PtyResize(_)
+                                    | TaskManagerMessage::DeliverQuestionAnswer(_),
+                                ),
+                                Err(refusal),
+                            ) = (&message, &steering)
+                            {
+                                warn!(%refusal, "Ignoring a session-socket control frame from a sandboxed follower");
+                                continue;
+                            }
                             match message {
                                 Ok(TaskManagerMessage::InjectInput(bytes)) => {
                                     let _ = inject_tx.send(bytes);
@@ -6148,98 +6215,41 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         }
     }
 
-    let mut events_sender: Option<OwnedWriteHalf> = if let Some(task_manager_socket) =
-        args.task_manager_socket.as_ref()
-    {
-        debug!(
-            "Setting up task manager socket for event streaming, path: {}",
-            task_manager_socket
-        );
-        // Connect to the task manager socket
-        match ipc_connect(std::path::Path::new(task_manager_socket)).await {
-            Ok(stream) => {
-                // First, send the session ID (length-prefixed)
-                let session_id = args.session_id.as_ref().unwrap_or(&"unknown".to_string()).clone();
-                let session_id_bytes = session_id.as_bytes();
-                let session_id_len = session_id_bytes.len() as u32;
-                let len_bytes = session_id_len.to_le_bytes();
-
-                let (mut reader, mut writer) = tokio::io::split(stream);
-
-                if let Err(e) = writer.write_all(&len_bytes).await {
-                    warn!(
-                        "Failed to send session ID length to task manager socket: {}",
-                        e
-                    );
-                    None
-                } else if let Err(e) = writer.write_all(session_id_bytes).await {
-                    warn!("Failed to send session ID to task manager socket: {}", e);
-                    None
-                } else {
-                    info!("Task manager event streaming socket established");
-
-                    // Spawn listener for inbound inject messages
-                    let inject_tx = tm_inject_tx.clone();
-                    let signal_tx = tm_signal_tx.clone();
-                    tokio::spawn(async move {
-                        loop {
-                            match TaskManagerMessage::read_from(&mut reader).await {
-                                Ok(TaskManagerMessage::InjectInput(bytes)) => {
-                                    let _ = inject_tx.send(bytes);
-                                }
-                                Ok(TaskManagerMessage::Signal(sig)) => {
-                                    let _ = signal_tx.send(sig);
-                                }
-                                Ok(TaskManagerMessage::SendPrompt(_))
-                                | Ok(TaskManagerMessage::SessionEvent(_))
-                                | Ok(TaskManagerMessage::SessionEventSeq(_))
-                                | Ok(TaskManagerMessage::PtyData(_))
-                                | Ok(TaskManagerMessage::PtyResize(_))
-                                | Ok(TaskManagerMessage::CommandChunk(_))
-                                | Ok(TaskManagerMessage::PtyExit(_))
-                                | Ok(TaskManagerMessage::ExitStatus(_))
-                                | Ok(TaskManagerMessage::SessionFileEvent(_))
-                                | Ok(TaskManagerMessage::RegisterSession(_))
-                                | Ok(TaskManagerMessage::RegisterRunner(_))
-                                | Ok(TaskManagerMessage::PassthroughPing(_))
-                                | Ok(TaskManagerMessage::PassthroughPong(_))
-                                | Ok(TaskManagerMessage::BacklogFloor(_))
-                                | Ok(TaskManagerMessage::RegisterPromptSubscriber(_))
-                                | Ok(TaskManagerMessage::SendPromptOperation(_))
-                                | Ok(TaskManagerMessage::PromptDeliveryAck(_))
-                                | Ok(TaskManagerMessage::PromptSubscriberReady(_))
-                                | Ok(TaskManagerMessage::TerminalStatusPublished(_))
-                                | Ok(TaskManagerMessage::ProducerDrained(_))
-                                | Ok(TaskManagerMessage::DeliverQuestionAnswer(_)) => {
-                                    // PTY recorder doesn't handle SendPrompt — that's
-                                    // for the ACP launcher's socket reader.
-                                    // DeliverQuestionAnswer arrives on the session
-                                    // socket (setup_session_socket), not here.
-                                    // Recorder should not receive the rest; ignore.
-                                }
-                                Err(e) => {
-                                    warn!("Task manager socket read failed: {}", e);
-                                    break;
-                                }
-                            }
-                        }
-                    });
-
-                    Some(writer)
-                }
+    // The recorder's control connection: terminal frames to the task manager,
+    // `InjectInput` / `Signal` / `PtyResize` back. The agent shares this socket
+    // (`AH_TASK_MANAGER_SOCKET` above) but cannot register on it: the task
+    // manager only accepts a process the kernel attests runs outside every
+    // sandbox, which this recorder does and its agent does not (see
+    // `ah_core::recorder_control`). The capability minted here identifies this
+    // recorder across the link's reconnects, e.g. after a daemon restart.
+    let control_link: Option<crate::recorder_control_link::RecorderControlLink> =
+        match (args.task_manager_socket.as_ref(), args.session_id.as_ref()) {
+            (Some(task_manager_socket), Some(session_id)) => {
+                let capability = ah_core::recorder_control::RecorderControlCapability::mint();
+                Some(crate::recorder_control_link::RecorderControlLink::spawn(
+                    crate::recorder_control_link::LinkConfig {
+                        socket: PathBuf::from(task_manager_socket),
+                        session_id: session_id.clone(),
+                        session_socket: args.session_socket.as_ref().map(PathBuf::from),
+                        capability,
+                        start_offset: 0,
+                    },
+                    crate::recorder_control_link::InboundRoutes {
+                        inject: tm_inject_tx.clone(),
+                        signal: tm_signal_tx.clone(),
+                        resize: session_resize_tx.clone(),
+                    },
+                ))
             }
-            Err(e) => {
-                warn!(
-                    "Failed to connect to task manager socket {}: {}",
-                    task_manager_socket, e
-                );
+            (Some(_), None) => {
+                warn!("no session id: this recorder cannot register a control connection");
                 None
             }
-        }
-    } else {
-        debug!("No task manager socket requested");
-        None
-    };
+            (None, _) => {
+                debug!("No task manager socket requested");
+                None
+            }
+        };
 
     // AHR-Event-Fusion spec hooks_available policy:
     //   - hooks available → shim snapshots suppressed (hooks are more precise)
@@ -8205,11 +8215,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         // guarantees the local task manager can transition the dashboard card into
                         // a terminal state (Stop → Clear) even when the agent doesn't emit an
                         // explicit completion status.
-                        if let Some(sender) = events_sender.as_mut() {
-                            let msg = TaskManagerMessage::ExitStatus(exit_code);
-                            if let Err(e) = msg.write_to(sender).await {
-                                warn!("Failed to send ExitStatus message: {}", e);
-                            }
+                        if let Some(link) = control_link.as_ref() {
+                            link.send_frame(TaskManagerMessage::ExitStatus(exit_code)).await;
                         }
 
                         // Followers (passthrough mode) should exit immediately rather than waiting
@@ -8245,6 +8252,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             warn!(%error, "Ignoring invalid PTY resize event");
                             continue;
                         }
+                        // Where this output lands in the recording's PTY stream:
+                        // every branch below records all of it, in order.
+                        let pty_offset_before = session.current_byte_offset();
                         needs_redraw = true;
                         if let PtyEvent::Data(ref data) = pty_event {
                             last_pty_output_at = Some(std::time::Instant::now());
@@ -8640,16 +8650,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             }
                         }
 
-                        // Forward PTY data over task manager socket for followers
-                        if let Some(sender) = events_sender.as_mut() {
+                        // Forward PTY data over task manager socket for followers,
+                        // with the PTY offset it was recorded at.
+                        if let Some(link) = control_link.as_ref() {
                             match &pty_event {
-                                PtyEvent::Data(data) => {
-                                    let _ = TaskManagerMessage::PtyData(data.clone()).write_to(sender).await;
-                                }
-                                PtyEvent::Resize { cols, rows } => {
-                                    let resize = TaskManagerMessage::PtyResize((*cols, *rows));
-                                    let _ = resize.write_to(sender).await;
-                                }
+                                PtyEvent::Data(data) => link.forward_pty(pty_offset_before, data),
+                                PtyEvent::Resize { cols, rows } => link
+                                    .forward_frame(TaskManagerMessage::PtyResize((*cols, *rows))),
                                 _ => {}
                             }
                         }
@@ -8721,14 +8728,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             // if the PTY event stream closes without delivering an Exit event.
                             let exit_code = u32::MAX;
 
-                            if let Some(sender) = events_sender.as_mut() {
-                                let msg = TaskManagerMessage::ExitStatus(exit_code);
-                                if let Err(e) = msg.write_to(sender).await {
-                                    warn!(
-                                        "Failed to send ExitStatus after PTY channel closed: {}",
-                                        e
-                                    );
-                                }
+                            if let Some(link) = control_link.as_ref() {
+                                link.send_frame(TaskManagerMessage::ExitStatus(exit_code)).await;
                             }
 
                             if let Some(sock) = session_socket_broadcast.as_ref() {
@@ -9050,6 +9051,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     ipc_server.shutdown().await;
     if let Some(mut server) = session_socket_server.take() {
         server.shutdown().await;
+    }
+
+    // Deliver the control link's last frames (the child's exit) and close it:
+    // nothing reaches this session's PTY any more.
+    if let Some(link) = control_link {
+        link.close(Duration::from_secs(5)).await;
     }
 
     // Finalize recording
@@ -11285,6 +11292,83 @@ mod session_socket_tests {
             .open(&log_path)
             .and_then(|mut log| std::io::Write::write_all(&mut log, b"result=ok\n"))
             .expect("append descriptor-pressure test result");
+    }
+
+    /// W1 host review of 68cdafdf8, item 4: the follower socket obeyed
+    /// `InjectInput` / `Signal` / `DeliverQuestionAnswer` from any process
+    /// that reached it. A sandboxed connector (a new user and PID namespace,
+    /// as every sandbox runs its workload) is ignored; the same frames from
+    /// this — unsandboxed — process still steer the session.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_sandboxed_follower_cannot_steer_the_session() {
+        let dir = tempdir().expect("tmpdir");
+        let socket_path = dir.path().join("session.sock");
+        let (inject_tx, mut inject_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (signal_tx, mut signal_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resize_tx, mut resize_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (answer_tx, mut answer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_session_socket, mut server) =
+            setup_session_socket(&socket_path, inject_tx, signal_tx, resize_tx, answer_tx)
+                .await
+                .expect("session socket");
+
+        let steer = |input: &[u8]| {
+            let mut frames =
+                TaskManagerMessage::InjectInput(input.to_vec()).to_length_prefixed_bytes();
+            frames.extend(TaskManagerMessage::Signal(15).to_length_prefixed_bytes());
+            frames.extend(TaskManagerMessage::PtyResize((100, 40)).to_length_prefixed_bytes());
+            frames.extend(
+                TaskManagerMessage::DeliverQuestionAnswer(input.to_vec())
+                    .to_length_prefixed_bytes(),
+            );
+            frames
+        };
+        let sandboxed =
+            ah_ipc::peer::nested_namespace_peer::spawn(&socket_path, &steer(b"sandboxed"))
+                .expect("fork the sandboxed follower");
+        // Give the sandboxed frames time to arrive first.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // The unsandboxed control.
+        let mut host = ipc_connect(&socket_path).await.expect("connect");
+        host.write_all(&steer(b"host")).await.expect("steer");
+
+        let injected = timeout(Duration::from_secs(10), inject_rx.recv()).await.expect("input");
+        assert_eq!(
+            injected.as_deref(),
+            Some(&b"host"[..]),
+            "only the unsandboxed input arrives"
+        );
+        let answer = timeout(Duration::from_secs(10), answer_rx.recv()).await.expect("answer");
+        assert_eq!(answer.as_deref(), Some(&b"host"[..]));
+        assert_eq!(
+            timeout(Duration::from_secs(10), signal_rx.recv()).await.expect("signal"),
+            Some(15)
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(10), resize_rx.recv()).await.expect("resize"),
+            Some((100, 40))
+        );
+        drop(host);
+        drop(sandboxed);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            inject_rx.try_recv().is_err(),
+            "sandboxed input reached the agent"
+        );
+        assert!(
+            answer_rx.try_recv().is_err(),
+            "sandboxed answer reached the agent"
+        );
+        assert!(
+            signal_rx.try_recv().is_err(),
+            "sandboxed signal reached the agent"
+        );
+        assert!(
+            resize_rx.try_recv().is_err(),
+            "sandboxed resize reached the agent"
+        );
+        server.shutdown().await;
     }
 
     /// A command-only client writes a control frame and closes without reading

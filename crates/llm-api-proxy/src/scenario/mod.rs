@@ -1852,14 +1852,24 @@ impl ScenarioPlayer {
         entry.insert("timestamp".into(), json!(Utc::now().to_rfc3339()));
         entry.insert("type".into(), json!("response"));
         entry.insert("method".into(), json!("POST"));
+        let remote_compaction = request_remote_compaction(request);
         entry.insert(
             "path".into(),
             json!(match request.client_format {
                 ApiFormat::OpenAI => "/v1/chat/completions",
+                ApiFormat::OpenAIResponses
+                    if remote_compaction
+                        == Some(crate::compaction::RemoteCompaction::CompactEndpoint) =>
+                {
+                    crate::compaction::RESPONSES_COMPACT_PATH
+                }
                 ApiFormat::OpenAIResponses => "/v1/responses",
                 ApiFormat::Anthropic => "/v1/messages",
             }),
         );
+        if let Some(kind) = remote_compaction {
+            entry.insert("remote_compaction".into(), json!(kind.label()));
+        }
         entry.insert("request_id".into(), json!(request.request_id.clone()));
         entry.insert("client_format".into(), json!(request.client_format));
         entry.insert("scenario".into(), json!(scenario_name));
@@ -1906,8 +1916,15 @@ impl ScenarioPlayer {
             .replace("{scenario}", &scenario_name)
             .replace("{key}", &api_key);
 
+        let remote_compaction = request_remote_compaction(request);
         let path = match request.client_format {
             ApiFormat::OpenAI => "/v1/chat/completions",
+            ApiFormat::OpenAIResponses
+                if remote_compaction
+                    == Some(crate::compaction::RemoteCompaction::CompactEndpoint) =>
+            {
+                crate::compaction::RESPONSES_COMPACT_PATH
+            }
             ApiFormat::OpenAIResponses => "/v1/responses",
             ApiFormat::Anthropic => "/v1/messages",
         };
@@ -1938,6 +1955,11 @@ impl ScenarioPlayer {
         extra.insert("client_format".into(), json!(request.client_format));
         extra.insert("scenario".into(), json!(scenario_name));
         extra.insert("api_key".into(), json!(api_key));
+        // EP16: a remote compaction is recorded as such, so a consumer of the
+        // log can tell the provider compacted without parsing the wire.
+        if let Some(kind) = remote_compaction {
+            extra.insert("remote_compaction".into(), json!(kind.label()));
+        }
         if log_headers {
             extra.insert("headers".into(), json!(request.headers.clone()));
         }
@@ -2476,6 +2498,15 @@ impl ScenarioPlayer {
             return Some(role.clone());
         }
 
+        // 2. A REMOTE compaction (EP16) belongs to the scenario's compaction
+        // role whatever key sent it: it arrives under the conversation's own
+        // credential, and only its shape says it is a compaction.
+        if request_remote_compaction(request).is_some() {
+            if let Some(role) = compaction_role_name(scenario) {
+                return Some(role.to_string());
+            }
+        }
+
         let api_key_role = request
             .headers
             .get("authorization")
@@ -2550,7 +2581,10 @@ impl ScenarioPlayer {
         }
 
         if let Some(role_name) = role.as_ref() {
-            if role_name != "main_agent" {
+            // A compaction is a request the agent makes ON its conversation,
+            // not a turn of a sub-agent, so it must never become the role the
+            // conversation's later turns are routed to (EP16).
+            if role_name != "main_agent" && !scenario_role_is_compaction(scenario, role_name) {
                 self.role_cache.insert(cache_key, role_name.clone());
             }
         }
@@ -2696,6 +2730,138 @@ impl ScenarioPlayer {
 fn scenario_session_key(session_id: &str, role: Option<&str>) -> String {
     role.map(|role| format!("{session_id}::{role}"))
         .unwrap_or_else(|| session_id.to_string())
+}
+
+/// The remote compaction (EP16) `request` performs: the test server stamps the
+/// v1 endpoint on [`crate::compaction::REQUEST_ENDPOINT_HEADER`], and a v2
+/// compaction is recognisable from its body.
+fn request_remote_compaction(
+    request: &ProxyRequest,
+) -> Option<crate::compaction::RemoteCompaction> {
+    crate::compaction::remote_compaction(
+        request
+            .headers
+            .get(crate::compaction::REQUEST_ENDPOINT_HEADER)
+            .map(String::as_str),
+        &request.payload,
+    )
+}
+
+/// The scenario's compaction role, if it declares one (`compaction: true`).
+/// Roles are a map, so a scenario declaring several gets a deterministic one:
+/// the first by name.
+fn compaction_role_name(scenario: &Scenario) -> Option<&str> {
+    let roles = scenario.server.as_ref()?.roles.as_ref()?;
+    let mut names: Vec<&String> = roles
+        .iter()
+        .filter(|(_, config)| config.is_compaction_role())
+        .map(|(name, _)| name)
+        .collect();
+    names.sort();
+    names.first().map(|name| name.as_str())
+}
+
+/// Whether `role` (possibly an instance name) is declared `compaction: true`.
+fn scenario_role_is_compaction(scenario: &Scenario, role: &str) -> bool {
+    scenario
+        .server
+        .as_ref()
+        .and_then(|server| server.roles.as_ref())
+        .and_then(|roles| roles.get(role_base_name(role)))
+        .is_some_and(|config| config.is_compaction_role())
+}
+
+/// A mock provider's answer to a remote compaction (EP16): one `compaction`
+/// output item carrying `text` as its opaque `encrypted_content`.
+///
+/// - v1 (`/responses/compact`) is unary: `{"output": [item]}`
+///   (`codex-rs/codex-api/src/endpoint/compact.rs`, `CompactHistoryResponse`).
+/// - v2 (a `compaction_trigger` turn) is an ordinary Responses stream whose only
+///   output item is the compaction, then `response.completed` with the usage
+///   (`codex-rs/core/src/compact_remote_v2.rs`, `collect_compaction_output`,
+///   which requires exactly one compaction item and a completed response).
+fn remote_compaction_response(
+    kind: crate::compaction::RemoteCompaction,
+    text: &str,
+    usage: Option<&TokenUsage>,
+    streaming: bool,
+) -> ProxyResponse {
+    use crate::compaction::{RemoteCompaction, compaction_output_item};
+
+    let item = compaction_output_item(&format!("cmp_{}", Uuid::new_v4().simple()), text);
+    let (input_tokens, output_tokens, total_tokens) = usage_counts(usage, DEFAULT_USAGE);
+    let mut usage_json = json!({
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": total_tokens,
+    });
+    apply_scripted_cache_usage(&mut usage_json, usage, UsageWire::OpenAi);
+    let response_id = format!("resp_{}", Uuid::new_v4().simple());
+    let response_object = json!({
+        "id": &response_id,
+        "object": "response",
+        "created_at": Utc::now().timestamp(),
+        "model": "gpt-4o",
+        "status": "completed",
+        "output": [item.clone()],
+        "usage": usage_json,
+    });
+    let json_response = |payload: JsonValue| ProxyResponse {
+        status: 200,
+        payload,
+        headers: HashMap::new(),
+        sse_data: None,
+        serving_credential_account: None,
+    };
+    match (kind, streaming) {
+        (RemoteCompaction::CompactEndpoint, _) => json_response(json!({"output": [item]})),
+        (RemoteCompaction::CompactionTrigger, false) => json_response(response_object),
+        (RemoteCompaction::CompactionTrigger, true) => {
+            let mut in_progress = response_object.clone();
+            in_progress["status"] = json!("in_progress");
+            in_progress["output"] = json!([]);
+            in_progress.as_object_mut().map(|object| object.remove("usage"));
+            let events = [
+                (
+                    "response.created",
+                    json!({"type": "response.created", "response": in_progress}),
+                ),
+                (
+                    "response.output_item.added",
+                    json!({"type": "response.output_item.added", "output_index": 0, "item": item}),
+                ),
+                (
+                    "response.output_item.done",
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+                ),
+                (
+                    "response.completed",
+                    json!({"type": "response.completed", "response": response_object}),
+                ),
+            ];
+            let mut sse_data = events
+                .iter()
+                .enumerate()
+                .map(|(sequence_number, (name, event))| {
+                    let mut event = event.clone();
+                    event["sequence_number"] = json!(sequence_number);
+                    event["response_id"] = json!(&response_id);
+                    format!("event: {name}\ndata: {event}\n\n")
+                })
+                .collect::<String>();
+            sse_data.push_str("data: [DONE]\n\n");
+            ProxyResponse {
+                status: 200,
+                payload: JsonValue::Null,
+                headers: HashMap::from([
+                    ("content-type".to_string(), "text/event-stream".to_string()),
+                    ("cache-control".to_string(), "no-cache".to_string()),
+                ]),
+                sse_data: Some(sse_data),
+                serving_credential_account: None,
+            }
+        }
+    }
 }
 
 /// What the agent is currently expecting based on conversation history
@@ -2991,6 +3157,11 @@ pub struct ScenarioSession {
     /// Agent ids returned by earlier spawn-agent tool results, keyed by the
     /// spawn tool call id that produced them.
     pub spawn_agent_ids: HashMap<String, String>,
+    /// The remote compaction (EP16) the request being answered performs, set
+    /// per request by [`Self::process_request`] when this session's role is a
+    /// compaction role. While set, the Responses reply is shaped as a
+    /// `compaction` item instead of an assistant message.
+    remote_compaction: Option<crate::compaction::RemoteCompaction>,
 }
 
 impl ScenarioSession {
@@ -3017,6 +3188,7 @@ impl ScenarioSession {
             backend_style,
             role: None,
             spawn_agent_ids: HashMap::new(),
+            remote_compaction: None,
         }
     }
 
@@ -3350,8 +3522,23 @@ impl ScenarioSession {
             self.declared_custom_tools = declared_custom_tool_names(&request.payload);
         }
 
-        if let Some(kind) = self.classify_non_user_facing_utility_request(request) {
-            return self.generate_utility_response(kind, response_format, request.streaming);
+        // A compaction role (EP16) answers the agent's summarisation of its own
+        // conversation, which the utility classifier would otherwise answer
+        // itself; its remote compactions are shaped as `compaction` items.
+        let compaction_role = self
+            .role
+            .as_deref()
+            .is_some_and(|role| scenario_role_is_compaction(scenario, role));
+        self.remote_compaction = if compaction_role {
+            request_remote_compaction(request)
+        } else {
+            None
+        };
+
+        if !compaction_role {
+            if let Some(kind) = self.classify_non_user_facing_utility_request(request) {
+                return self.generate_utility_response(kind, response_format, request.streaming);
+            }
         }
 
         // Tripwire, not a heuristic. A session that has already shown its tool
@@ -3394,6 +3581,21 @@ impl ScenarioSession {
                     self.session_id,
                 ),
             });
+        }
+
+        // A compaction role (EP16) answers each compaction routed to it with
+        // its next scripted `llmResponse`, in order. A compaction is not a turn:
+        // it has no user input of its own to match (a remote one sent over the
+        // Responses WebSocket carries only its `compaction_trigger`), so the
+        // conversation-shaped matching below does not apply.
+        if compaction_role {
+            self.scenario_started = true;
+            return self.find_next_sequential_response(
+                scenario,
+                Some(request),
+                response_format,
+                request.streaming,
+            );
         }
 
         // Check if this is an explicit session load request. Many scenarios
@@ -5844,6 +6046,16 @@ impl ScenarioSession {
         aggregate: AggregatedResponse,
         client_format: crate::converters::ApiFormat,
     ) -> Result<ProxyResponse> {
+        if let (Some(kind), crate::converters::ApiFormat::OpenAIResponses) =
+            (self.remote_compaction, client_format)
+        {
+            return Ok(remote_compaction_response(
+                kind,
+                &aggregate.assistant_text,
+                aggregate.usage.as_ref(),
+                false,
+            ));
+        }
         let AggregatedResponse {
             assistant_text,
             tool_calls,
@@ -6146,6 +6358,16 @@ impl ScenarioSession {
         aggregate: AggregatedResponse,
         client_format: crate::converters::ApiFormat,
     ) -> Result<ProxyResponse> {
+        if let (Some(kind), crate::converters::ApiFormat::OpenAIResponses) =
+            (self.remote_compaction, client_format)
+        {
+            return Ok(remote_compaction_response(
+                kind,
+                &aggregate.assistant_text,
+                aggregate.usage.as_ref(),
+                true,
+            ));
+        }
         let AggregatedResponse {
             assistant_text,
             tool_calls,
@@ -9289,6 +9511,217 @@ timeline: []
         log.file.flush().expect("flush delay diagnostics");
         assert_eq!(fork, Some(std::time::Duration::from_millis(1500)));
         assert_eq!(parent, None);
+    }
+
+    /// EP16: a `compaction: true` role answers remote compactions — v2 (a
+    /// `compaction_trigger` item, streamed or not) and v1 (the
+    /// `/responses/compact` endpoint the test server stamps) — whatever key
+    /// sent them, with its scripted text as the `compaction` item's
+    /// `encrypted_content`, in order; and the conversation's next turn is still
+    /// the conversation's, even under Codex's per-thread role cache.
+    #[tokio::test]
+    async fn compaction_role_answers_remote_compactions_and_is_not_cached() {
+        let mut log = TestLog::new("compaction_role_answers_remote_compactions_and_is_not_cached");
+        let scenario = parse_scenario(
+            r#"
+name: remote_compaction
+server:
+  roles:
+    main_agent:
+      matchApiKey: true
+    compactor:
+      compaction: true
+timeline:
+  - role: main_agent
+    userInputs:
+      - relativeTime: 0
+        input: 'TURN-1'
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'ANSWER-1'
+  - role: compactor
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'SUMMARY-V2'
+  - role: compactor
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'SUMMARY-V1'
+  - role: compactor
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'SUMMARY-V2-STREAMED'
+  - role: main_agent
+    userInputs:
+      - relativeTime: 0
+        input: 'TURN-2'
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'ANSWER-2'
+"#,
+        );
+        let mut player = make_player();
+        player.scenarios.push(ScenarioRecord {
+            scenario,
+            path: PathBuf::from("remote-compaction.yaml"),
+        });
+        let request = |input: serde_json::Value, v1: bool, streaming: bool| {
+            let mut headers = HashMap::from([(
+                "authorization".to_string(),
+                "Bearer test-key-main_agent".to_string(),
+            )]);
+            if v1 {
+                headers.insert(
+                    crate::compaction::REQUEST_ENDPOINT_HEADER.to_string(),
+                    crate::compaction::RESPONSES_COMPACT_PATH.to_string(),
+                );
+            }
+            ProxyRequest {
+                client_format: ApiFormat::OpenAIResponses,
+                mode: crate::proxy::ProxyMode::Scenario,
+                payload: serde_json::json!({
+                    "input": input,
+                    "client_metadata": {"thread_id": "thread-1"},
+                }),
+                headers,
+                request_id: format!("compaction-{}", uuid::Uuid::new_v4()),
+                streaming,
+            }
+        };
+        let user = |text: &str| {
+            serde_json::json!({"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": text}]})
+        };
+        let reply_text = |response: &ProxyResponse| response.payload.to_string();
+
+        let first = player
+            .play_request(&request(serde_json::json!([user("TURN-1")]), false, false))
+            .await
+            .unwrap();
+        let v2 = player
+            .play_request(&request(
+                serde_json::json!([user("TURN-1"), {"type": "compaction_trigger"}]),
+                false,
+                false,
+            ))
+            .await
+            .unwrap();
+        let v1 = player
+            .play_request(&request(serde_json::json!([user("TURN-1")]), true, false))
+            .await
+            .unwrap();
+        let streamed = player
+            .play_request(&request(
+                serde_json::json!([{"type": "compaction_trigger"}]),
+                false,
+                true,
+            ))
+            .await
+            .unwrap();
+        let next = player
+            .play_request(&request(
+                serde_json::json!([
+                    {"type": "compaction", "encrypted_content": "SUMMARY-V2"},
+                    user("TURN-2")
+                ]),
+                false,
+                false,
+            ))
+            .await
+            .unwrap();
+        writeln!(
+            log.file,
+            "first={first:#?}\nv2={v2:#?}\nv1={v1:#?}\nstreamed={streamed:#?}\nnext={next:#?}"
+        )
+        .expect("write compaction diagnostics");
+        log.file.flush().expect("flush compaction diagnostics");
+
+        assert!(
+            reply_text(&first).contains("ANSWER-1"),
+            "{}",
+            reply_text(&first)
+        );
+        assert_eq!(v2.payload["output"][0]["type"], "compaction");
+        assert_eq!(v2.payload["output"][0]["encrypted_content"], "SUMMARY-V2");
+        assert_eq!(v2.payload["status"], "completed");
+        assert_eq!(
+            v1.payload,
+            serde_json::json!({"output": [{
+                "type": "compaction",
+                "id": v1.payload["output"][0]["id"],
+                "encrypted_content": "SUMMARY-V1",
+            }]})
+        );
+        let sse = streamed.sse_data.as_deref().expect("a streamed compaction is SSE");
+        assert!(
+            sse.contains("response.output_item.done") && sse.contains("SUMMARY-V2-STREAMED"),
+            "{sse}"
+        );
+        assert!(sse.contains("response.completed"), "{sse}");
+        assert!(
+            reply_text(&next).contains("ANSWER-2"),
+            "the turn after a compaction belongs to the conversation: {}",
+            reply_text(&next)
+        );
+    }
+
+    /// EP16: a request a compaction role answers is never taken by the
+    /// utility classifier, however summarisation-like it reads.
+    #[tokio::test]
+    async fn compaction_role_bypasses_the_utility_classifier() {
+        let scenario = parse_scenario(
+            r#"
+name: local_compaction
+server:
+  roles:
+    main_agent:
+      matchApiKey: true
+    compactor:
+      compaction: true
+      promptContains: 'EP16-INSTRUCTIONS'
+timeline:
+  - role: compactor
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'SCRIPTED-SUMMARY'
+"#,
+        );
+        let mut player = make_player();
+        player.scenarios.push(ScenarioRecord {
+            scenario,
+            path: PathBuf::from("local-compaction.yaml"),
+        });
+        let response = player
+            .play_request(&ProxyRequest {
+                client_format: ApiFormat::Anthropic,
+                mode: crate::proxy::ProxyMode::Scenario,
+                payload: serde_json::json!({"messages": [
+                    {"role": "user", "content": "TURN-1"},
+                    {"role": "assistant", "content": "ANSWER-1"},
+                    {"role": "user", "content": "Please summarize the conversation. EP16-INSTRUCTIONS"}
+                ]}),
+                headers: HashMap::from([(
+                    "authorization".to_string(),
+                    "Bearer test-key-main_agent".to_string(),
+                )]),
+                request_id: "local-compaction".to_string(),
+                streaming: false,
+            })
+            .await
+            .unwrap();
+        assert!(
+            response.payload.to_string().contains("SCRIPTED-SUMMARY"),
+            "{}",
+            response.payload
+        );
     }
 
     #[test]

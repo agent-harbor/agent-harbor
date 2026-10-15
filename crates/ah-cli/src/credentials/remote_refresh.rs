@@ -427,35 +427,14 @@ fn maybe_reseal_shared_remote(
         return Ok(ReshareReport::default());
     }
 
-    let pass = resolve_vault_passphrase(vault_passphrase)?;
     let plaintext = serde_json::to_vec(captured).context("serialize refreshed credential")?;
-    reseal_shared(&mut vault, &pass, &account.name, account.agent, &plaintext)
-}
-
-/// Resolve the vault passphrase: explicit flag → `AH_VAULT_PASSPHRASE` → prompt.
-/// Mirrors the local refresh helper; the remote path needs the same identity key
-/// to sign the refreshed version as the authorized refresher.
-fn resolve_vault_passphrase(provided: Option<&str>) -> Result<String> {
-    use std::io::Write;
-    if let Some(p) = provided {
-        if !p.is_empty() {
-            return Ok(p.to_string());
-        }
-    }
-    if let Ok(v) = std::env::var("AH_VAULT_PASSPHRASE") {
-        if !v.is_empty() {
-            return Ok(v);
-        }
-    }
-    eprint!("Vault passphrase: ");
-    std::io::stderr().flush()?;
-    let mut buf = String::new();
-    std::io::stdin().read_line(&mut buf)?;
-    let pass = buf.trim_end_matches(['\n', '\r']).to_string();
-    if pass.is_empty() {
-        anyhow::bail!("no vault passphrase provided");
-    }
-    Ok(pass)
+    reseal_shared(
+        &mut vault,
+        vault_passphrase.map(str::to_string),
+        &account.name,
+        account.agent,
+        &plaintext,
+    )
 }
 
 fn report_remote_refresh(

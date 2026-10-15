@@ -4,6 +4,7 @@
 pub mod anti_halting;
 pub mod backends;
 pub mod browser_backend;
+pub mod compaction;
 pub mod config;
 pub mod converters;
 /// TPWI M20: the credential broker as a **process**, and the

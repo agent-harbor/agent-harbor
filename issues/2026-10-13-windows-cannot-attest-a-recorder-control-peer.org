@@ -1,0 +1,35 @@
+#+TITLE: Windows cannot attest a recorder-control peer, so any process that reaches a task-manager pipe may register as a session's recorder there
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-13
+  :observed_in: agent-harbor fix/recorder-daemon-channel working tree (W1 review follow-up)
+  :area: crates/ah-ipc/src/peer.rs (~PeerProcess~ has no Windows source), crates/ah-core/src/recorder_control.rs (~authorize~ accepts ~SandboxAttestation::Unknown~ on Windows)
+  :END:
+
+* Observed
+
+  Read, not run. A recorder-control registration (~RegisterRecorderControl~) is
+  accepted only from a process the kernel attests runs outside every sandbox
+  (~ah_core::recorder_control::authorize~). On Linux that is the PID-namespace
+  check, on macOS ~sandbox_check~. ~IpcListener::accept_with_peer~ returns
+  ~PeerProcess::unknown()~ for a named-pipe client, and ~authorize~ accepts an
+  unknown peer on Windows (it refuses one everywhere else). A process in a
+  Windows sandbox that can open the daemon's task-manager pipe can therefore
+  register as a session's recorder while that session has no live recorder,
+  and receive its prompts and keystrokes.
+
+* Expected
+
+  specs/Auto-Daemonization.md § "The two-process model": only an unsandboxed
+  process may register as a session's recorder. It also says Windows cannot
+  attest a pipe peer yet.
+
+* Suggested direction
+
+  ~GetNamedPipeClientProcessId~, then open the client process and read its
+  token: compare the token's user SID with the daemon's, and test whatever
+  marks a process confined by crates/ah-sandbox-windows (with
+  ~GetTokenInformation~, e.g. ~TokenIsAppContainer~ / ~TokenIsRestricted~, or
+  its job object). Then make ~authorize~ refuse ~Unknown~ on every platform.

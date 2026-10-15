@@ -15,10 +15,22 @@
 //! `cargo … --all-features`, e.g. the clippy hook — building on macOS. On Linux
 //! `tpm_backend` is exactly equivalent to `feature = "tpm"`, so Linux behavior is
 //! unchanged.
+//!
+//! Also emits the `native_keystore` cfg — true when a platform-native OS keystore
+//! backend is linked: always on macOS (Keychain) and Windows (Credential
+//! Manager), whose store crates are unconditional target dependencies, and
+//! elsewhere only with the `os-keychain-native` feature (Secret Service / kernel
+//! keyutils via the `keyring` meta-crate, which needs libdbus).
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(tpm_backend)");
+    println!("cargo:rustc-check-cfg=cfg(native_keystore)");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if std::env::var("CARGO_FEATURE_TPM").is_ok() && target_os == "linux" {
         println!("cargo:rustc-cfg=tpm_backend");
+    }
+    if matches!(target_os.as_str(), "macos" | "windows")
+        || std::env::var("CARGO_FEATURE_OS_KEYCHAIN_NATIVE").is_ok()
+    {
+        println!("cargo:rustc-cfg=native_keystore");
     }
 }

@@ -71,6 +71,7 @@ import { ModifiedFiles } from '../../../components/task-details/ModifiedFiles';
 import { ActivityTimeline } from '../../../components/task-details/ActivityTimeline';
 import {
   TerminalPanel,
+  sessionPtyUrlFromEventsUrl,
   type TerminalGridSize,
 } from '../../../components/task-details/TerminalPanel';
 import { computeTerminalViewLayout, type CellMetrics } from '../../../lib/terminal-layout';
@@ -747,6 +748,17 @@ function TaskDetailsPageInner() {
       (streamTerminalSessionId() === sessionId || isTerminalStatus(focusedSessionStatus() ?? ''))
     );
   });
+  // An ended session has no live terminal: the WebSocket answers 409
+  // `no_live_execution` ("use the recording replay endpoints", API.md § "Attach
+  // Session Terminal"). Its `/pty` stream replays the recorded terminal and
+  // ends, so that is what the panel plays back instead.
+  const terminalRecordingUrl = createMemo(() => {
+    if (centerView() !== 'terminal') return '';
+    const sessionId = focusedSessionId();
+    if (!sessionId || !focusedSessionIsTerminal()) return '';
+    return sessionPtyUrlFromEventsUrl(apiClient.getSessionEventsUrl(sessionId));
+  });
+
   // Do not create any live-session consumer until REST has resolved status.
   // This prevents a terminal page from briefly opening an EventSource that the
   // browser would then retry before the completed status reaches the view.
@@ -2331,16 +2343,21 @@ function TaskDetailsPageInner() {
                       'min-width': `${terminalViewLayout().desiredCenterWidthPx}px`,
                     }}
                   >
-                    <TerminalPanel
-                      sessionId={focusedSessionId()!}
-                      wsUrl={terminalWsUrl()}
-                      readOnly={terminalReadOnly()}
-                      initialCols={terminalGrid().cols}
-                      initialRows={terminalGrid().rows}
-                      onGrid={grid => setTerminalGrid(grid)}
-                      spans={terminalLinkSpans()}
-                      onOpenFileLink={handleOpenFileLink}
-                    />
+                    {/* Remounted when the session ends while it is shown: the
+                        live socket is replaced by the recording playback. */}
+                    <Show when={terminalRecordingUrl() ? 'recording' : 'live'} keyed>
+                      <TerminalPanel
+                        sessionId={focusedSessionId()!}
+                        wsUrl={terminalWsUrl()}
+                        recordingUrl={terminalRecordingUrl()}
+                        readOnly={terminalReadOnly()}
+                        initialCols={terminalGrid().cols}
+                        initialRows={terminalGrid().rows}
+                        onGrid={grid => setTerminalGrid(grid)}
+                        spans={terminalLinkSpans()}
+                        onOpenFileLink={handleOpenFileLink}
+                      />
+                    </Show>
                   </div>
                 </Show>
               </Show>

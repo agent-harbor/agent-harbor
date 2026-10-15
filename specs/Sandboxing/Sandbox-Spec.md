@@ -76,11 +76,11 @@ pub enum ConfinementProfile {
 
 `HostView` names how much of the host tree is visible besides the workspace:
 
-| Value    | Visible                                                                                                                                                                                                 |
-| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `full`   | The host tree, read-only (`static`) or approval-gated (`dynamic`).                                                                                                                                      |
-| `system` | The system runtime read view only (`sandbox_core::DEFAULT_SESSION_READABLE_PATHS`).                                                                                                                     |
-| `none`   | The workspace and a fresh scratch area only. This realizes the third-party "scratch-only filesystem" and [Delegated-Agent-Layer § Sandbox profile](../Delegated-Agent-Layer.md#sandbox-profile) item 3. |
+| Value    | Visible                                                                                                                                                                                                                                                                                                  |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `full`   | The host tree, read-only (`static`) or approval-gated (`dynamic`).                                                                                                                                                                                                                                       |
+| `system` | The system runtime read view only (`sandbox_core::DEFAULT_SESSION_READABLE_PATHS`).                                                                                                                                                                                                                      |
+| `none`   | The workspace ([Local-Sandboxing-on-Linux.md § Repository boundary](Local-Sandboxing-on-Linux.md#51-baseline)) and a fresh scratch area only. This realizes the third-party "scratch-only filesystem" and [Delegated-Agent-Layer § Sandbox profile](../Delegated-Agent-Layer.md#sandbox-profile) item 3. |
 
 Validation rules, each a typed parse error naming the offending key:
 

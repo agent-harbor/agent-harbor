@@ -99,6 +99,15 @@ fn ensure_parent_dir(path: &std::path::Path) -> std::io::Result<()> {
 pub type AcceptHandler =
     Box<dyn Fn(BoxedIpcStream) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync + 'static>;
 
+/// An [`AcceptHandler`] that is also given the kernel's account of the peer
+/// ([`ah_ipc::IpcListener::accept_with_peer`]).
+pub type PeerAcceptHandler = Box<
+    dyn Fn(BoxedIpcStream, ah_ipc::PeerProcess) -> Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
 /// Per-listener configuration accepted by [`run_multi`]. Each listener
 /// binds an independent platform IPC path and dispatches accepted connections
 /// through `accept_handler`. The shared idle timer (carried by
@@ -286,7 +295,7 @@ fn annotate_bind_error(path: &std::path::Path, err: std::io::Error) -> anyhow::E
 pub struct BoundListenerWithHandler {
     pub socket_path: PathBuf,
     pub listener: IpcListener,
-    pub accept_handler: AcceptHandler,
+    pub accept_handler: PeerAcceptHandler,
 }
 
 impl BoundListenerWithHandler {
@@ -295,10 +304,19 @@ impl BoundListenerWithHandler {
         F: Fn(BoxedIpcStream) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        Self::new_with_peer(pre, move |stream, _peer| handler(stream))
+    }
+
+    /// [`Self::new`] for a handler that needs to know who connected.
+    pub fn new_with_peer<F, Fut>(pre: PreBoundListener, handler: F) -> Self
+    where
+        F: Fn(BoxedIpcStream, ah_ipc::PeerProcess) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         Self {
             socket_path: pre.socket_path,
             listener: pre.listener,
-            accept_handler: Box::new(move |stream| Box::pin(handler(stream))),
+            accept_handler: Box::new(move |stream, peer| Box::pin(handler(stream, peer))),
         }
     }
 }
@@ -345,12 +363,12 @@ async fn run_bound_with_handlers_inner(
         let accept_handler = std::sync::Arc::new(handler.accept_handler);
         accept_tasks.push(tokio::spawn(async move {
             loop {
-                match listener.accept().await {
-                    Ok(stream) => {
+                match listener.accept_with_peer().await {
+                    Ok((stream, peer)) => {
                         let _ = activity_tx.send(Ok(()));
                         let accept_handler = accept_handler.clone();
                         tokio::spawn(async move {
-                            (accept_handler)(stream).await;
+                            (accept_handler)(stream, peer).await;
                         });
                     }
                     Err(err) => {
@@ -418,10 +436,13 @@ pub async fn run_multi(listeners: Vec<DaemonListener>, idle_timeout: Duration) -
     let handlers: Vec<BoundListenerWithHandler> = listeners
         .into_iter()
         .zip(pre_listeners.into_iter())
-        .map(|(cfg, pre)| BoundListenerWithHandler {
-            socket_path: pre.socket_path,
-            listener: pre.listener,
-            accept_handler: cfg.accept_handler,
+        .map(|(cfg, pre)| {
+            let handler = cfg.accept_handler;
+            BoundListenerWithHandler {
+                socket_path: pre.socket_path,
+                listener: pre.listener,
+                accept_handler: Box::new(move |stream, _peer| handler(stream)),
+            }
         })
         .collect();
 

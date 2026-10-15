@@ -202,7 +202,6 @@ Harbor-specific analogue of ACP `session/new` that lets the client describe mult
   "id": 9,
   "method": "_ah/session/new",
   "params": {
-    "tenantId": "acme",
     "projectId": "webapp",
     "prompt": "Refactor logging and add unit tests",
     "repo": {
@@ -523,7 +522,7 @@ This approach keeps each ACP session aligned with the protocol’s expectations 
 ## Policy & Security Hooks
 
 - Every method enforces Harbor RBAC (e.g., only `operator` roles can create branches). Violations return Problem+JSON with `type = …/errors/forbidden`.
-- Requests accept optional `tenantId` / `projectId` hints to support scoped views (mirrors REST).
+- Requests accept an optional `projectId` hint to support scoped views (mirrors REST). The organization is never a request hint: `session/new` and `session/list` act in the authenticated identity's organization (the JWT `org_id` claim), a client-supplied `tenantId` is ignored, and a multi-tenant deployment refuses a connection that authenticated no organization. In a hosted deployment `session/new` places the session on one of that organization's executors, exactly like `POST /api/v1/sessions` ([Hosted-Tenant-Isolation.md §ACP tenant binding](Hosted-Tenant-Isolation.md#acp-tenant-binding)).
 - `harbor/snapshot_create` supports a `locked: true` flag for compliance use-cases where a snapshot must be immutable (Harbor then refuses branch/delete until the flag is cleared through a separate workflow).
 
 ---

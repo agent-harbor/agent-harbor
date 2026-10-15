@@ -346,6 +346,7 @@ impl SessionStore for MockControlSessionStore {
                 logs: Vec::new(),
                 events: Vec::new(),
                 observed_timeline: None,
+                output: None,
                 fleet_assignment: None,
             }));
         }
@@ -766,6 +767,7 @@ mod tests {
             logs: Vec::new(),
             events: Vec::new(),
             observed_timeline: None,
+            output: None,
             fleet_assignment: None,
         }
     }

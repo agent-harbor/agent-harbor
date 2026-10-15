@@ -524,6 +524,46 @@ pub async fn windows_exit_race_node_options(home_dir: &Path) -> Option<String> {
     Some(options)
 }
 
+/// Merge the EP16 compaction observer hook into `config_dir/settings.json`,
+/// keeping every setting and hook already there.
+async fn install_gemini_compaction_hook(config_dir: &Path, observer_log: &Path) -> AgentResult<()> {
+    tokio::fs::create_dir_all(config_dir).await.map_err(|e| {
+        AgentError::ConfigurationError(format!("Failed to create config directory: {}", e))
+    })?;
+    let settings_path = config_dir.join("settings.json");
+    let mut settings = match tokio::fs::read_to_string(&settings_path).await {
+        Ok(content) => serde_json::from_str(&content).map_err(|e| {
+            AgentError::ConfigurationError(format!(
+                "{} is not valid JSON, so the compaction hook cannot be merged into it: {}",
+                settings_path.display(),
+                e
+            ))
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => {
+            return Err(AgentError::ConfigurationError(format!(
+                "Failed to read {}: {}",
+                settings_path.display(),
+                e
+            )));
+        }
+    };
+    crate::agent_compaction::launch::merge_settings(
+        &mut settings,
+        &crate::agent_compaction::launch::gemini_hook_settings(observer_log),
+    );
+    let json = serde_json::to_string_pretty(&settings).map_err(|e| {
+        AgentError::ConfigurationError(format!("Failed to serialize settings: {}", e))
+    })?;
+    tokio::fs::write(&settings_path, json).await.map_err(|e| {
+        AgentError::ConfigurationError(format!(
+            "Failed to write {}: {}",
+            settings_path.display(),
+            e
+        ))
+    })
+}
+
 /// Write (merging) Gemini's `settings.json` under `config_dir`.
 ///
 /// Shared by `GeminiAgent::setup_onboarding_skip` (a session, whose home the
@@ -848,6 +888,25 @@ impl AgentExecutor for GeminiAgent {
             };
             self.setup_onboarding_skip(&config.home_dir, &config.working_dir, default_auth_type)
                 .await?;
+        }
+
+        // EP16: the compaction observer hook (`PreCompress`). Gemini CLI reads
+        // hooks only from settings files, and a hook written into the user's
+        // REAL `~/.gemini/settings.json` would outlive this session and fire in
+        // every later one, so it is installed only into a session home.
+        if let Some(compaction) = &config.compaction {
+            if !using_custom_home {
+                return Err(AgentError::ConfigurationError(
+                    "observing Gemini CLI compactions needs a session HOME: its PreCompress \
+                     hook can only be installed through settings.json"
+                        .to_string(),
+                ));
+            }
+            install_gemini_compaction_hook(
+                &config.home_dir.join(".gemini"),
+                &compaction.observer_log,
+            )
+            .await?;
         }
 
         // Configure MCP servers if specified
@@ -1348,6 +1407,62 @@ mod tests {
         assert!(result.is_ok());
         let version = result.unwrap();
         assert_eq!(version.version, "1.2.3");
+    }
+
+    /// EP16: the compaction observer hook joins the session's settings
+    /// without disturbing what is there, a user's own `PreCompress` hook
+    /// included.
+    #[tokio::test]
+    async fn test_install_compaction_hook_merges_into_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join(".gemini");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("settings.json"),
+            r#"{"security":{"auth":{"selectedType":"gemini-api-key"}},
+               "hooks":{"PreCompress":[{"hooks":[{"type":"command","command":"mine"}]}]}}"#,
+        )
+        .unwrap();
+        let log = dir.path().join("c.log");
+        install_gemini_compaction_hook(&config_dir, &log).await.unwrap();
+        let settings: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(config_dir.join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            settings["security"]["auth"]["selectedType"],
+            "gemini-api-key"
+        );
+        let hooks = settings["hooks"]["PreCompress"].as_array().unwrap();
+        assert_eq!(hooks.len(), 2);
+        assert_eq!(hooks[0]["hooks"][0]["command"], "mine");
+        assert_eq!(
+            hooks[1]["hooks"][0]["command"].as_str(),
+            Some(crate::agent_compaction::launch::hook_command(&log).as_str())
+        );
+    }
+
+    /// EP16: a host-home launch refuses to observe compactions rather than
+    /// write a hook into the user's real settings.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_host_home_launch_refuses_compaction_hooks() {
+        use crate::test_support::EnvVarGuard;
+        let real_home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let _home_guard = EnvVarGuard::set_home(real_home.path());
+        let agent = GeminiAgent {
+            binary_path: "true".to_string(),
+        };
+        let config = AgentLaunchConfig::new(real_home.path())
+            .working_dir(work.path())
+            .copy_credentials(false)
+            .compaction(crate::agent_compaction::CompactionLaunch::new(
+                work.path().join("c.log"),
+            ));
+        let error = agent.prepare_launch(config).await.unwrap_err();
+        assert!(error.to_string().contains("session HOME"), "{error}");
+        assert!(!real_home.path().join(".gemini").join("settings.json").exists());
     }
 
     /// Verifies agent name returns "gemini".

@@ -3272,6 +3272,18 @@ async fn run_test_server(
                     handle_openai_responses_stream(proxy_for_responses_stream.clone(), path)
                 }),
             )
+            // Codex's remote compaction endpoint (EP16): a provider that
+            // supports remote compaction is asked to compact here (v1), and a
+            // scenario's `compaction: true` role answers it. Both spellings, as
+            // for `/responses`, because a host-only base URL drops the `/v1`.
+            .route(
+                "/v1/responses/compact",
+                openai_responses_compact_router(proxy.clone(), notification_event_tx.clone()),
+            )
+            .route(
+                "/responses/compact",
+                openai_responses_compact_router(proxy.clone(), notification_event_tx.clone()),
+            )
             .route(
                 "/v1/messages",
                 post(move |headers: HeaderMap, body| {
@@ -6296,6 +6308,7 @@ fn openai_responses_method_router(
             body,
             event_tx_for_http.clone(),
             capture_all,
+            false,
         )
     })
     .get(
@@ -6312,14 +6325,26 @@ fn openai_responses_method_router(
     )
 }
 
+/// The `/responses/compact` route of the scenario test server (EP16): the same
+/// handler as `/responses`, told it is serving the unary compaction endpoint.
+fn openai_responses_compact_router(
+    proxy: Arc<tokio::sync::RwLock<LlmApiProxy>>,
+    event_tx: EventSender,
+) -> MethodRouter {
+    post(move |headers: HeaderMap, body| {
+        handle_openai_responses(proxy.clone(), headers, body, event_tx.clone(), false, true)
+    })
+}
+
 async fn handle_openai_responses(
     proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
     headers: HeaderMap,
     axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
     event_tx: EventSender,
     _capture_all_llm_requests: bool,
+    compact_endpoint: bool,
 ) -> Response {
-    tracing::info!("Received OpenAI Responses API request");
+    tracing::info!(compact_endpoint, "Received OpenAI Responses API request");
     let proxy_guard = proxy.read().await;
 
     // Determine mode based on proxy configuration
@@ -6330,10 +6355,21 @@ async fn handle_openai_responses(
     };
 
     // Extract relevant headers for session lookup
-    let request_headers = extract_headers_for_proxy(&headers);
+    let mut request_headers = extract_headers_for_proxy(&headers);
 
-    // OpenAI Responses API always uses streaming
-    let streaming = body.get("stream").and_then(|s| s.as_bool()).unwrap_or(true);
+    // OpenAI Responses API always uses streaming, except the unary
+    // `/responses/compact` endpoint (EP16), whose request carries no `stream`
+    // field and whose answer is one JSON document. The scenario player sees a
+    // payload and headers rather than the path, so the endpoint travels on an
+    // internal header no client can set (it is not in the extracted list).
+    let streaming =
+        !compact_endpoint && body.get("stream").and_then(|s| s.as_bool()).unwrap_or(true);
+    if compact_endpoint {
+        request_headers.insert(
+            llm_api_proxy::compaction::REQUEST_ENDPOINT_HEADER.to_string(),
+            llm_api_proxy::compaction::RESPONSES_COMPACT_PATH.to_string(),
+        );
+    }
     let request_id = format!("req-{}", uuid::Uuid::new_v4());
     let request_payload_for_events = body.clone();
     let proxy_request = llm_api_proxy::proxy::ProxyRequest {
@@ -6381,6 +6417,16 @@ async fn handle_openai_responses(
                 }
             }
             proxy_response_to_axum_response(response)
+        }
+        Err(e) if compact_endpoint => {
+            tracing::error!("Proxy error on /responses/compact: {}", e);
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({
+                    "error": {"message": format!("Proxy error: {e}"), "type": "server_error"}
+                })),
+            )
+                .into_response()
         }
         Err(e) => {
             tracing::error!("Proxy error: {}", e);

@@ -513,7 +513,10 @@ impl Server {
         let state = state;
 
         let acp_gateway = match AcpGateway::bind(config.acp.clone(), state.clone()).await {
-            Ok(gateway) => gateway,
+            // A real-hosted deployment re-verifies ACP callers' live org
+            // membership on the same request pool the REST middleware uses.
+            Ok(gateway) => gateway
+                .with_hosted_request_pool(hosted_cell.as_ref().map(|cell| cell.state.pool.clone())),
             Err(error) => {
                 drop(dependency_tasks);
                 return Err(shutdown_hosted_cell_after_failure(
@@ -2312,6 +2315,29 @@ impl Server {
             api_routes
         };
 
+        // OSS single-user API-key login (Self-Hosted-Fleet.md §3.1): the
+        // `ApiKey` → HS256 session exchange and the `refresh_token` grant for
+        // those sessions. Both authenticate their own caller and are
+        // tenant-exempt (see `is_tenant_exempt_path`).
+        //
+        // Single-user open server only. On the real-hosted branch the merged
+        // platform router owns `/api/v1/auth/token` (the hosted OAuth token
+        // endpoint), so mounting it here too would make axum refuse the
+        // overlapping route; a multi-tenant server has no single deployment
+        // owner to issue a session for.
+        let api_routes = if hosted_cell.is_none()
+            && matches!(config.deployment_mode, crate::DeploymentMode::SingleUser)
+        {
+            api_routes
+                .route(
+                    "/auth/api-key/session",
+                    post(handlers::api_key_session::api_key_session),
+                )
+                .route("/auth/token", post(handlers::api_key_session::token_grant))
+        } else {
+            api_routes
+        };
+
         // Dev-only mock-push endpoint.  Mounted only when the
         // `test-mocks` Cargo feature is enabled.  The runtime guard
         // inside the handler returns 404 if the active platform-bot
@@ -3085,6 +3111,7 @@ async fn boot_real_hosted_cell(
         PreparedHostedServingParams, boot_prepared_hosted_serving_cell,
     };
     use ah_platform_api::third_party::flags::ThirdPartyFeatureFlagRequest;
+    use ah_platform_api::third_party::relay::topology::RelayStoreTopology;
 
     // The KEK + JWT trust were validated up front; surface a precise error if a
     // caller somehow reached here without them rather than panicking.
@@ -3165,6 +3192,11 @@ async fn boot_real_hosted_cell(
         // added to the params type cannot silently default this one.
         third_party_flags: ThirdPartyFeatureFlagRequest::none(),
         third_party_harness_dir: None,
+        // M26, closing M12 residual 3: the deployment topology the relay's three
+        // per-process stores are sound under. Spelled out rather than defaulted,
+        // because `RelayStoreTopology` has no `Default` — a deployment has to
+        // answer, and this access point serves one process.
+        relay_store_topology: RelayStoreTopology::SingleReplica,
     };
 
     boot_prepared_hosted_serving_cell(params).await.map_err(|err| {

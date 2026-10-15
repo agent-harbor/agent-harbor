@@ -218,29 +218,51 @@ down is still gone at the budget boundary; the mitigation is writing it down.
 **Triggering compaction is substrate work, per agent.** Compaction is a client-side
 operation on a client's own context and is largely not expressible in the LLM API
 stream: the Active Proxy cannot cause one. No surveyed agent exposes compaction as a
-tool its model can call, so a budget cannot be enforced by the agent itself:
+tool its model can call, so a budget cannot be enforced by the agent itself. The
+table records what the `agent_compaction` end-to-end tests established against the
+pinned versions (Claude Code 2.1.272, Codex 0.154.0, Gemini CLI 0.40.1), real
+binaries against the scenario mock:
 
-| Agent           | How the substrate triggers it                                                                                                                                                     | How it carries the instructions                                                                                                                        | How it observes one                                                                                                   |
-| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
-| **Codex CLI**   | `/compact` driven into the session's pty, as Agent Harbor runs it today; programmatically `Op::Compact`, or `thread/compact/start` (`threadId` only) over the app-server JSON-RPC | Not per call: the `compact_prompt` configuration (or `experimental_compact_prompt_file`), set at launch, and read only by local compaction (see below) | `ContextCompaction` thread item (the `thread/compacted` notification is deprecated); `PreCompact`/`PostCompact` hooks |
-| **Claude Code** | Terminal only: `/compact <instructions>` driven into the session's pty                                                                                                            | Per call, as the command's argument; the `PreCompact` hook records them as `custom_instructions`                                                       | `PreCompact` hook, with `trigger` distinguishing `manual` from `auto`                                                 |
-| **Gemini CLI**  | Terminal only: `/compress` (aliases `/compact`, `/summarize`)                                                                                                                     | None: the command takes no argument                                                                                                                    | `PreCompress` hook; `chat_compressed` stream event                                                                    |
+| Agent           | How the substrate triggers it                                                                                                                           | How it carries the instructions                                                                                                                                                                                     | How it observes one                                                                                                                                                                                |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Codex CLI**   | `/compact` typed into the session's pty; `thread/compact/start` (`threadId` only) where the app-server runs the session; programmatically `Op::Compact` | At launch only: `compact_prompt`, which **replaces** Codex's summarization prompt and applies to every local compaction, manual and automatic. Read only by local compaction (see below)                            | `PreCompact` and `PostCompact` hooks (with `trigger`), run only once trusted: the launch passes their trust hash with them; the `contextCompaction` thread item (`thread/compacted` is deprecated) |
+| **Claude Code** | `/compact <instructions>` typed into the session's pty                                                                                                  | Per call, as the command's argument, appended to Claude Code's summarization prompt as "Additional Instructions"; the `PreCompact` hook reports them as `custom_instructions`. An automatic compaction carries none | `PreCompact` (`trigger`, `custom_instructions`) and `PostCompact` (`trigger`, `compact_summary`) hooks                                                                                             |
+| **Gemini CLI**  | `/compress` (aliases `/compact`, `/summarize`) typed into the session's pty                                                                             | None: the command takes no argument and there is no compression-prompt setting                                                                                                                                      | `PreCompress` hook (`trigger`) for the start — fired before every automatic compression **check**, most of which compress nothing; the TUI's compression notice for the end (no end hook)          |
 
 Claude Code's manual `/compact` accepts exactly the instructions this policy needs
 ([Claude-Code-Hooks.md](3rd-Party-Agents/Claude-Code-Hooks.md)). Since the
 instructions are fixed by the instance rather than composed per compaction, a
-launch-time setting such as Codex's `compact_prompt` serves as well. Codex uses it
-only for local compaction: with a provider that supports remote compaction
-(OpenAI's), Codex calls a remote `/responses/compact` that does not read it, so a
-proxy can _observe_ that compaction but neither initiate nor aim it. The verb is
-not guessable across agents, so the table is a survey to extend per agent.
+launch-time setting such as Codex's `compact_prompt` serves as well — written as a
+complete summarization prompt, because it replaces Codex's own. Codex uses it only
+for local compaction. Codex decides by provider alone: its built-in OpenAI provider
+(whatever base URL it is pointed at) and Azure's Responses endpoint compact
+**remotely**, every other provider locally. A remote compaction is, by default in
+0.154.0, a Responses request whose input ends with a `compaction_trigger` item and
+whose answer is one opaque `compaction` item; with the `remote_compaction_v2`
+feature disabled it is `POST /responses/compact`. Neither reads `compact_prompt`, so
+a proxy can _observe_ such a compaction (Agent Harbor's records it as one) but
+neither initiate nor aim it. Agent Harbor's own Codex launches pointed at an API
+server select custom providers (the TUI's `agent_harbor`, `codex exec`'s
+`agent_harbor_openai_http`) and so compact locally; the capability is read from the
+command line a launch actually built. The verb is not guessable across agents, so
+the table is a survey to extend per agent.
+
+The substrate observes every compaction, the ones it triggered (`manual`) and the
+ones the agent starts at its own threshold (`auto`), and records each as a session
+event of kind `compaction`: its trigger, the instructions it carried, its start and
+end, and the context tokens before and after — the prompt tokens of the last turn
+request before it and of the first turn request after it, from the typed usage the
+proxy records, with the compaction's own requests left out on both sides.
 
 An agent, with its provider, can host a budgeted accumulating agent only if the
 substrate can both trigger a compaction and carry the instructions; any other is
-refused at creation, naming what it lacks. The per-agent driver that triggers and
-observes compaction, and the tests that establish each row against a real binary,
-are substrate work owned by the
-[implementation plan](../milestones/2026-10-06-Enabled-Practices.milestones.org).
+refused at creation, naming what it lacks: Gemini CLI on any provider and Codex on a
+remote-compaction provider lack carried instructions, and an agent outside the
+survey lacks both. The per-agent driver that triggers and observes compaction
+(`ah_agents::agent_compaction`) and the tests that establish each row against a real
+binary are substrate work owned by the
+[implementation plan](../milestones/2026-10-06-Enabled-Practices.milestones.org)
+(EP16).
 
 ## Bounding a Materialized Agent: Edits and Rebuilds
 

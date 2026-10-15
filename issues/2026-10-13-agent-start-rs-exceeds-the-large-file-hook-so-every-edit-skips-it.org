@@ -51,3 +51,9 @@
   file. The split was not done in that commit: =origin/agents= carries six
   further commits to =start.rs= (1075267 bytes there), and moving its test
   module in a feature commit would turn each of them into a conflict.
+
+* Recurrence (2026-10-15)
+
+  Merging =origin/agents= into =agents= after WA5 slice 1 stages the merged
+  =start.rs= (1075304 bytes). The merge commit was made with
+  =SKIP=check-added-large-files=; every other hook ran over it.

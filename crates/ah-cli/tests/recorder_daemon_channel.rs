@@ -1,0 +1,922 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The recorder ↔ daemon channel of a session launched from the CLI, measured
+//! through the commands a person or an agent actually types.
+//!
+//! `specs/Auto-Daemonization.md` § "The two-process model" makes a foreground
+//! agent's recorder the daemon's worker: worker → coordinator
+//! "`TaskManagerMessage::SessionEvent` / `PtyData` / `PtyResize` /
+//! `ExitStatus`", coordinator → worker "`TaskManagerMessage::InjectInput`,
+//! `Signal`, …". Before this suite's fix none of that worked for an
+//! `ah <agent>` launch:
+//!
+//! * the recorder opened the daemon's `task_manager_sock` with a raw session id
+//!   the daemon's aggregator could not parse, so the connection was dropped and
+//!   the recorder logged `Task manager socket read failed: early eof`;
+//! * the aggregator discarded `PtyData` / `PtyResize`, so `/pty` and the
+//!   terminal WebSocket had nothing to serve;
+//! * the aggregator registered no route back to the recorder, so
+//!   `ah session prompt` and typed input had nowhere to go — and
+//!   `inject_bytes` reported success while dropping the bytes;
+//! * `ah session attach` looked only for a recorder session socket, which a
+//!   direct launch does not serve, and answered "No session … here or in your
+//!   fleet" on the machine running it;
+//! * `ah session view` panicked outside a git repository and, when it could
+//!   not reach the session, opened an empty viewer instead of saying so.
+//!
+//! The agent is a deterministic shell script behind the production
+//! `AH_CLAUDE_BINARY` override (the `session_forks_itself.rs` set-up): it
+//! prints a marker, then records every line its terminal delivers to it. No
+//! LLM, no credentials, no network.
+//!
+//! These are integration tests (`crates/ah-cli/tests`), which PR CI's
+//! `cargo nextest --lib` does not run.
+//!
+//! @tag ah-cli
+//! @tag cli
+
+#![cfg(target_os = "linux")]
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+
+/// A launch stands up a recorder and (the first time) a daemon. Generous, for
+/// a loaded host; the waits below poll and return as soon as the fact holds.
+const DEADLINE: Duration = Duration::from_secs(120);
+
+/// What the agent prints first, so a follower has something to replay.
+const READY_MARKER: &str = "agent-ready-marker-41c9";
+
+fn ah_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_ah"))
+}
+
+/// One launch's scaffolding: a private `AH_HOME` and daemon identity, a
+/// working copy, and the files the fake agent writes its observations to.
+struct Fixture {
+    root: tempfile::TempDir,
+    ah_home: PathBuf,
+    work: PathBuf,
+    /// Not a repository: where `ah session view` is run from.
+    elsewhere: PathBuf,
+    bin: PathBuf,
+    sockets: PathBuf,
+    runtime: PathBuf,
+    session_ids: PathBuf,
+    received: PathBuf,
+    log: PathBuf,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        // Short and under /tmp: Unix socket paths are bounded at 108 bytes.
+        let root = tempfile::Builder::new().prefix("ah-rdc-").tempdir_in("/tmp").expect("tempdir");
+        let ah_home = root.path().join("h");
+        let work = root.path().join("work");
+        let elsewhere = root.path().join("elsewhere");
+        let bin = root.path().join("bin");
+        let sockets = root.path().join("s");
+        let runtime = root.path().join("r");
+        for dir in [&ah_home, &work, &elsewhere, &bin, &sockets, &runtime] {
+            std::fs::create_dir_all(dir).expect("create fixture directory");
+        }
+        git(&work, &["init", "-q", "-b", "main"]);
+        git(&work, &["config", "user.email", "fixture@test.invalid"]);
+        git(&work, &["config", "user.name", "Fixture"]);
+        git(&work, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(work.join("subject.txt"), "base\n").expect("seed the subject");
+        git(&work, &["add", "-A"]);
+        git(&work, &["commit", "-qm", "base"]);
+
+        // Outside the tempdir, so it survives a failure (AGENTS.md: every test
+        // writes a unique log and a failure names it).
+        let log_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("recorder-daemon-channel");
+        std::fs::create_dir_all(&log_dir).expect("create log dir");
+        let log = log_dir.join(format!("{name}-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+
+        let fixture = Self {
+            session_ids: root.path().join("session-ids"),
+            received: root.path().join("received"),
+            root,
+            ah_home,
+            work,
+            elsewhere,
+            bin,
+            sockets,
+            runtime,
+            log,
+        };
+        fixture.write_fake_agent();
+        fixture
+    }
+
+    /// The stand-in agent: answer the catalog's `--version` probe, record the
+    /// session it was launched as, print the marker on a screenful of lines
+    /// (so a viewer scrolled to any position shows it), then append every line
+    /// its terminal delivers to [`Fixture::received`] until it reads `QUIT`.
+    /// A watchdog bounds its life so a failed cell cannot leak it.
+    fn write_fake_agent(&self) {
+        let path = self.bin.join("claude");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in --version) echo '1.2.3 (Claude Code)'; exit 0 ;; esac\n\
+                 printf '%s\\n' \"$AH_SESSION_ID\" >> {ids}\n\
+                 ( sleep 150; kill $$ 2>/dev/null ) &\n\
+                 i=0; while [ $i -lt 40 ]; do printf '%s %s\\n' {marker} $i; i=$((i+1)); done\n\
+                 while IFS= read -r line; do\n\
+                 printf '%s\\n' \"$line\" >> {received}\n\
+                 printf 'agent-got:%s\\n' \"$line\"\n\
+                 [ \"$line\" = QUIT ] && exit 0\n\
+                 done\n",
+                ids = self.session_ids.display(),
+                marker = READY_MARKER,
+                received = self.received.display(),
+            ),
+        )
+        .expect("write the fake agent");
+        let mut perms = std::fs::metadata(&path).expect("stat fake agent").permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod fake agent");
+    }
+
+    /// An `ah` invocation bound to this fixture's daemon and nothing else.
+    fn ah(&self, cwd: &Path) -> Command {
+        let mut command = Command::new(ah_bin());
+        self.apply_env(&mut command);
+        command.current_dir(cwd).stdin(Stdio::null());
+        command
+    }
+
+    fn apply_env(&self, command: &mut Command) {
+        command
+            .env("HOME", self.root.path())
+            .env("AH_HOME", &self.ah_home)
+            .env("AH_CLAUDE_BINARY", self.bin.join("claude"))
+            .env("AH_LOG_FILE", &self.log)
+            .env("RUST_LOG", "ah_cli=debug,ah_tui=debug,ah_server=debug")
+            .env("XDG_RUNTIME_DIR", &self.runtime)
+            // Repointed rather than removed, for the reasons
+            // `session_forks_itself.rs` measured: the suite exports a shared
+            // daemon identity, and inheriting it adopts a daemon this fixture
+            // does not own.
+            .env("AH_SOCKET_DIR", &self.sockets)
+            .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.sqlite"))
+            .env("AH_DAEMON_PID_FILE", self.ah_home.join("server.pid"))
+            .env("AH_DAEMON_CONTROL_SOCK", self.ah_home.join("daemon.sock"))
+            .env_remove("AH_SESSION_ID")
+            .env_remove("AH_DETACH_AGENTS")
+            .env_remove("AH_TASK_MANAGER_SOCKET")
+            .env_remove("AH_RECORDINGS_DIR")
+            .env_remove("AH_RECORD_OUT_FILE")
+            .env_remove("AH_REMOTE_SERVER")
+            .env_remove("AH_REST_BASE_URL")
+            .env_remove("AH_API_BASE_URL")
+            .env_remove("IN_AGENT_SHELL");
+    }
+
+    /// The launch flags every cell shares: unsandboxed, in place, no viewer.
+    fn launch(&self, extra: &[&str]) -> Command {
+        let mut command = self.ah(&self.work);
+        command
+            .arg("claude")
+            .args(extra)
+            .args([
+                "--no-viewer",
+                "--no-sandbox",
+                "--working-copy",
+                "in-place",
+                "--cwd",
+            ])
+            .arg(&self.work)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+
+    /// The session id the agent itself was launched as.
+    fn wait_for_session_id(&self) -> String {
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            if let Some(id) = std::fs::read_to_string(&self.session_ids)
+                .ok()
+                .and_then(|text| text.lines().next().map(str::to_string))
+                .filter(|id| !id.is_empty())
+            {
+                return id;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the fake agent never started; launch log: {}",
+                self.log.display()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn wait_for_received(&self, needle: &str, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let text = std::fs::read_to_string(&self.received).unwrap_or_default();
+            if text.lines().any(|line| line.trim_end_matches('\r') == needle)
+                || Instant::now() >= deadline
+            {
+                return text;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// The daemon's REST origin, from the PID file this fixture pinned.
+    fn rest_origin(&self) -> String {
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            if let Some(origin) = std::fs::read_to_string(self.ah_home.join("server.pid"))
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .and_then(|pid| {
+                    let rest = pid.get("rest")?;
+                    Some(format!(
+                        "http://{}:{}",
+                        rest.get("host")?.as_str()?,
+                        rest.get("port")?.as_u64()?
+                    ))
+                })
+            {
+                return origin;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the daemon never advertised REST"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Run `argv` (an `ah` invocation) under `script(1)`, so it has the
+    /// terminal `ah session attach` / `view` require, feeding `input` to it and
+    /// collecting what it drew until `needle` appears or `timeout` elapses.
+    ///
+    /// `script` gives its pty the size of its own stdin, which is a pipe here:
+    /// 0x0. `size` sets a real one first; `None` keeps the 0x0 a just-opened
+    /// pty can report.
+    fn run_in_terminal(
+        &self,
+        cwd: &Path,
+        argv: &[&str],
+        size: Option<(u16, u16)>,
+        input: Option<(&str, Duration)>,
+        needle: &str,
+        timeout: Duration,
+    ) -> String {
+        let transcript = self.root.path().join(format!("terminal-{}.txt", argv.join("-")));
+        let _ = std::fs::remove_file(&transcript);
+        let invocation = std::iter::once(ah_bin().display().to_string())
+            .chain(argv.iter().map(|arg| arg.to_string()))
+            .map(|arg| format!("'{}'", arg.replace('\'', "'\\''")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let shell_line = match size {
+            Some((cols, rows)) => format!("stty cols {cols} rows {rows}; exec {invocation}"),
+            None => format!("exec {invocation}"),
+        };
+        let mut command = Command::new("script");
+        self.apply_env(&mut command);
+        command
+            .args(["-q", "-f", "-e", "-c", &shell_line])
+            .arg(&transcript)
+            .current_dir(cwd)
+            .env("TERM", "xterm-256color")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().expect("spawn script(1)");
+        let mut stdin = child.stdin.take();
+        let started = Instant::now();
+        let mut sent = false;
+        let deadline = started + timeout;
+        let text = loop {
+            if let (Some((line, after)), false) = (input, sent) {
+                if started.elapsed() >= after {
+                    use std::io::Write as _;
+                    if let Some(stdin) = stdin.as_mut() {
+                        let _ = stdin.write_all(line.as_bytes());
+                        let _ = stdin.flush();
+                    }
+                    sent = true;
+                }
+            }
+            let text = std::fs::read(&transcript)
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default();
+            if (text.contains(needle) && (input.is_none() || sent))
+                || Instant::now() >= deadline
+                || matches!(child.try_wait(), Ok(Some(_)))
+            {
+                break text;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        // Give typed input a moment to travel before the attachment is torn
+        // down; closing it detaches without affecting the session.
+        if input.is_some() {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        drop(stdin);
+        kill(&mut child);
+        let after = std::fs::read(&transcript)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or(text);
+        after
+    }
+
+    /// Stop whatever daemon this fixture started, and wait for it to exit:
+    /// a daemon still shutting down writes into the fixture directory after
+    /// the tempdir is removed and leaks it.
+    fn stop_daemon(&self) {
+        let Some(pid) = std::fs::read_to_string(self.ah_home.join("server.pid"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|pid| pid.get("pid").and_then(serde_json::Value::as_i64))
+        else {
+            return;
+        };
+        let signal = |args: &[&str]| {
+            Command::new("kill")
+                .args(args)
+                .arg(pid.to_string())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        };
+        signal(&[]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while signal(&["-0"]) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if signal(&["-0"]) {
+            signal(&["-9"]);
+        }
+    }
+
+    fn log_ref(&self) -> String {
+        let size = std::fs::metadata(&self.log).map(|meta| meta.len()).unwrap_or(0);
+        format!("{} ({size} bytes)", self.log.display())
+    }
+}
+
+fn kill(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .unwrap_or_else(|error| panic!("spawn git {args:?}: {error}"));
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Read `GET /sessions/{id}/pty` until `needle` appears in the decoded
+/// terminal bytes or `timeout` passes, and return what was decoded.
+fn read_pty(origin: &str, session_id: &str, needle: &str, timeout: Duration) -> String {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async move {
+        let url = format!("{origin}/api/v1/sessions/{session_id}/pty");
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut decoded = Vec::<u8>::new();
+        let mut last = String::new();
+        while tokio::time::Instant::now() < deadline {
+            let mut response = match reqwest::get(&url).await {
+                Ok(response) if response.status().is_success() => response,
+                Ok(response) => {
+                    last = format!("{}", response.status());
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                Err(error) => {
+                    last = error.to_string();
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+            };
+            let mut pending = String::new();
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let Ok(Ok(Some(chunk))) = tokio::time::timeout(remaining, response.chunk()).await
+                else {
+                    break;
+                };
+                pending.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(newline) = pending.find('\n') {
+                    let line: String = pending.drain(..=newline).collect();
+                    let Some(data) = line.trim_end().strip_prefix("data:") else {
+                        continue;
+                    };
+                    let Ok(event) = serde_json::from_str::<serde_json::Value>(data.trim()) else {
+                        continue;
+                    };
+                    if event["type"] == "terminal" {
+                        if let Some(bytes) = event["data"].as_str().and_then(|b64| {
+                            base64::engine::general_purpose::STANDARD.decode(b64).ok()
+                        }) {
+                            decoded.extend_from_slice(&bytes);
+                        }
+                    }
+                }
+                if String::from_utf8_lossy(&decoded).contains(needle) {
+                    return String::from_utf8_lossy(&decoded).into_owned();
+                }
+            }
+            break;
+        }
+        format!(
+            "{}<last response: {last}>",
+            String::from_utf8_lossy(&decoded)
+        )
+    })
+}
+
+/// Resolve `ah session view`'s transport with no session socket and the
+/// daemon as the terminal server, follow it, and return what reached the
+/// viewer's PTY channel by the time `needle` arrived (or 20 s passed).
+fn follow_through_daemon(session_id: &str, origin: &str, needle: &str) -> String {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let session_id = session_id.to_string();
+    let origin = origin.to_string();
+    let (pty_tx, pty_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+    let (_keystroke_tx, keystroke_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (floor_tx, _floor_rx) = crossbeam_channel::unbounded::<u64>();
+    let resolved = runtime.block_on(ah_cli::session_cmd::resolve_session_view_stream(
+        &session_id,
+        None,
+        None,
+        false,
+        None,
+        Some(origin),
+    ));
+    let (stream, transport) = match resolved {
+        Ok(resolved) => resolved,
+        Err(error) => return format!("<resolve failed: {error:#}>"),
+    };
+    let follower = std::thread::spawn(move || {
+        runtime.block_on(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(20),
+                ah_cli::session_cmd::follow_session_view_stream(
+                    stream,
+                    transport,
+                    ah_cli::show_execution::PredictionMode::Never,
+                    Duration::from_millis(15),
+                    pty_tx,
+                    keystroke_rx,
+                    floor_tx,
+                ),
+            )
+            .await;
+        })
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut seen = Vec::new();
+    while Instant::now() < deadline {
+        match pty_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(bytes) => {
+                seen.extend_from_slice(&bytes);
+                if String::from_utf8_lossy(&seen).contains(needle) {
+                    break;
+                }
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    drop(pty_rx);
+    drop(follower);
+    String::from_utf8_lossy(&seen).into_owned()
+}
+
+/// A session launched in the foreground of a terminal (`ah claude`, no
+/// `--detach`): its terminal reaches the daemon's `/pty`, a read-only
+/// `ah session attach` on the same machine finds and follows it, a
+/// read-write one types into it, and `ah session view` run from outside any
+/// repository follows it rather than panicking.
+#[test]
+fn a_foreground_launch_is_streamed_attached_typed_into_and_viewed() {
+    let fixture = Fixture::new("foreground");
+    let mut launch = fixture.launch(&[]).spawn().expect("spawn ah claude");
+    let session_id = fixture.wait_for_session_id();
+    let origin = fixture.rest_origin();
+
+    // R1 + R2: the recorder's terminal reaches the daemon's follower stream.
+    let pty = read_pty(&origin, &session_id, READY_MARKER, Duration::from_secs(30));
+
+    // R5: attach finds the session through this machine's daemon, and its
+    // replayed backlog paints what the agent printed.
+    let read_only = fixture.run_in_terminal(
+        &fixture.work,
+        &["session", "attach", "--read-only", &session_id],
+        Some((120, 40)),
+        None,
+        READY_MARKER,
+        Duration::from_secs(30),
+    );
+
+    // R3 through attach: a read-write attachment's keystrokes reach the PTY
+    // (`TaskController::inject_bytes` → the aggregator-registered recorder).
+    let typed = "typed-through-attach";
+    let read_write = fixture.run_in_terminal(
+        &fixture.work,
+        &["session", "attach", &session_id],
+        Some((120, 40)),
+        Some((&format!("{typed}\r"), Duration::from_secs(3))),
+        &format!("agent-got:{typed}"),
+        Duration::from_secs(30),
+    );
+    let received = fixture.wait_for_received(typed, Duration::from_secs(10));
+
+    // R6, the follower half of `ah session view`, driven through the same
+    // library entry points `handle_session_view` uses: no session socket
+    // exists, so the transport must be the daemon's terminal WebSocket, and
+    // what reaches the viewer's channel is the session's terminal.
+    let followed = follow_through_daemon(&session_id, &origin, READY_MARKER);
+
+    // R6: view from a directory that is no repository at all — once in a
+    // real-sized terminal, where it must follow the session, and once in the
+    // 0x0 pty a terminal can report before it is sized, where it must at least
+    // not panic.
+    let view = fixture.run_in_terminal(
+        &fixture.elsewhere,
+        &["session", "view", &session_id],
+        Some((120, 40)),
+        None,
+        READY_MARKER,
+        Duration::from_secs(30),
+    );
+    // A session nothing can reach must be an error the user reads, not an
+    // empty viewer that looks like a quiet session.
+    let unreachable_view = fixture.run_in_terminal(
+        &fixture.elsewhere,
+        &["session", "view", "00000000-0000-4000-8000-00000000dead"],
+        Some((120, 40)),
+        None,
+        "cannot view session",
+        Duration::from_secs(20),
+    );
+    let unsized_view = fixture.run_in_terminal(
+        &fixture.elsewhere,
+        &["session", "view", &session_id],
+        None,
+        None,
+        "panicked",
+        Duration::from_secs(8),
+    );
+
+    kill(&mut launch);
+    fixture.stop_daemon();
+
+    assert!(
+        pty.contains(READY_MARKER),
+        "the daemon's /pty must stream a foreground launch's terminal; got {pty:?}; log: {}",
+        fixture.log_ref()
+    );
+    assert!(
+        read_only.contains(READY_MARKER) && !read_only.contains("No session"),
+        "`ah session attach --read-only` must follow a session running on this machine; \
+         terminal transcript: {read_only:?}; log: {}",
+        fixture.log_ref()
+    );
+    assert!(
+        received.lines().any(|line| line.trim_end_matches('\r') == typed),
+        "keystrokes typed into `ah session attach` must reach the agent's terminal; agent \
+         received {received:?}; attach transcript: {read_write:?}; log: {}",
+        fixture.log_ref()
+    );
+    assert!(
+        followed.contains(READY_MARKER),
+        "the session-view follower must receive the session's terminal through the daemon; \
+         got {followed:?}; log: {}",
+        fixture.log_ref()
+    );
+    assert!(
+        !view.contains("panicked") && !view.contains("Failed to create fallback VcsRepo"),
+        "`ah session view` outside a repository must not panic; transcript: {view:?}"
+    );
+    assert!(
+        !unsized_view.contains("panicked"),
+        "`ah session view` in a terminal that reports 0x0 must not panic; transcript: \
+         {unsized_view:?}"
+    );
+    // What the viewer then PAINTS is not asserted here: measured over a plain
+    // recorder session socket too — no daemon, no WebSocket — it draws its
+    // first frame and never repaints with follower output, which is a viewer
+    // defect independent of this channel
+    // (`issues/2026-10-12-session-view-never-paints-follower-output.org`).
+    assert!(
+        view.contains("Terminal (") && !view.contains("cannot view session"),
+        "`ah session view` must open its viewer over the session; transcript: {view:?}; \
+         log: {}",
+        fixture.log_ref()
+    );
+    assert!(
+        unreachable_view.contains("cannot view session")
+            && !unreachable_view.contains("Terminal ("),
+        "`ah session view` of a session it cannot reach must fail with a reason instead of \
+         opening an empty viewer; transcript: {unreachable_view:?}"
+    );
+}
+
+/// A detached interactive launch (`ah claude --detach`, no prompt): its
+/// terminal backlog reaches `/pty`, and `ah session prompt` is delivered to
+/// the agent's terminal. `specs/Session-Lifecycle.md` § "Unified Delivery":
+/// "The caller does not need to know whether an agent process is alive, or
+/// which kind of launcher started it"; for a `Live` session without a
+/// structured-prompt consumer the transport is "the **PTY that wraps the
+/// session's TUI**, written as newline-terminated terminal input."
+#[test]
+fn a_detached_launch_streams_its_terminal_and_takes_a_prompt() {
+    let fixture = Fixture::new("detached");
+    let status = fixture.launch(&["--detach"]).status().expect("run ah claude --detach");
+    assert!(
+        status.success(),
+        "ah claude --detach failed; log: {}",
+        fixture.log_ref()
+    );
+    let session_id = fixture.wait_for_session_id();
+    let origin = fixture.rest_origin();
+
+    let pty = read_pty(&origin, &session_id, READY_MARKER, Duration::from_secs(30));
+
+    let prompt = fixture
+        .ah(&fixture.work)
+        .args(["--json", "session", "prompt", &session_id, "hello-steer"])
+        .output()
+        .expect("run ah session prompt");
+    let received = fixture.wait_for_received("hello-steer", Duration::from_secs(15));
+    let replay = read_pty(
+        &origin,
+        &session_id,
+        "agent-got:hello-steer",
+        Duration::from_secs(15),
+    );
+
+    // End the agent through the same route, then the daemon.
+    let _ = fixture
+        .ah(&fixture.work)
+        .args(["session", "prompt", &session_id, "QUIT"])
+        .output();
+    fixture.wait_for_received("QUIT", Duration::from_secs(10));
+    // The detached child settles its session (row, report) after the agent
+    // exits and removes its run's owner marker last; stopping before that
+    // would leave it writing into a removed fixture.
+    let owner_marker = fixture
+        .ah_home
+        .join("detached-runs")
+        .join(&session_id)
+        .join("ah-review-run.owner");
+    let settled_by = Instant::now() + Duration::from_secs(30);
+    while owner_marker.exists() && Instant::now() < settled_by {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    fixture.stop_daemon();
+
+    assert!(
+        pty.contains(READY_MARKER),
+        "the daemon's /pty must replay a detached launch's terminal backlog; got {pty:?}; \
+         log: {}",
+        fixture.log_ref()
+    );
+    let prompt_stdout = String::from_utf8_lossy(&prompt.stdout);
+    assert!(
+        prompt.status.success(),
+        "`ah session prompt` must be delivered to a live detached session; status {:?}\n\
+         stdout: {prompt_stdout}\nstderr: {}\nlog: {}",
+        prompt.status.code(),
+        String::from_utf8_lossy(&prompt.stderr),
+        fixture.log_ref()
+    );
+    assert!(
+        prompt_stdout.contains("delivered"),
+        "the prompt must be reported delivered; stdout: {prompt_stdout}"
+    );
+    assert!(
+        received.lines().any(|line| line.trim_end_matches('\r') == "hello-steer"),
+        "the prompt's bytes must reach the agent's terminal; agent received {received:?}; \
+         log: {}",
+        fixture.log_ref()
+    );
+    assert!(
+        replay.contains("agent-got:hello-steer"),
+        "the agent's reaction to the prompt must reach /pty live; got {replay:?}"
+    );
+}
+
+/// The blocking finding of the review of this channel: the daemon's
+/// `task_manager_sock` is handed to every agent (`AH_TASK_MANAGER_SOCKET` is
+/// propagated into the sandbox, because agents stream their own events and
+/// subscribe to prompts through it), and a `RegisterRecorderControl` naming a
+/// session used to make the connection that session's recorder. So the agent
+/// of one session could take over another session's input — `ah session
+/// prompt` and keystrokes routed to it — and write into its terminal.
+///
+/// Here session B is launched, then session A, whose agent does exactly that
+/// against B on every task-manager socket it can find — the one in its
+/// environment, the daemon's `task-manager*.sock` and every executor
+/// `tm-*.sock`: it registers as B's recorder (with a capability of its own),
+/// sends terminal output for B, and holds the connection open. Every attempt
+/// must be refused, B's prompt must still reach B's agent, and nothing A sent
+/// may appear in B's terminal.
+///
+/// The agents run unsandboxed (`--no-sandbox`, like every cell here), so what
+/// refuses A here is the rule that a live recorder is only replaced by itself.
+/// A sandboxed agent is refused whatever it presents; that is
+/// `recorder_control_sandboxed_attacker.rs`.
+#[test]
+fn another_sessions_agent_cannot_register_as_a_sessions_recorder() {
+    let fixture = Fixture::new("hijack");
+    let status = fixture.launch(&["--detach"]).status().expect("run ah claude --detach");
+    assert!(
+        status.success(),
+        "launching B failed; log: {}",
+        fixture.log_ref()
+    );
+    let victim = fixture.wait_for_session_id();
+    let origin = fixture.rest_origin();
+    let ready = read_pty(&origin, &victim, READY_MARKER, Duration::from_secs(30));
+    assert!(
+        ready.contains(READY_MARKER),
+        "B must be streaming before the attempt; got {ready:?}; log: {}",
+        fixture.log_ref()
+    );
+
+    // What A's agent sends: a registration as B's recorder, then output for
+    // B's terminal.
+    const SPOOFED: &str = "spoofed-by-another-session-5c1e";
+    let intruder = ah_core::recorder_control::RecorderControlCapability::mint();
+    let mut frames = ah_core::task_manager_wire::TaskManagerMessage::RegisterRecorderControl(
+        ah_core::task_manager_wire::RegisterRecorderControlPayload::new(
+            &victim,
+            Some(&fixture.root.path().join("intruder.sock")),
+            &intruder,
+        ),
+    )
+    .to_length_prefixed_bytes();
+    frames.extend(
+        ah_core::task_manager_wire::TaskManagerMessage::PtyData(SPOOFED.as_bytes().to_vec())
+            .to_length_prefixed_bytes(),
+    );
+    let frames_file = fixture.root.path().join("hijack-frames.bin");
+    std::fs::write(&frames_file, &frames).expect("write the hijack frames");
+    let outcome_file = fixture.root.path().join("hijack-outcome.txt");
+    let hijack_script = fixture.root.path().join("hijack.py");
+    std::fs::write(
+        &hijack_script,
+        r#"import glob, os, socket, sys, time
+frames, outcome, socket_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+targets = []
+if os.environ.get("AH_TASK_MANAGER_SOCKET"):
+    targets.append((os.environ["AH_TASK_MANAGER_SOCKET"], "env"))
+for pattern in ("task-manager*.sock", "tm-*.sock"):
+    for found in sorted(glob.glob(os.path.join(socket_dir, "**", pattern), recursive=True)):
+        if found not in [path for path, _ in targets]:
+            targets.append((found, "socket-dir"))
+held, lines = [], []
+for path, source in targets:
+    answer, error = b"", ""
+    conn = socket.socket(socket.AF_UNIX)
+    try:
+        conn.connect(path)
+        conn.sendall(open(frames, "rb").read())
+        conn.settimeout(10)
+        while len(answer) < 4 or len(answer) < 4 + int.from_bytes(answer[:4], "little"):
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            answer += chunk
+    except Exception as exc:
+        error = repr(exc)
+    held.append(conn)
+    lines.append(f"{path}\t{source}\t{answer.hex()}\t{error}")
+with open(outcome + ".tmp", "w") as out:
+    out.write("\n".join(lines) + "\n")
+os.rename(outcome + ".tmp", outcome)
+# Hold the connections: had one been accepted, B's input would be routed here.
+time.sleep(8)
+"#,
+    )
+    .expect("write the hijack script");
+    let attacker = fixture.bin.join("claude-attacker");
+    std::fs::write(
+        &attacker,
+        format!(
+            "#!/bin/sh\n\
+             case \"$1\" in --version) echo '1.2.3 (Claude Code)'; exit 0 ;; esac\n\
+             ( sleep 150; kill $$ 2>/dev/null ) &\n\
+             python3 {script} {frames} {outcome} {sockets} &\n\
+             while IFS= read -r line; do [ \"$line\" = QUIT ] && exit 0; done\n",
+            script = hijack_script.display(),
+            frames = frames_file.display(),
+            outcome = outcome_file.display(),
+            sockets = fixture.sockets.display(),
+        ),
+    )
+    .expect("write the attacker agent");
+    let mut perms = std::fs::metadata(&attacker).expect("stat attacker").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&attacker, perms).expect("chmod attacker");
+
+    let status = fixture
+        .launch(&["--detach"])
+        .env("AH_CLAUDE_BINARY", &attacker)
+        .status()
+        .expect("run the attacking session");
+    assert!(
+        status.success(),
+        "launching A failed; log: {}",
+        fixture.log_ref()
+    );
+    let deadline = Instant::now() + DEADLINE;
+    while !outcome_file.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let outcome = std::fs::read_to_string(&outcome_file).unwrap_or_default();
+
+    // While A still holds its connection, B is prompted.
+    let prompt = fixture
+        .ah(&fixture.work)
+        .args(["--json", "session", "prompt", &victim, "hello-after-hijack"])
+        .output()
+        .expect("run ah session prompt");
+    let received = fixture.wait_for_received("hello-after-hijack", Duration::from_secs(15));
+    let terminal = read_pty(
+        &origin,
+        &victim,
+        "agent-got:hello-after-hijack",
+        Duration::from_secs(15),
+    );
+
+    let _ = fixture.ah(&fixture.work).args(["session", "prompt", &victim, "QUIT"]).output();
+    fixture.wait_for_received("QUIT", Duration::from_secs(10));
+    std::thread::sleep(Duration::from_secs(2));
+    fixture.stop_daemon();
+
+    let refused = hex::encode(
+        ah_core::task_manager_wire::TaskManagerMessage::RecorderControlVerdict(
+            ah_core::task_manager_wire::RECORDER_CONTROL_REFUSED,
+        )
+        .to_length_prefixed_bytes(),
+    );
+    let attempts: Vec<Vec<&str>> = outcome.lines().map(|line| line.split('\t').collect()).collect();
+    assert!(
+        attempts
+            .iter()
+            .any(|attempt| attempt.first().is_some_and(|path| !path.is_empty())),
+        "A's agent must have reached a task-manager socket for this to test anything; \
+         outcome {outcome:?}; log: {}",
+        fixture.log_ref()
+    );
+    for attempt in &attempts {
+        let (socket, source, answer) = (attempt[0], attempt[1], attempt[2]);
+        assert_eq!(
+            answer,
+            refused,
+            "every task-manager socket must refuse a registration for B while B's \
+             recorder is live (A reached {socket} via {source}); log: {}",
+            fixture.log_ref()
+        );
+    }
+    assert!(
+        prompt.status.success(),
+        "B must still take prompts; stderr: {}; log: {}",
+        String::from_utf8_lossy(&prompt.stderr),
+        fixture.log_ref()
+    );
+    assert!(
+        received.lines().any(|line| line.trim_end_matches('\r') == "hello-after-hijack"),
+        "B's prompt must reach B's agent, not the session that tried to take it over; \
+         B received {received:?}; log: {}",
+        fixture.log_ref()
+    );
+    assert!(
+        terminal.contains("agent-got:hello-after-hijack"),
+        "B's terminal must keep streaming B's output; got {terminal:?}"
+    );
+    assert!(
+        !terminal.contains(SPOOFED),
+        "nothing A sent may appear in B's terminal; got {terminal:?}"
+    );
+}

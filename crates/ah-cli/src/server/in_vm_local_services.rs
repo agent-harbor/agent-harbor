@@ -471,6 +471,78 @@ impl InVmLocalServices {
     }
 }
 
+/// The Node.js interpreter that runs the manager harness on this executor.
+fn manager_harness_node(
+    interpreter: &ah_domain_types::NodejsInterpreter,
+) -> Result<ah_core::nodejs_interpreter::NodejsCommand, PullRpcError> {
+    ah_core::nodejs_interpreter::find_nodejs_interpreter(interpreter).map_err(|err| {
+        PullRpcError::internal(format!(
+            "execute_agent: the manager-harness agent needs a Node.js interpreter on this \
+             executor: {err}"
+        ))
+    })
+}
+
+/// The command that runs the manager harness for a hosted
+/// `taskExecutor.engine: "manager-harness"` task placed on this executor.
+///
+/// Everything the harness needs to reach the hosted API arrives with the
+/// command, after placement: the task-scoped SDK token and the API base URL
+/// (`AH_SDK_TOKEN`, `AH_SDK_BASE_URL`, exported to the harness through the
+/// scoped credential environment), the task id, and the session its
+/// sub-sessions fan out to (`AH_PARENT_SESSION_ID`). The harness's own LLM
+/// endpoint is this host's (`AH_MANAGER_HARNESS_LLM_ENDPOINT` in the
+/// executor's environment): a hosted task request carries no provider
+/// credentials. The script is this host's install
+/// ([`ah_core::task_executor::resolve_manager_harness_script`]); a missing one
+/// is refused before anything is spawned, naming what to install.
+fn manager_harness_launch(
+    nodejs: &ah_core::nodejs_interpreter::NodejsCommand,
+    script: &Path,
+    prompt: Option<&str>,
+    cwd: Option<&Path>,
+    credential_env: &[AgentCredentialEnv],
+    llm_endpoint: Option<&str>,
+) -> Result<ah_core::task_executor::ManagerHarnessInvocation, PullRpcError> {
+    let named = |name: &str| {
+        credential_env
+            .iter()
+            .find(|entry| entry.name == name)
+            .map(|entry| entry.value.as_str())
+            .filter(|value| !value.trim().is_empty())
+    };
+    let api_url = named("AH_SDK_BASE_URL").ok_or_else(|| {
+        PullRpcError::bad_request(
+            "execute_agent: the manager-harness agent needs AH_SDK_BASE_URL (the hosted API \
+             the harness calls) in its credential environment",
+        )
+    })?;
+    if named("AH_SDK_TOKEN").is_none() {
+        return Err(PullRpcError::bad_request(
+            "execute_agent: the manager-harness agent needs its task-scoped AH_SDK_TOKEN",
+        ));
+    }
+    let task = prompt.filter(|task| !task.trim().is_empty()).ok_or_else(|| {
+        PullRpcError::bad_request("execute_agent: the manager-harness agent needs the task prompt")
+    })?;
+    if !script.is_file() {
+        return Err(PullRpcError::internal(format!(
+            "execute_agent: the manager harness is not installed on this executor (no script at \
+             '{}'); build packages/workspace-manager-harness and set AH_MANAGER_HARNESS_SCRIPT",
+            script.display()
+        )));
+    }
+    Ok(ah_core::task_executor::manager_harness_invocation(
+        nodejs,
+        script,
+        task,
+        cwd.unwrap_or_else(|| Path::new(".")),
+        api_url,
+        llm_endpoint,
+        named("AH_PARENT_SESSION_ID"),
+    ))
+}
+
 /// Resolve the on-PATH binary for `agent_kind` ("codex", "claude", …).
 ///
 /// We use the raw kind string as the executable name; the SC5 VM image
@@ -4600,8 +4672,16 @@ impl LocalServices for InVmLocalServices {
         request: ExecuteAgentRequest<'_>,
     ) -> Result<AgentExitPayload, PullRpcError> {
         let acp_agent_cmd = acp_agent_cmd_for_request(&request)?;
+        // A hosted deployment places `taskExecutor.engine: "manager-harness"`
+        // work here as the `manager-harness` agent: this executor runs the
+        // harness, never the hosted server.
+        let manager_harness = (request.agent == ah_executor_control_proto::MANAGER_HARNESS_AGENT)
+            .then(|| manager_harness_node(&ah_domain_types::NodejsInterpreter::Auto))
+            .transpose()?;
         let binary = if acp_agent_cmd.is_some() {
             locate_ah_binary().display().to_string()
+        } else if let Some(nodejs) = manager_harness.as_ref() {
+            nodejs.path.display().to_string()
         } else {
             resolve_agent_binary(request.agent)
         };
@@ -5079,6 +5159,17 @@ impl LocalServices for InVmLocalServices {
                     &agent_home,
                 )?,
             )
+        } else if let Some(nodejs) = manager_harness.as_ref() {
+            let launch = manager_harness_launch(
+                nodejs,
+                &ah_core::task_executor::resolve_manager_harness_script(),
+                request.prompt,
+                cwd_override.as_deref(),
+                request.credential_env,
+                std::env::var("AH_MANAGER_HARNESS_LLM_ENDPOINT").ok().as_deref(),
+            )?;
+            env_vars.extend(launch.env);
+            (launch.program.display().to_string(), launch.args)
         } else {
             let agent_plan = build_agent_arg_plan(
                 &binary,
@@ -7177,6 +7268,105 @@ fn parse_unified_diff_files(diff: &str) -> Vec<serde_json::Value> {
 mod tests {
     use super::*;
     use ah_rest_api_contract::SessionToolStatus;
+
+    fn harness_credentials(entries: &[(&str, &str)]) -> Vec<AgentCredentialEnv> {
+        entries
+            .iter()
+            .map(|(name, value)| AgentCredentialEnv {
+                name: name.to_string(),
+                value: value.to_string(),
+            })
+            .collect()
+    }
+
+    /// A hosted `manager-harness` task placed on this executor runs the harness
+    /// against the hosted API with the credentials its command carried.
+    #[test]
+    fn manager_harness_launch_runs_the_harness_against_the_hosted_api() {
+        let log = create_test_log("manager-harness-launch");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("cli.js");
+        std::fs::write(&script, "// harness").expect("write a stand-in harness script");
+        let nodejs = ah_core::nodejs_interpreter::NodejsCommand {
+            path: PathBuf::from("node"),
+            env_vars: vec![("ELECTRON_RUN_AS_NODE".to_string(), "1".to_string())],
+            is_electron: true,
+        };
+        let credentials = harness_credentials(&[
+            ("AH_SDK_TOKEN", "sdk-token"),
+            ("AH_SDK_BASE_URL", "https://cell.example.test/api/v1"),
+            ("AH_TASK_ID", "task-1"),
+            ("AH_PARENT_SESSION_ID", "session-1"),
+        ]);
+        let launch = manager_harness_launch(
+            &nodejs,
+            &script,
+            Some("Ship it"),
+            Some(Path::new("/workspace/task")),
+            &credentials,
+            Some("http://127.0.0.1:18081"),
+        )
+        .expect("a complete hosted manager-harness command launches");
+        std::fs::write(&log, format!("{launch:?}\n")).expect("record the launch");
+        assert_eq!(launch.program, PathBuf::from("node"));
+        assert_eq!(
+            launch.args,
+            vec![
+                script.display().to_string(),
+                "--task".to_string(),
+                "Ship it".to_string(),
+                "--workspace".to_string(),
+                Path::new("/workspace/task").display().to_string(),
+                "--api-url".to_string(),
+                "https://cell.example.test/api/v1".to_string(),
+                "--llm-endpoint".to_string(),
+                "http://127.0.0.1:18081".to_string(),
+                "--parent-session-id".to_string(),
+                "session-1".to_string(),
+            ]
+        );
+        assert_eq!(
+            launch.env,
+            vec![("ELECTRON_RUN_AS_NODE".to_string(), "1".to_string())]
+        );
+    }
+
+    /// Without its API, its token, its task or an installed script, nothing is
+    /// spawned, and the refusal names what is missing.
+    #[test]
+    fn manager_harness_launch_refuses_an_incomplete_command() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("cli.js");
+        std::fs::write(&script, "// harness").expect("write a stand-in harness script");
+        let nodejs = ah_core::nodejs_interpreter::NodejsCommand {
+            path: PathBuf::from("node"),
+            env_vars: Vec::new(),
+            is_electron: false,
+        };
+        let complete = [
+            ("AH_SDK_TOKEN", "sdk-token"),
+            ("AH_SDK_BASE_URL", "https://cell.example.test/api/v1"),
+        ];
+        let refusal = |credentials: &[(&str, &str)], prompt: Option<&str>, script: &Path| {
+            manager_harness_launch(
+                &nodejs,
+                script,
+                prompt,
+                None,
+                &harness_credentials(credentials),
+                None,
+            )
+            .expect_err("an incomplete command is refused")
+            .message
+        };
+        assert!(refusal(&complete[..1], Some("go"), &script).contains("AH_SDK_BASE_URL"));
+        assert!(refusal(&complete[1..], Some("go"), &script).contains("AH_SDK_TOKEN"));
+        assert!(refusal(&complete, None, &script).contains("task prompt"));
+        assert!(
+            refusal(&complete, Some("go"), &dir.path().join("missing.js"))
+                .contains("AH_MANAGER_HARNESS_SCRIPT")
+        );
+    }
 
     fn create_test_log(test_name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(

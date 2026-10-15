@@ -40,8 +40,10 @@ thiserror = { workspace = true }
 # default build and the test suite stay light and headless-safe.
 keyring-core = "1.0"
 
-# OS-keystore native backends (behind a feature; pulls platform store crates and,
-# on Linux, may require libdbus/Secret Service at runtime).
+# OS-keystore native backends for Linux/BSD (behind the `os-keychain-native`
+# feature; the Secret Service store needs libdbus at build time and a running
+# Secret Service at runtime, so it stays opt-in there). The `keyring` meta-crate
+# is only the opt-in path: macOS and Windows link their store directly below.
 keyring = { version = "4.0", optional = true }
 
 [features]
@@ -51,8 +53,11 @@ default = []
 # the build.rs `tpm_backend` cfg — so the feature is a harmless no-op there.
 tpm = ["dep:tss-esapi"]
 # Link the platform-native OS keystore backends so `install_native_keystore`
-# can select the real OS store at runtime (Keychain / Credential Manager /
-# Secret Service / kernel keyutils). Tests do NOT need this (they use the mock).
+# can select the real OS store at runtime on Linux (Secret Service / kernel
+# keyutils). On macOS and Windows the native store is ALWAYS linked (see the
+# target tables below), so this feature only matters elsewhere. Tests do NOT
+# need it (they use the mock). The build.rs `native_keystore` cfg is the single
+# switch the code tests.
 os-keychain-native = ["dep:keyring"]
 
 # TPM 2.0 sealing unlock backend (M5), behind the `tpm` feature. Declared
@@ -63,6 +68,18 @@ os-keychain-native = ["dep:keyring"]
 # hook) still builds on macOS.
 [target.'cfg(target_os = "linux")'.dependencies]
 tss-esapi = { version = "7.7", optional = true }
+
+# Native OS keystores that need no extra system libraries: the macOS login
+# Keychain (Security.framework) and the Windows Credential Manager. Linked
+# unconditionally on those targets so shipped builds can use `os-keychain`
+# unlock without a Cargo feature. These are the exact store crates the `keyring`
+# meta-crate wraps, taken directly so the default build does not also pull the
+# meta-crate's CLI and SQLite-backed stores.
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = "1.1"
 
 [dev-dependencies]
 tempfile = { workspace = true }

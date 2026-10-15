@@ -11,6 +11,10 @@
 //! and adopt under the same session id. These tests run all of that for real;
 //! the *only* mocked boundary is the final process spawn (the LLM/network
 //! boundary), supplied here as a recording [`ResumeLauncher`].
+//! The typed-history regression additionally uses an acknowledgement controller
+//! to seed real delivered journal turns without launching a provider; SQLite,
+//! projection, reconstruction, filesystem forking and native session-file writing
+//! run for real. This complements actual editor/provider scenario acceptance.
 //!
 //! Validates `specs/Session-Lifecycle.md` (§Resume / Continuation) and
 //! the M2 milestone in `milestones/Session-Lifecycle.milestones.org`.
@@ -34,7 +38,7 @@ use ah_fs_snapshots::{
 use ah_local_db::TenantContext;
 use ah_rest_api_contract::{
     CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
-    SessionStatus,
+    SessionDeliverer, SessionEvent, SessionLogLevel, SessionStatus,
 };
 use ah_rest_server::dependencies::TaskController;
 use ah_rest_server::models::{DatabaseSessionStore, SessionStore};
@@ -185,6 +189,29 @@ impl ResumeLauncher for StatusCheckingLauncher {
 
 #[derive(Default)]
 struct NoopController;
+
+#[derive(Default)]
+struct HistoryAcknowledgementController {
+    prompts: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl TaskController for HistoryAcknowledgementController {
+    async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
+        true
+    }
+    async fn send_prompt(
+        &self,
+        _session_id: &str,
+        message: &str,
+    ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
+        self.prompts.lock().unwrap().push(message.into());
+        Ok(())
+    }
+}
 
 #[async_trait]
 impl TaskController for NoopController {
@@ -450,6 +477,157 @@ async fn rest_resume_persists_resuming_before_runtime_launch() {
 /// Resume produces a new `RunningAgent` adopted by the same `Session` id with no
 /// history discontinuity: the freshly forked native session file contains the
 /// pre-dormant history *and* the injected continuation message, in order.
+#[tokio::test]
+async fn typed_durable_initial_and_followups_regenerate_native_continuation() {
+    let tmp = tempfile::tempdir().expect("real filesystem fixture");
+    let url = format!(
+        "sqlite:{}",
+        tmp.path().join("typed-resume.sqlite").display()
+    );
+    let db = Arc::new(ah_local_db::Database::open(&url, &Default::default()).await.unwrap());
+    let store: Arc<dyn SessionStore> = Arc::new(DatabaseSessionStore::new(db.clone()));
+    let id = store.create_session(&task_request()).await.unwrap().pop().unwrap();
+    let mut internal = store.get_session(&id).await.unwrap().unwrap();
+    internal.session.status = SessionStatus::Running;
+    store.update_session(&id, &internal).await.unwrap();
+    let initial = internal.session.task.prompt.clone();
+    store
+        .add_session_event(
+            &id,
+            SessionEvent::user_input(initial.clone(), "text", None, Some("user".into()), 1),
+        )
+        .await
+        .unwrap();
+    store
+        .add_session_event(
+            &id,
+            SessionEvent::log(
+                SessionLogLevel::Info,
+                "assistant before follow-up".into(),
+                None,
+                2,
+            ),
+        )
+        .await
+        .unwrap();
+    let controller = Arc::new(HistoryAcknowledgementController::default());
+    for _ in 0..2 {
+        ah_rest_server::session_delivery::deliver_to_session(
+            store.clone(),
+            Some(controller.clone()),
+            None,
+            &id,
+            SessionStatus::Running,
+            "identical typed follow-up",
+            SessionDeliverer::Human,
+        )
+        .await
+        .expect("actual delivered journal input");
+    }
+    store
+        .add_session_event(
+            &id,
+            SessionEvent::log(
+                SessionLogLevel::Info,
+                "user: archived human turn".into(),
+                None,
+                3,
+            ),
+        )
+        .await
+        .unwrap();
+    store
+        .add_session_event(
+            &id,
+            SessionEvent::log(
+                SessionLogLevel::Info,
+                "manager: existing manager message".into(),
+                None,
+                4,
+            ),
+        )
+        .await
+        .unwrap();
+    let history = store.get_session_events(&id).await.unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| matches!(event, SessionEvent::UserInput(_)))
+            .count(),
+        3
+    );
+    assert_eq!(
+        controller.prompts.lock().unwrap().as_slice(),
+        ["identical typed follow-up", "identical typed follow-up"]
+    );
+    let workspace = tmp.path().join("workspace");
+    let mut richer = ObservedEventTimeline::new(
+        AgentType::MockAgent,
+        SessionMetadata::new(id.clone(), workspace.clone()),
+    );
+    richer.push_event(ObservedEvent::new(
+        "command-trace-rich-event".into(),
+        ObservedEventKind::AgentMessage {
+            content: "retained rich reasoning".into(),
+            is_thinking: true,
+        },
+        123,
+    ));
+    let ctx = ResumeContext {
+        session_id: id.clone(),
+        resume_generation: "typed-history-generation".into(),
+        agent_type: AgentType::MockAgent,
+        agent_name: None,
+        workspace_path: workspace,
+        history,
+        observed_timeline: Some(richer),
+        queued_messages: vec!["actual queued continuation".into()],
+    };
+    let launcher = Arc::new(RecordingLauncher::default());
+    let machine = machinery(tmp.path().join("fork"), launcher.clone());
+    let handle = machine
+        .resume(ctx)
+        .await
+        .expect("regenerate native session file through production machinery");
+    assert_eq!(handle.session_id(), id);
+    // Take what the assertions need and release the guard before the
+    // `stop().await` below; a std mutex must not be held across an await.
+    let path = {
+        let launched = launcher.launched.lock().unwrap();
+        assert_eq!(launched.len(), 1);
+        launched[0].1.session_file_path.clone().expect("actual regenerated file")
+    };
+    let contents = std::fs::read_to_string(path).unwrap();
+    let records: Vec<serde_json::Value> =
+        contents.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let users: Vec<_> = records
+        .iter()
+        .filter(|record| record["type"] == "user_message")
+        .map(|record| record["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        users,
+        [
+            initial.as_str(),
+            "identical typed follow-up",
+            "identical typed follow-up",
+            "archived human turn",
+            "actual queued continuation"
+        ],
+        "typed and archived inputs retain exact roles/order/cardinality"
+    );
+    assert!(
+        records.iter().any(|record| record["type"] == "agent_message"
+            && record["content"] == "retained rich reasoning"
+            && record["is_thinking"] == true)
+    );
+    assert!(
+        records.iter().any(|record| record["type"] == "agent_message"
+            && record["content"] == "manager: existing manager message")
+    );
+    handle.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn test_resume_adopts_handle_same_session_id() {
     let tmp = tempfile::tempdir().expect("tempdir");

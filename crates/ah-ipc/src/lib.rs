@@ -5,7 +5,9 @@
 //!
 //! Unix uses Unix domain sockets. Windows uses named pipes.
 
+pub mod peer;
 pub mod readiness;
+pub use peer::{PeerProcess, SandboxAttestation};
 pub use readiness::{
     ReadinessChannel, ReadinessError, ReadinessNotifier, ReadinessWaiter, ReadyProbe,
 };
@@ -58,17 +60,24 @@ impl IpcListener {
     }
 
     pub async fn accept(&mut self) -> io::Result<BoxedIpcStream> {
+        Ok(self.accept_with_peer().await?.0)
+    }
+
+    /// [`Self::accept`], together with the kernel's account of the peer (see
+    /// [`PeerProcess`]).
+    pub async fn accept_with_peer(&mut self) -> io::Result<(BoxedIpcStream, PeerProcess)> {
         #[cfg(unix)]
         {
             let (stream, _addr) = self.inner.accept().await?;
-            Ok(Box::new(stream))
+            let peer = PeerProcess::of_unix_stream(&stream);
+            Ok((Box::new(stream), peer))
         }
         #[cfg(windows)]
         {
             self.pending.connect().await?;
             let next = ServerOptions::new().create(&self.pipe_name)?;
             let connected = std::mem::replace(&mut self.pending, next);
-            Ok(Box::new(connected))
+            Ok((Box::new(connected), PeerProcess::unknown()))
         }
     }
 }
@@ -97,6 +106,29 @@ pub async fn connect(path: &Path) -> io::Result<BoxedIpcStream> {
                 format!("Failed to connect to pipe {}", pipe_name),
             )
         }))
+    }
+}
+
+/// [`connect`], refusing a listener this process must not trust (see
+/// [`PeerProcess::trusted_listener`]) before anything is written to it: a
+/// sandboxed process that bound the path first gets a closed connection and
+/// nothing else. For clients that send the listener secrets or output, or act
+/// on what it answers.
+pub async fn connect_trusted(path: &Path) -> io::Result<BoxedIpcStream> {
+    #[cfg(unix)]
+    {
+        let stream = UnixStream::connect(path).await?;
+        if let Err(reason) = PeerProcess::of_unix_stream(&stream).trusted_listener() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing the listener at {}: {reason}", path.display()),
+            ));
+        }
+        Ok(Box::new(stream))
+    }
+    #[cfg(windows)]
+    {
+        connect(path).await
     }
 }
 

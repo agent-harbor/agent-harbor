@@ -132,6 +132,28 @@ impl AutocompleteDependencies {
             settings,
         })
     }
+
+    /// Autocomplete for a viewer that is not running inside any repository —
+    /// `ah session view` / `ah session join` work on a session, not on the
+    /// current directory, so they must not require one. File suggestions are
+    /// empty; workflow and term suggestions use their defaults.
+    pub fn without_repository(settings: crate::settings::Settings) -> Self {
+        use ah_workflows::{WorkflowConfig, WorkflowProcessor};
+
+        let workspace_files: Arc<dyn WorkspaceFilesEnumerator> =
+            Arc::new(ah_core::EmptyWorkspaceFilesEnumerator);
+        let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> =
+            Arc::new(WorkflowProcessor::new(WorkflowConfig::default()));
+        let workspace_terms: Arc<dyn WorkspaceTermsEnumerator> = Arc::new(
+            DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)),
+        );
+        Self {
+            workspace_files,
+            workspace_workflows,
+            workspace_terms,
+            settings,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Production HTTP boundary regressions for honest structured-prompt delivery.
+//!
+//! Controller doubles provide deterministic acknowledgement/refusal/races at
+//! the provider boundary. The shared harness supplies local authorization and
+//! unused services; HTTP/WebSocket handling, SQLite, journal finalization and
+//! history/admission accounting remain real. Actual provider lifetime and editor
+//! integration are covered by the editor's official scenario acceptance.
 
 use std::{
     collections::BTreeSet,
@@ -219,6 +225,85 @@ struct AcceptingController {
     prompts: Mutex<Vec<String>>,
 }
 
+#[tokio::test]
+async fn direct_session_typed_identical_turns_retain_cumulative_context_limit() {
+    let controller = Arc::new(AcceptingController::default());
+    let harness = RestHarness::start(controller.clone()).await;
+    let client = reqwest::Client::new();
+    let initial = "λ".repeat(1_000);
+    let response = client
+        .post(format!("{}/api/v1/sessions", harness.rest_url))
+        .json(&json!({"prompt": initial}))
+        .send()
+        .await
+        .expect("create real direct session");
+    assert!(response.status().is_success());
+    let created: serde_json::Value = response.json().await.expect("direct session response");
+    assert!(
+        created["task_id"].is_null(),
+        "direct session has no existing task"
+    );
+    let session_id = created["session_id"].as_str().expect("direct session id");
+    let mut session = harness.session_store.get_session(session_id).await.unwrap().unwrap();
+    session.session.status = SessionStatus::Running;
+    harness.session_store.update_session(session_id, &session).await.unwrap();
+    harness
+        .session_store
+        .add_session_event(
+            session_id,
+            SessionEvent::user_input(initial.clone(), "text", None, Some("user".into()), 1),
+        )
+        .await
+        .unwrap();
+    let ids = [
+        format!("context-a-{}", uuid::Uuid::new_v4()),
+        format!("context-b-{}", uuid::Uuid::new_v4()),
+    ];
+    for id in [&ids[0], &ids[1], &ids[0]] {
+        let response = client
+            .post(format!(
+                "{}/api/v1/sessions/{session_id}/prompt",
+                harness.rest_url
+            ))
+            .json(&json!({"prompt": initial, "operationId": id}))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["accepted"], true);
+        assert_eq!(body["deliveryState"], "delivered");
+    }
+    let response = client
+        .post(format!(
+            "{}/api/v1/sessions/{session_id}/prompt",
+            harness.rest_url
+        ))
+        .json(&json!({"prompt": "x".repeat(13_001)}))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let refused: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(refused["accepted"], false);
+    assert_eq!(refused["stopReason"], "context_limit");
+    assert_eq!(refused["limitChars"], 16_000);
+    assert_eq!(
+        refused["currentChars"], 3_000,
+        "initial is counted once, two identical delivered turns separately, retry once"
+    );
+    assert_eq!(refused["usedChars"], 16_001);
+    assert_eq!(refused["overLimitBy"], 1);
+    assert_eq!(refused["remainingChars"], 13_000);
+    assert!(refused.get("operationId").is_none());
+    assert_eq!(
+        *controller.prompts.lock().unwrap(),
+        vec![initial.clone(), initial],
+        "cumulative refusal and exact retry must never dispatch extra prompts"
+    );
+    harness.shutdown();
+}
+
 #[async_trait]
 impl TaskController for AcceptingController {
     async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
@@ -326,17 +411,16 @@ async fn rest_prompt_delivers_to_a_live_session_over_its_terminal() {
         .get_session_events(&session_id)
         .await
         .expect("read session events");
-    let delivered_events = events
+    let delivered_inputs: Vec<_> = events
         .iter()
-        .filter(|event| {
-            matches!(
-                event,
-                SessionEvent::Log(entry)
-                    if String::from_utf8_lossy(&entry.message)
-                        .contains("reach me through the terminal")
-            )
+        .filter_map(|event| match event {
+            SessionEvent::UserInput(input) if input.content == b"reach me through the terminal" => {
+                Some(input)
+            }
+            _ => None,
         })
-        .count();
+        .collect();
+    let delivered_events = delivered_inputs.len();
     log.record(format_args!(
         "session={session_id} status={status} body={body} terminal={terminal:?} \
          delivered_events={delivered_events} events={events:?}"
@@ -371,6 +455,17 @@ async fn rest_prompt_delivers_to_a_live_session_over_its_terminal() {
     assert_eq!(
         delivered_events, 1,
         "an accepted delivery is recorded exactly once"
+    );
+    assert_eq!(delivered_inputs[0].input_type, b"text");
+    assert_eq!(
+        delivered_inputs[0].user_name.as_deref(),
+        Some(b"user".as_slice())
+    );
+    assert_eq!(delivered_inputs[0].user_id, None);
+    assert!(
+        events.iter().all(|event| !matches!(event, SessionEvent::Log(entry)
+        if entry.message == b"user: reach me through the terminal")),
+        "delivered human input must not masquerade as assistant Log output"
     );
     harness.shutdown();
 }

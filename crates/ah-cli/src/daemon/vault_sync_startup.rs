@@ -146,7 +146,7 @@ where
 }
 
 /// The production background-sync pass: every tick, reopen the vault, attempt an
-/// opportunistic unlock from `AH_VAULT_PASSPHRASE` (so shared-object provenance
+/// opportunistic unlock from `AH_VAULT_PASSPHRASE` or the OS keystore (so shared-object provenance
 /// can verify; a locked vault still installs opaque ciphertext), build a
 /// [`VaultSyncClient`] from the binding, and run a both-directions
 /// [`sync_once`](VaultSyncClient::sync_once).
@@ -165,14 +165,25 @@ pub fn production_sync_pass(
             let client = VaultSyncClient::new(transport);
 
             let mut vault = Vault::open(&binding.credentials_dir);
-            // Opportunistic unlock: a passphrase lets shared-object provenance
-            // verify. Without one the pull path still installs opaque
-            // ciphertext, so a locked vault is not fatal to background sync.
-            if let Ok(pass) = std::env::var("AH_VAULT_PASSPHRASE") {
-                if !pass.is_empty() {
-                    if let Err(err) = vault.unlock(&pass) {
-                        debug!(error = %err, "background sync: vault unlock failed; syncing locked");
-                    }
+            // Opportunistic unlock (`AH_VAULT_PASSPHRASE`, else an enrolled OS
+            // keystore; never a prompt): an unlocked vault lets shared-object
+            // provenance verify. Without one the pull path still installs
+            // opaque ciphertext, so a locked vault is not fatal to background
+            // sync.
+            match crate::credentials::vault_unlock::try_unlock_vault(
+                &mut vault,
+                None,
+                crate::credentials::vault_unlock::PromptPolicy::Never,
+            ) {
+                Ok(Some(how)) => {
+                    debug!(
+                        method = how.method().as_str(),
+                        "background sync: vault unlocked"
+                    );
+                }
+                Ok(None) => debug!("background sync: no unlock path available; syncing locked"),
+                Err(err) => {
+                    debug!(error = %format!("{err:#}"), "background sync: vault unlock failed; syncing locked");
                 }
             }
 

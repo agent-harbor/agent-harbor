@@ -1,0 +1,46 @@
+#+TITLE: Server AgentHarborFS snapshots fail on Windows with persistent stores
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: high
+  :recorded: 2026-10-14
+  :observed_in: agent-harbor @ 13b884838 (native Windows)
+  :area: crates/ah-rest-server/src/agentharborfs_snapshots.rs, crates/agentharborfs-core (BackstoreMode::Persistent)
+  :END:
+
+* Observed
+
+  Since =13b884838= (agentharborfs: hosts serve persistent stores) the REST
+  server's AgentHarborFS snapshot service opens a =BackstoreMode::Persistent=
+  store per workspace under =storage_root/stores/=. On Windows every server-side
+  snapshot then fails with
+
+  #+begin_example
+  Internal("AgentHarborFS snapshot error: io error: Access is denied. (os error 5)")
+  #+end_example
+
+  and the routes built on it answer 500. 28 =ah-rest-server= tests fail on
+  =13b884838= plus the Windows build fixes alone (no Batch P1 code), the same 28
+  that fail with Batch P1 applied:
+
+  - =handlers::sessions::tests::{a_branch_is_refused_across_orgs_and_outside_its_envelope_in_multi_tenant_mode, branched_session_inherits_parent_team_scope}=
+  - =complete_editor_support_m49_branchfs_mutations= (4), =complete_rest_m10_session_branching= (3),
+    =complete_rest_m12_time_travel= (3), =complete_rest_m9_snapshot_diff= (3),
+    =sdk_branch_admission= (6), =session_snapshot_reclaim= (2)
+  - =tenant_isolation::{test_agentharborfs_rest_resources_are_isolated_by_authenticated_tenant, test_agentharborfs_routes_are_isolated_by_authenticated_tenant}=
+  - =draft_store_request_role_pg::{hosted_branch_create_and_delete_record_the_owning_org_obligation_through_request_role, hosted_timeline_snapshots_and_image_gc_status_read_their_own_org_through_request_role}=
+  - =hosted_boot_pg::real_hosted_project_repository_requests_use_signed_restricted_transactions=
+
+  The same commit left =tests/agentharborfs-daemon-backstore-integration= not
+  compiling on any platform (its =BackstoreMode= match had no =Persistent= arm);
+  the Batch P1 landing added the arm.
+
+  Not root-caused. Likely candidates are a file the store keeps open
+  (=store.lock=, =meta.sqlite=) being renamed or deleted, or two cores opening
+  one store, which Windows refuses where Unix allows it.
+
+* Expected
+
+  Server-side snapshots, branches and time travel work on Windows as before
+  =13b884838=.
