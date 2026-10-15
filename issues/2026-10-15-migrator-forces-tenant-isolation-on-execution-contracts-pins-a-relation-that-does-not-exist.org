@@ -1,0 +1,69 @@
+#+TITLE: =migrator_forces_tenant_isolation_on_execution_contracts= pins a relation that exists nowhere, failing the Commercial platform Postgres gate
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-15
+  :observed_in: agent-harbor promotion PR #658 (agents 6cf3f1eb3), platform submodule 5316eb413
+  :area: platform/crates/ah-migrate-hosted/tests/migration_pg.rs (~line 2693), WA5
+  :END:
+
+* Observed
+
+  =Commercial platform Postgres tests= -- a required check, and part of the =Rust tests= gate --
+  fails on exactly one test out of 1467:
+
+  #+begin_example
+  FAIL [0.693s] (1279/1467) ah-migrate-hosted::migration_pg
+      migrator_forces_tenant_isolation_on_execution_contracts
+
+  panicked at crates/ah-migrate-hosted/tests/migration_pg.rs:2693:29:
+  inspect RLS posture of execution_contracts: error returned from database:
+  relation "public.execution_contracts" does not exist
+  #+end_example
+
+  The relation does not exist because nothing creates it. At the platform commit the promotion
+  records (=5316eb413=), =execution_contracts= appears in exactly one file -- the test that
+  asserts its posture:
+
+  #+begin_example
+  $ git grep -c execution_contracts 5316eb413
+  5316eb413:crates/ah-migrate-hosted/tests/migration_pg.rs:19
+
+  $ git grep -il execution_contract 5316eb413 -- '*.sql' | wc -l
+  0
+  #+end_example
+
+  No SQL in the platform repo mentions it, and neither does anything in agent-harbor outside
+  the submodule (0 hits for =*.sql= and =*.rs= alike). The user's own newer platform checkout
+  (=c3ce1e335=, 18 commits ahead on =codex/admin-api-utoipa5=) does not add it either.
+
+  The test arrived ahead of the relation, which its own commit says plainly --
+  =e2e0cc5 test(migrate-hosted): pin the hosted posture of execution_contracts= (2026-10-14):
+
+  #+begin_quote
+  WA5 (Workspace and Execution Profiles) adds the product relation execution_contracts, where
+  admission persists every launch's execution contract before dispatch.
+  #+end_quote
+
+  "adds" is future tense here: WA5 has not landed, so the migrator has nothing to converge and
+  the posture inspection has nothing to inspect.
+
+* Expected
+
+  One of, decided by whoever owns WA5:
+
+  - land the WA5 relation so the migrator has something to converge; or
+  - have the test create the product relation itself before inspecting its posture, the way it
+    already seeds stale grants, a permissive policy and disabled RLS; or
+  - hold the test until WA5 lands.
+
+  The fix belongs in the =platform= repository, not in agent-harbor: both the test and any
+  migration for it live there. agent-harbor only needs its =platform= gitlink bumped afterwards.
+
+* Not the cause
+
+  Not the ambient Postgres: the other 1466 tests in the same job pass against the same
+  ephemeral server, this one fails in 0.693s on a missing relation, and the
+  =pg_terminate_backend= lines later in the log are the harness tearing the server down after
+  the failure, not a cause of it.
