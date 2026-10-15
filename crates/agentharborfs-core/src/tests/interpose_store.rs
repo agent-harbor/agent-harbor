@@ -38,7 +38,17 @@ impl Session {
     }
 
     fn open(&self) -> FsCore {
+        self.open_with(false)
+    }
+
+    fn open_with(&self, enforce_posix_permissions: bool) -> FsCore {
         let config = FsConfig {
+            security: crate::config::SecurityPolicy {
+                enforce_posix_permissions,
+                default_uid: unsafe { libc::getuid() },
+                default_gid: unsafe { libc::getgid() },
+                ..Default::default()
+            },
             case_sensitivity: CaseSensitivity::Sensitive,
             backstore: BackstoreMode::Persistent {
                 root: self.store.clone(),
@@ -209,4 +219,27 @@ fn interposed_writes_survive_reopening_the_store() {
     );
     assert_eq!(core.snapshot_list().len(), 1);
     assert_eq!(fs::read(session.path("src/lib.rs")).unwrap(), b"lower");
+}
+
+/// The branch view serves a session's branch with VFS paths, also in the
+/// blank branch with a path policy that a sandbox session gets: a process
+/// the shim does not reach creates files there.
+#[test]
+fn the_branch_view_creates_in_a_session_branch() {
+    let session = Session::new();
+    let core = session.open_with(true);
+    let policy = crate::config::PathPolicyConfig {
+        workspace_roots: vec![session.workspace.clone()],
+        ..Default::default()
+    };
+    let branch = core.branch_create_blank_with_policy(Some("session"), Some(policy)).unwrap();
+    let pid = PID::new(PID_NUM);
+    FsCore::with_vfs_paths(|| {
+        let handle = core
+            .create_in_branch(branch, &pid, Path::new("/probe"), &rw_create())
+            .expect("create through the branch view");
+        core.close(&pid, handle).unwrap();
+        assert!(core.getattr_in_branch(branch, &pid, Path::new("/probe")).is_ok());
+        assert!(core.getattr_in_branch(branch, &pid, Path::new("/src/lib.rs")).is_ok());
+    });
 }

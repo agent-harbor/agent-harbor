@@ -8095,8 +8095,17 @@ impl FsCore {
         }
     }
 
-    fn ensure_parent_dir_allows_creation(&self, pid: &PID, parent_id: NodeId) -> FsResult<()> {
-        let nscope = self.branch_for_process(pid);
+    /// Whether `pid` may create in directory `parent_id` of `branch`. The
+    /// branch is the one the operation is in, which a branch-explicit entry
+    /// point (a FUSE branch view) names rather than the process's binding:
+    /// each branch has its own object table.
+    fn ensure_parent_dir_allows_creation(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        parent_id: NodeId,
+    ) -> FsResult<()> {
+        let nscope = branch;
         if self.config.security.enforce_posix_permissions {
             if let Some(user) = self.user_for_process(pid) {
                 let nodes = self.nodes.lock().unwrap();
@@ -8466,7 +8475,7 @@ impl FsCore {
         let name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
 
         let (parent_id, _) = self.resolve_path(pid, parent_path)?;
-        self.ensure_parent_dir_allows_creation(pid, parent_id)?;
+        self.ensure_parent_dir_allows_creation(self.branch_for_process(pid), pid, parent_id)?;
 
         {
             let nodes = self.nodes.lock().unwrap();
@@ -8537,7 +8546,7 @@ impl FsCore {
         let (parent_id, _) = self.resolve_path(pid, parent_path)?;
 
         // Permission check for parent directory w+x access
-        self.ensure_parent_dir_allows_creation(pid, parent_id)?;
+        self.ensure_parent_dir_allows_creation(nscope, pid, parent_id)?;
 
         let nodes = self.nodes.lock().unwrap();
         let parent_node = nodes.get(nscope, &parent_id).ok_or(FsError::NotFound)?;
@@ -8619,7 +8628,7 @@ impl FsCore {
             self.resolve_dir_for_new_name_in_branch(branch, pid, parent_path, user_opt.clone())?;
 
         // Permission check for parent directory w+x access
-        self.ensure_parent_dir_allows_creation(pid, parent_id)?;
+        self.ensure_parent_dir_allows_creation(branch, pid, parent_id)?;
 
         let nodes = self.nodes.lock().unwrap();
         let parent_node = nodes.get(branch, &parent_id).ok_or(FsError::NotFound)?;
