@@ -1603,7 +1603,14 @@
         version = "0.1.0";
         src = rustWorkspaceSource;
         cargoLock = workspaceCargoLock;
-        nativeBuildInputs = [ pkgs.pkg-config ];
+        nativeBuildInputs = [
+          pkgs.pkg-config
+          # ah-cli pulls in rookie, whose build.rs shells out to git. Same
+          # reason as ah-m0-hosted-cell-check and ah-m16-redteam-check below;
+          # this package was missed, so it could only ever build from a cache
+          # hit and failed the moment anything invalidated it.
+          pkgs.gitMinimal
+        ];
         # The harness depends on the full `ah-cli` (real operations worker +
         # reconciler), which transitively pulls onnxruntime + alsa — so mirror
         # the `ah` binary's system deps.
