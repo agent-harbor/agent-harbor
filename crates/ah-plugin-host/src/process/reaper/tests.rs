@@ -322,8 +322,21 @@ fn dropping_the_handle_kills_the_tree_including_an_adopted_escapee() {
         |log| {
             let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
             let marker = scratch.path().join("escapee");
+            // A new session is what makes this escapee an escapee: it leaves
+            // the root's process group as well as losing its parent, which is
+            // the case no macOS containment reaches (the spec's documented
+            // gap) and that a Linux subreaper does. `setsid(1)` would say
+            // this, but it is a util-linux tool with no macOS equivalent, so
+            // it cannot be pinned for both platforms; Python is already a
+            // pinned dev-shell dependency and `os.setsid` is the same call.
+            // It writes its PID after the call and then `exec`s, so the
+            // marker names the process that survives.
+            let python = crate::test_tools::tool("python3")?;
             let script = format!(
-                "(setsid sh -c 'echo $$ > \"{}\"; exec sleep 600' &) ; sleep 600 & wait",
+                "({} -c 'import os; os.setsid(); \
+                 open(\"{}\", \"w\").write(str(os.getpid())); \
+                 os.execvp(\"sleep\", [\"sleep\", \"600\"])' &) ; sleep 600 & wait",
+                python.display(),
                 marker.display()
             );
             let (_image, exec) = exec_of(Path::new("/bin/sh"), &["-c", &script])?;
@@ -1878,18 +1891,26 @@ fn owner_with_default_sigpipe(log: &UnitLog) -> Result<(), String> {
     });
     let outcome = reaper.handshake_until(&plan, Instant::now() + Duration::from_secs(60));
     let taken = hang_up.join().map_err(|_| "peer panicked")?;
-    let broken = matches!(
-        &outcome,
-        Err(Started::Failed(error))
-            if matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset)
-    );
+    // A peer that hung up mid-send is `EPIPE` or `ECONNRESET` everywhere,
+    // and on Darwin also `ENOTCONN`: it tears the `AF_UNIX` connection down
+    // as the peer closes, so a sender still in the socket reports "not
+    // connected" rather than a broken pipe. The same condition under another
+    // name; what this test is about -- that the owner was not killed by
+    // `SIGPIPE` -- is asserted separately below.
+    fn hung_up(kind: io::ErrorKind) -> bool {
+        matches!(
+            kind,
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+        ) || (cfg!(not(target_os = "linux")) && kind == io::ErrorKind::NotConnected)
+    }
+    let broken = matches!(&outcome, Err(Started::Failed(error)) if hung_up(error.kind()));
     let command = reaper.kill();
     drop(events);
     log.line(format!(
         "peer took {taken} bytes, then hung up: {:?}; a command afterwards: {command:?}",
         outcome.as_ref().err()
     ));
-    ensure!(log, broken, "the plan send did not fail with EPIPE");
+    ensure!(log, broken, "the plan send did not fail with the peer gone");
     ensure!(
         log,
         command == KillAck::NoAnswer,
@@ -2032,6 +2053,24 @@ fn confirming_reaper(log: &UnitLog) -> Result<(), String> {
             .collect()
     };
     let settle = Duration::from_millis(500);
+    // Clean up one of this test's own trees, then reap its root. The answers
+    // asserted below are what this test is about; killing the trees is its
+    // own housekeeping. It cannot be left to the containment under test: the
+    // cut-off and forgetful cases are *meant* not to prove the tree dead,
+    // and on macOS nothing else reaches it -- no subreaper (the documented
+    // gap), and these roots lead no process group of their own, because
+    // `rooted_tree` spawns them with `Command`, which does not `setpgid` as
+    // the real reaper's root does. Waiting for a root that nothing killed
+    // never returns. Where the containment did kill the tree (Linux, and the
+    // proven cases) nothing is alive and this is a no-op.
+    let reap = |child: &mut std::process::Child, tree: &[(i32, u64)]| {
+        for pid in alive(tree) {
+            // SAFETY: plain syscall on a PID this test spawned and still
+            // holds unreaped, so it cannot have been recycled.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let _ = child.wait();
+    };
     // A walk that cannot hold the process table: unconfirmed.
     let (mut first, tree) = rooted_tree(log)?;
     let root = i32::try_from(first.id()).map_err(|e| e.to_string())?;
@@ -2057,7 +2096,7 @@ fn confirming_reaper(log: &UnitLog) -> Result<(), String> {
         reply == Some(KILL_UNCONFIRMED),
         "a kill whose walk could not see every process was confirmed"
     );
-    let _ = first.wait();
+    reap(&mut first, &tree);
     // A guard that cannot remember every member it proves: unconfirmed,
     // although the tree is killed. A fresh, live tree, so the guard admits
     // (and then loses) members as it kills it — independent of the case
@@ -2088,7 +2127,7 @@ fn confirming_reaper(log: &UnitLog) -> Result<(), String> {
             unsafe { libc::kill(*pid, libc::SIGKILL) };
         }
     }
-    let _ = mid.wait();
+    reap(&mut mid, &tree);
     ensure!(
         log,
         reply == Some(KILL_UNCONFIRMED),
@@ -2120,7 +2159,7 @@ fn confirming_reaper(log: &UnitLog) -> Result<(), String> {
         "full walk: {:?}; alive right at the answer {after:?}",
         reply.map(char::from)
     ));
-    let _ = second.wait();
+    reap(&mut second, &tree);
     ensure!(
         log,
         reply == Some(KILLED),
