@@ -562,8 +562,11 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =565ac442961976e9da592d57c0f1273ec162a31e=.
-      (2026-10-15: the gitlink moves to =565ac44=, which merges =68e7324=
+      reviewed platform commit =5316eb413dfc18276051edd55c2383c107b371f0=.
+      (2026-10-15: the gitlink moves to =5316eb4=, the platform lock
+      refresh for the 0.6.11 version bump; the lock, the three contract
+      oracles and this record move with it.)
+      (2026-10-15: the gitlink had moved to =565ac44=, which merges =68e7324=
       with platform agents at =66cc712= (whose tree contains =3357e19=, the
       M26 unit 3 pin of origin/agents); the lock, the three contract oracles
       and this record move with it.)
@@ -705,7 +708,7 @@
       The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-lpTd06TiWNGkfStC6WeIj1BEdHcYoGzrcmH2I/oqdsM== with lastModified =1792027835=.
+      reviewed platform lock NAR =sha256-WWkz9ZFVyzJQ1ywQftmwse2+3b+wVrU28tN6ksQVMpI== with lastModified =1792044322=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).

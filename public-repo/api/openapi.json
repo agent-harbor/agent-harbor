@@ -9,7 +9,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "version": "0.6.10"
+    "version": "0.6.11"
   },
   "servers": [
     {
@@ -10622,6 +10622,13 @@
             "type": "array",
             "items": {},
             "description": "Last three public events, oldest first, for initial activity rendering."
+          },
+          "reported_outcome": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `outcome:` the session's own report states — `done`, `partial`,\n`blocked` or `failed` — once it has settled with one\n(`specs/Sub-Session-Reporting.md` § \"How the result reaches the\nparent\": \"Triage without opening every report\"). The agent's claim,\nvalidated against that closed vocabulary; `ah session report <id>` has\nAgent Harbor's annotations on it."
           }
         }
       },
