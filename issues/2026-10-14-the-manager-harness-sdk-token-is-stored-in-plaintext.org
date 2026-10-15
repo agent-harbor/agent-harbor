@@ -1,0 +1,71 @@
+#+TITLE: The manager harness's SDK token is stored in plaintext
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: high (a 30-day task-scoped bearer in two durable rows)
+  :recorded: 2026-10-14
+  :observed_in: agent-harbor @ 66c26ce04
+  :area: crates/ah-rest-server/src/handlers/tasks.rs, hosted_placement.rs, executor_routing.rs
+  :END:
+
+* Observed
+
+  A hosted =taskExecutor.engine: "manager-harness"= task is placed on the
+  organization's executor (Batch P1). =handlers::tasks= mints the harness's
+  task-scoped SDK token (=sdk_auth::manager_sdk_environment_for_tenant=, a
+  manager-role JWT valid for 30 days) into the =ExecuteAgent= request's
+  =credential_env= as =AH_SDK_TOKEN=, before placement. That request is then
+  written, as JSON, in two durable rows:
+
+  - =hosted_executor_assignments.request_payload=
+    (=hosted_placement::place_session=), kept so any replica can recover the
+    dispatch; the row lives as long as the assignment;
+  - =commands.payload= (=executor_routing::DurableExecutorPullClient::call=),
+    the durable queue row the executor gateway delivers; it keeps the payload
+    after the command finishes, until the retention purge.
+
+  Anyone who can read either relation (the worker login, which reads both
+  across organizations; the gateway login for =commands=; a backup or a
+  replica) holds a bearer
+  that acts as the task's manager through the SDK routes for 30 days.
+
+  Recovery after a restart re-dispatches the stored request, so a recovered
+  dispatch delivers the token the stopped process minted. The SDK token
+  issuer's key is per process (=SdkTokenIssuer::new_ephemeral=), so that token
+  no longer verifies on the restarted server.
+
+* Expected
+
+  "Command =payload= carries references to short-lived, session-bound secrets
+  (fetched at execution time), not raw long-lived credentials; where a value
+  must be inlined it is encrypted and short-TTL. A durable queue row must never
+  become a standing credential store."
+  (=specs/Durable-Execution-State-and-HA.md= §4, "No long-lived secrets in
+  durable payloads".) Platform-Commercial: per-session credentials are
+  delivered after placement and destroyed at teardown.
+
+* Evidence
+
+  Recorded from the Batch P1 review (memory, not yet filed) and reproduced on a
+  served real-hosted, BYO-gated server (=ByoCell=, PostgreSQL 16.14) at
+  66c26ce04 by =hosted_byo_manager_harness_sdk_token_is_never_stored_in_plaintext=
+  (=crates/ah-rest-server/tests/hosted_boot_pg.rs=) without the fix:
+  the assignment's stored request carried =AH_SDK_TOKEN= (a manager-role JWT,
+  =exp= 30 days out) in its =credential_env=; after a restart before the
+  executor claimed the command, the queued command still carried the stopped
+  server's token, and that token was refused by the restarted server
+  (=401 Invalid SDK token: InvalidSignature=). Log:
+  =target/test-logs/rest/hosted-boot-s1-sdk-token-at-rest-*.log=.
+
+* Suggested direction
+
+  Mint the token when the command is dispatched, never in the placed request;
+  bound its lifetime to the dispatch; remove credential values from the
+  command once it finishes; and, for a recovered dispatch whose command is
+  still queued, replace the stale credentials with freshly minted ones.
+
+* Related
+
+  =specs/Hosted-Tenant-Isolation.md= /Engines/;
+  =issues/2026-10-10-the-manager-harness-cannot-create-sessions-on-a-hosted-server.org=.
