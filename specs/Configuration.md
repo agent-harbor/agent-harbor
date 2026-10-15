@@ -1546,8 +1546,8 @@ The TUI root exposes many keys beyond those in [Keys](#keys) above
 (`TuiConfig`, `crates/ah-tui/src/tui_config.rs`): `multiplexer` /
 `default-multiplexer`, `theme`, `high-contrast`, `word-wrap`, `native-output`,
 `active-sessions-activity-rows`, `activity-lines-count`, `selection-dialog-style`,
-`workspace-terms-menu`, `autocomplete-behavior`, `scroll-behavior`,
-`mouse-interaction`, `output-format`, `agent-ui-style` (alias `output-flavor`).
+`workspace-suggestions`, `workspace-terms-menu`, `autocomplete-behavior`,
+`scroll-behavior`, `mouse-interaction`, `output-format`, `agent-ui-style` (alias `output-flavor`).
 `[general].*` keys are hoisted to the root at load time.
 
 `[keymap]` is a table of editor/TUI **action → key-chord** bindings

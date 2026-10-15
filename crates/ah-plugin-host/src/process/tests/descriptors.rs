@@ -18,7 +18,7 @@ use std::ffi::OsStr;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::Duration;
 
-use super::{child, planned_with};
+use super::child;
 use crate::process::walk::{self, ProcCheck};
 use crate::process::{
     HostOptions, LaunchError, Launched, LinuxCgroupUse, ProcUnreadable, ReaperExecutable, imp,

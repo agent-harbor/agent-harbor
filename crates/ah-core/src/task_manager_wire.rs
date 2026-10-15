@@ -990,7 +990,14 @@ fn owner_is_unmapped_in_this_user_namespace(owner: u32) -> bool {
 
 /// [`owner_is_unmapped_in_this_user_namespace`] for a given `uid_map`
 /// (`/proc/self/uid_map`: `<inside> <outside> <count>` per line).
-#[cfg(unix)]
+///
+/// `cfg(unix)` alone made this dead code on macOS -- its only caller is inside
+/// the `target_os = "linux"` arm above -- which `-D warnings` turned into a
+/// clippy failure for the whole `ah-core` lib on every Darwin host. The
+/// function itself is pure string parsing, and its test is worth running
+/// everywhere, so `test` stays in the predicate rather than the test being
+/// narrowed to Linux.
+#[cfg(any(target_os = "linux", test))]
 fn owner_is_unmapped(owner: u32, uid_map: &str, overflow_uid: u32) -> bool {
     if owner != overflow_uid {
         return false;
