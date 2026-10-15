@@ -43,7 +43,7 @@ This campaign delivers end-to-end repository-scoped provider and account governa
 
 | Host | OS | Workspace / Window | Milestone Queue (in order) |
 | --- | --- | --- | --- |
-| =high-mem-server= | Linux (NixOS) | =~/ah/rar-session-affinity= (=rar-session-affinity@bind-sessions-to-accounts=) | =RAR1=, =RAR2=, =RAR3=, =RAR4=, =RAR5=, =RAR6= |
+| =m3= | macOS (Apple Silicon) | =~/ah/rar-session-affinity= (=rar-session-affinity@bind-sessions-to-accounts=) | =RAR1=, =RAR2=, =RAR3=, =RAR4=, =RAR5=, =RAR6= |
 
 * Milestones
 
