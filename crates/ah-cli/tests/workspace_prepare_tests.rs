@@ -13,7 +13,7 @@
 //! - JSON output format
 //! - Error handling for non-git directories and invalid branch names
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use tempfile::TempDir;
@@ -879,7 +879,7 @@ fn a_git_provider_branch_does_not_need_a_repository_boundary() {
     // The temporary directory and the Cargo target directory can share a home
     // directory (`~/.aht-*`, `~/.cache/ah/cargo-target`); place the Git
     // directory under a top-level directory the repository is not in.
-    let first = |path: &Path| path.components().nth(1).map(|c| c.as_os_str().to_owned());
+    let first = |path: &std::path::Path| path.components().nth(1).map(|c| c.as_os_str().to_owned());
     let git_dir_home = [
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
         PathBuf::from("/var/tmp"),

@@ -203,7 +203,8 @@ fn require_unsandboxed(peer: &PeerProcess, what: &str) -> Result<(), Refusal> {
     }
 }
 
-#[cfg(test)]
+// Every test here attests a peer over a Unix-domain socket pair.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

@@ -2971,7 +2971,9 @@ mod tests {
         assert!(!content.contains("real-home-config@example.com"));
     }
 
-    /// Shared launch config for the snapshot-hook scoping tests.
+    /// Shared launch config for the snapshot-hook scoping tests (gated as
+    /// they are).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn snapshot_hook_launch_config(home: &Path, work: &Path) -> AgentLaunchConfig {
         AgentLaunchConfig {
             home_dir: home.to_path_buf(),

@@ -2297,7 +2297,9 @@ mod tests {
     }
 
     /// Connect, send `opener`, and return the aggregator's result plus the
-    /// first frame (if any) the connection answered with.
+    /// first frame (if any) the connection answered with. Used by the
+    /// Linux-only sandboxed-peer test below.
+    #[cfg(target_os = "linux")]
     async fn serve_one_opener(
         agg: RecordingAggregator,
         dir: &std::path::Path,
