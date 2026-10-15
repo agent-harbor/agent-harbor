@@ -825,9 +825,10 @@
       decision about how an executor forks a workspace at a snapshot
       ([[file:../issues/2026-10-10-a-hosted-session-cannot-be-branched-on-its-executor.org][issue]]);
       until then a hosted branch is refused with =501= before any side effect.
-    - [ ] The manager harness itself authenticates its session creation with
-      the SDK token and spawns sub-sessions
-      ([[file:../issues/2026-10-10-the-manager-harness-cannot-create-sessions-on-a-hosted-server.org][issue]]).
+    - [X] The manager harness itself authenticates its session creation with
+      the SDK token and spawns sub-sessions through the SDK route, placed on the
+      task's fleet; it runs the model's snippets with the prompt's =m= global
+      (it bound =h=, so every snippet failed) (Batch S2).
     - [X] Server-side snapshot, moment, checkpoint and seek routes and
       =POST /api/v1/snapshots= read (and seek wrote) the hosted server's own
       filesystem at a tenant-chosen workspace path (critical, measured); they
@@ -915,6 +916,9 @@
       status: passing
     - test_name: hosted_byo_sdk_tokens_verify_on_every_replica_and_after_a_restart
       description: a token one replica minted is accepted by another replica and by the first after a restart; a server with another key refuses it
+      status: passing
+    - test_name: hosted_byo_manager_harness_spawns_a_placed_sub_session_through_the_sdk
+      description: the product's harness CLI, run with the redeemed credentials, spawns a sub-session through the SDK route; it is placed on the org's executor and no other org's executor receives work
       status: passing
     - test_name: hosted_byo_acp_session_list_is_scoped_to_the_callers_active_team
       description: ACP session/list returns exactly REST's listing for the caller, never another team's or org's session, whatever tenantId the client sends

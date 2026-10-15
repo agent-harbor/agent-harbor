@@ -747,6 +747,12 @@ command keeps the reference its executor holds. A finished command keeps
 neither its reference nor its grant. The regression is
 `hosted_byo_executor_credentials_reach_the_executor_only_through_a_single_use_reference`.
 
+The harness is an SDK client: with these credentials it spawns the task's
+work as sub-sessions (`POST /api/v1/tasks/{taskId}/sub-sessions` with
+`Authorization: AhSdkToken`), which are placed on the task's fleet like any
+other sub-session
+(`hosted_byo_manager_harness_spawns_a_placed_sub_session_through_the_sdk`).
+
 The harness's LLM endpoint is the executor host's
 (`AH_MANAGER_HARNESS_LLM_ENDPOINT`), because a hosted task request carries no
 provider credentials.

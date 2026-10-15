@@ -12746,6 +12746,223 @@ async fn hosted_byo_acp_subscription_stops_when_the_callers_membership_is_revoke
     );
 }
 
+/// The model's snippet in [`hosted_byo_manager_harness_spawns_a_placed_sub_session_through_the_sdk`]:
+/// one sub-session, written against the manager prompt's `m` global.
+const S2_HARNESS_SNIPPET: &str = "const session = await m.createSession({ \
+     prompt: 'S2: a sub-session the manager harness spawned', role: 'implementation' });\n\
+     console.log('spawned ' + session.id);\n\
+     m.done({ status: 'solved', summary: 'spawned ' + session.id });";
+
+/// Bundle the product's manager harness CLI
+/// (`packages/workspace-manager-harness/src/cli.ts`) into one runnable
+/// script, as an executor install ships it. A missing toolchain fails the
+/// test; it never passes vacuously.
+fn bundle_manager_harness(
+    nodejs: &ah_core::nodejs_interpreter::NodejsCommand,
+    out: &std::path::Path,
+) -> std::path::PathBuf {
+    let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let esbuild = repository.join("node_modules/esbuild/bin/esbuild");
+    assert!(
+        esbuild.is_file(),
+        "the manager harness is bundled with esbuild from the repository's node_modules \
+         ({}); install the JavaScript dependencies (`yarn install`)",
+        esbuild.display()
+    );
+    let script = out.join("manager-harness.mjs");
+    let output = std::process::Command::new(&nodejs.path)
+        .envs(nodejs.env_vars.iter().map(|(key, value)| (key, value)))
+        .arg(&esbuild)
+        .arg("packages/workspace-manager-harness/src/cli.ts")
+        .args(["--bundle", "--platform=node", "--format=esm"])
+        .arg(format!("--outfile={}", script.display()))
+        .current_dir(&repository)
+        .output()
+        .expect("run esbuild");
+    assert!(
+        output.status.success() && script.is_file(),
+        "bundle the manager harness: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    script
+}
+
+/// The manager harness creates its sessions on a hosted server (Batch S2,
+/// item 3; `issues/2026-10-10-the-manager-harness-cannot-create-sessions-on-a-hosted-server.org`).
+///
+/// A hosted `manager-harness` task is placed on org A's executor. The
+/// executor redeems the command's credential reference and runs the product's
+/// harness CLI exactly as it launches it
+/// (`ah_core::task_executor::manager_harness_invocation`, the redeemed
+/// credentials exported to the process), against a scripted model whose one
+/// snippet spawns a sub-session. The harness authenticates with its SDK
+/// token, spawns through the SDK route, and finishes `solved`; the
+/// sub-session belongs to the task, is placed on org A's executor and waits
+/// for it there, and org B's executor receives nothing.
+#[test]
+fn hosted_byo_manager_harness_spawns_a_placed_sub_session_through_the_sdk() {
+    run_large_scenario(
+        hosted_byo_manager_harness_spawns_a_placed_sub_session_through_the_sdk_scenario,
+    );
+}
+
+async fn hosted_byo_manager_harness_spawns_a_placed_sub_session_through_the_sdk_scenario() {
+    let work = tempfile::tempdir().expect("harness work directory");
+    let nodejs = ah_core::nodejs_interpreter::find_nodejs_interpreter(
+        &ah_domain_types::NodejsInterpreter::Auto,
+    )
+    .expect("the manager harness runs on Node.js; none was found");
+    let script = bundle_manager_harness(&nodejs, work.path());
+
+    // The scripted model the harness talks to.
+    let llm_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let model = {
+        let llm_requests = Arc::clone(&llm_requests);
+        Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || {
+                let llm_requests = Arc::clone(&llm_requests);
+                async move {
+                    llm_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::Json(serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": S2_HARNESS_SNIPPET}}]
+                    }))
+                }
+            }),
+        )
+    };
+    let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the scripted model");
+    let llm_endpoint = format!(
+        "http://{}",
+        model_listener.local_addr().expect("model address")
+    );
+    let model_server = tokio::spawn(async move {
+        let _ = axum::serve(model_listener, model).await;
+    });
+
+    let mut cell = ByoCell::new("s2-manager-harness-e2e", false).await;
+    // The executor reaches the hosted API through the front door, which in
+    // this test is the served server itself: its loopback host is an origin
+    // ingress host, as the edge's origin host is in production.
+    cell.stop().await;
+    cell.config.platform.front_door_origin_hosts = vec!["127.0.0.1".to_string()];
+    cell.start().await;
+
+    let task_prompt = "S2: spawn one sub-session";
+    let (task_id, manager_session) = cell.create_manager_task(&cell.a, task_prompt).await;
+    let (manager_command, request) = cell.claim(&cell.a).await;
+    let PullRpcRequest::ExecuteAgent { agent, cwd, .. } = &request else {
+        panic!("the manager harness must be delivered as an agent launch: {request:?}");
+    };
+    assert_eq!(agent, ah_executor_control_proto::MANAGER_HARNESS_AGENT);
+    let workspace = cwd.clone().expect("the harness runs in the task's workspace");
+    let credentials = cell.redeem(&cell.a, &manager_command, &request).await;
+    assert_eq!(
+        bundle_env(&credentials, "AH_SDK_BASE_URL"),
+        ah_rest_server::hosted_placement::executor_api_base_url(&cell.config),
+        "the harness is given the front door's API"
+    );
+    // Where the network routes the front door's API in this test.
+    let api_url = format!("{}/api/v1", cell.server().base);
+    std::fs::create_dir_all(&workspace).expect("the task's workspace exists on the executor");
+
+    let invocation = ah_core::task_executor::manager_harness_invocation(
+        &nodejs,
+        &script,
+        task_prompt,
+        std::path::Path::new(&workspace),
+        &api_url,
+        Some(&llm_endpoint),
+        Some(&bundle_env(&credentials, "AH_PARENT_SESSION_ID")),
+    );
+    let stdout_log = work.path().join("harness.stdout.log");
+    let stderr_log = work.path().join("harness.stderr.log");
+    let mut harness = tokio::process::Command::new(&invocation.program);
+    harness
+        .args(&invocation.args)
+        .envs(invocation.env.iter().map(|(key, value)| (key, value)))
+        .current_dir(&workspace)
+        .stdout(std::fs::File::create(&stdout_log).expect("harness stdout log"))
+        .stderr(std::fs::File::create(&stderr_log).expect("harness stderr log"));
+    // The executor exports the redeemed credentials to the harness, and the
+    // front door's API resolves to this test server.
+    for entry in &credentials.credential_env {
+        harness.env(&entry.name, &entry.value);
+    }
+    harness.env("AH_SDK_BASE_URL", &api_url);
+    let status = tokio::time::timeout(
+        Duration::from_secs(120),
+        harness.spawn().expect("spawn the manager harness").wait(),
+    )
+    .await
+    .expect("the manager harness finishes")
+    .expect("wait for the manager harness");
+    let stdout = std::fs::read_to_string(&stdout_log).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_log).unwrap_or_default();
+    cell.record(format!(
+        "harness exit={status:?} stdout={stdout} stderr={stderr} model requests={}",
+        llm_requests.load(std::sync::atomic::Ordering::SeqCst)
+    ));
+
+    let sub_sessions: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM public.sessions WHERE task_id = $1 AND id <> $2 ORDER BY id",
+    )
+    .bind(&task_id)
+    .bind(&manager_session)
+    .fetch_all(&cell.admin)
+    .await
+    .expect("read the task's sessions");
+    let placed_on = match sub_sessions.first() {
+        Some(sub) => cell.assignment(sub).await,
+        None => None,
+    };
+    let sub_delivery = if sub_sessions.is_empty() {
+        None
+    } else {
+        let (sub_command, sub_request) = cell.claim(&cell.a).await;
+        let PullRpcRequest::ExecuteAgent { session_id, .. } = &sub_request else {
+            panic!("the sub-session must be delivered as an agent launch: {sub_request:?}");
+        };
+        let delivered = session_id.clone();
+        cell.complete(&sub_command, 0).await;
+        delivered
+    };
+    let other_org_received = cell.has_pending_command(&cell.b).await;
+    let org_a = (cell.a.org_id.clone(), cell.a.executor_id.clone());
+    cell.complete(&manager_command, 0).await;
+    cell.wait_session(&manager_session, "completed").await;
+    cell.finish().await;
+    model_server.abort();
+
+    assert!(
+        status.success(),
+        "the manager harness failed: {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("Status: solved"),
+        "the harness did not finish its task: {stdout}"
+    );
+    assert_eq!(
+        sub_sessions.len(),
+        1,
+        "the harness must create exactly one sub-session of its task: {sub_sessions:?}"
+    );
+    let placed_on = placed_on.expect("the sub-session has no hosted executor assignment");
+    assert_eq!(
+        (placed_on.org_id, placed_on.executor_id),
+        org_a,
+        "the sub-session must be placed on org A's executor"
+    );
+    assert_eq!(
+        sub_delivery.as_deref(),
+        sub_sessions.first().map(String::as_str),
+        "org A's executor must be the one that receives the sub-session"
+    );
+    assert!(!other_org_received, "another org's executor received work");
+}
+
 /// Session branches (P1): a hosted branch never materializes its parent's
 /// snapshot on the hosted server and never creates a session the server could
 /// run. Until the executor protocol can fork a workspace on the parent's
