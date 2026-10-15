@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: answered -- the runners mount /proc with hidepid=invisible
   :recorded: 2026-10-15
   :observed_in: promotion PR #658, run 38710130043, Rust tests | x86_64-linux, runner gpu-server-002-agent-harbor-001
   :area: crates/ah-proc-contain (Walker::list / verify_dead), crates/ah-plugin-host
@@ -112,3 +112,65 @@
   A kill of a tree that is dead is reported confirmed on the Linux CI runners, or -- if their
   =/proc= legitimately hides processes -- the tests assert the documented unconfirmed outcome
   for such a host instead of the confirmed one.
+
+* ANSWERED (2026-10-16, run 38808121084)
+
+  The diagnostic came back from =gpu-server-001-agent-harbor-002=, a persistent bare-metal
+  runner:
+
+  #+begin_example
+  /proc mount options: "1312 1217 0:69 / /proc
+      rw,nosuid,nodev,noexec,relatime shared:1117 - proc proc rw,hidepid=invisible"
+  #+end_example
+
+  =hidepid=invisible=. So =walk::proc_restricted()= holds, every listing is
+  =Listing::Partial=, and =Walker::verify_dead= refuses -- for all six, from one cause. It is
+  the first of the two candidates, and the second (=Probe::Unknown= from a malformed stat
+  read) is not involved.
+
+  *The product is behaving exactly as specified.* specs/Plugin-Framework.md names this host:
+
+  #+begin_quote
+  a =/proc= mounted =hidepid= (a hardened host's =hidepid=2=, a systemd
+  =ProtectProc=invisible=) ... is partial, and a partial walk proves nothing, so on a host
+  with more processes than the reaper's memory allows, or behind a restricted =/proc=, a kill
+  is never confirmed and a retirement is reported clean only by the subreaper's "no child
+  left" proof, never through the =/proc= view, rather than silently skipping members.
+  #+end_quote
+
+  So these six tests assert the *unrestricted*-=/proc= outcome on a host whose =/proc= is
+  restricted. They cannot pass there, and the kill answering =Unconfirmed= is the documented
+  contract, not a defect.
+
+  That includes the retirement one, which the spec's "only by the subreaper's proof" clause
+  might seem to exempt: =serve.rs= implements it correctly as
+  =proven = subreaper || walker.verify_dead(guard)=, and the test calls
+  =serve::retire(&program, &mut guard, &mut walker, root_pid, false, RETIRE_ROUNDS)= -- the
+  subreaper flag is =false=. With no subreaper and a restricted =/proc= there is no proof
+  available, so =(false, 1)= is right.
+
+** What to change
+
+  The tests, not the reaper. Each of the six should either branch on
+  =walk::proc_restricted()= and assert the documented degraded outcome -- as the macOS tests
+  already branch on =TreeContainment= -- or run only where =/proc= is unrestricted. Gating
+  them on the environment they silently assume is the same fix b2e3d1d02 applied to a
+  hardcoded =PATH=: stop asserting a host that is not there.
+
+  Alternatively the runners could mount =/proc= without =hidepid=, but that weakens a
+  hardened host to suit a test, and the spec treats =hidepid= as a first-class case.
+
+** Noted on the way: one real deviation, not covered by any failing test
+
+  =ah-proc-contain/src/command_supervisor.rs:243= reads
+
+  #+begin_src rust
+  // Linux: a subreaper with no child left has no descendant left.
+  let retired = empty && walker.verify_dead(&guard);
+  #+end_src
+
+  That =and= makes the "no child left" proof insufficient on its own, where the spec makes it
+  the proof that works *instead of* the =/proc= view behind a restricted =/proc= -- the shape
+  =serve.rs:546= uses. Behind =hidepid= this supervisor can therefore never report a tree
+  retired, even as a subreaper with no child left. No test here exercises it, which is why it
+  is recorded rather than changed.
