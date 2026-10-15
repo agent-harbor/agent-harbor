@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 address model; M4 SES bounce-domain move can start in parallel in the infra repository
+  :next_steps: M2 provider-neutral inbound message API (envelope recipients parsed with inbound_address::AddressTemplate::parse); M4 SES bounce-domain move can start in parallel in the infra repository
   :last_updated: 2026-10-15
-  :current_milestone: M1
+  :current_milestone: M2
   :executive_summary: Give agents mailboxes Agent Harbor owns — {user-slug}.{purpose}@{mail-domain}, mail.agent-harbor.com on the hosted platform — received through a provider-neutral inbound message API, fed on the hosted platform by a Cloudflare Email Routing catch-all and an adapter Email Worker, with relay-webhook and IMAP backends for self-hosted deployments. Delivers the CM4 inbound bridge that login-link forwarding and credential setup depend on.
   :END:
 
@@ -41,24 +41,42 @@
 
 ** M1: Address model and parsing
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: small
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] Address format {user-slug}.{purpose}@{mail-domain}: slug charset [a-z0-9-], '.' separator, case-insensitive comparison, local part within 64 characters; credential purposes carry a high-entropy token (login-<token>).
-    - [ ] email_link::InboundAddress mints and rotates addresses in this format for a configured mail domain (replacing login+<token>@...); doc comments and test domains updated.
-    - [ ] Configuration: hosted mail domain, and for self-hosted deployments an address template ("{slug}.{purpose}@ah.example.com", slug-less and plus-addressing variants).
+    - [x] Address format {user-slug}.{purpose}@{mail-domain}: slug charset [a-z0-9-], '.' separator, case-insensitive comparison, local part within 64 characters; credential purposes carry a high-entropy token (login-<token>).
+    - [x] email_link::InboundAddress mints and rotates addresses in this format for a configured mail domain (replacing login+<token>@...); doc comments and test domains updated.
+    - [x] Configuration: hosted mail domain, and for self-hosted deployments an address template ("{slug}.{purpose}@ah.example.com", slug-less and plus-addressing variants).
 
 *** Verification
     - test_name: test_inbound_address_format_roundtrip
+      file: crates/ah-credentials/tests/inbound_address.rs
       description: Minted addresses parse back to slug, purpose and token; invalid slugs and over-long local parts are rejected; comparison is case-insensitive
-      status: pending
+      status: passing
     - test_name: test_inbound_address_template_variants
+      file: crates/ah-credentials/tests/inbound_address.rs
       description: The configured template variants (with slug, slug-less, plus-addressing) produce and parse addresses consistently
-      status: pending
+      status: passing
+
+*** Implementation Details
+    - ah_credentials::inbound_address owns the format: UserSlug ([a-z0-9-], lowercased on input), Purpose (Named guessable purposes, or Login carrying a LoginToken; the name "login" is reserved), AddressTemplate (render / parse) and ParsedInboundAddress (slug, purpose name, token). Everything is normalised to lowercase, which makes comparison case-insensitive.
+    - Template grammar: [<mailbox>+]["{slug}."]"{purpose}"@<domain>. {purpose} is required and ends the local part; {slug} is optional and followed directly by '.'; the only literal text is a plus-addressing mailbox prefix; the domain is a plain DNS name. Unknown placeholders, a missing or misplaced {purpose}, and other literal text are refused.
+    - The login token is 128 bits from the thread-local CSPRNG (the generator email_link already used), encoded as lowercase base32hex without padding (26 characters of [0-9a-v]). The earlier 256-bit hex token was 64 characters and could not fit the 64-octet local part next to "login-" and a slug. Under the default template, slugs can be up to 31 characters. Minting refuses a longer local part rather than truncating it. LoginToken's Debug output is redacted, and so is InboundAddress's.
+    - Configuration: a new [inbound-email] section (ah_config_types::inbound_email::InboundEmailConfig, registered in config-core's SchemaRoot and the schema mirror, specs/config.schema.expected.json regenerated) with mail-domain or address-template, mutually exclusive, and no default. AddressTemplate::from_config / from_resolved_config build the template.
+    - EnrollmentInputs replaced email_domain (which silently defaulted to a test domain) with inbound_address_template + user_slug. The email_channel factor now fails with a Validation error when the template is unconfigured, or when the template has a slug slot and no slug is given.
+    - Specs updated so code and spec agree: Communication-Channels.md (configuration keys, template grammar, token encoding, 64-octet refusal, reserved login purpose) and Configuration.md (new [inbound-email] section).
+
+*** Key Source Files
+    - crates/ah-credentials/src/inbound_address.rs - Address model: slug, purpose, token, template, parser
+    - crates/ah-credentials/src/email_link.rs - InboundAddress mint / rotate / matches over the address model
+    - crates/ah-credentials/src/enrollment.rs - email_channel enrollment driver uses the configured template and user slug
+    - crates/ah-config-types/src/inbound_email.rs - [inbound-email] configuration section
+    - crates/config-core/src/schema.rs - SchemaRoot registration of inbound-email
+    - crates/ah-credentials/tests/inbound_address.rs - M1 verification and edge-case tests
 
 ** M2: Provider-neutral inbound message API
    :PROPERTIES:

@@ -87,6 +87,14 @@ pub struct SchemaRoot {
     /// See `specs/Session-Sharing.md` §"Custom Domains and Permalink Base URL".
     pub sharing: Option<ah_config_types::sharing::SharingConfig>,
 
+    /// Inbound-email (agent mailbox) address model: `inbound-email.mail-domain`
+    /// or `inbound-email.address-template`. See `specs/Communication-Channels.md`
+    /// §"Inbound email: agent mailboxes" and `specs/Configuration.md`
+    /// §"`[inbound-email]` Section"; parsed by
+    /// `ah_credentials::inbound_address::AddressTemplate::from_config`.
+    #[serde(default, rename = "inbound-email")]
+    pub inbound_email: Option<ah_config_types::inbound_email::InboundEmailConfig>,
+
     /// Experimental, off-by-default feature gates.
     /// `experimental.plugins` is the master gate for the Plugin Framework.
     /// See `specs/Plugin-Framework.md`.

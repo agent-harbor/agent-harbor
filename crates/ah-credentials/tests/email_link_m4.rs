@@ -20,6 +20,7 @@ use ah_credentials::email_link::{
     EmailLinkAuthenticator, EmailLinkError, InboundAddress, InboundEmail, PendingLinkStore,
     RecordingEmailLinkAudit, RecordingInboundSource,
 };
+use ah_credentials::inbound_address::{AddressTemplate, UserSlug};
 use ah_credentials::login_driver::{HttpLoginTransport, LoginTransport};
 use ah_credentials::two_factor::{AutonomyLevel, AutonomyPolicy, RecordingLoginRequestSink};
 use chrono::{Duration, Utc};
@@ -93,8 +94,14 @@ async fn e2e_email_magic_link_completes_login_against_mock() {
     let account = "claude-subscription";
 
     // A secret, per-account inbound address the user forwards login mail to.
-    let addr = InboundAddress::mint(account, "in.agent-harbor.test");
-    assert!(addr.address().starts_with("login+"));
+    let template = AddressTemplate::for_mail_domain("mail.agent-harbor.test").expect("template");
+    let addr = InboundAddress::mint(account, UserSlug::new("alice").ok(), &template)
+        .expect("mint inbound address");
+    assert!(
+        addr.address().starts_with("alice.login-"),
+        "{}",
+        addr.address()
+    );
 
     // Autonomy must be at +Email for AH to consume a link unattended.
     let mut policy = AutonomyPolicy::new(AutonomyLevel::StoredFactors);

@@ -459,6 +459,30 @@
       },
       "type": "array"
     },
+    "inbound-email": {
+      "additionalProperties": false,
+      "description": "Minimal inbound-email section for schema generation (mirrors `ah_config_types::inbound_email::InboundEmailConfig`).",
+      "properties": {
+        "address-template": {
+          "description": "Self-hosted address template using `{slug}` and `{purpose}`, e.g. `agents+{slug}.{purpose}@example.com`. Mutually exclusive with `mail-domain`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mail-domain": {
+          "description": "Dedicated inbound mail domain; addresses are `{slug}.{purpose}@<mail-domain>`. Mutually exclusive with `address-template`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "log-level": {
       "type": [
         "string",

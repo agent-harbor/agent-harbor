@@ -1490,6 +1490,35 @@ see [Session-Sharing.md](Session-Sharing.md) for behavior.
 | `sharing.max-scope`         | enum                                                  | Operator ceiling on share scope                                                                 | none                             |
 | `sharing.redact-categories` | table                                                 | External-share redaction opt-ins: `file-paths`, `file-content`, `tool-output` (bool, all false) | off                              |
 
+### `[inbound-email]` Section
+
+Where the deployment's agent mailboxes live (`InboundEmailConfig`,
+`crates/ah-config-types/src/inbound_email.rs`; `deny_unknown_fields`). The address
+model is specified in [Communication-Channels.md §"Inbound email: agent mailboxes"](Communication-Channels.md#inbound-email-agent-mailboxes);
+the keys are parsed by `ah_credentials::inbound_address::AddressTemplate::from_config`.
+Set **exactly one** of the two keys:
+
+| Key                              | Type   | Purpose                                                                                                                                                               | Default |
+| -------------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `inbound-email.mail-domain`      | string | Dedicated inbound mail domain; addresses are `{slug}.{purpose}@<mail-domain>`. The hosted platform sets `mail.agent-harbor.com`.                                      | none    |
+| `inbound-email.address-template` | string | Self-hosted address template: `"{slug}.{purpose}@ah.example.com"`, slug-less `"{purpose}@ah.example.com"`, or plus-addressing `"agents+{slug}.{purpose}@example.com"` | none    |
+
+```toml
+[inbound-email]
+address-template = "agents+{slug}.{purpose}@example.com"
+```
+
+- Setting both keys is a configuration error (the address shape would be ambiguous).
+- Setting neither means the deployment has no inbound mailboxes: features that need
+  one (the `email_channel` enrollment factor, login-link forwarding) refuse with an
+  error naming these keys. There is no built-in default domain.
+- The template grammar is `[<mailbox>+]["{slug}."]"{purpose}"@<domain>`: the only
+  placeholders are `{slug}` and `{purpose}`; `{purpose}` is required and ends the local
+  part; `{slug}` is optional and, when present, is followed directly by `.`; the only
+  literal text allowed before them is a plus-addressing mailbox prefix ending in `+`;
+  the domain is a plain DNS name without placeholders. Templates are case-insensitive and
+  normalised to lowercase. Anything else is refused when the template is parsed.
+
 ### `[general]` / TUI keys and `[keymap]`
 
 The TUI root exposes many keys beyond those in [Keys](#keys) above

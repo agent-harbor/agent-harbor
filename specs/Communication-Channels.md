@@ -260,10 +260,22 @@ confirmation mail during credential setup
 - Self-hosted (OSS): an address template in configuration, e.g.
   `"{slug}.{purpose}@ah.example.com"`; a single-user deployment may drop the
   slug (`"{purpose}@ah.example.com"`) or use plus-addressing on an existing
-  mailbox (`"agents+{slug}.{purpose}@example.com"`).
-- Slugs are `[a-z0-9-]`; `.` separates slug and purpose, so the local part
-  always parses unambiguously; comparison is case-insensitive; the local part
-  stays within 64 characters (RFC 5321).
+  mailbox (`"agents+{slug}.{purpose}@example.com"`; slug-less
+  `"agents+{purpose}@example.com"` combines both).
+- Configuration: exactly one of `inbound-email.mail-domain` (hosted shape) or
+  `inbound-email.address-template` (self-hosted); setting both is an error and
+  setting neither means the deployment has no inbound mailboxes — there is no
+  built-in default domain. The template grammar is
+  `[<mailbox>+]["{slug}."]"{purpose}"@<domain>`: `{purpose}` is required and ends
+  the local part, `{slug}` is optional and followed directly by `.`, the only
+  literal text is a plus-addressing mailbox prefix, and the domain carries no
+  placeholders. See [Configuration.md §`[inbound-email]` Section](Configuration.md#inbound-email-section).
+- Slugs and purpose names are `[a-z0-9-]`; `.` separates slug and purpose, so the
+  local part always parses unambiguously (under a slug-less template a `.` in the
+  local part is simply invalid); comparison is case-insensitive (addresses are
+  normalised to lowercase); the local part stays within 64 octets
+  ([RFC 5321 §4.5.3.1.1](https://www.rfc-editor.org/rfc/rfc5321#section-4.5.3.1.1)) —
+  an address that would exceed it is refused when minted, not truncated.
 - Per-user subdomains (`{purpose}@{slug}.{mail-domain}`) are deliberately not
   used: for receive-only mailboxes they are cosmetic, and mail providers cap or
   forbid per-subdomain/wildcard routing.
@@ -272,7 +284,15 @@ confirmation mail during credential setup
 are acceptable only where the handler also authenticates the sender (sender
 allowlist, DKIM/DMARC). Purposes that carry credentials embed a high-entropy,
 rotatable token — `alice.login-<token>@mail.agent-harbor.com` — and are
-handled by the single-use correlation engine (`email_link`).
+handled by the single-use correlation engine (`email_link`). The token is 128
+bits from a cryptographically secure random generator, encoded as lowercase
+base32hex without padding
+([RFC 4648 §7](https://www.rfc-editor.org/rfc/rfc4648#section-7)) — 26
+characters of `[0-9a-v]`, inside the purpose charset — which leaves 31 octets
+for the slug under the default template. The `login` purpose name is reserved:
+`login` without a valid token is refused rather than treated as a guessable
+purpose. Implementation: `ah_credentials::inbound_address` (format, template,
+parser) and `email_link::InboundAddress` (mint and rotate).
 
 **The routing key is the envelope recipient**, not the `To:` header: mail a
 user forwards with a mail-provider filter keeps the user's own address in

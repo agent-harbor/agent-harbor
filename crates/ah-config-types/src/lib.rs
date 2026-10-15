@@ -20,6 +20,7 @@ pub mod experimental;
 pub mod extensions;
 pub use extensions as extras;
 pub mod fleetctl;
+pub mod inbound_email;
 pub mod llm_provider;
 pub mod milestones;
 pub mod monitoring;

@@ -18,6 +18,7 @@ pub mod email_link;
 pub mod enrollment;
 pub mod error;
 pub mod health;
+pub mod inbound_address;
 pub mod kind;
 pub mod lineage;
 pub mod login_driver;
@@ -58,6 +59,9 @@ pub use health::{
     AccountHealthResult, ClaudeProbeConfig, HealthCheckOptions, HealthCheckSummary,
     ProviderProbeConfig, check_account_health, check_health_status, get_verify_interval,
     should_verify_on_start,
+};
+pub use inbound_address::{
+    AddressTemplate, InboundAddressError, LoginToken, ParsedInboundAddress, Purpose, UserSlug,
 };
 pub use kind::{CredentialKind, CredentialScope, ExecutorId};
 pub use lineage::{HomeStrategy, LineageKey, managed_agent_home, resolve_agent_home};

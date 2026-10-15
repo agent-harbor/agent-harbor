@@ -341,6 +341,19 @@ mod schema {
         pub redact_categories: RedactCategories,
     }
 
+    /// Minimal inbound-email section for schema generation
+    /// (mirrors `ah_config_types::inbound_email::InboundEmailConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct InboundEmail {
+        /// Dedicated inbound mail domain; addresses are `{slug}.{purpose}@<mail-domain>`.
+        /// Mutually exclusive with `address-template`.
+        pub mail_domain: Option<String>,
+        /// Self-hosted address template using `{slug}` and `{purpose}`, e.g.
+        /// `agents+{slug}.{purpose}@example.com`. Mutually exclusive with `mail-domain`.
+        pub address_template: Option<String>,
+    }
+
     /// The root configuration schema
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "kebab-case")]
@@ -361,6 +374,8 @@ mod schema {
         pub execution_profiles: Option<std::collections::BTreeMap<String, ExecutionProfileBody>>,
         pub rendezvous: Option<Rendezvous>,
         pub sharing: Option<Sharing>,
+        #[serde(rename = "inbound-email")]
+        pub inbound_email: Option<InboundEmail>,
         #[serde(default)]
         pub enforced: Vec<String>,
     }

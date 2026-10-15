@@ -14,9 +14,11 @@
 //! The forwarded link is a **bearer credential**, so this module enforces the
 //! spec's threat-model controls entirely on the AH side:
 //!
-//! - **Secret, rotatable inbound address** ([`InboundAddress`]): a high-entropy
-//!   per-account token (`login+<token>@in.agent-harbor.<domain>`), rotatable on
-//!   demand / suspected compromise.
+//! - **Secret, rotatable inbound address** ([`InboundAddress`]): a
+//!   credential-bearing `login-<token>` purpose in the deployment's address model
+//!   (`{slug}.login-<token>@{mail-domain}`, see [`crate::inbound_address`]) whose
+//!   high-entropy token makes it unguessable; rotatable on demand / suspected
+//!   compromise.
 //! - **Sender authentication** — only mail whose **DKIM/SPF-verified domain**
 //!   (asserted by the Email-Channel inbound surface, [`InboundEmail::authenticated_domain`])
 //!   is on the per-account **allowlist** is acted on; everything else is dropped.
@@ -36,60 +38,137 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use chrono::{DateTime, Duration, Utc};
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
+use crate::inbound_address::{AddressTemplate, InboundAddressError, LoginToken, Purpose, UserSlug};
 use crate::login_driver::{CapturedCredential, LoginTransport};
 use crate::two_factor::{AutonomyLevel, AutonomyPolicy, LoginRequest, LoginRequestSink};
 
 /// A secret, per-account inbound address the user forwards provider login/verify
-/// mail to. The token is high-entropy so the address is unguessable; it is
+/// mail to: the credential-bearing `login-<token>` purpose rendered through the
+/// deployment's [`AddressTemplate`] — `{slug}.login-<token>@{mail-domain}` under
+/// the default shape (`specs/Communication-Channels.md` §"Inbound email: agent
+/// mailboxes"). The token is high-entropy so the address is unguessable; it is
 /// rotatable ([`InboundAddress::rotate`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The address is rendered (and its local-part length checked) once, when it is
+/// minted, so [`Self::address`] is infallible. `Debug` never prints the token or
+/// the address.
+#[derive(Clone, PartialEq, Eq)]
 pub struct InboundAddress {
     /// The account this address routes mail for.
-    pub account: String,
-    /// The high-entropy opaque local-part token (never a guessable value).
-    pub token: String,
-    /// The inbound domain (`in.agent-harbor.<domain>`).
-    pub domain: String,
+    account: String,
+    /// The user slug embedded in the address, or `None` under a slug-less
+    /// template.
+    slug: Option<UserSlug>,
+    /// The login token.
+    token: LoginToken,
+    /// The deployment's address template.
+    template: AddressTemplate,
+    /// The rendered address.
+    address: String,
 }
 
 impl InboundAddress {
-    /// Mint a fresh high-entropy inbound address for `account` under `domain`.
-    pub fn mint(account: impl Into<String>, domain: impl Into<String>) -> Self {
-        Self {
-            account: account.into(),
-            token: high_entropy_token(),
-            domain: domain.into(),
-        }
+    /// Mint a fresh login address for `account`, owned by the user `slug`, in
+    /// the deployment's `template`.
+    ///
+    /// A slug-less template drops `slug`; a template with a slug slot requires
+    /// one ([`InboundAddressError::MissingSlug`]). Fails with
+    /// [`InboundAddressError::LocalPartTooLong`] when the slug is too long for
+    /// the 64-octet local part.
+    pub fn mint(
+        account: impl Into<String>,
+        slug: Option<UserSlug>,
+        template: &AddressTemplate,
+    ) -> std::result::Result<Self, InboundAddressError> {
+        let slug = if template.has_slug() { slug } else { None };
+        Self::with_token(
+            account.into(),
+            slug,
+            template.clone(),
+            LoginToken::generate(),
+        )
     }
 
-    /// Rotate the address (fresh token, same account/domain) — used on demand or
-    /// on suspected compromise. The old address stops routing.
-    pub fn rotate(&self) -> Self {
-        Self {
-            account: self.account.clone(),
-            token: high_entropy_token(),
-            domain: self.domain.clone(),
-        }
+    /// Rotate the address (fresh token, same account/slug/template) — used on
+    /// demand or on suspected compromise. The old address stops routing.
+    ///
+    /// Tokens have a fixed length, so a rotation renders a local part exactly as
+    /// long as the one already accepted at mint time; the error path exists only
+    /// so no panic is reachable.
+    pub fn rotate(&self) -> std::result::Result<Self, InboundAddressError> {
+        Self::with_token(
+            self.account.clone(),
+            self.slug.clone(),
+            self.template.clone(),
+            LoginToken::generate(),
+        )
     }
 
-    /// The full RFC 5233 sub-addressed inbound address
-    /// (`login+<token>@in.agent-harbor.<domain>`).
-    pub fn address(&self) -> String {
-        format!("login+{}@{}", self.token, self.domain)
+    fn with_token(
+        account: String,
+        slug: Option<UserSlug>,
+        template: AddressTemplate,
+        token: LoginToken,
+    ) -> std::result::Result<Self, InboundAddressError> {
+        let address = template.render(slug.as_ref(), &Purpose::Login(token.clone()))?;
+        Ok(Self {
+            account,
+            slug,
+            token,
+            template,
+            address,
+        })
+    }
+
+    /// The account this address routes mail for.
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
+    /// The user slug embedded in the address (`None` under a slug-less
+    /// template).
+    pub fn slug(&self) -> Option<&UserSlug> {
+        self.slug.as_ref()
+    }
+
+    /// The secret login token.
+    pub fn token(&self) -> &LoginToken {
+        &self.token
+    }
+
+    /// The deployment's address template this address was minted in.
+    pub fn template(&self) -> &AddressTemplate {
+        &self.template
+    }
+
+    /// The full inbound address (e.g. `alice.login-<token>@mail.agent-harbor.com`).
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// Whether `recipient` (an envelope recipient) is this address. Comparison
+    /// is case-insensitive, per the address model; anything that does not parse
+    /// under this address's template is not a match.
+    pub fn matches(&self, recipient: &str) -> bool {
+        self.template.parse(recipient).is_ok_and(|parsed| {
+            parsed.slug == self.slug && parsed.purpose.token() == Some(&self.token)
+        })
     }
 }
 
-/// A 256-bit URL-safe token, hex-encoded (unguessable inbound-address local part
-/// / correlation entropy).
-fn high_entropy_token() -> String {
-    let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    data_encoding::HEXLOWER.encode(&bytes)
+impl std::fmt::Debug for InboundAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InboundAddress")
+            .field("account", &self.account)
+            .field("slug", &self.slug)
+            .field("token", &self.token)
+            .field("template", &self.template.to_string())
+            .finish_non_exhaustive()
+    }
 }
 
 /// A forwarded email as delivered to AH's **Email-Channel inbound** surface.
@@ -523,12 +602,34 @@ mod tests {
 
     #[test]
     fn inbound_address_is_high_entropy_and_rotatable() {
-        let a = InboundAddress::mint("acct", "in.agent-harbor.test");
-        let b = a.rotate();
-        assert_ne!(a.token, b.token, "rotation mints a fresh token");
-        assert_eq!(a.token.len(), 64, "256-bit hex token");
-        assert!(a.address().starts_with("login+"));
-        assert!(a.address().ends_with("@in.agent-harbor.test"));
+        let template = AddressTemplate::for_mail_domain("mail.agent-harbor.test").unwrap();
+        let slug = UserSlug::new("alice").unwrap();
+        let a = InboundAddress::mint("acct", Some(slug), &template).unwrap();
+        let b = a.rotate().unwrap();
+        assert_ne!(a.token(), b.token(), "rotation mints a fresh token");
+        assert_ne!(a.address(), b.address(), "the old address stops routing");
+        assert_eq!(a.account(), b.account());
+        assert_eq!(a.slug(), b.slug());
+        assert_eq!(a.token().as_str().len(), 26, "128-bit base32hex token");
+        assert!(a.address().starts_with("alice.login-"), "{}", a.address());
+        assert!(a.address().ends_with("@mail.agent-harbor.test"));
+        assert!(
+            a.matches(&a.address().to_ascii_uppercase()),
+            "case-insensitive"
+        );
+        assert!(
+            !a.matches(b.address()),
+            "a rotated address is a different address"
+        );
+    }
+
+    #[test]
+    fn inbound_address_debug_redacts_the_token() {
+        let template = AddressTemplate::for_mail_domain("mail.agent-harbor.test").unwrap();
+        let a = InboundAddress::mint("acct", UserSlug::new("alice").ok(), &template).unwrap();
+        let debug = format!("{a:?}");
+        assert!(!debug.contains(a.token().as_str()), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
     }
 
     #[test]
