@@ -127,7 +127,15 @@ environment and never logged; it refuses to start without either:
   executor redeems, and `ah server executor-gateway` refuses to start without
   it. The database never holds it. Changing it makes the grants of commands
   still in flight unredeemable, so those runs fail rather than start without
-  their credentials.
+  their credentials. The hosted NixOS module provisions it for the REST
+  units only: no current deployment definition runs the dedicated gateway,
+  so whatever starts `ah server executor-gateway` must supply the same value
+  in the gateway's environment
+  (`issues/2026-10-15-no-current-deployment-definition-provisions-the-executor-gateways-credential-key.org`).
+
+Neither key, nor `AH_ORG_CONTEXT_HMAC_KEY`, can be rotated in place yet: each
+process accepts exactly one value per key
+(`issues/2026-10-15-the-hosted-deployment-keys-cannot-be-rotated-in-place.org`).
 
 The gateway login's control plane also covers `executor_credential_grants`:
 SELECT, and UPDATE of the `sealed_bundle` and `redeemed_at` columns only (the
