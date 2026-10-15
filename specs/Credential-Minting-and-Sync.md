@@ -129,10 +129,23 @@ Harbor provides a first-class multi-profile browser-to-vault pipeline
      `codex`) run best with a native CLI token (`LongLivedIssuedToken` or `RotatingToken`).
    - When `--mint-tokens` is enabled during browser import, Agent Harbor iterates over each imported
      profile that holds an active `claude.ai` or `chatgpt.com` session, runs `claude setup-token` or
-     `codex login` in an isolated temporary `HOME`, routes the OAuth authorize URL into that
-     account's already-authenticated browser profile via `ah browser`, automatically completes the
-     OAuth consent button click (surfacing the window only if the provider requests step-up
-     verification), and seals the minted CLI token into the vault alongside the `SessionBundle`.
+     `codex login` in an isolated temporary `HOME` and managed PTY (intercepting the browser launch
+     via `BROWSER` and always restoring terminal modes on exit so an aborted `claude setup-token`
+     process never leaves the operator's terminal in CSI-u keyboard mode), and routes the OAuth
+     authorize URL into that exact browser profile.
+   - **Strict per-profile browser routing:** On macOS, `open -na "Google Chrome" --args
+--profile-directory=<dir>` is ignored when Chrome is already running and opens the URL in the
+     last-focused window, which would silently mint duplicate tokens from the wrong account. Agent
+     Harbor therefore either drives the account's isolated AH Agent Browser Profile via `ah browser`
+     or invokes the browser binary directly with `--profile-directory=<dir>`, automatically clicking
+     the OAuth consent button (surfacing the window only if the provider requests step-up
+     verification).
+   - **Liveness and account-uniqueness verification:** Because `claude setup-token` issues an
+     `sk-ant-oat01-…` token carrying only the `user:inference` scope (`/api/oauth/profile` rejects it
+     with a scope error), Agent Harbor pairs the browser profile's `Local State`
+     (`profile.info_cache`) email with a 1-token Haiku inference probe and records the returned
+     `anthropic-organization-id` response header to confirm that each profile minted a distinct,
+     working subscription token before sealing it into the vault alongside the `SessionBundle`.
 4. **Path 3 — Batch Hard-Credential Enrollment (`--setup-email-forwarding`):**
    - When a profile also holds an active web-mail session for that account, Agent Harbor can chain
      directly into automated email magic-link forwarding setup across all selected profiles (see
@@ -145,7 +158,7 @@ Harbor provides a first-class multi-profile browser-to-vault pipeline
 
 ## Registry ⇄ Vault Bridge and Cross-Executor Sync
 
-Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ6.
+Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ6, CRED-AREQ7.
 
 ### The Registry ⇄ Vault Envelope (`ah-registry-credential/v1`)
 
@@ -199,6 +212,40 @@ relay endpoints consumed by `ah-vault-sync-client`:
 The server stores and returns hex ciphertext verbatim without ever holding the unseal keys. Clients
 authenticate via an `ah login` session JWT (OAuth device grant or API-key session exchange) or a
 configured `[servers.<name>]` API key ([Self-Hosted-Fleet.md](Self-Hosted-Fleet.md)).
+
+### End-to-End Verification with `ah ask` (Workstation Vault → Self-Hosted OSS Server & Cached-Soft CI)
+
+`ah ask` is the primary end-to-end verification probe proving that captured and synchronized
+credentials work for real agent and browser-chat sessions:
+
+1. **Local workstation capture & warm-start verification:**
+   - After importing personal browser profiles (`ah credentials import --from-browser
+--all-profiles --mint-tokens`) or minting tokens into the workstation's local vault, the
+     operator (or interactive milestone verification) runs: - `ah ask --only-agents --include <claude|codex|gemini|cursor> "<prompt>"` with the target
+     account to verify that the materialized CLI token launches the agent and returns a valid
+     answer. - `ah ask --service <chatgpt|claude|gemini|grok> --browser-profile <account-slug> "<prompt>"`
+     to verify that the imported `SessionBundle` seeded into
+     `<AGENT_BROWSER_PROFILES_DIR>/<account-slug>/` opens an already-authenticated web chat
+     session and returns a response without a login ceremony.
+2. **Cross-host synchronization to a self-hosted OSS server (`[servers.<name>]`):**
+   - The workstation pushes sealed vault objects to the self-hosted `ah-rest-server` via
+     `ah credentials push --server <name> [--include-rotating]`, and the server (or an enrolled
+     fleet executor) pulls and materializes them via `ah credentials pull --server <name>` (or
+     daemon background sync).
+   - Running the same `ah ask` agent and `--service … --browser-profile …` queries on the
+     self-hosted server verifies that both CLI tokens and portable `SessionBundle`s survive
+     cross-host vault transfer and authenticate immediately on the remote Linux host.
+3. **Cached soft-credential CI gate (Tier 2a):**
+   - In CI (`M15`, `crates/ah-cred-test-server/test-accounts.toml`), cached soft credentials
+     (`soft_secret_refs`: `LongLivedIssuedToken`, `StaticKey`, opt-in `RotatingToken`, and
+     `*-browser-session` `SessionBundle`s) are decoupled from `hard_secret_refs` (`*-totp-seed`,
+     soft-passkeys, email magic-link channels).
+   - The Tier-2a CI gate (`e2e_live_cached_soft_credentials_propagate_and_serve_ah_ask`) seals
+     cached soft credentials on a source host/vault, pushes and pulls them through the blind relay to
+     a target executor environment with no hard credentials mounted, and verifies live execution via
+     `ah ask` / authenticated probes. This continuously tests soft-credential consumption and
+     cross-host propagation while minimizing hard-credential exposure and full-login rate-limit
+     pressure.
 
 ## Hard Credential: Claude Magic-Link Email Channel
 
