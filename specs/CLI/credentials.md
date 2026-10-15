@@ -11,6 +11,9 @@ Commands for managing agent credentials, encrypted vault accounts, cryptographic
 Under the **CLI Specifications vs. Domain Specifications Principle**, this document defines terminal syntax, subcommands, and output formatting. For encryption schemes, vault key scaling, and secret masking rules, see the domain specifications:
 
 - [Platform-Login-and-Credential-Sync.md](../Platform-Login-and-Credential-Sync.md)
+- [Credential-Automation.md](../Credential-Automation.md)
+- [Credential-Minting-and-Sync.md](../Credential-Minting-and-Sync.md)
+- [Hard-Credential-Enrollment-and-Transfer.md](../Hard-Credential-Enrollment-and-Transfer.md)
 - [Outbound-Secret-Shielding.md](../Outbound-Secret-Shielding.md)
 
 ```text
@@ -23,6 +26,29 @@ DESCRIPTION
 GLOBAL OPTIONS
   --json                        Emit machine-readable JSON for any subcommand output.
   --compact                     Use dense human output (affects list/encrypt-status).
+```
+
+### ah credentials mint
+
+```text
+ah credentials mint [OPTIONS]
+
+DESCRIPTION
+  Mint a provider soft credential through the provider's own login or an already-minted
+  token file/stdin, store it in the local credential registry, and — when a local vault
+  is initialized — seal it as an `ah-registry-credential/v1` object for `push`/`sync`.
+  `claude` runs `claude setup-token` (`LongLivedIssuedToken`); `codex` runs `codex login`
+  and `gemini` runs the Gemini CLI OAuth flow, each in an isolated temporary HOME.
+
+OPTIONS
+  --provider <PROVIDER>         Provider to mint for: `claude`, `codex`, or `gemini` (default: claude).
+  --account <NAME>              Account name/label to store the credential under (default: default).
+  --vault-passphrase <P>        Vault passphrase (flag -> AH_VAULT_PASSPHRASE -> prompt on a terminal).
+  --claude-bin <PATH>           Path to the Claude Code binary (default: claude).
+  --from-stdin, --token-stdin   Read an already-minted credential from stdin instead of running login.
+  --from-file <PATH>            Read an already-minted credential from a file or agent home directory.
+  --encrypted                   Store the registry key file encrypted at rest with the vault passphrase.
+  --browser-cmd <CMD>           Browser command for the provider login (passed as $BROWSER).
 ```
 
 ### ah credentials add / import
@@ -221,6 +247,16 @@ DESCRIPTION
   and opt-in organizational escrow.
 ```
 
+### ah credentials init
+
+```text
+ah credentials init [--passphrase <P>] [--device-name <NAME>]
+
+DESCRIPTION
+  Create (enroll) a new local vault on this device from a passphrase, wrapping the UMK
+  and identity keys and registering this host as the vault's first enrolled device.
+```
+
 ### ah credentials share / unshare
 
 ```text
@@ -231,22 +267,46 @@ DESCRIPTION
   Share credentials with teams under authorized-refresher provenance.
 ```
 
-### ah credentials sync
+### ah credentials sync / push / pull
 
 ```text
 ah credentials sync [OPTIONS]
+ah credentials push [OPTIONS]
+ah credentials pull [OPTIONS]
 
 DESCRIPTION
-  Synchronize organization-scoped credentials and vault objects with the platform server
-  under the monotonic policy floor.
+  Synchronize sealed vault objects with a platform or self-hosted server through the
+  zero-knowledge blind relay (`/api/v1/vault/objects*`). `push` reconciles local registry
+  accounts into the vault and uploads ciphertext; `pull` downloads, verifies, and
+  materializes personal envelopes into the local credential registry.
+
+  Shareable soft credentials (`LongLivedIssuedToken`, `StaticKey`, `Migratable`
+  `SessionBundle`) and enrolled hard factors sync by default. Rotating OAuth tokens
+  (`RotatingToken`) are sealed only when opted in (`mint`/`add`/`import` on a device
+  with a vault, or `--include-rotating`) and emit a concurrent-use warning.
 
 OPTIONS
-  --server <URL>               Remote server endpoint to sync from
-  --push                       Push local changes to remote
-  --pull                       Pull remote changes to local
-  --status                     Show sync status without transferring
-  --dry-run                    Preview credential changes without updating the local vault
-  --passphrase <P>             Passphrase for vault decryption/encryption
+  --server <NAME|URL>          Server catalog name (`[servers.<name>]`) or raw HTTP(S) URL
+  --push                       Push local changes to remote (`sync` only)
+  --pull                       Pull remote changes to local (`sync` only)
+  --status                     Show local vs remote object versions without transferring (`sync` only)
+  --dry-run                    Preview sync/push/pull actions without mutating state
+  --passphrase <P>             Passphrase for vault unlock (flag -> AH_VAULT_PASSPHRASE -> OS keystore -> prompt)
+  --include-rotating           Also seal rotating OAuth credentials that were never opted into sync (`sync`, `push`)
+```
+
+### ah credentials 2fa
+
+```text
+ah credentials 2fa add-totp <ACCOUNT> [--label <LABEL>] [--secret <BASE32>] [--vault-passphrase <P>]
+ah credentials 2fa add-passkey <ACCOUNT> --rp-id <RP_ID> [--label <LABEL>] [--origin <URL>] [--vault-passphrase <P>]
+ah credentials 2fa list <ACCOUNT>
+ah credentials 2fa remove <ACCOUNT> <LABEL>
+
+DESCRIPTION
+  Enroll and manage per-account unattended-authentication hard factors (TOTP seeds and
+  AH-managed login passkeys), sealed under `SecretTier::TwoFactor` and synced across
+  authorized executors. Never echoes a TOTP seed, generated code, or private key.
 ```
 
 ### Operational Notes
@@ -254,6 +314,17 @@ OPTIONS
 - Passphrases may be supplied via `--passphrase` or will be prompted from stdin.
 - Storage precedence: `credentials.storage-path` > `AH_HOME/credentials` > platform config dir; owner-only permissions enforced where supported.
 - Temp acquisition directories are cleaned automatically; stale temp dirs older than 24h are pruned opportunistically.
+
+## Planned Changes
+
+- ☐ **BYO-profile and direct-sync flags on `ah credentials mint` (M20 / CM3):**
+  `--from-browser <chrome|chromium|brave|edge>`, `--profile-dir <DIR>`, and `--server <NAME|URL>`
+  to drive OAuth consent in an already-authenticated browser profile via CDP and push immediately
+  ([Credential-Minting-and-Sync.md](../Credential-Minting-and-Sync.md)).
+- ☐ **Standalone transfer bundle `export` and `.ahc` `import` (H4):**
+  `ah credentials export --account <ID> [--all] --out <FILE.ahc> [--include-session] [--include-factors] [--include-rotating]`
+  and `ah credentials import <FILE.ahc> [--overwrite]`
+  ([Hard-Credential-Enrollment-and-Transfer.md](../Hard-Credential-Enrollment-and-Transfer.md)).
 
 ---
 
