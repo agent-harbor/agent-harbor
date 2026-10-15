@@ -1,0 +1,194 @@
+#+TITLE: Inbound Email (Agent Mailboxes) Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M1 address model; M4 SES bounce-domain move can start in parallel in the infra repository
+  :last_updated: 2026-10-15
+  :current_milestone: M1
+  :executive_summary: Give agents mailboxes Agent Harbor owns — {user-slug}.{purpose}@{mail-domain}, mail.agent-harbor.com on the hosted platform — received through Cloudflare Email Routing (catch-all to an Email Worker that posts the raw message and envelope recipient to Agent Harbor), with relay-webhook and IMAP backends for self-hosted deployments. Delivers the CM4 inbound bridge that login-link forwarding and credential setup depend on.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: One address model for every inbound purpose; envelope-recipient routing; Agent Harbor verifies DKIM/DMARC itself; credential-bearing purposes carry secret tokens and use the single-use correlation engine; the email ingestion layer is isolated behind InboundEmailSource so the provider can be swapped by an MX change and an adapter; lowest long-term cost (Cloudflare Email Routing is free per message).
+  :related_specs: [[file:../specs/Communication-Channels.md][Communication-Channels.md]] (Inbound email: agent mailboxes), [[file:../specs/Email-Login-Link-Forwarding.md][Email-Login-Link-Forwarding.md]], [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]] (CM4, CM5), [[file:Credential-Automation.milestones.org][Credential-Automation.milestones.org]] (M4, M23)
+  :END:
+
+  Product milestones land on this repository's agents branch. Hosted-platform
+  infrastructure milestones (M4-M6) land as pull requests on the
+  agent-harbor/infra repository's live branch, whose CI plans on the pull
+  request and applies on merge; follow that repository's conventions (Terranix
+  roots under terraform/, Worker sources under services/cloudflare/, runbooks
+  under docs/runbooks/, census tests). Steps that need a Cloudflare dashboard
+  action or a secret value are announced to the operator and not attempted.
+
+* Milestones
+
+** M0: Plan committed
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [x] Address model specified in Communication-Channels.md; this file landed on agents.
+
+*** Verification
+    - test_name: git status
+      description: The milestones file is committed and passes the milestone lint
+      status: passing
+
+** M1: Address model and parsing
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: small
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] Address format {user-slug}.{purpose}@{mail-domain}: slug charset [a-z0-9-], '.' separator, case-insensitive comparison, local part within 64 characters; credential purposes carry a high-entropy token (login-<token>).
+    - [ ] email_link::InboundAddress mints and rotates addresses in this format for a configured mail domain (replacing login+<token>@...); doc comments and test domains updated.
+    - [ ] Configuration: hosted mail domain, and for self-hosted deployments an address template ("{slug}.{purpose}@ah.example.com", slug-less and plus-addressing variants).
+
+*** Verification
+    - test_name: test_inbound_address_format_roundtrip
+      description: Minted addresses parse back to slug, purpose and token; invalid slugs and over-long local parts are rejected; comparison is case-insensitive
+      status: pending
+    - test_name: test_inbound_address_template_variants
+      description: The configured template variants (with slug, slug-less, plus-addressing) produce and parse addresses consistently
+      status: pending
+
+** M2: Cloudflare inbound webhook endpoint
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] POST /api/v1/inbound-email/cloudflare accepting the raw message plus the envelope recipient, as a fourth relay provider next to Mailgun, SendGrid and Postmark.
+    - [ ] Authentication: HMAC-SHA256 over timestamp, nonce and body hash with a shared secret from the server's runtime secrets; stale timestamps and replayed nonces rejected.
+    - [ ] Downstream processing shared with the other relays: Agent Harbor verifies DKIM itself and checks DMARC alignment before dispatch.
+
+*** Verification
+    - test_name: test_cloudflare_inbound_webhook_authentication
+      description: Correctly signed requests are accepted; bad signature, stale timestamp and replayed nonce are rejected without processing the body
+      status: pending
+    - test_name: test_cloudflare_inbound_webhook_dkim
+      description: A fixture message with a valid DKIM signature passes; a tampered body or unsigned message is rejected or marked unauthenticated per policy
+      status: pending
+
+** M3: Purpose dispatch and the CM4 bridge
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] Dispatch on the envelope recipient's purpose: login-<token> to the email_link correlation engine (replacing the test-double InboundEmailSource — the CM4 deliverable of Credential-Automation M23), feedback replies and manager purposes to the Email Channel handlers; unknown purposes and slugs are dropped and audited (metadata only).
+    - [ ] Credential-bearing messages are discarded after processing.
+    - [ ] Credential-Automation M4/M23 and Email-Login-Link-Forwarding.md updated to the implemented state.
+
+*** Verification
+    - test_name: test_inbound_login_link_consumed_once
+      description: A DKIM-valid forwarded Claude login mail to a pending login-<token> address is consumed exactly once through email_link; a second delivery and an unsolicited one are dropped
+      status: pending
+    - test_name: test_inbound_unknown_purpose_dropped_and_audited
+      description: Mail to an unknown purpose or slug produces an audit record without content and no dispatch
+      status: pending
+
+** M4: Move the SES bounce domain off mail.agent-harbor.com (infra)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: small
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] agent-harbor/infra pull request: SES MAIL FROM domain becomes bounces.agent-harbor.com (terraform/aws/agent-harbor-prod mail_from_domain); its MX (feedback-smtp.us-east-1.amazonses.com) and SPF TXT move to that name in terraform/cloudflare/agent-harbor-prod; the old mail.agent-harbor.com MX/TXT are removed in the same change, ordered so SES never points at a name without records.
+    - [ ] After merge, SES reports the new MAIL FROM domain as verified and outbound mail from noreply@agent-harbor.com still passes SPF/DKIM/DMARC.
+
+*** Verification
+    - test_name: infra_ses_mail_from_moved
+      description: Terraform plan in CI shows only the MAIL FROM change and the record moves; after apply, SES MAIL FROM status is Success for bounces.agent-harbor.com
+      status: pending
+    - test_name: infra_outbound_mail_still_authenticated
+      description: A test mail sent through the platform's sender shows spf=pass, dkim=pass, dmarc=pass at the recipient
+      status: pending
+
+** M5: Adopt the apex mail records into Terraform (infra)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: small
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] agent-harbor/infra pull request: the apex Google Workspace MX records, SPF, google._domainkey DKIM and site-verification TXT of agent-harbor.com are imported into terraform/cloudflare/agent-harbor-prod (no value changes), inventory.md updated, census tests updated.
+
+*** Verification
+    - test_name: infra_apex_mail_records_adopted
+      description: The CI plan for the import shows no changes to record values; the census test covers the apex mail records
+      status: pending
+
+** M6: Email Routing on mail.agent-harbor.com (infra)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2, M4, M5
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] services/cloudflare/inbound-email-worker/: an Email Worker whose email() handler signs (HMAC over timestamp, nonce, body hash) and POSTs the raw message plus message.to to the M2 endpoint on the access point's origin hostname; unit tests in the repository's Worker test setup; runbook in docs/runbooks/.
+    - [ ] terraform/cloudflare/agent-harbor-prod: Email Routing for the subdomain mail.agent-harbor.com (MX and SPF records for Cloudflare Email Routing), a catch-all rule whose action is the Worker, the Worker script resource; census tests updated. The webhook secret is not written to Terraform state (wrangler secret put, matching the existing pattern) and reaches the access point through its runtime-secrets manifest.
+    - [ ] Verified against current Cloudflare docs before merge: enabling routing for the subdomain does not change the apex MX that points to Google; the v5 resource names; the API token permissions needed.
+    - [ ] Operator steps announced, not attempted: widening the Cloudflare plan/apply API tokens with Email Routing permissions and re-encrypting them; any dashboard-only enablement; setting the webhook secret.
+
+*** Verification
+    - test_name: inbound_email_worker_unit_tests
+      description: The Worker's tests cover signing, envelope recipient pass-through and error handling
+      status: pending
+    - test_name: infra_email_routing_plan
+      description: The CI plan adds only the subdomain routing, its records, the catch-all and the Worker; the apex mail records are unchanged
+      status: pending
+
+** M7: Hosted end-to-end acceptance
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3, M6
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] The deployed access point runs a build containing M1-M3 with the webhook secret configured.
+    - [ ] A DKIM-signed test mail to a pending <slug>.login-<token>@mail.agent-harbor.com is consumed once; a message forwarded by a Gmail filter is routed by its envelope recipient; mail to agent-harbor.com mailboxes still reaches Google Workspace; platform outbound mail still authenticates.
+    - [ ] The runbook and Communication-Channels.md record the validated setup.
+
+*** Verification
+    - test_name: hosted_inbound_email_acceptance
+      description: The acceptance log shows the four checks above succeeding against the hosted platform
+      status: pending
+
+** M8: Self-hosted backends documented and tested
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :complexity: small
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] IMAP (email_imap_source) and the relay webhooks dispatch through the same M3 path; configuration and setup documented for self-hosted deployments (address template, IMAP mailbox, relay provider, or a Cloudflare Worker on the operator's own domain).
+
+*** Verification
+    - test_name: test_imap_source_dispatches_by_envelope_recipient
+      description: A message fetched over IMAP from a catch-all mailbox is dispatched by its original recipient header to the right purpose
+      status: pending
