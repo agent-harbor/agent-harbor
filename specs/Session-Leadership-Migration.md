@@ -77,7 +77,7 @@ control verbs.
 ### `ah agent command switch-os`
 
 ```
-ah agent command switch-os <os> [--executor <executor-id>]
+ah agent command switch-os <os> [--executor <executor-id>] [--allow-account-switch]
 ```
 
 - `<os>` — the target operating system for the session's new leader executor (e.g. `linux`,
@@ -85,6 +85,11 @@ ah agent command switch-os <os> [--executor <executor-id>]
 - `--executor <executor-id>` — optional. Pin the migration to a **specific** target executor
   machine instead of letting the server choose one. When omitted, the server selects/provisions
   an appropriate target-OS executor.
+- `--allow-account-switch` ☐ — optional. Authorize selecting a policy-permitted alternate
+  account on the target executor if the session's `associated_account` is `HostBound` or
+  unavailable on the target executor (emitting `SessionAccountSwitched(reason = "executor_migration")`
+  and accepting a cold prompt-cache rebuild on the target). Without this flag, migration fails
+  closed before step 3 if the target executor cannot materialize `associated_account`.
 
 **Executor target policy.** The server always provisions/selects a target-OS executor and
 launches a fresh agent there — there is no promotion tier. `--executor <id>` pins a specific
@@ -131,20 +136,26 @@ the server performs the executor management.
    verified** against its content hash. When the target already holds the whole snapshot (it
    was a synced follower's host), this step is effectively a no-op. Files outside version
    control are not carried.
-6. **Continue the session (preserving `associated_account` and repository LLM policy).** The
-   server resumes the session on the target executor through the
+6. **Continue the session (preserving `associated_account` and repository LLM policy)** ☐
+   (Serves: [`RAR-AREQ6`](Credentials-Management.md#authoritative-requirements);
+   Milestone: [`RAR4`](../milestones/2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org)).
+   The server resumes the session on the target executor through the
    [`Session`](Session-Lifecycle.md) continuation path (restore + regenerate session file +
    launch with the agent's resume flag). Crucially, the target executor resolves and binds the
-   session's persisted `associated_account` (via the shared credential vault or the target
-   executor's per-executor lineage `keys/{account}/executors/{target_executor}/{agent}.{ext}`)
-   and carries forward the session's effective repository LLM policy
-   (`allowed_providers` $\cap$ `allowed_accounts`), so the migrated agent continues on the exact
-   same LLM account and preserves the provider's per-account prompt cache
-   ([Credentials Management → Session-to-Account Affinity and Persistence](Credentials-Management.md#session-to-account-affinity-and-persistence)).
-   If the target executor lacks credentials for `associated_account`, placement/handoff either
-   syncs the account from the vault before step 3 confirms or refuses the migration unless an
-   allowed account switch is authorized. The new process is the session's new live handle; the
-   old lease is marked desired-terminated and torn down.
+   session's persisted `associated_account` using the credential portability model in
+   [`Credential-Automation.md`](Credential-Automation.md) (transferring the `Migratable`
+   `SessionBundle` / `LongLivedIssuedToken` from the shared credential vault or activating the
+   target executor's own provisioned token lineage for `associated_account`, so both executors
+   do not concurrently race a single refresh-token rotation) and carries forward the session's
+   effective repository LLM policy ($\text{GovernedRepos}(S)$ →
+   `allowed_providers` $\cap$ `allowed_accounts`). This ensures the migrated agent continues on
+   the exact same LLM account and preserves the provider's per-account prompt cache
+   ([Credentials Management → Session-to-Account Affinity and Persistence](Credentials-Management.md#session-to-account-affinity-and-persistence-)).
+   If the target executor lacks credentials for `associated_account` (or the credential is
+   `HostBound`), placement/handoff either provisions/syncs the account from the vault before
+   step 3 confirms or refuses the migration before step 3 unless `--allow-account-switch` was
+   explicitly passed. The new process is the session's new live handle; the old lease is marked
+   desired-terminated and torn down.
 7. **Emit a handoff event.** A session-leadership-migration event is recorded (source executor,
    target executor + OS, the flushed sequence high-water-mark, and the preserved
    `associated_account`) so the UI and analytics can show the handoff and the session graph
