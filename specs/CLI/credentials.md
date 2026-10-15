@@ -13,6 +13,8 @@ Under the **CLI Specifications vs. Domain Specifications Principle**, this docum
 - [Platform-Login-and-Credential-Sync.md](../Platform-Login-and-Credential-Sync.md)
 - [Credential-Automation.md](../Credential-Automation.md)
 - [Credential-Minting-and-Sync.md](../Credential-Minting-and-Sync.md)
+- [Browser-Session-Migration.md](../Browser-Session-Migration.md)
+- [Email-Login-Link-Forwarding.md](../Email-Login-Link-Forwarding.md)
 - [Hard-Credential-Enrollment-and-Transfer.md](../Hard-Credential-Enrollment-and-Transfer.md)
 - [Outbound-Secret-Shielding.md](../Outbound-Secret-Shielding.md)
 
@@ -317,10 +319,52 @@ DESCRIPTION
 
 ## Planned Changes
 
+- ☐ **Multi-profile personal browser discovery (`ah credentials scan --browsers`, M20):**
+  ```text
+  ah credentials scan --browsers [--json]
+  ```
+  Enumerates installed personal browser profiles (`Default`, `Profile 1`, … across Chrome,
+  Chromium, Brave, Edge, Arc, Firefox) with human display names (`Local State` / `Preferences` /
+  `profiles.ini`), signed-in browser emails, detected active AI provider sessions (`claude`,
+  `chatgpt`, `cursor`, `grok`, `gemini`), and co-located web-mail sessions (`gmail`, `outlook`,
+  `fastmail`, `proton`, …)
+  ([Browser-Session-Migration.md § Multi-Profile Personal Browser Discovery](../Browser-Session-Migration.md#multi-profile-personal-browser-discovery)).
+- ☐ **Multi-profile browser import and batch onboarding (`ah credentials import --from-browser`, M20):**
+  ```text
+  ah credentials import --from-browser [<BROWSER:PROFILE> | --all-profiles]
+    [--provider <claude|chatgpt|codex|cursor|grok|gemini>]
+    [--mint-tokens]
+    [--setup-email-forwarding]
+    [--refresh]
+    [--vault-passphrase <P>]
+  ```
+  Maps each selected `(browser_profile, provider)` pair 1:1 to a distinct Agent Harbor account
+  (`<provider>-<profile-slug>`) and isolated Agent Browser Profile (unlocking the OS browser
+  keystore once per browser installation across all profiles), seals each `Migratable`
+  `SessionBundle` into the vault (`browser-session`), optionally drives batch CLI token minting
+  (`--mint-tokens`: `claude setup-token` / `codex login` via `ah browser`), and optionally chains
+  into automated Claude magic-link email forwarding setup (`--setup-email-forwarding`). `--refresh`
+  re-extracts updated cookies/storage from recorded `sourceBrowserProfile` provenance
+  ([Credential-Minting-and-Sync.md § Syncing Existing Browser Profiles and Batch Multi-Account Onboarding](../Credential-Minting-and-Sync.md#syncing-existing-browser-profiles-and-batch-multi-account-onboarding)).
 - ☐ **BYO-profile and direct-sync flags on `ah credentials mint` (M20 / CM3):**
   `--from-browser <chrome|chromium|brave|edge>`, `--profile-dir <DIR>`, and `--server <NAME|URL>`
   to drive OAuth consent in an already-authenticated browser profile via CDP and push immediately
   ([Credential-Minting-and-Sync.md](../Credential-Minting-and-Sync.md)).
+- ☐ **Automated email magic-link forwarding setup (`ah credentials email-forwarding`, M23):**
+  ```text
+  ah credentials email-forwarding setup [<ACCOUNT> | --all-claude]
+    [--mode <auto|playbook|agent-interactive|manual>]
+    [--browser-profile <PROFILE>]
+  ah credentials email-forwarding status [<ACCOUNT>]
+  ah credentials email-forwarding revoke <ACCOUNT>
+  ```
+  Mints an `InboundAddress` (`{slug}.login-<token>@mail.agent-harbor.com`), opens a
+  `ForwardingSetupSession` that auto-consumes the mail provider's forwarding-confirmation email, and
+  configures a sender-scoped (`from:mail.anthropic.com`) forwarding rule via Tier-1 shipped
+  deterministic playbooks (Consumer Gmail browser-UI + `gmail.settings.basic` API, Google
+  Workspace, Outlook/M365, Fastmail, Proton Mail) or Tier-2 interactive agent-driven (`ah browser` +
+  `ah desktop`) automation
+  ([Email-Login-Link-Forwarding.md § Automated Forwarding Setup Across Email Providers](../Email-Login-Link-Forwarding.md#automated-forwarding-setup-across-email-providers)).
 - ☐ **Standalone transfer bundle `export` and `.ahc` `import` (H4):**
   `ah credentials export --account <ID> [--all] --out <FILE.ahc> [--include-session] [--include-factors] [--include-rotating]`
   and `ah credentials import <FILE.ahc> [--overwrite]`

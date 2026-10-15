@@ -140,9 +140,26 @@ Rationale: keeps third-party provider credential lifecycle orthogonal to platfor
 and sandbox confinement. Observed: module and spec boundaries delegate those concerns to their
 owning specifications.
 
+### CRED-AREQ9: Multi-profile personal browser import and batch account automation
+
+Agent Harbor discovers all personal browser profiles on the developer's workstation (resolving human
+profile names, signed-in emails, active LLM provider sessions, and co-located web-mail sessions),
+maps selected profiles 1:1 to distinct Credential Registry accounts and AH browser profiles (sealing
+decrypted, portable `SessionBundle`s into the vault without clobbering a single `default` profile),
+and supports batch automation across multiple profiles to mint CLI tokens (`claude setup-token`,
+`codex login`) and configure sender-scoped email magic-link forwarding (via shipped deterministic
+playbooks for major email providers and interactive agent-driven `ah browser` / `ah desktop`
+automation for any other provider). Rationale: power users commonly manage many Claude Code and
+Codex subscriptions by isolating each account in its own browser profile alongside its web-mail;
+automating import, token minting, and forwarding setup eliminates repetitive per-account manual work.
+Observed: multi-profile browser discovery enumerates named profiles with active provider and web-mail
+sessions; batch import creates distinct accounts and vault-sealed `SessionBundle`s; automated
+token-mint and email-forwarding playbooks complete against hermetic multi-profile and web-mail
+fixtures.
+
 ## The Soft and Hard Credential Model
 
-Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ4, CRED-AREQ6.
+Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ4, CRED-AREQ6, CRED-AREQ9.
 
 Agent Harbor separates credentials into **two functional tiers** with distinct roles in session
 startup, fleet synchronization, and security posture:
@@ -393,15 +410,31 @@ already-loaded page), never interactive login. The surface is owned by the durab
 for its lifetime ([Interactive-Login-Requests.md](Interactive-Login-Requests.md),
 [Login-Surface-Lifecycle.md](Login-Surface-Lifecycle.md)).
 
-## Browser-Session-Backed Credentials
+## Browser-Session-Backed Credentials and Multi-Profile Import
 
-Serves: CRED-AREQ2, CRED-AREQ6.
+Serves: CRED-AREQ2, CRED-AREQ6, CRED-AREQ9.
 
 Where a soft credential is a browser session, persistence and cross-executor warm startup use the
 `SessionBundle` mechanism in [Browser-Session-Migration.md](Browser-Session-Migration.md), sealed
 as a `browser-session` vault object and synced across executors. Device-bound (`DeviceBound` /
 DBSC) sessions are flagged non-migratable, refused by `plan_migration`, and routed to per-executor
 authentication.
+
+For operators who manage multiple LLM accounts across multiple personal browser profiles (`Default`,
+`Profile 1`, `Profile 2`, … in Chrome, Brave, Edge, or Firefox):
+
+- **1:1 Profile-to-Account Vault Import:** Agent Harbor discovers each personal profile's human
+  display name, signed-in email, active AI provider sessions, and co-located web-mail sessions, and
+  imports each selected `(browser_profile, provider)` pair into its own Credential Registry account,
+  dedicated AH Agent Browser Profile, and vault-sealed `SessionBundle` (unlocking the browser's OS
+  keystore master key once per browser installation).
+- **Batch CLI Token Minting & Email Forwarding Setup:** Using each profile's already-authenticated
+  provider and web-mail sessions, Agent Harbor can batch-mint CLI tokens (`claude setup-token`,
+  `codex login`) via `ah browser` and batch-configure sender-scoped email magic-link forwarding via
+  shipped deterministic playbooks (Gmail, Outlook/M365, Fastmail, Proton Mail) or interactive
+  agent-driven `ah browser` / `ah desktop` automation
+  ([Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md),
+  [Email-Login-Link-Forwarding.md](Email-Login-Link-Forwarding.md)).
 
 ## Weekly-Limit Resets and Capacity Planning
 
@@ -427,7 +460,8 @@ secret-free view models:
   enroll/remove actions, and the **autonomy-level** control (`HumanAlways` vs `StoredFactors`);
   never renders a seed or code.
 - **Browser Sessions & Profiles** — per-session `Migratability` verdict (`Migratable`,
-  `DeviceBound`, `Unknown`) and capture / sync / re-login actions.
+  `DeviceBound`, `Unknown`), linked personal `sourceBrowserProfile` provenance, and capture /
+  import / sync / re-login actions.
 
 ## REST API (Local Vault-Holding Daemon)
 
@@ -468,12 +502,15 @@ Execution is tracked in
   admin-managed team memory.
 - ☐ **M17**: Post-login hard-credential enrollment drivers (CDP virtual-authenticator passkey,
   inline TOTP seed capture, email-channel mint, and post-login `setup-token` mint).
-- 🚧 **M20 / M21**: AH-driven CDP consent minting in open crates and convergence of `mint` onto the
-  `ah-vault` XChaCha20-Poly1305 stack ([Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md)).
+- 🚧 **M20 / M21**: Multi-profile personal browser discovery, 1:1 `SessionBundle` vault sealing,
+  batch profile-driven CLI token minting (`claude setup-token`, `codex login`), and convergence of
+  `mint` onto the `ah-vault` XChaCha20-Poly1305 stack
+  ([Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md)).
 - ☐ **M22**: Vault crypto convergence (retiring legacy `ah-credentials/crypto.rs` in favor of
   `ah-vault-crypto`) and OS keystore migration for the local Secret Key.
-- ☐ **M23 / M24**: Email-channel inbound webhook bridge + least-privilege Gmail forwarding filter
-  automation, and `LoginRequest` expiry sweeper.
+- ☐ **M23 / M24**: Email-channel inbound webhook bridge, `ForwardingSetupSession` auto-confirmation,
+  two-tier automated forwarding setup (Tier-1 deterministic playbooks + Tier-2 interactive
+  agent-driven `ah browser` / `ah desktop` setup), and `LoginRequest` expiry sweeper.
 
 ---
 

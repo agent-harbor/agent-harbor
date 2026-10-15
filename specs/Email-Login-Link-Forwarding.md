@@ -1,103 +1,248 @@
 ---
 title: Scoped Email One-Time Login-Link Forwarding
 status: Draft
-last_updated: 2026-09-08
+last_updated: 2026-10-15
+related:
+  - Credential-Automation.md
+  - Credential-Minting-and-Sync.md
+  - Hard-Credential-Enrollment-and-Transfer.md
+  - Communication-Channels.md
+  - Browser-Automation/Browser-Command.md
+  - Computer-Use/Computer-Use.md
 ---
 
 # Scoped Email One-Time Login-Link Forwarding
 
-## Summary
+Serves: CRED-AREQ4, CRED-AREQ8, CRED-AREQ9
+([Credential-Automation.md § Authoritative Requirements](Credential-Automation.md#authoritative-requirements)).
 
-Several provider logins (e.g. Claude Code's email sign-in link, and many "verify it's you"
-challenges) arrive **by email**. Completing them unattended is what makes a durable browser
-identity session _extremely_ durable
-([Credential-Automation.md](Credential-Automation.md) §"Durability as a user-controlled
-spectrum"). The blunt way to enable that — grant Agent Harbor read access to the user's whole
-inbox — is a large, dangerous privilege. This spec defines the **minimal-privilege alternative**:
-the user forwards **only** the relevant login/verification emails to a secret Agent-Harbor
-address, so AH sees the one-time link and nothing else.
+## Overview
 
-It is a standalone feature with deliberately delicate security properties, and it is one option on
-the unattended-authentication **autonomy dial** — strictly less privileged than inbox-read access,
-strictly more capable than TOTP/passkey alone.
+Several LLM provider logins — most notably Anthropic / Claude's passwordless email sign-in link and
+OpenAI / Cursor new-device verification challenges — deliver a one-time link or verification code
+**by email**. Completing those challenges unattended is what enables a long-lived token or durable
+browser session to be renewed automatically when it eventually expires (`LoginAutonomy::StoredFactors`
+/ `PlusEmail` in [Credential-Automation.md](Credential-Automation.md)).
 
-## How it works
+Granting Agent Harbor read access to the developer's entire mailbox (via IMAP credentials or
+`gmail.readonly`) is an over-privileged fallback. This specification defines the **least-privilege
+alternative** and its **automated multi-provider setup**:
 
-1. **Provisioning.** For an account, AH mints a secret, unguessable, per-account inbound address
-   (e.g. `alice.login-<opaque-token>@mail.agent-harbor.com`; address model in [Communication-Channels.md](Communication-Channels.md) "Inbound email: agent mailboxes"). The user creates a **filter/forwarding
-   rule** in their own mail provider that forwards messages matching the provider's login/verify
-   senders (and only those) to that address. The user retains full control and can disable the rule
-   at any time; the address is rotatable.
-2. **Correlation.** When AH initiates a login/refresh that it expects to trigger an email, it
-   records a **pending-link request** with a nonce and an expected sender/subject shape and a short
-   time window.
-3. **Receipt.** The forwarded mail lands on AH's **Email-Channel inbound** surface
-   ([Communication-Channels.md](Communication-Channels.md) §"Email Channel"), which already does DKIM/SPF verification and inbound
-   routing. AH authenticates the message, extracts the one-time link/code, and — only if it matches
-   a pending request — hands it to the running login flow to complete the sign-in.
-4. **Completion.** The login flow follows the link / enters the code in the executor browser; the
-   pending request is consumed (single-use) and the durable session is refreshed.
+1. **Sender-scoped forwarding channel:** the developer's mail provider forwards **only** messages
+   matching the LLM provider's authenticated login/verification senders (for example,
+   `from:mail.anthropic.com`) to a high-entropy, per-account Agent Harbor inbound address
+   (`{slug}.login-<token>@mail.agent-harbor.com`). Agent Harbor never sees the rest of the inbox.
+2. **Automated setup across email providers (`ah browser` + `ah desktop` + Inbound Auto-Confirm):**
+   power users who manage many Claude Code and Codex accounts across multiple browser profiles do
+   not have to click through mail-filter settings manually for each account. Agent Harbor uses the
+   co-located web-mail session in each browser profile (or a desktop mail client) to register the
+   forwarding address, automatically consume the mail provider's forwarding-confirmation email on
+   the Agent Harbor inbound channel, and create the sender-scoped filter rule — using **shipped
+   deterministic playbooks** for major email providers and **interactive agent-driven automation**
+   for any other provider.
 
-## Threat model (the hard part)
+## Implementation Status
 
-The forwarded link is a **bearer credential** — anyone who can deliver a valid-looking login mail
-to the secret address could hijack a sign-in. The design must therefore enforce, at minimum:
+| Component                                                                                 | Status | Notes                                                                                                 |
+| ----------------------------------------------------------------------------------------- | ------ | ----------------------------------------------------------------------------------------------------- |
+| `InboundAddress` minting/rotation, `PendingLinkStore` nonce correlation, single-use guard | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)               |
+| `EmailLinkAuthenticator` + `PlusEmail` autonomy gating + secret-free audit events         | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)               |
+| Opt-in IMAP polling source (`ImapEmailSource`)                                            | ✓      | [`crates/ah-credentials/src/email_imap_source.rs`](../crates/ah-credentials/src/email_imap_source.rs) |
+| Real Email-Channel inbound bridge (Cloudflare Email Worker / SMTP webhook with DKIM/SPF)  | ☐      | Planned (M23 / CM4; see [Communication-Channels.md](Communication-Channels.md))                       |
+| `ForwardingSetupSession` inbound auto-confirmation for mail-provider verification emails  | ☐      | Planned (M23 / CM5)                                                                                   |
+| Tier-1 deterministic forwarding playbooks (Gmail, Outlook/M365, Fastmail, Proton Mail)    | ☐      | Planned (M23 / CM5)                                                                                   |
+| Tier-2 interactive agent-driven forwarding setup (`ah browser` / `ah desktop`)            | ☐      | Planned (M23 / CM5)                                                                                   |
 
-- **Address secrecy + rotation.** The inbound address is high-entropy, never logged in cleartext
-  beyond where required, and rotatable on demand and on suspected compromise.
-- **Sender authentication.** Accept only DKIM/SPF-valid mail whose authenticated domain is on a
-  per-provider **allowlist** of legitimate login/verify senders. Reject everything else silently.
-- **Initiation correlation.** Act on a link **only** when it correlates to a login AH itself just
-  initiated (matching nonce/shape within the time window). An unsolicited "login link" — even from a
-  valid provider domain — is dropped, defeating attacker-initiated login injection.
-- **Confidentiality + single-use + timing.** The channel is confidential end to end; each pending
-  request is consumed exactly once; links past their (short) window are refused; replays are
-  rejected.
-- **Isolation from the agent.** The inbound reader and the link handoff run as a **trusted, brokered
-  component outside the LLM agent's reach** (same domain-isolation posture as
-  [Restricted-Sessions-and-Credential-Isolation.md](Restricted-Sessions-and-Credential-Isolation.md)):
-  the agent never sees the mailbox, the address, or the raw link.
-- **Bounded blast radius + user control.** Only provider login/verify mail is ever forwarded (a
-  user-owned filter, not inbox access); the user can revoke instantly; AH audits every consumed
-  link (metadata only, never the link/code).
+## Runtime Login-Link Flow
 
-## Per-provider link survey (D5, initial)
+Serves: CRED-AREQ4.
 
-Confirmed 2026-09-09; expand per provider before implementation:
+1. **Provisioning:** For each account opting into email-based renewal, Agent Harbor mints a secret,
+   high-entropy per-account inbound address (`{slug}.login-<opaque-token>@mail.agent-harbor.com`;
+   address routing defined in [Communication-Channels.md](Communication-Channels.md) §"Inbound
+   email: agent mailboxes"). A sender-scoped filter in the user's email provider forwards only
+   matching login/verification emails to this address. The user retains full control and can disable
+   the filter or rotate the address at any time.
+2. **Initiation & Correlation:** Right before Agent Harbor submits a login or token-mint request
+   that triggers an email challenge, it registers a `PendingLinkRequest` in `PendingLinkStore`
+   recording an initiation timestamp, a short validity window, the expected authenticated sender
+   domain allowlist, and subject/shape expectations.
+3. **Receipt & Verification:** Forwarded mail arrives at Agent Harbor's Email-Channel inbound
+   surface ([Communication-Channels.md](Communication-Channels.md) §"Email Channel"), which verifies
+   DKIM/SPF alignment and routes the message to `EmailLinkAuthenticator`. If and only if the
+   authenticated sender domain is on the account's allowlist and the message matches an open,
+   unexpired `PendingLinkRequest`, Agent Harbor extracts the one-time magic link or verification
+   code.
+4. **Single-Use Completion:** The login driver follows the magic link or submits the verification
+   code inside the executor's browser context, marks the `PendingLinkRequest` consumed (preventing
+   replay), and seals the freshly minted soft credential (`LongLivedIssuedToken` or `SessionBundle`)
+   into the vault.
 
-- **Anthropic / Claude** — passwordless; magic-link / one-time code is the primary factor. Emails are
-  sent from **`no-reply-…@mail.anthropic.com` (via SendGrid)** — the DKIM/SPF sender allowlist anchor.
-  **Cross-device wrinkle:** clicking the link on a _different_ device than the one that requested it
-  yields a **verification code** to enter on the requesting device, rather than authenticating
-  directly. So AH must either originate the request from the same browser context that will consume
-  the link (treated as the "original device"), or capture and relay the emitted code back into the
-  requesting session. The forwarding design must handle both link and code shapes.
-- **OpenAI / ChatGPT, Cursor** — email one-time code / magic-link appears as a **new-device
-  verification** fallback; survey exact sender domains + link/code format before adding them to the
-  allowlist.
+## Automated Forwarding Setup Across Email Providers
 
-This survey feeds the sender-allowlist and the link-vs-code extraction logic in M4.
+Serves: CRED-AREQ4, CRED-AREQ9.
 
-## Relationship to other specs
+Setting up a sender-scoped forwarding rule manually for one account takes several minutes; repeating
+it across five or ten Claude Code and Codex accounts is a major onboarding bottleneck. Because power
+users typically keep each LLM account's email inbox signed in inside the same personal browser
+profile (or a local desktop mail app), Agent Harbor automates the forwarding setup end to end.
 
-- Modeled as an **Email-OTP / magic-link `AuthenticatorService`** in the authenticator set
-  ([Credential-Automation.md](Credential-Automation.md)), selected by the autonomy policy only when
-  the user has granted this channel.
-- Reuses [Communication-Channels.md](Communication-Channels.md) §"Email Channel" inbound (DKIM/SPF, inbound bridges) — it is not a new
-  mail stack.
-- The exact per-provider link/sender/format details and the end-to-end feasibility are **discovery
-  item S5**; this spec is the design + threat-model target that S5 fills in.
+### 1. Self-Completing Forwarding Verification (`ForwardingSetupSession`)
 
-## Milestones
+Almost every email provider (Gmail, Outlook/Microsoft 365, Fastmail, Proton Mail, Yahoo, Zoho,
+iCloud) refuses to forward mail to a new target address until the owner proves control of that
+destination by clicking a confirmation link or entering a verification code sent **to the target
+forwarding address itself** (`{slug}.login-<token>@mail.agent-harbor.com`).
 
-Delivered as discovery spike **D5 (S5)** (design + threat model + per-provider link survey) and
-implementation milestone **M4** of
-[`Credential-Automation.milestones.org`](../milestones/Credential-Automation.milestones.org).
+Agent Harbor eliminates this manual verification loop:
 
-## Related specs
+1. When forwarding setup begins for an account, Agent Harbor opens a short-lived
+   `ForwardingSetupSession` scoped to that account's `InboundAddress` and the detected mail
+   provider's verification sender domain (for example, `forwarding-noreply@google.com` for Gmail).
+2. When the mail provider sends the forwarding-confirmation email to
+   `{slug}.login-<token>@mail.agent-harbor.com`, the inbound bridge routes it to the active
+   `ForwardingSetupSession`.
+3. The setup handler extracts the confirmation code or confirmation URL and either:
+   - Completes the confirmation URL directly over HTTP/browser transport, or
+   - Returns the confirmation code to the running setup automation so it can paste the code into the
+     mail provider's settings UI.
+4. `ForwardingSetupSession` accepts **only** forwarding-registration verification messages while
+   setup is active; it never exposes login magic-links or general mail.
 
-[Credential-Automation.md](Credential-Automation.md) ·
-[Communication-Channels.md](Communication-Channels.md) §"Email Channel" ·
-[Interactive-Login-Requests.md](Interactive-Login-Requests.md) ·
-[Restricted-Sessions-and-Credential-Isolation.md](Restricted-Sessions-and-Credential-Isolation.md) ·
-[Credentials-Management.md](Credentials-Management.md).
+### 2. Two-Tier Provider Automation Architecture
+
+Email providers vary widely in their settings UIs and APIs. Agent Harbor therefore supports two
+complementary automation tiers, selectable via `--mode auto|playbook|agent-interactive|manual`:
+
+#### Tier 1 — Shipped Deterministic Playbooks (Full Automation for Major Providers)
+
+For the most common email providers, Agent Harbor ships ready-to-use, tested automation playbooks
+that combine provider APIs (where available) with profile-bound `ah browser` scripts
+([Browser-Command.md](Browser-Automation/Browser-Command.md)):
+
+| Email Provider            | Primary Automation Mechanism                                                                                                                                                                                                                                                                 | Step-Up / Re-Auth Handling                                                                                         |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| **Gmail (Consumer)**      | `ah browser` drives Gmail Forwarding and POP/IMAP settings (`mail.google.com`) to register `<inbound>`, auto-confirms via `ForwardingSetupSession`, keeps global forwarding **disabled**, and creates the `from:mail.anthropic.com` filter via `#settings/filters` or `gmail.settings.basic` | Surfaces `LocalDesktop` / `RemoteView` window if Google prompts for a brief "Verify it's you" passkey/password tap |
+| **Google Workspace**      | Domain-wide delegated service account (`forwardingAddresses.create` + `filters.create`) when admin credentials are provided; otherwise uses the Consumer Gmail `ah browser` playbook                                                                                                         | Zero-touch with service account; same step-up surface as consumer Gmail otherwise                                  |
+| **Outlook / M365**        | Microsoft Graph `mailFolders('inbox')/messageRules` API when OAuth is granted, or `ah browser` playbook driving `outlook.office.com/mail/options/mail/rules` (`From` contains `mail.anthropic.com` → `Forward to <inbound>`)                                                                 | Surfaces browser window only if Microsoft requests step-up MFA                                                     |
+| **Fastmail**              | Fastmail `FilterRule` / `SieveScript` API when an API token is provided, or `ah browser` playbook driving `app.fastmail.com/settings/rules` + `ForwardingSetupSession` auto-confirm                                                                                                          | Prompts or surfaces window if Fastmail requests sudo password                                                      |
+| **Proton Mail**           | `ah browser` playbook driving `mail.proton.me` Settings → Filters → Add Sieve/Custom filter (`if address :domain :is "from" "mail.anthropic.com" { redirect "<inbound>"; keep; }`) + `ForwardingSetupSession` auto-confirm                                                                   | Surfaces window if Proton prompts for password/2FA confirmation when adding the external forwarding address        |
+| **Yahoo / Zoho / iCloud** | Curated `ah browser` playbooks driving the provider's Settings → Forwarding & Filter rules with `ForwardingSetupSession` auto-confirm                                                                                                                                                        | Surfaces window on provider re-auth prompt                                                                         |
+
+> [!IMPORTANT]
+> **Why Consumer Gmail uses `ah browser` for address registration:** Google restricts the REST API
+> method `users.settings.forwardingAddresses.create` to Google Workspace service accounts with
+> domain-wide delegation; consumer OAuth clients cannot call it. Driving the already-authenticated
+> Gmail settings page via `ah browser` registers the forwarding address in seconds on any personal
+> `@gmail.com` account, while `ForwardingSetupSession` auto-confirms the verification email and
+> either the UI or `users.settings.filters.create` (`gmail.settings.basic`) creates the
+> `from:mail.anthropic.com` filter.
+
+#### Tier 2 — Agent-Driven Interactive Automation (Universal Fallback via `ah browser` and `ah desktop`)
+
+When an account uses an email provider without a Tier-1 playbook (custom corporate web-mail,
+self-hosted IMAP/web-mail suites, Cloudflare Email Routing, or regional providers), a native desktop
+mail client (Apple Mail, Thunderbird, Outlook Desktop), or when a Tier-1 provider's web UI has
+drifted, Agent Harbor delegates setup to an **interactive setup agent** driven by `ah browser`
+and/or `ah desktop` ([Computer-Use.md](Computer-Use/Computer-Use.md)):
+
+1. **Context binding:** The setup agent attaches to the AH browser profile (or personal browser
+   profile copy) where the user's web-mail is open, or opens a scoped `ah desktop` session for a
+   native mail application, and receives the target `<inbound>` address, the required sender
+   allowlist (`mail.anthropic.com`, `tm.openai.com`, …), and a tool handle to poll
+   `ForwardingSetupSession` for incoming confirmation codes.
+2. **Interactive navigation with human-in-the-loop:** The agent inspects the live accessibility tree
+   (`ah browser dom --accessibility` or `ah desktop`) to locate the mail client's Forwarding and
+   Filter/Rule settings. The browser or desktop surface remains visible to the user (`LocalDesktop`
+   or `RemoteView`) so the user can watch the agent work, complete any 2FA/password step-up prompt,
+   or guide the agent if the mail provider uses non-standard terminology.
+3. **Automatic confirmation handoff:** As soon as the agent adds `<inbound>` as a forwarding target,
+   it queries `ForwardingSetupSession` to retrieve the verification code or link sent to `<inbound>`
+   and completes the confirmation step without asking the user to check another inbox.
+4. **Batch orchestration across profiles:** When a power user selects multiple browser profiles
+   during onboarding or `ah credentials import --from-browser --all-profiles
+--setup-email-forwarding`, Agent Harbor iterates through each profile sequentially (or in
+   parallel for headless Tier-1 playbooks), reusing Tier-1 playbooks where matched and invoking
+   Tier-2 interactive assistance only where human step-up or an unknown mail UI is encountered.
+
+### 3. Mandatory Scope & Delivery Verification Gate
+
+Before Agent Harbor marks an account's `InboundAddress` hard credential as `Verified`:
+
+1. **Sender-scope check:** The automation verifies that the configured rule is scoped strictly to
+   the provider's allowlisted login sender domains (`mail.anthropic.com`, etc.) and that global
+   "forward all incoming mail" remains **off**.
+2. **End-to-end probe:** Agent Harbor dispatches a synthetic verification probe (or triggers a
+   harmless login-code request against the provider) and confirms that the forwarded message arrives
+   at the `InboundAddress` within the correlation window.
+
+## Threat Model and Security Invariants
+
+Serves: CRED-AREQ4, CRED-AREQ8.
+
+A forwarded login link or OTP is a **bearer credential**: anyone who could inject a forged login
+email or read the raw link could hijack a sign-in. The implementation enforces six mandatory
+controls:
+
+- **Address secrecy and rotation:** `InboundAddress` tokens are 128-bit+ cryptographically random
+  values, never logged in cleartext, and rotatable on demand (`InboundAddress::rotate`) or on
+  suspected compromise.
+- **DKIM/SPF sender authentication:** `EmailLinkAuthenticator` accepts only messages whose
+  DKIM/SPF-authenticated sender domain is on the per-provider allowlist (`mail.anthropic.com`, etc.)
+  and silently drops all other mail.
+- **Initiation correlation:** A forwarded link or code is consumed **only** when it correlates to an
+  open `PendingLinkRequest` that Agent Harbor itself initiated within the active time window.
+  Unsolicited login emails — even from a genuine provider domain — are rejected as `Uncorrelated`,
+  defeating attacker-initiated login-fixation attacks.
+- **Single-use and short TTL:** Each `PendingLinkRequest` is consumed at most once and expires
+  after a short window (default 5 minutes); replayed messages are rejected.
+- **Agent isolation:** Both `EmailLinkAuthenticator` and `ForwardingSetupSession` run inside the
+  trusted credential broker outside the coding LLM agent's sandbox. A task coding agent never sees
+  the inbound address, raw emails, or login links; even an interactive Tier-2 setup agent only
+  receives the sanitized forwarding-registration confirmation code from `ForwardingSetupSession`,
+  never subsequent login magic-links.
+- **Secret-free audit log:** Every consumed link emits an `EmailLinkAuditEvent` recording account,
+  provider, sender domain, and correlation outcome — structurally excluding the raw link, code, or
+  message body.
+
+## Per-Provider Login Email Survey
+
+Confirmed sender domains and message mechanics consumed by `EmailLinkAuthenticator`:
+
+| Provider               | Authenticated Sender Domain(s)               | Payload Shape & Cross-Device Behavior                                                                                                                                                                                                                        |
+| ---------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Anthropic / Claude** | `mail.anthropic.com` (via SendGrid DKIM/SPF) | Magic link + 6-digit verification code. Clicking the magic link in a _different_ browser context than the one that requested sign-in yields a verification code to enter on the requesting page; `EmailLinkAuthenticator` handles both link and code shapes. |
+| **OpenAI / ChatGPT**   | `tm.openai.com`, `openai.com`                | 6-digit one-time verification code sent on new-device or risk-based step-up challenges.                                                                                                                                                                      |
+| **Cursor**             | `cursor.sh`, `cursor.com`                    | Email magic-link or 6-digit OTP when signing in without a password or from a new device.                                                                                                                                                                     |
+
+## Planned Changes
+
+Tracked in
+[`milestones/Credential-Automation.milestones.org`](../milestones/Credential-Automation.milestones.org):
+
+- ☐ **M23 (CM4)**: Production Email-Channel inbound bridge (Cloudflare Email Worker webhook with
+  HMAC + timestamp + nonce, plus self-hosted IMAP/webhook backends) feeding `EmailLinkAuthenticator`
+  and `ForwardingSetupSession`.
+- ☐ **M23 (CM5)**: `ForwardingSetupSession` auto-confirmation handler, Tier-1 deterministic
+  forwarding playbooks (Gmail consumer browser-UI + `gmail.settings.basic` API, Google Workspace
+  service-account API, Outlook/M365, Fastmail, Proton Mail), and Tier-2 interactive agent-driven
+  `ah browser` / `ah desktop` setup workflow.
+
+---
+
+## Implementation
+
+- [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs):
+  `InboundAddress`, `PendingLinkRequest`, `PendingLinkStore`, `EmailLinkAuthenticator`,
+  `EmailLinkAuditEvent`, and `InboundEmailSource` trait.
+- [`crates/ah-credentials/src/email_imap_source.rs`](../crates/ah-credentials/src/email_imap_source.rs):
+  opt-in IMAP inbound source (`ImapEmailSource`).
+- [`crates/ah-credentials/src/two_factor.rs`](../crates/ah-credentials/src/two_factor.rs):
+  `AutonomyLevel::PlusEmail` policy gating and `LoginRequest` escalation fallback.
+
+## Key Integration Tests
+
+- [`crates/ah-credentials/tests/email_link_m4.rs`](../crates/ah-credentials/tests/email_link_m4.rs):
+  `e2e_email_magic_link_completes_login_against_mock`,
+  `test_email_link_rejects_uncorrelated_and_replayed`, and
+  `test_email_link_gated_by_autonomy_raises_login_request`.

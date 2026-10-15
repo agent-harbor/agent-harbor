@@ -12,57 +12,62 @@ related:
 
 # Credential Minting & Sync
 
-Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ4, CRED-AREQ5, CRED-AREQ6
+Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ4, CRED-AREQ5, CRED-AREQ6, CRED-AREQ9
 ([Credential-Automation.md § Authoritative Requirements](Credential-Automation.md#authoritative-requirements)).
 
 ## Overview
 
-Agent Harbor turns an interactive sign-in into durable, vault-sealed credentials and synchronizes
-them across the developer's executors:
+Agent Harbor turns an interactive sign-in — or an existing set of personal browser profiles — into
+durable, vault-sealed credentials and synchronizes them across the developer's executors:
 
-1. **Mint or capture a soft credential** — a long-lived issued token
-   (`CredentialKind::LongLivedIssuedToken`, such as Claude's ~1-year `setup-token`), a portable
-   browser session (`CredentialKind::BrowserSession` packaged as a `Migratable` `SessionBundle`),
-   or an OAuth token pair (`CredentialKind::RotatingToken`) — and **sync** it to the remote servers
-   and executors that run sessions. Syncing soft credentials serves two purposes:
+1. **Mint or capture soft credentials (including batch import from personal browser profiles)** — a
+   long-lived issued token (`CredentialKind::LongLivedIssuedToken`, such as Claude's ~1-year
+   `setup-token`), a portable browser session (`CredentialKind::BrowserSession` packaged as a
+   `Migratable` `SessionBundle`), or an OAuth token pair (`CredentialKind::RotatingToken`) — and
+   **sync** them to the remote servers and executors that run sessions. Syncing soft credentials
+   serves two purposes:
    - **Immediate warm start:** remote CLI coding agents and web/browser chat sessions start
      immediately with an already-authenticated token or browser profile, without paying per-session
      login latency or triggering provider anti-bot step-up challenges.
    - **Soft-credential-only posture (`LoginAutonomy::HumanAlways`):** developers who prefer never
      to hand hard credentials (TOTP seeds, passkeys, email forwarding channels) to Agent Harbor can
-     authenticate manually, sync the resulting soft credential across their fleet, and re-mint when
-     Agent Harbor notifies them of impending expiry.
-2. **Optionally enroll and sync a hard credential** (`LoginAutonomy::StoredFactors`) — a TOTP seed,
+     authenticate manually or sync from their personal browser profiles, distribute the resulting
+     soft credentials across their fleet, and re-mint or re-import when Agent Harbor notifies them
+     of impending expiry.
+2. **Optionally enroll and sync hard credentials** (`LoginAutonomy::StoredFactors`) — a TOTP seed,
    AH-managed soft-passkey, or least-privilege email magic-link channel — so that when a soft
    credential eventually expires, Agent Harbor can re-authenticate and mint a fresh soft credential
-   unattended.
+   unattended. For power users managing many accounts across multiple browser profiles, Agent Harbor
+   uses its browser (`ah browser`) and desktop (`ah desktop`) automation to batch-enroll hard
+   credentials such as sender-scoped email magic-link forwarding rules.
 
-CLI command syntax and flags for `ah credentials mint`, `push`, `pull`, and `sync` are specified in
-[CLI/credentials.md](CLI/credentials.md).
+CLI command syntax and flags for `ah credentials mint`, `scan`, `import`, `push`, `pull`, and `sync`
+are specified in [CLI/credentials.md](CLI/credentials.md).
 
 ## Implementation Status
 
-| Component                                                                | Status | Notes                                                                                                                                                                              |
-| ------------------------------------------------------------------------ | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ah credentials mint --provider claude\|codex\|gemini` (provider CLI)    | ✓      | [`mint.rs`](../crates/ah-cli/src/credentials/mint.rs): wraps `claude setup-token`, `codex login`, and Gemini OAuth in an isolated temp HOME; supports `--from-stdin`/`--from-file` |
-| Registry ⇄ vault envelope bridge (`ah-registry-credential/v1`)           | ✓      | [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs), [`vault_payload.rs`](../crates/ah-credentials/src/vault_payload.rs)                                         |
-| Open-server blind relay (`/api/v1/vault/objects*`) and `push` / `pull`   | ✓      | [`vault_objects.rs`](../crates/ah-rest-server/src/handlers/vault_objects.rs), [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs)                                                |
-| Launch projection for minted Claude `setup-token` and Gemini OAuth       | ✓      | Projects `CLAUDE_CODE_OAUTH_TOKEN` (with `ANTHROPIC_API_KEY` blanked) and `$HOME/.gemini/{oauth_creds,google_accounts,settings}.json`                                              |
-| Portable `SessionBundle` vault sealing and cross-executor injection      | ⚠     | [`session.rs`](../crates/browser-credentials-migration/src/session.rs) (M7); verify-failure discard e2e pending                                                                    |
-| BYO-profile (`--from-browser` / `--profile-dir`) and CDP-driven mint     | ☐      | Planned (M20 / CM3)                                                                                                                                                                |
-| Daemon background sync materialization and encrypted-at-rest launch read | ☐      | Planned (AH-M14 in [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md))                                                                                                                   |
-| Email-Channel inbound bridge and Gmail least-privilege forwarding filter | ☐      | Correlation engine in [`email_link.rs`](../crates/ah-credentials/src/email_link.rs) (✓); inbound webhook and Gmail API filter setup planned (M23 / CM4–CM5)                        |
-| `LoginRequest` overdue `expiresAt` sweeper and resume guard              | ☐      | Planned (M24 / CM6)                                                                                                                                                                |
+| Component                                                                       | Status | Notes                                                                                                                                                                              |
+| ------------------------------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah credentials mint --provider claude\|codex\|gemini` (provider CLI)           | ✓      | [`mint.rs`](../crates/ah-cli/src/credentials/mint.rs): wraps `claude setup-token`, `codex login`, and Gemini OAuth in an isolated temp HOME; supports `--from-stdin`/`--from-file` |
+| Registry ⇄ vault envelope bridge (`ah-registry-credential/v1`)                  | ✓      | [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs), [`vault_payload.rs`](../crates/ah-credentials/src/vault_payload.rs)                                         |
+| Open-server blind relay (`/api/v1/vault/objects*`) and `push` / `pull`          | ✓      | [`vault_objects.rs`](../crates/ah-rest-server/src/handlers/vault_objects.rs), [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs)                                                |
+| Launch projection for minted Claude `setup-token` and Gemini OAuth              | ✓      | Projects `CLAUDE_CODE_OAUTH_TOKEN` (with `ANTHROPIC_API_KEY` blanked) and `$HOME/.gemini/{oauth_creds,google_accounts,settings}.json`                                              |
+| Portable `SessionBundle` vault sealing and cross-executor injection             | ⚠     | [`session.rs`](../crates/browser-credentials-migration/src/session.rs) (M7); verify-failure discard e2e pending                                                                    |
+| Multi-profile personal browser discovery, 1:1 `SessionBundle` sync & batch mint | ☐      | Planned (M20 / CM3; see [Browser-Session-Migration.md](Browser-Session-Migration.md))                                                                                              |
+| Daemon background sync materialization and encrypted-at-rest launch read        | ☐      | Planned (AH-M14 in [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md))                                                                                                                   |
+| Email-Channel inbound bridge + two-tier automated magic-link forwarding setup   | ☐      | Correlation engine in [`email_link.rs`](../crates/ah-credentials/src/email_link.rs) (✓); inbound webhook, Tier-1 playbooks & Tier-2 agent setup planned (M23 / CM4–CM5)            |
+| `LoginRequest` overdue `expiresAt` sweeper and resume guard                     | ☐      | Planned (M24 / CM6)                                                                                                                                                                |
 
 ## Soft-Credential Minting and Capture
 
-Serves: CRED-AREQ2, CRED-AREQ3.
+Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ9.
 
 ### Open-Crate Browser-Automation Boundary
 
 Browser-driving algorithms for credential acquisition and consent (CDP attach, login and token-mint
-DOM sequences) reside in the **open, non-commercial modules** (`ah-credentials`, provider adapters,
-and open browser-automation crates) rather than behind the `platform` submodule:
+DOM sequences, and email-forwarding setup playbooks) reside in the **open, non-commercial modules**
+(`ah-credentials`, provider adapters, and open browser-automation crates) rather than behind the
+`platform` submodule:
 
 - **Provider-CLI minting (✓):** `ah credentials mint` invokes the provider's own mint/login CLI
   (`claude setup-token`, `codex login`, or Gemini "Login with Google") inside an isolated temporary
@@ -71,8 +76,7 @@ and open browser-automation crates) rather than behind the `platform` submodule:
   initialized on the device.
 - **BYO-profile and AH-driven CDP minting (☐ Planned, M20):** When the developer is already signed
   in to the provider in a daily browser profile (`--from-browser` / `--profile-dir`) or an
-  AH-managed browser profile, Agent Harbor attaches to Chromium via CDP (`--remote-debugging-port`)
-  through the open browser `Primitive` seam, drives the OAuth consent or token-mint DOM in that
+  AH-managed browser profile, Agent Harbor drives the OAuth consent or token-mint DOM in that
   authenticated profile without a fresh login ceremony, and captures the resulting
   `LongLivedIssuedToken` and/or portable `SessionBundle`.
 
@@ -81,9 +85,9 @@ and open browser-automation crates) rather than behind the `platform` submodule:
 1. Resolve the target environment (isolated temporary `HOME`, BYO browser profile, or AH-managed
    profile directory).
 2. **Run the provider mint:** invoke `claude setup-token` (or read an already-minted token via
-   `--from-stdin` / `--from-file`). Because the browser profile is authenticated, the developer
-   approves the OAuth consent once and Agent Harbor captures the emitted `CLAUDE_CODE_OAUTH_TOKEN`
-   (`sk-ant-...`) and expiry metadata.
+   `--from-stdin` / `--from-file`). Because the browser profile is authenticated, the developer (or
+   Agent Harbor's CDP consent driver) approves the OAuth consent once and Agent Harbor captures the
+   emitted `CLAUDE_CODE_OAUTH_TOKEN` (`sk-ant-...`) and expiry metadata.
 3. **Register and seal:** write the account to the local credential registry (`accounts.toml` +
    `keys/{account}/claude.{json,enc}`) as `CredentialKind::LongLivedIssuedToken` and seal it into
    the local vault via `vault_bridge::seal_account`.
@@ -92,6 +96,52 @@ and open browser-automation crates) rather than behind the `platform` submodule:
    so a host environment variable cannot shadow the subscription token. For Gemini OAuth accounts,
    Agent Harbor materializes `$HOME/.gemini/{oauth_creds,google_accounts,settings}.json` in the
    managed home.
+
+### Syncing Existing Browser Profiles and Batch Multi-Account Onboarding
+
+Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ9.
+
+Power users frequently maintain many LLM accounts (for example, five or ten Claude Code and ChatGPT
+/ Codex subscriptions) by dedicating a separate personal browser profile (`Default`, `Profile 1`,
+`Profile 2`, … in Google Chrome, Brave, Edge, or Firefox) to each account. While `ah credentials
+import <agent>` imports only the single active CLI credential in the user's default `$HOME`, Agent
+Harbor provides a first-class multi-profile browser-to-vault pipeline
+([Browser-Session-Migration.md](Browser-Session-Migration.md)):
+
+1. **Rich Multi-Profile Discovery (`ah credentials scan --browsers`):**
+   - Scans all installed Chromium-family, Firefox, and Safari browsers.
+   - Resolves each profile's human-chosen display name and signed-in email (`Local State` →
+     `profile.info_cache` and `Preferences` on Chromium; `profiles.ini` on Firefox), active AI
+     provider sessions (`claude.ai`, `chatgpt.com`, `cursor.com`, `gemini.google.com`, `grok.com`),
+     and **co-located web-mail sessions** (`mail.google.com`, `outlook.office.com`,
+     `app.fastmail.com`, `mail.proton.me`, `mail.yahoo.com`, `mail.zoho.com`, `icloud.com`).
+2. **Path 1 — Direct Browser Session Sync (`SessionBundle` → Vault):**
+   - Each selected `(browser_profile, provider)` pair maps **1:1** to its own Credential Registry
+     account (e.g., `claude-work-1`, `codex-work-1`) and its own dedicated AH Agent Browser Profile
+     (`<AGENT_BROWSER_PROFILES_DIR>/<account>/`, recording `sourceBrowserProfile` provenance in
+     `metadata.json`). Multiple profiles are never merged into a single `default` profile.
+   - Agent Harbor unlocks the browser installation's OS keystore key **once** (e.g., a single
+     `"Chrome Safe Storage"` Keychain lookup on macOS) and batch-decrypts cookies + `localStorage`
+     across all selected profiles into portable `SessionBundle`s, sealing each into the vault under
+     `acct/<account>/<provider>:browser-session`.
+3. **Path 2 — Batch Profile-Driven CLI Token Minting (`--mint-tokens`):**
+   - A browser session warms web/chat automations immediately, whereas CLI coding agents (`claude`,
+     `codex`) run best with a native CLI token (`LongLivedIssuedToken` or `RotatingToken`).
+   - When `--mint-tokens` is enabled during browser import, Agent Harbor iterates over each imported
+     profile that holds an active `claude.ai` or `chatgpt.com` session, runs `claude setup-token` or
+     `codex login` in an isolated temporary `HOME`, routes the OAuth authorize URL into that
+     account's already-authenticated browser profile via `ah browser`, automatically completes the
+     OAuth consent button click (surfacing the window only if the provider requests step-up
+     verification), and seals the minted CLI token into the vault alongside the `SessionBundle`.
+4. **Path 3 — Batch Hard-Credential Enrollment (`--setup-email-forwarding`):**
+   - When a profile also holds an active web-mail session for that account, Agent Harbor can chain
+     directly into automated email magic-link forwarding setup across all selected profiles (see
+     below and [Email-Login-Link-Forwarding.md](Email-Login-Link-Forwarding.md)).
+5. **One-Command Incremental Re-Sync (`ah credentials import --from-browser --refresh`):**
+   - For operators using the `LoginAutonomy::HumanAlways` posture (soft credentials only), running
+     `ah credentials import --from-browser --refresh` re-reads the linked `sourceBrowserProfile` for
+     every browser-backed account, refreshes the sealed `SessionBundle`s (and optionally re-mints
+     expiring CLI tokens), and pushes the updated soft credentials to the fleet.
 
 ## Registry ⇄ Vault Bridge and Cross-Executor Sync
 
@@ -126,13 +176,13 @@ Two local stores hold credentials on a device:
 
 ### Sync Policy by Credential Tier
 
-| Credential / Factor Kind                           | Tier | Default Sync Behavior                 | Rationale & Invariants                                                                                                                                                                                             |
-| -------------------------------------------------- | ---- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `LongLivedIssuedToken`, `StaticKey`                | Soft | **Synced by default**                 | Stateless across machines; gives every executor immediate warm CLI launch with no refresh-token rotation conflict.                                                                                                 |
-| `BrowserSession` (`SessionBundle`, `Migratable`)   | Soft | **Synced by default**                 | Portable cookies + `localStorage` + `IndexedDB` + `Fingerprint` ([Browser-Session-Migration.md](Browser-Session-Migration.md)); warms target browser profiles so web/chat sessions start without a login ceremony. |
-| `RotatingToken` (Codex `auth.json`, OAuth refresh) | Soft | **Opt-in (`--include-rotating`)**     | Synced when minted/added/imported on a vault-enrolled device or pushed with `--include-rotating`. Prints `rotating_credential_warning` advising single-executor active use (workstation mint → server handoff).    |
-| `Totp`, `SoftTokenCredential`, `InboundAddress`    | Hard | **Synced by default (when enrolled)** | Enables any authorized executor to re-authenticate and mint a fresh soft credential unattended when the active soft credential expires.                                                                            |
-| `BrowserSession` (`SessionBundle`, `DeviceBound`)  | Soft | **Structurally excluded (refused)**   | Bound to the source device's TPM (DBSC, e.g., Google/Gemini); cannot authenticate on another host and is refused with a recorded `DroppedItem`.                                                                    |
+| Credential / Factor Kind                           | Tier      | Default Sync Behavior                 | Rationale & Invariants                                                                                                                                                                                             |
+| -------------------------------------------------- | --------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `LongLivedIssuedToken`, `StaticKey`                | Soft      | **Synced by default**                 | Stateless across machines; gives every executor immediate warm CLI launch with no refresh-token rotation conflict.                                                                                                 |
+| `BrowserSession` (`SessionBundle`, `Migratable`)   | Soft      | **Synced by default**                 | Portable cookies + `localStorage` + `IndexedDB` + `Fingerprint` ([Browser-Session-Migration.md](Browser-Session-Migration.md)); warms target browser profiles so web/chat sessions start without a login ceremony. |
+| `RotatingToken` (Codex `auth.json`, OAuth refresh) | Soft      | **Opt-in (`--include-rotating`)**     | Synced when minted/added/imported on a vault-enrolled device or pushed with `--include-rotating`. Prints `rotating_credential_warning` advising single-executor active use (workstation mint → server handoff).    |
+| `Totp`, `SoftTokenCredential`, `InboundAddress`    | Soft/Hard | **Synced by default (when enrolled)** | Hard renewal factors (`SecretTier::TwoFactor`) enabling any authorized executor to re-authenticate and mint a fresh soft credential unattended when the active soft credential expires.                            |
+| `BrowserSession` (`SessionBundle`, `DeviceBound`)  | Soft      | **Structurally excluded (refused)**   | Bound to the source device's TPM (DBSC, e.g., Google/Gemini); cannot authenticate on another host and is refused with a recorded `DroppedItem`.                                                                    |
 
 ### Open-Server Blind Relay
 
@@ -152,56 +202,59 @@ configured `[servers.<name>]` API key ([Self-Hosted-Fleet.md](Self-Hosted-Fleet.
 
 ## Hard Credential: Claude Magic-Link Email Channel
 
-Serves: CRED-AREQ4.
+Serves: CRED-AREQ4, CRED-AREQ9.
 
-When a developer opts into unattended renewal (`LoginAutonomy::StoredFactors`) for an Anthropic
-account, the hard credential is the **email magic-link channel** (`email_link::InboundAddress`):
-when the ~1-year `setup-token` or browser session expires, Agent Harbor drives the Claude login and
-consumes the magic-link or one-time code delivered to that channel
-([Email-Login-Link-Forwarding.md](Email-Login-Link-Forwarding.md)).
+When a developer opts into unattended renewal (`LoginAutonomy::StoredFactors` / `PlusEmail`) for an
+Anthropic account, the hard credential is the **email magic-link channel**
+(`email_link::InboundAddress`): when the ~1-year `setup-token` or browser session expires, Agent
+Harbor drives the Claude login and consumes the magic-link or one-time code delivered to that
+channel ([Email-Login-Link-Forwarding.md](Email-Login-Link-Forwarding.md)).
 
-### Least-Privilege Mail Ingress via Scoped Forwarding Rule
+### Least-Privilege Mail Ingress and Two-Tier Automated Setup
 
 Whole-mailbox grants (IMAP credentials or `gmail.readonly`) expose all of the developer's mail and
-are **not** least-privilege. The primary design is a **sender-scoped forwarding filter that only
-allows login mail from the provider to leave the mailbox**.
+are **not** least-privilege. The primary design is a **sender-scoped forwarding filter**
+(`from:mail.anthropic.com → {slug}.login-<token>@mail.agent-harbor.com`) so only provider login mail
+ever leaves the mailbox.
 
-**Gmail API constraints:**
-`users.settings.forwardingAddresses.create` and `users.settings.updateAutoForwarding` are
-restricted by Google to **service accounts with domain-wide delegation** in a Google Workspace
-domain; a consumer OAuth client cannot call `forwardingAddresses.create`. By contrast,
-`users.settings.filters.create` (OAuth scope `gmail.settings.basic`) is available to both consumer
-and Workspace accounts once the destination address is a verified forwarding address on the
-mailbox. Two setup flows follow:
+To eliminate repetitive manual filter setup across many accounts and email providers, Agent Harbor
+automates the forwarding configuration using two complementary tiers (specified in detail in
+[Email-Login-Link-Forwarding.md § Automated Forwarding Setup Across Email Providers](Email-Login-Link-Forwarding.md#automated-forwarding-setup-across-email-providers)):
 
-1. **Personal (consumer) Gmail accounts — one manual address addition, automated confirmation and
-   filter:**
-   - Agent Harbor mints the account-scoped inbound address
-     (`{slug}.login-<token>@mail.agent-harbor.com`; see
-     [Communication-Channels.md](Communication-Channels.md)) and displays it. The developer adds it
-     once in **Gmail → Settings → Forwarding and POP/IMAP → Add a forwarding address**. Gmail sends
-     a verification message to that inbound address.
-   - **Automated confirmation:** Agent Harbor receives Google's verification message on its
-     inbound bridge and automatically completes confirmation. The confirmation handler accepts only
-     Google's verification sender and only while setup for that inbound address is pending.
-   - **Scoped filter creation:** With a one-time OAuth grant of `gmail.settings.basic` only, Agent
-     Harbor calls `users.settings.filters.create` with criteria `from:mail.anthropic.com` (and
-     login/verification subject matching) and action `forward` to `<inbound>`. Only Claude sign-in
-     mail ever leaves the mailbox, and the developer can revoke access at any time by deleting the
-     filter or forwarding address.
-2. **Google Workspace domains administered by the developer — fully automated:**
-   - Using a service account granted domain-wide delegation for `gmail.settings.sharing` and
-     `gmail.settings.basic`, Agent Harbor calls `forwardingAddresses.create(<inbound>)` directly,
-     auto-confirms via the inbound bridge, and creates the `from:mail.anthropic.com` filter with
-     zero manual steps.
-
-**Fallbacks:**
-
-- **Manual forwarding rule (no OAuth grant):** the developer creates the `from:mail.anthropic.com
-→ <inbound>` filter manually in their mail client (same least-privilege boundary).
-- **Opt-in IMAP read (`ah-bot-manager` IMAP client):** offered only as an explicit, non-default
-  fallback when the mail provider supports neither API-driven nor manual sender-scoped forwarding,
-  with a clear warning that IMAP grants whole-mailbox read access.
+1. **Self-completing target verification (`ForwardingSetupSession`):** When any email provider sends
+   a "Verify forwarding address" confirmation link or code to
+   `{slug}.login-<token>@mail.agent-harbor.com`, Agent Harbor's inbound bridge receives it and
+   automatically completes the confirmation or feeds the code back to the running setup automation.
+2. **Tier 1 — Shipped Deterministic Playbooks (Full Automation for Major Providers):**
+   - **Consumer Gmail (`@gmail.com`) and Workspace without admin delegation:** Google restricts the
+     REST API method `users.settings.forwardingAddresses.create` to Workspace service accounts with
+     domain-wide delegation. Agent Harbor's Gmail playbook therefore drives Gmail's Forwarding and
+     POP/IMAP settings (`mail.google.com`) inside the account's authenticated browser profile via
+     `ah browser` to add `<inbound>` (surfacing `LocalDesktop` / `RemoteView` only if Google prompts
+     for a brief "Verify it's you" step-up tap), auto-confirms via `ForwardingSetupSession`, leaves
+     global forwarding **disabled**, and creates the `from:mail.anthropic.com` filter via
+     `#settings/filters` or the `gmail.settings.basic` REST API (`users.settings.filters.create`).
+   - **Google Workspace with domain-wide delegation:** zero-touch REST API setup via
+     `forwardingAddresses.create(<inbound>)` + `ForwardingSetupSession` auto-confirm +
+     `filters.create`.
+   - **Outlook / Microsoft 365, Fastmail, Proton Mail, Yahoo, Zoho, and iCloud:** shipped
+     `ah browser` and API (Microsoft Graph / Fastmail Sieve) playbooks paired with
+     `ForwardingSetupSession` auto-confirmation.
+3. **Tier 2 — Agent-Driven Interactive Setup (Universal Fallback via `ah browser` and
+   `ah desktop`):**
+   - For any email provider without a Tier-1 playbook (custom corporate web-mail, self-hosted
+     IMAP/web-mail suites, Cloudflare Email Routing, or regional providers), native desktop mail
+     apps, or when a provider UI has drifted, Agent Harbor launches an interactive setup agent armed
+     with `ah browser` and `ah desktop`.
+   - The agent navigates the mail client's filter/forwarding UI in a user-visible window, assists
+     with any step-up authentication, automatically retrieves the confirmation code from
+     `ForwardingSetupSession`, and verifies that the resulting filter is strictly sender-scoped
+     before marking the channel `Verified`.
+4. **Fallbacks:**
+   - **Manual forwarding rule:** the developer creates the `from:mail.anthropic.com → <inbound>`
+     filter by hand while `ForwardingSetupSession` still auto-confirms the target address.
+   - **Opt-in IMAP read (`ImapEmailSource`):** offered only as an explicit, non-default fallback
+     with a clear whole-mailbox warning when sender-scoped forwarding is impossible.
 
 ## LoginRequest Expiry
 
@@ -220,13 +273,16 @@ Tracked in
 [`milestones/Credential-Automation.milestones.org`](../milestones/Credential-Automation.milestones.org)
 and [`milestones/2026-10-13-Self-Hosted-Fleet.milestones.org`](../milestones/2026-10-13-Self-Hosted-Fleet.milestones.org):
 
-- ☐ **M20 (CM3)**: AH-driven CDP consent minting in the open crates (attaching to a BYO
-  `--from-browser` / `--profile-dir` or AH-managed profile) and converging `mint` onto the
-  `ah-vault` XChaCha20-Poly1305 stack (M22).
+- ☐ **M20 (CM3)**: Multi-profile personal browser discovery (`Local State` / `Preferences` display
+  names, emails, and co-located web-mail sessions), 1:1 account + `SessionBundle` vault sealing,
+  batch profile-driven CLI token minting (`claude setup-token`, `codex login`), and convergence onto
+  the `ah-vault` XChaCha20-Poly1305 stack (M22).
 - ☐ **AH-M14**: Daemon background vault-sync materialization into the local registry, reading
   encrypted-at-rest registry accounts in `ah agent start`, and deletion tombstones.
 - ☐ **M23 (CM4 / CM5)**: Email-Channel inbound webhook/IMAP bridge replacing the test-double
-  `InboundEmailSource`, plus Gmail auto-confirmation and `gmail.settings.basic` filter creation.
+  `InboundEmailSource`, `ForwardingSetupSession` auto-confirmation, Tier-1 deterministic forwarding
+  playbooks (Gmail browser+API, Workspace API, Outlook/M365, Fastmail, Proton Mail), and Tier-2
+  interactive agent-driven `ah browser` / `ah desktop` setup.
 - ☐ **M24 (CM6)**: `LoginRequest` overdue `expiresAt` sweeper and WebUI resume guard.
 
 ---

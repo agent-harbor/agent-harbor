@@ -14,19 +14,21 @@ related:
 
 # Hard-Credential Enrollment & Credential Transfer
 
-Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ4, CRED-AREQ6
+Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ4, CRED-AREQ6, CRED-AREQ9
 ([Credential-Automation.md § Authoritative Requirements](Credential-Automation.md#authoritative-requirements)).
 
 ## Overview
 
 This specification defines two user-facing workflows in the credential-automation subsystem:
 
-1. **Soft-credential capture and optional hard-credential enrollment at Add-account time** — every
-   completed sign-in captures a **soft credential** (a long-lived issued token, a portable
-   `SessionBundle`, or an OAuth token pair) so sessions can start warm immediately. The WebUI "Add
-   account" flow adds a short, benefit-led consent step (checkboxes) that lets the developer choose
-   whether Agent Harbor should _also_ enroll **hard credentials** (an AH-managed soft-passkey, TOTP
-   seed, or least-privilege email magic-link channel) for unattended renewal, or operate in a
+1. **Soft-credential capture and optional hard-credential enrollment at Add-account / Import time** —
+   every completed sign-in or personal-browser profile import captures a **soft credential** (a
+   long-lived issued token, a portable `SessionBundle`, or an OAuth token pair) so sessions can
+   start warm immediately. Both single-account "Add account" and **multi-profile personal browser
+   batch onboarding** (`ah credentials import --from-browser`) let the developer choose whether
+   Agent Harbor should _also_ enroll **hard credentials** (an AH-managed soft-passkey, TOTP seed, or
+   least-privilege email magic-link channel configured via shipped deterministic playbooks or
+   interactive `ah browser` / `ah desktop` agent automation) for unattended renewal, or operate in a
    **soft-credential-only (`LoginAutonomy::HumanAlways`)** posture with manual refresh on expiry.
 2. **Credential transfer, local → remote server / platform** — CLI and WebUI flows to move captured
    soft credentials (issued tokens, portable `SessionBundle`s, and opt-in `RotatingToken` handoffs)
@@ -35,20 +37,22 @@ This specification defines two user-facing workflows in the credential-automatio
 
 ## Implementation Status
 
-| Component                                                                 | Status | Notes                                                                                                                                         |
-| ------------------------------------------------------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/v1/login-capabilities/{provider}` and per-provider table        | ✓      | [`enrollment.rs`](../crates/ah-credentials/src/enrollment.rs), [`handlers/login.rs`](../crates/ah-rest-server/src/handlers/login.rs) (M16)    |
-| `CreateLoginRequest` contract (`purpose`, `autonomy`, `enroll`)           | ✓      | [`ah-rest-api-contract`](../crates/ah-rest-api-contract), persisted per login request (M16)                                                   |
-| WebUI Add-account consent step and progressive method picker              | ✓      | Benefit headline, keep-signed-in toggle, Advanced method picker, transparency expander, Google DBSC notice (M16)                              |
-| Vault-bridge `ah credentials push` / `pull` / `sync`                      | ✓      | [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs), [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs)                  |
-| Post-login hard-credential enrollment drivers (`Passkey`, `Totp`, email)  | ☐      | Planned (M17): CDP virtual-authenticator passkey registration, inline TOTP seed capture, `InboundAddress` mint, post-login `setup-token` mint |
-| Standalone `.ahc` bundle `export` / `import` and WebUI "Push to platform" | ☐      | Planned (H4)                                                                                                                                  |
+| Component                                                                      | Status | Notes                                                                                                                                             |
+| ------------------------------------------------------------------------------ | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/v1/login-capabilities/{provider}` and per-provider table             | ✓      | [`enrollment.rs`](../crates/ah-credentials/src/enrollment.rs), [`handlers/login.rs`](../crates/ah-rest-server/src/handlers/login.rs) (M16)        |
+| `CreateLoginRequest` contract (`purpose`, `autonomy`, `enroll`)                | ✓      | [`ah-rest-api-contract`](../crates/ah-rest-api-contract), persisted per login request (M16)                                                       |
+| WebUI Add-account consent step and progressive method picker                   | ✓      | Benefit headline, keep-signed-in toggle, Advanced method picker, transparency expander, Google DBSC notice (M16)                                  |
+| Vault-bridge `ah credentials push` / `pull` / `sync`                           | ✓      | [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs), [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs)                      |
+| Post-login hard-credential enrollment drivers (`Passkey`, `Totp`, email)       | ☐      | Planned (M17): CDP virtual-authenticator passkey registration, inline TOTP seed capture, `InboundAddress` mint, post-login `setup-token` mint     |
+| Multi-profile personal browser discovery, 1:1 vault sealing & batch token mint | ☐      | Planned (M20): `Local State` / `Preferences` metadata, 1:1 account + `SessionBundle` vault seal, batch `--mint-tokens`                            |
+| Automated email magic-link forwarding setup (Tier-1 playbooks + Tier-2 agent)  | ☐      | Planned (M23): `ForwardingSetupSession` auto-confirmation, shipped Gmail/M365/Fastmail/Proton playbooks, interactive `ah browser`/`desktop` agent |
+| Standalone `.ahc` bundle `export` / `import` and WebUI "Push to platform"      | ☐      | Planned (H4)                                                                                                                                      |
 
 ---
 
 ## Part 1 — Soft-Credential Capture & Hard-Credential Enrollment
 
-Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ4.
+Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ4, CRED-AREQ9.
 
 ### 1.1 Principle: Warm Soft Credentials First, Optional Hard Credentials for Unattended Renewal
 
@@ -212,11 +216,57 @@ After capture and any factor enrollment, Agent Harbor records the account's `Cre
 `LoginAutonomy` so `refresh.rs` either schedules unattended background renewal (`StoredFactors`) or
 tracks soft-credential expiry for manual refresh (`HumanAlways`).
 
+### 1.6 Multi-Profile Personal Browser Onboarding & Batch Automation
+
+Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ4, CRED-AREQ9.
+
+Power users frequently maintain many LLM subscriptions isolated across distinct personal browser
+profiles (`Default`, `Profile 1`, `Profile 2`, … in Chrome, Brave, Edge, Arc, or Firefox) before
+installing Agent Harbor. Rather than running interactive cold-start logins for each account, Agent
+Harbor provides a **multi-profile discovery and batch onboarding** flow (`ah credentials scan
+--browsers`, `ah credentials import --from-browser`, and the WebUI "Import from browser" wizard):
+
+1. **Multi-profile discovery:** Enumerates all personal browser profiles with human display names
+   and signed-in browser emails (`Local State` `profile.info_cache`, `Preferences` `account_info`,
+   `profiles.ini`), detects active AI provider sessions (`claude.ai`, `chatgpt.com`, `cursor.com`,
+   `x.com`, `gemini.google.com`), and identifies co-located web-mail sessions (`mail.google.com`,
+   `outlook.office.com`, `app.fastmail.com`, `mail.proton.me`) in the same profile
+   ([Browser-Session-Migration.md § Multi-Profile Personal Browser Discovery](Browser-Session-Migration.md#multi-profile-personal-browser-discovery)).
+2. **1:1 account + `SessionBundle` vault capture:** Each selected `(browser_profile, provider)`
+   pair creates a dedicated Agent Harbor account (`<provider>-<profile-slug>`) and isolated Agent
+   Browser Profile (`~/.local/share/agent-browser-profiles/<account-slug>/`), preventing multiple
+   personal profiles from overwriting a single `default` profile. The OS browser keystore (`"Chrome
+Safe Storage"` / Linux Secret Service) is unlocked **once per browser installation** and reused
+   across all selected profiles to extract and seal each `Migratable` `SessionBundle` into the
+   vault (`browser-session`).
+3. **Batch soft-credential token minting (`--mint-tokens`):** Launches `ah browser` against each
+   migrated Agent Browser Profile and drives `claude setup-token` (`LongLivedIssuedToken`, ~1 year)
+   or `codex login` (`RotatingToken`) OAuth consent directly over the already-authenticated cookies
+   without prompting for passwords or 2FA
+   ([Credential-Minting-and-Sync.md § Syncing Existing Browser Profiles and Batch Multi-Account Onboarding](Credential-Minting-and-Sync.md#syncing-existing-browser-profiles-and-batch-multi-account-onboarding)).
+4. **Batch hard-credential email-forwarding setup (`--setup-email-forwarding`):** For imported
+   Claude accounts where the developer opts into `LoginAutonomy::StoredFactors`
+   (`EnrollFactor::EmailChannel`), Agent Harbor mints a dedicated `InboundAddress`
+   (`{slug}.login-<token>@mail.agent-harbor.com`), opens a `ForwardingSetupSession` that
+   auto-consumes the mail provider's forwarding-confirmation email, and runs the **two-tier
+   automated forwarding setup**
+   ([Email-Login-Link-Forwarding.md § Automated Forwarding Setup Across Email Providers](Email-Login-Link-Forwarding.md#automated-forwarding-setup-across-email-providers)):
+   - **Tier 1 (Shipped deterministic playbooks):** Ready-to-use `ah browser` / API automation for
+     Consumer Gmail (`ah browser` registers `<inbound>` in Gmail Forwarding and POP/IMAP settings to
+     bypass Google's Workspace-only API restriction, `ForwardingSetupSession` auto-confirms, global
+     forwarding stays disabled, and `#settings/filters` or `gmail.settings.basic` creates the
+     `from:mail.anthropic.com` filter), Google Workspace, Outlook/M365, Fastmail, and Proton Mail.
+   - **Tier 2 (Agent-driven interactive automation via `ah browser` + `ah desktop`):** For custom
+     domains, regional web-mail, or desktop mail clients, an interactive setup agent drives the live
+     UI in a user-visible window, yields only for human step-up auth (2FA/passkey/password),
+     consumes the confirmation code from `ForwardingSetupSession`, and runs a mandatory scope &
+     delivery verification gate before enabling `LoginAutonomy::StoredFactors`.
+
 ---
 
 ## Part 2 — Credential Transfer (Local → Remote Server / Platform)
 
-Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ6.
+Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ6, CRED-AREQ9.
 
 ### 2.1 Goal
 
@@ -296,6 +346,13 @@ Tracked in
 - ☐ **M17 (H3)**: Post-login enrollment drivers in the open crates — CDP virtual-authenticator
   passkey registration (`SoftTokenCredential`), inline TOTP seed capture (`VaultTwoFactorStore`),
   `InboundAddress` email-channel minting, and post-login `setup-token` minting.
+- ☐ **M20**: Multi-profile personal browser discovery (`Local State` / `Preferences` metadata,
+  co-located web-mail detection), 1:1 account + `SessionBundle` vault sealing, single-prompt
+  OS-keystore decryption, and batch profile-driven CLI token minting (`--mint-tokens`).
+- ☐ **M23**: Two-tier automated email magic-link forwarding setup — `ForwardingSetupSession`
+  inbound auto-confirmation, Tier-1 deterministic playbooks (Consumer Gmail browser-UI +
+  `gmail.settings.basic` API, Google Workspace, Outlook/M365, Fastmail, Proton Mail), and Tier-2
+  interactive `ah browser` / `ah desktop` agent-driven fallback.
 - ☐ **H4**: Standalone `.ahc` bundle `ah credentials export` / `import` CLI subcommands and the
   WebUI "Push to platform ⇡" transfer-preview sheet.
 - ☐ **M15 (H5)**: Gated live-provider verification confirming per-provider non-attested
