@@ -452,7 +452,13 @@ jobs:
   commercial-platform-pg:
     name: Commercial platform Postgres tests
     # Ephemeral Postgres from the dev shell; no microvm/KVM class needed.
-    runs-on: [self-hosted, linux, x64]
+    # Pinned to bare-metal: this job compiles the Rust workspace with cargo, not
+    # `nix build`, so Attic cannot cache its output — only a persistent
+    # CARGO_TARGET_DIR can. Bare-metal hosts keep that cache warm across runs;
+    # ephemeral `garm-*` runners match the generic `[self-hosted, linux, x64]`
+    # label set with an empty target dir and rebuild the whole tree, which
+    # exceeds this job's timeout-minutes. Ten other jobs pin the same way.
+    runs-on: [self-hosted, linux, x64, bare-metal]
     timeout-minutes: 45
 
     steps:
@@ -901,7 +907,13 @@ jobs:
         run: yarn commitlint --from ${{ github.event.pull_request.base.sha }} --to ${{ github.event.pull_request.head.sha }}
 
   webui:
-    runs-on: [self-hosted, linux, x64]
+    # Pinned to bare-metal: this job compiles the Rust workspace with cargo, not
+    # `nix build`, so Attic cannot cache its output — only a persistent
+    # CARGO_TARGET_DIR can. Bare-metal hosts keep that cache warm across runs;
+    # ephemeral `garm-*` runners match the generic `[self-hosted, linux, x64]`
+    # label set with an empty target dir and rebuild the whole tree, which
+    # exceeds this job's timeout-minutes. Ten other jobs pin the same way.
+    runs-on: [self-hosted, linux, x64, bare-metal]
     # `webui` is a REQUIRED status check, so a budget it cannot meet on a cold
     # cache stops every merge in the repository. 30 minutes was not enough even
     # after removing the dead `webui-build-mock` step below. Measured cold on

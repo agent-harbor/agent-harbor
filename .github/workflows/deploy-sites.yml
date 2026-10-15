@@ -16,6 +16,20 @@ on:
   merge_group:
     types: [checks_requested]
 
+  # Publish the marketing site to production.
+  #
+  # `live-marketing-website` is the Cloudflare Pages *production branch* of the
+  # `agent-harbor` project (set in infra terraform), so `wrangler pages deploy
+  # --branch=live-marketing-website` is what actually moves agent-harbor.com and
+  # get.agent-harbor.com. Promote `dev` into this branch when the site is ready
+  # to ship; every other branch deploys as a Pages preview and never touches the
+  # live site. Only the Website job runs on this event — see the job conditions.
+  #
+  # This is a separate production path from the WebUI's explicit dispatch noted
+  # above: that one moves the app, this one moves the marketing site.
+  push:
+    branches: [live-marketing-website]
+
   # Enable option to manually run the action:
   workflow_dispatch:
     inputs:
@@ -660,11 +674,14 @@ jobs:
   # Job 1: Deploy Docs site (runs immediately, no dependency on CI)
   deploy-docs-site:
     name: Deploy Docs site
+    # `push` here means the marketing production branch, which publishes the
+    # website only; the docs site keeps its own promotion path.
     if: >-
-      ${{ github.event_name != 'workflow_dispatch' ||
-          (!inputs.production_webui &&
-           !inputs.recover_production_webui_evidence &&
-           inputs.recovery_authorization == '') }}
+      ${{ github.event_name != 'push' &&
+          (github.event_name != 'workflow_dispatch' ||
+           (!inputs.production_webui &&
+            !inputs.recover_production_webui_evidence &&
+            inputs.recovery_authorization == '')) }}
     uses: ./.github/workflows/reusable-deploy-site.yml
     with:
       label: Docs site
@@ -685,10 +702,12 @@ jobs:
   # Job 2: Deploy WebUI (runs immediately, no dependency on CI)
   deploy-webui:
     name: Deploy WebUI
+    # The marketing production push must not redeploy the app.
     if: >-
-      ${{ github.event_name != 'workflow_dispatch' ||
-          (!inputs.recover_production_webui_evidence &&
-           inputs.recovery_authorization == '') }}
+      ${{ github.event_name != 'push' &&
+          (github.event_name != 'workflow_dispatch' ||
+           (!inputs.recover_production_webui_evidence &&
+            inputs.recovery_authorization == '')) }}
     uses: ./.github/workflows/reusable-deploy-site.yml
     with:
       label: WebUI
@@ -710,11 +729,13 @@ jobs:
   # Job 3: Deploy WebUI Storybook (runs immediately, no dependency on CI)
   deploy-webui-storybook:
     name: Deploy WebUI Storybook
+    # The marketing production push must not redeploy Storybook.
     if: >-
-      ${{ github.event_name != 'workflow_dispatch' ||
-          (!inputs.production_webui &&
-           !inputs.recover_production_webui_evidence &&
-           inputs.recovery_authorization == '') }}
+      ${{ github.event_name != 'push' &&
+          (github.event_name != 'workflow_dispatch' ||
+           (!inputs.production_webui &&
+            !inputs.recover_production_webui_evidence &&
+            inputs.recovery_authorization == '')) }}
     uses: ./.github/workflows/reusable-deploy-site.yml
     with:
       label: WebUI Storybook
