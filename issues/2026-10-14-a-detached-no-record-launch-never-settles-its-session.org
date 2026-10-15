@@ -58,3 +58,11 @@
   - =issues/2026-10-12-a-recorded-launch-inside-an-ah-sandbox-refuses-its-socket-because-root-is-owned-by-nobody.org=
     — why this was tried: inside an AH sandbox the recorded path cannot run at all, and
     =--no-record= is the obvious workaround, which then never settles.
+
+* Also observed (host review of the sub-session reporting series, 2026-10-15)
+
+  On the remaining unsandboxed path (=ah claude --detach --no-sandbox --no-record …=) the report
+  stayed =running= more than 45 s after the agent exited, and both background jobs the agent had
+  started — one with =&=, one with =setsid=, both ignoring HUP/TERM — survived as orphans (ppid 1)
+  and had to be killed by hand. On this path the agent escapes the command supervisor's
+  retirement as well as settlement, so a fix must cover both.
