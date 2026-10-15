@@ -1,0 +1,98 @@
+#+TITLE: Six =ah-plugin-host= tests fail on the Linux runners because a demonstrably dead tree is reported unconfirmed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-15
+  :observed_in: promotion PR #658, run 38710130043, Rust tests | x86_64-linux, runner gpu-server-002-agent-harbor-001
+  :area: crates/ah-proc-contain (Walker::list / verify_dead), crates/ah-plugin-host
+  :END:
+
+* Observed
+
+  =Rust tests | x86_64-linux= reports =157 tests run: 147 passed, 10 failed, 3 skipped=. Six of
+  the ten are one symptom: the tree dies, and the kill is reported *unconfirmed* anyway.
+
+  | test                                                              | message                                                      |
+  |-------------------------------------------------------------------+--------------------------------------------------------------|
+  | =a_kill_is_acknowledged_only_once_a_slowly_exiting_process_is_gone= | the kill was not confirmed: Unconfirmed                      |
+  | =a_kill_is_confirmed_only_when_the_tree_is_proven_dead=             | the kill of a dead tree was not confirmed                    |
+  | =a_retirement_is_reported_clean_only_when_the_tree_is_proven_dead=  | a retirement of a dead, reaped tree was not reported clean   |
+  | =kill_is_acknowledged_kills_the_tree_and_reports_the_root_exit=     | commands not confirmed                                       |
+  | =reaper_lifecycle dropping_the_host_kills_its_trees_before_drop=    | a proven kill at drop was reported unconfirmed               |
+  | =tree_containment detached_descendants_die_on_owner_drop=           | the kill at the owner's drop was reported unconfirmed        |
+
+  The per-test logs (uploaded as artifacts since f0b8f2cad; before it the console carried only
+  a path on the runner) show the tree really is dead. From =reaper_lifecycle=:
+
+  #+begin_example
+  health: dropped@shared gen=1 episode=0 Telemetry(KillUnconfirmed)
+  round 0: root 1029685, grandchild 1029687; running right after drop: []
+  check failed: !unconfirmed — round 0: a proven kill at drop was reported unconfirmed
+  #+end_example
+
+  and from the slow-exit case, where the reaper's own retirement proved both members dead
+  moments after its kill answer said it could not:
+
+  #+begin_example
+  ok matches!(started, Started::Running { .. }): Running { root: 917956, subreaper: true }
+  descendants of 917955: [(917956, 9926744), (917957, 9926744)]
+  kill answered Unconfirmed; still running right after: []
+  event: RootExited(ExitStatusInfo { code: None, signal: Some(9) })
+  event: Retired(true, 2)
+  FAIL killed == KillAck::Confirmed: the kill was not confirmed: Unconfirmed
+  #+end_example
+
+  So this is not containment failing to kill, and not the subreaper (=subreaper: true=). It is
+  the *proof* failing: =verify_dead= confirms nothing unless the listing is =Listing::Complete=.
+
+* Two candidate causes, not yet distinguished
+
+  =Walker::list= on Linux reports a partial listing in two ways, and the evidence does not yet
+  say which applies:
+
+  1. *=/proc= hides processes from the reaper.* The listing is partial whenever
+     =walk::proc_restricted()= holds, which it does when the =proc= mount at =/proc= carries a
+     =hidepid= option other than =0=/=off=. That would make *every* kill on that host
+     unconfirmable, which fits all six failures at once.
+  2. *One member could not be read.* =push_listed(pid, probe(pid))= clears =complete= for any
+     process whose =/proc/<pid>/stat= is =Hidden= or =Unknown= — one unreadable process
+     anywhere in the table is enough, and a busy GPU host has many processes of other users.
+
+  Falsified on the way, so that nobody repeats it: the =/proc/<pid>/stat= parser is *not*
+  confused by a =comm= containing parentheses (systemd's =(sd-pam)=). Both =parse_stat= and
+  =parse_state= take =rposition= of =b')'=, which is correct.
+
+  Also not the cause: the runner is =gpu-server-002-agent-harbor-001=, a persistent bare-metal
+  runner, not one of the ephemeral GARM guests, so this is unrelated to
+  =issues/2026-10-10-ephemeral-garm-runners-cannot-start-a-private-dbus.md=.
+
+  A diagnostic now logs the =/proc= mount line from =/proc/self/mountinfo= next to the failing
+  assertion in =reaper_lifecycle.rs=, so the next Linux run decides between the two from the
+  uploaded artifact rather than by argument. If it shows =hidepid=, the question becomes
+  whether the reaper should be able to prove a tree dead on such a host at all (the spec says
+  a kill there is never confirmed, by design -- in which case these tests, not the product,
+  are wrong for that runner).
+
+* The other four failures on the same leg
+
+  Separate causes, recorded here so the leg is accounted for in one place:
+
+  - =script_plugins script_and_native_plugins_run_from_their_real_package= -- *fixed* in
+    d152233db: the shell plugin was started with =PATH=/usr/bin:/bin= and its entry runs
+    =dirname=, which NixOS does not provide there.
+  - =a_plan_larger_than_the_socket_buffer_is_streamed= -- the root exits *127* and the test
+    reports "the root did not receive the whole environment". 127 is the loader's status, so
+    the large environment is not reaching =execve= intact.
+  - =process::tests::a_native_image_runs_through_its_verified_descriptor_after_a_directory_swap=
+    -- reads =image None= where it expects the moved path, so =/proc/<pid>/exe= could not be
+    resolved for a process the same log shows running. It now fails at 0.328s rather than
+    0.005s, because 4837fa2ad fixed the earlier =/bin/sleep= absence it used to die on.
+  - =restart_health rust_plugin_host_restart_generation_and_stable_recovery= --
+    "jitter varies between restarts: [2.5308s, 2.7042s]".
+
+* Expected
+
+  A kill of a tree that is dead is reported confirmed on the Linux CI runners, or -- if their
+  =/proc= legitimately hides processes -- the tests assert the documented unconfirmed outcome
+  for such a host instead of the confirmed one.

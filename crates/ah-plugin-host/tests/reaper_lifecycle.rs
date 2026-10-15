@@ -217,6 +217,23 @@ fn dropping_the_host_kills_its_trees_before_drop_returns() {
                     survivors.is_empty(),
                     "round {round}: {survivors:?} still ran when drop returned"
                 );
+                // Diagnostic, not an assertion. A kill is reported
+                // unconfirmed whenever the walk's listing is not complete,
+                // and on Linux the listing is partial whenever `/proc`
+                // carries a `hidepid` option (`walk::proc_restricted`). When
+                // this check fails on a runner, the first question is whether
+                // its `/proc` hides processes from the reaper or whether some
+                // individual member could not be read; the mount options
+                // answer the first, and the console cannot show them.
+                #[cfg(target_os = "linux")]
+                log.line(format!(
+                    "/proc mount options: {:?}",
+                    std::fs::read_to_string("/proc/self/mountinfo")
+                        .unwrap_or_default()
+                        .lines()
+                        .find(|line| line.contains(" /proc "))
+                        .unwrap_or("(no /proc mount line)")
+                ));
                 // The kill at drop was proven, so nothing was reported as
                 // unconfirmed.
                 let unconfirmed = sink
