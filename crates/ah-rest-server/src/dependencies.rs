@@ -3786,6 +3786,12 @@ impl DefaultServerDependencies {
             crate::grantee_resolver::DefaultGranteeResolver::new(db.clone()),
         );
 
+        // The deployment's SDK signing key when one is configured (a hosted
+        // deployment cannot boot without it), so every replica verifies the
+        // tokens every other replica mints, across restarts too.
+        let sdk_tokens = Arc::new(crate::sdk_auth::SdkTokenIssuer::for_deployment(
+            config.platform.sdk_token_key.as_ref(),
+        ));
         let state = AppState {
             db,
             background_db,
@@ -3822,7 +3828,7 @@ impl DefaultServerDependencies {
             task_context_files: Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             onboarding: None,
-            sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+            sdk_tokens,
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects,

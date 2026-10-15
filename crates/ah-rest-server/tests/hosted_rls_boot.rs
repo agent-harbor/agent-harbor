@@ -370,6 +370,7 @@ fn hosted_config(
             byo_executor_enabled: false,
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()

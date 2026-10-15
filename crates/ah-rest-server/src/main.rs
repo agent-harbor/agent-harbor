@@ -135,6 +135,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.platform.serving_database_url = Some(url);
     }
 
+    // The deployment-shared SDK token key (Batch S2). It is env-only (never
+    // read from TOML) and exactly 32 bytes as hex or base64. A value that does
+    // not decode leaves the key unset, so a real-hosted boot refuses with a
+    // precise message rather than serving with a key of its own.
+    if let Some(raw) = std::env::var(ah_rest_server::sdk_auth::SDK_TOKEN_HMAC_KEY_ENV)
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        config.platform.sdk_token_key = ah_rest_server::sdk_auth::SdkTokenKey::decode(&raw);
+        if config.platform.sdk_token_key.is_none() {
+            tracing::error!(
+                "{} is set but does not decode to a 32-byte hex/base64 key; leaving it unset",
+                ah_rest_server::sdk_auth::SDK_TOKEN_HMAC_KEY_ENV
+            );
+        }
+    }
+
     // The remaining environment feeds the enterprise-SSO KEK and the
     // M15-G1 front-door layer (canonical origin + marketing root). They are only
     // consulted on the real-hosted boot branch; env values OVERRIDE any TOML

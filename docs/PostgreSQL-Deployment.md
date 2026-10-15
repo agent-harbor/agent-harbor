@@ -59,12 +59,12 @@ terminated before the migration process exits.
 The combined `DATABASE_URL` path is retained for ordinary self-hosted
 deployments. The managed real-hosted plane uses a stricter process boundary:
 
-| Process                      | Required variables                                                                                                        |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `ah-migrate` one-shot        | `AH_MIGRATION_DATABASE_URL` and `AH_ORG_CONTEXT_HMAC_KEY`                                                                 |
-| `ah-rest-server` serving     | `AH_SERVING_DATABASE_URL`, `AH_WORKER_DATABASE_URL`, `AH_MAINTENANCE_DATABASE_URL`, and `AH_ORG_CONTEXT_HMAC_KEY`         |
-| `ah-admin-api` serving       | `AH_SERVING_DATABASE_URL`, `AH_ORG_CONTEXT_HMAC_KEY`, `ADMIN_API_BEARER_TOKENS`, and optional `PORTAL_API_SESSION_TOKENS` |
-| `ah server executor-gateway` | `AH_GATEWAY_DATABASE_URL` (the `ah_executor_gateway` login) and, recommended, a stable `AH_NODE_ID`                       |
+| Process                      | Required variables                                                                                                                        |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah-migrate` one-shot        | `AH_MIGRATION_DATABASE_URL` and `AH_ORG_CONTEXT_HMAC_KEY`                                                                                 |
+| `ah-rest-server` serving     | `AH_SERVING_DATABASE_URL`, `AH_WORKER_DATABASE_URL`, `AH_MAINTENANCE_DATABASE_URL`, `AH_ORG_CONTEXT_HMAC_KEY` and `AH_SDK_TOKEN_HMAC_KEY` |
+| `ah-admin-api` serving       | `AH_SERVING_DATABASE_URL`, `AH_ORG_CONTEXT_HMAC_KEY`, `ADMIN_API_BEARER_TOKENS`, and optional `PORTAL_API_SESSION_TOKENS`                 |
+| `ah server executor-gateway` | `AH_GATEWAY_DATABASE_URL` (the `ah_executor_gateway` login) and, recommended, a stable `AH_NODE_ID`                                       |
 
 `DATABASE_URL`, `AH_DATABASE_URL`, and every migration/owner alias are forbidden
 in the real-hosted serving process. The serving URL authenticates directly as
@@ -111,6 +111,13 @@ start on any other login (its startup probe checks every one of these
 privileges), and the hosted REST server refuses to start when the login or its
 privileges drift. Provision its credential out of band exactly like the
 delivery login's.
+
+The serving process also needs the deployment-shared `AH_SDK_TOKEN_HMAC_KEY`
+(exactly 32 bytes as hex or base64, the same on every replica, read only from
+the environment and never logged), which signs the task-scoped SDK tokens a
+manager harness presents (`Authorization: AhSdkToken`), so a token any replica
+minted verifies on every replica and after a restart. It refuses to start
+without it. Changing it invalidates the outstanding tokens.
 
 No database DSN is accepted
 in `ah-migrate` command-line arguments or rendered by the hosted NixOS module

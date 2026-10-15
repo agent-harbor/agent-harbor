@@ -985,6 +985,15 @@ already pinned by tests (five non-privileged roles get 403 and
 without a test going red. Minting first, with no gate, would have been
 the unsafe order.
 
+Every server of a deployment signs and verifies `AhSdkToken` with the
+deployment's key (`AH_SDK_TOKEN_HMAC_KEY`, 32 bytes, required in a hosted
+deployment, which refuses to boot without it), so a token one replica mints
+verifies on every replica the front door routes to and after a restart. A
+local, single-user server signs with a key of its own. The key has no
+in-place rotation (as the organization-context key has none): changing it
+invalidates every outstanding token, and a token is refused anyway once its
+task ends (a dispatched manager's token also expires after 24 hours).
+
 Multi-tenant isolation is mandatory:
 `AhSdkToken` MUST embed the owning `org_id` as a signed claim at mint
 time, and the API authorization middleware MUST `SET LOCAL ah.org_id`

@@ -3273,9 +3273,11 @@ thin TypeScript/Python wrappers described in
 task-scoped: any endpoint outside this allowlist returns `403`, as does any SDK
 endpoint addressed to another task or another task's session.
 
-M19 limitation: SDK tokens carry task scope but not tenant claims. Multi-tenant
-deployments currently resolve `AhSdkToken` requests through the default tenant
-context; tenant-bound SDK tokens are future work.
+SDK tokens carry the task and its organization as signed claims, and a
+multi-tenant deployment resolves an `AhSdkToken` request in that organization.
+Every replica of a deployment signs them with the deployment's
+`AH_SDK_TOKEN_HMAC_KEY`, so any replica verifies any replica's token
+([Task-Orchestration-SDK.md](../Task-Orchestration-SDK.md)).
 
 - `GET /api/v1/sdk` - discover SDK version, task id, and capabilities.
 - `POST /api/v1/tasks/{id}/sub-sessions` - spawn a task-scoped sub-session

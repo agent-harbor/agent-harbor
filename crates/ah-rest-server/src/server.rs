@@ -3361,6 +3361,15 @@ fn validate_security_config(config: &ServerConfig) -> ServerResult<()> {
                     .to_string(),
             ));
         }
+        // Every replica verifies the SDK tokens every other replica mints, and
+        // a token outlives a restart, so the key is the deployment's, never a
+        // process's own (`crate::sdk_auth::SdkTokenKey`).
+        if config.platform.sdk_token_key.is_none() {
+            return Err(ServerError::Internal(format!(
+                "hosted multi-tenant deployments require an exactly 32-byte {}",
+                crate::sdk_auth::SDK_TOKEN_HMAC_KEY_ENV
+            )));
+        }
         if config.jwt_secret.as_deref().is_none_or(str::is_empty) {
             return Err(ServerError::Internal(
                 "hosted multi-tenant deployments require AH_JWT_SECRET".to_string(),
@@ -4307,6 +4316,7 @@ mod tests {
                 org_context_signer: Some(
                     ah_platform_api::test_support::org_context_signer_for_tests(),
                 ),
+                sdk_token_key: crate::sdk_auth::SdkTokenKey::from_bytes(&[0x51u8; 32]),
                 sso_secrets_kek: Some((vec![0x42u8; 32], "validate-test-kek".to_string())),
                 ..Default::default()
             },
@@ -4487,6 +4497,20 @@ mod tests {
             .expect_err("a real-hosted server without the explicit signer must fail closed");
         log.record(&format!("refused={error}"));
         assert!(error.to_string().contains("AH_ORG_CONTEXT_HMAC_KEY"));
+    }
+
+    /// Batch S2: a real-hosted server signs SDK tokens with the deployment's
+    /// key; without it, it refuses to start, naming the variable, rather than
+    /// falling back to a key of its own.
+    #[test]
+    fn missing_sdk_token_key_is_refused_without_fallback() {
+        let mut log = TestLog::new("missing_sdk_token_key_is_refused_without_fallback");
+        let mut config = valid_real_hosted_config();
+        config.platform.sdk_token_key = None;
+        let error = validate_security_config(&config)
+            .expect_err("a real-hosted server without the SDK token key must fail closed");
+        log.record(&format!("no sdk key refused={error}"));
+        assert!(error.to_string().contains("AH_SDK_TOKEN_HMAC_KEY"));
     }
 
     #[test]

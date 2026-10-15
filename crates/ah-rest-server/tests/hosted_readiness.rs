@@ -1326,6 +1326,7 @@ async fn hosted_production_requires_jwt_issuer_and_audience() {
                 org_context_signer: Some(
                     ah_platform_api::test_support::org_context_signer_for_tests(),
                 ),
+                sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
                 sso_secrets_kek: Some((vec![0x42u8; 32], "readiness-test-kek".to_string())),
                 ..Default::default()
             },

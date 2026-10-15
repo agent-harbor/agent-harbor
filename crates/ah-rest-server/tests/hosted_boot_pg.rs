@@ -796,6 +796,7 @@ fn distinct_worker_config(
             worker_database_url: worker_url,
             maintenance_database_url: Some(maintenance_url.to_string()),
             org_context_signer: Some(test_support::org_context_signer_for_tests()),
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
             sso_secrets_kek: Some(test_sso_kek()),
             ..Default::default()
         },
@@ -2468,6 +2469,7 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
             byo_executor_enabled: true,
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -4418,6 +4420,7 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
             byo_executor_enabled: true,
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         enable_webui: browser_e2e,
@@ -6653,6 +6656,7 @@ async fn rest_server_executor_share_runs_in_one_signed_org_transaction() {
             byo_executor_enabled: true,
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -7518,6 +7522,7 @@ async fn rest_server_places_work_on_the_orgs_own_executors_in_the_signed_org_con
             byo_executor_enabled: true,
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -8017,6 +8022,7 @@ async fn rest_server_selects_hosted_byo_executors_in_the_signed_org_context() {
             byo_executor_enabled: true,
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -8857,6 +8863,7 @@ async fn hosted_executor_inventory_endpoints_read_in_the_signed_org_context() {
             byo_executor_enabled: true,
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -10364,6 +10371,7 @@ impl ByoCell {
                 byo_executor_enabled: true,
                 managed_executor_enabled: false,
                 self_enroll_mints_per_minute: None,
+                sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
             },
             hosted_pg_names: Some(names.clone()),
             ..Default::default()
@@ -10469,12 +10477,22 @@ impl ByoCell {
     /// Boot the production hosted server on this cell's database and serve it.
     async fn start(&mut self) {
         assert!(self.server.is_none(), "the cell already serves");
-        let dependencies = DefaultServerDependencies::new(self.config.clone())
+        // Boxed: a test that restarts the cell awaits several server boots,
+        // and their futures inline would overflow the test thread's stack.
+        let server = Box::pin(self.spawn_server(self.config.clone())).await;
+        self.server = Some(server);
+    }
+
+    /// Boot and serve one replica of the production hosted server with
+    /// `config` on this cell's database. [`Self::start`] runs the cell's own;
+    /// a test runs another replica of the deployment beside it.
+    async fn spawn_server(&self, config: ServerConfig) -> RunningByoServer {
+        let dependencies = Box::pin(DefaultServerDependencies::new(config.clone()))
             .await
             .expect("hosted dependencies");
         let (state, background) = dependencies.into_state_with_abort_handles();
         let sdk_tokens = Arc::clone(&state.sdk_tokens);
-        let server = Server::with_state(self.config.clone(), state)
+        let server = Box::pin(Server::with_state(config, state))
             .await
             .expect("production hosted server must accept exact restricted principals");
         let acp_url = server.acp_bind_addr().map(|addr| format!("ws://{addr}/acp/v1/connect"));
@@ -10489,20 +10507,25 @@ impl ByoCell {
                 .await
         });
         self.record(format!("serving {base} acp={acp_url:?}"));
-        self.server = Some(RunningByoServer {
+        RunningByoServer {
             base,
             acp_url,
             sdk_tokens,
             shutdown: Some(shutdown),
             handle: Some(handle),
             background,
-        });
+        }
     }
 
     /// Stop the server the way production does, and its background workers
     /// (the hosted job runners and the local executor loop) with it.
     async fn stop(&mut self) {
-        let mut server = self.server.take().expect("the cell serves");
+        let server = self.server.take().expect("the cell serves");
+        Box::pin(Self::stop_server(server)).await;
+    }
+
+    /// Stop one replica the way production does.
+    async fn stop_server(mut server: RunningByoServer) {
         if let Some(shutdown) = server.shutdown.take() {
             let _ = shutdown.send(());
         }
@@ -10539,7 +10562,20 @@ impl ByoCell {
         auth: ByoAuth<'_>,
         body: Option<serde_json::Value>,
     ) -> (StatusCode, serde_json::Value) {
-        let url = format!("{}{path}", self.server().base);
+        let base = self.server().base.clone();
+        self.send_to(&base, method, path, auth, body).await
+    }
+
+    /// [`Self::send`] to the replica serving `base`.
+    async fn send_to(
+        &self,
+        base: &str,
+        method: reqwest::Method,
+        path: &str,
+        auth: ByoAuth<'_>,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let url = format!("{base}{path}");
         let mut request =
             self.client.request(method.clone(), url).header("host", "agent-harbor.com");
         request = match auth {
@@ -10808,6 +10844,31 @@ impl ByoCell {
         teardown(&self.admin, &self.names).await;
         self.admin.close().await;
         self.fixture.release().await;
+    }
+}
+
+/// Run a hosted scenario whose future is too large for a test thread's stack
+/// (several server boots and restarts in one body) on a thread with room for
+/// it, with its own multi-threaded runtime, re-raising its panic.
+fn run_large_scenario<F, Fut>(scenario: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()>,
+{
+    let outcome = std::thread::Builder::new()
+        .name("large-hosted-scenario".to_string())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("build the scenario runtime")
+                .block_on(scenario())
+        })
+        .expect("spawn the scenario thread")
+        .join();
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
     }
 }
 
@@ -11981,6 +12042,88 @@ async fn hosted_byo_manager_harness_sdk_token_is_never_stored_in_plaintext() {
     assert!(
         finished.contains("AH_TASK_ID") && finished.contains("manager-harness"),
         "the finished command keeps what it was, only without credential values: {finished}"
+    );
+}
+
+/// An SDK token verifies on every replica of its deployment and after a
+/// restart (Batch S2, item 2;
+/// `issues/2026-10-14-an-sdk-token-verifies-only-on-the-server-process-that-minted-it.org`).
+///
+/// A token minted by one replica is accepted by a second replica of the same
+/// deployment and by the first one after it restarts, because every replica
+/// signs with the deployment's `AH_SDK_TOKEN_HMAC_KEY`. A replica configured
+/// with another key refuses it, so the acceptance is the key's doing.
+#[test]
+fn hosted_byo_sdk_tokens_verify_on_every_replica_and_after_a_restart() {
+    run_large_scenario(hosted_byo_sdk_tokens_verify_on_every_replica_and_after_a_restart_scenario);
+}
+
+async fn hosted_byo_sdk_tokens_verify_on_every_replica_and_after_a_restart_scenario() {
+    let mut cell = ByoCell::new("s2-sdk-token-replicas", false).await;
+    let (task_id, _session) = cell.create_task(&cell.a, "S2: a task the SDK reads").await;
+    let token = cell.sdk_token(&cell.a, &task_id);
+    let budget = format!("/api/v1/tasks/{task_id}/budget");
+
+    let minting = cell.server().base.clone();
+    let (on_minting, minting_body) = cell
+        .send_to(
+            &minting,
+            reqwest::Method::GET,
+            &budget,
+            ByoAuth::Sdk(&token),
+            None,
+        )
+        .await;
+    let replica = cell.spawn_server(cell.config.clone()).await;
+    let (on_replica, replica_body) = cell
+        .send_to(
+            &replica.base,
+            reqwest::Method::GET,
+            &budget,
+            ByoAuth::Sdk(&token),
+            None,
+        )
+        .await;
+    cell.stop().await;
+    cell.start().await;
+    let (after_restart, restart_body) = cell.get(&budget, ByoAuth::Sdk(&token)).await;
+
+    let mut foreign_config = cell.config.clone();
+    foreign_config.platform.sdk_token_key =
+        ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x11u8; 32]);
+    let foreign = cell.spawn_server(foreign_config).await;
+    let (on_foreign, foreign_body) = cell
+        .send_to(
+            &foreign.base,
+            reqwest::Method::GET,
+            &budget,
+            ByoAuth::Sdk(&token),
+            None,
+        )
+        .await;
+    ByoCell::stop_server(replica).await;
+    ByoCell::stop_server(foreign).await;
+    cell.finish().await;
+
+    assert_eq!(
+        on_minting,
+        StatusCode::OK,
+        "the minting replica: {minting_body}"
+    );
+    assert_eq!(
+        on_replica,
+        StatusCode::OK,
+        "another replica of the deployment: {replica_body}"
+    );
+    assert_eq!(
+        after_restart,
+        StatusCode::OK,
+        "the minting replica after a restart: {restart_body}"
+    );
+    assert_eq!(
+        on_foreign,
+        StatusCode::UNAUTHORIZED,
+        "a server with another signing key accepted the token: {foreign_body}"
     );
 }
 

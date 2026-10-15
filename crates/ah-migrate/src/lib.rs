@@ -2372,6 +2372,7 @@ const SERVING_ALLOWED: &[&str] = &[
     "AH_MANAGED_EXECUTOR_ENABLED",
     "AH_MARKETING_ROOT",
     "AH_PUBLIC_BASE_URL",
+    "AH_SDK_TOKEN_HMAC_KEY",
     "AH_SERVING_DATABASE_URL",
     "AH_WORKER_DATABASE_URL",
     "AH_SMTP_FROM",
@@ -2389,6 +2390,9 @@ const SERVING_REQUIRED: &[&str] = &[
     "AH_WORKER_DATABASE_URL",
     "AH_MAINTENANCE_DATABASE_URL",
     ORG_CONTEXT_HMAC_KEY_ENV,
+    // Signs SDK tokens, so every replica verifies every other replica's,
+    // before and after a restart (specs/Task-Orchestration-SDK.md).
+    "AH_SDK_TOKEN_HMAC_KEY",
 ];
 const SERVING_FORBIDDEN: &[&str] = &[
     "DATABASE_URL",
@@ -2796,9 +2800,31 @@ mod tests {
                  AH_WORKER_DATABASE_URL=postgresql://worker:{secret}@db/app\n\
                  AH_MAINTENANCE_DATABASE_URL=postgresql://jit:{secret}@db/app\n\
                  {ORG_CONTEXT_HMAC_KEY_ENV}={TEST_ORG_CONTEXT_KEY_HEX}\n\
+                 AH_SDK_TOKEN_HMAC_KEY={secret}\n\
                  AH_JWT_SECRET={secret}\n"
             ),
         );
+        // Batch S2: every replica signs SDK tokens with one key; a serving
+        // file without it is refused before anything starts.
+        for required in ["AH_SDK_TOKEN_HMAC_KEY"] {
+            let without = env_file(
+                &directory,
+                &format!("serving-without-{required}.env"),
+                &std::fs::read_to_string(&serving)
+                    .expect("read serving fixture")
+                    .lines()
+                    .filter(|line| !line.starts_with(&format!("{required}=")))
+                    .map(|line| format!("{line}\n"))
+                    .collect::<String>(),
+            );
+            assert_eq!(
+                preflight_credential_files(&migration, &without),
+                Err(PreflightError::MissingVariable {
+                    plane: "serving",
+                    variable: required,
+                })
+            );
+        }
 
         let report = preflight_credential_files(&migration, &serving).expect("preflight");
         let rendered = serde_json::to_string(&report).expect("serialize report");

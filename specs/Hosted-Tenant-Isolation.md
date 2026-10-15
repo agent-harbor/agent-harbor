@@ -730,7 +730,10 @@ against the hosted API, with credentials the command carries after placement:
   after a restart mints its own, and a command still waiting for delivery
   carries that one instead of the stopped server's. The token expires with
   the dispatch (24 hours, the command's TTL), and the command keeps no
-  credential value once it finishes;
+  credential value once it finishes. Every replica signs SDK tokens with the
+  deployment's `AH_SDK_TOKEN_HMAC_KEY`, so a token verifies on whichever
+  replica the front door routes the harness to, and after a restart; a
+  hosted server refuses to boot without the key;
 - the API base, which is the canonical front-door origin plus `/api/v1`, never
   the server's loopback (`AH_SDK_BASE_URL`);
 - `AH_TASK_ID`;

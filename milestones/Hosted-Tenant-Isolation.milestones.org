@@ -874,6 +874,9 @@
     - [ ] An executor's credentials are not plaintext in its durable command
       while it runs
       ([[file:../issues/2026-10-14-an-executors-credentials-are-plaintext-in-its-durable-command-while-it-runs.org][issue]]).
+    - [X] SDK tokens are signed with the deployment's =AH_SDK_TOKEN_HMAC_KEY=, so
+      they verify on every replica and after a restart; a hosted server refuses
+      to boot without it (Batch S2).
     - [X] ACP =session/list= lists exactly the REST listing for the caller (its
       active team and the organization-level sessions), and a live ACP
       subscription stops within a second of its caller's membership being
@@ -897,6 +900,9 @@
       status: passing
     - test_name: hosted_byo_manager_harness_sdk_token_is_never_stored_in_plaintext
       description: the assignment's stored request holds no SDK token; after a restart the queued command carries a token the restarted server accepts; the finished command keeps no credential value
+      status: passing
+    - test_name: hosted_byo_sdk_tokens_verify_on_every_replica_and_after_a_restart
+      description: a token one replica minted is accepted by another replica and by the first after a restart; a server with another key refuses it
       status: passing
     - test_name: hosted_byo_acp_session_list_is_scoped_to_the_callers_active_team
       description: ACP session/list returns exactly REST's listing for the caller, never another team's or org's session, whatever tenantId the client sends

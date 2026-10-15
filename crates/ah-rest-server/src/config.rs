@@ -168,6 +168,14 @@ pub struct PlatformConfig {
     #[serde(skip)]
     pub org_context_signer: Option<ah_platform_api::security::OrgContextSigner>,
 
+    /// The deployment-shared key that signs SDK tokens, so a token any replica
+    /// mints verifies on every replica and after a restart. Sourced only from
+    /// `AH_SDK_TOKEN_HMAC_KEY` (exactly 32 bytes, hex or base64); never from
+    /// TOML. Required in a real-hosted deployment; elsewhere a server signs
+    /// with a key of its own. Its `Debug` implementation redacts the key.
+    #[serde(skip)]
+    pub sdk_token_key: Option<crate::sdk_auth::SdkTokenKey>,
+
     /// The enterprise-SSO key-encryption key (KEK) `(kek_bytes, kek_id)` used to
     /// envelope-encrypt per-org SSO client secrets (M15-G2). Decoded from
     /// `SSO_SECRETS_KEK` (hex/base64 32 bytes) + `SSO_SECRETS_KEK_ID`. The
