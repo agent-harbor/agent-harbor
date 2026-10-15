@@ -110,7 +110,10 @@ fn owner(log: &UnitLog) -> Result<(), String> {
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let _entered = runtime.enter();
     let native = std::fs::read(crate::test_tools::tool("sleep")?).map_err(|e| e.to_string())?;
-    let (_dir, plan) = planned_with(&native, &["600"])?;
+    // Staged as `sleep`, not `tool`: the dev shell's `sleep` is a symlink to
+    // multi-call `coreutils`, which reads `argv[0]` and exits at once under
+    // any other name, so `600` would not be a sleeping child at all.
+    let (_dir, plan) = super::planned_named(&native, &["600"], "sleep")?;
     let child = child(&plan)?;
     let reaper = ReaperExecutable::Path(crate::test_reaper::reaper_executable()?);
     let options = |linux_cgroup| HostOptions {
