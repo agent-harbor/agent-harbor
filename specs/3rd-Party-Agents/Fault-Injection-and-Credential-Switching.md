@@ -1256,23 +1256,48 @@ Examples of retry-triggering synthetic faults:
 Use this path when the agent does not dynamically re-read credentials, when auth has already been
 materialized into an in-flight request, or when the agent is closed-source and unproven.
 
-The proxy-auth path holds the local agent response open while AH retries upstream with another
-credential:
+The proxy-auth path holds the local agent response open while AH either waits out a short
+5-hour session limit reset or retries upstream with another policy-permitted credential:
 
 1. Buffer the request body and compute a request fingerprint.
 2. Detect the upstream fault before any response bytes are streamed back to the agent.
-3. Select a healthy credential for the same provider/model entitlement.
-4. Rebuild provider auth headers, cookies, SigV4 signatures, OAuth bearer tokens, or subscription
+3. **Evaluate the 5-hour session limit wait-out policy (`wait-out-session-limit-up-to = N` minutes)**:
+   - Extract the rate/usage limit reset timestamp $t_{\text{reset}}$ from upstream response headers
+     (`anthropic-ratelimit-*-reset`, `x-ratelimit-reset-*`, `Retry-After`), structured error body
+     fields (`resets_at`, `reset_at`, `resets_in_seconds`), or `HealthTelemetry::rate_limits.reset_at`.
+   - If the fault is a rolling session limit and $\Delta t = t_{\text{reset}} - t_{\text{now}} \le N$
+     minutes, **hold the request and wait out the limit** on the current `associated_account`
+     (emitting `SessionWaitingForRateLimitReset` so anti-halting and slow-session watchdogs pause
+     during the wait), then replay the request with the **same** credential to preserve per-account
+     prompt-cache locality
+     ([Prompt Caching Across Providers and Agents](Prompt-Caching.md#per-account-prompt-cache-isolation-and-empirical-mitm-research-protocol)).
+4. **Select a policy-permitted alternate credential (when $\Delta t > N$ minutes, $N = 0$, or the
+   fault is an auth failure / weekly cap)**:
+   - Reload dynamic alternates from `DynamicCredentialSource` and filter candidates by:
+     (a) same provider, auth mode, and billing model; **and**
+     (b) the session's **effective repository LLM policy**
+     ($\text{EffectiveProviders}(S) \cap \text{EffectiveAccounts}(S)$, computed as the intersection
+     over the remaining repositories in the session's workspace view; see
+     [Credentials Management → Repository-Scoped Provider and Account Routing & Restrictions](../Credentials-Management.md#repository-scoped-provider-and-account-routing--restrictions)).
+   - Never select an account excluded by the session's repository policy; if no policy-permitted
+     alternate exists, fail closed naming the restricting repositories.
+5. Rebuild provider auth headers, cookies, SigV4 signatures, OAuth bearer tokens, or subscription
    tokens in the proxy.
-5. Replay the exact same inference request upstream with the new credential.
-6. Stream the successful response to the local agent as if no credential switch occurred.
+6. **Update the session's durable `associated_account`** (in `SessionManager`, `SessionRecord`, and
+   `.ahr` via `SessionAccountSwitched`) so subsequent turns, forks, crash recoveries, and
+   `switch-os` executor migrations stay bound to the new account.
+7. Replay the exact same inference request upstream with the new credential.
+8. Stream the successful response to the local agent as if no credential switch occurred.
 
 This path needs strict guardrails:
 
 - Only replay idempotent inference requests whose body has not changed.
 - Do not replay after a partial upstream response has already been sent to the agent.
-- Use a per-request retry budget and account health delay periods.
-- Preserve provider request IDs, status codes, and retry metadata in AH events.
+- Enforce the session's effective repository `allowed_providers` and `allowed_accounts` on both
+  static and dynamically reloaded alternates.
+- Use a per-request retry budget, `wait-out-session-limit-up-to` deadline, and account health delay
+  periods.
+- Preserve provider request IDs, status codes, reset timestamps, and retry metadata in AH events.
 - Hash or redact all credential material before logging.
 
 ## Experiment Matrix
@@ -1284,23 +1309,26 @@ Every experiment must run under transparent proxy injection and must record:
 - Redacted auth fingerprint per request.
 - Request count, retry delay, and final terminal status.
 - Synthetic fault payload and headers.
-- AH `LlmRequest`/capture events.
+- AH `LlmRequest`/capture events (including `CacheObservation` token counts for cache-affinity
+  runs).
 - Session-file error marker path and byte offset, not raw session content.
 
 Required scenarios:
 
-| ID  | Scenario                          | Backend behavior                                             | Expected classification                                      |
-| --- | --------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------ |
-| F0  | Capture sentinel                  | Return a known success from backend                          | Abort if no capture or if real upstream is reached.          |
-| F1  | One transient 500 then success    | First request 500, second request success                    | Retry count and delay measured.                              |
-| F2  | Persistent 505                    | Always return 505                                            | Retry budget exhausted or permanent halt classified.         |
-| F3  | Temporary 429                     | 429 with short retry header/info, then success               | Retry and delay handling measured.                           |
-| F4  | Subscription or quota exhausted   | Provider-shaped usage/quota/weekly/monthly limit             | Credential marked unhealthy; agent should not loop forever.  |
-| F5  | Expired auth with credential swap | First request 401/403, AH switches local selected credential | Determines whether the agent dynamically re-reads auth.      |
-| F6  | Proxy-side credential switch      | First upstream credential fails, proxy retries with another  | Agent receives success without seeing the credential switch. |
-| F7  | Mid-stream failure                | SSE starts, then emits provider error or drops connection    | Measures stream retry versus halt behavior.                  |
+| ID  | Scenario                                      | Backend behavior                                                                     | Expected classification                                                                 |
+| --- | --------------------------------------------- | ------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------- |
+| F0  | Capture sentinel                              | Return a known success from backend                                                  | Abort if no capture or if real upstream is reached.                                     |
+| F1  | One transient 500 then success                | First request 500, second request success                                            | Retry count and delay measured.                                                         |
+| F2  | Persistent 505                                | Always return 505                                                                    | Retry budget exhausted or permanent halt classified.                                    |
+| F3  | Temporary 429                                 | 429 with short retry header/info, then success                                       | Retry and delay handling measured.                                                      |
+| F4  | Subscription or quota exhausted               | Provider-shaped usage/quota/weekly/monthly limit                                     | Credential marked unhealthy; agent should not loop forever.                             |
+| F5  | Expired auth with credential swap             | First request 401/403, AH switches local selected credential                         | Determines whether the agent dynamically re-reads auth.                                 |
+| F6  | Proxy-side credential switch                  | First upstream credential fails, proxy retries with another permitted account        | Agent receives success; `associated_account` updated; unauthorized accounts skipped.    |
+| F7  | Mid-stream failure                            | SSE starts, then emits provider error or drops connection                            | Measures stream retry versus halt behavior.                                             |
+| F8  | 5-hour session limit wait-out ($\Delta t \le N$) vs switch ($\Delta t > N$) | 429 with session-limit reset timestamp $\le N$ min vs $> N$ min | Waits out and retries same account when $\Delta t \le N$; switches account when $> N$. |
+| F9  | Two-account prompt-cache affinity ($A \to A$ vs $A \to B$) | Replay ≥4,096-token prefix on same account $A$ vs alternate account $B$ | Measures per-account `cache_read_input_tokens` / `cached_tokens` isolation via MITM.    |
 
-The test harness should make F0 mandatory before F1-F7. This prevents the Codex bypass observed on
+The test harness should make F0 mandatory before F1-F9. This prevents the Codex bypass observed on
 2026-05-20 from recurring unnoticed.
 
 ## Session-File Scanning

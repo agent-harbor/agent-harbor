@@ -1,0 +1,291 @@
+#+TITLE: Repository Account Routing, Session Account Affinity, and Limit Wait-Out Milestones
+
+* Document
+:PROPERTIES:
+:status: planned
+:last_updated: 2026-10-15
+:current_milestone: RAR1
+:executive_summary: Repository-scoped LLM provider and account routing across Manager-reduced workspaces, durable session-to-account affinity across fork/crash/migration for prompt-cache preservation, and configurable 5-hour session limit wait-out before runtime credential switching.
+:next_steps: Execute RAR1 (provider prompt-caching account-boundary research & MITM probe) and RAR2 (per-repository LLM policy schema & intersection resolver) in parallel, then proceed to RAR3, RAR4, RAR5, and RAR6.
+:END:
+
+* Introduction
+:PROPERTIES:
+:initiative_goals: Support per-repository LLM provider and account restrictions across Manager-reduced workspaces, durable session-to-account affinity across fork/crash/migration for prompt-cache preservation, and configurable 5-hour session limit wait-out before runtime credential switching.
+:related_specs: specs/Credentials-Management.md, specs/Workspace-Repositories.md, specs/Execution-Profiles.md, specs/Manager-Agent.md, specs/Session-Lifecycle.md, specs/Session-Leadership-Migration.md, specs/3rd-Party-Agents/Prompt-Caching.md, specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md, specs/Configuration.md
+:END:
+
+Users of Agent Harbor often manage multiple LLM accounts across different providers (e.g., personal subscriptions, Company A enterprise accounts, Company B API keys) while working across heterogeneous repositories—some open-source, some personal and private, and some proprietary and governed by strict corporate data-handling policies.
+
+In Agent Harbor, a workspace is a collection of repositories (optionally governed by a workspace repository). When a task starts, a Manager session typically triages the work and reduces the workspace to a focused subset of repositories before launching or handing off to implementation agents. Once reduced, the **remaining list of repositories** in the session's workspace view defines the code that the implementation session can actually read and modify.
+
+This campaign delivers end-to-end repository-scoped provider and account governance, durable session-to-account affinity for prompt-cache preservation, and configurable 5-hour session limit wait-out semantics:
+
+1. **Provider Prompt-Cache Account-Boundary Research (Upstream Docs + Empirical MITM)**:
+   Audit upstream documentation across Anthropic (Claude), OpenAI (Codex), Google (Gemini), and xAI, and run empirical two-account MITM experiments via =llm-api-proxy raw-tls-mitm-launch= to verify how price-determining prompt caches are partitioned per account/organization and how cache TTLs interact with 5-hour session rate-limit wait-outs.
+2. **Per-Repository Provider & Account Restrictions and Routing Rules**:
+   Allow each repository (via =.agents/config.toml= =[repo.llm-policy]=, workspace manifest =.agents/projects.toml= / =.agents/workspace.toml=, or =~/.config/agent-harbor/config.toml= =[[credentials.routing.rules]]=) to restrict:
+   - Which LLM providers are allowed to see the repository's code (=allowed-providers=).
+   - Which specific named LLM accounts are allowed to see the repository's code (=allowed-accounts=).
+   Compute the effective allowed providers and accounts for any session as the **intersection** across the session's **remaining** (non-parked) repositories (=EffectiveProviders(S)= and =EffectiveAccounts(S)=), enforce security-critical monotonic narrowing across the configuration hierarchy, and fail closed with repository-origin diagnostics when the intersection is empty.
+3. **Manager-to-Implementer Workspace Reduction & Launch Credential Selection**:
+   Re-evaluate the effective provider/account intersection over the remaining repository set whenever a Manager session reduces the workspace for an implementation sub-session (or when a session view / =ah repo select= narrows visible repos), and enforce those constraints in =ah-credentials= initial account selection across all strategies (including =OnlyAccount= and =PolicyFallbackMostRecentlyUsed=).
+4. **Durable Session-to-Account Affinity Across Fork, Crash Restore, and Executor Migration**:
+   Associate every session durably with its selected LLM account (=SessionRecord.associated_account= and =associated_provider=), wire live =concurrent_sessions= counts into =AccountCandidate= scoring, and preserve =associated_account= when a session is **forked** (=SessionForker=, native CLI/ACP fork, =--btw=, =--seed-from=), **restored after a crash** (=Dormant= $\to$ =Resuming= $\to$ =Live=), or **migrated to another executor** (=ah agent command switch-os=).
+5. **Automated Credential Switcher 5-Hour Session Limit Wait-Out & Policy-Filtered Runtime Switching**:
+   Configure the automated credential switcher (=[credentials.switching] wait-out-session-limit-up-to = N= minutes) so that when a session's associated account hits a 5-hour session window limit (or rolling quota window):
+   - If the limit reset is $\le N$ minutes away, the proxy **waits out** the reset (emitting =SessionWaitingForRateLimitReset=, pausing anti-halting/slow-session watchdogs, and preserving =associated_account= and its prompt cache).
+   - If the limit reset is $> N$ minutes away (or unknown), the proxy switches to an alternate account strictly within the session's =EffectiveAccounts(S)= and atomically updates =SessionRecord.associated_account= (emitting =SessionAccountSwitched=).
+6. **CLI, REST, TUI, and WebUI Surfacing**:
+   Surface effective repository LLM policies, =associated_account= lineage, live rate-limit wait-out countdowns, and account-switch audit trails across CLI (=ah credentials=, =ah session show=, =ah execution-profile preview=), REST API, TUI, and WebUI.
+
+* Milestones
+
+** RAR1: Provider Prompt-Caching Account-Boundary Research (Upstream Docs + Empirical MITM)
+:PROPERTIES:
+:status: planned
+:depends_on: none
+:complexity: medium
+:END:
+
+Conduct the upstream documentation review and empirical MITM research required to establish exact per-provider prompt-caching isolation boundaries (per-account / per-organization / per-subscription) and cache TTL behavior across rate-limit wait-outs, and provide reproducible MITM probe tooling and hermetic verification tests.
+
+*** Deliverables
+
+- [ ] **Upstream Provider Documentation Audit**: Review and cite official prompt-caching documentation for Anthropic (Claude Messages API / Claude Code OAuth & API keys, =cache_control= 5m and 1h TTLs, organization/workspace isolation), OpenAI (Responses API / Chat Completions =prompt_cache_key=, =cached_tokens=, organization/project scoping), Google (Gemini implicit and explicit context caching =cachedContentTokenCount=), and xAI (Grok prefix caching), and update the provider table in =specs/3rd-Party-Agents/Prompt-Caching.md= (§ Per-Account Prompt-Cache Isolation and Empirical MITM Research Protocol).
+- [ ] **MITM Empirical Probe Script (=scripts/probe_account_cache_affinity.py=) and Justfile Target**: Implement =scripts/probe_account_cache_affinity.py= (and =just probe-account-cache-affinity=) that orchestrates =llm-api-proxy raw-tls-mitm-launch= across three sequences on an identical $> 4{,}096$-token prefix: (1) same-account control ($A \to A$), (2) cross-account switch ($A \to B$) measuring cache-miss cost multiplier, and (3) same-account wait-out (=A -> (wait Δt) -> A=) measuring TTL survival vs. expiry, emitting JSON and Markdown reports compatible with =CacheObservation= and MITM =SessionSummary=.
+- [ ] **Account-Attributed Cache Telemetry in =ah-llm-cost= & =llm-api-proxy=**: Extend =CacheObservation= (or add =AccountCacheTransitionObservation= in =crates/ah-llm-cost/src/usage.rs=) to record =account_id=, =previous_account_id=, =account_switched: bool=, and =cross_account_cache_cold_reset: bool= when an account transition occurs mid-session.
+- [ ] **Empirical Findings Recorded in Spec**: Run the probe against configured provider accounts (when credentials are present on the host) and against deterministic multi-tenant upstream provider simulators in CI, recording the resulting JSON summary and empirical conclusions in =specs/3rd-Party-Agents/Prompt-Caching.md=.
+
+*** Verification
+
+- test_name: test_cross_account_cache_transition_telemetry_and_cold_reset_detection
+  file: crates/ah-llm-cost/src/usage.rs
+  description: Unit test verifying that sequential Turn 1 (Account A, cache_creation_tokens=4200, cache_read_tokens=0) -> Turn 2 (Account A, cache_read_tokens=4200) vs Turn 2 (Account B, cache_creation_tokens=4200, cache_read_tokens=0) accurately computes cache_hit_ratio, identifies cross_account_cache_cold_reset on the A->B transition, and calculates the exact token-cost delta between preserving Account A vs switching to Account B.
+  status: pending
+  vacuity_guard: Asserts concrete non-zero token counts (4200 creation tokens on Turn 1 and A->B Turn 2; 4200 read tokens on A->A Turn 2) and verifies that cost_delta_usd > 0 with exact numeric bounds.
+  negative_control: Verifies that when Turn 2 remains on Account A with cache_read_tokens=4200, account_switched is false and cross_account_cache_cold_reset is false.
+  falsifying_mutation: Ignoring previous_account_id or failing to reset expected cache state on account change causes cross_account_cache_cold_reset to remain false on the A->B cold turn.
+  allowed_mocks: none
+
+- test_name: test_mitm_two_account_cache_isolation_probe_end_to_end
+  file: crates/llm-api-proxy/tests/account_cache_affinity_mitm_test.rs
+  description: Integration test launching llm-api-proxy in MITM/proxy mode against a local multi-account provider simulator that partitions prompt caches by Authorization bearer token (Account A vs Account B) and enforces a configurable TTL, exercising the A->A control, A->B switch, and A->(wait)->A sequences and verifying the captured JSONL ledger and summary report.
+  status: pending
+  vacuity_guard: Asserts that the proxy forwards real HTTP requests over loopback, captures >= 6 request/response pairs in the MITM ledger, records cache_read_tokens == 4096 on A->A Turn 2, and records cache_read_tokens == 0 with cache_creation_tokens == 4096 on A->B Turn 2.
+  negative_control: Asserts that sending Account A's bearer token on Turn 2 hits the warm cache while sending Account B's bearer token on the identical payload misses the cache and triggers a fresh cache write.
+  falsifying_mutation: Stripping or normalizing the Authorization header before forwarding, or failing to attribute turns to their active credential ID in the MITM summary, causes the A->A and A->B assertions to fail.
+  allowed_mocks: Local loopback HTTP provider simulator (axum/hyper) implementing per-credential prefix cache partitioning and TTL expiry.
+
+*** Modules to Study & Entry Points
+
+- =crates/ah-llm-cost/src/usage.rs=: =normalize_usage=, =CacheObservation=, =ProviderUsageFormat=
+- =crates/llm-api-proxy/src/mitm.rs=: =raw-tls-mitm-launch=, =SessionSummary=, =MitmCapture=
+- =crates/llm-api-proxy/src/proxy.rs=: =SessionManager=, =ProviderCredentialState=
+- =specs/3rd-Party-Agents/Prompt-Caching.md=
+- =specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md=
+
+** RAR2: Per-Repository LLM Provider & Account Policy Schema and Intersection Resolver
+:PROPERTIES:
+:status: planned
+:depends_on: none
+:complexity: medium
+:END:
+
+Define the configuration schema for per-repository LLM provider and account restrictions (=[repo.llm-policy]=, workspace manifest per-repo entries, and =[[credentials.routing.rules]]==), enforce security-critical monotonic narrowing across configuration scopes, and implement the pure intersection resolver over any remaining repository set with detailed origin diagnostics.
+
+*** Deliverables
+
+- [ ] **Configuration Schema Types (=crates/config-core= & =crates/ah-credentials=)**: Add =RepoLlmPolicyConfig= (=[repo.llm-policy]= with =allowed_providers=, =allowed_accounts=, =default_account=, =classification=), =CredentialRoutingConfig= (=[[credentials.routing.rules]]= with =name=, =match_repos=, =match_remotes=, =match_classification=, =allowed_providers=, =allowed_accounts=, =preferred_accounts=), and =CredentialSwitchingConfig= (=[credentials.switching]= with =wait_out_session_limit_up_to: Option<u64>=); move the planned section in =specs/Configuration.md= into the implemented inventory and run =just regen-config-schema=.
+- [ ] **Security-Critical Monotonic Narrowing & Pinning (=crates/config-core=)**: Register =repo.llm-policy.allowed-providers= and =repo.llm-policy.allowed-accounts= as =SecurityCriticalKey= entries with monotonic set-intersection narrowing across scopes, honour =[security].pins=, and expose provenance in =ah config --explain-security=.
+- [ ] **Remaining-Repository Intersection Resolver (=crates/ah-credentials/src/routing.rs=)**: Implement =resolve_effective_repo_llm_policy(remaining_repos, routing_rules, configured_accounts) -> Result<EffectiveRepoLlmPolicy, DisjointRepoPolicyError>= computing $\text{EffectiveProviders}(S)$ and $\text{EffectiveAccounts}(S)$ across all remaining repositories with per-repository constraint provenance (=RepoConstraintOrigin=) and actionable disjoint-policy error reporting.
+
+*** Verification
+
+- test_name: test_effective_repo_llm_policy_intersection_and_disjoint_rejection
+  file: crates/ah-credentials/src/routing.rs
+  description: Unit test verifying that resolve_effective_repo_llm_policy computes the exact intersection of allowed_providers and allowed_accounts across multiple repositories, treats unconstrained open-source repos as the universal identity element, and returns DisjointRepoPolicyError naming both offending repositories when Company A and Personal repos with disjoint allowed_accounts remain in the same workspace view.
+  status: pending
+  vacuity_guard: Tests a 3-repo workspace (oss-lib unconstrained, company-a-api allowed_accounts=["corp-a-1", "corp-a-2"], company-a-auth allowed_accounts=["corp-a-2", "corp-a-3"]) and asserts the intersection equals ["corp-a-2"], then adds personal-notes (allowed_accounts=["personal-1"]) and asserts Err(DisjointRepoPolicyError) containing both "company-a-api" and "personal-notes".
+  negative_control: Verifies that removing "personal-notes" from remaining_repos (simulating Manager repo reduction) immediately restores Ok(EffectiveRepoLlmPolicy) with allowed_accounts == ["corp-a-2"].
+  falsifying_mutation: Using set union instead of set intersection, or failing to filter allowed_accounts by EffectiveProviders, causes the 3-repo intersection or disjoint-rejection assertion to fail.
+  allowed_mocks: none
+
+- test_name: test_repo_llm_policy_security_monotonic_narrowing_and_pins
+  file: crates/config-core/src/security.rs
+  description: Unit test verifying that a child repository .agents/config.toml can narrow allowed-providers and allowed-accounts inherited from user/workspace config (e.g. ["claude", "codex"] -> ["claude"]), but attempting to widen them (e.g. adding "gemini" when workspace restricts to ["claude"]) or override a pinned key is rejected with a SecurityPolicyViolation diagnostic.
+  status: pending
+  vacuity_guard: Asserts both that a narrowing child config succeeds with effective set ["claude"] and that a widening child config returns Err with the offending key path and scope origin.
+  negative_control: Verifies that non-security-critical keys in the same config merge via normal precedence without triggering monotonic set-intersection errors.
+  falsifying_mutation: Replacing intersection merge with last-writer-wins in config-core causes the widening child config to succeed and fail the test.
+  allowed_mocks: none
+
+*** Modules to Study & Entry Points
+
+- =crates/config-core/src/schema_gate.rs=
+- =crates/config-core/src/lib.rs=
+- =crates/ah-credentials/src/types.rs=: =CredentialsConfig=, =Account=
+- =specs/Configuration.md=
+- =specs/Credentials-Management.md=
+
+** RAR3: Manager-to-Implementer Workspace Repository Reduction & Launch Credential Selection
+:PROPERTIES:
+:status: planned
+:depends_on: RAR2
+:complexity: large
+:END:
+
+Connect workspace repository reduction (by a Manager session, =--repo= session view, or =ah repo select=) to =ExecutionProfile= contract resolution and =ah-credentials= launch account selection so that implementation sessions derive their allowed providers and accounts strictly from the **remaining** repositories in the reduced workspace.
+
+*** Deliverables
+
+- [ ] **Remaining-Repository Extraction from Session Views (=crates/ah-core= & =crates/ah-execution-profiles=)**: Enumerate the remaining (visible, non-parked) repositories when resolving a workspace for an implementation session (excluding parked repos in =<session-root>/.ah-parked/<repo-id>=), pass their metadata into =resolve_execution_contract=, and re-evaluate the intersection before restoring any parked repository via =ah repo select --add=.
+- [ ] **Policy-Constrained Initial Account Selection (=crates/ah-credentials/src/selection.rs=)**: Extend =select_assignments= and =resolve_account= to filter =AccountCandidate= inputs by $\text{EffectiveProviders}(S) \cap \text{EffectiveAccounts}(S)$ before scoring, =OnlyAccount= shortcuts, or =PolicyFallbackMostRecentlyUsed= fallbacks, failing closed when no permitted account exists.
+- [ ] **Execution Contract Persistence (=crates/ah-execution-profiles/src/contract.rs=)**: Persist =remaining_repositories=, =allowed_providers=, =allowed_accounts=, and =associated_account= on =ResolvedExecutionContract=, and surface =ContractError::DisjointRepositoryLlmPolicy= during admission and =ah execution-profile preview=.
+
+*** Verification
+
+- test_name: test_selection_respects_repo_policy_across_only_account_and_mru_fallback
+  file: crates/ah-credentials/src/selection.rs
+  description: Unit test verifying that select_assignments filters candidates by EffectiveRepoLlmPolicy before OnlyAccount shortcut and PolicyFallbackMostRecentlyUsed fallback, refusing a single configured personal account when the repo requires a corporate account, and selecting the permitted corporate account when multiple accounts exist.
+  status: pending
+  vacuity_guard: Verifies both (1) single disallowed account -> zero assignments + explicit policy rejection, and (2) [personal-claude (higher health score), corp-claude (permitted)] -> selects corp-claude.
+  negative_control: Without EffectiveRepoLlmPolicy (or with an unconstrained policy), select_assignments selects personal-claude due to its higher health/headroom score.
+  falsifying_mutation: Applying the single-candidate OnlyAccount shortcut prior to EffectiveRepoLlmPolicy filtering causes case (1) to erroneously assign personal-claude to the corporate repo.
+  allowed_mocks: none
+
+- test_name: test_manager_workspace_reduction_unblocks_implementation_session_account_routing
+  file: crates/ah-execution-profiles/tests/repo_policy_reduction_test.rs
+  description: Integration test modeling a multi-repo workspace containing repo-personal (allowed-accounts = ["personal-claude"]), repo-company-a (allowed-accounts = ["company-a-claude"]), and repo-shared-oss (unconstrained), verifying that launching an implementation session on the unreduced workspace fails closed with DisjointRepositoryLlmPolicy, whereas after the Manager reduces the workspace to [repo-company-a, repo-shared-oss] (parking repo-personal), admission succeeds and binds associated_account = "company-a-claude".
+  status: pending
+  vacuity_guard: Asserts on the resolved ResolvedExecutionContract fields remaining_repositories == ["repo-company-a", "repo-shared-oss"], allowed_accounts == Some(["company-a-claude"]), and associated_account == Some("company-a-claude").
+  negative_control: Asserts that attempting to restore parked repo-personal into that active session via repo selection is rejected because associated_account ("company-a-claude") is not in repo-personal's allowed_accounts.
+  falsifying_mutation: Computing the policy intersection over all workspace repos instead of the reduced remaining_repositories causes the reduced implementation session launch to fail with DisjointRepositoryLlmPolicy.
+  allowed_mocks: none
+
+*** Modules to Study & Entry Points
+
+- =crates/ah-credentials/src/selection.rs=: =score_account=, =select_assignments=, =AccountCandidate=, =SelectionReason=
+- =crates/ah-execution-profiles/src/contract.rs=: =resolve_execution_contract=, =ResolvedExecutionContract=, =ContractError=
+- =specs/Workspace-Repositories.md= (§ Full workspace starting points and session views)
+- =specs/Manager-Agent.md= (§ Workspace Repository Reduction and LLM Account Routing)
+- =specs/Execution-Profiles.md=
+
+** RAR4: Durable Session-to-Account Affinity Across Fork, Crash Restore, and Executor Migration
+:PROPERTIES:
+:status: planned
+:depends_on: RAR1, RAR3
+:complexity: large
+:END:
+
+Persist the session-to-account association (=associated_account= and =associated_provider=) in =SessionRecord= and =.ahr= archives, wire live =concurrent_sessions= accounting into credential selection, and preserve =associated_account= across session forks, crash recovery, and cross-executor leadership migration (=switch-os=).
+
+*** Deliverables
+
+- [ ] **Durable =SessionRecord= Schema & Live =concurrent_sessions= Accounting (=crates/ah-local-db= & =crates/ah-credentials=)**: Add =associated_account=, =associated_provider=, and =effective_allowed_accounts= to =SessionRecord= in =crates/ah-local-db/src/models.rs= (with SQLite/PostgreSQL migration and =SessionStore::validate_list_schema= update) and =.ahr= metadata, and query live active session counts per account to populate =AccountCandidate.concurrent_sessions=.
+- [ ] **Fork Affinity Preservation (=crates/ah-core/src/session_forker.rs=)**: Update =SessionForker::fork_session=, =SessionForker::fork_session_in_place=, ACP =session/fork=, =--btw=, and =--seed-from= so child sessions inherit the parent's =associated_account= when permitted by the child's =EffectiveRepoLlmPolicy=, preserving the parent's warm prompt cache.
+- [ ] **Crash Restore Affinity Preservation (=crates/ah-core= & =crates/ah-local-db=)**: Re-bind =SessionRecord.associated_account= when transitioning a =Dormant= session through =Resuming= $\to$ =Live= after a daemon/host crash or =ai-restore-sessions=.
+- [ ] **Cross-Executor Leadership Migration (=switch-os=) Affinity Preservation**: Include =associated_account=, =associated_provider=, and =effective_allowed_accounts= in the =SessionLeadershipMigration= handoff payload and verify the target executor can materialize a permitted account before lease transfer.
+
+*** Verification
+
+- test_name: test_session_record_persists_associated_account_and_computes_concurrent_sessions
+  file: crates/ah-local-db/src/models.rs
+  description: Database integration test verifying that SessionRecord persists associated_account, associated_provider, and effective_allowed_accounts across create, update, list, and validate_list_schema, and that querying active sessions returns accurate per-account concurrent_sessions counts that penalize overloaded accounts in select_assignments.
+  status: pending
+  vacuity_guard: Creates 3 Live sessions on "corp-account-1" and 0 on "corp-account-2", queries live counts from SQLite, feeds them into select_assignments, and asserts "corp-account-2" wins selection.
+  negative_control: Marks the 3 sessions on "corp-account-1" as Completed and verifies its concurrent_sessions count drops to 0.
+  falsifying_mutation: Omitting associated_account from the SELECT column list in SessionStore or hardcoding concurrent_sessions = 0 breaks both schema validation and concurrency-weighted selection.
+  allowed_mocks: none
+
+- test_name: test_fork_crash_restore_and_switch_os_preserve_associated_account
+  file: crates/ah-core/src/session_forker.rs
+  description: Integration test verifying that (1) forking a session bound to "corp-account-a" binds the child session to "corp-account-a" even when "corp-account-b" has slightly higher unused quota, (2) transitioning a crashed Dormant session through Resuming -> Live restores "corp-account-a", and (3) migrating session leadership to a second executor preserves "corp-account-a" in the target executor's resumed session record.
+  status: pending
+  vacuity_guard: Asserts parent.associated_account == Some("corp-account-a"), forked_child.associated_account == Some("corp-account-a"), crash_restored.associated_account == Some("corp-account-a"), and migrated.associated_account == Some("corp-account-a").
+  negative_control: Verifies that if a forked child explicitly narrows its workspace to a repo that forbids "corp-account-a" and requires "corp-account-b", the fork re-selects "corp-account-b" and logs the policy-driven account change.
+  falsifying_mutation: Re-running unconstrained default account selection on fork, resume, or migration causes the child/resumed/migrated session to switch to "corp-account-b" and lose prompt-cache affinity.
+  allowed_mocks: none
+
+*** Modules to Study & Entry Points
+
+- =crates/ah-local-db/src/models.rs=: =SessionStore=, =SessionRecord=, =SessionStore::validate_list_schema=
+- =crates/ah-core/src/session_forker.rs=: =SessionForker::fork_session=, =SessionForker::fork_session_in_place=
+- =crates/ah-credentials/src/selection.rs=: =AccountCandidate=, =score_account=
+- =specs/Session-Lifecycle.md= (§ Resume / Continuation and Account Affinity)
+- =specs/Session-Leadership-Migration.md= (§ Migration Flow)
+
+** RAR5: Automated Credential Switcher 5-Hour Limit Wait-Out & Policy-Filtered Runtime Switching
+:PROPERTIES:
+:status: planned
+:depends_on: RAR3, RAR4
+:complexity: large
+:END:
+
+Implement configurable 5-hour session limit wait-out (=wait-out-session-limit-up-to = N= minutes) and repository-policy-filtered runtime credential switching in =llm-api-proxy= and =ah-credentials=.
+
+*** Deliverables
+
+- [ ] **5-Hour Session Limit Reset Window Detection (=crates/llm-api-proxy= & =crates/ah-credentials=)**: Parse rate-limit reset timestamps from provider HTTP 429 headers/bodies and =RateLimitInfo::reset_at= telemetry to compute $\Delta t = t_{\text{reset}} - t_{\text{now}}$, distinguishing 429 session/window rate limits from 529 overload backoffs and 401/403 auth failures.
+- [ ] **Configurable Wait-Out up to $N$ Minutes (=wait-out-session-limit-up-to=)**: Wire =[credentials.switching] wait-out-session-limit-up-to = N= (plus =--wait-out-session-limit-up-to= and =AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO=) into =SessionConfig= and =SessionManager= so resets $\le N$ minutes emit =SessionWaitingForRateLimitReset=, pause anti-halting/slow-session watchdogs, sleep until $t_{\text{reset}}$, and replay on the same =associated_account=.
+- [ ] **Policy-Filtered Runtime Account Switching & Association Update**: When $\Delta t > N$ minutes (or $N == 0$), filter alternate credentials in =DynamicCredentialSource::load_alternate_credentials= and =SessionManager::switch_to_next_credential= strictly by $\text{EffectiveProviders}(S) \cap \text{EffectiveAccounts}(S)$, reject disallowed ambient disk credentials, atomically update =SessionRecord.associated_account=, and emit =SessionAccountSwitched=.
+
+*** Verification
+
+- test_name: test_wait_out_session_limit_vs_switch_threshold_decision
+  file: crates/llm-api-proxy/src/proxy.rs
+  description: Unit test verifying the rate-limit decision function across (a) 429 with reset in 8 minutes when wait_out_session_limit_up_to = 15 -> chooses WaitOut(8m) and preserves associated_account, (b) 429 with reset in 42 minutes when wait_out_session_limit_up_to = 15 -> chooses SwitchAccount, (c) 401/403 AuthFailed -> immediately chooses SwitchAccount regardless of N, and (d) wait_out_session_limit_up_to = 0 -> immediately chooses SwitchAccount on any 429.
+  status: pending
+  vacuity_guard: Asserts exact enum variants and durations for all four cases (a)-(d) with non-zero timestamps.
+  negative_control: Verifies that at the exact boundary (reset == 15m00s with N = 15m), WaitOut is chosen, whereas at 15m01s, SwitchAccount is chosen.
+  falsifying_mutation: Inverting the <= comparison or failing to bypass wait-out on 401/403 causes the boundary or AuthFailed assertions to fail.
+  allowed_mocks: none
+
+- test_name: test_proxy_runtime_switcher_enforces_repo_policy_and_updates_associated_account
+  file: crates/llm-api-proxy/tests/credential_switching_policy_and_wait_out_test.rs
+  description: End-to-end proxy test with a simulated upstream LLM server and 3 configured accounts ("company-a-primary" initial associated_account, "personal-unrestricted" healthy but forbidden by repo policy, and "company-a-backup" healthy and permitted by repo policy), testing both (1) a 429 with short reset <= N where the proxy waits out the reset and replays on "company-a-primary" without switching, and (2) a 429 with reset > N where the proxy skips "personal-unrestricted", switches to "company-a-backup", updates SessionRecord.associated_account to "company-a-backup", and emits SessionAccountSwitched.
+  status: pending
+  vacuity_guard: Asserts on the upstream server's received Authorization headers for every turn, verifies zero requests ever carry "personal-unrestricted"'s token, and checks that SessionRecord.associated_account in SQLite equals "company-a-primary" after scenario (1) and "company-a-backup" after scenario (2).
+  negative_control: Verifies that when "company-a-backup" is removed so only "personal-unrestricted" has quota, the proxy still refuses to use "personal-unrestricted" on a 429 with reset > N.
+  falsifying_mutation: Allowing DynamicCredentialSource or switch_to_next_credential to iterate over all provider credentials without filtering by EffectiveAccounts(S) causes the proxy to send "personal-unrestricted"'s token to the upstream server and fail the test.
+  allowed_mocks: Local loopback HTTP upstream server returning scripted 429 rate-limit headers and 200 responses.
+
+*** Modules to Study & Entry Points
+
+- =crates/llm-api-proxy/src/proxy.rs=: =overload_retry_wait=, =DynamicCredentialSource::load_alternate_credentials=, =ProviderCredentialState=, =SessionConfig=, =SessionManager::prepare_session_extended=, =SessionManager::switch_to_next_credential=, =SessionManager::refresh_dynamic_credentials_for_provider=
+- =crates/ah-credentials/src/types.rs=: =RateLimitInfo=, =AccountStatus=, =HealthTelemetry=
+- =specs/Credentials-Management.md= (§ Configurable 5-Hour Session Limit Wait-Out Before Switching)
+- =specs/Session-Lifecycle.md= (§ Session Lifecycle Events)
+
+** RAR6: CLI, REST, TUI, and WebUI Surfacing & End-to-End Acceptance
+:PROPERTIES:
+:status: planned
+:depends_on: RAR4, RAR5
+:complexity: medium
+:END:
+
+Surface repository LLM policy resolution, session =associated_account= lineage, live 5-hour limit wait-out countdowns, and credential-switch history across CLI, REST API, TUI, and WebUI.
+
+*** Deliverables
+
+- [ ] **CLI Inspection & Preview Commands (=crates/ah-cli=)**: Update =ah execution-profile preview=, =ah session show <session-id>= (including =--json=), and =ah credentials select= / =status --repo <path-or-id>= to display remaining repositories, per-repository LLM policy origins, intersected =allowed_providers= / =allowed_accounts=, =associated_account=, live =concurrent_sessions=, rate-limit wait-out countdowns, and account-switch history.
+- [ ] **REST, TUI, and WebUI Surfacing (=crates/ah-rest=, =crates/ah-tui=, =webui/=)**: Include =associated_account=, =effective_allowed_accounts=, and active =rate_limit_wait_out= state in REST session DTOs, and render bound account badges, wait-out countdown indicators, and account-switch audit trails in TUI and WebUI session views.
+
+*** Verification
+
+- test_name: test_cli_execution_profile_preview_and_session_show_account_affinity_json
+  file: crates/ah-cli/tests/repo_account_routing_cli_test.rs
+  description: CLI integration test running ah execution-profile preview --json and ah session show --json across a multi-repo workspace with repository LLM policies and an active session that underwent a rate-limit wait-out and an account switch, verifying JSON output fields for remaining_repositories, allowed_providers, allowed_accounts, associated_account, and account_switch_history.
+  status: pending
+  vacuity_guard: Parses stdout as JSON and asserts exact non-empty values for .associated_account, .effective_allowed_accounts, .remaining_repositories, and .account_switch_history[0].to_account_id.
+  negative_control: Runs ah execution-profile preview on two repositories with disjoint allowed_accounts and asserts non-zero exit code plus stderr naming both conflicting repositories.
+  falsifying_mutation: Omitting associated_account or effective_allowed_accounts from the CLI/REST serialization DTOs causes the JSON field assertions to fail.
+  allowed_mocks: none
+
+*** Modules to Study & Entry Points
+
+- =crates/ah-execution-profiles/src/contract.rs=: =ResolvedExecutionContract=
+- =crates/ah-local-db/src/models.rs=: =SessionRecord=
+- =specs/CLI/credentials.md=
+- =specs/Execution-Profiles.md=
+- =specs/Session-Lifecycle.md=

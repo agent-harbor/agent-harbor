@@ -570,6 +570,38 @@ only the visible view. An agent cannot restore a parked repository; expanding th
 selection is a new preparation with a new recorded contract. Placement refuses
 dependencies/capabilities unavailable on the chosen executor.
 
+**Per-repository LLM provider and account restrictions over the reduced session view.**
+Each repository in a workspace may carry metadata restricting which LLM providers
+(`allowed-providers`) and which specific named LLM credential accounts
+(`allowed-accounts`) are allowed to see its code, plus optional classification
+attributes (`classification` ∈ `open-source` | `personal` | `proprietary`,
+`organization`, `tags`) matched by declarative routing rules
+([Credentials Management → Repository-Scoped Provider and Account Routing & Restrictions](Credentials-Management.md#repository-scoped-provider-and-account-routing--restrictions)).
+This metadata may be declared in `<repo>/.agents/config.toml` under
+`[repo.llm-policy]`, on the repository's entry in `.agents/projects.toml` /
+`.agents/workspace.toml` (`allowed-providers`, `allowed-accounts`,
+`classification`, `organization`, `tags`), in the DB repo configuration layer, or
+via user/org `[[credentials.routing.rules]]`.
+
+When a [Manager session](Manager-Agent.md) receives a task and reduces the set of
+repositories in the workspace for implementation agents (parking excluded
+repositories in `<session-root>/.ah-parked/<repo-id>`), only the **remaining list
+of repositories** in the session's active view participates in LLM provider and
+account selection:
+
+- The session's effective allowed providers and allowed accounts are the
+  **intersection** across the remaining repositories in the session view:
+  $\bigcap_{r \in \text{remaining\_repos}} \text{allowed\_providers}(r)$ and
+  $\bigcap_{r \in \text{remaining\_repos}} \text{allowed\_accounts}(r)$.
+- Parked repositories in `.ah-parked/` are hidden from the session by the sandbox
+  and are **excluded** from the intersection, so a workspace that mixes personal,
+  open-source, and company-governed repositories can still run implementation
+  sessions on a coherent subset whose allowed accounts intersect non-emptily.
+- Both session-start credential selection and runtime proxy credential switching
+  are constrained to this effective intersection; if the intersection is empty for
+  the requested agent, launch fails closed naming the conflicting repositories and
+  the configuration scopes that restricted them.
+
 ### Graph WebUI
 
 The [Graph Workflows](Graph-Workflows.md) inspector (GW10) shows projects/repos and

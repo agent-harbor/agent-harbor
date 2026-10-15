@@ -291,19 +291,38 @@ writable. Compute the dependency closure before admission and show added repos
 with their reason. A dependency outside the grant is a refusal requiring an
 explicit configuration change, not a silently widened grant.
 
+From the resolved repository closure (the remaining list of repositories visible
+to the run after project selection, parent-session narrowing, or Manager
+workspace reduction), admission computes the run's **effective LLM provider and
+account policy**: the intersection of `allowed-providers` and `allowed-accounts`
+across every repository in the visible closure, combined with any matching
+`[[credentials.routing.rules]]` from user/workspace/team/org/system scopes
+([Credentials Management → Repository-Scoped Provider and Account Routing & Restrictions](Credentials-Management.md#repository-scoped-provider-and-account-routing--restrictions)).
+Untrusted repository scopes may only narrow this set, never widen a trusted rule
+or pin. If the resulting provider or account intersection is empty for the
+profile's selected agent, admission and `execution-profile preview` refuse with a
+`disjoint-repository-llm-policy` diagnostic that lists the conflicting
+repositories and their rule origins.
+
 Resolve profile + permitted binding overrides once through the normal configuration
 engine, then authorize the resulting contract. Collection fields have schema-defined
 replace/narrow semantics; security grants are intersected, never accumulated by
 merging configuration lists. Check tenant/workspace ownership, current principal
 permissions, connector grants, credential release, policy pins, executor features,
-and spending authorization. Return field-level diagnostics and origins.
+repository LLM provider/account eligibility, and spending authorization. Return
+field-level diagnostics and origins.
 
 Persist a `ResolvedExecutionContract` with profile/binding revisions, normalized
-fields, repository commits, capability/credential grant references, policy revision,
-and launch idempotency key before dispatch. Retries recover it rather than reading
-new defaults. Current revocation/policy restrictions govern dispatch and privileged
-operations; a historical snapshot cannot revive a grant. A paused invocation may
-explicitly migrate at a safe checkpoint with changed evidence recorded.
+fields, repository commits, effective LLM `allowed_providers` and
+`allowed_accounts` (plus the bound `associated_account`), capability/credential
+grant references, policy revision, and launch idempotency key before dispatch.
+Retries, crash recoveries, forks, and cross-executor migrations recover it rather
+than reading new defaults, preserving the session's `associated_account` for
+prompt-cache affinity and enforcing the repository policy on any runtime
+credential switch. Current revocation/policy restrictions govern dispatch and
+privileged operations; a historical snapshot cannot revive a grant. A paused
+invocation may explicitly migrate at a safe checkpoint with changed evidence
+recorded.
 
 ### Caller adapters
 

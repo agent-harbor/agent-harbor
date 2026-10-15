@@ -2619,6 +2619,63 @@ executors) that feeds the third-party grant router. It is settable only at the
 system and org scopes, where it is pinned. See
 [Sandbox Profiles § Operator inputs to the gate](Sandbox-Profiles.md#operator-inputs-to-the-gate).
 
+## Planned Changes: Repository LLM Provider/Account Policy and Credential Switching
+
+☐ Add per-repository LLM provider and account governance metadata under
+`[repo.llm-policy]` (and per-repository entries in `.agents/projects.toml` /
+`.agents/workspace.toml`), declarative account-routing rules under
+`[[credentials.routing.rules]]`, and the 5-hour session-limit wait-out knob under
+`[credentials.switching]`. See
+[Credentials Management → Repository-Scoped Provider and Account Routing & Restrictions](Credentials-Management.md#repository-scoped-provider-and-account-routing--restrictions)
+and
+[Credentials Management → Configurable 5-Hour Session Limit Wait-Out Before Switching](Credentials-Management.md#configurable-5-hour-session-limit-wait-out-before-switching).
+
+```toml
+# In <repo>/.agents/config.toml, <repo>/.agents/config.user.toml, or DB repo scope:
+[repo.llm-policy]
+classification    = "proprietary"             # open-source | personal | proprietary
+organization      = "company-a"               # optional owner/org slug
+tags              = ["hipaa", "client-a"]     # optional tags matched by routing rules
+allowed-providers = ["anthropic", "openai"]   # providers allowed to see this repo's code
+allowed-accounts  = ["company-a-work"]        # accounts allowed to see this repo's code
+
+# In user, workspace, DB team, DB org, or system config:
+[[credentials.routing.rules]]
+name              = "personal-projects"
+match             = { classification = ["personal", "open-source"] }
+allowed-providers = ["anthropic", "openai", "google", "xai"]
+allowed-accounts  = ["personal"]
+
+[[credentials.routing.rules]]
+name              = "company-a-projects"
+match             = { organization = "company-a", remote-glob = "*github.com[:/]company-a/*" }
+allowed-providers = ["anthropic", "openai"]
+allowed-accounts  = ["company-a-work"]
+
+[credentials.switching]
+# Wait out a 5-hour session limit up to N minutes before switching the session's
+# associated account. If the limit reset is more than N minutes away, switch to an
+# alternate account allowed by the session's remaining repository set.
+wait-out-session-limit-up-to = "15m"
+```
+
+- **Monotonic security-critical narrowing and pins**: `repo.llm-policy.allowed-providers`
+  and `repo.llm-policy.allowed-accounts` are security-critical data-governance keys
+  (`SecurityCriticalKey`). Untrusted repository layers (`repo`, `repo-user`, and an
+  unenrolled `workspace.toml`) may **narrow** (intersect) the allowed provider and
+  account sets established by trusted layers (`System`, `DB Org`, `DB Team`, `User`,
+  `DB Workspace`, `DB Repo`), and **never widen** them. Trusted layers may pin routing
+  rules via `enforced`.
+- **Intersection across a session's remaining repositories**: When a session (such as
+  an implementation session spawned after a Manager session reduces the workspace's
+  repositories) runs over a remaining repository set $\text{RemainingRepos}(S)$, the
+  effective policy is the intersection across all $r \in \text{RemainingRepos}(S)$,
+  enforced both at session start and during runtime proxy credential switching.
+- **Flag and ENV mapping for session-limit wait-out**:
+  `--wait-out-session-limit-up-to <DURATION>` ↔ `credentials.switching.wait-out-session-limit-up-to`
+  ↔ `AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO` (declared as `Option<String>` with no
+  clap `default_value` so it participates in standard layer precedence).
+
 ## Quality-first model defaults
 
 When both AH and native agent configuration omit a model/provider choice, Agent

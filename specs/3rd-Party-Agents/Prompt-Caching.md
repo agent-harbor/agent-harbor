@@ -176,17 +176,82 @@ Between a session and a fork or rebuild launched later:
    thinking changes invalidate message caches on most models.
 7. **Platform, shell, OS version, CLAUDE.md or AGENTS.md edits.**
 8. **Codex thread identity.**
-9. **Account boundary** — a different Anthropic workspace or OpenAI organization.
+9. **Account boundary** — a different Anthropic workspace or Claude subscription seat, OpenAI
+   organization or ChatGPT subscription account, Google Cloud project / Gemini OAuth account, or
+   xAI account.
 10. **Time** — a gap longer than the lifetime, or more than about 20 new content
     blocks between two Anthropic requests.
 
-Persistent agents and forks therefore run in a fixed directory without Git state,
-under a pinned agent version, model, tool configuration and credential account
-([Persistent Agents](../Persistent-Agents.md#bounding-a-materialized-agent-edits-and-rebuilds)).
+Persistent agents, forks, crash-restored sessions, and cross-executor migrated
+sessions therefore run in a fixed directory without Git state, under a pinned
+agent version, model, tool configuration and **durable `associated_account`**
+([Persistent Agents](../Persistent-Agents.md#bounding-a-materialized-agent-edits-and-rebuilds)
+and [Credentials Management → Session-to-Account Affinity and Persistence](../Credentials-Management.md#session-to-account-affinity-and-persistence)).
 Item 8 is settled for Codex 0.154.0 by the measured matrix above: the fork's new
 thread ID does not change the request prefix, but no fork keeps the parent's cache
 key on that version. Item 3 (whether a fork taken on a later day re-emits the
 date) is not exercised by the fork tests, which run within one day.
+
+## Per-Account Prompt-Cache Isolation and Empirical MITM Research Protocol
+
+When an operator has multiple accounts for the same provider (for example, two
+Claude Pro/Max subscription accounts, two ChatGPT Plus/Pro accounts on
+`chatgpt.com/backend-api/codex/responses`, two Gemini CLI OAuth accounts, or
+personal vs. company API keys), Agent Harbor's session lifecycle (forking, crash
+restore, `switch-os` executor migration) and automated credential switcher must
+know whether switching from account $A$ to account $B$ mid-session invalidates
+the prompt cache and incurs a full cold-cache write penalty.
+
+### Upstream Documentation Baseline vs. Subscription Reality
+
+| Provider / Surface                              | Upstream documented cache isolation boundary                                                                                               | Subscription / OAuth empirical question to verify via MITM                                                                                                                                                                            |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Anthropic Messages API (`api.anthropic.com`)    | Per workspace on the Claude API; never shared across organizations. Write: 1.25× (5m) / 2× (1h); Read: 0.1×.                               | Confirm two API keys in different workspaces isolate caches (`cache_creation_input_tokens > 0`, `cache_read_input_tokens == 0` on key $B$), while two keys in the same workspace share.                                               |
+| Claude Code Subscription (`claudeAiOauth`)      | Claude Code docs state subscriptions use the same prompt cache and return `cache_creation_input_tokens` / `cache_read_input_tokens`.       | Verify whether two individual Claude Pro/Max accounts (or two seats in the same Team/Enterprise org) isolate or share prompt caches when replaying an byte-identical prefix through `raw-tls-mitm-launch`.                            |
+| OpenAI API (`api.openai.com/v1/responses`)      | Per organization; never shared across organizations. Automatic ≥1,024 tokens; `prompt_cache_key` routing hint. Write: 1.25× or free; Read: 0.1×. | Confirm whether switching between keys in different orgs drops `usage.input_tokens_details.cached_tokens` to `0` on the second request.                                                                                               |
+| Codex ChatGPT Plan (`chatgpt.com/backend-api/codex/responses`) | Plan-side cache retention and cross-account isolation are undocumented upstream; responses include `cached_tokens`.                        | Verify via MITM whether replaying an identical conversation prefix + `prompt_cache_key` across two ChatGPT accounts (`chatgpt-account-id` / bearer $A \to B$) produces `cached_tokens == 0` on account $B$ vs. a cache hit on $A \to A$. |
+| Google Gemini (`generativelanguage` / `cloudcode-pa`) | Implicit caching ≥2,048–4,096 tokens (`cachedContentTokenCount`); explicit `CachedContent` resource is project/account-scoped.             | Verify whether two Gemini API keys or two `oauth-personal` accounts share or isolate implicit prefix caches.                                                                                                                          |
+| xAI / Grok (`api.x.ai` / `cli-chat-proxy.grok.com`) | OpenAI-compatible `cached_tokens` reporting on supported models.                                                                           | Verify via MITM whether `cached_tokens` is isolated per xAI account / OAuth bearer.                                                                                                                                                   |
+
+### Empirical MITM Probe Protocol (`probe_account_cache_affinity.py`)
+
+To measure per-account prompt-cache boundaries empirically without modifying
+agent binaries or bypassing subscription endpoints, Agent Harbor uses its
+transparent MITM capture harness (`llm-api-proxy raw-tls-mitm-launch` +
+`ah_llm_cost::normalize_usage` / `CacheObservation`; see
+[LLM Request Capture](../LLM-Request-Capture.md)):
+
+1. **Prefix construction**: Run a real or recorded agent turn under account $A$
+   with a deterministic prompt prefix exceeding the provider's minimum cacheable
+   length ($\ge 4,096$ tokens, so every provider's threshold is met) and record
+   the canonical request payload and `CacheObservation` (turn 1: cold write on
+   account $A$).
+2. **Same-account control ($A \to A$)**: Immediately send turn 2 (appending a
+   short follow-up turn to the exact prefix from turn 1) using the **same**
+   account $A$ (`--credential-account <A>`). Verify positive cache read
+   (`cache_read_input_tokens > 0` / `cached_tokens > 0` /
+   `cachedContentTokenCount > 0`). If the control misses, the harness aborts as
+   inconclusive (prefix divergence or below minimum token threshold).
+3. **Cross-account test ($A \to B$)**: Within the cache TTL window, replay the
+   exact turn-2 request bytes (or proxy-switched equivalent) using account $B$
+   (`--credential-account <B>`). Record `CacheObservation` for account $B$:
+   - If `cache_read_input_tokens == 0` (and `cache_write_input_tokens > 0` where
+     reported), the provider **isolates** prompt caches between $A$ and $B$.
+   - If `cache_read_input_tokens > 0` matching the prefix length, $A$ and $B$
+     share a cache namespace (for example, two keys inside the same API
+     workspace/organization).
+4. **Wait-out TTL boundary check ($A \xrightarrow{\Delta t} A$)**: Replay turn 2
+   on account $A$ after a controlled delay $\Delta t$ (e.g. $4\text{m}$ vs.
+   $6\text{m}$ for 5-minute ephemeral caches, or within 1h for subscription 1h
+   TTL) to confirm the maximum `wait-out-session-limit-up-to` window ($N$
+   minutes) that still preserves a warm cache on the same account without a
+   re-write.
+
+All observations (redacted account fingerprints, provider, auth mode, model,
+prefix SHA-256, `cache_read_input_tokens`, `cache_write_input_tokens`, and
+measured TTL) are committed back to the provider table in this specification and
+used to calibrate default `wait-out-session-limit-up-to` and `SelectionStrategy::Auto`
+weights.
 
 ## Keeping This Current
 

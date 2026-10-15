@@ -114,8 +114,43 @@ interface TaskContext {
   user_preferences: Preference[]; // from Agent Memory
   project_constraints: string[]; // derived from memory + specs
   suggested_strategy: ExecutionStrategy;
+  selected_repositories?: string[]; // reduced repository set for implementation agents
 }
 ```
+
+### Workspace Repository Reduction and LLM Account Routing
+
+A [Workspace](Workspaces.md) is a collection of repositories (sometimes governed by a workspace
+repository), and across a developer's or organization's workspace those repositories may span
+open-source, personal private, and company-governed proprietary projects with distinct LLM
+governance policies ([Credentials Management → Repository-Scoped Provider and Account Routing & Restrictions](Credentials-Management.md#repository-scoped-provider-and-account-routing--restrictions)).
+
+When a task starts and is received by the Manager session:
+
+1. **Workspace repository reduction**: During **Task Analysis** and **Decision & Action**, the
+   Manager Agent determines which repositories in the workspace are actually needed for the
+   implementation work and reduces the workspace for spawned implementation sessions (via
+   sub-session `repositories` grants, `ah repo select`, or execution-profile narrowing; see
+   [Workspace Repositories → Full workspace starting points and session views](Workspace-Repositories.md#full-workspace-starting-points-and-session-views)
+   and [CLI Repository Selection](CLI-Repository-Selection.md)). Excluded repositories are parked in
+   `<session-root>/.ah-parked/<repo-id>` and hidden by the session sandbox so implementation agents
+   stay focused and efficient.
+2. **Remaining list of repositories governs implementation credentials**: When an implementation
+   agent is ready to start work in that potentially reduced workspace, credential selection
+   evaluates the **remaining list of repositories** in the implementation session's view:
+   - Each remaining repository contributes its `allowed-providers` and `allowed-accounts` (from
+     in-repo `[repo.llm-policy]`, workspace membership metadata, DB repo fragments, and matching
+     `[[credentials.routing.rules]]`).
+   - The implementation session's effective allowed LLM providers and accounts are the
+     **intersection** across the remaining repositories. Because parked repositories are excluded
+     from the session view, reducing a mixed workspace (for example, one containing both personal
+     and company repositories) to a single company's repository subset allows the implementation
+     session to select that company's LLM account cleanly.
+   - If the Manager selects a subset of repositories whose `allowed-providers` or
+     `allowed-accounts` have an empty intersection (for example, combining a repository restricted
+     to `personal` with one restricted to `company-a`), sub-session spawn fails closed with a
+     diagnostic naming the conflicting repositories so the Manager can split the work into separate
+     implementation sub-sessions per repository policy boundary.
 
 ## Heartbeat System
 

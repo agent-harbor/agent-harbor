@@ -150,7 +150,7 @@ attribution header (or an untrusted-input envelope) rather than as an anonymous 
 message. The `SessionResumed` deliverer field below is the coarse `kind` projection of
 that participant. See [Multi-Participant Sessions](Multi-Participant-Sessions.md).
 
-### Resume / Continuation
+### Resume / Continuation and Account Affinity
 
 Resuming a dormant session reuses existing machinery: `SessionForker` restores the filesystem
 snapshot, regenerates the agent's native session file from the canonical AHR history, injects
@@ -159,18 +159,42 @@ any queued inbox messages, and produces the per-agent launch (`claude --resume`,
 `Session` (same session id, continuous history). Whether a turn is served by the original
 process or a freshly resumed one is invisible above the `Session` boundary.
 
+**Preserving the session's `associated_account` across fork, crash restore, and resume.**
+Because LLM providers isolate prompt caches per account/organization
+([Prompt Caching Across Providers and Agents](3rd-Party-Agents/Prompt-Caching.md)), every
+`Session` durably records its bound `(agent_software, associated_account, associated_provider)`
+on `SessionRecord` and in the `.ahr` stream
+([Credentials Management → Session-to-Account Affinity and Persistence](Credentials-Management.md#session-to-account-affinity-and-persistence)):
+
+- **Crash recovery and `Dormant` → `Resuming` → `Live`**: When a session is restored after an
+  agent or daemon crash, or woken from `Dormant` by `Session::deliver`, the resume recipe MUST
+  re-bind the launched agent process and proxy session to the session's persisted
+  `associated_account` (projecting that account's credentials into the AH-managed home and
+  seeding `DynamicCredentialSource` with the session's effective repository LLM policy). It
+  never re-runs stateless `SelectionStrategy::Auto` from scratch on resume unless the persisted
+  account is no longer permitted or permanently revoked.
+- **Session forking (`SessionForker`)**: When a session is forked (process fork, in-place
+  ephemeral fork for `--btw`, ACP `session/fork`, or `--seed-from`), the child `Session`
+  inherits the parent's current `associated_account` (verified against the child's effective
+  repository policy) so the fork's first turn hits the parent's warm prompt cache.
+- **Executor migration (`switch-os`)**: When leadership migrates to another executor
+  ([`Session-Leadership-Migration.md`](Session-Leadership-Migration.md)), the target executor
+  resumes the `Session` under the same `associated_account`.
+
 ## Session Lifecycle Events
 
 The `Session` emits canonical, timestamped transition events into the recorded session stream
 (implemented as first-class variants in `ah-rest-api-contract::types::SessionEvent` and `.ahr` streams).
 These are the source of truth other subsystems consume:
 
-| Event                  | Emitted when                                                                                                                                                         |
-| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SessionStarted`       | The session's first live process starts (`SessionEvent::session_started`).                                                                                           |
-| `SessionAwaitingInput` | The session requests input and parks (goes `Dormant` waiting on a human/Manager reply). Carries the request that opened it (`SessionEvent::session_awaiting_input`). |
-| `SessionResumed`       | A queued/delivered message causes the session to leave `Dormant` (carries the deliverer: human, Manager, system, or unknown; `SessionEvent::session_resumed`).       |
-| `SessionEnded`         | The session terminates (completed / failed / cancelled; `SessionEvent::session_ended`).                                                                              |
+| Event                              | Emitted when                                                                                                                                                                                                                                                                 |
+| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SessionStarted`                   | The session's first live process starts (`SessionEvent::session_started`), recording the initial `associated_account`, `associated_provider`, and effective repository LLM policy.                                                                                           |
+| `SessionAwaitingInput`             | The session requests input and parks (goes `Dormant` waiting on a human/Manager reply). Carries the request that opened it (`SessionEvent::session_awaiting_input`).                                                                                                         |
+| `SessionResumed`                   | A queued/delivered message causes the session to leave `Dormant` (carries the deliverer: human, Manager, system, or unknown; `SessionEvent::session_resumed`), preserving `associated_account`.                                                                              |
+| `SessionWaitingForRateLimitReset`  | The automated credential switcher holds an in-flight turn to wait out a 5-hour rolling session limit whose reset is within the configured `wait-out-session-limit-up-to` window (`N` minutes), pausing anti-halting/slow-session watchdogs while keeping `associated_account`. |
+| `SessionAccountSwitched`           | The automated credential switcher rotates the session to a policy-permitted alternate account (because the limit reset is more than `N` minutes away or the credential failed), updating the session's durable `associated_account`.                                          |
+| `SessionEnded`                     | The session terminates (completed / failed / cancelled; `SessionEvent::session_ended`).                                                                                                                                                                                      |
 
 These events let the UI show live-vs-dormant accurately, let the analytics
 [Session Activity Model](Session-Analytics.md#session-activity-model-idle-non-idle-turn)

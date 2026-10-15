@@ -131,13 +131,24 @@ the server performs the executor management.
    verified** against its content hash. When the target already holds the whole snapshot (it
    was a synced follower's host), this step is effectively a no-op. Files outside version
    control are not carried.
-6. **Continue the session.** The server resumes the session on the target executor through the
+6. **Continue the session (preserving `associated_account` and repository LLM policy).** The
+   server resumes the session on the target executor through the
    [`Session`](Session-Lifecycle.md) continuation path (restore + regenerate session file +
-   launch with the agent's resume flag). The new process is the session's new live handle; the
+   launch with the agent's resume flag). Crucially, the target executor resolves and binds the
+   session's persisted `associated_account` (via the shared credential vault or the target
+   executor's per-executor lineage `keys/{account}/executors/{target_executor}/{agent}.{ext}`)
+   and carries forward the session's effective repository LLM policy
+   (`allowed_providers` $\cap$ `allowed_accounts`), so the migrated agent continues on the exact
+   same LLM account and preserves the provider's per-account prompt cache
+   ([Credentials Management → Session-to-Account Affinity and Persistence](Credentials-Management.md#session-to-account-affinity-and-persistence)).
+   If the target executor lacks credentials for `associated_account`, placement/handoff either
+   syncs the account from the vault before step 3 confirms or refuses the migration unless an
+   allowed account switch is authorized. The new process is the session's new live handle; the
    old lease is marked desired-terminated and torn down.
 7. **Emit a handoff event.** A session-leadership-migration event is recorded (source executor,
-   target executor + OS, the flushed sequence high-water-mark) so the UI and analytics can show
-   the handoff and the session graph remains coherent across the OS boundary.
+   target executor + OS, the flushed sequence high-water-mark, and the preserved
+   `associated_account`) so the UI and analytics can show the handoff and the session graph
+   remains coherent across the OS boundary.
 
 If any step before the local exit (1–3) fails, the session stays on the current executor and
 the command reports the failure; the agent continues unaffected. After the server confirms
