@@ -69,6 +69,11 @@ pub enum SessionEventError {
     Persistence(#[from] crate::Error),
 }
 
+/// How many times [`SessionEventStore::append`] tries to claim the next `seq`
+/// before reporting the collision. Each loss means another append of the same
+/// session landed first.
+const MAX_APPEND_ATTEMPTS: usize = 16;
+
 /// Result alias.
 pub type SessionEventResult<T> = std::result::Result<T, SessionEventError>;
 
@@ -110,10 +115,16 @@ impl<'a> SessionEventStore<'a> {
     }
 
     /// Append an event, assigning the next monotonic per-session `seq`. Returns
-    /// the assigned `seq`. Any replica may call this; the `seq` is allocated
-    /// inside a transaction so concurrent appends from different replicas do not
-    /// collide (the `(session_id, seq)` PK rejects a duplicate and the loser
-    /// retries).
+    /// the assigned `seq`. Any replica may call this.
+    ///
+    /// The `seq` is allocated by the INSERT itself (`INSERT … SELECT
+    /// MAX(seq) + 1 … RETURNING seq`), so there is no window between reading
+    /// the next `seq` and claiming it. On SQLite a write statement holds the
+    /// database's write lock from its start, so concurrent appends — from
+    /// every replica sharing the file — serialize and never collide. On
+    /// PostgreSQL two concurrent statements can still compute the same
+    /// `seq`; the `(session_id, seq)` key refuses the second, which retries
+    /// (bounded) against the new maximum.
     pub async fn append(
         &self,
         session_id: &str,
@@ -121,77 +132,57 @@ impl<'a> SessionEventStore<'a> {
         payload: Option<&str>,
     ) -> SessionEventResult<i64> {
         let now = db_now(self.pool).await?;
-        // Build dialect-portable query strings once (the backend cannot change
-        // mid-call). Both the seq-allocation SELECT and the INSERT carry `?`
-        // placeholders that PostgreSQL needs rewritten to `$n`.
-        let next_sql = portable(
-            self.pool,
-            "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM session_events WHERE session_id = ?",
-        )
-        .await?;
         let insert_sql = portable(
             self.pool,
-            r#"
-                INSERT INTO session_events (session_id, seq, kind, payload, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                "#,
+            "INSERT INTO session_events (session_id, seq, kind, payload, created_at) \
+             SELECT ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ? \
+             FROM session_events WHERE session_id = ? \
+             RETURNING seq",
         )
         .await?;
-        // Bounded retry on a PK collision (two replicas racing the same next seq).
-        for _ in 0..16 {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            // One transaction per attempt: signed for the store's organization
+            // when it has one, and shared with the workspace feed's session
+            // producer (EP17), which records a lifecycle event atomically with
+            // the append.
             let mut tx = self.begin().await?;
-            let next: i64 = sqlx::query(&next_sql)
+            // `fetch_all`, not `fetch_one`: the statement must be stepped to
+            // completion. On SQLite a write statement left after its first
+            // RETURNING row would keep its write — and the write lock — open.
+            let inserted = sqlx::query(&insert_sql)
                 .bind(session_id)
-                .fetch_one(&mut *tx)
-                .await?
-                .try_get("next")?;
-
-            let res = sqlx::query(&insert_sql)
-                .bind(session_id)
-                .bind(next)
                 .bind(kind)
                 .bind(payload)
                 .bind(&now)
-                .execute(&mut *tx)
+                .bind(session_id)
+                .fetch_all(&mut *tx)
                 .await;
-
-            match res {
-                Ok(_) => {
-                    // The workspace feed's session producer (EP17) records a
-                    // lifecycle event in the same transaction.
+            match inserted {
+                Ok(rows) => {
+                    let row = rows.first().ok_or(sqlx::Error::RowNotFound)?;
+                    let seq: i64 = row.try_get("seq")?;
                     crate::workspace_feed::mirror_session_event(
-                        &mut tx, session_id, next, kind, payload, &now,
+                        &mut tx, session_id, seq, kind, payload, &now,
                     )
                     .await?;
                     tx.commit().await?;
-                    return Ok(next);
+                    return Ok(seq);
                 }
-                Err(_) => {
-                    // PK collision (raced) — roll back and retry with a fresh max.
-                    let _ = tx.rollback().await;
+                Err(error)
+                    if attempt < MAX_APPEND_ATTEMPTS
+                        && crate::branch_workspaces::is_unique_violation(&error) =>
+                {
+                    // Another replica's concurrent append took this `seq`. The
+                    // failed statement aborted this transaction (PostgreSQL);
+                    // roll it back and retry against the new maximum.
+                    tx.rollback().await?;
                     continue;
                 }
+                Err(error) => return Err(error.into()),
             }
         }
-        // Final attempt surfaces the real error.
-        let mut tx = self.begin().await?;
-        let next: i64 = sqlx::query(&next_sql)
-            .bind(session_id)
-            .fetch_one(&mut *tx)
-            .await?
-            .try_get("next")?;
-        sqlx::query(&insert_sql)
-            .bind(session_id)
-            .bind(next)
-            .bind(kind)
-            .bind(payload)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await?;
-        crate::workspace_feed::mirror_session_event(&mut tx, session_id, next, kind, payload, &now)
-            .await?;
-        tx.commit().await?;
-        Ok(next)
     }
 
     /// **Atomic epoch-fenced append (M11, §4 "no double write across cutover").**
@@ -571,6 +562,53 @@ mod tests {
         // Monotonic: a lower ack does not lower it.
         store.ack_cursor("s1", "consumer-a", 1).await.unwrap();
         assert_eq!(store.cursor_of("s1", "consumer-a").await.unwrap(), 2);
+    }
+
+    /// Two replicas sharing one SQLite file append to the same session at
+    /// once: every append succeeds and the sequence numbers are exactly
+    /// `1..=n`, with no gap and no duplicate. A `seq` read in one statement
+    /// and claimed in another let concurrent appends fail on the write lock
+    /// they had to upgrade to.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_appends_from_two_replicas_get_contiguous_seqs() {
+        use crate::connection::PoolConfig;
+
+        const PER_REPLICA: i64 = 24;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("events.db");
+        let first = Database::open_sqlite_path(&path, &PoolConfig::default())
+            .await
+            .expect("open the first replica");
+        let second = Database::open_sqlite_path(&path, &PoolConfig::default())
+            .await
+            .expect("open the second replica");
+
+        let mut appends = tokio::task::JoinSet::new();
+        for replica in [&first, &second] {
+            for n in 0..PER_REPLICA {
+                let pool = replica.pool().clone();
+                appends.spawn(async move {
+                    SessionEventStore::new(&pool)
+                        .append("shared", "progress", Some(&format!(r#"{{"n":{n}}}"#)))
+                        .await
+                });
+            }
+        }
+        let mut seqs = Vec::new();
+        while let Some(joined) = appends.join_next().await {
+            seqs.push(joined.expect("append task").expect("every concurrent append succeeds"));
+        }
+        seqs.sort_unstable();
+        assert_eq!(seqs, (1..=2 * PER_REPLICA).collect::<Vec<_>>());
+
+        let stored: Vec<i64> = SessionEventStore::new(first.pool())
+            .read_after("shared", 0)
+            .await
+            .expect("read back")
+            .into_iter()
+            .map(|event| event.seq)
+            .collect();
+        assert_eq!(stored, (1..=2 * PER_REPLICA).collect::<Vec<_>>());
     }
 
     #[tokio::test]
