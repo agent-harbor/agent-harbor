@@ -36,6 +36,10 @@
 //! Unix only: the fixtures are shell scripts (the askpass program, the Git
 //! wrapper), and the multi-tenant server this guards runs on Linux.
 #![cfg(unix)]
+// The fixture HTTP server reports its own I/O errors on stderr, which
+// `specs/Logging-Guidelines.md` permits in tests; the workspace lint against
+// `eprintln!` targets production code.
+#![allow(clippy::disallowed_methods)]
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
