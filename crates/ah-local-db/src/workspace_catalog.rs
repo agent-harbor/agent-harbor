@@ -231,6 +231,21 @@ pub struct Enrollment<'a> {
     pub state: EnrollmentState,
 }
 
+/// The policy through which the hosted product background login
+/// (`ah_session_delivery_worker`) reads `workspaces` for the workspace feed's
+/// commit sweep ([`WorkspaceCatalog::list_enrolled_with_revision`]): SELECT
+/// only, and only rows matching [`HOSTED_WORKSPACE_FEED_SWEEP_POLICY_USING`].
+/// `ah-migrate` creates it and the real-hosted boot refuses to start unless
+/// it is exactly this.
+pub const HOSTED_WORKSPACE_FEED_SWEEP_POLICY: &str = "ah_workspace_feed_sweep";
+
+/// The predicate of [`HOSTED_WORKSPACE_FEED_SWEEP_POLICY`]: enrolled
+/// workspaces that accepted a revision, the only ones the sweep plans. Written
+/// as PostgreSQL deparses it (`::text` included), so the boot check can compare
+/// it with the catalog's form after removing whitespace and parentheses.
+pub const HOSTED_WORKSPACE_FEED_SWEEP_POLICY_USING: &str =
+    "enrollment_state = 'enrolled'::text AND source_revision IS NOT NULL";
+
 /// The catalog's operations, over a caller-owned connection (see the module
 /// documentation).
 pub struct WorkspaceCatalog;
@@ -324,6 +339,34 @@ impl WorkspaceCatalog {
             query = query.bind(team);
         }
         let rows = query.fetch_all(&mut *conn).await?;
+        rows.iter().map(Self::map_row).collect()
+    }
+
+    /// Every workspace, of every organization, whose enrollment is in force
+    /// (provisional or enrolled) and accepted a source revision, by
+    /// organization and identity: what a tenant-global background service
+    /// that acts for enrolled workspaces reads (the workspace feed's commit
+    /// sweep, `specs/Coordinator-Agent.md` § "What it is fed").
+    ///
+    /// It crosses organizations, so it runs on a connection that is not
+    /// signed for one. On hosted PostgreSQL that is the product background
+    /// login, whose SELECT-only [`crate::HOSTED_WORKSPACE_FEED_SWEEP_POLICY`]
+    /// admits exactly the enrolled rows that accepted a revision (provisional
+    /// enrollments exist only in local databases); every other row stays
+    /// invisible to it.
+    pub async fn list_enrolled_with_revision(
+        conn: &mut sqlx::AnyConnection,
+    ) -> crate::Result<Vec<CatalogWorkspace>> {
+        let sql = portable_conn(
+            conn,
+            &format!(
+                "SELECT {SELECT_COLUMNS} FROM workspaces \
+                 WHERE enrollment_state IN ('provisional', 'enrolled') \
+                   AND source_revision IS NOT NULL \
+                 ORDER BY CAST(org_id AS TEXT), uid"
+            ),
+        );
+        let rows = sqlx::query(&sql).fetch_all(&mut *conn).await?;
         rows.iter().map(Self::map_row).collect()
     }
 
@@ -631,6 +674,68 @@ mod tests {
             .map(|w| w.uid)
             .collect();
         assert_eq!(listed, ["ws_A"]);
+    }
+
+    /// The workspace feed sweep's listing crosses organizations and holds
+    /// exactly the enrollments in force that accepted a revision: not a
+    /// workspace that was never enrolled, an unenrolled one, or one whose
+    /// source had no revision to accept.
+    #[tokio::test]
+    async fn the_sweep_lists_enrolled_workspaces_with_a_revision_in_every_org() {
+        const OTHER: &str = "11111111-1111-1111-1111-111111111111";
+        let db = Database::open_in_memory().await.expect("db");
+        let db_only = AcceptedSource {
+            kind: SourceKind::DbOnly,
+            repository: None,
+            path: None,
+            revision: None,
+        };
+        for (org, uid, source) in [
+            (ORG, "ws_ENROLLED", Some(root_source("aaaa"))),
+            (OTHER, "ws_OTHER_ORG", Some(root_source("bbbb"))),
+            (ORG, "ws_NO_REVISION", Some(db_only.clone())),
+            (ORG, "ws_UNENROLLED", Some(root_source("cccc"))),
+            (ORG, "ws_NEVER", None),
+        ] {
+            let mut tx = db.begin_tenant_tx(org).await.expect("tx");
+            let conn = tx.as_mut();
+            WorkspaceCatalog::create(conn, org, None, uid, uid).await.expect("create");
+            if let Some(source) = &source {
+                WorkspaceCatalog::enroll(conn, org, None, uid, enrollment(uid, source))
+                    .await
+                    .expect("enroll");
+            }
+            if uid == "ws_UNENROLLED" {
+                WorkspaceCatalog::unenroll(conn, org, uid, "admin").await.expect("unenroll");
+            }
+            tx.commit().await.expect("commit");
+        }
+        let mut conn = db.pool().acquire().await.expect("connection");
+        let listed: Vec<(String, String, Option<String>)> =
+            WorkspaceCatalog::list_enrolled_with_revision(&mut conn)
+                .await
+                .expect("list")
+                .into_iter()
+                .map(|w| {
+                    let revision = w.enrollment.active_source().and_then(|s| s.revision.clone());
+                    (w.org_id, w.uid, revision)
+                })
+                .collect();
+        assert_eq!(
+            listed,
+            vec![
+                (
+                    ORG.to_string(),
+                    "ws_ENROLLED".to_string(),
+                    Some("aaaa".to_string())
+                ),
+                (
+                    OTHER.to_string(),
+                    "ws_OTHER_ORG".to_string(),
+                    Some("bbbb".to_string())
+                ),
+            ]
+        );
     }
 
     /// Enrolling registers an unknown identity, re-enrolls a known one without

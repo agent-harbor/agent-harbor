@@ -2560,14 +2560,14 @@ implementations.
 
 Implemented Editor-Support M29 AgentHarborFS sync endpoints:
 
-- `GET /api/v1/agentharborfs/blobs/{algorithm}/{hash}` — read exact CAS blob bytes. The initial implementation supports `algorithm=b3`; unsupported algorithms and invalid hashes return Problem+JSON errors.
+- `GET /api/v1/agentharborfs/blobs/{algorithm}/{hash}` — read exact CAS blob bytes. The initial implementation supports `algorithm=b3`; unsupported algorithms and invalid hashes return Problem+JSON errors. In a multi-tenant deployment a blob is served only when one of the caller's own snapshots or branches contains it, or one of its own imports holds it (carried in the upload, or fetched and verified from the import's source); otherwise `404`. A hash an import's manifest only names is not the importer's ([Cross-Machine-Branch-Sharing.md](../AgentHarborFS/Cross-Machine-Branch-Sharing.md#lazy-blob-fetch)).
 - `GET /api/v1/agentharborfs/branches/{id}/manifest` — return the branch head snapshot manifest. Supports `prefix`, `limit`, and `cursor`; `ETag` is the full canonical manifest hash.
 - `GET /api/v1/agentharborfs/snapshots/{id}/manifest` — return a snapshot manifest by local snapshot id or `ah1s:` content id, with the same pagination semantics.
 - `GET /api/v1/agentharborfs/branches/{id}/ahr` — export the branch head as `application/vnd.ah.ahr`, defaulting to `includeSnapshot=full` so the returned recording carries the manifest, blobs, and snapshot index needed for offline import.
 - `GET /api/v1/agentharborfs/snapshots/{id}/ahr` — export a snapshot as `application/vnd.ah.ahr`, with the same `includeSnapshot` query behavior and AHR snapshot payload records as branch export.
 - `GET /api/v1/agentharborfs/branches/{id}/status` — return local materialization and fetch-progress shape for the branch head. Local branches report complete materialization/fetch; imported branches report local CAS materialization plus structured import evidence including source blob request counts, verified blob hashes, and hash-mismatch errors.
 - `POST /api/v1/agentharborfs/imports` — import a loopback-hosted branch URL into a stable local read-only AgentHarborFS mount. The implementation accepts `agent-harbor://fs/branch/{bid}?host={loopback-http-base}` and, in multi-tenant deployments, requires any share capability token to be supplied out of band so the receiver can fetch source manifests and blobs with `Authorization: Bearer <token>`. Query-string bearer tokens are legacy single-user compatibility only.
-- `POST /api/v1/agentharborfs/imports/ahr` — import an uploaded AHR file that carries AgentHarborFS snapshot payload records. The server decodes `SNAPSHOT_MANIFEST`, seeds carried `SNAPSHOT_BLOB` payloads into the receiver CAS, registers a read-only import mount, and reports fetch-needed/offline evidence when a slim manifest entry's blob was not carried.
+- `POST /api/v1/agentharborfs/imports/ahr` — import an uploaded AHR file that carries AgentHarborFS snapshot payload records. The server decodes `SNAPSHOT_MANIFEST`, seeds carried `SNAPSHOT_BLOB` payloads into the receiver CAS, registers a read-only import mount, and reports fetch-needed/offline evidence when a slim manifest entry's blob was not carried. In a multi-tenant deployment only the carried blobs are the import's: an entry whose blob was not carried stays fetch-needed even when the shared store holds those bytes. A manifest entry under a file or symlink entry, or a path named twice, is refused with `400`.
 - `DELETE /api/v1/agentharborfs/imports/{id}` — remove the local imported mount and release CAS pins for that import.
 - `POST /api/v1/agentharborfs/branches/{id}/prefetch` — for imported branches, fetch and verify a likely-needed set of blobs. The default set includes non-default-ignored files plus the top 200 most-recent manifest entries; `prefixes`, `globs`, and `limit` may narrow the request.
 - `POST /api/v1/agentharborfs/share` — issue a loopback share URL and short-lived bearer token for a branch or snapshot export. Multi-tenant responses must not embed the raw bearer token in the URL.
@@ -3275,9 +3275,11 @@ thin TypeScript/Python wrappers described in
 task-scoped: any endpoint outside this allowlist returns `403`, as does any SDK
 endpoint addressed to another task or another task's session.
 
-M19 limitation: SDK tokens carry task scope but not tenant claims. Multi-tenant
-deployments currently resolve `AhSdkToken` requests through the default tenant
-context; tenant-bound SDK tokens are future work.
+SDK tokens carry the task and its organization as signed claims, and a
+multi-tenant deployment resolves an `AhSdkToken` request in that organization.
+Every replica of a deployment signs them with the deployment's
+`AH_SDK_TOKEN_HMAC_KEY`, so any replica verifies any replica's token
+([Task-Orchestration-SDK.md](../Task-Orchestration-SDK.md)).
 
 - `GET /api/v1/sdk` - discover SDK version, task id, and capabilities.
 - `POST /api/v1/tasks/{id}/sub-sessions` - spawn a task-scoped sub-session
@@ -4978,6 +4980,19 @@ not a marketplace-specific RPC.
     not deleted) with the admin-supplied `remediation` (inline string) and/or
     `remediationFile` (file reference) — reported under
     `disabled` — so a session in progress is never silently broken.
+
+#### Inbound Email
+
+- `POST /api/v1/inbound-email/messages` → the provider-neutral inbound message
+  API through which mail adapters (the hosted Cloudflare Email Worker, an
+  operator's MTA hook) deliver raw RFC 5322 messages, with the SMTP envelope in
+  `X-AH-Envelope-*` headers and an HMAC-SHA256 request signature
+  (`X-AH-Signature`) under a per-adapter key. Not a user endpoint: it is exempt
+  from session / tenant authentication and authenticates every request by its
+  signature. Answers `202`, `400`, `401`, `413` or a retryable `503`. The
+  authoritative contract — headers, canonical signing string with a test
+  vector, retry deduplication, sender verification — is
+  [Communication-Channels.md §"The inbound message API"](../Communication-Channels.md#inbound-email-agent-mailboxes).
 
 ### Authentication Examples
 

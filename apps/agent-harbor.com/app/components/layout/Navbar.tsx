@@ -8,6 +8,7 @@
 import { useState, useEffect } from 'react';
 import Image from 'next/image';
 import { scrollToElement } from '../../lib/utils';
+import { docsUrl, loginUrl } from '../../lib/constants';
 
 export default function Navbar() {
   const [scrolled, setScrolled] = useState(false);
@@ -27,33 +28,52 @@ export default function Navbar() {
         style={{ opacity: scrolled ? 1 : 0 }}
       />
       <div className="relative flex justify-between items-center max-w-7xl mx-auto px-8 py-4">
-        <div className="flex items-center gap-2">
+        {/* `min-w-0` + `truncate` let the wordmark yield instead of pushing the
+            Log in button off a narrow viewport — before this navbar had nothing
+            on its right-hand side at mobile widths, so nothing could overflow. */}
+        <div className="flex items-center gap-2 min-w-0">
           <Image src="/logo.png" alt="Agent Harbor" width={28} height={28} />
           <span
-            className={`text-2xl font-black tracking-tighter text-on-surface font-headline transition-opacity duration-500 ease-in-out ${scrolled ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}
+            className={`text-xl sm:text-2xl font-black tracking-tighter text-on-surface font-headline truncate transition-opacity duration-500 ease-in-out ${scrolled ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}
           >
             Agent Harbor
           </span>
         </div>
-        <div className="hidden md:flex gap-8 items-center">
+        {/* The nav links collapse on narrow viewports, but Log in stays pinned
+            to the top-right corner at every breakpoint — it is the entry point
+            for existing users and must never be the thing that gets hidden. */}
+        <div className="flex gap-4 md:gap-8 items-center">
           <a
             href="#"
-            className="text-primary font-bold border-b-2 border-primary pb-1 font-label text-sm"
+            className="hidden md:inline-block text-primary font-bold border-b-2 border-primary pb-1 font-label text-sm"
           >
             Home
           </a>
           <a
             href="#capabilities"
-            className="text-on-surface-variant font-medium hover:text-primary transition-colors duration-300 font-label text-sm"
+            className="hidden md:inline-block text-on-surface-variant font-medium hover:text-primary transition-colors duration-300 font-label text-sm"
           >
             Features
           </a>
-          <button
-            onClick={() => scrollToElement('early-access')}
-            className="bg-primary text-on-primary px-6 py-2 font-bold font-label text-sm transition-transform active:scale-95 shadow-[0px_0px_15px_-2px_#8ff5ff] cursor-pointer"
+          <a
+            href={docsUrl}
+            className="hidden md:inline-block text-on-surface-variant font-medium hover:text-primary transition-colors duration-300 font-label text-sm"
           >
-            Early Access
+            Docs
+          </a>
+          <button
+            onClick={() => scrollToElement('install')}
+            className="hidden md:inline-block bg-primary text-on-primary px-6 py-2 font-bold font-label text-sm transition-transform active:scale-95 shadow-[0px_0px_15px_-2px_#8ff5ff] cursor-pointer"
+          >
+            Install
           </button>
+          <a
+            href={loginUrl}
+            data-login-link
+            className="shrink-0 whitespace-nowrap border border-primary/60 text-primary px-4 py-1.5 md:px-5 md:py-2 font-bold font-label text-xs md:text-sm hover:bg-primary hover:text-on-primary transition-colors duration-300"
+          >
+            Log in
+          </a>
         </div>
       </div>
     </nav>

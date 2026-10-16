@@ -70,21 +70,50 @@ fn tenancy(state: &AppState) -> Tenancy {
     }
 }
 
-/// The preparer directory previews plan from: the configured one, else (on a
-/// single-tenant server) this user's, which `ah workspace materialize`
-/// records into.
-fn preparer_dirs(state: &AppState) -> Option<PreparerDirs> {
-    let base = match (
+/// The server's project materializer directory: the configured one, else (on
+/// a single-tenant server) this user's, which `ah workspace materialize`
+/// records into. A multi-tenant server has one only when it is configured.
+pub(crate) fn preparer_base(state: &AppState) -> Option<std::path::PathBuf> {
+    match (
         &state.config.execution.project_materializer_dir,
         tenancy(state),
     ) {
-        (Some(dir), _) => dir.clone(),
-        (None, Tenancy::SingleTenant) => ah_core::project_materializer_dir()?,
-        (None, Tenancy::MultiTenant) => return None,
-    };
+        (Some(dir), _) => Some(dir.clone()),
+        (None, Tenancy::SingleTenant) => ah_core::project_materializer_dir(),
+        (None, Tenancy::MultiTenant) => None,
+    }
+}
+
+/// The preparer directories under [`preparer_base`]: `cache/` and `state/`.
+/// Previews and the workspace feed's commit sweep plan from the snapshots
+/// recorded in `state/`.
+pub(crate) fn preparer_dirs(state: &AppState) -> Option<PreparerDirs> {
+    let base = preparer_base(state)?;
     Some(PreparerDirs {
         cache_dir: base.join("cache"),
         state_dir: base.join("state"),
+    })
+}
+
+/// The built-in plain Git materializer, which `ah` serves itself
+/// (`ah __project-materializer plain-git`), or `None` when this server cannot
+/// find its `ah` executable.
+pub(crate) fn builtin_plain_git() -> Option<ProjectMaterializerDescriptor> {
+    let ah = ah_core::agent_executor::ah_full_path().ok()?;
+    Some(ProjectMaterializerDescriptor {
+        id: PLAIN_GIT_ID.to_string(),
+        argv: vec![
+            ah,
+            "__project-materializer".to_string(),
+            PLAIN_GIT_ID.to_string(),
+        ],
+        protocol_version: PROTOCOL_VERSION,
+        config: None,
+        required_capabilities: vec![
+            capability::NETWORK_FETCH.to_string(),
+            capability::CREDENTIALS_REPOSITORY.to_string(),
+        ],
+        origin: DescriptorOrigin::Builtin,
     })
 }
 
@@ -92,22 +121,8 @@ fn preparer_dirs(state: &AppState) -> Option<PreparerDirs> {
 /// (served by `ah`) and descriptors from the trusted database layers.
 fn registry(resolved: &config_core::Resolved) -> ProjectMaterializerRegistry {
     let mut registry = ProjectMaterializerRegistry::new();
-    if let Ok(ah) = ah_core::agent_executor::ah_full_path() {
-        registry.register_builtin(ProjectMaterializerDescriptor {
-            id: PLAIN_GIT_ID.to_string(),
-            argv: vec![
-                ah,
-                "__project-materializer".to_string(),
-                PLAIN_GIT_ID.to_string(),
-            ],
-            protocol_version: PROTOCOL_VERSION,
-            config: None,
-            required_capabilities: vec![
-                capability::NETWORK_FETCH.to_string(),
-                capability::CREDENTIALS_REPOSITORY.to_string(),
-            ],
-            origin: DescriptorOrigin::Builtin,
-        });
+    if let Some(builtin) = builtin_plain_git() {
+        registry.register_builtin(builtin);
     }
     registry.register_from_configuration(&resolved.json, &resolved.provenance);
     registry

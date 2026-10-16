@@ -6,7 +6,14 @@
 # standalone PowerShell script rather than a just target.
 $ErrorActionPreference = "Stop"
 
-$version = node -p "require('./electron-app/package.json').version"
+# PowerShell's own JSON parser, not `node`: this runs outside the dev
+# environment, and the Windows release VM has no node on PATH (the v0.6.10
+# release built and verified its installers, then failed here with "The term
+# 'node' is not recognized").
+$version = (Get-Content -Raw -Path "electron-app/package.json" | ConvertFrom-Json).version
+if (-not $version) {
+  throw "electron-app/package.json has no version"
+}
 $releaseDir = Join-Path "electron-app/release" $version
 New-Item -ItemType Directory -Path dist -Force | Out-Null
 if (-not (Test-Path $releaseDir)) {

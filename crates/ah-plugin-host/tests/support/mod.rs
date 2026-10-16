@@ -816,3 +816,24 @@ pub async fn stderr_tail_after(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+/// Whether this host's `/proc` lets the walk prove a tree dead.
+///
+/// specs/Plugin-Framework.md makes a `hidepid` `/proc` decisive: the listing
+/// is always partial, "and a partial walk proves nothing, so ... behind a
+/// restricted `/proc`, a kill is never confirmed and a retirement is reported
+/// clean only by the subreaper's 'no child left' proof". The Linux CI runners
+/// mount `/proc` with `hidepid=invisible`, so the confirmed answers below are
+/// unreachable there and the degraded ones are the contract. Assert whichever
+/// the host can give, the way the containment tests branch on
+/// `TreeContainment` rather than assuming one platform.
+pub fn provable_proc() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        !ah_proc_contain::walk::proc_restricted()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}

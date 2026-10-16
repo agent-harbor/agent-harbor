@@ -50,6 +50,7 @@
 //! production-shaped [`client::RealEmailApiClient`] uses `async-imap`
 //! and is shipped so M3 can swap clients without API churn.
 
+pub mod authentication;
 pub mod bounce;
 pub mod client;
 pub mod commands;
@@ -65,16 +66,22 @@ pub mod spf;
 #[cfg(test)]
 mod tests;
 
+pub use authentication::{
+    DiscoveredDmarcPolicy, DkimCheckOutcome, DkimSignatureCheck, InboundMailAuthenticator,
+    MailAuthError, MailAuthVerdict, MailAuthentication, UnauthenticatedReason,
+};
 pub use bounce::{BounceInfo, BounceKind, parse_bounce, parse_dsn_text};
 pub use client::{
     DkimResult, EMAIL_CHANNEL_TYPE, EmailApiClient, EmailError, EmailInboxStream,
     InboundMessageUid, MailpitHttpEmailApiClient, OutboundEmail, RawEmail, RealEmailApiClient,
 };
 pub use commands::{ParsedCommand, parse_command};
-pub use dkim::{StaticDkimResolver, verify_dkim_with_resolver};
+pub use dkim::{
+    DkimDomainOutcome, StaticDkimResolver, verify_dkim_with_resolver, verify_signatures_for_domain,
+};
 pub use dmarc::{
-    DmarcAction, DmarcOverride, DmarcPolicy, DmarcVerdict, evaluate_dmarc_verdict,
-    parse_dmarc_record, resolve_dmarc_policy,
+    DmarcAction, DmarcAlignment, DmarcLookup, DmarcOverride, DmarcPolicy, DmarcVerdict,
+    evaluate_dmarc_verdict, lookup_dmarc_record, parse_dmarc_record, resolve_dmarc_policy,
 };
 pub use events::{ParsedEmailEvent, parse_email_event};
 pub use mime::ParsedEmail;

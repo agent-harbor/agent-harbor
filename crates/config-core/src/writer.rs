@@ -447,6 +447,33 @@ pub fn insert_toml_dotted(root: &mut toml::Value, dotted: &str, value: toml::Val
     Ok(())
 }
 
+/// Remove the dotted key `dotted` from `root`, the inverse of
+/// [`insert_toml_dotted`]. Returns whether a value was removed; a missing
+/// key (or a non-table on the way) is `Ok(false)`, an empty segment is an
+/// error.
+pub fn remove_toml_dotted(root: &mut toml::Value, dotted: &str) -> Result<bool> {
+    let parts: Vec<&str> = dotted.split('.').collect();
+    if parts.iter().any(|part| part.is_empty()) {
+        anyhow::bail!("configuration key '{}' is invalid", dotted);
+    }
+
+    let mut current = root;
+    for part in &parts[..parts.len() - 1] {
+        let Some(table) = current.as_table_mut() else {
+            return Ok(false);
+        };
+        let Some(next) = table.get_mut(*part) else {
+            return Ok(false);
+        };
+        current = next;
+    }
+
+    let Some(table) = current.as_table_mut() else {
+        return Ok(false);
+    };
+    Ok(table.remove(parts[parts.len() - 1]).is_some())
+}
+
 // ---------------------------------------------------------------------------
 // Compare-and-swap commit (Configuration.md: "Writing configuration files")
 // ---------------------------------------------------------------------------

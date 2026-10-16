@@ -70,6 +70,9 @@ mod test_log;
 // The reaper executable of the unit tests (unix: Windows has no reaper).
 #[cfg(all(test, unix))]
 mod test_reaper;
+// Fixture tools resolved from PATH (unix: these tests are unix-only).
+#[cfg(all(test, unix))]
+mod test_tools;
 
 pub use adapter::{HandshakeAccepted, HandshakeRejection, OutboundCall, RuntimeAdapter};
 pub use codec::{Inbound, LineFramer, RemoteError, ViolationKind, decode_line, exceeds_depth};

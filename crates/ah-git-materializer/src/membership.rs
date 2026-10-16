@@ -12,12 +12,17 @@
 //! path = "libs/shared"
 //! url = "https://example.invalid/shared.git"
 //! ref = "main"                 # branch, tag or commit; default HEAD
+//! track = ["main", "release"]  # branches the workspace event feed follows
 //!
 //! [repositories.frontend]
 //! path = "frontend"
 //! url = "https://example.invalid/frontend.git"
 //! depends-on = ["shared"]
 //! credential = "github-org"    # a credential reference, never a secret
+//!
+//! [repositories.frontend.llm-policy]
+//! classification = "proprietary"
+//! allowed-accounts = ["company-a-work"]
 //!
 //! [projects.web]
 //! description = "The web front end"
@@ -27,6 +32,7 @@
 //! There are no build hooks: an unknown key anywhere is an error, so a file
 //! that tries to declare one is refused rather than half-honoured.
 
+use ah_project_materializer::track::check_tracked_branches;
 use ah_project_materializer::validate::classify_path;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -63,6 +69,25 @@ pub struct RepositoryEntry {
     /// Credential reference for fetching it.
     #[serde(default)]
     pub credential: Option<String>,
+    /// The branches the workspace event feed follows
+    /// (`specs/Workspace-Repositories.md` §"Tracked branches"). `None` (the
+    /// key is absent) follows the default that `resolve` derives from `ref`
+    /// ([`crate::default_track`]); `Some([])` follows nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<Vec<String>>,
+    /// The repository's LLM provider/account policy and routing attributes
+    /// (`[repositories.<id>.llm-policy]`; `specs/Workspace-Repositories.md`
+    /// §"Per-repository LLM provider and account restrictions"). The membership
+    /// file is read from the enrolled workspace source at the accepted revision,
+    /// so this is a **trusted** layer: its `classification` / `organization` /
+    /// `tags` select routing rules, which the repository's own in-tree
+    /// `.agents/config.toml` may not do.
+    #[serde(
+        default,
+        rename = "llm-policy",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub llm_policy: Option<ah_config_types::repo::RepoLlmPolicyConfig>,
 }
 
 fn default_ref() -> String {
@@ -111,6 +136,9 @@ impl Membership {
                     repo.git_ref
                 ));
             }
+            if let Some(track) = &repo.track {
+                check_tracked_branches(track).map_err(|e| format!("repository {id}: {e}"))?;
+            }
             for dependency in &repo.depends_on {
                 if !self.repositories.contains_key(dependency) {
                     return Err(format!(
@@ -150,6 +178,25 @@ mod tests {
         assert!(Membership::parse(text).is_err());
         let text = "[repositories.a]\npath = \"a\"\nurl = \"u\"\n";
         assert!(Membership::parse(text).is_ok());
+    }
+
+    /// RAR2: a repository entry carries its LLM policy table, and a misspelled
+    /// key inside it is refused like any other unknown key.
+    #[test]
+    fn repository_llm_policy_is_parsed_and_unknown_keys_refused() {
+        let text = "[repositories.a]\npath = \"a\"\nurl = \"u\"\n\
+                    [repositories.a.llm-policy]\nclassification = \"personal\"\n\
+                    allowed-accounts = [\"personal-1\"]\n";
+        let membership = Membership::parse(text).expect("parses");
+        let policy = membership.repositories["a"].llm_policy.clone().expect("policy");
+        assert_eq!(policy.classification.as_deref(), Some("personal"));
+        assert_eq!(
+            policy.allowed_accounts,
+            Some(vec!["personal-1".to_string()])
+        );
+        let bad = "[repositories.a]\npath = \"a\"\nurl = \"u\"\n\
+                   [repositories.a.llm-policy]\nallowed-acounts = [\"x\"]\n";
+        assert!(Membership::parse(bad).is_err());
     }
 
     /// References and paths are checked.

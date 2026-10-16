@@ -223,12 +223,16 @@ ed25519-dalek = { version = "2.2", default-features = false, features = [
   "rand_core",
 ] }
 hex = { workspace = true }
+# Inbound message API request signatures (HMAC-SHA256, constant-time verify).
+hmac = "0.12"
 rand = "0.8"
 rcgen = { workspace = true }
 rustls-pemfile = { workspace = true }
 sha2 = { workspace = true }
 time = "0.3"
 x509-parser = "0.16"
+# Inbound message API adapter keys are wiped from memory on drop.
+zeroize = "1.6"
 
 # Embedded static assets for the WebUI
 mime_guess = "2"

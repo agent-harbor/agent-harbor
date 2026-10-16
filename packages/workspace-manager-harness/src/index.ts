@@ -65,3 +65,12 @@ export {
   type LlmMessage,
   type ManagerLoopEvent,
 } from './agent-loop.js';
+
+// REST callbacks (TaskOrchestrationSDK sub-sessions with SDK credentials)
+export {
+  createRestApiCallbacks,
+  resolveApiUrl,
+  sdkEnvironmentFrom,
+  type FetchFn,
+  type SdkEnvironment,
+} from './rest-callbacks.js';

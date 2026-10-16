@@ -168,6 +168,24 @@ pub struct PlatformConfig {
     #[serde(skip)]
     pub org_context_signer: Option<ah_platform_api::security::OrgContextSigner>,
 
+    /// The deployment-shared key that signs SDK tokens, so a token any replica
+    /// mints verifies on every replica and after a restart. Sourced only from
+    /// `AH_SDK_TOKEN_HMAC_KEY` (exactly 32 bytes, hex or base64); never from
+    /// TOML. Required in a real-hosted deployment; elsewhere a server signs
+    /// with a key of its own. Its `Debug` implementation redacts the key.
+    #[serde(skip)]
+    pub sdk_token_key: Option<crate::sdk_auth::SdkTokenKey>,
+
+    /// The deployment-shared key that seals executor credential grants: the
+    /// values a durable `ExecuteAgent` command references instead of carrying
+    /// (Durable-Execution-State-and-HA.md §4). The executor gateways hold the
+    /// same key to open a grant their executor redeems; no database holds it.
+    /// Sourced only from `AH_EXECUTOR_CREDENTIAL_KEY` (exactly 32 bytes, hex or
+    /// base64); never from TOML. Required in a real-hosted deployment. Its
+    /// `Debug` implementation redacts the key.
+    #[serde(skip)]
+    pub executor_credential_key: Option<ah_local_db::ExecutorCredentialKey>,
+
     /// The enterprise-SSO key-encryption key (KEK) `(kek_bytes, kek_id)` used to
     /// envelope-encrypt per-org SSO client secrets (M15-G2). Decoded from
     /// `SSO_SECRETS_KEK` (hex/base64 32 bytes) + `SSO_SECRETS_KEK_ID`. The
@@ -495,6 +513,31 @@ pub struct ServerConfig {
     /// channel tokens.  Production deployments **must** set this.
     pub token_encryption_key_path: Option<PathBuf>,
 
+    /// Inbound Email M2: the `[inbound-email]` section — the deployment's
+    /// inbound address model (`mail-domain` / `address-template`, used to
+    /// route envelope recipients) and the inbound message API's limits
+    /// (`max-message-bytes`, `signature-window-seconds`). Validated when the
+    /// server's dependencies are built.
+    pub inbound_email: ah_config_types::inbound_email::InboundEmailConfig,
+
+    /// Inbound Email M2: the inbound message API's adapter keys. Secrets, so
+    /// never read from the configuration file: the binary fills them from the
+    /// runtime-secret environment (`AH_INBOUND_EMAIL_KEYS`,
+    /// `AH_INBOUND_EMAIL_REVOKED_KEY_IDS`) with
+    /// [`Self::with_inbound_email_env`]. Empty by default, which refuses every
+    /// request. `Debug` lists key ids only.
+    pub inbound_email_keys: crate::inbound_email::keyring::InboundEmailKeyring,
+
+    /// Inbound Email M3: the deployment's login mail key, which seals login
+    /// mail held in the server database for a pending login
+    /// (Communication-Channels.md, "Held mail is encrypted"). A secret shared
+    /// by every replica, so never read from the configuration file: the
+    /// binary fills it from `AH_INBOUND_LOGIN_MAIL_KEY` with
+    /// [`Self::with_inbound_login_mail_key`]. When `None`, a server on
+    /// PostgreSQL with inbound mailboxes refuses to start, and any other
+    /// server seals with a key of its own process. `Debug` redacts it.
+    pub inbound_login_mail_key: Option<ah_local_db::LoginMailKey>,
+
     /// Where the shared platform-bot token is read from at startup (M2
     /// of the Telegram-Chat initiative).  When `None`, the server runs
     /// with no platform bot configured — useful for development against
@@ -770,6 +813,14 @@ pub struct ServerConfig {
     /// orphan of an operation nobody reads can run.
     pub operation_orphan_sweep_interval: std::time::Duration,
 
+    /// How often the workspace feed's commit sweep runs
+    /// (`specs/Coordinator-Agent.md` §"What it is fed";
+    /// [`crate::workspace_feed_sweep::start_commit_sweep`]): it fetches the
+    /// tracked branches of every enrolled workspace's repositories and records
+    /// what changed. The first sweep runs when the server starts, so this
+    /// bounds how late a push reaches the workspace log.
+    pub workspace_feed_sweep_interval: std::time::Duration,
+
     /// Test-support seam into the operation dispatch's in-doubt windows
     /// ([`crate::task_operations::OperationDispatchProbe`]). `None` outside
     /// the tests of those races.
@@ -934,6 +985,9 @@ impl Default for ServerConfig {
             rendezvous_url: None,
             workspace_root: None,
             token_encryption_key_path: None,
+            inbound_email: ah_config_types::inbound_email::InboundEmailConfig::default(),
+            inbound_email_keys: crate::inbound_email::keyring::InboundEmailKeyring::empty(),
+            inbound_login_mail_key: None,
             platform_bot_token_source: None,
             public_base_url: None,
             max_branded_bots_per_tenant: DEFAULT_MAX_BRANDED_BOTS_PER_TENANT,
@@ -993,6 +1047,7 @@ impl Default for ServerConfig {
             hosted_pg_names: None,
             operation_dispatch_lease: DEFAULT_OPERATION_DISPATCH_LEASE,
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
+            workspace_feed_sweep_interval: DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL,
             #[cfg(feature = "test-support")]
             operation_dispatch_probe: None,
         }
@@ -1008,6 +1063,12 @@ pub const DEFAULT_OPERATION_DISPATCH_LEASE: std::time::Duration =
 /// stopped long before a human would wonder why two sessions ran.
 pub const DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(15);
+
+/// Default value for [`ServerConfig::workspace_feed_sweep_interval`]: a push
+/// reaches the workspace log within a minute, and an idle repository costs
+/// one `git ls-remote` a minute.
+pub const DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(60);
 
 /// Default value for [`ServerConfig::max_branded_bots_per_tenant`].
 pub const DEFAULT_MAX_BRANDED_BOTS_PER_TENANT: u32 = 5;
@@ -1518,6 +1579,10 @@ pub struct TomlConfig {
 
     #[serde(default)]
     pub rendezvous: TomlRendezvousConfig,
+
+    /// `[inbound-email]`: inbound address model and inbound message API limits.
+    #[serde(default, rename = "inbound-email")]
+    pub inbound_email: Option<ah_config_types::inbound_email::InboundEmailConfig>,
 }
 
 /// Server section of TOML config
@@ -1695,6 +1760,52 @@ impl ServerConfig {
         self
     }
 
+    /// Install the inbound message API's adapter keys from the runtime-secret
+    /// environment values `AH_INBOUND_EMAIL_KEYS` and
+    /// `AH_INBOUND_EMAIL_REVOKED_KEY_IDS` (either may be absent). A malformed
+    /// value is an error, so a typo cannot silently disable or weaken a key.
+    pub fn with_inbound_email_env(
+        mut self,
+        keys: Option<&str>,
+        revoked_key_ids: Option<&str>,
+    ) -> Result<Self, String> {
+        self.inbound_email_keys =
+            crate::inbound_email::keyring::InboundEmailKeyring::from_env_values(
+                keys,
+                revoked_key_ids,
+            )?;
+        Ok(self)
+    }
+
+    /// [`Self::with_inbound_email_env`] and
+    /// [`Self::with_inbound_login_mail_key`] over the process environment:
+    /// what the `ah-rest-server` binary and the `ah` daemon call at startup.
+    pub fn with_inbound_email_process_env(mut self) -> Result<Self, String> {
+        self.inbound_email_keys =
+            crate::inbound_email::keyring::InboundEmailKeyring::from_process_env()?;
+        let login_mail_key = std::env::var(ah_local_db::INBOUND_LOGIN_MAIL_KEY_ENV)
+            .ok()
+            .map(zeroize::Zeroizing::new);
+        self.with_inbound_login_mail_key(login_mail_key.as_deref().map(String::as_str))
+    }
+
+    /// Install the login mail key from the runtime-secret environment value
+    /// `AH_INBOUND_LOGIN_MAIL_KEY` (absent or empty leaves it unset). A value
+    /// that is not exactly 32 bytes as hex or base64 is an error, so a typo
+    /// cannot leave a deployment sealing with keys its replicas do not share.
+    pub fn with_inbound_login_mail_key(mut self, raw: Option<&str>) -> Result<Self, String> {
+        self.inbound_login_mail_key = match raw.map(str::trim).filter(|raw| !raw.is_empty()) {
+            None => None,
+            Some(raw) => Some(ah_local_db::LoginMailKey::decode(raw).ok_or_else(|| {
+                format!(
+                    "{} must be exactly 32 bytes as hex or base64",
+                    ah_local_db::INBOUND_LOGIN_MAIL_KEY_ENV
+                )
+            })?),
+        };
+        Ok(self)
+    }
+
     /// Load configuration from a TOML file and merge with the current config.
     ///
     /// Values from the TOML file override the current configuration.
@@ -1811,6 +1922,10 @@ impl ServerConfig {
 
         if let Some(ref url) = toml.execution.default_llm_provider_url {
             config.execution.default_llm_provider_url = Some(url.clone());
+        }
+
+        if let Some(inbound_email) = &toml.inbound_email {
+            config.inbound_email = inbound_email.clone();
         }
 
         if let Some(starting_point) = &toml.starting_point {

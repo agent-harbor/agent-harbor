@@ -30,6 +30,7 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -83,6 +84,17 @@ pub trait WalkHost {
     /// would exercise the Goodbye path instead, which M3 already covers and
     /// which is not what a reboot does.
     fn kill_daemon(&self, log: &mut TestLog) -> Result<()>;
+
+    /// Bring this host's daemon back after [`WalkHost::kill_daemon`], the way a
+    /// machine's service manager does after a reboot, and wait until it has
+    /// written its pid file.
+    ///
+    /// The walk's restart step needs this because killing a daemon is only half
+    /// a reboot. Without it the step asserted that the gateway ROW count had not
+    /// fallen -- and rows are never deleted, so it passed against a host that
+    /// never came back, and left the following logout step running against a
+    /// machine with no daemon to tear anything down.
+    fn start_daemon(&self, log: &mut TestLog) -> Result<()>;
 }
 
 // =============================================================================
@@ -146,6 +158,46 @@ impl WalkHost for LocalHost {
             status.code()
         ));
         Ok(())
+    }
+
+    fn start_daemon(&self, log: &mut TestLog) -> Result<()> {
+        // Host A is not restarted by the walk today, but leaving this
+        // unimplemented would make the first walk that does restart it fail
+        // somewhere unhelpful. Same command and same readiness signal as the
+        // remote host: `ah server start` writes the pid file.
+        let mut child = self
+            .inner
+            .command()
+            .arg("server")
+            .arg("start")
+            .arg("--no-access-point-loop")
+            .stdout(log.stdio()?)
+            .stderr(log.stdio()?)
+            .spawn()
+            .context("spawn the local daemon")?;
+
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while Instant::now() < deadline {
+            if let Some(pid) = self.inner.daemon_pid() {
+                log.record(format!("host {} daemon restarted as pid {pid}", self.label));
+                // Deliberately not reaped here: the daemon must outlive this
+                // call, and the harness's own teardown kills it by pid file.
+                std::mem::forget(child);
+                return Ok(());
+            }
+            if let Some(status) = child.try_wait().context("poll the local daemon")? {
+                bail!(
+                    "host {} daemon exited during restart: {status:?}",
+                    self.label
+                );
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let _ = child.kill();
+        bail!(
+            "host {} daemon did not write a pid file within 90s of restart",
+            self.label
+        )
     }
 }
 
@@ -505,8 +557,58 @@ impl WalkHost for RemoteHost {
         };
         // SIGKILL: see `WalkHost::kill_daemon`.
         self.sh_raw(&format!("kill -KILL {pid} 2>/dev/null || true"))?;
-        log.record(format!("host {} daemon pid {pid} killed", self.label));
-        Ok(())
+        // The pid file outlives the process it named, and `daemon_pid` only
+        // reports a pid it can signal -- so wait for the kill to land rather
+        // than returning while the old daemon is still reaping.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if self.daemon_pid()?.is_none() {
+                log.record(format!("host {} daemon pid {pid} killed", self.label));
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        bail!(
+            "host {} daemon pid {pid} was still alive 30s after SIGKILL",
+            self.label
+        )
+    }
+
+    fn start_daemon(&self, log: &mut TestLog) -> Result<()> {
+        // The same command the harness starts a per-user daemon with, detached
+        // from this ssh session so it outlives the connection the way a
+        // service manager's child does. `ah server start` is what writes the
+        // pid file the rest of the walk reads.
+        let script = format!(
+            "{} nohup {} server start --no-access-point-loop >{} 2>&1 & echo started",
+            self.env_prefix(None),
+            shell_quote(&self.shim),
+            shell_quote(&format!("{}/daemon-restart.log", self.config.root)),
+        );
+        self.sh_raw(&script)?;
+
+        // Readiness is the pid file, not the ssh exit status: the command above
+        // returns the moment the shell backgrounds it, which says nothing about
+        // whether the daemon came up.
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while Instant::now() < deadline {
+            if let Some(pid) = self.daemon_pid()? {
+                log.record(format!("host {} daemon restarted as pid {pid}", self.label));
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let tail = self
+            .sh_raw(&format!(
+                "tail -40 {}/daemon-restart.log 2>/dev/null || true",
+                self.config.root
+            ))
+            .map(|out| out.stdout)
+            .unwrap_or_default();
+        bail!(
+            "host {} daemon did not write a pid file within 90s of restart; log tail:\n{tail}",
+            self.label
+        )
     }
 }
 

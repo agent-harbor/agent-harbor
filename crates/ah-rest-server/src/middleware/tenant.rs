@@ -384,6 +384,10 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         // the hosted cookie/JWT tenant resolver.
         || path == "/api/v1/executors/enroll"
         || path.starts_with("/api/v1/executors/bootstrap-pickup/")
+        // Inbound Email M2: mail adapters authenticate every request with
+        // their own HMAC signature (Communication-Channels.md "The inbound
+        // message API"); there is no user session or tenant to resolve.
+        || path == "/api/v1/inbound-email/messages"
         // M15: generic social provider start/callback (GitHub, Google, Apple,
         // Microsoft, GitLab) are pre-session like the github + SSO routes.
         || is_public_social_path(path)
@@ -699,7 +703,25 @@ async fn resolve_tenant_from_request_credentials(
         .validate_jwt(token)
         .map_err(|e| TenantError::Unauthorized(format!("Invalid JWT token: {}", e)))?;
 
-    let tenant = extract_tenant_from_claims(&claims)?;
+    let (team, principal) = resolve_jwt_caller(&claims, hosted_request_pool).await?;
+    Ok((team, principal, Some(claims)))
+}
+
+/// Resolve the caller an already-validated JWT names, exactly as the
+/// multi-tenant REST tenant middleware does: the organization from the signed
+/// `org_id` claim; the role from live organization membership on the hosted
+/// request pool (refused when the user is no longer an active member) or, with
+/// no pool, from the token's roles; and the active team from the signed hint,
+/// re-verified against a live `team_members` row.
+///
+/// The REST middleware runs it on every Bearer request. The ACP gateway runs it
+/// on every method that names a session (`acp::transport`), so a token whose
+/// user left the organization stops acting in it on both surfaces at once.
+pub(crate) async fn resolve_jwt_caller(
+    claims: &Claims,
+    hosted_request_pool: Option<&sqlx::AnyPool>,
+) -> Result<(TeamContext, AuthenticatedTenantPrincipal), TenantError> {
+    let tenant = extract_tenant_from_claims(claims)?;
     let role = if let Some(pool) = hosted_request_pool {
         Some(
             ah_platform_api::middleware::get_member_role(
@@ -733,7 +755,6 @@ async fn resolve_tenant_from_request_credentials(
             user_id: Some(claims.sub.clone()),
             role,
         },
-        Some(claims),
     ))
 }
 
@@ -1465,6 +1486,8 @@ mod tests {
         assert!(is_tenant_exempt_path("/api/v1/auth/logout"));
         assert!(is_tenant_exempt_path("/api/v1/auth/sso/acme/oidc/callback"));
         assert!(is_tenant_exempt_path("/api/v1/executors/enroll"));
+        assert!(is_tenant_exempt_path("/api/v1/inbound-email/messages"));
+        assert!(!is_tenant_exempt_path("/api/v1/inbound-email/messages/x"));
         assert!(is_tenant_exempt_path(
             "/api/v1/executors/bootstrap-pickup/executor-1"
         ));

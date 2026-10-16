@@ -215,8 +215,12 @@ export async function runManagerAgentLoop(
     // 3. Execute the code with `m` as the global
     emit({ kind: 'code_executing', code: llmResponse });
 
+    // The manager's system prompt programs against `m`; the executor's
+    // default global is the coding harness's `h`, under which every manager
+    // snippet failed with "m is not defined".
     const execResult = await executeCode(llmResponse, harness as never, {
       hardTimeoutMs: config.snippetTimeoutMs,
+      harnessGlobal: 'm',
     });
 
     emit({ kind: 'code_result', result: execResult });

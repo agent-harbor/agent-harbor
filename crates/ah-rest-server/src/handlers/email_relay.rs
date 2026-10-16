@@ -20,14 +20,12 @@
 //! admin-side WebUI (out of scope for M3) can list quarantined
 //! messages buffered by the DMARC enforcer.
 
-use std::sync::Arc;
-
 use ah_bot_manager::adapters::email::relay::sendgrid::{
     SENDGRID_SIGNATURE_HEADER, SENDGRID_TIMESTAMP_HEADER,
 };
 use ah_bot_manager::{
-    ChatOrgInstall, EmailApiClient, MailgunVerifier, PostmarkAuth, RelayProvider, SendgridVerifier,
-    parse_mailgun_form, parse_postmark_json, parse_sendgrid_form,
+    MailgunVerifier, PostmarkAuth, RelayProvider, SendgridVerifier, parse_mailgun_form,
+    parse_postmark_json, parse_sendgrid_form,
 };
 use axum::{
     Json,
@@ -39,7 +37,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::email_inbound::dispatch_raw_email;
+use crate::email_inbound::{dispatch_raw_email, resolve_email_client};
 use crate::state::AppState;
 
 /// `POST /api/v1/chat/email/relay-webhook/{secret}`.
@@ -186,7 +184,13 @@ pub async fn relay_webhook(
         )
             .into_response();
     };
-    let client = resolve_email_client(&state, &install);
+    let client = match resolve_email_client(state.email_api_per_row.as_ref(), &install) {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::warn!(install_id = install.id, error = %err, "email_relay: no email client");
+            return (StatusCode::SERVICE_UNAVAILABLE, "").into_response();
+        }
+    };
     let deliveries = state.chat_webhook_deliveries.clone();
     // Use a synthetic UID derived from the install + Message-ID hash
     // so the dedup table can key against it.  When the Message-ID is
@@ -256,22 +260,6 @@ pub async fn list_quarantine(
             })
             .collect(),
     )
-}
-
-fn resolve_email_client(state: &AppState, install: &ChatOrgInstall) -> Arc<dyn EmailApiClient> {
-    if let Some(resolver) = state.email_api_per_row.as_ref() {
-        resolver.resolve(install)
-    } else {
-        // Fall back to the production real client with system DNS.
-        // For installs that lack a per-row resolver but still need
-        // an outbound SMTP path, the production builder lands here;
-        // tests always wire the per-row resolver so this fallback is
-        // only relevant in production cutover.
-        Arc::new(
-            ah_bot_manager::RealEmailApiClient::with_system_dns_resolver()
-                .expect("system DNS for relay-mode fallback"),
-        )
-    }
 }
 
 /// Generate a synthetic UID for relay-mode dispatch.  The UID is a

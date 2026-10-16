@@ -66,6 +66,27 @@ jobs:
             platform
           permission-contents: read
 
+      # A job cancelled mid-checkout dies holding
+      # `.git/modules/<submodule>/index.lock`, and nothing clears it: these
+      # runners keep their work directory between jobs, and `clean: true`
+      # runs `git clean`/`git reset` over the WORKTREE, never inside the git
+      # directory where the lock sits. Every later checkout on that runner
+      # then fails before one step of real work:
+      #
+      #   fatal: Unable to create '.../.git/modules/agent-harbor-public/
+      #   index.lock': File exists
+      #   fatal: Unable to checkout '...' in submodule path
+      #   'agent-harbor-public'
+      #
+      # which is how run 38801100941 lost its x86_64-linux leg on
+      # high-mem-server, after an earlier run there was superseded. Only
+      # locks older than five minutes go: a live `git` holds one for
+      # moments, so the age gate cannot race a concurrent job on the runner.
+      - &clear-stale-git-locks
+        name: Clear stale git locks left by a cancelled job
+        if: runner.os != 'Windows'
+        run: |
+          find "$GITHUB_WORKSPACE/.git" -name '*.lock' -mmin +5 -print -delete 2>/dev/null || true
       - name: Checkout code with internal submodules
         uses: actions/checkout@v5
         with:
@@ -112,6 +133,9 @@ jobs:
 
       - name: Verify the release shell carries the package extractors
         run: just test-release-shell-tools
+
+      - name: Verify Windows installer collection needs only pwsh
+        run: just test-collect-windows-artifacts
 
       - name: Verify Windows builds compile ggml for a portable CPU
         run: just test-windows-ggml-portable
@@ -343,6 +367,7 @@ jobs:
             platform
           permission-contents: read
 
+      - *clear-stale-git-locks
       - name: Checkout code with internal submodules
         uses: actions/checkout@v5
         with:
@@ -392,6 +417,14 @@ jobs:
       - name: Check compilation
         if: matrix.shard == 1
         run: just check
+
+      # RAR1: the prompt-cache account-affinity probe end to end (raw TLS MITM
+      # launcher + account header rewrite + ledger) against the deterministic
+      # multi-tenant simulator. No network, no provider spend; a mismatch with
+      # the simulator's documented-boundary model fails the step.
+      - name: Prompt-cache account-affinity probe (simulator)
+        if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
+        run: just probe-account-cache-affinity
 
       - name: Build sandbox helper binary (Linux)
         if: matrix.name == 'x86_64-linux'
@@ -444,6 +477,23 @@ jobs:
       - name: Restore host loader environment for Actions runtime
         if: ${{ always() && runner.os == 'Linux' }}
         run: echo 'LD_LIBRARY_PATH=' >> "$GITHUB_ENV"
+
+      # Suites across this repo follow the AGENTS.md per-test-log convention:
+      # the body writes detail to `target/test-logs/<suite>/<test>-*.log` and a
+      # failure panics with only that path, so the console carries no reason at
+      # all. `sandbox-isolation` already uploads these; this job did not, which
+      # left every failure here ("full log: /var/lib/github-runner-work/...")
+      # undiagnosable without shell access to the runner.
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-${{ matrix.name }}-${{ matrix.shard }}
+          path: |
+            target/test-logs/
+            target/nextest/single/junit.xml
+            target/nextest/default/junit.xml
+          if-no-files-found: ignore
 
       - name: Upload skipped tests report
         if: always()
@@ -507,6 +557,7 @@ jobs:
             platform
           permission-contents: read
 
+      - *clear-stale-git-locks
       - name: Checkout code with internal submodules
         uses: actions/checkout@v5
         with:
@@ -629,6 +680,7 @@ jobs:
             platform
           permission-contents: read
 
+      - *clear-stale-git-locks
       - name: Checkout code with internal submodules
         uses: actions/checkout@v5
         with:

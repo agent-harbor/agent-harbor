@@ -459,6 +459,48 @@
       },
       "type": "array"
     },
+    "inbound-email": {
+      "additionalProperties": false,
+      "description": "Minimal inbound-email section for schema generation (mirrors `ah_config_types::inbound_email::InboundEmailConfig`).",
+      "properties": {
+        "address-template": {
+          "description": "Self-hosted address template using `{slug}` and `{purpose}`, e.g. `agents+{slug}.{purpose}@example.com`. Mutually exclusive with `mail-domain`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mail-domain": {
+          "description": "Dedicated inbound mail domain; addresses are `{slug}.{purpose}@<mail-domain>`. Mutually exclusive with `address-template`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max-message-bytes": {
+          "description": "Largest raw message (bytes) the server's inbound message API accepts; default 26214400 (25 MiB).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "signature-window-seconds": {
+          "description": "Allowed clock difference (seconds) of an inbound message API signature timestamp; default 300.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "log-level": {
       "type": [
         "string",
@@ -525,6 +567,60 @@
             }
           },
           "type": "object"
+        },
+        "llm-policy": {
+          "additionalProperties": false,
+          "description": "`[repo.llm-policy]` (mirrors `ah_config_types::repo::RepoLlmPolicyConfig`): per-repository LLM provider/account restrictions and the trusted routing attributes. Every field is a plain string so an unknown spelling narrows to nothing rather than failing the layer.",
+          "properties": {
+            "allowed-accounts": {
+              "description": "Accounts (`label` or `agent:label`) allowed to see the repository's code (set intersection across layers; untrusted layers may only narrow).",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "allowed-providers": {
+              "description": "Upstream providers allowed to see the repository's code (set intersection across layers; untrusted layers may only narrow).",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "classification": {
+              "description": "`open-source` | `personal` | `proprietary`; honoured only from trusted layers.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "organization": {
+              "description": "Owner/organization slug; honoured only from trusted layers.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tags": {
+              "description": "Routing tags; honoured only from trusted layers.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
         },
         "supported-agents": {
           "anyOf": [

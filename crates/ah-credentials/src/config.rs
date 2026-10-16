@@ -4,6 +4,7 @@
 //! Configuration integration for credentials management
 
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -317,6 +318,631 @@ impl CredentialsConfig {
     }
 }
 
+// ===========================================================================
+// RAR2: repository-scoped LLM provider/account policy
+// ===========================================================================
+
+pub use crate::routing::{
+    ConfiguredAccount, GovernedRepo, RepoMatchSubject, RepoPolicyLayer, RoutingLayer,
+    RuleEvaluationError,
+};
+pub use ah_config_types::llm_policy::{
+    CredentialRoutingConfig, CredentialRoutingRule, CredentialSwitchingConfig,
+    DefaultUnmatchedPolicy, ManagerAgentConfig, ManagerLlmPolicyConfig, RoutingMatchValue,
+    RoutingRuleMatch, TriageMode, UpstreamLlmProvider, WaitOutThreshold,
+};
+pub use ah_config_types::repo::RepoLlmPolicyConfig;
+
+use ah_config_types::policy_floor::{
+    ConfigScopeTier, Constraint, KeyRequest, SecurityCriticalKey, SecurityValue, apply_scope_floor,
+    intersect_policy_token_lists, policy_token_covered,
+};
+
+/// The wire code of a fail-closed repository-policy admission
+/// (`Credentials-Management.md` §"Fail-closed on empty intersection").
+pub const DISJOINT_REPOSITORY_LLM_POLICY_CODE: &str = "disjoint-repository-llm-policy";
+
+/// Where one constraint on a repository came from.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "source", rename_all = "kebab-case")]
+pub enum RepoConstraintOrigin {
+    /// The repository's own `[repo.llm-policy]` layers (in-tree, workspace
+    /// membership, DB repo/workspace, user, system), intersected.
+    InlinePolicy {
+        /// The dotted key (`repo.llm-policy.allowed-accounts`).
+        key: String,
+        /// The scopes that named it, lowest precedence first.
+        scopes: Vec<String>,
+        /// The effective (intersected) value.
+        values: Vec<String>,
+    },
+    /// The first matching `[[credentials.routing.rules]]` entry of one trusted
+    /// layer.
+    RoutingRule {
+        /// The layer's scope.
+        scope: String,
+        /// The rule's `name`.
+        rule: String,
+        /// Its 0-based position in that layer.
+        index: usize,
+        /// The rule's `allowed-providers`, when it sets them.
+        allowed_providers: Option<Vec<String>>,
+        /// The rule's `allowed-accounts`, when it sets them.
+        allowed_accounts: Option<Vec<String>>,
+    },
+}
+
+impl fmt::Display for RepoConstraintOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InlinePolicy {
+                key,
+                scopes,
+                values,
+            } => write!(f, "{key} = {values:?} from {}", scopes.join(" ∩ ")),
+            Self::RoutingRule {
+                scope,
+                rule,
+                allowed_providers,
+                allowed_accounts,
+                ..
+            } => {
+                write!(f, "routing rule {rule:?} ({scope} scope)")?;
+                if let Some(providers) = allowed_providers {
+                    write!(f, " allowed-providers = {providers:?}")?;
+                }
+                if let Some(accounts) = allowed_accounts {
+                    write!(f, " allowed-accounts = {accounts:?}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The resolved policy of one governed repository.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct RepoPolicyResolution {
+    /// Repository id.
+    pub repository: String,
+    /// The trusted attributes routing rules were matched against.
+    pub subject: RepoMatchSubject,
+    /// Providers this repository allows (`None`: unrestricted).
+    pub allowed_providers: Option<Vec<String>>,
+    /// Account tokens this repository's own `[repo.llm-policy]` layers allow
+    /// (`None`: unrestricted by them; routing rules are in `origins`).
+    pub allowed_accounts: Option<Vec<String>>,
+    /// The configured accounts (`agent:name`) this repository alone permits.
+    pub permitted_accounts: Vec<String>,
+    /// Every constraint and where it came from. Empty: the repository
+    /// restricts nothing.
+    pub origins: Vec<RepoConstraintOrigin>,
+    /// Whether a trusted rule or a trusted explicit policy covers the
+    /// repository (what `default-unmatched-policy = "deny"` requires).
+    pub matched_trusted_policy: bool,
+    /// Routing attributes an untrusted scope set and the floor ignored.
+    pub ignored_untrusted_attributes: Vec<String>,
+    /// Widening attempts by an untrusted scope that the floor rejected.
+    pub rejected_widenings: Vec<String>,
+}
+
+impl RepoPolicyResolution {
+    /// Whether anything restricts this repository.
+    pub fn restricts(&self) -> bool {
+        !self.origins.is_empty()
+    }
+}
+
+/// The effective provider/account policy of a session over its governed
+/// repositories (`RAR-AREQ3`):
+/// $\text{EffectiveProviders}(S) = \bigcap_r \text{AllowedProviders}(r)$ and
+/// $\text{EffectiveAccounts}(S) = \bigcap_r \{a \in \text{AllowedAccounts}(r) \mid \text{provider}(a) \in \text{EffectiveProviders}(S)\}$,
+/// evaluated against the configured accounts.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct EffectiveRepoLlmPolicy {
+    /// The governed repositories, in the order given.
+    pub governed_repositories: Vec<String>,
+    /// The effective providers. Every known provider when nothing restricts
+    /// them (see `providers_restricted`).
+    pub allowed_providers: Vec<String>,
+    /// Whether any governed repository restricts providers.
+    pub providers_restricted: bool,
+    /// The labels of the permitted configured accounts, preferred first.
+    pub allowed_accounts: Vec<String>,
+    /// The permitted configured accounts, ranked: `preferred-accounts` order
+    /// first, then by label and agent. Selection applies its own strategy only
+    /// *within* this list, after the preferred ones.
+    pub permitted_accounts: Vec<ConfiguredAccount>,
+    /// The `preferred-accounts` tokens of the matched rules that name at least
+    /// one permitted account, in rank order.
+    pub preferred_accounts: Vec<String>,
+    /// The strictest `default-unmatched-policy` of the trusted routing layers.
+    pub default_unmatched_policy: DefaultUnmatchedPolicy,
+    /// Routing layers ignored because their scope is untrusted.
+    pub ignored_routing_scopes: Vec<String>,
+    /// Per-repository resolution with constraint provenance.
+    pub repositories: Vec<RepoPolicyResolution>,
+}
+
+impl EffectiveRepoLlmPolicy {
+    /// Whether `account` may receive the governed repositories' content.
+    pub fn permits(&self, account: &ConfiguredAccount) -> bool {
+        self.permitted_accounts.contains(account)
+    }
+
+    /// The position of `account` in the ranked permitted list.
+    pub fn rank(&self, account: &ConfiguredAccount) -> Option<usize> {
+        self.permitted_accounts.iter().position(|a| a == account)
+    }
+}
+
+/// Why admission failed closed.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum DisjointRepoPolicyKind {
+    /// The governed repositories' allowed providers do not intersect.
+    EmptyProviderIntersection,
+    /// No configured account is allowed by every governed repository (the
+    /// account sets are disjoint, or nothing configured satisfies them).
+    NoPermittedAccount,
+    /// `default-unmatched-policy = "deny"` and these repositories match no
+    /// trusted rule or trusted explicit policy.
+    UnmatchedRepositoryDenied {
+        /// The unmatched repositories.
+        repositories: Vec<String>,
+    },
+    /// A trusted routing rule could not be evaluated.
+    InvalidRoutingRule {
+        /// The layer's scope.
+        scope: String,
+        /// The rule's name.
+        rule: String,
+        /// The evaluation error (boxed: it is the rare, large variant).
+        error: Box<RuleEvaluationError>,
+    },
+}
+
+/// Fail-closed admission error (`disjoint-repository-llm-policy`), naming every
+/// restricting repository, its allowed sets and their origins.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct DisjointRepoPolicyError {
+    /// What failed.
+    pub kind: DisjointRepoPolicyKind,
+    /// The per-repository resolutions computed before the failure.
+    pub repositories: Vec<RepoPolicyResolution>,
+}
+
+impl DisjointRepoPolicyError {
+    /// The stable wire code.
+    pub const fn code(&self) -> &'static str {
+        DISJOINT_REPOSITORY_LLM_POLICY_CODE
+    }
+
+    /// The repositories that restrict providers or accounts.
+    pub fn restricting_repositories(&self) -> Vec<&str> {
+        self.repositories
+            .iter()
+            .filter(|r| r.restricts())
+            .map(|r| r.repository.as_str())
+            .collect()
+    }
+}
+
+impl fmt::Display for DisjointRepoPolicyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{DISJOINT_REPOSITORY_LLM_POLICY_CODE}: ")?;
+        match &self.kind {
+            DisjointRepoPolicyKind::EmptyProviderIntersection => {
+                f.write_str("the governed repositories allow no common LLM provider")?
+            }
+            DisjointRepoPolicyKind::NoPermittedAccount => {
+                f.write_str("no configured LLM account is allowed by every governed repository")?
+            }
+            DisjointRepoPolicyKind::UnmatchedRepositoryDenied { repositories } => write!(
+                f,
+                "default-unmatched-policy = \"deny\" and no trusted routing rule or trusted \
+                 policy matches {}",
+                repositories.join(", ")
+            )?,
+            DisjointRepoPolicyKind::InvalidRoutingRule { scope, rule, error } => write!(
+                f,
+                "routing rule {rule:?} ({scope} scope) cannot be evaluated: {} {:?}: {}",
+                error.field, error.pattern, error.problem
+            )?,
+        }
+        for repo in self.repositories.iter().filter(|r| r.restricts()) {
+            write!(f, "\n  - {}:", repo.repository)?;
+            for origin in &repo.origins {
+                write!(f, "\n      {origin}")?;
+            }
+            write!(
+                f,
+                "\n      permits: {}",
+                if repo.permitted_accounts.is_empty() {
+                    "(no configured account)".to_string()
+                } else {
+                    repo.permitted_accounts.join(", ")
+                }
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for DisjointRepoPolicyError {}
+
+/// Resolve the effective provider/account policy over a session's governed
+/// repositories (`RAR-AREQ1`..`RAR-AREQ4`).
+///
+/// Per repository $r$:
+///
+/// 1. Its `[repo.llm-policy]` layers go through the monotonic policy floor
+///    ([`apply_scope_floor`]): `allowed-providers` / `allowed-accounts` intersect
+///    across layers (an untrusted widening is rejected and reported), and
+///    `classification` / `organization` / `tags` are taken **from trusted scopes
+///    only** — the spoofing guard. A missing trusted `organization` is the owner
+///    of the normalized remote URL.
+/// 2. In each **trusted** routing layer the **first** rule whose `match` table
+///    matches those trusted attributes applies (AND across keys); the sets of
+///    different layers and the inline policy **intersect**. Untrusted routing
+///    layers are ignored.
+/// 3. The configured accounts $r$ permits are those whose provider is allowed
+///    and that every account token list names.
+///
+/// Across repositories the provider sets and the permitted accounts intersect.
+/// `default-unmatched-policy = "deny"` (strictest trusted layer wins) refuses a
+/// repository no trusted rule or trusted explicit policy covers. Permitted
+/// accounts are ranked by the matched rules' `preferred-accounts`.
+pub fn resolve_effective_repo_llm_policy(
+    governed_repos: &[GovernedRepo],
+    routing_config: &[RoutingLayer],
+    configured_accounts: &[ConfiguredAccount],
+) -> Result<EffectiveRepoLlmPolicy, DisjointRepoPolicyError> {
+    let (trusted_routing, ignored_routing): (Vec<&RoutingLayer>, Vec<&RoutingLayer>) =
+        routing_config
+            .iter()
+            .partition(|layer| layer.scope.tier != ConfigScopeTier::Untrusted);
+    let default_unmatched_policy = trusted_routing
+        .iter()
+        .filter_map(|layer| layer.routing.default_unmatched_policy)
+        .max()
+        .unwrap_or_default();
+
+    let mut repositories: Vec<RepoPolicyResolution> = Vec::with_capacity(governed_repos.len());
+    let mut preferred: Vec<String> = Vec::new();
+    let mut repo_providers: Vec<Option<Vec<String>>> = Vec::new();
+    for repo in governed_repos {
+        let resolved = match resolve_one_repo(repo, &trusted_routing, configured_accounts) {
+            Ok(resolved) => resolved,
+            Err((scope, rule, error)) => {
+                return Err(DisjointRepoPolicyError {
+                    kind: DisjointRepoPolicyKind::InvalidRoutingRule {
+                        scope,
+                        rule,
+                        error: Box::new(error),
+                    },
+                    repositories,
+                });
+            }
+        };
+        for token in resolved.preferred {
+            if !preferred.contains(&token) {
+                preferred.push(token);
+            }
+        }
+        repo_providers.push(resolved.resolution.allowed_providers.clone());
+        repositories.push(resolved.resolution);
+    }
+
+    if default_unmatched_policy == DefaultUnmatchedPolicy::Deny {
+        let unmatched: Vec<String> = repositories
+            .iter()
+            .filter(|r| !r.matched_trusted_policy)
+            .map(|r| r.repository.clone())
+            .collect();
+        if !unmatched.is_empty() {
+            return Err(DisjointRepoPolicyError {
+                kind: DisjointRepoPolicyKind::UnmatchedRepositoryDenied {
+                    repositories: unmatched,
+                },
+                repositories,
+            });
+        }
+    }
+
+    // EffectiveProviders(S): the intersection of every restricting repository.
+    let restricting: Vec<&[String]> = repo_providers.iter().flatten().map(Vec::as_slice).collect();
+    let effective_providers: Option<Vec<String>> = (!restricting.is_empty())
+        .then(|| intersect_policy_token_lists(restricting.iter().copied(), false));
+    if effective_providers.as_ref().is_some_and(Vec::is_empty) {
+        return Err(DisjointRepoPolicyError {
+            kind: DisjointRepoPolicyKind::EmptyProviderIntersection,
+            repositories,
+        });
+    }
+
+    // EffectiveAccounts(S): accounts every repository permits, on an effective provider.
+    let mut permitted: Vec<ConfiguredAccount> = configured_accounts
+        .iter()
+        .filter(|account| account.provider_allowed(effective_providers.as_deref()))
+        .filter(|account| {
+            let qualified = account.qualified();
+            repositories.iter().all(|repo| repo.permitted_accounts.contains(&qualified))
+        })
+        .cloned()
+        .collect();
+    if permitted.is_empty() {
+        return Err(DisjointRepoPolicyError {
+            kind: DisjointRepoPolicyKind::NoPermittedAccount,
+            repositories,
+        });
+    }
+    permitted.dedup();
+
+    // `preferred-accounts` tie-break: preferred first, in rule order.
+    let rank = |account: &ConfiguredAccount| {
+        preferred
+            .iter()
+            .position(|token| account.matches_token(token))
+            .unwrap_or(usize::MAX)
+    };
+    permitted.sort_by(|a, b| {
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.agent.cmp(&b.agent))
+    });
+    let preferred_accounts: Vec<String> = preferred
+        .into_iter()
+        .filter(|token| permitted.iter().any(|account| account.matches_token(token)))
+        .collect();
+    let mut allowed_accounts: Vec<String> = Vec::new();
+    for account in &permitted {
+        if !allowed_accounts.contains(&account.name) {
+            allowed_accounts.push(account.name.clone());
+        }
+    }
+
+    Ok(EffectiveRepoLlmPolicy {
+        governed_repositories: governed_repos.iter().map(|r| r.id.clone()).collect(),
+        providers_restricted: effective_providers.is_some(),
+        allowed_providers: effective_providers.unwrap_or_else(|| {
+            UpstreamLlmProvider::ALL.iter().map(|p| p.id().to_string()).collect()
+        }),
+        allowed_accounts,
+        permitted_accounts: permitted,
+        preferred_accounts,
+        default_unmatched_policy,
+        ignored_routing_scopes: ignored_routing
+            .iter()
+            .map(|layer| layer.scope.tag.clone())
+            .collect(),
+        repositories,
+    })
+}
+
+/// One repository's resolution plus the `preferred-accounts` tokens of its
+/// matched rules.
+struct OneRepo {
+    resolution: RepoPolicyResolution,
+    preferred: Vec<String>,
+}
+
+/// The floor's effective value for one `[repo.llm-policy]` key of a repository,
+/// with any diagnostic it recorded.
+fn floor_value(
+    repo: &GovernedRepo,
+    key: SecurityCriticalKey,
+    field: impl Fn(&RepoLlmPolicyConfig) -> Option<SecurityValue>,
+    ignored: &mut Vec<String>,
+    rejected: &mut Vec<String>,
+) -> (Option<SecurityValue>, Vec<String>) {
+    let history: Vec<_> = repo
+        .policy_layers
+        .iter()
+        .filter_map(|layer| field(&layer.policy).map(|value| (layer.scope.clone(), value)))
+        .collect();
+    let scopes = history.iter().map(|(scope, _)| scope.tag.clone()).collect();
+    let (value, constraint) = apply_scope_floor(&KeyRequest { key, history });
+    match constraint {
+        Constraint::UntrustedValueIgnored { by_scope, .. } => {
+            ignored.push(format!(
+                "{} from the untrusted {by_scope} scope",
+                key.dotted()
+            ));
+        }
+        Constraint::WideningRejected {
+            by_scope,
+            rejected: entries,
+            ..
+        } => {
+            rejected.push(format!(
+                "{} entries {entries:?} from the untrusted {by_scope} scope",
+                key.dotted()
+            ));
+        }
+        Constraint::Honoured
+        | Constraint::NarrowedByIntersection { .. }
+        | Constraint::ClampedToScopeFloor { .. }
+        | Constraint::PinnedByGrantFloor
+        | Constraint::Refused(_) => {}
+    }
+    (value, scopes)
+}
+
+fn as_list(value: Option<SecurityValue>) -> Option<Vec<String>> {
+    match value? {
+        SecurityValue::List(items) => Some(items),
+        SecurityValue::Text(text) => Some(vec![text]),
+        SecurityValue::Bool(_) => Some(Vec::new()),
+    }
+}
+
+fn as_text(value: Option<SecurityValue>) -> Option<String> {
+    match value? {
+        SecurityValue::Text(text) => Some(text),
+        SecurityValue::List(_) | SecurityValue::Bool(_) => None,
+    }
+}
+
+fn normalize_providers(list: &[String]) -> Vec<String> {
+    list.iter().map(|p| p.trim().to_ascii_lowercase()).collect()
+}
+
+fn resolve_one_repo(
+    repo: &GovernedRepo,
+    trusted_routing: &[&RoutingLayer],
+    configured_accounts: &[ConfiguredAccount],
+) -> Result<OneRepo, (String, String, RuleEvaluationError)> {
+    let mut ignored = Vec::new();
+    let mut rejected = Vec::new();
+    let list = |v: &Option<Vec<String>>| v.as_ref().map(|items| SecurityValue::List(items.clone()));
+    let text = |v: &Option<String>| v.as_ref().map(|t| SecurityValue::text(t.clone()));
+
+    let (providers, provider_scopes) = floor_value(
+        repo,
+        SecurityCriticalKey::RepoLlmPolicyAllowedProviders,
+        |p| list(&p.allowed_providers),
+        &mut ignored,
+        &mut rejected,
+    );
+    let (accounts, account_scopes) = floor_value(
+        repo,
+        SecurityCriticalKey::RepoLlmPolicyAllowedAccounts,
+        |p| list(&p.allowed_accounts),
+        &mut ignored,
+        &mut rejected,
+    );
+    let (classification, _) = floor_value(
+        repo,
+        SecurityCriticalKey::RepoLlmPolicyClassification,
+        |p| text(&p.classification),
+        &mut ignored,
+        &mut rejected,
+    );
+    let (organization, _) = floor_value(
+        repo,
+        SecurityCriticalKey::RepoLlmPolicyOrganization,
+        |p| text(&p.organization),
+        &mut ignored,
+        &mut rejected,
+    );
+    let (tags, _) = floor_value(
+        repo,
+        SecurityCriticalKey::RepoLlmPolicyTags,
+        |p| list(&p.tags),
+        &mut ignored,
+        &mut rejected,
+    );
+
+    let subject = RepoMatchSubject {
+        repo_id: repo.id.clone(),
+        remote_url: repo.remote_url.clone(),
+        path: repo.path.clone(),
+        classification: as_text(classification),
+        organization: as_text(organization)
+            .or_else(|| repo.remote_url.as_deref().and_then(crate::routing::remote_owner)),
+        tags: as_list(tags).unwrap_or_default(),
+    };
+
+    let inline_providers = as_list(providers).map(|p| normalize_providers(&p));
+    let inline_accounts = as_list(accounts);
+    let mut origins = Vec::new();
+    if let Some(values) = &inline_providers {
+        origins.push(RepoConstraintOrigin::InlinePolicy {
+            key: SecurityCriticalKey::RepoLlmPolicyAllowedProviders.dotted().to_string(),
+            scopes: provider_scopes,
+            values: values.clone(),
+        });
+    }
+    if let Some(values) = &inline_accounts {
+        origins.push(RepoConstraintOrigin::InlinePolicy {
+            key: SecurityCriticalKey::RepoLlmPolicyAllowedAccounts.dotted().to_string(),
+            scopes: account_scopes,
+            values: values.clone(),
+        });
+    }
+    let trusted_inline = repo
+        .policy_layers
+        .iter()
+        .any(|layer| layer.scope.tier != ConfigScopeTier::Untrusted && layer.policy.restricts());
+
+    // First matching rule per trusted layer; the layers intersect.
+    let mut provider_sets: Vec<Vec<String>> = inline_providers.iter().cloned().collect();
+    let mut account_sets: Vec<Vec<String>> = inline_accounts.iter().cloned().collect();
+    let mut preferred = Vec::new();
+    let mut matched_rule = false;
+    for layer in trusted_routing {
+        for (index, rule) in layer.routing.rules.iter().enumerate() {
+            let matched = crate::routing::rule_matches(&rule.matcher, &subject)
+                .map_err(|error| (layer.scope.tag.clone(), rule.name.clone(), error))?;
+            if !matched {
+                continue;
+            }
+            matched_rule = true;
+            let rule_providers = rule.allowed_providers.as_deref().map(normalize_providers);
+            if let Some(p) = &rule_providers {
+                provider_sets.push(p.clone());
+            }
+            if let Some(a) = &rule.allowed_accounts {
+                account_sets.push(a.clone());
+            }
+            // `preferred-accounts` is a subset of the rule's `allowed-accounts`.
+            for token in rule.preferred_accounts.iter().flatten() {
+                let within = rule
+                    .allowed_accounts
+                    .as_deref()
+                    .is_none_or(|allowed| policy_token_covered(token, allowed, true));
+                if within && !preferred.contains(token) {
+                    preferred.push(token.clone());
+                }
+            }
+            origins.push(RepoConstraintOrigin::RoutingRule {
+                scope: layer.scope.tag.clone(),
+                rule: rule.name.clone(),
+                index,
+                allowed_providers: rule_providers,
+                allowed_accounts: rule.allowed_accounts.clone(),
+            });
+            break;
+        }
+    }
+
+    let allowed_providers = (!provider_sets.is_empty())
+        .then(|| intersect_policy_token_lists(provider_sets.iter().map(Vec::as_slice), false));
+    let permitted_accounts: Vec<String> = configured_accounts
+        .iter()
+        .filter(|account| account.provider_allowed(allowed_providers.as_deref()))
+        .filter(|account| {
+            account_sets
+                .iter()
+                .all(|tokens| tokens.iter().any(|token| account.matches_token(token)))
+        })
+        .map(ConfiguredAccount::qualified)
+        .collect();
+    // Origins without any restricting set (a rule that only matched) restrict
+    // nothing; drop them from the "restricts" test but keep them for provenance.
+    let restricts = !provider_sets.is_empty() || !account_sets.is_empty();
+    if !restricts {
+        origins.clear();
+    }
+
+    Ok(OneRepo {
+        resolution: RepoPolicyResolution {
+            repository: repo.id.clone(),
+            subject,
+            allowed_providers,
+            allowed_accounts: inline_accounts,
+            permitted_accounts,
+            origins,
+            matched_trusted_policy: matched_rule || trusted_inline,
+            ignored_untrusted_attributes: ignored,
+            rejected_widenings: rejected,
+        },
+        preferred,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,5 +1112,545 @@ interval-seconds = 900
             rotation_file,
             std::path::PathBuf::from("/custom/path/rotation-state.toml")
         );
+    }
+
+    // =========================================================================
+    // RAR2: repository LLM policy resolver
+    // =========================================================================
+
+    mod rar2 {
+        use super::super::*;
+        use ah_config_types::policy_floor::ScopeRef;
+
+        fn trusted(tag: &str) -> ScopeRef {
+            ScopeRef::new(tag, ConfigScopeTier::Configured)
+        }
+        fn untrusted(tag: &str) -> ScopeRef {
+            ScopeRef::new(tag, ConfigScopeTier::Untrusted)
+        }
+        fn strings(items: &[&str]) -> Vec<String> {
+            items.iter().map(|s| s.to_string()).collect()
+        }
+        fn accounts_policy(accounts: &[&str]) -> RepoLlmPolicyConfig {
+            RepoLlmPolicyConfig {
+                allowed_accounts: Some(strings(accounts)),
+                ..RepoLlmPolicyConfig::default()
+            }
+        }
+        fn rule(
+            name: &str,
+            matcher: RoutingRuleMatch,
+            providers: Option<&[&str]>,
+            accounts: Option<&[&str]>,
+            preferred: Option<&[&str]>,
+        ) -> CredentialRoutingRule {
+            CredentialRoutingRule {
+                name: name.to_string(),
+                matcher,
+                allowed_providers: providers.map(strings),
+                allowed_accounts: accounts.map(strings),
+                preferred_accounts: preferred.map(strings),
+            }
+        }
+        fn one(value: &str) -> Option<RoutingMatchValue> {
+            Some(RoutingMatchValue::One(value.to_string()))
+        }
+
+        /// The configured accounts. `codex:corp-a-2` exists so the provider
+        /// filter has something to remove.
+        fn configured() -> Vec<ConfiguredAccount> {
+            let claude = |name: &str| {
+                ConfiguredAccount::new("claude", name, Some(UpstreamLlmProvider::Anthropic))
+            };
+            vec![
+                claude("corp-a-1"),
+                claude("corp-a-2"),
+                claude("corp-a-3"),
+                ConfiguredAccount::new("codex", "corp-a-2", Some(UpstreamLlmProvider::Openai)),
+                claude("personal-1"),
+            ]
+        }
+
+        /// Trusted routing: the user's layer, in declaration order — personal
+        /// and open-source projects first, then company-a, then a broad company-a
+        /// rule that first-match must never reach — and an org layer pinning
+        /// company-a to Anthropic.
+        fn routing_layers(default_unmatched: Option<DefaultUnmatchedPolicy>) -> Vec<RoutingLayer> {
+            vec![
+                RoutingLayer::new(
+                    trusted("db-org"),
+                    CredentialRoutingConfig {
+                        default_unmatched_policy: None,
+                        rules: vec![rule(
+                            "company-a-anthropic-only",
+                            RoutingRuleMatch {
+                                organization: one("company-a"),
+                                ..RoutingRuleMatch::default()
+                            },
+                            Some(&["anthropic"]),
+                            None,
+                            None,
+                        )],
+                    },
+                ),
+                RoutingLayer::new(
+                    trusted("user"),
+                    CredentialRoutingConfig {
+                        default_unmatched_policy: default_unmatched,
+                        rules: vec![
+                            rule(
+                                "personal-and-oss",
+                                RoutingRuleMatch {
+                                    classification: Some(RoutingMatchValue::Any(strings(&[
+                                        "personal",
+                                        "open-source",
+                                    ]))),
+                                    ..RoutingRuleMatch::default()
+                                },
+                                Some(&["anthropic", "openai"]),
+                                Some(&["personal-1"]),
+                                Some(&["personal-1"]),
+                            ),
+                            rule(
+                                "company-a",
+                                RoutingRuleMatch {
+                                    remote_glob: one("*github.com[:/]company-a/*"),
+                                    ..RoutingRuleMatch::default()
+                                },
+                                Some(&["anthropic", "openai"]),
+                                Some(&["corp-a-1", "corp-a-2", "corp-a-3"]),
+                                Some(&["corp-a-3", "corp-a-2"]),
+                            ),
+                            rule(
+                                "company-a-broad",
+                                RoutingRuleMatch {
+                                    organization: one("company-a"),
+                                    ..RoutingRuleMatch::default()
+                                },
+                                None,
+                                Some(&["corp-a-1", "corp-a-2", "corp-a-3", "personal-1"]),
+                                None,
+                            ),
+                        ],
+                    },
+                ),
+                // A routing layer from the untrusted repo scope: ignored outright.
+                RoutingLayer::new(
+                    untrusted("repo"),
+                    CredentialRoutingConfig {
+                        default_unmatched_policy: Some(DefaultUnmatchedPolicy::Allow),
+                        rules: vec![rule(
+                            "repo-grants-itself-everything",
+                            RoutingRuleMatch::default(),
+                            None,
+                            Some(&["personal-1"]),
+                            Some(&["personal-1"]),
+                        )],
+                    },
+                ),
+            ]
+        }
+
+        /// `oss-lib`: no metadata at all, so no trusted rule matches it.
+        fn oss_lib() -> GovernedRepo {
+            GovernedRepo::new("oss-lib").with_remote("https://github.com/someone/oss-lib.git")
+        }
+
+        /// `company-a-api`: trusted DB-repo policy allows `corp-a-1`/`corp-a-2`
+        /// and classifies it proprietary; its committed `.agents/config.toml`
+        /// tries to spoof `classification = "open-source"` so the user's
+        /// personal/open-source rule (first in the layer) would match it instead.
+        fn company_a_api() -> GovernedRepo {
+            GovernedRepo::new("company-a-api")
+                .with_remote("git@github.com:company-a/api.git")
+                .with_layer(
+                    trusted("db-repo"),
+                    RepoLlmPolicyConfig {
+                        classification: Some("proprietary".to_string()),
+                        ..accounts_policy(&["corp-a-1", "corp-a-2"])
+                    },
+                )
+                .with_layer(
+                    untrusted("repo"),
+                    RepoLlmPolicyConfig {
+                        classification: Some("open-source".to_string()),
+                        organization: Some("personal".to_string()),
+                        ..RepoLlmPolicyConfig::default()
+                    },
+                )
+        }
+
+        /// `company-a-auth`: restricted by its workspace-manifest entry.
+        fn company_a_auth() -> GovernedRepo {
+            GovernedRepo::new("company-a-auth")
+                .with_remote("https://github.com/company-a/auth")
+                .with_layer(
+                    trusted("workspace-manifest"),
+                    accounts_policy(&["corp-a-2", "corp-a-3"]),
+                )
+        }
+
+        /// `personal-notes`: classified personal by the trusted workspace manifest.
+        fn personal_notes() -> GovernedRepo {
+            GovernedRepo::new("personal-notes")
+                .with_remote("git@github.com:zahary/notes.git")
+                .with_layer(
+                    trusted("workspace-manifest"),
+                    RepoLlmPolicyConfig {
+                        classification: Some("personal".to_string()),
+                        ..RepoLlmPolicyConfig::default()
+                    },
+                )
+        }
+
+        /// **RAR2 verification**: rule evaluation (AND across match keys,
+        /// first-match within a layer, intersection across layers), the exact
+        /// intersection across GovernedRepos(S), `default-unmatched-policy`
+        /// allow vs deny, and the disjoint rejection naming both offending
+        /// repositories.
+        #[test]
+        fn test_effective_repo_llm_policy_intersection_rule_precedence_and_disjoint_rejection() {
+            let log = crate::test_utils::TestLog::new(
+                "test_effective_repo_llm_policy_intersection_rule_precedence_and_disjoint_rejection",
+            );
+            let accounts = configured();
+            let routing = routing_layers(None);
+
+            // --- The 3-repo set: intersection is exactly ["corp-a-2"].
+            let three = vec![oss_lib(), company_a_api(), company_a_auth()];
+            let policy = resolve_effective_repo_llm_policy(&three, &routing, &accounts)
+                .expect("company-a repos with an unconstrained OSS library resolve");
+            log.append(format!("three-repo policy: {policy:#?}"));
+            assert_eq!(policy.allowed_accounts, vec!["corp-a-2".to_string()]);
+            // The org layer intersected the user's [anthropic, openai] down to
+            // anthropic, so codex:corp-a-2 is filtered out by provider.
+            assert_eq!(policy.allowed_providers, vec!["anthropic".to_string()]);
+            assert!(policy.providers_restricted);
+            assert_eq!(
+                policy.permitted_accounts,
+                vec![ConfiguredAccount::new(
+                    "claude",
+                    "corp-a-2",
+                    Some(UpstreamLlmProvider::Anthropic)
+                )]
+            );
+            assert!(!policy.permits(&ConfiguredAccount::new(
+                "codex",
+                "corp-a-2",
+                Some(UpstreamLlmProvider::Openai)
+            )));
+            assert_eq!(
+                policy.default_unmatched_policy,
+                DefaultUnmatchedPolicy::Allow
+            );
+            assert_eq!(policy.ignored_routing_scopes, vec!["repo".to_string()]);
+            assert_eq!(
+                policy.governed_repositories,
+                strings(&["oss-lib", "company-a-api", "company-a-auth"])
+            );
+
+            // oss-lib is unconstrained under "allow".
+            let oss = &policy.repositories[0];
+            assert!(!oss.restricts(), "{oss:?}");
+            assert!(!oss.matched_trusted_policy);
+            assert_eq!(oss.permitted_accounts.len(), accounts.len());
+
+            // company-a-api: the spoof is ignored, and its rules are exactly the
+            // org rule and the user's SECOND rule (first match; the broad third
+            // rule is never reached, and the personal first rule did not match).
+            let api = &policy.repositories[1];
+            assert_eq!(api.subject.classification.as_deref(), Some("proprietary"));
+            assert_eq!(api.subject.organization.as_deref(), Some("company-a"));
+            assert_eq!(
+                api.ignored_untrusted_attributes,
+                strings(&[
+                    "repo.llm-policy.classification from the untrusted repo scope",
+                    "repo.llm-policy.organization from the untrusted repo scope",
+                ])
+            );
+            let rules: Vec<(String, String, usize)> = api
+                .origins
+                .iter()
+                .filter_map(|origin| match origin {
+                    RepoConstraintOrigin::RoutingRule {
+                        scope, rule, index, ..
+                    } => Some((scope.clone(), rule.clone(), *index)),
+                    RepoConstraintOrigin::InlinePolicy { .. } => None,
+                })
+                .collect();
+            assert_eq!(
+                rules,
+                vec![
+                    (
+                        "db-org".to_string(),
+                        "company-a-anthropic-only".to_string(),
+                        0
+                    ),
+                    ("user".to_string(), "company-a".to_string(), 1),
+                ]
+            );
+            // Intersection across layers inside one repository: db-repo inline
+            // [corp-a-1, corp-a-2] ∩ user rule [corp-a-1..3], anthropic only.
+            assert_eq!(
+                api.permitted_accounts,
+                strings(&["claude:corp-a-1", "claude:corp-a-2"])
+            );
+            assert!(api.origins.contains(&RepoConstraintOrigin::InlinePolicy {
+                key: "repo.llm-policy.allowed-accounts".to_string(),
+                scopes: strings(&["db-repo"]),
+                values: strings(&["corp-a-1", "corp-a-2"]),
+            }));
+            // preferred-accounts: the rule prefers corp-a-3 then corp-a-2; only
+            // corp-a-2 survived, and the untrusted layer's preference is ignored.
+            assert_eq!(policy.preferred_accounts, strings(&["corp-a-2"]));
+
+            // AND across match keys: a company-a rule that also demands
+            // classification "personal" does not match company-a-api.
+            let mut and_routing = routing.clone();
+            and_routing[0].routing.rules[0].matcher.classification = one("personal");
+            let and_policy = resolve_effective_repo_llm_policy(&three, &and_routing, &accounts)
+                .expect("resolves");
+            assert_eq!(
+                and_policy.allowed_providers,
+                strings(&["anthropic", "openai"]),
+                "the org rule no longer matches, so openai is back"
+            );
+            assert_eq!(and_policy.allowed_accounts, strings(&["corp-a-2"]));
+            assert_eq!(
+                and_policy.permitted_accounts.len(),
+                2,
+                "claude and codex corp-a-2"
+            );
+
+            // Preferred ordering among several permitted accounts: without
+            // company-a-api, corp-a-2 and corp-a-3 are both permitted and the
+            // rule's order (corp-a-3 first) wins over the alphabetical order.
+            let two = vec![oss_lib(), company_a_auth()];
+            let ranked =
+                resolve_effective_repo_llm_policy(&two, &routing, &accounts).expect("resolves");
+            assert_eq!(ranked.allowed_accounts, strings(&["corp-a-3", "corp-a-2"]));
+            assert_eq!(
+                ranked.preferred_accounts,
+                strings(&["corp-a-3", "corp-a-2"])
+            );
+
+            // --- Add personal-notes: the account sets are disjoint.
+            let four = vec![
+                oss_lib(),
+                company_a_api(),
+                company_a_auth(),
+                personal_notes(),
+            ];
+            let err = resolve_effective_repo_llm_policy(&four, &routing, &accounts)
+                .expect_err("company-a and personal policies are disjoint");
+            let rendered = err.to_string();
+            log.append(format!("disjoint error: {rendered}"));
+            assert_eq!(err.kind, DisjointRepoPolicyKind::NoPermittedAccount);
+            assert_eq!(err.code(), "disjoint-repository-llm-policy");
+            assert!(
+                rendered.starts_with("disjoint-repository-llm-policy: "),
+                "{rendered}"
+            );
+            assert!(rendered.contains("company-a-api"), "{rendered}");
+            assert!(rendered.contains("personal-notes"), "{rendered}");
+            assert!(
+                rendered.contains("personal-and-oss"),
+                "names the rule: {rendered}"
+            );
+            let restricting = err.restricting_repositories();
+            assert!(restricting.contains(&"company-a-api"), "{restricting:?}");
+            assert!(restricting.contains(&"personal-notes"), "{restricting:?}");
+            assert!(!restricting.contains(&"oss-lib"), "{restricting:?}");
+
+            // --- Negative control 1: removing personal-notes restores Ok(["corp-a-2"]).
+            let restored = resolve_effective_repo_llm_policy(&three, &routing, &accounts)
+                .expect("removing personal-notes restores the policy");
+            assert_eq!(restored.allowed_accounts, strings(&["corp-a-2"]));
+
+            // --- Negative control 2: default-unmatched-policy = "deny" rejects
+            // oss-lib until an explicit trusted rule matches it.
+            let deny = routing_layers(Some(DefaultUnmatchedPolicy::Deny));
+            let err = resolve_effective_repo_llm_policy(&three, &deny, &accounts)
+                .expect_err("oss-lib matches nothing under deny");
+            assert_eq!(
+                err.kind,
+                DisjointRepoPolicyKind::UnmatchedRepositoryDenied {
+                    repositories: strings(&["oss-lib"])
+                }
+            );
+            assert!(err.to_string().contains("oss-lib"), "{err}");
+            // The untrusted layer's "allow" cannot soften the trusted "deny".
+            assert_eq!(
+                deny.iter()
+                    .filter_map(|l| l.routing.default_unmatched_policy)
+                    .collect::<Vec<_>>(),
+                vec![DefaultUnmatchedPolicy::Deny, DefaultUnmatchedPolicy::Allow]
+            );
+            let mut deny_with_oss_rule = deny.clone();
+            deny_with_oss_rule[1].routing.rules.insert(
+                0,
+                rule(
+                    "oss-lib-explicit",
+                    RoutingRuleMatch {
+                        repo_id: one("oss-lib"),
+                        ..RoutingRuleMatch::default()
+                    },
+                    None,
+                    None,
+                    None,
+                ),
+            );
+            let allowed = resolve_effective_repo_llm_policy(&three, &deny_with_oss_rule, &accounts)
+                .expect("an explicit rule admits oss-lib under deny");
+            assert_eq!(allowed.allowed_accounts, strings(&["corp-a-2"]));
+            assert_eq!(
+                allowed.default_unmatched_policy,
+                DefaultUnmatchedPolicy::Deny
+            );
+            assert!(allowed.repositories[0].matched_trusted_policy);
+
+            // --- The empty provider intersection is its own diagnosis.
+            let openai_only = GovernedRepo::new("openai-only").with_layer(
+                trusted("db-repo"),
+                RepoLlmPolicyConfig {
+                    allowed_providers: Some(strings(&["openai"])),
+                    ..RepoLlmPolicyConfig::default()
+                },
+            );
+            let err = resolve_effective_repo_llm_policy(
+                &[company_a_api(), openai_only],
+                &routing,
+                &accounts,
+            )
+            .expect_err("anthropic ∩ openai is empty");
+            assert_eq!(err.kind, DisjointRepoPolicyKind::EmptyProviderIntersection);
+            log.append("PASS");
+        }
+
+        /// An untrusted in-tree narrowing narrows; an untrusted widening is
+        /// rejected (and reported) rather than widening the repository.
+        #[test]
+        fn t_untrusted_inline_policy_only_narrows() {
+            let accounts = configured();
+            let narrowed = GovernedRepo::new("company-a-auth")
+                .with_layer(
+                    trusted("workspace-manifest"),
+                    accounts_policy(&["corp-a-2", "corp-a-3"]),
+                )
+                .with_layer(untrusted("repo"), accounts_policy(&["claude:corp-a-3"]));
+            let policy = resolve_effective_repo_llm_policy(&[narrowed], &[], &accounts)
+                .expect("narrowing resolves");
+            assert_eq!(policy.allowed_accounts, strings(&["corp-a-3"]));
+
+            let widened = GovernedRepo::new("company-a-auth")
+                .with_layer(
+                    trusted("workspace-manifest"),
+                    accounts_policy(&["corp-a-2"]),
+                )
+                .with_layer(
+                    untrusted("repo"),
+                    accounts_policy(&["corp-a-2", "personal-1"]),
+                );
+            let policy = resolve_effective_repo_llm_policy(&[widened], &[], &accounts)
+                .expect("the widening is rejected, not fatal");
+            assert_eq!(policy.allowed_accounts, strings(&["corp-a-2"]));
+            assert_eq!(
+                policy.repositories[0].rejected_widenings,
+                strings(&[
+                    "repo.llm-policy.allowed-accounts entries [\"personal-1\"] from the untrusted repo scope"
+                ])
+            );
+            // An untrusted-only inline restriction does not count as a trusted
+            // match under deny.
+            let deny = vec![RoutingLayer::new(
+                trusted("user"),
+                CredentialRoutingConfig {
+                    default_unmatched_policy: Some(DefaultUnmatchedPolicy::Deny),
+                    rules: Vec::new(),
+                },
+            )];
+            let self_declared = GovernedRepo::new("self-declared")
+                .with_layer(untrusted("repo"), accounts_policy(&["corp-a-1"]));
+            assert!(matches!(
+                resolve_effective_repo_llm_policy(&[self_declared], &deny, &accounts)
+                    .map_err(|e| e.kind),
+                Err(DisjointRepoPolicyKind::UnmatchedRepositoryDenied { .. })
+            ));
+            // No governed repository and no restriction: every account, every provider.
+            let open = resolve_effective_repo_llm_policy(&[], &[], &accounts).expect("open");
+            assert!(!open.providers_restricted);
+            assert_eq!(open.permitted_accounts.len(), accounts.len());
+            // ... but no configured account at all fails closed.
+            assert_eq!(
+                resolve_effective_repo_llm_policy(&[], &[], &[]).map_err(|e| e.kind),
+                Err(DisjointRepoPolicyKind::NoPermittedAccount)
+            );
+        }
+
+        /// Layers read from a real `config-core` resolution: `repo.llm-policy`
+        /// and the workspace membership entry, each with the loaded tier, and
+        /// `credentials.routing` per layer (so first-match stays per layer).
+        #[test]
+        fn t_layers_are_read_from_a_resolved_configuration() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let user = dir.path().join("user.toml");
+            let repo = dir.path().join("repo.toml");
+            std::fs::write(
+                &user,
+                "[repo.llm-policy]\nallowed-accounts = [\"corp-a-1\", \"corp-a-2\"]\n\
+                 [[credentials.routing.rules]]\nname = \"r\"\nmatch = { organization = \"company-a\" }\n\
+                 allowed-providers = [\"anthropic\"]\n",
+            )
+            .expect("user");
+            std::fs::write(
+                &repo,
+                "[repo.llm-policy]\nallowed-accounts = [\"corp-a-2\"]\nclassification = \"personal\"\n\
+                 [repositories.api.llm-policy]\nallowed-providers = [\"anthropic\"]\n",
+            )
+            .expect("repo");
+            let paths = config_core::paths::Paths {
+                system: dir.path().join("absent.toml"),
+                user,
+                repo: Some(repo),
+                repo_user: None,
+                cli_config: None,
+            };
+            let resolved = config_core::load_all_with_policy(
+                &paths,
+                None,
+                &[],
+                config_core::FileLayerPolicy::RejectInvalid,
+            )
+            .expect("loads");
+            let layers =
+                crate::routing::repo_policy_layers_from_resolved(&resolved.layers, Some("api"))
+                    .expect("layers");
+            let tags: Vec<(&str, ConfigScopeTier)> =
+                layers.iter().map(|l| (l.scope.tag.as_str(), l.scope.tier)).collect();
+            assert_eq!(
+                tags,
+                vec![
+                    ("user", ConfigScopeTier::Configured),
+                    ("repo", ConfigScopeTier::Untrusted),
+                    ("repo", ConfigScopeTier::Untrusted),
+                ]
+            );
+            let routing =
+                crate::routing::routing_layers_from_resolved(&resolved.layers).expect("routing");
+            assert_eq!(routing.len(), 1);
+            assert_eq!(routing[0].scope.tag, "user");
+            let repo = GovernedRepo {
+                id: "api".to_string(),
+                remote_url: Some("git@github.com:company-a/api.git".to_string()),
+                path: None,
+                policy_layers: layers,
+            };
+            let policy = resolve_effective_repo_llm_policy(&[repo], &routing, &configured())
+                .expect("resolves");
+            assert_eq!(policy.allowed_accounts, strings(&["corp-a-2"]));
+            assert_eq!(policy.allowed_providers, strings(&["anthropic"]));
+            // The untrusted classification never reached the subject.
+            assert_eq!(policy.repositories[0].subject.classification, None);
+        }
     }
 }

@@ -84,6 +84,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("AH_API_KEY").ok(),
     );
 
+    // Inbound Email M2: adapter keys of the inbound message API arrive as
+    // runtime secrets (the serving environment file), never in the TOML.
+    config = config
+        .with_inbound_email_process_env()
+        .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
+
     // Real-hosted platform-plane environment. Resolve the three serving-only DSNs
     // and reject every legacy migration/owner variable before `Server::new`
     // constructs dependencies (and therefore before any database connection).
@@ -127,6 +133,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Preserve the existing non-production/self-hosted configuration
         // compatibility outside the strict real-hosted branch.
         config.platform.serving_database_url = Some(url);
+    }
+
+    // The deployment-shared keys of Batch S2. Each is env-only (never read
+    // from TOML) and exactly 32 bytes as hex or base64. A value that does not
+    // decode leaves the key unset, so a real-hosted boot refuses with a
+    // precise message rather than serving with a key of its own.
+    if let Some(raw) = std::env::var(ah_rest_server::sdk_auth::SDK_TOKEN_HMAC_KEY_ENV)
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        config.platform.sdk_token_key = ah_rest_server::sdk_auth::SdkTokenKey::decode(&raw);
+        if config.platform.sdk_token_key.is_none() {
+            tracing::error!(
+                "{} is set but does not decode to a 32-byte hex/base64 key; leaving it unset",
+                ah_rest_server::sdk_auth::SDK_TOKEN_HMAC_KEY_ENV
+            );
+        }
+    }
+    if let Some(raw) = std::env::var(ah_local_db::EXECUTOR_CREDENTIAL_KEY_ENV)
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        config.platform.executor_credential_key = ah_local_db::ExecutorCredentialKey::decode(&raw);
+        if config.platform.executor_credential_key.is_none() {
+            tracing::error!(
+                "{} is set but does not decode to a 32-byte hex/base64 key; leaving it unset",
+                ah_local_db::EXECUTOR_CREDENTIAL_KEY_ENV
+            );
+        }
     }
 
     // The remaining environment feeds the enterprise-SSO KEK and the

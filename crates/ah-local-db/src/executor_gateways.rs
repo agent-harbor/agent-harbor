@@ -201,13 +201,14 @@ pub fn hosted_executor_gateway_presence_body(security_schema: &str) -> String {
 /// Every table privilege the hosted executor gateway exercises, as
 /// `(relation, privilege)`: node registration and heartbeat, connection
 /// ownership, the presented SVID's by-serial lookup, command claiming,
-/// dispatch bookkeeping and retention, and the capability inventory it
-/// replaces on `Hello` and clears on disconnect. `commands` UPDATE is
-/// column-scoped ([`HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS`]), and so is the
-/// inventory's health update
-/// ([`crate::HOSTED_EXECUTOR_FEATURES_GATEWAY_UPDATE_COLUMNS`]); both are
-/// checked separately.
-const EXECUTOR_GATEWAY_TABLE_PRIVILEGES: [(&str, &str); 12] = [
+/// dispatch bookkeeping and retention, the capability inventory it
+/// replaces on `Hello` and clears on disconnect, and the credential grants its
+/// executors redeem. `commands` UPDATE is column-scoped
+/// ([`HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS`]), and so are the inventory's
+/// health update ([`crate::HOSTED_EXECUTOR_FEATURES_GATEWAY_UPDATE_COLUMNS`])
+/// and the grant burn ([`crate::HOSTED_CREDENTIAL_GRANTS_GATEWAY_UPDATE_COLUMNS`]);
+/// each is checked separately.
+const EXECUTOR_GATEWAY_TABLE_PRIVILEGES: [(&str, &str); 13] = [
     ("server_nodes", "SELECT"),
     ("server_nodes", "INSERT"),
     ("server_nodes", "UPDATE"),
@@ -220,6 +221,7 @@ const EXECUTOR_GATEWAY_TABLE_PRIVILEGES: [(&str, &str); 12] = [
     ("executor_features", "SELECT"),
     ("executor_features", "INSERT"),
     ("executor_features", "DELETE"),
+    ("executor_credential_grants", "SELECT"),
 ];
 
 /// Startup probe of the shared fleet database for the production executor
@@ -229,8 +231,9 @@ const EXECUTOR_GATEWAY_TABLE_PRIVILEGES: [(&str, &str); 12] = [
 /// cannot run the gateway: every relation the gateway reads must exist in its
 /// current shape and be readable, and the login must hold every privilege the
 /// gateway later exercises ([`EXECUTOR_GATEWAY_TABLE_PRIVILEGES`], UPDATE of
-/// each [`HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS`] column and of each
-/// [`crate::HOSTED_EXECUTOR_FEATURES_GATEWAY_UPDATE_COLUMNS`] column). On a
+/// each [`HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS`] column, of each
+/// [`crate::HOSTED_EXECUTOR_FEATURES_GATEWAY_UPDATE_COLUMNS`] column and of
+/// each [`crate::HOSTED_CREDENTIAL_GRANTS_GATEWAY_UPDATE_COLUMNS`] column). On a
 /// converged hosted catalog only the dedicated gateway login
 /// ([`hosted_executor_gateway_role`]) passes: the request role holds nothing on
 /// `server_nodes` or `executor_gateways`, and the session delivery worker and
@@ -249,6 +252,7 @@ pub async fn verify_executor_gateway_database(database: &Database) -> crate::Res
         "SELECT serial_hex, tenant, revoked_at FROM issued_svids WHERE 1 = 0",
         "SELECT command_id, org_id, state FROM commands WHERE 1 = 0",
         "SELECT executor_id, org_id FROM executor_features WHERE 1 = 0",
+        "SELECT command_id, org_id, executor_id, secret_sha256, sealed_bundle, redeemed_at FROM executor_credential_grants WHERE 1 = 0",
     ] {
         sqlx::query(statement).execute(pool).await.map_err(|error| {
             crate::Error::generic(format!(
@@ -282,6 +286,11 @@ pub async fn verify_executor_gateway_database(database: &Database) -> crate::Res
             crate::HOSTED_EXECUTOR_FEATURES_GATEWAY_UPDATE_COLUMNS
                 .iter()
                 .map(|column| ("executor_features", *column)),
+        )
+        .chain(
+            crate::HOSTED_CREDENTIAL_GRANTS_GATEWAY_UPDATE_COLUMNS
+                .iter()
+                .map(|column| ("executor_credential_grants", *column)),
         );
     for (relation, column) in column_updates {
         let held: bool = sqlx::query_scalar("SELECT has_column_privilege($1, $2, 'UPDATE')")

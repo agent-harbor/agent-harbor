@@ -63,6 +63,7 @@ pub mod group_attention;
 pub mod handlers;
 pub mod hosted_placement;
 pub mod hosted_share_backends;
+pub mod inbound_email;
 pub mod irc_inbound;
 pub mod linear_inbound;
 pub mod local_vm_image_launcher;
@@ -141,6 +142,8 @@ pub mod webui_assets;
 pub mod whatsapp_inbound;
 /// WA1 — workspace catalog events (a workspace deleted from the catalog).
 pub mod workspace_events;
+pub mod workspace_feed;
+pub mod workspace_feed_sweep;
 pub mod zulip_inbound;
 
 pub use acp_bridge::{AcpAgentHandle, AcpAgentSpawnConfig, AcpBridge};

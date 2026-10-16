@@ -3123,6 +3123,10 @@ fn execute_agent_request_for_launch(
         fs_snapshots: req.fs_snapshots.clone(),
         credential_files: req.credential_files.clone(),
         credential_env: req.credential_env.clone(),
+        // A VM session launch is a direct QUIC call to the just-enrolled
+        // executor, never a durable command: nothing stores its request, so
+        // its scoped credentials ride the TLS stream itself.
+        credential_reference: None,
         output_files: req.output_files.clone(),
     }
 }

@@ -32,6 +32,11 @@ let
 
   # Test-only 32-byte hex key for hosted PostgreSQL org-context signing
   testOrgContextHmacKey = "1111111111111111111111111111111111111111111111111111111111111111";
+  # The deployment-shared SDK token signing key and executor credential key
+  # (exactly 32 bytes as hex); the real-hosted server refuses to start
+  # without either.
+  testSdkTokenHmacKey = "2222222222222222222222222222222222222222222222222222222222222222";
+  testExecutorCredentialKey = "3333333333333333333333333333333333333333333333333333333333333333";
 
   # Fixed VM-test credentials. These are committed test data, never production
   # values, and let the real hosted units connect through separate principals.
@@ -152,6 +157,8 @@ let
     AH_WORKER_DATABASE_URL=postgresql://ah_session_delivery_worker:${testWorkerPassword}@127.0.0.1/agent-harbor?sslmode=disable
     AH_MAINTENANCE_DATABASE_URL=postgresql://ah_maintenance_login:${testMaintenancePassword}@127.0.0.1/agent-harbor?sslmode=disable
     AH_ORG_CONTEXT_HMAC_KEY=${testOrgContextHmacKey}
+    AH_SDK_TOKEN_HMAC_KEY=${testSdkTokenHmacKey}
+    AH_EXECUTOR_CREDENTIAL_KEY=${testExecutorCredentialKey}
     AH_JWT_SECRET=${testJwtSecret}
     SSO_SECRETS_KEK=${testSsoKek}
     SSO_SECRETS_KEK_ID=vm-test-kek-v1

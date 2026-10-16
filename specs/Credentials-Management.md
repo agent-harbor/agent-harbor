@@ -793,9 +793,10 @@ recommendation.
 
 - **Daemon-side `concurrent_sessions`**: the per-account concurrent-session count requires
   daemon visibility into which session is using which account. Today `concurrent_sessions` is
-  hardcoded to `0` for every candidate in the single-account `select_credential` path. Once the
-  daemon records session→account ownership and exposes it via REST, the rolling-cap risk term
-  becomes meaningful.
+  hardcoded to `0` for every candidate in the single-account `select_credential` path. Persisting
+  each session's `associated_account` on `SessionRecord` (see
+  [Session-to-Account Affinity and Persistence](#session-to-account-affinity-and-persistence-))
+  supplies the authoritative live-session count per `(agent, account)` and closes this gap.
 
 - **Per-invocation strategy override (shipped)**: every direct launcher
   (`ah claude`, `ah codex`, …), `ah agent start`, and `ah review`
@@ -818,25 +819,393 @@ recommendation.
   commands still require `--accounts-strategy auto` or `accounts.toml` opt-in; `RoundRobin` and
   `HighestLimit` remain selectable indefinitely.
 
+## Repository-Scoped Provider and Account Routing & Restrictions ☐
+
+> **Implementation Status:** ◐ In progress (`RAR1`–`RAR6` in
+> [2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org](../milestones/2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org)).
+> `RAR1` (prompt-cache research) and `RAR2` (configuration schema, policy floor and the
+> governed-repository intersection resolver) are implemented; enforcement at session
+> start, runtime switching and auxiliary calls (`RAR3`–`RAR5`) and surfacing (`RAR6`)
+> are planned.
+
+Users of Agent Harbor commonly hold multiple LLM accounts across several providers while working on
+a mix of **open-source**, **personal private**, and **proprietary company-governed** projects.
+Sending proprietary company code to a personal LLM account (or to a different client's corporate
+account, or to an unapproved LLM provider) is a compliance and data-governance violation; conversely,
+burning a company's paid quota on personal or unrelated open-source repositories violates employer
+policy.
+
+Because a [Workspace](Workspaces.md) is a collection of repositories — and because a
+[Manager session](Manager-Agent.md) typically narrows that collection to a focused subset before
+spawning implementation agents — provider and account eligibility is governed at the **repository
+level** and evaluated over the **remaining list of repositories** in a session's active workspace
+view (together with any repositories whose code has already entered the session's conversation
+history).
+
+### Authoritative Requirements (`RAR-AREQ1`..`RAR-AREQ8`)
+
+- **`RAR-AREQ1` — Per-repository LLM provider restrictions**:
+  - _Outcome_: Each repository can restrict which LLM providers are allowed to see its code
+    (`allowed-providers`). No prompt, context snippet, review diff, compaction summary, or proxy
+    model route carrying content from that repository is ever sent to a provider outside its
+    permitted set.
+  - _Rationale_: Proprietary and customer-governed repositories often mandate specific approved AI
+    vendors.
+  - _Observation_: Verified by unit, proxy, and launch admission tests (`RAR2`, `RAR3`, `RAR5`).
+- **`RAR-AREQ2` — Per-repository LLM account restrictions and declarative routing**:
+  - _Outcome_: Each repository and user/organization routing configuration can restrict which
+    specific LLM accounts are allowed to see its code (`allowed-accounts`), supporting rules such as
+    routing personal/open-source projects to personal accounts and each company's projects to that
+    company's accounts without committing personal account labels into public repositories.
+  - _Rationale_: Prevents cross-contamination of code and billing quota across personal and
+    multiple corporate accounts.
+  - _Observation_: Verified by policy intersection, monotonic security narrowing, and routing rule
+    tests (`RAR2`, `RAR3`).
+- **`RAR-AREQ3` — Intersection over remaining repositories and conversation-history taint**:
+  - _Outcome_: When a Manager session reduces the workspace to a remaining list of repositories for
+    an implementation session, the implementation session's effective allowed providers and accounts
+    are the set intersection across its remaining repositories plus any repositories whose code has
+    already entered its inherited conversation history
+    ($\text{GovernedRepos}(S) = \text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$).
+  - _Rationale_: Narrowing a workspace for a fresh implementation session must unlock repository-specific
+    accounts, while sessions carrying prior transcript history must never leak previously ingested
+    code to an account forbidden by an earlier repository.
+  - _Observation_: Verified by Manager workspace reduction and fork taint tests (`RAR3`, `RAR4`).
+- **`RAR-AREQ4` — Enforcement at session start, runtime credential switching, and auxiliary LLM calls**:
+  - _Outcome_: Repository provider and account restrictions are enforced when selecting credentials
+    to start a session, when automated runtime credential switching rotates accounts on a fault, and
+    when auxiliary LLM operations (`ah review`, ask-expert, compaction/summarization, title
+    generation) run against repository content.
+  - _Rationale_: A restriction enforced only at launch would be bypassed on the first 429 switch or
+    background helper call.
+  - _Observation_: Verified by `select_assignments`, `resolve_account`, and `llm-api-proxy`
+    runtime switching tests (`RAR3`, `RAR5`).
+- **`RAR-AREQ5` — Manager session pre-reduction credential governance**:
+  - _Outcome_: When a Manager session starts on a workspace whose full repository set has a
+    non-empty policy intersection, it uses an account from that intersection; when a multi-tenant
+    workspace has a disjoint full-workspace intersection, the Manager operates in **manifest-only
+    triage mode** (governed by `[manager_agent.llm-policy]` or the workspace root repository's
+    policy, with sub-repository code worktrees parked/unmounted until reduction) and spawns
+    implementation sub-sessions with clean histories restricted to $\text{RemainingRepos}(S_{\text{impl}})$.
+  - _Rationale_: Allows a single umbrella workspace to contain personal and multiple corporate
+    repositories without deadlocking Manager triage or exposing code to unauthorized accounts.
+  - _Observation_: Verified by Manager triage and workspace reduction tests (`RAR3`).
+- **`RAR-AREQ6` — Durable session-to-account association across fork, crash restore, and executor migration**:
+  - _Outcome_: Every session is durably associated with its active LLM account per provider (and
+    upstream account/organization cache-boundary fingerprint), and that association is preserved when
+    the session is forked, restored after a crash (`Dormant` → `Resuming` → `Live`), or migrated to
+    another executor (`switch-os`).
+  - _Rationale_: LLM providers partition price- and quota-determining prompt caches per account or
+    organization; changing accounts discards the warm prefix cache.
+  - _Observation_: Verified by database persistence, fork, crash-recovery, and `switch-os` tests
+    (`RAR4`).
+- **`RAR-AREQ7` — Upstream documentation and empirical MITM prompt-caching research**:
+  - _Outcome_: Per-provider prompt-caching isolation boundaries (per account, seat, or organization)
+    and TTL survival across rate-limit waits are established through cited upstream documentation
+    and reproducible empirical MITM experiments (`llm-api-proxy raw-tls-mitm-launch`).
+  - _Rationale_: Ensures affinity and wait-out rules reflect real provider wire behavior across
+    both API-key and subscription surfaces.
+  - _Observation_: Verified by committed MITM probe measurements and hermetic two-account MITM
+    tests (`RAR1`).
+- **`RAR-AREQ8` — Configurable rate/usage-limit wait-out before credential switching**:
+  - _Outcome_: The automated credential switcher can be configured (`wait-out-session-limit-up-to = N`
+    minutes) to wait out rate/usage limits when the limit reset timestamp $t_{\text{reset}}$ is
+    $\le N$ minutes away — **regardless of whether the limit is a 5-hour session limit or a weekly
+    limit** (since both carry a specific reset time) — keeping the associated account, switch to a
+    policy-permitted alternate account when the reset is $> N$ minutes away, and wait out / park
+    `Dormant` until reset when no alternate account is permitted by repository policy.
+  - _Rationale_: Avoids paying a cold prompt-cache write on a new account when the current account's
+    limit (session or weekly) resets shortly, and prevents unnecessary task failure when policy
+    forbids switching.
+  - _Observation_: Verified by rate-limit threshold unit tests and end-to-end proxy wait-out/switch
+    tests (`RAR5`).
+
+### Per-Repository Governance Metadata and Declarative Routing Rules ✓
+
+_Serves: `RAR-AREQ1`, `RAR-AREQ2`_
+
+✓ Implemented by `RAR2`: the configuration schema, the monotonic policy floor for
+`repo.llm-policy.*` (`crates/ah-config-types/src/policy_floor.rs`) and the resolver
+`ah_credentials::config::resolve_effective_repo_llm_policy` (rule matching in
+`crates/ah-credentials/src/routing.rs`). The key-level details (glob syntax, layer
+trust, pins, the widening diagnostic) are in
+[Configuration.md → Repository LLM Provider/Account Policy and Credential Switching](Configuration.md#repository-llm-provideraccount-policy-and-credential-switching).
+
+Each repository $r$ can have associated LLM governance metadata restricting:
+
+1. **Allowed LLM providers (`allowed-providers`)**: Which upstream LLM providers (`anthropic`,
+   `openai`, `google`, `xai`, `bedrock`, `vertex`, `cursor`, `github`, `openrouter`) are permitted
+   to receive prompts or context from repository $r$.
+   - **Account-to-provider mapping**: Each configured `Account` resolves its canonical upstream
+     provider from its auth backend and target endpoint (e.g. direct Claude OAuth / Anthropic API →
+     `anthropic`, Claude via AWS Bedrock → `bedrock`, Claude via Google Vertex → `vertex`, Codex
+     ChatGPT / OpenAI API → `openai`, Gemini API / Code Assist → `google`, Grok → `xai`). In
+     multi-provider agents (e.g. `opencode`) or proxy model translation, the proxy enforces
+     `allowed-providers` on the **actual target upstream provider** of each request.
+2. **Allowed LLM accounts (`allowed-accounts`)**: Which specific named Agent Harbor credential
+   accounts are permitted to see code from repository $r$.
+   - An unqualified label such as `"company-a"` matches the account named `"company-a"` under any
+     agent software whose upstream provider is in `allowed-providers`; an agent-qualified token
+     `"<agent>:<account>"` (e.g. `"claude:company-a"`) restricts both the agent software and the
+     account label.
+   - On hosted executors and organization-scoped DB rules, account labels resolve within the
+     owning team/organization credential namespace (`executor_team_authorizations` / org vault),
+     never across unrelated tenants.
+3. **Classification and matching attributes (`classification`, `organization`, `tags`)**:
+   Repository attributes (`classification` ∈ `open-source` | `personal` | `proprietary`,
+   `organization` owner slug, free-form `tags`) used by declarative routing rules so repositories do
+   not have to hardcode a developer's local account names in committed files.
+
+Metadata and restrictions come from two sources that compose through the standard
+[configuration hierarchy](Configuration.md):
+
+- **Direct repository / workspace metadata**:
+  - In-tree `<repo>/.agents/config.toml` and `<repo>/.agents/config.user.toml` under
+    `[repo.llm-policy]` (`allowed-providers`, `allowed-accounts`).
+  - Workspace membership entries in the workspace's configured `membership-path` (e.g.
+    `workspace/projects.toml`, see [Configuration.md](Configuration.md)) or `.agents/workspace.toml`
+    (`[repositories.<id>.llm-policy]`), and the server-side **DB repo** and **DB workspace**
+    configuration fragments.
+- **Declarative account-routing rules (`[[credentials.routing.rules]]`)**:
+  - Defined in **trusted** scopes (User, enrolled Workspace, DB Team, DB Org, or System
+    configuration).
+  - **Rule predicate semantics**:
+    - Within a single rule's `match` table (`repo-id`, `remote-glob`, `remote-regex`,
+      `organization`, `path-glob`, `classification`, `tags`), all specified fields are **ANDed** (a
+      list value within a field, such as `classification = ["personal", "open-source"]`, matches if
+      the repository's value is in that list).
+    - **Trust boundary on match attributes**: To prevent an untrusted repository from spoofing
+      `classification = "personal"` in its committed `.agents/config.toml` to match a user's
+      personal routing rule and escape a corporate restriction, `[[credentials.routing.rules]]`
+      evaluate `classification`, `organization`, and `tags` **only** from trusted sources:
+      normalized Git remote URLs (e.g. extracting owner/host from `origin`), trusted workspace
+      manifests (`membership-path`), DB Repo/Workspace/Team/Org layers, or User/System config.
+      In-tree `.agents/config.toml` may only **narrow** `allowed-providers` and `allowed-accounts`
+      via set intersection (`SecurityCriticalKey` in
+      `crates/ah-config-types/src/policy_floor.rs`); it can never widen access or select a more
+      permissive routing rule.
+    - **Multiple matching rules**: Within the same configuration layer, `[[credentials.routing.rules]]`
+      are evaluated in **declaration order (first matching rule wins within that layer)**. Across
+      different configuration layers (e.g. DB Org rule + User rule + in-tree `[repo.llm-policy]`),
+      the resulting sets are combined by **set intersection** (monotonic narrowing).
+    - **`preferred-accounts`**: Optional ordered list of account labels (subset of
+      `allowed-accounts`). When multiple permitted accounts are eligible at launch or switch time,
+      candidates listed in `preferred-accounts` are ranked ahead of non-preferred permitted
+      accounts before applying `SelectionStrategy::Auto` health/headroom scoring.
+    - **`[credentials.routing] default-unmatched-policy`**: Defaults to `"allow"` (unmatched
+      repositories impose no restriction beyond their inline `[repo.llm-policy]`). Setting
+      `default-unmatched-policy = "deny"` requires every repository in a session's workspace view to
+      match at least one trusted routing rule or explicit trusted policy, failing closed if an
+      unclassified repository is present.
+
+### Intersection Over the Remaining Repository Set and History Taint ☐
+
+_Serves: `RAR-AREQ3`, `RAR-AREQ4`, `RAR-AREQ5`_
+
+> **Status:** the per-repository policy, the cross-repository intersection and the
+> fail-closed `DisjointRepositoryLlmPolicy` diagnosis (items 1, 2 and 4) are computed by
+> `ah_credentials::config::resolve_effective_repo_llm_policy` (`RAR2`). Deriving
+> $\text{GovernedRepos}(S)$ for a session, Manager manifest-only triage (item 3) and
+> admission are `RAR3`.
+
+When a task starts in a multi-repository workspace, it is typically received first by a
+[Manager session](Manager-Agent.md), which may reduce the set of repositories in the workspace
+(via sub-session `repositories` grants or execution-profile session views; see
+[Workspace-Repositories.md §Full workspace starting points and session views](Workspace-Repositories.md#full-workspace-starting-points-and-session-views))
+so implementation agents see only the repositories relevant to their work while excluded
+repositories are parked in `<session-root>/.ah-parked/<repo-id>` and hidden by the sandbox.
+
+For any session $S$, let:
+
+- $\text{RemainingRepos}(S)$ be the non-empty set of repositories visible in $S$'s active workspace
+  view; and
+- $\text{HistoryExposedRepos}(S)$ be the cumulative set of repositories whose code or files have
+  already entered $S$'s conversation transcript (empty for a fresh session or a sub-session spawned
+  without parent transcript inheritance; inherited from $\text{GovernedRepos}(S_{\text{parent}})$
+  when a session is forked, resumed, or seeded with transcript history via `--seed-from` / `--btw`).
+
+Define the session's governed repository set as:
+$$\text{GovernedRepos}(S) = \text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$$
+
+1. **Per-repository effective policy**: For each repository $r \in \text{GovernedRepos}(S)$,
+   intersect the trusted routing rule match (if any), trusted workspace/DB metadata, and in-tree
+   `[repo.llm-policy]` (`SecurityCriticalKey` monotonic narrowing). An omitted `allowed-providers`
+   or `allowed-accounts` field at a layer means unrestricted ($\top$) at that layer.
+2. **Cross-repository intersection**: The session's effective policy is the intersection across
+   every governed repository:
+   $$\text{EffectiveProviders}(S) = \bigcap_{r \in \text{GovernedRepos}(S)} \text{AllowedProviders}(r)$$
+   $$\text{EffectiveAccounts}(S) = \bigcap_{r \in \text{GovernedRepos}(S)} \{ a \in \text{AllowedAccounts}(r) \mid \text{provider}(a) \in \text{EffectiveProviders}(S) \}$$
+3. **Manager session pre-reduction governance and implementation sub-session hand-off (`RAR-AREQ5`)**:
+   - **Case 1 — Compatible workspace intersection**: If the full workspace repository set has a
+     non-empty intersection, the Manager session launches using an account from that intersection.
+   - **Case 2 — Disjoint multi-tenant umbrella workspace (manifest-only triage mode)**: If a
+     workspace contains repositories with disjoint account policies (e.g. a personal repository
+     $r_1$ allowing only `personal` and a corporate repository $r_2$ allowing only `company-a`), the
+     full-workspace code intersection is empty ($\emptyset$). In this case, the Manager session
+     launches in **manifest-only triage mode**: all sub-repository code worktrees remain parked in
+     `.ah-parked/` (only the workspace manifest / repository list and task prompt are visible), and
+     the Manager's own credential is selected using `[manager_agent.llm-policy]` (or the workspace
+     root repository's policy). Because no sub-repository code enters the Manager's transcript
+     ($\text{HistoryExposedRepos}(S_{\text{mgr}}) = \emptyset$), the Manager can triage the task and
+     spawn an implementation sub-session $S_{\text{impl}}$ with a **fresh conversation history**
+     ($\text{HistoryExposedRepos}(S_{\text{impl}}) = \emptyset$) and a reduced workspace view
+     $\text{RemainingRepos}(S_{\text{impl}}) = \{r_2\}$, which resolves cleanly to
+     $\text{EffectiveAccounts}(S_{\text{impl}}) = \{\text{company-a}\}$.
+4. **Fail-closed on empty intersection**: If $\text{EffectiveProviders}(S) = \emptyset$ or no
+   configured account satisfies both $\text{EffectiveProviders}(S)$ and
+   $\text{EffectiveAccounts}(S)$ (and the session is not a Manager entering manifest-only triage
+   mode), session admission **fails closed** with `DisjointRepositoryLlmPolicy`
+   (wire code `disjoint-repository-llm-policy`), naming each restricting repository
+   $r \in \text{GovernedRepos}(S)$, its allowed set, and the configuration scope/rule that
+   introduced the restriction.
+
+### Enforcement at Session Start, Runtime Switching, and Auxiliary Calls ☐
+
+_Serves: `RAR-AREQ4`_
+
+Repository provider and account restrictions are enforced as a **hard invariant** at every point
+where repository content reaches an LLM:
+
+1. **Session-start selection (`ah_credentials::selection::select_assignments` and `ah_cli::agent::account_resolution::resolve_account`)**:
+   - Candidate accounts are filtered by $\text{EffectiveProviders}(S)$ and
+     $\text{EffectiveAccounts}(S)$ **before** any strategy dispatch (`SelectionStrategy::Auto`,
+     `Default`, `RoundRobin`, `HighestLimit`, or the single-account fast path
+     `SelectionReason::OnlyAccount` in `crates/ah-cli/src/agent/credential_selection.rs`).
+   - An explicit `--account <name>` flag or task-level account request is validated against
+     $\text{EffectiveProviders}(S) \cap \text{EffectiveAccounts}(S)$; if the requested account is
+     not permitted for the session's governed repositories, launch is refused.
+   - `SelectionReason::PolicyFallbackMostRecentlyUsed` may only fall back within the
+     **policy-permitted** candidate set; it never selects an account excluded by repository policy.
+2. **Automated runtime credential switching (`crates/llm-api-proxy`)**:
+   - When preparing a proxy session (`SessionManager::prepare_session_extended`), Agent Harbor
+     passes the session's resolved `EffectiveRepoLlmPolicy` (`allowed_providers`,
+     `allowed_accounts`, `preferred_accounts`) into `llm_api_proxy::proxy::SessionConfig` and
+     `DynamicCredentialSource`.
+   - Static `alternate_credentials` seeded at launch and dynamic credentials reloaded from
+     `accounts.toml` / `keys/` by `DynamicCredentialSource::load_alternate_credentials` are filtered
+     through `EffectiveRepoLlmPolicy` before any retry. Ambient host credentials outside
+     $\text{EffectiveAccounts}(S)$ are never loaded.
+3. **Auxiliary LLM calls (`ah review`, ask-expert, session compaction/summarization, title generation)**:
+   - Any auxiliary or background LLM call that operates on a session's transcript or a repository
+     subset inherits $\text{GovernedRepos}(S)$ (or the reviewed repository set) and must select
+     providers and accounts strictly within $\text{EffectiveProviders} \cap \text{EffectiveAccounts}$,
+     defaulting to the session's current `associated_account` so auxiliary calls also benefit from
+     and preserve account affinity.
+
+## Session-to-Account Affinity and Persistence ☐
+
+_Serves: `RAR-AREQ6`, `RAR-AREQ7`_
+
+### Why Sessions Must Be Bound to Specific Accounts (Prompt Caching)
+
+LLM providers apply price- and quota-determining **prompt-caching policies** that are isolated by
+upstream account or organization boundary (see
+[Prompt Caching Across Providers and Agents](3rd-Party-Agents/Prompt-Caching.md)):
+
+- **Price and quota impact**: Under published Anthropic and OpenAI pricing formulas, reading from a
+  warm prompt cache costs **0.1×** the base input token rate whereas a cold cache write costs **1.0×
+  to 2.0×** the base input rate (e.g. 1.25× for Anthropic 5m cache write and 2.0× for 1h cache
+  write — a derived **10× to 20× per-token ratio** on the cached prefix, to be empirically measured
+  across subscription and API surfaces in `RAR1`). On subscription plans, cold cache writes consume
+  the 5-hour rolling session cap and weekly cap at a correspondingly higher rate.
+- **Per-account / per-organization cache isolation**: Provider prompt caches are partitioned by the
+  upstream account, seat, or organization identity (`upstream_account_fingerprint`, such as the
+  Anthropic organization/account UUID or OpenAI `chatgpt-account-id` / API organization ID). If a
+  session starts on account $A$ and later switches to an account $B$ belonging to a different
+  upstream account/organization (on fork, crash recovery, executor migration, or premature
+  rate-limit rotation), $B$ has a cold cache for that session's prefix and must re-write the entire
+  prefix from scratch.
+
+Consequently, once an account is selected for a session, that session records a durable
+**`associated_account`** (and `associated_provider` + `upstream_account_fingerprint`, with an optional
+per-provider map `associated_accounts_by_provider` for multi-provider sessions). If two local account
+labels share the same `upstream_account_fingerprint`, the affinity scorer recognizes them as
+cache-compatible.
+
+### Durable Persistence and Lifecycle Preservation ☐
+
+_Serves: `RAR-AREQ3`, `RAR-AREQ6`_
+
+A session's account association is persisted in:
+
+- The `sessions` table (`SessionRecord.associated_account`, `associated_provider`,
+  `governed_repositories`, and `effective_allowed_accounts` in
+  `crates/ah-local-db/src/models.rs`, backed by SQLite and PostgreSQL migrations);
+- The canonical `.ahr` recording stream (recorded in `SessionStarted` metadata and updated via
+  `SessionAccountSwitched` events with secret-redacted account labels/fingerprints so replaying an
+  `.ahr` archive reconstructs the full account lineage);
+- The live daemon session registry, which queries active (`Live` / `Resuming`) sessions per account
+  to populate `ah_credentials::selection::AccountCandidate.concurrent_sessions` with real live
+  counts.
+
+The `associated_account` MUST be preserved across all three session-continuity operations:
+
+1. **Session Forking (`SessionForker`, native CLI forks, ACP `session/fork`, `--btw`, `--seed-from`)**:
+   - When a parent session $S_{\text{parent}}$ is forked (via `SessionForker::fork_session`,
+     `SessionForker::fork_session_in_place`, `--resume <id> --fork-session`, `codex exec fork`,
+     ACP `session/fork`, `ah session prompt --btw`, or `ah task create --seed-from`), the child
+     session inherits both $S_{\text{parent}}$'s `associated_account` and its historical taint set
+     $\text{HistoryExposedRepos}(S_{\text{fork}}) = \text{GovernedRepos}(S_{\text{parent}})$.
+   - Because the fork's conversation history already contains context from
+     $\text{GovernedRepos}(S_{\text{parent}})$, the fork's effective policy is the intersection over
+     $\text{RemainingRepos}(S_{\text{fork}}) \cup \text{GovernedRepos}(S_{\text{parent}})$.
+   - If the inherited `associated_account` is permitted by that combined intersection and is not in
+     `AuthFailed`, the fork binds to that exact `associated_account` (without re-running
+     unconstrained load balancing) so the fork's first turn hits the parent's warm prompt cache.
+   - If the fork attempts to add or target a repository whose policy is disjoint from
+     $\text{GovernedRepos}(S_{\text{parent}})$ (forbidding the parent's account and leaving an empty
+     intersection), the transcript-carrying fork **must be refused** (`DisjointRepositoryLlmPolicy`)
+     rather than switching to an account that is forbidden from seeing the parent's history; to work
+     in the incompatible repository, a fresh session without inherited transcript history must be
+     started.
+2. **Crash Recovery and Dormant Resume (`Dormant` → `Resuming` → `Live`)**:
+   - When a session is restored after an agent process crash, daemon restart, or `Dormant` park
+     ([`Session-Lifecycle.md`](Session-Lifecycle.md) `Session::deliver`), the resume path MUST read
+     `SessionRecord.associated_account` and re-bind the resumed agent process and proxy session to
+     that exact account.
+   - It MUST NOT re-run `SelectionStrategy::Auto` or round-robin from scratch on resume. Only if the
+     persisted `associated_account` has been revoked/removed or is in a rate-limit window where the
+     5-hour wait-out rule (below) selects a switch may the resume path rotate to a policy-permitted
+     alternate and emit `SessionAccountSwitched`.
+3. **Executor Migration (`ah agent command switch-os`)**:
+   - When session leadership migrates to another executor
+     ([`Session-Leadership-Migration.md`](Session-Leadership-Migration.md)), the handoff metadata
+     and flushed `.ahr` stream carry `associated_account`, `associated_provider`,
+     `governed_repositories`, and `effective_allowed_accounts`.
+   - On the target executor, the continuation step materializes that same `associated_account` (via
+     a `Migratable` `SessionBundle`, `LongLivedIssuedToken`, or the target executor's enrolled
+     lineage per [Credential-Automation.md](Credential-Automation.md) and
+     [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md)) and launches the resumed
+     agent under the same account. If the target executor does not have `associated_account`
+     available and healthy, migration is refused prior to lease transfer unless the operator or
+     caller explicitly authorizes `--allow-account-switch` (which still restricts selection strictly
+     to $\text{EffectiveAccounts}(S)$).
+
 ## Runtime Credential Switching
 
 As of 2026-05-22, credential selection has four runtime layers:
 
 1. **Session-start selection** chooses the initial stored account using explicit `--account`, config
-   defaults, recency, round-robin, or highest-limit telemetry.
+   defaults, recency, round-robin, or highest-limit telemetry (filtered by the session's effective
+   repository policy $\text{EffectiveProviders}(S) \cap \text{EffectiveAccounts}(S)$ and honoring
+   any inherited `associated_account` on fork, resume, or migration once `RAR3`–`RAR4` land).
 2. **Persistent-home refresh import** reconciles the selected account's native credential file from
    AH's managed agent home before launch and before proxy credential rotation.
 3. **Host refresh import** reconciles fresher native credentials from the user's real HOME into AH
    storage before launch when the credential can be safely attributed. This is an import step, not
    host-file management: after import, AH owns the copy it may invalidate, promote, or project.
 4. **Runtime switching** handles production provider faults after a session is already running.
-   Agent Harbor must choose one of three mechanisms per agent/version:
-   - **Proxy-side auth switching**: the proxy rebuilds provider authentication with an alternate
-     account and retries upstream without forwarding the credential fault to the local agent.
+   When a 5-hour rolling session limit is encountered, the switcher evaluates the
+   **session-limit wait-out policy** (below) before rotating away from the session's
+   `associated_account`. When rotation is required, Agent Harbor must choose one of three mechanisms
+   per agent/version:
+   - **Proxy-side auth switching**: the proxy rebuilds provider authentication with a
+     policy-permitted alternate account, updates the session's durable `associated_account`, and
+     retries upstream without forwarding the credential fault to the local agent.
    - **Dynamic local credential switching**: Agent Harbor rewrites a managed credential helper/file
      and returns a retry-inducing response only for agent versions proven to re-read that helper.
    - **Fail closed**: Agent Harbor records the fault and surfaces a typed halt because no compatible
-     recovery path is known.
+     or policy-permitted recovery path is known.
 
 As of 2026-05-21, account-backed proxy sessions also carry a dynamic credential source pointing at
 the resolved Agent Harbor credentials storage directory. The proxy still seeds the session with the
@@ -864,6 +1233,124 @@ proxy proceeds to compatible alternates.
 The production code exposes this contract through
 `AgentSoftware::credential_switching_capability()`. That capability is intentionally
 version-sensitive and must be updated whenever a supported third-party agent version changes.
+
+### Configurable 5-Hour Session Limit Wait-Out Before Switching ☐
+
+_Serves: `RAR-AREQ8`_
+
+Subscription plans (such as Claude Pro/Max and ChatGPT Plus/Pro) and tiered API accounts enforce
+rolling **5-hour session limits** alongside **7-day weekly limits** (both of which report a specific
+reset timestamp $t_{\text{reset}}$). When a session hits a rate or usage limit mid-task, immediately
+switching to a second account has two costs:
+
+1. It breaks prompt-cache affinity with the session's `associated_account`, forcing the alternate
+   account to pay a full cold-cache write on the entire conversation prefix; and
+2. It fragments concurrent load across accounts when the current account's limit window was about
+   to reset in a few minutes anyway.
+
+Operators can configure the automated credential switcher to **wait out** a limit up to $N$ minutes
+before switching the session's associated account. The wait-until-reset check evaluates the limit's
+reset timestamp ($\Delta t = t_{\text{reset}} - t_{\text{now}} \le N$) **regardless of whether the
+exhausted limit is a 5-hour session limit or a weekly limit**, because both come with a specific
+reset time:
+
+```toml
+[credentials.switching]
+# Wait out a session or weekly limit if its reset time is at most N minutes away.
+# If the reset is more than N minutes away, switch credentials immediately.
+# Accepts a duration string ("15m") or integer minutes (15).
+# Set to "0m" (or 0) to always switch immediately when an alternate is available.
+wait-out-session-limit-up-to = "15m"
+```
+
+#### Extracting the Limit Reset Timestamp Across Session and Weekly Windows
+
+The wait-out threshold evaluates $\Delta t = t_{\text{reset}} - t_{\text{now}} \le N$ on pre-stream
+HTTP `429` rate/quota-limit responses that carry (or have cached in telemetry) a specific reset
+timestamp $t_{\text{reset}}$, **regardless of whether the limit is a 5-hour session limit or a
+7-day weekly limit** (if a weekly limit happens to reset within $N$ minutes, waiting it out
+preserves the account's warm prompt cache just like a short 5-hour reset; if a weekly limit resets
+hours or days later, $\Delta t > N$ naturally triggers an immediate switch). When multiple windows
+are exhausted simultaneously, $t_{\text{reset}}$ is the latest reset timestamp among the exhausted
+windows ($\max_{w \in \text{exhausted}} t_{\text{reset}}(w)$) so the account is usable when the
+wait completes. Only faults without a reset timestamp — `401`/`403` authentication failures,
+billing/credit deactivation with no reset time, or mid-stream truncation errors after response
+headers have already been forwarded — bypass the wait-out check:
+
+- **Anthropic (Claude OAuth & API)**: Inspect `anthropic-ratelimit-unified-representative-claim`
+  and the window-specific headers `anthropic-ratelimit-unified-5h-status` /
+  `anthropic-ratelimit-unified-5h-reset` and `anthropic-ratelimit-unified-7d-status` /
+  `anthropic-ratelimit-unified-7d-reset` (plus `anthropic-ratelimit-requests-reset` /
+  `anthropic-ratelimit-tokens-reset` and `Retry-After`). Take $t_{\text{reset}}$ from the reset
+  header of whichever window(s) are exhausted (`rejected`) — or $\max(t_{\text{5h}}, t_{\text{7d}})$
+  when both are `rejected` — and evaluate $\Delta t = t_{\text{reset}} - t_{\text{now}} \le N$
+  uniformly regardless of whether the rejected window is `5h` or `7d`.
+- **OpenAI / Codex (ChatGPT backend & Responses API)**: Inspect `x-codex-primary-used-percent` /
+  `x-codex-primary-reset-after-seconds` (5-hour primary window) and `x-codex-secondary-used-percent`
+  / `x-codex-secondary-reset-after-seconds` (7-day secondary window), structured 429 body fields
+  (`resets_at`, `resets_in_seconds`, `retry_after`), and `x-ratelimit-reset-*`. Take $t_{\text{reset}}$
+  from whichever window(s) are exhausted ($\ge 100\%$, taking the maximum if both are exhausted)
+  and evaluate $\Delta t = t_{\text{reset}} - t_{\text{now}} \le N$ uniformly regardless of whether
+  the primary (5-hour) or secondary (7-day) window triggered the `429`.
+- **Cached telemetry fallback**: When headers omit a timestamp, consult
+  `HealthTelemetry::rate_limits.reset_at` in `accounts.toml`.
+
+#### Decision Rule on Rate/Usage-Limit Faults
+
+When the proxy (or session runner) receives a pre-stream rate/usage-limit response with a known
+reset timestamp $t_{\text{reset}}$ (whether a 5-hour session limit or a weekly limit):
+
+1. **Refresh primary home token first**: As documented above, check whether the agent refreshed its
+   own primary token in the AH-managed home; if a fresher unread token exists for the current
+   `associated_account`, retry with it first.
+2. **Determine time to limit reset ($\Delta t = t_{\text{reset}} - t_{\text{now}}$)** from the
+   exhausted window's reset timestamp in the headers/body/telemetry above.
+3. **Evaluate $\Delta t$ against $N$ (`wait-out-session-limit-up-to`) and available policy-permitted alternates**:
+   - **Case A — Wait out ($\Delta t \le N$ and $N > 0$)**:
+     - Do **not** switch credentials. Keep the session's `associated_account` unchanged.
+     - Emit `SessionWaitingForRateLimitReset { session_id, account, provider, reset_at, wait_duration_secs, threshold_secs }`
+       to the daemon and `.ahr` stream.
+     - **Watchdog / slow-threshold coordination**: While a session is in an active planned
+       rate-limit wait-out, the anti-halting watchdog and `notifications.slow-threshold` timer
+       suspend unannounced-hang detection for that wait window, and the TUI/WebUI render a live
+       countdown (`Waiting for <account> limit reset in Mm Ss`).
+     - **Client HTTP timeout handling**: Third-party agent CLIs enforce their own HTTP request
+       timeouts and would abort if the proxy silently held a socket open for 15 minutes. Therefore:
+       - If $\Delta t$ is within the agent's verified proxy hold / `Retry-After` window (measured
+         per agent version in `F8`), the proxy holds the request (or returns a synthetic `429` with
+         `Retry-After: <Delta_t>` for agents verified to sleep and retry in-process without
+         halting) and replays on `associated_account` at $t_{\text{reset}}$.
+       - If $\Delta t$ exceeds the agent's in-flight HTTP timeout (or when operating on the dynamic
+         local credential path), the session runner transitions the session into a planned
+         rate-limit pause (`Dormant` with a scheduled resume timer at $t_{\text{reset}}$), and
+         automatically resumes the session on the **same** `associated_account` once $t_{\text{reset}}$
+         arrives.
+     - Upon completion of the wait (or cancellation), emit
+       `SessionRateLimitWaitCompleted { session_id, account, outcome: Resumed | Cancelled }`.
+   - **Case B — Switch credentials ($\Delta t > N$, or $N = 0$, or the fault has no reset timestamp /
+     is a `401`/`403` auth failure)**:
+     - Reload dynamic alternates via `DynamicCredentialSource`, filter candidates by provider/auth
+       compatibility **and** the session's effective repository policy
+       ($\text{EffectiveProviders}(S) \cap \text{EffectiveAccounts}(S)$), and rank eligible
+       alternates using `preferred-accounts` followed by `SelectionStrategy::Auto` (preferring
+       accounts with ample headroom and low `concurrent_sessions`).
+     - **If an eligible alternate account $A_{\text{next}}$ is found**: switch the session's active
+       credential to $A_{\text{next}}$, **atomically persist $A_{\text{next}}$ as the session's new
+       `associated_account`** (updating `SessionRecord.associated_account` and emitting
+       `SessionAccountSwitched { session_id, from_account, to_account, reason, reset_in_secs }`),
+       and retry the request immediately.
+     - **If NO eligible alternate account is permitted by $\text{EffectiveAccounts}(S)$ (or all
+       permitted accounts are currently rate-limited)**:
+       - Never leak the request to a disallowed account.
+       - If the current `associated_account` (or the earliest-resetting permitted account) has a
+         known reset timestamp $t_{\text{reset}}$ (and the fault is a temporary rate/usage limit,
+         not a permanent `401`/`403` auth revocation), **fall back to waiting out / parking `Dormant`
+         until $t_{\text{reset}}$** on that permitted account (emitting
+         `SessionWaitingForRateLimitReset` with `reason: NoPermittedAlternateAvailable`) rather than
+         failing the session over a temporary limit that will clear on its own.
+       - Only if $t_{\text{reset}}$ is unknown or all permitted accounts have failed authentication
+         does the session fail closed with a typed diagnostic naming the restricting repositories
+         and account statuses.
 
 ### Implemented Runtime Paths
 
@@ -1183,6 +1670,33 @@ default-accounts = [
   { agent = "codex", account = "work" },
   { agent = "claude", account = "personal" },
 ]
+
+[credentials.switching]
+# Wait out a 5-hour rolling session limit if the reset is at most N minutes away.
+# If the reset is more than N minutes away, switch to a policy-permitted alternate
+# account and update the session's associated account.
+wait-out-session-limit-up-to = "15m"
+
+# Declarative repository-to-account/provider routing rules.
+# Evaluated for each repository in a session's remaining workspace view and
+# intersected across all remaining repositories.
+[[credentials.routing.rules]]
+name = "personal-and-oss-projects"
+match = { classification = ["personal", "open-source"] }
+allowed-providers = ["anthropic", "openai", "google", "xai"]
+allowed-accounts = ["personal"]
+
+[[credentials.routing.rules]]
+name = "company-a-proprietary"
+match = { organization = "company-a", classification = ["proprietary"] }
+allowed-providers = ["anthropic", "openai"]
+allowed-accounts = ["work", "company-a-backup"]
+
+[[credentials.routing.rules]]
+name = "blocksense-repos"
+match = { remote-glob = "*github.com[:/]blocksense-network/*" }
+allowed-providers = ["anthropic", "openai"]
+allowed-accounts = ["blocksense"]
 ```
 
 **Note**: Individual accounts can override the global `encryption-enabled` setting with their own `encrypted` field in `accounts.toml`.

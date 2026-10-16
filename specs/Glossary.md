@@ -521,6 +521,55 @@ and key commitment" / "Two-Secret Key Derivation".
   nonce (removes AES-GCM's 96-bit nonce-reuse footgun), constant-time without
   AES-NI. `aes-256-gcm` is supported where AES-NI is guaranteed.
 
+### Soft Credential
+
+- **Definition**: A serving credential produced by an authentication ceremony that
+  grants inference or session access until it expires or rotates, without by itself
+  being able to solve a fresh interactive login + 2FA challenge:
+  `CredentialKind::LongLivedIssuedToken` (e.g., Claude `setup-token`),
+  `CredentialKind::StaticKey`, portable `CredentialKind::BrowserSession`
+  (`SessionBundle` with `Migratable` verdict), and `CredentialKind::RotatingToken`
+  (OAuth access + refresh token pairs).
+- **Code**: `CredentialKind` (`crates/ah-credentials/src/kind.rs`),
+  `RegistryVaultPayload` (`crates/ah-credentials/src/vault_payload.rs`),
+  `SessionBundle` (`crates/browser-credentials-migration/src/session.rs`).
+- **Notes**: Syncing soft credentials keeps remote executors warm so CLI and
+  browser-chat sessions start immediately without per-session login ceremonies, and
+  supports the `LoginAutonomy::HumanAlways` posture for developers who never enroll
+  hard credentials and refresh manually on expiry. _Do not confuse with_ **Hard
+  Credential**. See [Credential-Automation.md](Credential-Automation.md) and
+  [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md).
+
+### Hard Credential
+
+- **Definition**: Long-lived authentication factor material that lets Agent Harbor
+  satisfy a provider login or 2FA challenge unattended when a soft credential
+  expires or is revoked: TOTP seeds (`SecretTier::TwoFactor`), AH-managed
+  software passkeys (`SoftTokenCredential`), and scoped email magic-link channels
+  (`InboundAddress`).
+- **Code**: `EnrollFactor` (`crates/ah-credentials/src/enrollment.rs`),
+  `VaultTwoFactorStore` (`crates/ah-credentials/src/two_factor.rs`),
+  `SoftTokenCredential` (`crates/ah-authenticator/src/soft_token.rs`),
+  `InboundAddress` (`crates/ah-credentials/src/email_link.rs`).
+- **Notes**: Strictly optional (`LoginAutonomy::StoredFactors`). Because compromise
+  of a hard credential can lead to account takeover rather than bounded inference
+  abuse ([Credential-Threat-Model.md](Credential-Threat-Model.md)), developers may
+  decline hard-credential enrollment and rely solely on synced **Soft Credentials**
+  with manual refresh. See
+  [Hard-Credential-Enrollment-and-Transfer.md](Hard-Credential-Enrollment-and-Transfer.md).
+
+### SessionBundle
+
+- **Definition**: A versioned, provider-agnostic portable browser-session snapshot
+  (cleartext cookies, `localStorage`, optional `IndexedDB`, browser `Fingerprint`,
+  and a `Migratability` verdict of `Migratable`, `DeviceBound`, or `Unknown`)
+  extracted from an authenticated browser and sealed as a vault object of kind
+  `browser-session`.
+- **Code**: `SessionBundle` (`crates/browser-credentials-migration/src/session.rs`).
+- **Notes**: Enables cross-executor warm browser sessions where the provider does
+  not bind cookies to device hardware (`DeviceBound` / DBSC). See
+  [Browser-Session-Migration.md](Browser-Session-Migration.md).
+
 ## Organizations, Teams & Tenancy
 
 See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.

@@ -1,0 +1,82 @@
+#+TITLE: =test_static_mode_hides_session_ipc='s control probe is blind on the Linux runners, so the test cannot distinguish hiding from nothing
+
+* Issue
+  :PROPERTIES:
+  :status: open -- cause determined; the fix is a test-design call
+  :recorded: 2026-10-16
+  :observed_in: promotion PR #658, run 38822104550, Sandbox isolation | x86_64-linux
+  :area: tests/sandbox-integration/main.rs (~line 494), sandbox-core static mode
+  :END:
+
+* Observed
+
+  =Sandbox isolation= -- one of the three jobs the =Rust tests= gate needs -- now reaches
+  =just test-sandbox-isolation= and fails there, =243 tests run: 242 passed, 1 failed=:
+
+  #+begin_example
+  FAIL [0.037s] (234/243) sandbox-integration test_static_mode_hides_session_ipc
+
+  panicked at tests/sandbox-integration/main.rs:494:5:
+  assertion `left == right` failed: control probe blind
+  left: "hidden"
+  right: "visible"
+  #+end_example
+
+  The test runs one script twice, differing only in whether the session IPC is hidden:
+
+  - =inside=: =fs_with_out(out.path(), true)= -- expects ="hidden"=. This assertion *passes*,
+    so static mode does hide the host session socket.
+  - =control=: =fs_with_out(out.path(), false)= -- expects ="visible"=. It reports ="hidden"=.
+
+  So the control case, which exists to prove the probe can see the socket when nothing hides
+  it, cannot see it either. That makes the passing half vacuous: a probe blind in both
+  configurations would satisfy the first assertion for the wrong reason, which is precisely
+  what the control is there to rule out.
+
+* Why it appears only now
+
+  Not a regression. Every earlier run of this job died in the step before it --
+  =just test-plugin-host-namespaces=, on the PID-1 anchor fixed in 30a8ba2c1 -- and exited
+  100 before =test-sandbox-isolation= ran at all. The same pattern has held through this
+  promotion: each fixed failure uncovers the next one behind it.
+
+  Nor is it caused by the =ah-proc-contain= changes in this promotion. =decide_probe= is
+  reached only through the macOS =probe=, and =MAX_LIST_GROWTHS= is
+  =#[cfg(target_os = "macos")]=; neither is compiled into a Linux build.
+
+* DETERMINED (2026-10-16): static mode cannot hide it, and nothing binds it
+
+  The =hidepid= lead this note first offered is *wrong*, and the note said how to tell: the
+  probe never touches =/proc=. It is a filesystem test,
+
+  #+begin_src sh
+  if [ -S /run/user/<uid>/ah-sbx-ipc-<pid>.sock ]; then echo visible; else echo hidden; fi
+  #+end_src
+
+  so =hidepid= cannot reach it. Two things decide the outcome instead, both read from the
+  source:
+
+  1. *=static_mode= governs writability, not visibility.* In =sandbox-fs=, =true= calls
+     =make_filesystem_readonly()= and =false= makes only the listed =readonly_paths=
+     read-only (empty here). Neither removes a path from the mount namespace, and =[ -S ]=
+     is a read. So static mode could never have hidden this socket.
+  2. *Nothing binds the runtime directory.* =fs_with_out= passes
+     =bind_mounts: vec![(out, out)]=, =ipc_endpoint_dirs: vec![]= and
+     =session_state_dir: None=. =/run/user/<uid>= is not bound in either configuration.
+
+  So the socket is unreachable in *both* runs, and the two halves agree for one reason that
+  has nothing to do with the feature: =inside= reports ="hidden"= and passes, =control=
+  reports ="hidden"= and fails. The control is not broken -- it is doing precisely its job,
+  reporting that the passing half proves nothing on this host.
+
+* Expected
+
+  Give the control something to see -- bind the runtime directory, or populate
+  =ipc_endpoint_dirs= -- so that ="visible"= is reachable and the hiding assertion carries
+  weight. Until then the first assertion is vacuous whether or not static mode works, which
+  is the more serious half of this: a feature test that passes without exercising its
+  feature.
+
+  Alternatively, if the sandbox is meant to hide the session IPC by *not binding* it rather
+  than by static mode, then =static_mode= is not the axis this test should vary, and the test
+  should say what it actually distinguishes.

@@ -21,7 +21,12 @@ pub struct TuiConfig {
     pub active_sessions_activity_rows: Option<usize>,
     /// Selection dialog style (modal/inline/default)
     pub selection_dialog_style: Option<String>,
-    /// Enable workspace terms menu (autocomplete popup)
+    /// Enable workspace-driven autocomplete in the task textarea: the `@`, `/`
+    /// and `~` triggers and the terms menu. Defaults to on; set it off for a
+    /// plain editor.
+    pub workspace_suggestions: Option<bool>,
+    /// Enable workspace terms menu (autocomplete popup). Has no effect when
+    /// `workspace_suggestions` is off, which gates the whole mechanism.
     pub workspace_terms_menu: Option<bool>,
     /// Keyboard shortcut mappings
     pub keymap: Option<TuiKeymapConfig>,

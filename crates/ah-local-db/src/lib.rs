@@ -23,6 +23,7 @@ pub mod enrollment;
 pub mod event_spool;
 pub mod execution_contracts;
 pub mod execution_profiles;
+pub mod executor_credential_grants;
 pub mod executor_epoch;
 pub mod executor_features;
 pub mod executor_gateways;
@@ -32,6 +33,8 @@ pub mod fork_sessions;
 pub mod hook_consent;
 pub mod hosted_executor_assignments;
 pub mod image_gc_reconciliation;
+pub mod inbound_email_nonces;
+pub mod inbound_login_mailboxes;
 pub mod instance_leases;
 pub mod migrations;
 pub mod models;
@@ -63,6 +66,7 @@ pub mod tenant;
 pub mod vault_storage;
 pub mod vm_lifecycle;
 pub mod workspace_catalog;
+pub mod workspace_feed;
 pub mod workspace_references;
 
 /// Result type for database operations.
@@ -126,6 +130,16 @@ pub use delegated_agents::{
 pub use enrollment::{
     BootstrapPickupRow, BootstrapPickupStore, ConsumeJtiOutcome, EnrollmentJtiStore, IssuedSvidRow,
     IssuedSvidStore, PickupRedeemOutcome,
+};
+
+/// Replay / retry state of the provider-neutral inbound message API.
+pub use inbound_email_nonces::{InboundEmailNonceStore, NonceClaim, NonceState};
+
+/// Shared login-mailbox state of the inbound email bridge: the login address
+/// registry, pending logins and the sealed login mail held for them.
+pub use inbound_login_mailboxes::{
+    HoldOutcome, INBOUND_LOGIN_MAIL_KEY_ENV, InboundLoginMailboxStore, LoginAddressRow,
+    LoginMailKey, LoginRequestRow, NewLoginRequest, TakeOutcome, login_token_sha256,
 };
 
 /// Delegated Agent audit-log row (re-exported from the domain-types
@@ -234,7 +248,13 @@ pub use task_operations::{
 };
 pub use workspace_catalog::{
     AcceptedSource, CatalogConflict, CatalogWorkspace, CreateOutcome, EnrollOutcome, Enrollment,
-    EnrollmentRecord, EnrollmentState, SourceKind, UnenrollOutcome, WorkspaceCatalog,
+    EnrollmentRecord, EnrollmentState, HOSTED_WORKSPACE_FEED_SWEEP_POLICY,
+    HOSTED_WORKSPACE_FEED_SWEEP_POLICY_USING, SourceKind, UnenrollOutcome, WorkspaceCatalog,
+};
+pub use workspace_feed::{
+    FeedAppendOutcome, FeedArtifact, FeedClass, FeedEvent, NewFeedEvent, RefMove, RefUpdateOutcome,
+    SessionMirrorOutcome, SessionNotification, WorkspaceFeedError, WorkspaceFeedResult,
+    WorkspaceFeedStore,
 };
 pub use workspace_references::{
     CatalogEntryRef, ConfigKeyReference, ReferenceFamily, ReferenceSite, SessionConfigScope,
@@ -375,6 +395,18 @@ pub use executor_gateways::{
     verify_executor_gateway_database,
 };
 pub use executor_team_authorizations::{ExecutorTeamAuthorization, ExecutorTeamAuthorizationStore};
+
+/// Executor credential grants (Durable-Execution-State-and-HA §4, "No
+/// long-lived secrets in durable payloads"): the sealed, single-use grant a
+/// durable `ExecuteAgent` command references instead of carrying credential
+/// values, redeemed by the executor over its SVID-authenticated connection.
+pub use executor_credential_grants::{
+    CREDENTIAL_REFERENCE_PREFIX, CredentialGrantInstall, CredentialRedemptionError,
+    CredentialSealError, EXECUTOR_CREDENTIAL_KEY_ENV, ExecutorCredentialGrantStore,
+    ExecutorCredentialKey, GrantBinding, HOSTED_CREDENTIAL_GRANTS_DELIVERY_POLICY,
+    HOSTED_CREDENTIAL_GRANTS_GATEWAY_POLICY, HOSTED_CREDENTIAL_GRANTS_GATEWAY_UPDATE_COLUMNS,
+    NewCredentialGrant, SealedCredentialGrant, reference_sha256, seal_credential_grant,
+};
 pub use hosted_executor_assignments::{
     HostedExecutorAssignment, HostedExecutorAssignmentStore, NewHostedExecutorAssignment,
 };

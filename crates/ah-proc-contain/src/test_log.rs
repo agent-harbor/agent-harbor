@@ -78,11 +78,17 @@ macro_rules! ensure {
 }
 pub(crate) use ensure;
 
+// Used only by `rerun`, which is Linux-only for the reason given there.
+#[cfg(target_os = "linux")]
 use std::{
     ffi::OsStr,
     process::ExitStatus,
     time::{Duration, Instant},
 };
+/// Both call sites (`retirement.rs`, `walk/tests.rs`) are
+/// `#[cfg(target_os = "linux")]`, so without the same gate this is dead code
+/// on macOS and `-D warnings` fails the whole `ah-proc-contain` lib test there.
+#[cfg(target_os = "linux")]
 pub(crate) fn rerun(
     module: &str,
     name: &str,

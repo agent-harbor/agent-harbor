@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Regression test for scripts/collect-windows-artifacts.ps1, the release step
+# that copies the electron-builder installers into dist/.
+#
+# The v0.6.10 release built and verified its Windows installers, then failed
+# here: the script read the version with `node -p`, and the Windows release VM
+# runs this step outside the dev environment, with no node on PATH. This runs
+# the real script under pwsh with a PATH that holds pwsh and nothing else, so a
+# dependency on any other tool fails the test.
+#
+# Mock justification: the electron-app tree is a fixture (a package.json and
+# empty installer files), because the real one only exists after a multi-hour
+# Windows build. The script under test runs unchanged.
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$(mktemp "${log_dir}/collect-windows-artifacts.XXXXXX.log")"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+fail() {
+  printf 'collect-windows-artifacts regression failed: %s; log: %s (%s bytes)\n' \
+    "$1" "$log_file" "$(wc -c <"$log_file")" >&2
+  exit 1
+}
+
+pwsh_path="$(command -v pwsh || true)"
+[ -n "$pwsh_path" ] || {
+  echo "pwsh is required (enter the dev shell)" >"$log_file"
+  fail "pwsh not found"
+}
+
+# A PATH with pwsh and nothing else: no node, no dev-environment tools.
+bin="${work}/bin"
+mkdir -p "$bin"
+ln -s "$pwsh_path" "${bin}/pwsh"
+
+tree="${work}/tree"
+mkdir -p "${tree}/electron-app/release/9.8.7/nested" "${tree}/scripts"
+printf '{ "name": "agent-harbor-gui", "version": "9.8.7" }\n' >"${tree}/electron-app/package.json"
+: >"${tree}/electron-app/release/9.8.7/Agent Harbor Setup 9.8.7.exe"
+: >"${tree}/electron-app/release/9.8.7/nested/Agent Harbor 9.8.7.msi"
+: >"${tree}/electron-app/release/9.8.7/latest.yml"
+cp "${root}/scripts/collect-windows-artifacts.ps1" "${tree}/scripts/"
+
+if ! (cd "$tree" && env -i PATH="$bin" HOME="$work" pwsh -NoProfile -File scripts/collect-windows-artifacts.ps1) >"$log_file" 2>&1; then
+  fail "the script failed with only pwsh on PATH"
+fi
+collected="$(cd "${tree}/dist" && ls -1 | sort | tr '\n' '|')"
+[ "$collected" = "Agent Harbor 9.8.7.msi|Agent Harbor Setup 9.8.7.exe|" ] ||
+  fail "collected the wrong files: ${collected}"
+
+# A package.json without a version must fail rather than look in release/.
+printf '{ "name": "agent-harbor-gui" }\n' >"${tree}/electron-app/package.json"
+rm -rf "${tree}/dist"
+if (cd "$tree" && env -i PATH="$bin" HOME="$work" pwsh -NoProfile -File scripts/collect-windows-artifacts.ps1) >>"$log_file" 2>&1; then
+  fail "accepted a package.json with no version"
+fi
+
+echo "collect-windows-artifacts regression passed; log: ${log_file}"

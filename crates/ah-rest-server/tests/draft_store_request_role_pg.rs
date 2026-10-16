@@ -26,7 +26,8 @@ use ah_platform_api::schema::PgNames;
 use ah_platform_api::security::OrgContextSigner;
 use ah_rest_api_contract::{
     CreateAgentHarborFsBranchRequest, CreateSessionFsSnapshotRequest, CreateTaskRequest,
-    OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+    OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType, SessionEvent,
+    SessionStartedEvent,
 };
 use ah_rest_server::agentharborfs_snapshots::CreateAgentHarborFsSnapshot;
 use ah_rest_server::config::{DeploymentMode, ServerConfig};
@@ -3294,5 +3295,138 @@ async fn feedback_delivery_store_uses_signed_request_role_transactions() {
         "a deferral records nothing"
     );
 
+    fixture.release().await;
+}
+
+/// Workspace event feed (EP17) on the hosted request login: a session
+/// lifecycle event pushed through the hosted request-side session store
+/// (`DatabaseSessionStore::new_request`, what `AppState::session_store` is on a
+/// real hosted server) reaches `workspace_feed_events`.
+///
+/// The feed's session producer runs inside the `session_events` append and
+/// reads the session's row, which forced row-level security on `sessions`
+/// hides from an unsigned request transaction. The request store used to
+/// append unsigned, so the mirror found no row and silently appended nothing;
+/// it now appends in the session organization's signed tenant transaction.
+/// The test also proves the remaining failure is explicit: an unsigned append
+/// still records the session's own event, and the mirror reports the session
+/// as not visible instead of returning as if the session had no workspace.
+/// Organization B never sees organization A's feed. No mocks: the real
+/// request login, the real migrated catalog and the production store.
+#[tokio::test]
+async fn hosted_request_store_mirrors_session_lifecycle_into_workspace_feed() {
+    let mut log = FailureLog::new(
+        "draft-store-request-role-pg",
+        "hosted-request-store-workspace-feed",
+    );
+    let fixture = executor_policy_fixture("feed_mirror").await;
+    let (org_a, org_b) = (fixture.org_a.clone(), fixture.org_b.clone());
+    let request_db = Arc::new(fixture.request_db.clone());
+    let store = DatabaseSessionStore::new_request(Arc::clone(&request_db));
+
+    let workspace = tempfile::tempdir().expect("session workspace");
+    let session_id = store
+        .create_session(&timeline_task_request(&org_a, workspace.path()))
+        .await
+        .expect("create an org A session through the request login")
+        .into_iter()
+        .next()
+        .expect("one session");
+    // The session belongs to an enrolled workspace. Recorded through the
+    // request login in org A's signed transaction, as task creation does.
+    let workspace_uid = "ws_01J9Z3K7Q8M2N4P6R8S0T2V4W6";
+    let mut signed = request_db.begin_tenant_tx(&org_a).await.expect("sign org A");
+    let tagged = sqlx::query("UPDATE sessions SET workspace_uid = $1 WHERE id = $2")
+        .bind(workspace_uid)
+        .bind(&session_id)
+        .execute(signed.as_mut())
+        .await
+        .expect("record the session's workspace")
+        .rows_affected();
+    signed.commit().await.expect("commit the session's workspace");
+    assert_eq!(tagged, 1, "org A's signed transaction must see its session");
+
+    store
+        .add_session_event(
+            &session_id,
+            SessionEvent::SessionStarted(SessionStartedEvent { timestamp: 1 }),
+        )
+        .await
+        .expect("push the lifecycle event through the request store");
+
+    let feed = |org: String| {
+        let request_db = Arc::clone(&request_db);
+        async move {
+            let mut signed = request_db.begin_tenant_tx(&org).await.expect("sign org");
+            let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT kind, session_id FROM workspace_feed_events \
+                 WHERE workspace_uid = $1 ORDER BY seq",
+            )
+            .bind(workspace_uid)
+            .fetch_all(signed.as_mut())
+            .await
+            .expect("read the workspace feed");
+            signed.rollback().await.expect("end the feed read");
+            rows
+        }
+    };
+    let org_a_feed = feed(org_a.clone()).await;
+    let org_b_feed = feed(org_b.clone()).await;
+
+    // The remaining unsigned path fails explicitly and keeps its event.
+    let unsigned_seq = ah_local_db::SessionEventStore::new(request_db.pool())
+        .append(&session_id, "session_ended", Some("{}"))
+        .await
+        .expect("an unsigned append still records the session's own event");
+    let mut unsigned = request_db.pool().begin().await.expect("begin unsigned");
+    let unsigned_mirror = ah_local_db::workspace_feed::mirror_session_event(
+        &mut unsigned,
+        &session_id,
+        unsigned_seq + 1,
+        "session_ended",
+        Some("{}"),
+        "2026-10-14T00:00:00Z",
+    )
+    .await
+    .expect("the mirror's savepoint protects the caller's transaction");
+    unsigned.rollback().await.expect("end the unsigned probe");
+    let recorded_kinds: Vec<String> =
+        sqlx::query_scalar("SELECT kind FROM session_events WHERE session_id = $1 ORDER BY seq")
+            .bind(&session_id)
+            .fetch_all(request_db.pool())
+            .await
+            .expect("read the session's own events");
+    let org_a_feed_after = feed(org_a.clone()).await;
+    log.record(format_args!(
+        "org_a_feed={org_a_feed:?} org_b_feed={org_b_feed:?} \
+         unsigned_mirror={unsigned_mirror:?} recorded_kinds={recorded_kinds:?} \
+         org_a_feed_after={org_a_feed_after:?}"
+    ));
+
+    assert_eq!(
+        org_a_feed,
+        vec![("session.started".to_string(), Some(session_id.clone()))],
+        "the lifecycle event pushed through the hosted request store must reach the feed"
+    );
+    assert!(org_b_feed.is_empty(), "org B must not see org A's feed");
+    match &unsigned_mirror {
+        ah_local_db::SessionMirrorOutcome::Failed(error) => assert!(
+            error.contains("not visible"),
+            "the unsigned mirror must name the invisible session: {error}"
+        ),
+        other => panic!("an unsigned mirror must fail explicitly, not report {other:?}"),
+    }
+    assert!(
+        recorded_kinds.iter().any(|kind| kind == "session_started")
+            && recorded_kinds.iter().any(|kind| kind == "session_ended"),
+        "both session events must be recorded in the session's own stream: {recorded_kinds:?}"
+    );
+    assert_eq!(
+        org_a_feed_after, org_a_feed,
+        "the unsigned append must not reach the feed"
+    );
+
+    drop(store);
+    drop(request_db);
     fixture.release().await;
 }

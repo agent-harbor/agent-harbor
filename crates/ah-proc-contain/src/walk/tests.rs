@@ -1456,6 +1456,13 @@ fn a_hidden_or_unreadable_process_makes_a_listing_partial_everywhere() {
 /// processes of the caller's effective uid; a process it refuses (a
 /// set-user-ID helper, a `sudo` command) is read through
 /// `sysctl(KERN_PROC_PID)` — and is then visible and killable like any other.
+/// `PROC_PIDTBSDINFO` also refuses a ZOMBIE, of any user, with `ESRCH`, so
+/// `ESRCH` means "not readable this way" and the `sysctl` read decides: it
+/// keeps serving a zombie (`p_stat == SZOMB`, the `Z` of `ps`), and only its
+/// agreeing that the PID is unknown makes the process `Gone`. A zombie read
+/// as gone loses its parent, and with it the proof that an exited tree root
+/// descends from the reaper, which `Guard::signal_group` needs to authorise
+/// the macOS process-group kill.
 /// Only a process refused by both reads is `Hidden` (a listing holding it is
 /// partial, so its tree is never proven dead). The decision is
 /// platform-neutral code, compiled into every unix test build; the `sysctl`
@@ -1475,10 +1482,34 @@ fn the_macos_probe_reads_another_users_process_and_hides_only_what_both_reads_re
                 start: 1_700_000_001_000_000,
                 zombie: false,
             };
+            // A zombie: `proc_pidinfo` refuses it with ESRCH, `sysctl` serves
+            // it. Its parent is what authorises the macOS process-group kill
+            // of a tree whose root has already exited.
+            let dead = Stat {
+                ppid: 300,
+                start: 1_700_000_002_000_000,
+                zombie: true,
+            };
             let cases = [
                 // Same uid: read directly; `sysctl` never consulted.
                 (StateRead::Read(own), None, Probe::Live(own)),
-                (StateRead::Failed(libc::ESRCH), None, Probe::Gone),
+                // ESRCH is "not readable this way", not "gone": a zombie of
+                // this very user reads as ESRCH, so sysctl decides.
+                (
+                    StateRead::Failed(libc::ESRCH),
+                    Some(StateRead::Read(dead)),
+                    Probe::Live(dead),
+                ),
+                (
+                    StateRead::Failed(libc::ESRCH),
+                    Some(StateRead::Failed(libc::ESRCH)),
+                    Probe::Gone,
+                ),
+                (
+                    StateRead::Failed(libc::ESRCH),
+                    Some(StateRead::Empty),
+                    Probe::Gone,
+                ),
                 (StateRead::Malformed, None, Probe::Unknown),
                 (StateRead::Empty, None, Probe::Unknown),
                 (StateRead::Failed(libc::ENOMEM), None, Probe::Unknown),

@@ -636,17 +636,32 @@ mod tests {
     /// A package root holding `bin/tool` = `bytes` (executable), and its
     /// one-child plan running it with `args`.
     fn planned_with(bytes: &[u8], args: &[&str]) -> Result<(tempfile::TempDir, HostPlan), String> {
+        planned_named(bytes, args, "tool")
+    }
+
+    /// [`planned_with`] with the staged executable under a chosen file name.
+    ///
+    /// The name is not cosmetic: `argv[0]` is the executable's real path (see
+    /// `reaper::Exec`), and a multi-call binary decides which tool it is from
+    /// it. The dev shell's `sleep` is a symlink to GNU `coreutils`, so staged
+    /// as `tool` it reports an unknown program and exits at once instead of
+    /// sleeping -- leaving nothing whose `/proc/<pid>/exe` could be read.
+    fn planned_named(
+        bytes: &[u8],
+        args: &[&str],
+        name: &str,
+    ) -> Result<(tempfile::TempDir, HostPlan), String> {
         let dir = tempfile::Builder::new()
             .prefix("ahph-stage-")
             .tempdir()
             .map_err(|e| e.to_string())?;
         std::fs::create_dir_all(dir.path().join("bin")).map_err(|e| e.to_string())?;
-        std::fs::write(dir.path().join("bin").join("tool"), bytes).map_err(|e| e.to_string())?;
+        std::fs::write(dir.path().join("bin").join(name), bytes).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(
-                dir.path().join("bin").join("tool"),
+                dir.path().join("bin").join(name),
                 std::fs::Permissions::from_mode(0o755),
             )
             .map_err(|e| e.to_string())?;
@@ -660,7 +675,7 @@ mod tests {
                 version: PackageVersion::new("1").map_err(|e| e.to_string())?,
             },
             package_root: dir.path().to_path_buf(),
-            executable: PathBuf::from("bin").join("tool"),
+            executable: PathBuf::from("bin").join(name),
             executable_digest: Digest::of_bytes(bytes),
             args: args.iter().map(|arg| (*arg).to_owned()).collect(),
             env: BTreeMap::new(),
@@ -944,8 +959,11 @@ mod tests {
             "a_native_image_runs_through_its_verified_descriptor_after_a_directory_swap",
             |log| {
                 use std::os::unix::fs::PermissionsExt;
-                let native = std::fs::read("/bin/sleep").map_err(|e| e.to_string())?;
-                let (dir, plan) = planned_with(&native, &["30"])?;
+                let native =
+                    std::fs::read(crate::test_tools::tool("sleep")?).map_err(|e| e.to_string())?;
+                // Named `sleep`: this stages the real multi-call coreutils
+                // binary, which dispatches on `argv[0]`.
+                let (dir, plan) = planned_named(&native, &["30"], "sleep")?;
                 let child = child(&plan)?;
                 let staged = imp::stage(child).map_err(|e| format!("{e:?}"))?;
                 let bin = dir.path().join("bin");
@@ -954,11 +972,11 @@ mod tests {
                 std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
                 let marker = dir.path().join("swapped-in-file-ran");
                 std::fs::write(
-                    bin.join("tool"),
+                    bin.join("sleep"),
                     format!("#!/bin/sh\ntouch '{}'\nexec sleep 30\n", marker.display()),
                 )
                 .map_err(|e| e.to_string())?;
-                std::fs::set_permissions(bin.join("tool"), std::fs::Permissions::from_mode(0o755))
+                std::fs::set_permissions(bin.join("sleep"), std::fs::Permissions::from_mode(0o755))
                     .map_err(|e| e.to_string())?;
                 let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
                 let _entered = runtime.enter();
@@ -985,7 +1003,7 @@ mod tests {
                 ensure!(log, !marker.exists(), "the swapped-in file ran");
                 ensure!(
                     log,
-                    image.as_deref() == Some(moved.join("tool").as_path()),
+                    image.as_deref() == Some(moved.join("sleep").as_path()),
                     "the verified image did not run through its descriptor: {outcome}"
                 );
                 Ok(())

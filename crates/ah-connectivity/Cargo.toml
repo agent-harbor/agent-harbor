@@ -12,6 +12,7 @@ repository.workspace = true
 
 [dependencies]
 ah-domain-types = { workspace = true }
+ah-executor-control-proto = { workspace = true }
 ah-identity-provider = { workspace = true }
 ah-logging = { workspace = true }
 ah-ssh-bridge = { workspace = true }

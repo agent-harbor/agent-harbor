@@ -46,8 +46,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_executor_control_proto::{
-    AgentCredentialEnv, AgentCredentialFile, PullRpcRequest, PullRpcResponse, RpcFencing,
-    STALE_EPOCH_CODE, unary_call_fenced,
+    AgentCredentialEnv, AgentCredentialFile, CREDENTIALS_REFUSED_CODE, PullRpcRequest,
+    PullRpcResponse, RpcFencing, STALE_EPOCH_CODE, unary_call_fenced,
 };
 use ah_local_db::{AnyPool, ClaimedCommand, CommandStore, ConnectionBudget, ErrorClass, Workload};
 use ah_rest_server::executor_presence::{ExecutorPresenceRegistry, PresenceScope};
@@ -277,9 +277,13 @@ pub async fn dispatch_claimed_command(
         }
         Ok(PullRpcResponse::Error(err)) => {
             // A structured RPC error. `not_implemented`/`bad_request`/`not_found`
-            // are terminal; anything else we treat as retryable.
+            // are terminal, and so is a refused credential reference: the
+            // executor journaled the run as failed, and a redelivery could only
+            // present the same, now spent, reference. Anything else we treat as
+            // retryable.
             let class = match err.code.as_str() {
                 "not_implemented" | "bad_request" | "not_found" => ErrorClass::Terminal,
+                code if code == CREDENTIALS_REFUSED_CODE => ErrorClass::Terminal,
                 _ => ErrorClass::Retryable,
             };
             let st = store
@@ -398,6 +402,7 @@ fn build_request(cmd: &ClaimedCommand) -> Option<PullRpcRequest> {
                 fs_snapshots: s("fs_snapshots"),
                 credential_files,
                 credential_env,
+                credential_reference: s("credential_reference"),
                 output_files: string_array("output_files"),
             })
         }

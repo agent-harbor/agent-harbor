@@ -3,7 +3,7 @@
   "operation": "resolve",
   "result": {
     "snapshot": {
-      "id": "sha256:5c9910d8aacfc2bd84b1ef5130766eaf255fca8ede059ab723da0b259b1da443",
+      "id": "sha256:77b5951fd51371c0b5c80082f3e2478cd6f5d46eba557c42c4d0b9c07c5da655",
       "materializer": "plain-git",
       "source": {
         "repository": "https://git.example.invalid/acme/workspace.git",
@@ -21,7 +21,11 @@
               "depends-on": [
                 "lib"
               ],
-              "credential": "acme-git"
+              "credential": "acme-git",
+              "track": [
+                "main",
+                "release"
+              ]
             },
             "lib": {
               "path": "libs/lib",
@@ -43,6 +47,13 @@
         "pins": {
           "app": "2222222222222222222222222222222222222222",
           "lib": "3333333333333333333333333333333333333333"
+        },
+        "track": {
+          "app": [
+            "main",
+            "release"
+          ],
+          "lib": []
         }
       }
     }

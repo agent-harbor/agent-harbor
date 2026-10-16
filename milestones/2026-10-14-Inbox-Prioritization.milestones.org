@@ -1,0 +1,456 @@
+#+TITLE: Inbox Prioritization Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M0 session priority (domain type, storage, timeline event, REST, CLI, configuration)
+  :last_updated: 2026-10-14
+  :current_milestone: M0
+  :executive_summary: Sessions get a user-set priority; the inbox's Next picks the item to handle first, raising sessions whose prompt cache is warm or that stopped moments ago; auto-answer can be timed against the cache deadline; campaign sessions keep their cache warm with useful maintenance turns. No money is shown.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: User-set session priority on every surface; a per-session prompt-cache warmth estimate (deadline, confidence, price-free stake) computed by one shared implementation; a next-item selector that orders the inbox by priority, cache warmth and recency and explains each position; --auto-answer-timing to evaluate the Manager's decision before the cache expires; maintenance turns and --keep-cache-warm strategies, gated per agent and surface by measured evidence.
+  :related_specs: [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]], [[file:../specs/3rd-Party-Agents/Prompt-Caching.md][Prompt-Caching.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Agent-Question-Automation.md][Agent-Question-Automation.md]], [[file:../specs/Manager-Agent.md][Manager-Agent.md]], [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], [[file:../specs/Persistent-Agents.md][Persistent-Agents.md]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../specs/Notification-Routing.md][Notification-Routing.md]], [[file:../specs/Configuration.md][Configuration.md]]
+  :END:
+
+  The behavior is specified in specs/Inbox-Prioritization.md. The evidence
+  behind the cache-warmth model, including three live experiments run on
+  2026-10-13 and 2026-10-14, is in docs/research/Prompt-Cache-Lifetimes/.
+
+  Two product rules apply to every milestone. The UI never shows money: the
+  stake is a price-free count of base-input-token equivalents used only for
+  ranking and thresholds. And a cache-warmth claim for an agent or surface is
+  acted on only when the surface catalog marks it with evidence; documentation
+  defaults are shown as approximate.
+
+  Tests follow docs/contributors/Designing-Automated-Tests.md. Every behavior
+  has a test at the lowest layer that encodes its rule and a test at the
+  user-facing boundary that reaches it (REST, CLI, TUI or WebUI). Each
+  rejection test reuses the scaffolding of its acceptance twin with one
+  parameter changed. Only the LLM is mocked, through the LLM API Proxy
+  scenario mock or mock-agent; AH's REST server, database, Manager, CLI and
+  WebUI run for real. Time is controlled through the server's injectable clock
+  or tokio's paused time, never by sleeping. No automated test calls a real
+  provider; the live confirmations are manual steps. New tests carry
+  @tag inbox-prioritization and an @spec pointing at the section they
+  validate. A test path marked "new" is the file the test is expected to
+  live in; extend the named existing harness where one is given.
+
+* Milestones
+
+** M0: Session priority
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] SessionPriority enum (urgent, high, normal, low) in ah-domain-types, serialized lower-case, ordered urgent first.
+    - [ ] Priority column on the session record with a migration; existing rows read as normal.
+    - [ ] SessionEvent::PriorityChanged { from, to, by } in the domain and REST contract enums, persisted to the timeline and broadcast over SSE.
+    - [ ] Forks and child sessions inherit the parent's priority at creation.
+    - [ ] REST: priority on CreateTaskRequest; PATCH /api/v1/sessions/{id} accepts { "priority" } and rejects unknown levels with 400; priority on session list and detail responses; OpenAPI updated.
+    - [ ] CLI: --priority on ah task, ah agent start and ah session new (precedence-participating, no clap default); ah session priority <session-id> <level>; env AH_PRIORITY; [inbox] default-priority applied after the layers merge.
+    - [ ] specs/CLI/session.md, specs/Configuration.md and specs/configuration-keys-inventory.md document the flag, command and key.
+
+*** Verification
+    - test_name: test_session_priority_serde_and_order
+      description: Unit, crates/ah-domain-types. Each level round-trips through its lower-case string; urgent > high > normal > low; an unknown string is rejected with the same deserializer.
+      status: pending
+      falsifying_mutation: Swapping two variants' declaration order fails the ordering assertion
+    - test_name: test_session_priority_round_trips_through_local_db
+      description: Unit, crates/ah-local-db. Priority written on create and on update reads back; a row inserted with the pre-migration schema and then migrated reads as normal.
+      status: pending
+      negative_control: Updating another column of the session leaves its priority unchanged
+    - test_name: test_priority_resolution_precedence
+      description: Unit, the resolver in crates/ah-cli/src. --priority beats AH_PRIORITY, which beats repo-user, repo, user and system [inbox] default-priority; nothing set resolves to normal; an invalid value in any layer is an error naming the layer.
+      status: pending
+    - test_name: e2e_rest_patch_session_priority_emits_event_and_sse
+      description: Crate integration, crates/ah-rest-server/tests/session_priority_rest.rs (new), real server and database. PATCH changes the priority; the timeline holds PriorityChanged with from, to and by; an SSE subscriber opened before the PATCH receives it; list and detail responses show the new level.
+      status: pending
+      vacuity_guard: Asserts the SSE event was received and carries from and to, not only that PATCH returned 200
+    - test_name: e2e_rest_patch_session_priority_rejects_unknown_level
+      description: Same scaffolding as the acceptance test with the level "critical"; 400, no timeline event, no SSE event, priority unchanged.
+      status: pending
+    - test_name: e2e_fork_inherits_parent_priority_then_diverges
+      description: Higher layer, extends tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs. A real agent session at high is forked through the REST path; the fork starts at high; changing either afterwards leaves the other unchanged.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+    - test_name: e2e_cli_task_priority_reaches_rest_session
+      description: Higher layer, tests/e2e-tests/launcher-commands (new test file). ah task --priority high with --agent=mock against a real REST server; the session reads high over REST; ah session priority <id> low changes it and emits PriorityChanged; with no flag and AH_PRIORITY=low in the environment the session is low.
+      status: pending
+      allowed_mocks: mock-agent stands in for the LLM-driven agent
+
+*** Modules to Study & Entry Points
+    - crates/ah-domain-types/src/session_event.rs - SessionEvent enum; add PriorityChanged beside the lifecycle events
+    - crates/ah-rest-api-contract/src/types.rs - CreateTaskRequest, Session and the REST SessionEvent enum
+    - crates/ah-local-db/src/models.rs - SessionRecord; crates/ah-db-migrations for the migration
+    - crates/ah-rest-server/src/handlers/sessions.rs - update_session (the PATCH handler), list_sessions, get_session
+    - crates/ah-rest-server/src/handlers/tasks.rs - create_task
+    - crates/ah-cli/src/common_agent_flags.rs - how auto_answer is declared as a precedence-participating Option; copy that pattern for --priority
+    - crates/ah-agents/src/agent_fork/mod.rs - select_fork_mechanism and ForkIdentity, where a fork's session is created
+    - crates/ah-rest-server/tests/complete_rest_m2_task_lifecycle.rs and m9_sse_e2e_tests.rs - existing REST and SSE test scaffolding to reuse
+
+** M1: Surface catalog and warmth function
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] crates/ah-llm-cost/data/cache-surfaces.toml, one row per row of the lifetime table in specs/3rd-Party-Agents/Prompt-Caching.md: match rules (provider host, model glob, agent and version, auth mode), mechanism, default lifetime, sliding or fixed expiry, timer class (exact, estimated, learned, capacity, neutral), fork keep-warm status, and evidence (dossier or experiment link).
+    - [ ] Loader with validation: unknown timer class, overlapping match rules and missing evidence are errors.
+    - [ ] ah_llm_cost::warmth: a pure function of the session's observations, the catalog, the price table and the current time, returning CacheWarmth (state, deadline, confidence, surface, ttl, anchor, prefix tokens, stake, source).
+    - [ ] Anchor selection: the start of the last session-tied request; requests with is_session_tied = false are ignored.
+    - [ ] Lifetime from request directives (Anthropic cache_control.ttl, OpenAI and Kimi prompt_cache_options.ttl), else the catalog default; sliding and fixed expiry.
+    - [ ] Invalidation: model, effort, tool-set or agent-version change; compaction; Claude Code idle compaction (200,000 tokens or more, about 54 minutes) moves the deadline.
+    - [ ] Plan-state flip: a Claude Code subscription on usage credits drops the main conversation to 5 minutes.
+    - [ ] Stake in base-input-token equivalents, prefix_tokens × (cold − warm multiplier); prefill seconds for local inference; none on neutral surfaces; none for unpriced models.
+    - [ ] Learned lifetimes: fit from (idle gap, hit) pairs per surface and model; catalog default until 20 pairs exist.
+    - [ ] Capacity surfaces: warm while no other session used the same model on the same server since the anchor.
+
+*** Verification
+    - test_name: test_cache_surface_catalog_mirrors_lifetime_table
+      description: Unit, crates/ah-llm-cost. The shipped catalog loads; every row has evidence; its rows correspond one-to-one with the rows of the lifetime table parsed from specs/3rd-Party-Agents/Prompt-Caching.md.
+      status: pending
+      falsifying_mutation: Deleting a catalog row, or adding a table row, fails the test
+    - test_name: test_cache_surface_catalog_rejects_invalid_rows
+      description: Same loader as the acceptance test with one field changed per case; unknown timer class, overlapping match rules and missing evidence each fail with a message naming the row.
+      status: pending
+    - test_name: test_warmth_per_catalog_row
+      description: Unit, crates/ah-llm-cost. Table-driven over every catalog row with the real catalog and price-table files; asserts state, deadline, confidence and stake at one second after the anchor, one second before the deadline and one second after it.
+      status: pending
+      vacuity_guard: Asserts the case table covers every catalog row
+    - test_name: test_warmth_anchor_ignores_auxiliary_requests
+      description: A title or subagent request after the main turn does not move the anchor.
+      status: pending
+      falsifying_mutation: Anchoring on the latest request of any kind fails the test
+    - test_name: test_warmth_fixed_expiry_is_not_extended_by_reads
+      description: An explicit Gemini cache keeps its expireTime across reads, while a sliding Anthropic entry under the same read sequence moves its deadline.
+      status: pending
+    - test_name: test_warmth_invalidation_and_idle_compaction
+      description: Model, effort and tool-set changes make the cache cold; a 1-hour Claude Code session of 200,000 tokens or more gets the compaction time as its deadline, and one of 199,999 tokens does not.
+      status: pending
+    - test_name: test_warmth_plan_state_flip_to_five_minutes
+      description: A RateLimitInfo showing usage credits shortens a subscription session's deadline to 5 minutes from the anchor; the same session within plan keeps 1 hour.
+      status: pending
+    - test_name: test_warmth_learned_fit_from_gap_samples
+      description: With 19 samples the default applies; with synthetic samples the fitted lifetime is the gap where hits stop.
+      status: pending
+      negative_control: Samples from another model do not affect the fit
+    - test_name: test_warmth_from_recorded_agent_requests
+      description: Crate integration, crates/ah-llm-cost/tests (new). The recorded Claude Code requests under crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/claude-code/ feed CacheObservation; the estimate reads the 5-minute directives from the real request bytes.
+      status: pending
+      vacuity_guard: Asserts at least one fixture carries cache_control and that the derived ttl is 300 s
+
+*** Modules to Study & Entry Points
+    - crates/ah-llm-cost/src/classify.rs - CacheClassifier, PrefixState::expiry, CacheClassifier::observe; the warmth function reuses its prefix tracking and refresh rules
+    - crates/ah-llm-cost/src/observation.rs - CacheObservation (directives and fingerprint chain)
+    - crates/ah-llm-cost/src/usage.rs - normalize_usage and UsageBreakdown (cache read and write by tier)
+    - crates/ah-llm-cost/src/prices.rs and crates/ah-llm-cost/data/price-table.toml - multipliers by lifetime tier
+    - crates/ah-credentials/src/types.rs - RateLimitInfo, for the plan-state flip
+    - specs/3rd-Party-Agents/Prompt-Caching.md, section Cache Lifetime by Surface - the rows the catalog mirrors
+    - docs/research/Prompt-Cache-Lifetimes/ - evidence per row
+
+** M2: Server-side warmth estimate
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The REST server keeps a CacheWarmth per stopped session, recomputed on every LlmRequest event, status change and plan-state change, using an injectable clock.
+    - [ ] cacheWarmth on session list and detail responses; a cache_warmth SSE event when the state or deadline changes, including the timed warm-to-cold transition (no per-second pushes).
+    - [ ] Sources in precedence order: provider-reported expiry, captured traffic, learned, activity-only (anchor at the last activity event, deadline moved earlier by the catalog's activity-margin, confidence at most estimated). The agent-reported source arrives in M3.
+    - [ ] Learned-lifetime samples persisted per installation and fed to the fit.
+    - [ ] The stake is never serialized to clients.
+
+*** Verification
+    - test_name: test_warmth_store_recomputes_on_llm_request_and_status
+      description: Unit, crates/ah-rest-server/src. The per-session store recomputes on an LlmRequest event, a status change and a plan-state change, and schedules exactly one wake-up at the deadline.
+      status: pending
+    - test_name: e2e_rest_cache_warmth_follows_captured_turns
+      description: Higher layer, acp-client-runs-scenario REST harness (new rest_cache_warmth.rs). A real agent behind the LLM API Proxy, whose scenario returns Anthropic usage with cache fields; after each turn the published cacheWarmth has the expected anchor, deadline and state; advancing the server clock past the deadline produces one cache_warmth SSE event to cold.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM; the server's injectable clock instead of waiting out real lifetimes
+      vacuity_guard: Asserts the warm-to-cold SSE event was received
+    - test_name: e2e_rest_cache_warmth_activity_only_fallback
+      description: Same scaffolding with capture disabled; the deadline comes from the last activity event, moved earlier by the margin, with confidence estimated and source activity.
+      status: pending
+    - test_name: test_rest_session_json_has_no_stake
+      description: Session list and detail JSON, and the cache_warmth SSE payload, carry no stake or cost field.
+      status: pending
+      falsifying_mutation: Serializing the stake fails the test
+
+*** Modules to Study & Entry Points
+    - crates/ah-domain-types/src/session_event.rs - SessionEvent::LlmRequest (usage, is_session_tied, ts)
+    - crates/ah-rest-api-contract/src/types.rs - SessionLlmRequestEvent and SessionLlmRequestCapture (cache observation on the wire)
+    - crates/ah-rest-server/src/handlers/sessions.rs - list_sessions and get_session, where cacheWarmth is attached
+    - crates/ah-rest-server/src/session_status_mirror.rs - where session status changes are observed
+    - crates/llm-api-proxy/src/mitm.rs and crates/llm-api-proxy/src/notification_socket.rs - how captured requests reach the server
+    - crates/ah-analytics/src/cost.rs - session_cost_report, an existing consumer of CacheClassifier over a session
+    - tests/e2e-tests/acp-client-runs-scenario/tests/rest_task_harness_tests.rs and rest_harness_real_agent.rs - the REST harness to extend
+
+** M3: Claude Code status-line source
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Agent Harbor installs a status-line command in the settings it launches Claude Code (2.1.251 or later) with, chaining any status line the user already configured.
+    - [ ] The command forwards prompt_cache.warm, ttl, expires_at and recache_tokens_if_cold to the session's estimate as the agent-reported source, which outranks every other source.
+    - [ ] Older Claude Code versions are launched unchanged.
+
+*** Verification
+    - test_name: test_claude_launch_installs_status_line_and_chains_user_command
+      description: Unit, crates/ah-agents/src/claude.rs prepare_launch inspection. The generated settings carry Agent Harbor's status-line command; a user status line is preserved and invoked by it.
+      status: pending
+      negative_control: For a Claude Code version below 2.1.251 the settings are unchanged
+    - test_name: test_status_line_command_forwards_prompt_cache_fields
+      description: Unit on the status-line command. Given the status-line JSON Claude Code documents, it forwards warm, ttl, expires_at and recache_tokens_if_cold, and prints the user's command output unchanged; malformed input forwards nothing and still prints.
+      status: pending
+    - test_name: e2e_claude_code_status_line_feeds_cache_warmth
+      description: Higher layer, native-tui-mode suite (the status line renders only in Claude Code's interactive TUI). A real Claude Code behind the LLM API Proxy; after a turn, cacheWarmth reports source agent with the expires_at Claude Code emitted, outranking the captured-traffic deadline.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+
+*** Modules to Study & Entry Points
+    - crates/ah-agents/src/claude.rs and crates/ah-agents/src/claude_code/ - how Claude Code is launched and its settings assembled
+    - specs/3rd-Party-Agents/Claude-Code.md and specs/3rd-Party-Agents/Claude-Code-Hooks.md - how Agent Harbor already integrates with Claude Code settings and hooks
+    - docs/research/Prompt-Cache-Lifetimes/Anthropic.md, section 4.4 - the prompt_cache status-line fields
+    - tests/e2e-tests/native-tui-mode/ - the native TUI harness
+
+** M4: Next-item selector
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0 M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] A selector crate (ah-inbox) implementing the order in Inbox-Prioritization.md: effective priority with one-level boosts (cache warm with stake at or above inbox.boost-threshold; recent within inbox.recency-window), never to urgent; boosted items by earliest deadline; stopped before async feedback; larger stake; oldest.
+    - [ ] Reach margin (auto: 60 s for lifetimes of 10 minutes or less, 3 minutes above); an item past it is expiring and loses its cache boost.
+    - [ ] An explanation line per item, without money.
+    - [ ] GET /api/v1/inbox serving the ordered items with priority, boost reasons, deadlines and explanations, so the WebUI and the TUI render one order; OpenAPI updated.
+    - [ ] SessionCacheExpiring raised through notification routing when inbox.notify-before is set.
+    - [ ] Configuration keys inbox.cache-boost, inbox.boost-threshold, inbox.local-boost-threshold, inbox.recency-window, inbox.reach-margin and inbox.notify-before, documented in Configuration.md and the inventory.
+
+*** Verification
+    - test_name: test_selector_order_rules
+      description: Unit, crates/ah-inbox. Table-driven over mixed priority, warmth, stop time and item kind; asserts the full order and each item's boost reasons.
+      status: pending
+      falsifying_mutation: Letting a boost reach urgent, or ordering boosted items by age instead of deadline, fails the test
+    - test_name: test_selector_reach_margin_drops_cache_boost
+      description: A warm item one second inside the reach margin is expiring and unboosted; the same item one second outside it is boosted; a recent item keeps its recency boost either way.
+      status: pending
+    - test_name: test_selector_neutral_surface_gets_recency_but_no_cache_boost
+      description: A just-stopped session on a request-billed surface is boosted for recency, and after the window ends is ordered by priority and age alone.
+      status: pending
+    - test_name: test_selector_explanations_contain_no_money
+      description: Over every case of the order table, no explanation line contains a currency symbol, "cost", "saved" or "price".
+      status: pending
+    - test_name: e2e_rest_inbox_orders_sessions
+      description: Crate integration, crates/ah-rest-server/tests/inbox_order_rest.rs (new), real server and database. Sessions of mixed priority, warmth and stop time come back from GET /api/v1/inbox in the specified order with explanations; advancing the clock past a deadline reorders them.
+      status: pending
+      allowed_mocks: The server's injectable clock
+    - test_name: e2e_rest_inbox_raises_session_cache_expiring
+      description: Extends crates/ah-rest-server/tests/notification_inbox.rs. With inbox.notify-before set, a boosted session approaching its deadline produces exactly one SessionCacheExpiring delivery; with it off, none.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - webui/app/src/components/common/AgentQuestionInbox.tsx - the current inbox: which session statuses count as dormant and how pending questions are collected; the server-side selector replaces this collection
+    - webui/shared/src/components/common/InputRequiredModal.tsx - InputRequiredItem and InputUrgency, the client model to extend
+    - crates/ah-notification-routing/src/model.rs - event kinds and routing, for SessionCacheExpiring
+    - crates/ah-rest-server/src/handlers/feedback.rs - async feedback requests, one of the inbox item kinds
+    - crates/ah-rest-server/tests/notification_inbox.rs - existing inbox notification test to extend
+
+** M5: WebUI
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] An inbox view model that consumes GET /api/v1/inbox and SSE, with a clock-driven countdown.
+    - [ ] The Input Required Modal follows the server order: priority chip, warmth chip with countdown (exact and estimated confidence; "likely warm" for learned), explanation line, priority control, keys 1 to 4.
+    - [ ] Next and auto-advance use the server order; the visible item is never replaced while shown; Prev walks visited items.
+    - [ ] Auto-show inbox opens on the top item.
+    - [ ] Session cards: priority chip except for normal; warmth indicator on stopped sessions.
+    - [ ] Dashboard sort option "Inbox order".
+    - [ ] The mock server serves /api/v1/inbox and cacheWarmth in the shape the Rust server's OpenAPI defines.
+    - [ ] Storybook stories for the new chips and states.
+
+*** Verification
+    - test_name: inbox view model keeps the visible item while the order changes
+      description: Vitest unit, webui/shared/src/viewmodel (new inbox-vm.test.ts) with TestClock. A reorder while an item is shown leaves it current; Next then moves to the new top; Prev walks visited items.
+      status: pending
+    - test_name: inbox view model counts down and drops the countdown for learned confidence
+      description: Vitest unit with TestClock. Exact and estimated items show mm:ss that decreases as the clock advances; a learned item shows "likely warm".
+      status: pending
+    - test_name: inbox prioritization scenario
+      description: Vitest scenario, webui/app/src/test/__tests__ (new inbox-prioritization-scenario.test.ts), YAML timeline. Sessions arrive, stop and expire; the modal's order, chips and explanations follow each step.
+      status: pending
+    - test_name: inbox follows the server order and explains it
+      description: Playwright, webui/e2e-tests/tests (new inbox-prioritization.spec.ts) against the mock server. Asserts order, explanation lines, countdown, priority chips on cards, and that no currency symbol appears anywhere on the page.
+      status: pending
+      allowed_mocks: WebUI mock server, the established WebUI E2E harness
+    - test_name: priority keys set the shown session's priority
+      description: Playwright, same file. Keys 1 to 4 change the priority and the card chip updates over SSE.
+      status: pending
+      negative_control: Digits typed into the answer field change nothing
+    - test_name: mock server inbox matches the server contract
+      description: Extends webui/e2e-tests/tests/api-contract.spec.ts. The mock server's /api/v1/inbox and cacheWarmth responses validate against the Rust server's OpenAPI schema.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - webui/shared/src/components/common/InputRequiredModal.tsx and InputRequiredIndicator.tsx - modal and header indicator
+    - webui/app/src/components/common/AgentQuestionInbox.tsx - the app's current inbox entry point
+    - webui/shared/src/components/task-feed/session/SessionCardView.tsx and webui/shared/src/viewmodel/session-card-vm.ts - session card
+    - webui/app/src/components/layout/DashboardContent.tsx - auto-show inbox toggle and dashboard sorting
+    - webui/mock-server/src/index.ts - mock server routes
+    - webui/app/src/test/__tests__/agent-question-m6-inbox-on-stop.test.ts and webui/e2e-tests/tests/agent-question-m6-inbox-on-stop.spec.ts - the existing inbox tests to follow
+    - specs/WebUI-PRD.md, section Input Required Modal
+
+** M6: Cache-deadline auto-answer timing
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] --auto-answer-timing <elapsed|cache-deadline|earliest>, env AH_AUTO_ANSWER_TIMING, [manager] auto-answer-timing, REST manager.autoAnswerTiming; default elapsed, applied after merge.
+    - [ ] The Manager schedules an evaluation at deadline minus fire margin (the larger of 60 s and 10% of the lifetime, plus the observed 90th percentile of its decision time) for warm sessions with exact or estimated confidence and a stake at or above the threshold; other surfaces fall back to elapsed.
+    - [ ] At that evaluation a permitted category may be answered; otherwise only the continue action is allowed, and nothing happens when there is no independent work.
+    - [ ] Configuration.md, Agent-Question-Automation.md and the inventory document the option.
+
+*** Verification
+    - test_name: test_evaluation_schedule_per_timing_mode
+      description: Unit, crates/ah-manager-agent/src/decision. For elapsed, cache-deadline and earliest, the scheduled evaluation times for a given curve, deadline, lifetime and decision-time percentile; neutral, learned and capacity surfaces produce the elapsed schedule under every mode.
+      status: pending
+      falsifying_mutation: Omitting the decision-time percentile from the fire margin fails the test
+    - test_name: test_auto_answer_timing_resolution_precedence
+      description: Unit, the resolver in crates/ah-cli/src. Flag over env over TOML layers; default elapsed; an invalid value is an error naming its layer.
+      status: pending
+    - test_name: e2e_manager_answers_before_cache_deadline
+      description: Higher layer, extends tests/e2e-tests/acp-client-runs-scenario/tests/manager_golden_snapshot_e2e.rs. A real agent behind the LLM API Proxy asks a question in a permitted category; with cache-deadline timing and the clock advanced to the fire time, the answer is delivered before the deadline and the golden prompt shows the deadline context.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM; paused clock
+    - test_name: e2e_manager_only_steers_when_category_not_permitted
+      description: Same scaffolding with the category outside --auto-answer; at the fire time the Manager takes only the continue action and no answer is delivered.
+      status: pending
+      falsifying_mutation: Bypassing ConsentBoundary at the deadline evaluation delivers an answer and fails the test
+
+*** Modules to Study & Entry Points
+    - crates/ah-manager-agent/src/decision/autonomy.rs - AutonomyCurve::bias_at, the elapsed-time schedule
+    - crates/ah-manager-agent/src/decision/boundary.rs - ConsentBoundary and its allow_continue flag
+    - crates/ah-cli/src/common_agent_flags.rs - auto_answer flag plumbing to copy for auto_answer_timing
+    - tests/e2e-tests/acp-client-runs-scenario/tests/manager_golden_snapshot_e2e.rs - e2e_auto_answer_on_manager_golden_snapshot_real_agent, the harness to extend
+    - specs/Agent-Question-Automation.md, section Layer 5
+
+** M7: TUI parity
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] The TUI dashboard and the activity TUI render the server's inbox order, priority and warmth indicators, and can change a session's priority.
+
+*** Verification
+    - test_name: test_dashboard_view_model_uses_server_inbox_order
+      description: Unit, crates/ah-tui/src/view_model. Given an inbox response, waiting sessions are listed in its order with its explanation lines; a priority key sends the PATCH.
+      status: pending
+    - test_name: test_dashboard_inbox_order_golden
+      description: Higher layer, extends crates/ah-tui/tests/dashboard_ordering_tests.rs with a golden snapshot of the dashboard showing priority chips, warmth indicators and explanations.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - specs/TUI-PRD.md and specs/Agent-Activity-TUI-PRD.md - inbox-on-stop and dashboard layout
+    - crates/ah-tui/src/view_model/ - dashboard view models
+    - crates/ah-tui/tests/dashboard_ordering_tests.rs and dashboard_view_render.rs - existing ordering and golden tests
+
+** M8: Maintenance turn before expiry for campaign sessions
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M6
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] For a Manager-driven milestones campaign session whose turn ended and whose cache is warm, the Manager runs one maintenance turn at deadline minus fire margin: update the milestone file's state, next_steps and executive_summary.
+    - [ ] The turn runs only when the milestone file is out of date relative to the session's work since its last update, and at most once per idle period.
+    - [ ] Opt-in through the campaign configuration; off for interactive sessions.
+
+*** Verification
+    - test_name: test_maintenance_turn_decision
+      description: Unit, the campaign driver. Runs when the cache is warm, the file is stale and no maintenance turn ran this idle period; skips in each other case, one condition flipped per case.
+      status: pending
+    - test_name: e2e_campaign_session_updates_milestone_file_before_expiry
+      description: Higher layer, tests/unified-e2e. A campaign session with a real agent behind the LLM API Proxy idles to the fire time; it receives the maintenance prompt once; the milestone file's executive_summary and next_steps change and ah lint passes on it.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM; paused clock
+      negative_control: A session whose milestone file is already current receives no maintenance prompt
+
+*** Modules to Study & Entry Points
+    - specs/Long-Horizon-Task-Execution.md - how campaigns drive sessions and when the milestone file is updated
+    - ah-lib/specs/Milestones-Files.md - next_steps and executive_summary semantics
+    - crates/loop-driver-poc/src/loop_driver.rs and coordinator.rs - campaign driving
+    - crates/ah-rest-server/src/milestone_parser.rs - milestone file parsing on the server
+    - tests/unified-e2e/Unified-E2E-Test-Design.md - the long-horizon suite
+
+** M9: Keep-warm strategies
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M8
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] --keep-cache-warm <off|auto>, env AH_KEEP_CACHE_WARM, [manager] keep-cache-warm and keep-warm-max-idle; default off.
+    - [ ] Fork maintenance turn: fork the stopped session with the catalog's confirmed fork form (Claude Code process fork today) and run a read-only summary or a declared-file update in the fork; declared-file edits reach the parent's workspace only while it is stopped and are recorded on its timeline.
+    - [ ] In-session maintenance turn for ended-turn, Manager-driven sessions where no fork form is confirmed.
+    - [ ] Replayed request through the proxy (Anthropic max_tokens 0, OpenAI prewarm) when the session's traffic passes through it.
+    - [ ] Expected-pay rule in token equivalents from observed reply times; per-session cap; never on neutral, learned or capacity surfaces.
+    - [ ] Catalog fork rows per agent and surface (confirmed, unreliable, not possible), from docs/research/Prompt-Cache-Lifetimes/Fork-Keep-Warm.md and the experiments.
+
+*** Verification
+    - test_name: test_keep_warm_strategy_selection
+      description: Unit. For each catalog fork status and session state (ended turn, blocked, proxied or not), the chosen strategy or none; never an action on neutral, learned or capacity surfaces.
+      status: pending
+    - test_name: test_keep_warm_expected_pay_rule
+      description: Unit. Actions happen only when P(reply within the next lifetime) × cold cost exceeds the action's cost; they stop at the per-session cap and after keep-warm-max-idle.
+      status: pending
+    - test_name: test_replay_request_is_byte_identical_and_non_generating
+      description: Unit, crates/llm-api-proxy. The replay of a recorded Anthropic request differs from it only in max_tokens 0, and of an OpenAI request only in prewarm.
+      status: pending
+    - test_name: e2e_fork_keep_warm_reads_parent_prefix
+      description: Higher layer, extends tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs. A real Claude Code parent behind the LLM API Proxy stops; with --keep-cache-warm auto and the clock advanced to the fire time, a fork request arrives at the proxy that reproduces the parent's prefix, and the parent's estimate deadline moves to that request's start plus the lifetime.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM; paused clock
+    - test_name: e2e_keep_warm_never_acts_on_neutral_surfaces
+      description: Same scaffolding with the session's surface set to a request-billed plan; no fork, turn or replay reaches the proxy.
+      status: pending
+
+*** Manual steps required
+    - Repeat the live fork keep-warm experiment (docs/research/Prompt-Cache-Lifetimes/Claude-Code-Fork-Keep-Warm-Experiment.md) through Agent Harbor's fork path on a Claude Code subscription, and record the result in the catalog's evidence.
+    - Check each subscription provider's terms for automated keep-warm traffic, record the outcome in specs/Inbox-Prioritization.md, and enable auto per provider only where it is acceptable.
+
+*** Modules to Study & Entry Points
+    - crates/ah-agents/src/agent_fork/mod.rs - select_fork_mechanism, fallback_fork_mechanism, ForkIdentity
+    - tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs - e2e_agent_fork_reproduces_parent_prefix, the fork prefix test to extend
+    - tests/e2e-tests/claude-code-fork/ - Claude Code fork tests
+    - specs/Persistent-Agents.md, section How a fork is made
+    - docs/research/Prompt-Cache-Lifetimes/ - Fork-Keep-Warm.md and the three experiment files
+
+* References
+  - docs/research/Prompt-Cache-Lifetimes/README.md - evidence index
+  - docs/contributors/Designing-Automated-Tests.md - test layering and mocking rules

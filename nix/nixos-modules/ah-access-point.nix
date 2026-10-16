@@ -515,7 +515,8 @@ in
         AH_MIGRATION_DATABASE_URL + AH_ORG_CONTEXT_HMAC_KEY) and
         servingSecretsFile (including required AH_SERVING_DATABASE_URL +
         AH_WORKER_DATABASE_URL + AH_MAINTENANCE_DATABASE_URL +
-        AH_ORG_CONTEXT_HMAC_KEY). The preflight rejects aliases, unknown
+        AH_ORG_CONTEXT_HMAC_KEY + AH_SDK_TOKEN_HMAC_KEY +
+        AH_EXECUTOR_CREDENTIAL_KEY). The preflight rejects aliases, unknown
         variables, and owner visibility before either unit starts.
       '';
     };
@@ -543,10 +544,14 @@ in
         `AH_WORKER_DATABASE_URL` (authenticated directly as the product-owned
         `ah_session_delivery_worker`), and `AH_MAINTENANCE_DATABASE_URL` identities
         plus the exact same `AH_ORG_CONTEXT_HMAC_KEY` used by the one-shot and
-        the hosted runtime secrets, and must not contain a migration/owner
-        variable. Runtime keys such as SSO_SECRETS_KEK, AH_JWT_SECRET, executor
-        identity paths, billing channel credentials, and SMTP credentials are
-        accepted by the value-free allowlist preflight.
+        the hosted runtime secrets, and the deployment-shared
+        `AH_SDK_TOKEN_HMAC_KEY` and `AH_EXECUTOR_CREDENTIAL_KEY` (each exactly
+        32 bytes as hex or base64, the same on every replica; the executor
+        gateways hold the same `AH_EXECUTOR_CREDENTIAL_KEY`), and must not
+        contain a migration/owner variable. Runtime keys such as
+        SSO_SECRETS_KEK, AH_JWT_SECRET, executor identity paths, billing
+        channel credentials, and SMTP credentials are accepted by the
+        value-free allowlist preflight.
       '';
     };
 

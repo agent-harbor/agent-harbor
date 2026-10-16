@@ -1,6 +1,8 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub mod account_cache;
+pub mod account_cache_simulator;
 pub mod anti_halting;
 pub mod backends;
 pub mod browser_backend;

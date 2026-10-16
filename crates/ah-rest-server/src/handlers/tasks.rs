@@ -1754,14 +1754,19 @@ pub(crate) async fn create_task_from_body(
                 acp_stdio_launch_command: None,
                 tier: None,
             });
-            let mut credential_env = crate::sdk_auth::manager_sdk_environment_for_tenant(
-                &state.sdk_tokens,
-                &task_id,
-                Some(tenant_ctx.org_id().as_ref()),
-                &crate::hosted_placement::executor_api_base_url(&state.config),
-            )?;
-            credential_env.push(("AH_TASK_ID".to_string(), task_id.clone()));
-            credential_env.push(("AH_PARENT_SESSION_ID".to_string(), session_id.clone()));
+            // The task-scoped SDK token itself is not minted here. The placed
+            // request is persisted (the assignment keeps it for recovery), and a
+            // bearer is never persisted: `hosted_placement` mints the token when
+            // it dispatches the command, on whichever replica dispatches it,
+            // after a restart too (`hosted_placement::dispatch_request`).
+            let credential_env = vec![
+                (
+                    "AH_SDK_BASE_URL".to_string(),
+                    crate::hosted_placement::executor_api_base_url(&state.config),
+                ),
+                ("AH_TASK_ID".to_string(), task_id.clone()),
+                ("AH_PARENT_SESSION_ID".to_string(), session_id.clone()),
+            ];
             let execute = crate::hosted_placement::execute_agent_request(
                 &session_id,
                 ah_executor_control_proto::MANAGER_HARNESS_AGENT,

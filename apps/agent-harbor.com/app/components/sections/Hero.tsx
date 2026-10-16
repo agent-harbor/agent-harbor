@@ -6,6 +6,8 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
+import InstallCommand from '../ui/InstallCommand';
+import { docsUrl, releasesUrl } from '../../lib/constants';
 
 export default function Hero() {
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -45,6 +47,30 @@ export default function Hero() {
         Deploy, observe, and debug complex engineering workflows in sandboxed environments 10x more
         performant than git worktrees.
       </p>
+
+      <div className="flex w-full flex-col items-center gap-5 mb-12">
+        <InstallCommand />
+        {/* Platform wording tracks what actually ships: the shell installer
+            detects Linux and macOS, while the release page carries the Windows
+            installer and the distro packages. */}
+        <div className="flex flex-wrap items-center justify-center gap-x-8 gap-y-3">
+          <span className="font-label text-xs uppercase tracking-widest text-on-surface-variant">
+            Linux and macOS
+          </span>
+          <a
+            href={releasesUrl}
+            className="font-label text-sm font-bold text-primary hover:underline"
+          >
+            Windows installer and distro packages →
+          </a>
+          <a
+            href={docsUrl}
+            className="font-label text-sm font-medium text-on-surface-variant hover:text-primary transition-colors duration-300"
+          >
+            Read the docs
+          </a>
+        </div>
+      </div>
 
       <video
         ref={videoRef}

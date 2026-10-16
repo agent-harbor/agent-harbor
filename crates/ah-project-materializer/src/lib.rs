@@ -32,6 +32,7 @@ pub mod protocol;
 pub mod registry;
 pub mod schema;
 pub mod snapshots;
+pub mod track;
 pub mod validate;
 pub mod verify;
 

@@ -148,6 +148,29 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|repro\.nim|scripts/hook_test_env\.py|scripts/hooks/check-repro-lockfiles\.py|scripts/test_check_repro_lockfiles\.py)$
         pass_filenames: false
 
+      - id: platform-pin-agreement
+        name: the platform pin agrees with itself
+        # The platform revision is written in five places, and
+        # scripts/nix-override-shim.sh refuses to build unless they agree:
+        # the committed gitlink, flake.lock's platform.locked node,
+        # EXPECTED_PLATFORM_* in tests/devops_modules_ci_contract.py, and
+        # PLATFORM_REV / PLATFORM_NAR / PLATFORM_LAST_MODIFIED in the two
+        # PLATFORM_IDENTITY_ORACLES that contract parses. That contract
+        # proves it in CI, which is the problem: bumping the gitlink alone
+        # passes every local hook and turns `lint` red an hour later, in a
+        # job naming neither the bump nor its author. It happened three times
+        # in one session. This says the same thing at `git commit`, where the
+        # fix is one edit away, and prints the `nix flake prefetch` line that
+        # reports the narHash and lastModified to copy.
+        entry: python3 scripts/hooks/check-platform-pin-agreement.py
+        language: system
+        # `always_run`: the drift is a gitlink change, which pre-commit's
+        # changed-file list does not surface as an ordinary path. The hook is
+        # one `git rev-parse` and four file reads.
+        always_run: true
+        pass_filenames: false
+        stages: [pre-commit, pre-push, manual]
+
       - id: migrations-append-only
         name: database migrations are append-only (comment edits excepted)
         # Refuses a commit that deletes or renames an existing file under a

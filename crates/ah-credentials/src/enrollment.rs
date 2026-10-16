@@ -46,6 +46,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::CredentialsConfig;
 use crate::email_link::InboundAddress;
 use crate::error::{Error, Result};
+use crate::inbound_address::{AddressTemplate, UserSlug};
 use crate::login_driver::{CapturedCredential, ChallengeHook, LoginTransport, login_and_store};
 use crate::two_factor::{AutonomyLevel, ManagedPasskeyCredential, VaultTwoFactorStore};
 
@@ -200,9 +201,9 @@ where
 }
 
 /// Per-factor inputs the drivers need that are NOT carried in the intent
-/// (captured seeds, passkey parameters, the inbound domain, and the two live
-/// seams). A field left `None` disables the corresponding driver with a clear
-/// error if the intent requests it.
+/// (captured seeds, passkey parameters, the inbound address template and user
+/// slug, and the two live seams). A field left `None` disables the
+/// corresponding driver with a clear error if the intent requests it.
 #[derive(Default)]
 pub struct EnrollmentInputs {
     /// The fleet vault passphrase used to seal sealed-at-rest material.
@@ -215,9 +216,13 @@ pub struct EnrollmentInputs {
     pub passkey: Option<PasskeyInputs>,
     /// The live browser-side passkey-registration seam.
     pub passkey_registrar: Option<Arc<dyn PasskeyRegistrar>>,
-    /// The inbound domain for a minted email channel (default
-    /// `"in.agent-harbor.test"`).
-    pub email_domain: Option<String>,
+    /// The deployment's inbound address template (from the `[inbound-email]`
+    /// configuration section, [`AddressTemplate::from_config`]); required for
+    /// the `email_channel` factor.
+    pub inbound_address_template: Option<AddressTemplate>,
+    /// The enrolling user's slug, embedded in the minted address. Required when
+    /// the template has a `{slug}` placeholder; ignored by a slug-less template.
+    pub user_slug: Option<UserSlug>,
     /// The live setup-token mint seam (required for `purpose: mint_issued_token`).
     pub token_minter: Option<Arc<dyn SetupTokenMinter>>,
 }
@@ -259,7 +264,8 @@ pub enum EnrolledFactor {
     },
     /// A scoped inbound email address was minted.
     EmailChannel {
-        /// The full `login+<token>@<domain>` address.
+        /// The full minted address (`{slug}.login-<token>@{mail-domain}` under
+        /// the default template).
         address: String,
     },
     /// A long-lived issued token (setup-token) was minted and stored.
@@ -409,10 +415,16 @@ fn enroll_email_channel(
     intent: &EnrollmentIntent,
     inputs: &EnrollmentInputs,
 ) -> Result<EnrolledFactor> {
-    let domain = inputs.email_domain.as_deref().unwrap_or("in.agent-harbor.test");
-    let address = InboundAddress::mint(intent.account.clone(), domain.to_string());
+    let template = inputs.inbound_address_template.as_ref().ok_or_else(|| {
+        Error::Validation(
+            "email_channel factor requested but no inbound address template is configured \
+             (set inbound-email.mail-domain or inbound-email.address-template)"
+                .to_string(),
+        )
+    })?;
+    let address = InboundAddress::mint(intent.account.clone(), inputs.user_slug.clone(), template)?;
     Ok(EnrolledFactor::EmailChannel {
-        address: address.address(),
+        address: address.address().to_string(),
     })
 }
 

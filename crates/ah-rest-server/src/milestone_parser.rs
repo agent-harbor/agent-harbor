@@ -11,7 +11,8 @@
 //! - `:current_milestone:` → current milestone ID
 //! - `:status:` → document / milestone status
 //! - `:last_updated:` → date
-//! - `** M0: Title` → milestone heading
+//! - `** M0: Title` (any milestone ID, under `* Milestones`) → milestone heading
+//! - `:executive_summary:` → the document summary ([`plan_facts`])
 //! - `- [x]` / `- [ ]` → deliverable checkboxes
 //! - `status: passing|failing|pending` → verification counts
 
@@ -34,9 +35,28 @@ pub fn parse_milestone_file(path: &str, content: &str) -> MilestoneFileProgress 
     let mut current_ms: Option<MilestoneBuilder> = None;
     let mut in_verification_section = false;
     let mut in_deliverables_section = false;
+    // `ah-lib/specs/Milestones-Files.md` § "Parsing": an inline plan's
+    // milestones are the `** <ID>: <Title>` headings directly under
+    // `* Milestones`, never `**` headings of explanatory sections. A file
+    // without that section (older fixtures) keeps the whole-file scan.
+    let has_milestones_section = content.lines().any(|line| line.trim_end() == "* Milestones");
+    let mut in_milestones_section = !has_milestones_section;
 
     for line in content.lines() {
         let trimmed = line.trim();
+
+        // A top-level heading opens a section and closes any milestone.
+        if let Some(section) = line.strip_prefix("* ") {
+            if has_milestones_section {
+                in_milestones_section = section.trim() == "Milestones";
+            }
+            if let Some(builder) = current_ms.take() {
+                milestones.push(builder.build());
+            }
+            in_verification_section = false;
+            in_deliverables_section = false;
+            continue;
+        }
 
         // #+TITLE: ...
         if let Some(rest) = trimmed.strip_prefix("#+TITLE:") {
@@ -54,8 +74,10 @@ pub fn parse_milestone_file(path: &str, content: &str) -> MilestoneFileProgress 
             continue;
         }
 
-        // Milestone heading: `** M0: Title` or `** M0: Title`
-        if let Some((id, ms_title)) = parse_milestone_heading(trimmed) {
+        // Milestone heading: `** M0: Title`, `** EP17: Title`, `** IP-M1: Title`
+        if let Some((id, ms_title)) =
+            parse_milestone_heading(trimmed).filter(|_| in_milestones_section)
+        {
             // Push any in-progress milestone
             if let Some(builder) = current_ms.take() {
                 milestones.push(builder.build());
@@ -218,26 +240,81 @@ fn extract_yaml_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 /// Parse a milestone heading like `** M0: Greeting Module`.
 ///
 /// Returns `(id, title)` e.g. `("M0", "Greeting Module")`.
+///
+/// A milestone ID (`ah-lib/specs/Milestones-Files.md` § "Milestone ID
+/// Format") is one or more uppercase letters, an optional `.`, digits and an
+/// optional letter suffix (`M0`, `M0b`, `F.13`, `EP17`, `WA2b`, `M17B`), with
+/// an optional uppercase workflow prefix ending in `-` (`IP-M1`). Prose
+/// headings such as `** Notes: …` or `** Step 1: …` are not IDs.
 fn parse_milestone_heading(line: &str) -> Option<(String, String)> {
     // Must start with exactly `** ` (2-star Org heading)
     let rest = line.strip_prefix("** ")?;
     let rest = rest.trim();
 
-    // Look for `M<digits>:` pattern
-    if !rest.starts_with('M') {
-        return None;
-    }
-
     let colon_pos = rest.find(':')?;
     let id = &rest[..colon_pos];
-
-    // Verify the part after 'M' is digits
-    if !id[1..].chars().all(|c| c.is_ascii_digit()) {
+    if !is_milestone_id(id) {
         return None;
     }
 
     let title = rest[colon_pos + 1..].trim().to_string();
     Some((id.to_string(), title))
+}
+
+fn is_milestone_id(id: &str) -> bool {
+    // An optional workflow prefix: uppercase letters and a `-`.
+    let id = match id.split_once('-') {
+        Some((prefix, rest))
+            if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_uppercase()) =>
+        {
+            rest
+        }
+        Some(_) => return false,
+        None => id,
+    };
+    let letters = id.chars().take_while(|c| c.is_ascii_uppercase()).count();
+    let rest = id[letters..].strip_prefix('.').unwrap_or(&id[letters..]);
+    let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+    letters > 0 && digits > 0 && rest[digits..].chars().all(|c| c.is_ascii_alphabetic())
+}
+
+/// The facts of one revision of a milestone file that the workspace feed's
+/// plan class compares between a commit and its parent
+/// (`specs/Coordinator-Agent.md` § "What it is fed": milestone status
+/// transitions and `:executive_summary:` changes).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanFacts {
+    /// The document's `:executive_summary:`, when it has one.
+    pub executive_summary: Option<String>,
+    /// Each milestone's `:status:`, by milestone ID, in document order.
+    pub statuses: Vec<(String, String)>,
+}
+
+/// Extract the [`PlanFacts`] of a milestone file's content.
+///
+/// The executive summary is a `* Document` property, so only the property
+/// lines before the first milestone section count; the statuses come from
+/// [`parse_milestone_file`].
+pub fn plan_facts(content: &str) -> PlanFacts {
+    let mut executive_summary = None;
+    for line in content.lines() {
+        if line.trim_end() == "* Milestones" {
+            break;
+        }
+        if let Some(value) = extract_property(line.trim(), "executive_summary") {
+            executive_summary = Some(value.to_string());
+            break;
+        }
+    }
+    let statuses = parse_milestone_file("", content)
+        .milestones
+        .into_iter()
+        .map(|milestone| (milestone.id, milestone.status))
+        .collect();
+    PlanFacts {
+        executive_summary,
+        statuses,
+    }
 }
 
 fn is_checked_checkbox(line: &str) -> bool {
@@ -450,5 +527,46 @@ mod tests {
         assert_eq!(parse_milestone_heading("** Introduction"), None);
         assert_eq!(parse_milestone_heading("*** M0: Sub-heading"), None);
         assert_eq!(parse_milestone_heading("* M0: Top level"), None);
+        // Campaign and namespaced IDs (Milestones-Files.md).
+        for id in ["EP17", "WA2b", "IP-M1", "M17B", "F.13", "M0b"] {
+            assert_eq!(
+                parse_milestone_heading(&format!("** {id}: Title")),
+                Some((id.to_string(), "Title".to_string()))
+            );
+        }
+        // Prose headings with a colon are not milestones.
+        assert_eq!(parse_milestone_heading("** Notes: on scope"), None);
+        assert_eq!(parse_milestone_heading("** Step 1: first"), None);
+    }
+
+    #[test]
+    fn milestones_are_read_only_from_the_milestones_section() {
+        let content = "* Document\n  :PROPERTIES:\n  :status: active\n  :END:\n\
+                       * Introduction\n** M9: An example in prose\n   :status: completed\n\
+                       * Milestones\n** EP1: First\n   :PROPERTIES:\n   :status: planned\n   :END:\n\
+                       ** EP2: Second\n   :PROPERTIES:\n   :status: completed\n   :END:\n\
+                       * References\n** R1: Not a milestone\n   :status: planned\n";
+        let parsed = parse_milestone_file("p.org", content);
+        let ids: Vec<_> =
+            parsed.milestones.iter().map(|m| (m.id.as_str(), m.status.as_str())).collect();
+        assert_eq!(ids, vec![("EP1", "planned"), ("EP2", "completed")]);
+    }
+
+    #[test]
+    fn plan_facts_reads_the_document_summary_and_each_status() {
+        let content = "* Document\n  :PROPERTIES:\n  :executive_summary: Half done.\n  :END:\n\
+                       * Milestones\n** EP1: First\n   :PROPERTIES:\n   :status: completed\n   :END:\n\
+                       ** EP2: Second\n   :PROPERTIES:\n   :status: planned\n   \
+                       :executive_summary: not the document's\n   :END:\n";
+        let facts = plan_facts(content);
+        assert_eq!(facts.executive_summary.as_deref(), Some("Half done."));
+        assert_eq!(
+            facts.statuses,
+            vec![
+                ("EP1".to_string(), "completed".to_string()),
+                ("EP2".to_string(), "planned".to_string())
+            ]
+        );
+        assert_eq!(plan_facts("").executive_summary, None);
     }
 }

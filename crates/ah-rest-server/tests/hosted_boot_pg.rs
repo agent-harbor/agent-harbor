@@ -796,6 +796,8 @@ fn distinct_worker_config(
             worker_database_url: worker_url,
             maintenance_database_url: Some(maintenance_url.to_string()),
             org_context_signer: Some(test_support::org_context_signer_for_tests()),
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
             sso_secrets_kek: Some(test_sso_kek()),
             ..Default::default()
         },
@@ -2468,6 +2470,8 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
             byo_executor_enabled: true,
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -2710,6 +2714,7 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
             fs_snapshots,
             credential_files,
             credential_env,
+            credential_reference,
             output_files,
         } => {
             assert_eq!(delivered_session.as_deref(), Some(session_id.as_str()));
@@ -2722,6 +2727,9 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
             assert_eq!(fs_snapshots.as_deref(), Some("in_place"));
             assert!(credential_files.is_empty());
             assert!(credential_env.is_empty());
+            // A native task carries no credential, so its command references
+            // no grant.
+            assert!(credential_reference.is_none());
             assert!(output_files.is_empty());
         }
         other => panic!("hosted BYO command delivered wrong request: {other:?}"),
@@ -4418,6 +4426,8 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
             byo_executor_enabled: true,
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         enable_webui: browser_e2e,
@@ -6653,6 +6663,8 @@ async fn rest_server_executor_share_runs_in_one_signed_org_transaction() {
             byo_executor_enabled: true,
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -7518,6 +7530,8 @@ async fn rest_server_places_work_on_the_orgs_own_executors_in_the_signed_org_con
             byo_executor_enabled: true,
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -8017,6 +8031,8 @@ async fn rest_server_selects_hosted_byo_executors_in_the_signed_org_context() {
             byo_executor_enabled: true,
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -8857,6 +8873,8 @@ async fn hosted_executor_inventory_endpoints_read_in_the_signed_org_context() {
             byo_executor_enabled: true,
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -10364,6 +10382,10 @@ impl ByoCell {
                 byo_executor_enabled: true,
                 managed_executor_enabled: false,
                 self_enroll_mints_per_minute: None,
+                sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+                executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(
+                    &[0x6eu8; 32],
+                ),
             },
             hosted_pg_names: Some(names.clone()),
             ..Default::default()
@@ -10469,12 +10491,22 @@ impl ByoCell {
     /// Boot the production hosted server on this cell's database and serve it.
     async fn start(&mut self) {
         assert!(self.server.is_none(), "the cell already serves");
-        let dependencies = DefaultServerDependencies::new(self.config.clone())
+        // Boxed: a test that restarts the cell awaits several server boots,
+        // and their futures inline would overflow the test thread's stack.
+        let server = Box::pin(self.spawn_server(self.config.clone())).await;
+        self.server = Some(server);
+    }
+
+    /// Boot and serve one replica of the production hosted server with
+    /// `config` on this cell's database. [`Self::start`] runs the cell's own;
+    /// a test runs another replica of the deployment beside it.
+    async fn spawn_server(&self, config: ServerConfig) -> RunningByoServer {
+        let dependencies = Box::pin(DefaultServerDependencies::new(config.clone()))
             .await
             .expect("hosted dependencies");
         let (state, background) = dependencies.into_state_with_abort_handles();
         let sdk_tokens = Arc::clone(&state.sdk_tokens);
-        let server = Server::with_state(self.config.clone(), state)
+        let server = Box::pin(Server::with_state(config, state))
             .await
             .expect("production hosted server must accept exact restricted principals");
         let acp_url = server.acp_bind_addr().map(|addr| format!("ws://{addr}/acp/v1/connect"));
@@ -10489,20 +10521,25 @@ impl ByoCell {
                 .await
         });
         self.record(format!("serving {base} acp={acp_url:?}"));
-        self.server = Some(RunningByoServer {
+        RunningByoServer {
             base,
             acp_url,
             sdk_tokens,
             shutdown: Some(shutdown),
             handle: Some(handle),
             background,
-        });
+        }
     }
 
     /// Stop the server the way production does, and its background workers
     /// (the hosted job runners and the local executor loop) with it.
     async fn stop(&mut self) {
-        let mut server = self.server.take().expect("the cell serves");
+        let server = self.server.take().expect("the cell serves");
+        Box::pin(Self::stop_server(server)).await;
+    }
+
+    /// Stop one replica the way production does.
+    async fn stop_server(mut server: RunningByoServer) {
         if let Some(shutdown) = server.shutdown.take() {
             let _ = shutdown.send(());
         }
@@ -10532,6 +10569,101 @@ impl ByoCell {
             .expect("mint a task-scoped SDK token")
     }
 
+    /// `POST /api/v1/tasks` for a `manager-harness` task of `tenant`; returns
+    /// the task and its manager session.
+    async fn create_manager_task(&self, tenant: &ByoTenant, prompt: &str) -> (String, String) {
+        let (status, body) = self
+            .post(
+                "/api/v1/tasks",
+                ByoAuth::Member(tenant),
+                serde_json::json!({
+                    "prompt": prompt,
+                    "repo": {"mode": "none"},
+                    "runtime": {"type": "local"},
+                    "workspace_path": executor_workspace("s2-manager"),
+                    "output": {"format": "text", "flavor": "native"},
+                    "agents": [{
+                        "agent": {"software": "Codex", "version": "latest"},
+                        "model": "s2-model",
+                        "count": 1,
+                        "settings": {}
+                    }],
+                    "taskExecutor": {"engine": "manager-harness"}
+                }),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "create the manager-harness task: {body}"
+        );
+        let task_id = body["task_id"].as_str().expect("task id").to_string();
+        let session_id = body["session_ids"][0].as_str().expect("manager session").to_string();
+        (task_id, session_id)
+    }
+
+    /// Redeem `reference` as the executor gateway does for a connection whose
+    /// validated SVID names `executor_id` in `org_id`
+    /// (`ah_cli::agent::access_point::redeem_executor_credentials` over the
+    /// gateway login), and decode the credentials it releases.
+    async fn redeem_as(
+        &self,
+        org_id: &str,
+        executor_id: &str,
+        command_id: &str,
+        reference: &str,
+    ) -> Result<ah_executor_control_proto::CredentialBundle, ah_local_db::CredentialRedemptionError>
+    {
+        let key = self
+            .config
+            .platform
+            .executor_credential_key
+            .clone()
+            .expect("the cell is configured with the deployment's executor credential key");
+        let result = ah_local_db::ExecutorCredentialGrantStore::new(&self.gateway)
+            .redeem(
+                &key,
+                &ah_local_db::GrantBinding {
+                    org_id,
+                    executor_id,
+                    command_id,
+                },
+                reference,
+            )
+            .await
+            .map(|plaintext| {
+                serde_json::from_slice::<ah_executor_control_proto::CredentialBundle>(&plaintext)
+                    .expect("a redeemed bundle decodes")
+            });
+        self.record(format!(
+            "redeem org={org_id} executor={executor_id} command={command_id} -> {}",
+            match &result {
+                Ok(bundle) => format!("released {} variables", bundle.credential_env.len()),
+                Err(error) => format!("refused: {error}"),
+            }
+        ));
+        result
+    }
+
+    /// The tenant's executor redeems the claimed command's credential
+    /// reference over its own connection.
+    async fn redeem(
+        &self,
+        tenant: &ByoTenant,
+        command: &ah_local_db::ClaimedCommand,
+        request: &PullRpcRequest,
+    ) -> ah_executor_control_proto::CredentialBundle {
+        let reference = credential_reference_of(request);
+        self.redeem_as(
+            &tenant.org_id,
+            &tenant.executor_id,
+            &command.command_id,
+            &reference,
+        )
+        .await
+        .expect("the command's own executor redeems its credential reference")
+    }
+
     async fn send(
         &self,
         method: reqwest::Method,
@@ -10539,7 +10671,20 @@ impl ByoCell {
         auth: ByoAuth<'_>,
         body: Option<serde_json::Value>,
     ) -> (StatusCode, serde_json::Value) {
-        let url = format!("{}{path}", self.server().base);
+        let base = self.server().base.clone();
+        self.send_to(&base, method, path, auth, body).await
+    }
+
+    /// [`Self::send`] to the replica serving `base`.
+    async fn send_to(
+        &self,
+        base: &str,
+        method: reqwest::Method,
+        path: &str,
+        auth: ByoAuth<'_>,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let url = format!("{base}{path}");
         let mut request =
             self.client.request(method.clone(), url).header("host", "agent-harbor.com");
         request = match auth {
@@ -10809,6 +10954,62 @@ impl ByoCell {
         self.admin.close().await;
         self.fixture.release().await;
     }
+}
+
+/// Run a hosted scenario whose future is too large for a test thread's stack
+/// (several server boots and restarts in one body) on a thread with room for
+/// it, with its own multi-threaded runtime, re-raising its panic.
+fn run_large_scenario<F, Fut>(scenario: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()>,
+{
+    let outcome = std::thread::Builder::new()
+        .name("large-hosted-scenario".to_string())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("build the scenario runtime")
+                .block_on(scenario())
+        })
+        .expect("spawn the scenario thread")
+        .join();
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// The single-use credential reference a delivered `ExecuteAgent` carries,
+/// asserting it carries no credential value beside it.
+fn credential_reference_of(request: &PullRpcRequest) -> String {
+    let PullRpcRequest::ExecuteAgent {
+        credential_env,
+        credential_files,
+        credential_reference,
+        ..
+    } = request
+    else {
+        panic!("expected an agent launch: {request:?}");
+    };
+    assert!(
+        credential_env.is_empty() && credential_files.is_empty(),
+        "a durable command must carry no credential value: {request:?}"
+    );
+    credential_reference
+        .clone()
+        .unwrap_or_else(|| panic!("the command carries no credential reference: {request:?}"))
+}
+
+/// The value of credential variable `name` in a redeemed bundle.
+fn bundle_env(bundle: &ah_executor_control_proto::CredentialBundle, name: &str) -> String {
+    bundle
+        .credential_env
+        .iter()
+        .find(|entry| entry.name == name)
+        .map(|entry| entry.value.clone())
+        .unwrap_or_else(|| panic!("the redeemed credentials carry no {name}"))
 }
 
 /// A workspace path that is absolute on this host. A hosted server never checks
@@ -11259,6 +11460,327 @@ async fn hosted_byo_acp_session_new_binds_the_callers_org_and_is_placed() {
     cell.finish().await;
 }
 
+/// An ACP WebSocket connection to a [`ByoCell`]'s gateway, authenticated with
+/// `bearer` and initialized.
+async fn acp_connect(
+    cell: &ByoCell,
+    bearer: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
+
+    let acp_url = cell.server().acp_url.clone().expect("the ACP gateway is bound");
+    let mut request = acp_url.into_client_request().expect("ACP URL");
+    request
+        .headers_mut()
+        .insert("Authorization", bearer.parse().expect("bearer header"));
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.expect("connect ACP");
+    socket
+        .send(WsMessage::Text(
+            serde_json::json!({"id": 1, "method": "initialize", "params": {"protocolVersion": "1.0"}})
+                .to_string(),
+        ))
+        .await
+        .expect("initialize");
+    acp_response(&mut socket, 1).await;
+    socket
+}
+
+/// Send ACP request `id` and return its response together with every
+/// notification the connection received before it.
+async fn acp_exchange(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    id: i64,
+    method: &str,
+    params: serde_json::Value,
+) -> (serde_json::Value, Vec<String>) {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    socket
+        .send(WsMessage::Text(
+            serde_json::json!({"id": id, "method": method, "params": params}).to_string(),
+        ))
+        .await
+        .expect("send an ACP request");
+    let mut notifications = Vec::new();
+    while let Some(frame) = socket.next().await {
+        if let WsMessage::Text(text) = frame.expect("ACP frame") {
+            let value: serde_json::Value = serde_json::from_str(&text).expect("ACP JSON");
+            if value["id"].as_i64() == Some(id) {
+                return (value, notifications);
+            }
+            notifications.push(text.to_string());
+        }
+    }
+    panic!("no ACP response to {method} ({id})");
+}
+
+/// What an ACP response says, with the request id dropped and `session_id`
+/// replaced by a placeholder, so the answers for two different session ids can
+/// be compared.
+fn acp_answer(response: &serde_json::Value, session_id: &str) -> String {
+    serde_json::json!({"result": response.get("result"), "error": response.get("error")})
+        .to_string()
+        .replace(session_id, "<session>")
+}
+
+/// ACP session methods are bound to the caller's organization and principal
+/// (Batch S1, item 1;
+/// `specs/Hosted-Tenant-Isolation.md` §ACP tenant binding).
+///
+/// Org B names org A's sessions in every ACP method that takes a session id:
+/// each answer must be exactly the answer a session that does not exist gets,
+/// and nothing about org A's sessions may change or reach org B's connection.
+/// Inside org A, a member who has not selected the owning team gets the same
+/// answer for a team's session that the REST session routes give it. A member
+/// removed from the organization no longer addresses even its own session.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_acp_session_methods_answer_another_orgs_session_as_not_found() {
+    use base64::Engine as _;
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let cell = ByoCell::new("s1-acp-cross-org", true).await;
+
+    // Org A's two kinds of session: one created over ACP (organization-level,
+    // held in this replica's session cache) and its task's session (owned by
+    // the team the task was created in).
+    let mut a_socket = acp_connect(&cell, &cell.a.bearer).await;
+    let (created, _) = acp_exchange(
+        &mut a_socket,
+        2,
+        "session/new",
+        serde_json::json!({"prompt": "S1: org A's ACP session", "agent": "sonnet"}),
+    )
+    .await;
+    cell.record(format!("org A session/new -> {created}"));
+    let a_acp_session = created
+        .pointer("/result/sessionId")
+        .and_then(|value| value.as_str())
+        .unwrap_or_else(|| panic!("org A's ACP session/new failed: {created}"))
+        .to_string();
+    let (_task_id, a_task_session) = cell.create_task(&cell.a, "S1: org A's task").await;
+
+    // The owner addresses its own session: the binding admits the caller's
+    // own organization.
+    let (own, _) = acp_exchange(
+        &mut a_socket,
+        3,
+        "session/load",
+        serde_json::json!({"sessionId": a_acp_session}),
+    )
+    .await;
+    cell.record(format!("org A session/load own -> {own}"));
+    assert_eq!(
+        own.pointer("/result/session/id").and_then(|value| value.as_str()),
+        Some(a_acp_session.as_str()),
+        "the organization's owner must load its own ACP session: {own}"
+    );
+
+    let event_count = |session_id: String| {
+        let admin = cell.admin.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM public.session_events WHERE session_id = $1",
+            )
+            .bind(session_id)
+            .fetch_one(&admin)
+            .await
+            .expect("count the session's events")
+        }
+    };
+    let mut before = Vec::new();
+    for session_id in [&a_acp_session, &a_task_session] {
+        before.push((
+            cell.session_status(session_id).await,
+            event_count(session_id.clone()).await,
+        ));
+    }
+
+    // Org B names org A's sessions in every method that takes a session id,
+    // and an id no session has, and compares the answers.
+    let mut b_socket = acp_connect(&cell, &cell.b.bearer).await;
+    let missing = uuid::Uuid::new_v4().to_string();
+    let terminal_bytes = base64::engine::general_purpose::STANDARD.encode(b"S1: org B types\n");
+    let methods = [
+        ("session/load", serde_json::json!({})),
+        (
+            "session/prompt",
+            serde_json::json!({"message": "S1: org B prompts org A's session"}),
+        ),
+        (
+            "_ah/terminal/write",
+            serde_json::json!({"data": terminal_bytes}),
+        ),
+        (
+            "_ah/terminal/follow",
+            serde_json::json!({"executionId": "s1-exec", "command": "echo s1"}),
+        ),
+        (
+            "_ah/terminal/detach",
+            serde_json::json!({"executionId": "s1-exec"}),
+        ),
+        ("session/pause", serde_json::json!({})),
+        ("session/resume", serde_json::json!({})),
+        ("session/cancel", serde_json::json!({})),
+    ];
+    let mut differences = Vec::new();
+    let mut leaked = Vec::new();
+    let mut id = 10;
+    for target in [&a_acp_session, &a_task_session] {
+        for (method, extra) in &methods {
+            let with = |session_id: &str| {
+                let mut params = extra.clone();
+                params["sessionId"] = serde_json::Value::String(session_id.to_string());
+                params
+            };
+            let (foreign, foreign_notes) =
+                acp_exchange(&mut b_socket, id, method, with(target.as_str())).await;
+            let (absent, absent_notes) =
+                acp_exchange(&mut b_socket, id + 1, method, with(missing.as_str())).await;
+            id += 2;
+            cell.record(format!(
+                "org B {method} org A's {target} -> {foreign} | missing -> {absent}"
+            ));
+            if acp_answer(&foreign, target) != acp_answer(&absent, &missing) {
+                differences.push(format!(
+                    "{method}: org A's session answered {foreign}, a missing one {absent}"
+                ));
+            }
+            for note in foreign_notes.iter().chain(&absent_notes) {
+                if note.contains(target.as_str()) {
+                    leaked.push(format!("{method}: {note}"));
+                }
+            }
+        }
+        // `session/cancel` as a notification has no answer; it must not act.
+        b_socket
+            .send(WsMessage::Text(
+                serde_json::json!({"method": "session/cancel", "params": {"sessionId": target}})
+                    .to_string(),
+            ))
+            .await
+            .expect("send the cancel notification");
+    }
+    // Every notification the cancels could have produced arrives before this.
+    let (_, trailing) =
+        acp_exchange(&mut b_socket, id, "session/list", serde_json::json!({})).await;
+    for note in &trailing {
+        if note.contains(a_acp_session.as_str()) || note.contains(a_task_session.as_str()) {
+            leaked.push(format!("after the cancel notifications: {note}"));
+        }
+    }
+
+    let mut after = Vec::new();
+    for session_id in [&a_acp_session, &a_task_session] {
+        after.push((
+            cell.session_status(session_id).await,
+            event_count(session_id.clone()).await,
+        ));
+    }
+    cell.record(format!("org A sessions before={before:?} after={after:?}"));
+
+    // Inside org A: a member who selected no team is answered for the team's
+    // session exactly as the REST session routes answer it, and that answer is
+    // "not found".
+    let member_email = format!("s1-member-{}@example.test", uniq());
+    let member = create_user(&cell.admin, &member_email).await;
+    add_org_member(&cell.admin, &cell.a.org_id, &member, "member").await;
+    let member_bearer = bearer_for_org(&member, &member_email, &cell.a.org_id);
+    let rest = cell
+        .client
+        .get(format!(
+            "{}/api/v1/sessions/{a_task_session}",
+            cell.server().base
+        ))
+        .header("host", "agent-harbor.com")
+        .header(reqwest::header::AUTHORIZATION, &member_bearer)
+        .header("X-AH-Tenant", &cell.a.org_id)
+        .send()
+        .await
+        .expect("REST reference request");
+    let rest_status = rest.status().as_u16();
+    cell.record(format!(
+        "org A member REST GET team session -> {rest_status} {}",
+        rest.text().await.unwrap_or_default()
+    ));
+    let mut m_socket = acp_connect(&cell, &member_bearer).await;
+    let (member_team, _) = acp_exchange(
+        &mut m_socket,
+        2,
+        "session/load",
+        serde_json::json!({"sessionId": a_task_session}),
+    )
+    .await;
+    let (member_missing, _) = acp_exchange(
+        &mut m_socket,
+        3,
+        "session/load",
+        serde_json::json!({"sessionId": missing}),
+    )
+    .await;
+    cell.record(format!(
+        "org A member session/load team session -> {member_team} | missing -> {member_missing}"
+    ));
+    drop(m_socket);
+
+    // A member removed from the organization still holds an unexpired token,
+    // and no longer addresses even its own session over ACP.
+    sqlx::query(
+        "UPDATE public.org_members SET status = 'removed' WHERE org_id = $1::uuid AND user_id = $2",
+    )
+    .bind(&cell.a.org_id)
+    .bind(&cell.a.user_id)
+    .execute(&cell.admin)
+    .await
+    .expect("remove org A's owner from its organization");
+    let (removed, _) = acp_exchange(
+        &mut a_socket,
+        4,
+        "session/load",
+        serde_json::json!({"sessionId": a_acp_session}),
+    )
+    .await;
+    cell.record(format!("removed owner session/load own -> {removed}"));
+    drop(a_socket);
+    drop(b_socket);
+    cell.finish().await;
+
+    assert!(
+        differences.is_empty(),
+        "org B told org A's sessions apart from missing ones:\n{}",
+        differences.join("\n")
+    );
+    assert!(
+        leaked.is_empty(),
+        "org B's connection received org A's session updates:\n{}",
+        leaked.join("\n")
+    );
+    assert_eq!(
+        after, before,
+        "org B changed org A's sessions (status, event count)"
+    );
+    assert_eq!(
+        rest_status, 404,
+        "the REST reference: a member who selected no team does not address the team's session"
+    );
+    assert_eq!(
+        acp_answer(&member_team, &a_task_session),
+        acp_answer(&member_missing, &missing),
+        "over ACP the member must get what REST gives it for the team's session: not found"
+    );
+    assert!(
+        removed
+            .pointer("/error/data")
+            .and_then(|data| data.as_str())
+            .is_some_and(|data| data.contains("not an active member")),
+        "a removed member loaded its session over ACP: {removed}"
+    );
+}
+
 /// Restart recovery for a task-less session (P1): a `POST /api/v1/sessions`
 /// session whose server stops while its executor still runs it is finished by
 /// the next server from the executor's result.
@@ -11445,7 +11967,6 @@ async fn hosted_byo_task_engines_run_on_the_orgs_executor_or_are_refused() {
         agent,
         prompt,
         cwd,
-        credential_env,
         session_id: delivered,
         ..
     } = &request
@@ -11456,13 +11977,10 @@ async fn hosted_byo_task_engines_run_on_the_orgs_executor_or_are_refused() {
     assert_eq!(delivered.as_deref(), Some(session_id.as_str()));
     assert_eq!(prompt.as_deref(), Some("P1: a manager-harness task"));
     assert_eq!(cwd.as_deref(), Some(manager_workspace.as_str()));
-    let env = |name: &str| {
-        credential_env
-            .iter()
-            .find(|entry| entry.name == name)
-            .map(|entry| entry.value.clone())
-            .unwrap_or_else(|| panic!("the harness command carries no {name}"))
-    };
+    // The command carries a single-use reference (Batch S2); the executor
+    // redeems it for the harness's credentials over its own connection.
+    let credentials = cell.redeem(&cell.a, &command, &request).await;
+    let env = |name: &str| bundle_env(&credentials, name);
     assert_eq!(env("AH_TASK_ID"), task_id);
     assert_eq!(env("AH_PARENT_SESSION_ID"), session_id);
     assert!(
@@ -11499,6 +12017,972 @@ async fn hosted_byo_task_engines_run_on_the_orgs_executor_or_are_refused() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     cell.finish().await;
+}
+
+/// An executor's credentials reach it only through a single-use reference
+/// (Batch S2, item 1; `specs/Durable-Execution-State-and-HA.md` §4, "No
+/// long-lived secrets in durable payloads"; `specs/Hosted-Tenant-Isolation.md`
+/// design rule 14).
+///
+/// The durable command carries an opaque reference and no credential value or
+/// name. The grant it references is bound to the command, its executor and its
+/// organization, expires with the command, holds the credentials sealed with a
+/// key no database holds, and stores only the reference's hash. A server
+/// restart while the command waits for delivery re-mints the reference, and the
+/// stopped server's no longer redeems. Another executor, another organization,
+/// another command, a tampered reference and a stale one are refused without
+/// spending the grant; the executor's own redemption releases the credentials
+/// (a working SDK token among them) once, and a replay is refused. No table
+/// ever holds the token or the reference in the clear, the finished command
+/// keeps neither, and its grant is deleted. A command that finished, or whose
+/// TTL ran out, before its executor redeemed redeems nothing.
+#[test]
+fn hosted_byo_executor_credentials_reach_the_executor_only_through_a_single_use_reference() {
+    run_large_scenario(hosted_byo_executor_credentials_reach_the_executor_only_through_a_single_use_reference_scenario);
+}
+
+async fn hosted_byo_executor_credentials_reach_the_executor_only_through_a_single_use_reference_scenario()
+ {
+    let mut cell = ByoCell::new("s2-credential-reference", false).await;
+    let (task_id, session_id) =
+        cell.create_manager_task(&cell.a, "S2: a manager-harness task").await;
+    let command_id = cell
+        .assignment(&session_id)
+        .await
+        .expect("the manager session is placed")
+        .command_id;
+
+    let command_payload = |admin: AnyPool, command_id: String| async move {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT payload FROM public.commands WHERE command_id = $1",
+        )
+        .bind(command_id)
+        .fetch_optional(&admin)
+        .await
+        .expect("read the durable command")
+        .flatten()
+    };
+    type GrantRow = (
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+    );
+    let grant_row = |admin: AnyPool, command_id: String| async move {
+        sqlx::query_as::<_, GrantRow>(
+            "SELECT org_id, executor_id, secret_sha256, sealed_bundle, expires_at, redeemed_at \
+             FROM public.executor_credential_grants WHERE command_id = $1",
+        )
+        .bind(command_id)
+        .fetch_optional(&admin)
+        .await
+        .expect("read the credential grant")
+    };
+    let decode_request = |payload: &str| -> PullRpcRequest {
+        let envelope: serde_json::Value =
+            serde_json::from_str(payload).expect("decode the durable command envelope");
+        serde_json::from_value(envelope["request"].clone()).expect("decode the delivered request")
+    };
+
+    // The queued command: a reference and nothing else.
+    let first_payload = loop {
+        if let Some(payload) = command_payload(cell.admin.clone(), command_id.clone()).await {
+            break payload;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let first_reference = credential_reference_of(&decode_request(&first_payload));
+    for name in [
+        "AH_SDK_TOKEN",
+        "AH_TASK_ID",
+        "AH_SDK_BASE_URL",
+        "AH_PARENT_SESSION_ID",
+    ] {
+        assert!(
+            !first_payload.contains(name),
+            "the durable command names a credential ({name}): {first_payload}"
+        );
+    }
+    let (grant_org, grant_executor, grant_hash, grant_sealed, grant_expires, grant_redeemed) =
+        grant_row(cell.admin.clone(), command_id.clone())
+            .await
+            .expect("the command's credentials are granted");
+    let command_expires: Option<String> =
+        sqlx::query_scalar("SELECT expires_at FROM public.commands WHERE command_id = $1")
+            .bind(&command_id)
+            .fetch_one(&cell.admin)
+            .await
+            .expect("read the command's expiry");
+    assert_eq!(
+        grant_org, cell.a.org_id,
+        "the grant is bound to the command's org"
+    );
+    assert_eq!(
+        grant_executor, cell.a.executor_id,
+        "the grant is bound to its executor"
+    );
+    assert_eq!(
+        Some(grant_expires.as_str()),
+        command_expires.as_deref(),
+        "the grant expires with its command"
+    );
+    assert_eq!(grant_redeemed, None);
+    assert_eq!(
+        grant_hash,
+        ah_local_db::reference_sha256(&first_reference),
+        "the grant stores the reference's hash"
+    );
+    let grant_sealed = grant_sealed.expect("the credentials are sealed in the grant");
+    assert!(!grant_sealed.contains(&first_reference));
+    for name in ["AH_SDK_TOKEN", "AH_TASK_ID"] {
+        assert!(
+            !grant_sealed.contains(name),
+            "the grant holds {name} in the clear"
+        );
+    }
+
+    // The assignment row a recovering replica re-dispatches from never holds
+    // the SDK token (Batch S1): the token is minted at each dispatch.
+    let stored_request = |admin: AnyPool, session_id: String| async move {
+        sqlx::query_scalar::<_, String>(
+            "SELECT request_payload FROM public.hosted_executor_assignments WHERE session_id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(&admin)
+        .await
+        .expect("read the assignment's stored request")
+    };
+    let stored_before = stored_request(cell.admin.clone(), session_id.clone()).await;
+    assert!(
+        !stored_before.contains("AH_SDK_TOKEN"),
+        "the assignment's stored request holds the SDK token: {stored_before}"
+    );
+
+    // A restart while the command still waits for delivery re-mints it.
+    cell.stop().await;
+    cell.start().await;
+    let until = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let payload = command_payload(cell.admin.clone(), command_id.clone())
+            .await
+            .expect("the command survives the restart");
+        if payload != first_payload {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < until,
+            "the recovered dispatch left the stopped server's reference in the queued command"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (command, request) = cell.claim(&cell.a).await;
+    let reference = credential_reference_of(&request);
+    assert_ne!(
+        reference, first_reference,
+        "the recovered dispatch re-minted the reference"
+    );
+
+    // Refused, and nothing spent: a stale reference, another executor,
+    // another organization, another command, a tampered reference.
+    let refusals = [
+        (
+            "the stopped server's reference",
+            cell.a.org_id.clone(),
+            cell.a.executor_id.clone(),
+            command_id.clone(),
+            first_reference.clone(),
+        ),
+        (
+            "another executor",
+            cell.a.org_id.clone(),
+            cell.b.executor_id.clone(),
+            command_id.clone(),
+            reference.clone(),
+        ),
+        (
+            "another organization",
+            cell.b.org_id.clone(),
+            cell.a.executor_id.clone(),
+            command_id.clone(),
+            reference.clone(),
+        ),
+        (
+            "another command",
+            cell.a.org_id.clone(),
+            cell.a.executor_id.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            reference.clone(),
+        ),
+        (
+            "a tampered reference",
+            cell.a.org_id.clone(),
+            cell.a.executor_id.clone(),
+            command_id.clone(),
+            format!("{}A", reference),
+        ),
+    ];
+    let mut released = Vec::new();
+    for (what, org, executor, command_for, presented) in &refusals {
+        if cell.redeem_as(org, executor, command_for, presented).await.is_ok() {
+            released.push(*what);
+        }
+    }
+    assert!(
+        released.is_empty(),
+        "credentials were released to: {released:?}"
+    );
+    assert!(
+        ah_local_db::ExecutorCredentialGrantStore::new(&cell.admin)
+            .is_live(&command_id)
+            .await
+            .expect("read the grant"),
+        "a refused redemption spent the grant"
+    );
+
+    // The executor's own redemption: the credentials, once.
+    let credentials = cell
+        .redeem_as(&cell.a.org_id, &cell.a.executor_id, &command_id, &reference)
+        .await
+        .expect("the command's own executor redeems its reference");
+    let token = bundle_env(&credentials, "AH_SDK_TOKEN");
+    assert_eq!(bundle_env(&credentials, "AH_TASK_ID"), task_id);
+    assert_eq!(bundle_env(&credentials, "AH_PARENT_SESSION_ID"), session_id);
+    assert!(bundle_env(&credentials, "AH_SDK_BASE_URL").ends_with("/api/v1"));
+    let replay = cell
+        .redeem_as(&cell.a.org_id, &cell.a.executor_id, &command_id, &reference)
+        .await;
+    assert!(
+        replay.is_err(),
+        "a second redemption released the credentials again"
+    );
+    let (status, budget) = cell
+        .get(
+            &format!("/api/v1/tasks/{task_id}/budget"),
+            ByoAuth::Sdk(&token),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the redeemed SDK token must work: {budget}"
+    );
+    let (_, _, _, burned_sealed, _, burned_at) = grant_row(cell.admin.clone(), command_id.clone())
+        .await
+        .expect("the redeemed grant is kept as a spent record");
+    assert_eq!(
+        burned_sealed, None,
+        "a redeemed grant still holds its sealed credentials"
+    );
+    assert!(
+        burned_at.is_some(),
+        "a redeemed grant records when it was spent"
+    );
+
+    // No table holds the token in the clear, and none but the in-flight
+    // command (whose reference is the point) holds a reference.
+    let scans = [
+        (
+            "SELECT COALESCE(payload, '') || COALESCE(result, '') FROM public.commands",
+            false,
+        ),
+        (
+            "SELECT CAST(t AS TEXT) FROM public.executor_credential_grants t",
+            true,
+        ),
+        (
+            "SELECT request_payload FROM public.hosted_executor_assignments",
+            true,
+        ),
+        (
+            "SELECT CAST(payload AS TEXT) FROM public.session_events",
+            true,
+        ),
+        ("SELECT CAST(t AS TEXT) FROM public.audit_events t", true),
+    ];
+    let mut leaked = Vec::new();
+    for (scan, references_forbidden) in scans {
+        let rows: Vec<Option<String>> = sqlx::query_scalar(scan)
+            .fetch_all(&cell.admin)
+            .await
+            .unwrap_or_else(|error| panic!("scan `{scan}`: {error}"));
+        for row in rows.into_iter().flatten() {
+            if row.contains(token.as_str()) {
+                leaked.push(format!("the SDK token in `{scan}`"));
+            }
+            for presented in [&reference, &first_reference] {
+                if references_forbidden && row.contains(presented.as_str()) {
+                    leaked.push(format!("a reference in `{scan}`"));
+                }
+            }
+        }
+    }
+    assert!(
+        leaked.is_empty(),
+        "a secret is stored in the clear: {leaked:?}"
+    );
+
+    // The run finishes: its grant is deleted, and its command keeps no reference.
+    cell.complete(&command, 0).await;
+    cell.wait_session(&session_id, "completed").await;
+    let until = tokio::time::Instant::now() + Duration::from_secs(60);
+    while grant_row(cell.admin.clone(), command_id.clone()).await.is_some() {
+        assert!(
+            tokio::time::Instant::now() < until,
+            "the finished command's credential grant was never deleted"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let finished = command_payload(cell.admin.clone(), command_id.clone())
+        .await
+        .expect("the finished command is retained");
+    assert!(
+        !finished.contains(&reference) && !finished.contains(&token),
+        "the finished command still holds its reference or token: {finished}"
+    );
+    let stored_after = stored_request(cell.admin.clone(), session_id.clone()).await;
+    assert!(
+        !stored_after.contains("AH_SDK_TOKEN"),
+        "the assignment's stored request holds the SDK token after recovery: {stored_after}"
+    );
+    assert!(
+        finished.contains("manager-harness"),
+        "the finished command keeps what it was"
+    );
+
+    // A run that ends before its executor redeems: nothing to redeem.
+    let (_, ended_session) = cell.create_manager_task(&cell.a, "S2: ends unredeemed").await;
+    let (ended_command, ended_request) = cell.claim(&cell.a).await;
+    let ended_reference = credential_reference_of(&ended_request);
+    cell.complete(&ended_command, 1).await;
+    cell.wait_session(&ended_session, "failed").await;
+    assert!(
+        cell.redeem_as(
+            &cell.a.org_id,
+            &cell.a.executor_id,
+            &ended_command.command_id,
+            &ended_reference
+        )
+        .await
+        .is_err(),
+        "a finished command's reference was redeemed"
+    );
+
+    // A command whose TTL ran out: its grant expired with it.
+    let (_, _expired_session) = cell.create_manager_task(&cell.a, "S2: expires unredeemed").await;
+    let (expired_command, expired_request) = cell.claim(&cell.a).await;
+    let expired_reference = credential_reference_of(&expired_request);
+    let past = (chrono::Utc::now() - chrono::Duration::hours(1))
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    for table in ["commands", "executor_credential_grants"] {
+        sqlx::query(&format!(
+            "UPDATE public.{table} SET expires_at = $1 WHERE command_id = $2"
+        ))
+        .bind(&past)
+        .bind(&expired_command.command_id)
+        .execute(&cell.admin)
+        .await
+        .expect("let the command's TTL run out");
+    }
+    assert!(
+        cell.redeem_as(
+            &cell.a.org_id,
+            &cell.a.executor_id,
+            &expired_command.command_id,
+            &expired_reference
+        )
+        .await
+        .is_err(),
+        "an expired command's reference was redeemed"
+    );
+    cell.finish().await;
+}
+
+/// An SDK token verifies on every replica of its deployment and after a
+/// restart (Batch S2, item 2;
+/// `issues/2026-10-14-an-sdk-token-verifies-only-on-the-server-process-that-minted-it.org`).
+///
+/// A token minted by one replica is accepted by a second replica of the same
+/// deployment and by the first one after it restarts, because every replica
+/// signs with the deployment's `AH_SDK_TOKEN_HMAC_KEY`. A replica configured
+/// with another key refuses it, so the acceptance is the key's doing.
+#[test]
+fn hosted_byo_sdk_tokens_verify_on_every_replica_and_after_a_restart() {
+    run_large_scenario(hosted_byo_sdk_tokens_verify_on_every_replica_and_after_a_restart_scenario);
+}
+
+async fn hosted_byo_sdk_tokens_verify_on_every_replica_and_after_a_restart_scenario() {
+    let mut cell = ByoCell::new("s2-sdk-token-replicas", false).await;
+    let (task_id, _session) = cell.create_task(&cell.a, "S2: a task the SDK reads").await;
+    let token = cell.sdk_token(&cell.a, &task_id);
+    let budget = format!("/api/v1/tasks/{task_id}/budget");
+
+    let minting = cell.server().base.clone();
+    let (on_minting, minting_body) = cell
+        .send_to(
+            &minting,
+            reqwest::Method::GET,
+            &budget,
+            ByoAuth::Sdk(&token),
+            None,
+        )
+        .await;
+    let replica = cell.spawn_server(cell.config.clone()).await;
+    let (on_replica, replica_body) = cell
+        .send_to(
+            &replica.base,
+            reqwest::Method::GET,
+            &budget,
+            ByoAuth::Sdk(&token),
+            None,
+        )
+        .await;
+    cell.stop().await;
+    cell.start().await;
+    let (after_restart, restart_body) = cell.get(&budget, ByoAuth::Sdk(&token)).await;
+
+    let mut foreign_config = cell.config.clone();
+    foreign_config.platform.sdk_token_key =
+        ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x11u8; 32]);
+    let foreign = cell.spawn_server(foreign_config).await;
+    let (on_foreign, foreign_body) = cell
+        .send_to(
+            &foreign.base,
+            reqwest::Method::GET,
+            &budget,
+            ByoAuth::Sdk(&token),
+            None,
+        )
+        .await;
+    ByoCell::stop_server(replica).await;
+    ByoCell::stop_server(foreign).await;
+    cell.finish().await;
+
+    assert_eq!(
+        on_minting,
+        StatusCode::OK,
+        "the minting replica: {minting_body}"
+    );
+    assert_eq!(
+        on_replica,
+        StatusCode::OK,
+        "another replica of the deployment: {replica_body}"
+    );
+    assert_eq!(
+        after_restart,
+        StatusCode::OK,
+        "the minting replica after a restart: {restart_body}"
+    );
+    assert_eq!(
+        on_foreign,
+        StatusCode::UNAUTHORIZED,
+        "a server with another signing key accepted the token: {foreign_body}"
+    );
+}
+
+/// ACP `session/list` lists what `GET /api/v1/sessions` lists for the same
+/// caller: its organization's sessions of the team it selected and the
+/// organization-level ones, never another team's (Batch S2, item 4;
+/// `issues/2026-10-15-acp-session-list-shows-teams-the-caller-has-not-selected.org`).
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_acp_session_list_is_scoped_to_the_callers_active_team() {
+    let cell = ByoCell::new("s2-acp-list-team", true).await;
+    // Org A: a session of the caller's team, an organization-level one, and
+    // one of a team the caller is not in. Org B: one of its own.
+    let own = format!("s2-own-team-{}", uniq());
+    seed_team_session_with_id(&cell.admin, &cell.a.org_id, &cell.a.team_id, &own, "s2-own").await;
+    let other_email = format!("s2-other-{}@example.test", uniq());
+    let other_user = create_user(&cell.admin, &other_email).await;
+    add_org_member(&cell.admin, &cell.a.org_id, &other_user, "member").await;
+    let other_team = uuid::Uuid::new_v4().to_string();
+    create_team(
+        &cell.admin,
+        &cell.a.org_id,
+        &other_user,
+        &other_team,
+        "S2 other team",
+        &format!("s2-other-team-{}", uniq()),
+        "active",
+    )
+    .await;
+    let other = format!("s2-other-team-{}", uniq());
+    seed_team_session_with_id(&cell.admin, &cell.a.org_id, &other_team, &other, "s2-other").await;
+    let org_level = format!("s2-org-level-{}", uniq());
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, team_id, status, started_at) \
+         VALUES ($1, $2::uuid, NULL, 'completed', NOW())",
+    )
+    .bind(&org_level)
+    .bind(&cell.a.org_id)
+    .execute(&cell.admin)
+    .await
+    .expect("seed an organization-level session");
+    let foreign = format!("s2-foreign-{}", uniq());
+    seed_team_session_with_id(
+        &cell.admin,
+        &cell.b.org_id,
+        &cell.b.team_id,
+        &foreign,
+        "s2-b",
+    )
+    .await;
+
+    // The other team's member works with its team's sessions on this
+    // replica, so the replica's session cache holds them too.
+    let other_listing = cell
+        .client
+        .get(format!(
+            "{}/api/v1/sessions?perPage=100",
+            cell.server().base
+        ))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::AUTHORIZATION,
+            bearer_for_org(&other_user, &other_email, &cell.a.org_id),
+        )
+        .header("X-AH-Tenant", &cell.a.org_id)
+        .header("X-AH-Team", &other_team)
+        .send()
+        .await
+        .expect("the other team's member lists its sessions");
+    let other_listing = other_listing.text().await.unwrap_or_default();
+    cell.record(format!("other team's member REST listing: {other_listing}"));
+    assert!(
+        other_listing.contains(&other),
+        "vacuity: the other team's member sees its team's session: {other_listing}"
+    );
+
+    let mut socket = acp_connect(&cell, &cell.a.bearer).await;
+    let (listed, _) = acp_exchange(&mut socket, 2, "session/list", serde_json::json!({})).await;
+    let (forged, _) = acp_exchange(
+        &mut socket,
+        3,
+        "session/list",
+        serde_json::json!({"tenantId": cell.b.org_id}),
+    )
+    .await;
+    drop(socket);
+    let (status, rest) = cell.get("/api/v1/sessions?perPage=100", ByoAuth::Member(&cell.a)).await;
+    assert_eq!(status, StatusCode::OK, "the REST reference listing: {rest}");
+    let ids = |items: Option<&Vec<serde_json::Value>>| -> std::collections::BTreeSet<String> {
+        items
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["id"].as_str().map(str::to_string))
+            .collect()
+    };
+    let rest_ids = ids(rest["items"].as_array());
+    cell.record(format!("rest={rest_ids:?} acp={listed} forged={forged}"));
+    let acp_ids = ids(listed.pointer("/result/items").and_then(|items| items.as_array()));
+    let forged_ids = ids(forged.pointer("/result/items").and_then(|items| items.as_array()));
+    cell.finish().await;
+
+    assert!(
+        rest_ids.contains(&own) && rest_ids.contains(&org_level) && !rest_ids.contains(&other),
+        "the REST reference changed: {rest_ids:?}"
+    );
+    assert!(
+        acp_ids.contains(&own) && acp_ids.contains(&org_level),
+        "ACP session/list lost the caller's own sessions: {acp_ids:?}"
+    );
+    assert!(
+        !acp_ids.contains(&other),
+        "ACP session/list showed a session of a team the caller has not selected: {acp_ids:?}"
+    );
+    assert!(
+        !acp_ids.contains(&foreign),
+        "ACP session/list crossed organizations"
+    );
+    assert_eq!(
+        acp_ids, rest_ids,
+        "ACP and REST list different sessions for one caller"
+    );
+    assert_eq!(
+        forged_ids, acp_ids,
+        "a client-named tenant changed the ACP listing"
+    );
+}
+
+/// The notifications an ACP connection receives within `window`.
+async fn acp_notifications_within(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    window: Duration,
+) -> Vec<String> {
+    use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+    let mut notes = Vec::new();
+    let until = tokio::time::Instant::now() + window;
+    loop {
+        let remaining = until.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return notes;
+        }
+        match tokio::time::timeout(remaining, socket.next()).await {
+            Ok(Some(Ok(WsMessage::Text(text)))) => notes.push(text.to_string()),
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(_)) | None) | Err(_) => return notes,
+        }
+    }
+}
+
+/// An ACP subscription stops when its caller's membership is revoked (Batch
+/// S2, item 5;
+/// `issues/2026-10-15-acp-subscriptions-keep-streaming-after-the-callers-membership-is-revoked.org`).
+///
+/// Org A's owner subscribes to two of its sessions over ACP, and a second
+/// member of the session's team subscribes to the second one. The first
+/// session finishes while the owner is a member: its events reach the owner.
+/// Then the owner is removed from the organization, and the second session
+/// finishes: its events reach the member, so they were published, and never
+/// the removed owner.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_acp_subscription_stops_when_the_callers_membership_is_revoked() {
+    let cell = ByoCell::new("s2-acp-revoked-subscription", true).await;
+    let member_email = format!("s2-member-{}@example.test", uniq());
+    let member = create_user(&cell.admin, &member_email).await;
+    add_org_member(&cell.admin, &cell.a.org_id, &member, "member").await;
+    sqlx::query(
+        "INSERT INTO team_members (id, team_id, org_id, user_id, role, status) \
+         VALUES ($1, $2, $3::uuid, $4, 'member', 'active')",
+    )
+    .bind(format!("membership-{}", uniq()))
+    .bind(&cell.a.team_id)
+    .bind(&cell.a.org_id)
+    .bind(&member)
+    .execute(&cell.admin)
+    .await
+    .expect("add the member to the session's team");
+    let member_bearer = bearer_for_org(&member, &member_email, &cell.a.org_id);
+
+    let mut owner = acp_connect(&cell, &cell.a.bearer).await;
+    let mut sessions = Vec::new();
+    for (id, prompt) in [(2, "S2: finishes before"), (3, "S2: finishes after")] {
+        let (created, _) = acp_exchange(
+            &mut owner,
+            id,
+            "session/new",
+            serde_json::json!({"prompt": prompt, "agent": "sonnet"}),
+        )
+        .await;
+        sessions.push(
+            created
+                .pointer("/result/sessionId")
+                .and_then(|value| value.as_str())
+                .unwrap_or_else(|| panic!("ACP session/new failed: {created}"))
+                .to_string(),
+        );
+    }
+    let (before, after) = (sessions[0].clone(), sessions[1].clone());
+    let mut observer = acp_connect(&cell, &member_bearer).await;
+    let (loaded, _) = acp_exchange(
+        &mut observer,
+        2,
+        "session/load",
+        serde_json::json!({"sessionId": after}),
+    )
+    .await;
+    assert_eq!(
+        loaded.pointer("/result/session/id").and_then(|value| value.as_str()),
+        Some(after.as_str()),
+        "the team member must load the team's session: {loaded}"
+    );
+
+    // Both commands, keyed by their session.
+    let mut commands = std::collections::HashMap::new();
+    for _ in 0..2 {
+        let (command, request) = cell.claim(&cell.a).await;
+        let PullRpcRequest::ExecuteAgent {
+            session_id: Some(id),
+            ..
+        } = &request
+        else {
+            panic!("an ACP session runs as an agent launch: {request:?}");
+        };
+        commands.insert(id.clone(), command);
+    }
+
+    // While a member: the first session's events reach the owner.
+    let before_command = commands.remove(&before).expect("the first session's command");
+    cell.complete(&before_command, 0).await;
+    cell.wait_session(&before, "completed").await;
+    let before_marker = format!("p1 executor ran {}", before_command.command_id);
+    let mut owner_saw_before = false;
+    let until = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !owner_saw_before && tokio::time::Instant::now() < until {
+        owner_saw_before = acp_notifications_within(&mut owner, Duration::from_millis(500))
+            .await
+            .iter()
+            .any(|note| note.contains(&before_marker));
+    }
+
+    // Revoked: the owner leaves the organization.
+    sqlx::query(
+        "UPDATE public.org_members SET status = 'removed' WHERE org_id = $1::uuid AND user_id = $2",
+    )
+    .bind(&cell.a.org_id)
+    .bind(&cell.a.user_id)
+    .execute(&cell.admin)
+    .await
+    .expect("remove the owner from its organization");
+    // Longer than the subscription's re-verification interval.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+    let after_command = commands.remove(&after).expect("the second session's command");
+    cell.complete(&after_command, 0).await;
+    cell.wait_session(&after, "completed").await;
+    let after_marker = format!("p1 executor ran {}", after_command.command_id);
+    let mut observer_saw_after = false;
+    let until = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !observer_saw_after && tokio::time::Instant::now() < until {
+        observer_saw_after = acp_notifications_within(&mut observer, Duration::from_millis(500))
+            .await
+            .iter()
+            .any(|note| note.contains(&after_marker));
+    }
+    let owner_after = acp_notifications_within(&mut owner, Duration::from_secs(3)).await;
+    cell.record(format!(
+        "owner saw before={owner_saw_before} observer saw after={observer_saw_after} \
+         owner after revocation={owner_after:?}"
+    ));
+    drop(owner);
+    drop(observer);
+    cell.finish().await;
+
+    assert!(
+        owner_saw_before,
+        "the owner's subscription delivered nothing while it was a member"
+    );
+    assert!(
+        observer_saw_after,
+        "the second session's events were never published to a subscriber"
+    );
+    let leaked: Vec<&String> =
+        owner_after.iter().filter(|note| note.contains(after.as_str())).collect();
+    assert!(
+        leaked.is_empty(),
+        "a removed member's subscription kept streaming the session: {leaked:?}"
+    );
+}
+
+/// The model's snippet in [`hosted_byo_manager_harness_spawns_a_placed_sub_session_through_the_sdk`]:
+/// one sub-session, written against the manager prompt's `m` global.
+const S2_HARNESS_SNIPPET: &str = "const session = await m.createSession({ \
+     prompt: 'S2: a sub-session the manager harness spawned', role: 'implementation' });\n\
+     console.log('spawned ' + session.id);\n\
+     m.done({ status: 'solved', summary: 'spawned ' + session.id });";
+
+/// Bundle the product's manager harness CLI
+/// (`packages/workspace-manager-harness/src/cli.ts`) into one runnable
+/// script, as an executor install ships it. A missing toolchain fails the
+/// test; it never passes vacuously.
+fn bundle_manager_harness(
+    nodejs: &ah_core::nodejs_interpreter::NodejsCommand,
+    out: &std::path::Path,
+) -> std::path::PathBuf {
+    let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let esbuild = repository.join("node_modules/esbuild/bin/esbuild");
+    assert!(
+        esbuild.is_file(),
+        "the manager harness is bundled with esbuild from the repository's node_modules \
+         ({}); install the JavaScript dependencies (`yarn install`)",
+        esbuild.display()
+    );
+    let script = out.join("manager-harness.mjs");
+    let output = std::process::Command::new(&nodejs.path)
+        .envs(nodejs.env_vars.iter().map(|(key, value)| (key, value)))
+        .arg(&esbuild)
+        .arg("packages/workspace-manager-harness/src/cli.ts")
+        .args(["--bundle", "--platform=node", "--format=esm"])
+        .arg(format!("--outfile={}", script.display()))
+        .current_dir(&repository)
+        .output()
+        .expect("run esbuild");
+    assert!(
+        output.status.success() && script.is_file(),
+        "bundle the manager harness: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    script
+}
+
+/// The manager harness creates its sessions on a hosted server (Batch S2,
+/// item 3; `issues/2026-10-10-the-manager-harness-cannot-create-sessions-on-a-hosted-server.org`).
+///
+/// A hosted `manager-harness` task is placed on org A's executor. The
+/// executor redeems the command's credential reference and runs the product's
+/// harness CLI exactly as it launches it
+/// (`ah_core::task_executor::manager_harness_invocation`, the redeemed
+/// credentials exported to the process), against a scripted model whose one
+/// snippet spawns a sub-session. The harness authenticates with its SDK
+/// token, spawns through the SDK route, and finishes `solved`; the
+/// sub-session belongs to the task, is placed on org A's executor and waits
+/// for it there, and org B's executor receives nothing.
+#[test]
+fn hosted_byo_manager_harness_spawns_a_placed_sub_session_through_the_sdk() {
+    run_large_scenario(
+        hosted_byo_manager_harness_spawns_a_placed_sub_session_through_the_sdk_scenario,
+    );
+}
+
+async fn hosted_byo_manager_harness_spawns_a_placed_sub_session_through_the_sdk_scenario() {
+    let work = tempfile::tempdir().expect("harness work directory");
+    let nodejs = ah_core::nodejs_interpreter::find_nodejs_interpreter(
+        &ah_domain_types::NodejsInterpreter::Auto,
+    )
+    .expect("the manager harness runs on Node.js; none was found");
+    let script = bundle_manager_harness(&nodejs, work.path());
+
+    // The scripted model the harness talks to.
+    let llm_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let model = {
+        let llm_requests = Arc::clone(&llm_requests);
+        Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || {
+                let llm_requests = Arc::clone(&llm_requests);
+                async move {
+                    llm_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::Json(serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": S2_HARNESS_SNIPPET}}]
+                    }))
+                }
+            }),
+        )
+    };
+    let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the scripted model");
+    let llm_endpoint = format!(
+        "http://{}",
+        model_listener.local_addr().expect("model address")
+    );
+    let model_server = tokio::spawn(async move {
+        let _ = axum::serve(model_listener, model).await;
+    });
+
+    let mut cell = ByoCell::new("s2-manager-harness-e2e", false).await;
+    // The executor reaches the hosted API through the front door, which in
+    // this test is the served server itself: its loopback host is an origin
+    // ingress host, as the edge's origin host is in production.
+    cell.stop().await;
+    cell.config.platform.front_door_origin_hosts = vec!["127.0.0.1".to_string()];
+    cell.start().await;
+
+    let task_prompt = "S2: spawn one sub-session";
+    let (task_id, manager_session) = cell.create_manager_task(&cell.a, task_prompt).await;
+    let (manager_command, request) = cell.claim(&cell.a).await;
+    let PullRpcRequest::ExecuteAgent { agent, cwd, .. } = &request else {
+        panic!("the manager harness must be delivered as an agent launch: {request:?}");
+    };
+    assert_eq!(agent, ah_executor_control_proto::MANAGER_HARNESS_AGENT);
+    let workspace = cwd.clone().expect("the harness runs in the task's workspace");
+    let credentials = cell.redeem(&cell.a, &manager_command, &request).await;
+    assert_eq!(
+        bundle_env(&credentials, "AH_SDK_BASE_URL"),
+        ah_rest_server::hosted_placement::executor_api_base_url(&cell.config),
+        "the harness is given the front door's API"
+    );
+    // Where the network routes the front door's API in this test.
+    let api_url = format!("{}/api/v1", cell.server().base);
+    std::fs::create_dir_all(&workspace).expect("the task's workspace exists on the executor");
+
+    let invocation = ah_core::task_executor::manager_harness_invocation(
+        &nodejs,
+        &script,
+        task_prompt,
+        std::path::Path::new(&workspace),
+        &api_url,
+        Some(&llm_endpoint),
+        Some(&bundle_env(&credentials, "AH_PARENT_SESSION_ID")),
+    );
+    let stdout_log = work.path().join("harness.stdout.log");
+    let stderr_log = work.path().join("harness.stderr.log");
+    let mut harness = tokio::process::Command::new(&invocation.program);
+    harness
+        .args(&invocation.args)
+        .envs(invocation.env.iter().map(|(key, value)| (key, value)))
+        .current_dir(&workspace)
+        .stdout(std::fs::File::create(&stdout_log).expect("harness stdout log"))
+        .stderr(std::fs::File::create(&stderr_log).expect("harness stderr log"));
+    // The executor exports the redeemed credentials to the harness, and the
+    // front door's API resolves to this test server.
+    for entry in &credentials.credential_env {
+        harness.env(&entry.name, &entry.value);
+    }
+    harness.env("AH_SDK_BASE_URL", &api_url);
+    let status = tokio::time::timeout(
+        Duration::from_secs(120),
+        harness.spawn().expect("spawn the manager harness").wait(),
+    )
+    .await
+    .expect("the manager harness finishes")
+    .expect("wait for the manager harness");
+    let stdout = std::fs::read_to_string(&stdout_log).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_log).unwrap_or_default();
+    cell.record(format!(
+        "harness exit={status:?} stdout={stdout} stderr={stderr} model requests={}",
+        llm_requests.load(std::sync::atomic::Ordering::SeqCst)
+    ));
+
+    let sub_sessions: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM public.sessions WHERE task_id = $1 AND id <> $2 ORDER BY id",
+    )
+    .bind(&task_id)
+    .bind(&manager_session)
+    .fetch_all(&cell.admin)
+    .await
+    .expect("read the task's sessions");
+    let placed_on = match sub_sessions.first() {
+        Some(sub) => cell.assignment(sub).await,
+        None => None,
+    };
+    let sub_delivery = if sub_sessions.is_empty() {
+        None
+    } else {
+        let (sub_command, sub_request) = cell.claim(&cell.a).await;
+        let PullRpcRequest::ExecuteAgent { session_id, .. } = &sub_request else {
+            panic!("the sub-session must be delivered as an agent launch: {sub_request:?}");
+        };
+        let delivered = session_id.clone();
+        cell.complete(&sub_command, 0).await;
+        delivered
+    };
+    let other_org_received = cell.has_pending_command(&cell.b).await;
+    let org_a = (cell.a.org_id.clone(), cell.a.executor_id.clone());
+    cell.complete(&manager_command, 0).await;
+    cell.wait_session(&manager_session, "completed").await;
+    cell.finish().await;
+    model_server.abort();
+
+    assert!(
+        status.success(),
+        "the manager harness failed: {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("Status: solved"),
+        "the harness did not finish its task: {stdout}"
+    );
+    assert_eq!(
+        sub_sessions.len(),
+        1,
+        "the harness must create exactly one sub-session of its task: {sub_sessions:?}"
+    );
+    let placed_on = placed_on.expect("the sub-session has no hosted executor assignment");
+    assert_eq!(
+        (placed_on.org_id, placed_on.executor_id),
+        org_a,
+        "the sub-session must be placed on org A's executor"
+    );
+    assert_eq!(
+        sub_delivery.as_deref(),
+        sub_sessions.first().map(String::as_str),
+        "org A's executor must be the one that receives the sub-session"
+    );
+    assert!(!other_org_received, "another org's executor received work");
 }
 
 /// Session branches (P1): a hosted branch never materializes its parent's

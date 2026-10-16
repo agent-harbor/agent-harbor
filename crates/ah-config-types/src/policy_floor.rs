@@ -225,6 +225,41 @@ pub enum Monotonicity {
     /// says this explicitly for `agent-session-user`: there is no ordering over
     /// account names, so the mechanism is disclosure plus a pin, not a clamp.
     Unordered,
+    /// A set of permissions whose layers combine by **set intersection** (RAR2:
+    /// `repo.llm-policy.allowed-providers` / `allowed-accounts`).
+    ///
+    /// Unlike every other shape, the effective value is not "the winning scope's
+    /// value, clamped": *every* scope that names the key narrows it, trusted or
+    /// not, because `Credentials-Management.md` says the sets of different layers
+    /// are "combined by set intersection (monotonic narrowing)". An absent key is
+    /// unrestricted (⊤), so the first scope to name it narrows from everything.
+    ///
+    /// The untrusted-scope rule is the usual one — narrow, never widen — and it is
+    /// **visible**: an entry an untrusted scope lists outside the set the trusted
+    /// scopes established is rejected and reported as
+    /// [`Constraint::WideningRejected`] (the intersection already excludes it, so
+    /// the rejection is a diagnostic, not a second computation).
+    ///
+    /// `agent_qualified_tokens` makes `claude:company-a` count as inside a set that
+    /// contains the bare label `company-a` (the qualified token names a subset of
+    /// the accounts the bare label does — `Credentials-Management.md` §"Allowed
+    /// LLM accounts").
+    Intersection {
+        /// Whether `<agent>:<label>` is covered by a bare `<label>`.
+        agent_qualified_tokens: bool,
+    },
+    /// A value only a trusted scope may set: an untrusted scope's value is
+    /// ignored outright, whatever it is, and reported as
+    /// [`Constraint::UntrustedValueIgnored`].
+    ///
+    /// This is the shape of the routing-rule match attributes
+    /// (`repo.llm-policy.classification`, `organization`, `tags`). They have no
+    /// order at all — `personal` is not "weaker" than `proprietary` — but which
+    /// rule they select decides what the repository may be sent to, so a
+    /// repository writing `classification = "personal"` into its own committed
+    /// `.agents/config.toml` could pick the user's most permissive rule. There is
+    /// nothing to clamp *to*; the only safe answer is to not listen.
+    TrustedScopesOnly,
 }
 
 /// The stable identifier of a floor refusal, and the typed error the launch path
@@ -773,6 +808,48 @@ security_critical_keys! {
         // absent floor: no ordering over account names; disclosed and pinned, never clamped.
         AbsentFloor::LowerScopeStands,
         GrantFloor::ConfiguredScopesOnly { refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden };
+    /// `[repo.llm-policy] allowed-providers` (RAR2, `RAR-AREQ1`) — the upstream
+    /// providers allowed to see a repository's code. Layers intersect; an
+    /// untrusted repository scope may only narrow.
+    RepoLlmPolicyAllowedProviders => "repo.llm-policy.allowed-providers",
+        Monotonicity::Intersection { agent_qualified_tokens: false },
+        // absent floor: an absent key is unrestricted, so a lone repo-scope list
+        // narrows from everything and stands.
+        AbsentFloor::LowerScopeStands,
+        // A grant constrains *where* the session runs, not which provider a
+        // repository's owner approved; the lattice is the whole rule.
+        GrantFloor::LatticeOnly;
+    /// `[repo.llm-policy] allowed-accounts` (RAR2, `RAR-AREQ2`) — the named
+    /// accounts allowed to see a repository's code. Layers intersect; an
+    /// untrusted repository scope may only narrow.
+    RepoLlmPolicyAllowedAccounts => "repo.llm-policy.allowed-accounts",
+        Monotonicity::Intersection { agent_qualified_tokens: true },
+        // absent floor: unrestricted when absent, as above.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[repo.llm-policy] classification` — a routing-rule match attribute,
+    /// honoured only from trusted scopes (the spoofing guard of
+    /// `Credentials-Management.md` §"Trust boundary on match attributes").
+    RepoLlmPolicyClassification => "repo.llm-policy.classification",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: no default classification; an untrusted value is ignored
+        // whether or not a trusted scope named one.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[repo.llm-policy] organization` — routing-rule match attribute, trusted
+    /// scopes only.
+    RepoLlmPolicyOrganization => "repo.llm-policy.organization",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: no default organization (the resolver derives one from the remote).
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[repo.llm-policy] tags` — routing-rule match attribute, trusted scopes
+    /// only.
+    RepoLlmPolicyTags => "repo.llm-policy.tags",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: no default tags.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
 }
 
 /// Classify any dotted configuration key.
@@ -1061,6 +1138,37 @@ pub enum Constraint {
     },
     /// Nothing was requested and the grant floor supplied the value.
     PinnedByGrantFloor,
+    /// A [`Monotonicity::Intersection`] key: the effective set is the
+    /// intersection of every contributing scope and is narrower than what the
+    /// winning scope asked for. Not a correction of anybody — the layers are
+    /// *meant* to intersect — but recorded so `--explain` can say which scopes
+    /// contributed.
+    NarrowedByIntersection {
+        /// Every scope that named the key, lowest precedence first.
+        scopes: Vec<String>,
+    },
+    /// A [`Monotonicity::Intersection`] key: an untrusted scope listed entries
+    /// outside the set the trusted scopes established. The entries are rejected
+    /// (they are not in the effective set) and this records the policy-floor
+    /// violation: which scope tried, which trusted scopes it tried to widen, and
+    /// what it asked for that they do not allow.
+    WideningRejected {
+        /// The untrusted scope that tried to widen.
+        by_scope: String,
+        /// The trusted scopes whose intersection is the floor, lowest first.
+        floor_scopes: Vec<String>,
+        /// The requested entries outside that floor.
+        rejected: Vec<String>,
+    },
+    /// A [`Monotonicity::TrustedScopesOnly`] key: the winning value came from an
+    /// untrusted scope and was ignored; the effective value is the strongest
+    /// trusted scope's, or absent when no trusted scope set one.
+    UntrustedValueIgnored {
+        /// The untrusted scope whose value was ignored.
+        by_scope: String,
+        /// The trusted scope whose value stands instead, when one set it.
+        trusted_scope: Option<String>,
+    },
     /// Refused. No effective value is produced — the caller must not launch.
     Refused(FloorRefusal),
 }
@@ -1137,6 +1245,60 @@ impl KeyOutcome {
     }
 }
 
+/// A non-fatal policy-floor violation: an untrusted scope asked for more than
+/// the trusted scopes allow, and the floor kept the trusted bound.
+///
+/// Distinct from a [`FloorRefusal`] on purpose. A refusal stops a launch because
+/// the floor cannot produce a safe value; a violation is a request the floor
+/// *could* make safe (the rejected entries are simply not in the effective set),
+/// and what the operator needs is to see who asked, for which key, and what was
+/// dropped — `ah config <key> --explain` and `--explain-security` print it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PolicyFloorViolation {
+    /// The key whose floor was violated.
+    pub key: SecurityCriticalKey,
+    /// The untrusted scope that asked.
+    pub scope: String,
+    /// The trusted scopes whose bound stands.
+    pub floor_scopes: Vec<String>,
+    /// The requested entries the floor rejected.
+    pub rejected: Vec<String>,
+}
+
+impl fmt::Display for PolicyFloorViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "`{key}`: the untrusted {scope} scope may only narrow the set the {floors} \
+             scope(s) allow, and asked to widen it with {rejected}; those entries were \
+             rejected",
+            key = self.key.dotted(),
+            scope = self.scope,
+            floors = self.floor_scopes.join(", "),
+            rejected = SecurityValue::List(self.rejected.clone()),
+        )
+    }
+}
+
+impl KeyOutcome {
+    /// The non-fatal violation this row records, if any.
+    pub fn violation(&self) -> Option<PolicyFloorViolation> {
+        match &self.constraint {
+            Constraint::WideningRejected {
+                by_scope,
+                floor_scopes,
+                rejected,
+            } => Some(PolicyFloorViolation {
+                key: self.key,
+                scope: by_scope.clone(),
+                floor_scopes: floor_scopes.clone(),
+                rejected: rejected.clone(),
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// The result of applying the floor to a set of keys.
 #[derive(Clone, Debug, Default)]
 pub struct PolicyFloorReport {
@@ -1145,6 +1307,11 @@ pub struct PolicyFloorReport {
 }
 
 impl PolicyFloorReport {
+    /// Every non-fatal violation, in row order.
+    pub fn violations(&self) -> Vec<PolicyFloorViolation> {
+        self.rows.iter().filter_map(KeyOutcome::violation).collect()
+    }
+
     /// Every refusal, in row order.
     pub fn refusals(&self) -> Vec<&FloorRefusal> {
         self.rows.iter().filter_map(KeyOutcome::refusal).collect()
@@ -1225,6 +1392,19 @@ fn evaluate_key(request: &KeyRequest, session: SessionPolicy) -> KeyOutcome {
 /// with no trusted value, a boolean or list key is clamped to its own safe value,
 /// and an [`Monotonicity::Unordered`] key is reported rather than clamped.
 pub fn apply_scope_floor(request: &KeyRequest) -> (Option<SecurityValue>, Constraint) {
+    // The two shapes whose effective value is not "the winner, clamped" have
+    // their own rules; see each variant's docs.
+    match request.key.lattice() {
+        Monotonicity::Intersection {
+            agent_qualified_tokens,
+        } => return apply_intersection_floor(request, agent_qualified_tokens),
+        Monotonicity::TrustedScopesOnly => return apply_trusted_scopes_only_floor(request),
+        Monotonicity::BoolSafe(_)
+        | Monotonicity::Ladder(_)
+        | Monotonicity::GrowIsRelaxing
+        | Monotonicity::GrowIsTightening
+        | Monotonicity::Unordered => {}
+    }
     let Some((winner_scope, winner_value)) = request.history.last() else {
         return (None, Constraint::Honoured);
     };
@@ -1286,6 +1466,176 @@ pub fn apply_scope_floor(request: &KeyRequest) -> (Option<SecurityValue>, Constr
     }
 }
 
+/// Stage 1 for a [`Monotonicity::Intersection`] key.
+///
+/// The effective value is the intersection of **every** scope's list (an absent
+/// key is ⊤ and contributes nothing). Separately, each untrusted scope's list is
+/// compared with the intersection of the **trusted** scopes' lists; entries
+/// outside it are a widening attempt, reported as
+/// [`Constraint::WideningRejected`]. Position does not matter: an untrusted
+/// repository listing `google` asks for `google` whether the trusted scope that
+/// forbids it sits below or above it in precedence.
+fn apply_intersection_floor(
+    request: &KeyRequest,
+    agent_qualified_tokens: bool,
+) -> (Option<SecurityValue>, Constraint) {
+    let Some((_, winner_value)) = request.history.last() else {
+        return (None, Constraint::Honoured);
+    };
+    let lists: Vec<(&ScopeRef, Vec<String>)> = request
+        .history
+        .iter()
+        .map(|(scope, value)| (scope, policy_token_list(value)))
+        .collect();
+    let effective = intersect_policy_token_lists(
+        lists.iter().map(|(_, list)| list.as_slice()),
+        agent_qualified_tokens,
+    );
+
+    let trusted: Vec<(&ScopeRef, &[String])> = lists
+        .iter()
+        .filter(|(scope, _)| scope.tier != ConfigScopeTier::Untrusted)
+        .map(|(scope, list)| (*scope, list.as_slice()))
+        .collect();
+    if !trusted.is_empty() {
+        let floor = intersect_policy_token_lists(
+            trusted.iter().map(|(_, list)| *list),
+            agent_qualified_tokens,
+        );
+        let floor: HashSet<&str> = floor.iter().map(String::as_str).collect();
+        for (scope, list) in &lists {
+            if scope.tier != ConfigScopeTier::Untrusted {
+                continue;
+            }
+            let rejected: Vec<String> = list
+                .iter()
+                .filter(|token| !token_in_set(token, &floor, agent_qualified_tokens))
+                .cloned()
+                .collect();
+            if !rejected.is_empty() {
+                return (
+                    Some(SecurityValue::List(effective)),
+                    Constraint::WideningRejected {
+                        by_scope: scope.tag.clone(),
+                        floor_scopes: trusted.iter().map(|(scope, _)| scope.tag.clone()).collect(),
+                        rejected,
+                    },
+                );
+            }
+        }
+    }
+
+    let constraint = if effective == policy_token_list(winner_value) {
+        Constraint::Honoured
+    } else {
+        Constraint::NarrowedByIntersection {
+            scopes: lists.iter().map(|(scope, _)| scope.tag.clone()).collect(),
+        }
+    };
+    (Some(SecurityValue::List(effective)), constraint)
+}
+
+/// Stage 1 for a [`Monotonicity::TrustedScopesOnly`] key: the highest-precedence
+/// **trusted** value stands; an untrusted winner is ignored.
+fn apply_trusted_scopes_only_floor(request: &KeyRequest) -> (Option<SecurityValue>, Constraint) {
+    let Some((winner_scope, winner_value)) = request.history.last() else {
+        return (None, Constraint::Honoured);
+    };
+    if winner_scope.tier != ConfigScopeTier::Untrusted {
+        return (Some(winner_value.clone()), Constraint::Honoured);
+    }
+    let trusted = request
+        .history
+        .iter()
+        .rev()
+        .find(|(scope, _)| scope.tier != ConfigScopeTier::Untrusted);
+    match trusted {
+        // The untrusted scope repeated the trusted value: nothing was overridden.
+        Some((_, value)) if value == winner_value => (Some(value.clone()), Constraint::Honoured),
+        _ => (
+            trusted.map(|(_, value)| value.clone()),
+            Constraint::UntrustedValueIgnored {
+                by_scope: winner_scope.tag.clone(),
+                trusted_scope: trusted.map(|(scope, _)| scope.tag.clone()),
+            },
+        ),
+    }
+}
+
+/// A policy list value as tokens.
+///
+/// The schema makes these keys arrays of strings, so anything else never reaches
+/// here from a loaded layer. A hand-built text value is read as a one-element
+/// list; a boolean names no token at all, which narrows to nothing — the
+/// fail-closed reading of a value that cannot be a permission.
+fn policy_token_list(value: &SecurityValue) -> Vec<String> {
+    match value {
+        SecurityValue::List(items) => items.clone(),
+        SecurityValue::Text(text) => vec![text.clone()],
+        SecurityValue::Bool(_) => Vec::new(),
+    }
+}
+
+/// Whether `token` names nothing outside `set`.
+///
+/// With `agent_qualified_tokens`, `claude:company-a` is inside a set holding the
+/// bare label `company-a`, because the bare label already permits that account
+/// under every agent. The converse is false: a bare `company-a` is **not** inside
+/// `{claude:company-a}`, since it would also permit `codex:company-a`.
+pub fn policy_token_covered(token: &str, set: &[String], agent_qualified_tokens: bool) -> bool {
+    let set: HashSet<&str> = set.iter().map(String::as_str).collect();
+    token_in_set(token, &set, agent_qualified_tokens)
+}
+
+/// [`policy_token_covered`] against an already-hashed set.
+///
+/// Hashed for the same reason [`is_proper_subset`] is: these lists come from a
+/// repository's own `.agents/config.toml`, so their sizes are attacker-chosen and
+/// a nested `contains` sweep would make the floor quadratic in them.
+fn token_in_set(token: &str, set: &HashSet<&str>, agent_qualified_tokens: bool) -> bool {
+    set.contains(token)
+        || (agent_qualified_tokens
+            && token
+                .split_once(':')
+                .is_some_and(|(_, label)| !label.is_empty() && set.contains(label)))
+}
+
+/// The intersection of several policy lists, as tokens.
+///
+/// A token is kept when every list covers it ([`policy_token_covered`]); the
+/// result keeps first-appearance order (lowest-precedence list first), without
+/// duplicates, and drops a qualified token whose bare label is also kept (it adds
+/// nothing). No lists at all is "nothing named", the empty result — callers
+/// distinguish "unrestricted" by never calling this with zero lists.
+pub fn intersect_policy_token_lists<'a>(
+    lists: impl IntoIterator<Item = &'a [String]>,
+    agent_qualified_tokens: bool,
+) -> Vec<String> {
+    let lists: Vec<&[String]> = lists.into_iter().collect();
+    let sets: Vec<HashSet<&str>> =
+        lists.iter().map(|list| list.iter().map(String::as_str).collect()).collect();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut kept: Vec<String> = Vec::new();
+    for list in &lists {
+        for token in list.iter() {
+            if !seen.insert(token.as_str()) {
+                continue;
+            }
+            if sets.iter().all(|set| token_in_set(token, set, agent_qualified_tokens)) {
+                kept.push(token.clone());
+            }
+        }
+    }
+    if agent_qualified_tokens {
+        let bare: HashSet<String> = kept.iter().filter(|t| !t.contains(':')).cloned().collect();
+        kept.retain(|token| match token.split_once(':') {
+            Some((_, label)) => !bare.contains(label),
+            None => true,
+        });
+    }
+    kept
+}
+
 /// The safe value a key falls back to when no trusted scope named one.
 ///
 /// `None` when the key declares [`AbsentFloor::LowerScopeStands`] (its safe value
@@ -1314,6 +1664,9 @@ pub fn intrinsic_safe_value(key: SecurityCriticalKey) -> Option<SecurityValue> {
         // Growing tightens, so the safe fallback is "whatever was asked for" —
         // there is no strictest finite list.
         Monotonicity::GrowIsTightening | Monotonicity::Unordered => None,
+        // An absent permission set is unrestricted, and an absent routing
+        // attribute is simply absent: neither has a "safe" value to substitute.
+        Monotonicity::Intersection { .. } | Monotonicity::TrustedScopesOnly => None,
     }
 }
 
@@ -1362,6 +1715,22 @@ pub fn monotonicity_is_stricter(
             is_proper_subset(r, c)
         }
         (Monotonicity::Unordered, _, _) => false,
+        // A narrower permission set is stricter: every candidate token is covered
+        // by the reference and the reference has a token the candidate lacks.
+        (
+            Monotonicity::Intersection {
+                agent_qualified_tokens,
+            },
+            SecurityValue::List(c),
+            SecurityValue::List(r),
+        ) => {
+            let c_set: HashSet<&str> = c.iter().map(String::as_str).collect();
+            let r_set: HashSet<&str> = r.iter().map(String::as_str).collect();
+            c.iter().all(|token| token_in_set(token, &r_set, agent_qualified_tokens))
+                && r.iter().any(|token| !token_in_set(token, &c_set, agent_qualified_tokens))
+        }
+        // No order: which value is "stricter" is not a question this key has.
+        (Monotonicity::TrustedScopesOnly, _, _) => false,
         // Shape mismatches, and shapes a lattice does not admit.
         _ => false,
     }
@@ -1605,9 +1974,10 @@ mod tests {
         // record-llm-bodies), 1 session trust class, 2 branch hooks, 3 extras
         // (default, trust.unsigned, trust.require-signature), 1 network, 3
         // credentials (storage, broker-isolation, native-projection — TPWI M18),
-        // 1 agent-session-user.
-        assert_eq!(10 + 3 + 3 + 1 + 2 + 3 + 1 + 3 + 1, 27);
-        assert_eq!(SecurityCriticalKey::ALL.len(), 27);
+        // 1 agent-session-user, 5 repo.llm-policy (allowed-providers,
+        // allowed-accounts, classification, organization, tags — RAR2).
+        assert_eq!(10 + 3 + 3 + 1 + 2 + 3 + 1 + 3 + 1 + 5, 32);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 32);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -1999,6 +2369,22 @@ mod tests {
                 AbsentFloor::LowerScopeStands,
             ),
             (K::AgentSessionUser, AbsentFloor::LowerScopeStands),
+            // RAR2: an absent permission set is unrestricted and an absent routing
+            // attribute is absent, so none of the five has a default to clamp to.
+            (
+                K::RepoLlmPolicyAllowedProviders,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::RepoLlmPolicyAllowedAccounts,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::RepoLlmPolicyClassification,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (K::RepoLlmPolicyOrganization, AbsentFloor::LowerScopeStands),
+            (K::RepoLlmPolicyTags, AbsentFloor::LowerScopeStands),
         ];
         assert_eq!(expected.len(), SecurityCriticalKey::ALL.len());
         for (key, want) in expected {
@@ -2044,7 +2430,13 @@ mod tests {
                 Monotonicity::BoolSafe(safe) => SecurityValue::Bool(!safe),
                 Monotonicity::Ladder(rungs) => SecurityValue::text(*rungs.first().expect("rung")),
                 Monotonicity::GrowIsRelaxing => SecurityValue::list(["x"]),
-                Monotonicity::GrowIsTightening | Monotonicity::Unordered => continue,
+                // A lone untrusted permission list narrows from ⊤ and stands.
+                Monotonicity::Intersection { .. } => SecurityValue::list(["x"]),
+                // Ignored outright from an untrusted scope, whatever the absent
+                // floor; asserted by `test_repo_llm_policy_security_monotonic_narrowing_and_pins`.
+                Monotonicity::GrowIsTightening
+                | Monotonicity::Unordered
+                | Monotonicity::TrustedScopesOnly => continue,
             };
             let (value, constraint) = apply_scope_floor(&KeyRequest::single(
                 *key,
@@ -2519,7 +2911,10 @@ mod tests {
                     Monotonicity::GrowIsRelaxing | Monotonicity::GrowIsTightening => {
                         SecurityValue::List(Vec::new())
                     }
-                    Monotonicity::Unordered => SecurityValue::text("x"),
+                    Monotonicity::Unordered | Monotonicity::TrustedScopesOnly => {
+                        SecurityValue::text("x")
+                    }
+                    Monotonicity::Intersection { .. } => SecurityValue::list(["x"]),
                 };
                 let _ = evaluate_key(
                     &KeyRequest::single(*key, configured("user"), shape),
@@ -2786,7 +3181,13 @@ mod tests {
                     SecurityValue::list(["a", "b"]),
                     Some(SecurityValue::list(["a"])),
                 ),
-                Monotonicity::Unordered => (SecurityValue::text("x"), None),
+                Monotonicity::Intersection { .. } => (
+                    SecurityValue::list(["a"]),
+                    Some(SecurityValue::list(["a", "b"])),
+                ),
+                Monotonicity::Unordered | Monotonicity::TrustedScopesOnly => {
+                    (SecurityValue::text("x"), None)
+                }
             };
             // IRREFLEXIVE: nothing is stricter than itself. This is the assertion
             // PF07 and PF08 needed, and neither could be caught without it.
@@ -2996,5 +3397,466 @@ mod tests {
                 "{absent:?} must read as no grant"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // RAR2: repository LLM policy keys
+    // -----------------------------------------------------------------------
+
+    /// A retained per-test log: the full narrative goes to a unique file, and the
+    /// path and size are printed only if the test panics.
+    struct RarLog {
+        path: std::path::PathBuf,
+    }
+
+    impl RarLog {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join("ah-config-types-test-logs");
+            std::fs::create_dir_all(&dir).expect("log dir");
+            let path = dir.join(format!("{name}-{}.log", std::process::id()));
+            std::fs::write(&path, format!("test {name}\n")).expect("log file");
+            Self { path }
+        }
+
+        fn line(&self, text: impl AsRef<str>) {
+            use std::io::Write as _;
+            let mut file =
+                std::fs::OpenOptions::new().append(true).open(&self.path).expect("open log");
+            writeln!(file, "{}", text.as_ref()).expect("append log");
+        }
+    }
+
+    impl Drop for RarLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
+
+    /// Resolve real configuration files through `config-core` — the production
+    /// loader, with schema validation and `enforced` pin masking — and turn the
+    /// provenance it records into this crate's floor input.
+    ///
+    /// The conversion is the one `ah_cli::security_floor::key_requests_from_provenance`
+    /// performs (the dev-dependency links a separate copy of this crate, so the
+    /// tier crosses by its stable id). `layers` are injected database layers.
+    fn resolve_floor_input(
+        user: &str,
+        repo: &str,
+        layers: Vec<config_core::InjectedLayer>,
+    ) -> (config_core::Resolved, Vec<KeyRequest>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let user_path = dir.path().join("user.toml");
+        let repo_path = dir.path().join("repo.toml");
+        std::fs::write(&user_path, user).expect("user config");
+        std::fs::write(&repo_path, repo).expect("repo config");
+        let paths = config_core::paths::Paths {
+            system: dir.path().join("absent-system.toml"),
+            user: user_path,
+            repo: Some(repo_path),
+            repo_user: None,
+            cli_config: None,
+        };
+        let resolved = config_core::load_all_with_policy(
+            &paths,
+            None,
+            &layers,
+            config_core::FileLayerPolicy::RejectInvalid,
+        )
+        .expect("the configuration loads and validates");
+        let tier = |scope: config_core::Scope| {
+            let id = resolved.provenance.trust_tier(scope).id();
+            *ConfigScopeTier::ALL.iter().find(|tier| tier.id() == id).expect("known tier")
+        };
+        let requests = SecurityCriticalKey::ALL
+            .iter()
+            .map(|key| KeyRequest {
+                key: *key,
+                history: resolved
+                    .provenance
+                    .changes
+                    .get(key.dotted())
+                    .map(|changes| {
+                        changes
+                            .iter()
+                            .filter_map(|(scope, value)| {
+                                let value = match value {
+                                    serde_json::Value::Null => return None,
+                                    serde_json::Value::Bool(b) => SecurityValue::Bool(*b),
+                                    serde_json::Value::String(text) => SecurityValue::text(text),
+                                    serde_json::Value::Array(items) => SecurityValue::List(
+                                        items
+                                            .iter()
+                                            .map(|item| {
+                                                item.as_str().unwrap_or_default().to_string()
+                                            })
+                                            .collect(),
+                                    ),
+                                    other => SecurityValue::text(other.to_string()),
+                                };
+                                Some((ScopeRef::new(scope.policy_tag(), tier(*scope)), value))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
+            .collect();
+        (resolved, requests)
+    }
+
+    /// **RAR2 verification**: a child repository's `.agents/config.toml` can
+    /// narrow `allowed-providers` / `allowed-accounts` inherited from trusted
+    /// user/workspace/org configuration, but widening them or spoofing the
+    /// routing attributes from the untrusted repo scope is rejected by the policy
+    /// floor; `enforced` pins hold; ordinary keys keep ordinary precedence.
+    #[test]
+    fn test_repo_llm_policy_security_monotonic_narrowing_and_pins() {
+        let log = RarLog::new("test_repo_llm_policy_security_monotonic_narrowing_and_pins");
+        let providers = SecurityCriticalKey::RepoLlmPolicyAllowedProviders;
+        let accounts = SecurityCriticalKey::RepoLlmPolicyAllowedAccounts;
+        let row = |report: &PolicyFloorReport, key: SecurityCriticalKey| {
+            report.row(key).cloned().expect("every key has a row")
+        };
+
+        // The keys are in the closed set, with the intersection lattice. Without
+        // this, the end-to-end cases below could pass through some other key.
+        assert_eq!(
+            SecurityCriticalKey::from_dotted("repo.llm-policy.allowed-providers"),
+            Some(providers)
+        );
+        assert_eq!(
+            SecurityCriticalKey::from_dotted("repo.llm-policy.allowed-accounts"),
+            Some(accounts)
+        );
+        assert_eq!(
+            classify_key("repo.llm-policy.classification"),
+            KeyClass::SecurityCritical(SecurityCriticalKey::RepoLlmPolicyClassification)
+        );
+
+        // --- 1. Narrowing from the user scope: ["anthropic", "openai"] -> ["anthropic"].
+        let user = r#"
+[repo.llm-policy]
+allowed-providers = ["anthropic", "openai"]
+allowed-accounts = ["corp-a-1", "corp-a-2"]
+classification = "proprietary"
+organization = "company-a"
+"#;
+        let narrowing_repo = r#"
+[repo.llm-policy]
+allowed-providers = ["anthropic"]
+allowed-accounts = ["claude:corp-a-2"]
+"#;
+        let (_, requests) = resolve_floor_input(user, narrowing_repo, Vec::new());
+        let report = apply_policy_floor(&requests, SessionPolicy::UNRESTRICTED);
+        let narrowed = row(&report, providers);
+        log.line(format!("narrowing providers: {narrowed:?}"));
+        assert_eq!(narrowed.effective, Some(SecurityValue::list(["anthropic"])));
+        assert_eq!(narrowed.constraint, Constraint::Honoured);
+        assert_eq!(
+            narrowed.requesting_scope,
+            Some(untrusted("repo")),
+            "the narrowing came from the untrusted repo scope"
+        );
+        // An agent-qualified token is inside the bare label it qualifies.
+        let narrowed_accounts = row(&report, accounts);
+        assert_eq!(
+            narrowed_accounts.effective,
+            Some(SecurityValue::list(["claude:corp-a-2"]))
+        );
+        assert_eq!(narrowed_accounts.constraint, Constraint::Honoured);
+        assert!(report.violations().is_empty(), "{:?}", report.violations());
+        assert!(report.into_result().is_ok());
+
+        // --- 2. Widening against a WORKSPACE restriction to ["anthropic"]: the repo
+        // adds "google". The DB workspace layer is trusted (`Configured`).
+        let workspace = config_core::InjectedLayer::new(
+            config_core::Scope::DbWorkspace,
+            serde_json::json!({ "repo": { "llm-policy": {
+                "allowed-providers": ["anthropic"],
+                "allowed-accounts": ["corp-a-2"],
+            } } }),
+        );
+        let widening_repo = r#"
+[repo.llm-policy]
+allowed-providers = ["anthropic", "google"]
+allowed-accounts = ["corp-a-2", "personal-1"]
+"#;
+        let (_, requests) = resolve_floor_input("", widening_repo, vec![workspace]);
+        let report = apply_policy_floor(&requests, SessionPolicy::UNRESTRICTED);
+        let widened = row(&report, providers);
+        log.line(format!("widening providers: {widened:?}"));
+        // The trusted floor survives: google is not in the effective set.
+        assert_eq!(widened.effective, Some(SecurityValue::list(["anthropic"])));
+        assert_eq!(
+            widened.constraint,
+            Constraint::WideningRejected {
+                by_scope: "repo".to_string(),
+                floor_scopes: vec!["db-workspace".to_string()],
+                rejected: vec!["google".to_string()],
+            }
+        );
+        let violations = report.violations();
+        log.line(format!("violations: {violations:?}"));
+        assert_eq!(
+            violations.len(),
+            2,
+            "providers and accounts: {violations:?}"
+        );
+        let provider_violation = widened.violation().expect("a policy-floor violation");
+        assert_eq!(
+            provider_violation.key.dotted(),
+            "repo.llm-policy.allowed-providers"
+        );
+        assert_eq!(provider_violation.scope, "repo");
+        let rendered = provider_violation.to_string();
+        assert!(
+            rendered.contains("repo.llm-policy.allowed-providers")
+                && rendered.contains("untrusted repo scope")
+                && rendered.contains("db-workspace")
+                && rendered.contains("\"google\""),
+            "the violation names the key path, the scope origin and the rejected entry: {rendered}"
+        );
+        let widened_accounts = row(&report, accounts);
+        assert_eq!(
+            widened_accounts.effective,
+            Some(SecurityValue::list(["corp-a-2"]))
+        );
+        assert_eq!(
+            widened_accounts.violation().map(|v| (v.key.dotted(), v.scope, v.rejected)),
+            Some((
+                "repo.llm-policy.allowed-accounts",
+                "repo".to_string(),
+                vec!["personal-1".to_string()]
+            ))
+        );
+
+        // The same widening from an ORG layer, and from the trusted user file:
+        // the floor is whatever trusted scope set it.
+        let org = config_core::InjectedLayer::new(
+            config_core::Scope::DbOrg,
+            serde_json::json!({ "repo": { "llm-policy": { "allowed-providers": ["anthropic"] } } }),
+        );
+        let (_, requests) = resolve_floor_input("", widening_repo, vec![org]);
+        let report = apply_policy_floor(&requests, SessionPolicy::UNRESTRICTED);
+        assert_eq!(
+            row(&report, providers).effective,
+            Some(SecurityValue::list(["anthropic"]))
+        );
+        assert_eq!(
+            row(&report, providers).violation().map(|v| v.floor_scopes),
+            Some(vec!["db-org".to_string()])
+        );
+
+        // Trusted layers intersect with each other too (they are not "widening"
+        // anybody, so no violation): org ["anthropic", "openai"] ∩ user ["openai", "google"].
+        let org = config_core::InjectedLayer::new(
+            config_core::Scope::DbOrg,
+            serde_json::json!({ "repo": { "llm-policy": { "allowed-providers": ["anthropic", "openai"] } } }),
+        );
+        let (_, requests) = resolve_floor_input(
+            "[repo.llm-policy]\nallowed-providers = [\"openai\", \"google\"]\n",
+            "",
+            vec![org],
+        );
+        let report = apply_policy_floor(&requests, SessionPolicy::UNRESTRICTED);
+        let trusted_only = row(&report, providers);
+        assert_eq!(
+            trusted_only.effective,
+            Some(SecurityValue::list(["openai"]))
+        );
+        assert_eq!(
+            trusted_only.constraint,
+            Constraint::NarrowedByIntersection {
+                scopes: vec!["db-org".to_string(), "user".to_string()]
+            }
+        );
+        assert!(report.violations().is_empty());
+
+        // --- 3. Spoofing the routing attributes from the repo scope.
+        let spoofing_repo = r#"
+[repo.llm-policy]
+classification = "open-source"
+organization = "personal-me"
+tags = ["oss"]
+"#;
+        let (resolved, requests) = resolve_floor_input(user, spoofing_repo, Vec::new());
+        // Ordinary precedence alone would let the spoof win the merged document.
+        assert_eq!(
+            resolved.json["repo"]["llm-policy"]["classification"],
+            serde_json::json!("open-source")
+        );
+        let report = apply_policy_floor(&requests, SessionPolicy::UNRESTRICTED);
+        for (key, trusted_value) in [
+            (
+                SecurityCriticalKey::RepoLlmPolicyClassification,
+                Some(SecurityValue::text("proprietary")),
+            ),
+            (
+                SecurityCriticalKey::RepoLlmPolicyOrganization,
+                Some(SecurityValue::text("company-a")),
+            ),
+            (SecurityCriticalKey::RepoLlmPolicyTags, None),
+        ] {
+            let spoofed = row(&report, key);
+            log.line(format!("spoof {}: {spoofed:?}", key.dotted()));
+            assert_eq!(spoofed.effective, trusted_value, "{}", key.dotted());
+            assert_eq!(
+                spoofed.constraint,
+                Constraint::UntrustedValueIgnored {
+                    by_scope: "repo".to_string(),
+                    trusted_scope: trusted_value.as_ref().map(|_| "user".to_string()),
+                },
+                "{}",
+                key.dotted()
+            );
+        }
+        // Control: the same attribute from the trusted user scope stands.
+        let (_, requests) = resolve_floor_input(user, "", Vec::new());
+        let report = apply_policy_floor(&requests, SessionPolicy::UNRESTRICTED);
+        let trusted_class = row(&report, SecurityCriticalKey::RepoLlmPolicyClassification);
+        assert_eq!(
+            trusted_class.effective,
+            Some(SecurityValue::text("proprietary"))
+        );
+        assert_eq!(trusted_class.constraint, Constraint::Honoured);
+
+        // --- 4. Negative control: ordinary keys in the SAME files keep ordinary
+        // precedence, with no lattice and no violation.
+        let user_with_ordinary = format!("{user}\n[repo.init]\ntask-runner = \"make\"\n");
+        let repo_with_ordinary = format!("{narrowing_repo}\n[repo.init]\ntask-runner = \"just\"\n");
+        let (resolved, requests) =
+            resolve_floor_input(&user_with_ordinary, &repo_with_ordinary, Vec::new());
+        assert_eq!(
+            classify_key("repo.init.task-runner"),
+            KeyClass::OrdinaryPreference
+        );
+        assert_eq!(
+            resolved.json["repo"]["init"]["task-runner"],
+            serde_json::json!("just"),
+            "the repo scope's ordinary preference wins by precedence"
+        );
+        let report = apply_policy_floor(&requests, SessionPolicy::UNRESTRICTED);
+        assert!(report.violations().is_empty());
+        assert!(report.refusals().is_empty());
+        assert!(
+            report.rows.iter().all(|row| row.key.dotted() != "repo.init.task-runner"),
+            "an ordinary key never reaches the floor"
+        );
+        assert_eq!(
+            row(&report, providers).effective,
+            Some(SecurityValue::list(["anthropic"]))
+        );
+
+        // --- 5. Pins. The user scope pins allowed-providers: a repo override —
+        // widening or narrowing — is masked by config-core before the floor sees
+        // it, and the floor reports the pinned set. The unpinned sibling key in the
+        // same files still narrows.
+        let pinned_user = format!("enforced = [\"repo.llm-policy.allowed-providers\"]\n{user}");
+        let (resolved, requests) = resolve_floor_input(&pinned_user, widening_repo, Vec::new());
+        log.line(format!(
+            "pinned: dropped={:?} pinned_by={:?}",
+            resolved.provenance.dropped, resolved.provenance.pinned_by
+        ));
+        assert_eq!(
+            resolved
+                .provenance
+                .pinned_by
+                .get("repo.llm-policy.allowed-providers")
+                .map(|scope| scope.policy_tag()),
+            Some("user")
+        );
+        assert_eq!(
+            resolved
+                .provenance
+                .dropped
+                .get("repo.llm-policy.allowed-providers")
+                .map(|dropped| dropped.iter().map(|(s, _)| s.policy_tag()).collect::<Vec<_>>()),
+            Some(vec!["repo"]),
+            "the repo override was dropped by the pin, visibly"
+        );
+        let report = apply_policy_floor(&requests, SessionPolicy::UNRESTRICTED);
+        let pinned = row(&report, providers);
+        assert_eq!(
+            pinned.effective,
+            Some(SecurityValue::list(["anthropic", "openai"]))
+        );
+        assert_eq!(pinned.requesting_scope, Some(configured("user")));
+        assert_eq!(pinned.constraint, Constraint::Honoured);
+        assert_eq!(
+            row(&report, accounts).effective,
+            Some(SecurityValue::list(["corp-a-2"])),
+            "the unpinned key still intersects"
+        );
+        // A pin also stops a narrowing override (non-overridable means exactly that).
+        let (_, requests) = resolve_floor_input(&pinned_user, narrowing_repo, Vec::new());
+        let report = apply_policy_floor(&requests, SessionPolicy::UNRESTRICTED);
+        assert_eq!(
+            row(&report, providers).effective,
+            Some(SecurityValue::list(["anthropic", "openai"]))
+        );
+
+        // The rejected widening is visible in the floor's typed result under a
+        // grant as well; the grant adds no rule of its own for these keys.
+        let (_, requests) = resolve_floor_input(user, widening_repo, Vec::new());
+        let report = apply_policy_floor(&requests, SessionPolicy::THIRD_PARTY);
+        assert_eq!(
+            row(&report, providers).effective,
+            Some(SecurityValue::list(["anthropic"]))
+        );
+        assert!(row(&report, providers).violation().is_some());
+        log.line("PASS");
+    }
+
+    /// The intersection helpers: agent-qualified coverage is one-directional, the
+    /// result is deduplicated and ordered, and a hostile list stays linear.
+    #[test]
+    fn t_policy_token_intersection_is_directional_and_deduplicated() {
+        let set = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(policy_token_covered("claude:a", &set(&["a"]), true));
+        assert!(!policy_token_covered("a", &set(&["claude:a"]), true));
+        assert!(!policy_token_covered("claude:a", &set(&["a"]), false));
+        assert!(!policy_token_covered("claude:", &set(&[""]), true));
+        let a = set(&["x", "claude:y", "z", "x"]);
+        let b = set(&["y", "x"]);
+        assert_eq!(
+            intersect_policy_token_lists([a.as_slice(), b.as_slice()], true),
+            vec!["x", "claude:y"]
+        );
+        // A qualified token whose bare label survives too adds nothing.
+        let c = set(&["y", "claude:y"]);
+        assert_eq!(
+            intersect_policy_token_lists([c.as_slice(), c.as_slice()], true),
+            vec!["y"]
+        );
+        // Strictness for the intersection lattice is proper-subset with coverage.
+        let key = SecurityCriticalKey::RepoLlmPolicyAllowedAccounts;
+        assert!(is_stricter(
+            key,
+            &SecurityValue::list(["claude:a"]),
+            &SecurityValue::list(["a"])
+        ));
+        assert!(!is_stricter(
+            key,
+            &SecurityValue::list(["a"]),
+            &SecurityValue::list(["claude:a"])
+        ));
+        // Hostile sizes: 40 000 tokens against 40 000 tokens finishes promptly
+        // because both sides are hashed.
+        let big: Vec<String> = (0..40_000).map(|i| format!("acct-{i}")).collect();
+        let started = std::time::Instant::now();
+        let out = intersect_policy_token_lists([big.as_slice(), big.as_slice()], true);
+        assert_eq!(out.len(), big.len());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "intersection must not be quadratic: {:?}",
+            started.elapsed()
+        );
     }
 }

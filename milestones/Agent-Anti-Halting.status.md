@@ -2088,44 +2088,50 @@ Tests MUST run serially (`--test-threads=1`):
 
 ---
 
-## Milestone 32: Anti-Halting Monitor Integration
+## Milestone 32: Anti-Halting Monitor Runtime Integration
 
-**Status**: Not Started
+**Status**: In Progress (Standalone crates and `AntiHaltingMonitor` wrapper built; runtime wiring into `CommandTraceBridge`, `ah-recorder`, `ah-cli`, and `ah agent monitor` tracked here and in `milestones/2026-09-26-Agent-Notification-Channel.milestones.org` M9–M12)
 
-**Target Crates**: `ah-command-trace-server`, `ah-recorder`
+**Target Crates**: `ah-command-trace-server`, `ah-agents`, `ah-recorder`, `ah-cli`, `llm-api-proxy`
 
 **Dependencies**: M5-M8, M10-M12, M22-M31
 
-Integrate all components.
+Integrate all standalone diagnostic, containment, and detector crates into live session execution.
 
 ### Deliverables
 
-- [ ] Add dependencies on all diagnostic crates
-- [ ] Implement `AntiHaltingMonitor` orchestrator
-- [ ] Wire progress-aware timeout
-- [ ] Wire diagnostic escalation ladder
-- [ ] Wire output guard
-- [ ] Wire interactive background management
-- [ ] Implement agent feedback injection
-- [ ] Implement SSE events
-- [ ] Add non-interactive environment defaults
-- [ ] Add auto-added flags
+- [x] Add dependencies on diagnostic crates in `ah-command-trace-server`
+- [x] Implement initial `AntiHaltingMonitor` wrapper over `OutputGuard`, `LoopDetector`, and `StallDetector`
+- [ ] Replace `check_command_hang` output-activity stub in `crates/ah-command-trace-server/src/anti_halting/monitor.rs` with real `ah-hang-diag::HangDiagnosticEngine` L0–L3 escalation (`ah-proc-inspect`, stack similarity, network `sock_diag`, runtime probes, EWMA progress scoring, and redacted `HangEvidenceBundle`)
+- [ ] Instantiate `AntiHaltingMonitor` and `StallIncident` inside `CommandTraceBridge` (`crates/ah-agents/src/command_trace_bridge.rs`) and `ah-rest-server/src/executor.rs`, emitting `SessionEvent::AntiHaltingResumeConfirmed` on confirmed recovery
+- [ ] Implement proxy first-response `ah agent monitor` bootstrap in `crates/llm-api-proxy/` (M9 of `2026-09-26-Agent-Notification-Channel.milestones.org`)
+- [ ] Implement `[anti_halting.process_timeouts]` (`mode = "auto" | "monitor" | "auto_background"`, `initial_timeout`, `backoff_multiplier`, `max_notification_interval`) resolved against the third-party agent's version-pinned capability record
+- [ ] Wire `monitor` process-timeout delivery (periodic Class 1 notifications with exponential backoff on `ah agent monitor`) and `auto_background` delivery (`ah-background-proc` detaching hung foreground commands with synthetic exit code `130` and `[AH-ANTI-HALT]` tool output)
+- [ ] Attach `ah-proc-contain` handles to `BackgroundProcess`, terminate all taken-over processes on session end (`terminate_all()`), and persist crash-recovery process leases (`~/.agent-harbor/run/leases/<session_id>.json` + OS-level `AH_SESSION_ID` / cgroup inspection) so restarted Agent Harbor instances reap orphaned processes after a crash (`reap_orphaned_leases()`)
+- [ ] Expose `ah-background-proc` CLI subcommands (`ah agent pty-snapshot`, `ah agent send-keys`, `ah agent kill`, `ah agent list-background`) in `crates/ah-cli/src/agent/`
+- [ ] Wire `ah_recorder::non_interactive` environment defaults and `get_command_auto_flags` into `ah-recorder` command spawning
 
 ### Key Source Files
 
 - `crates/ah-command-trace-server/src/anti_halting/mod.rs`
 - `crates/ah-command-trace-server/src/anti_halting/monitor.rs`
-- `crates/ah-command-trace-server/src/anti_halting/feedback.rs`
-- `crates/ah-recorder/src/anti_halting.rs`
+- `crates/ah-command-trace-server/src/anti_halting/events.rs`
+- `crates/ah-agents/src/command_trace_bridge.rs`
+- `crates/ah-background-proc/src/manager.rs`
 - `crates/ah-recorder/src/non_interactive.rs`
+- `crates/ah-cli/src/agent/mod.rs`
+- `crates/llm-api-proxy/src/proxy.rs`
 
 ### Verification
 
-- [ ] `cargo test -p ah-command-trace-server test_anti_halt_triggers` — Diagnosis triggered
-- [ ] `cargo test -p ah-command-trace-server test_sse_events` — Events emitted
-- [ ] `cargo test -p ah-recorder test_non_interactive_env` — CI vars set
-- [ ] `cargo test -p ah-recorder test_auto_flags` — Flags added
-- [ ] Integration: Full pipeline from timeout to feedback
+- [ ] `cargo test -p ah-command-trace-server test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process` — Real `HangDiagnosticEngine` L0–L3 diagnosis triggered
+- [ ] `cargo test -p ah-agents test_command_trace_bridge_drives_monitor_and_emits_resume_confirmed` — Live bridge drives monitor and emits `AntiHaltingResumeConfirmed`
+- [ ] `cargo test -p ah-command-trace-server test_process_timeout_monitor_emits_exponential_backoff_notifications` — Periodic exponential backoff on `ah agent monitor`
+- [ ] `cargo test -p ah-background-proc test_session_end_terminates_all_taken_over_background_processes` — Session-end teardown of taken-over process trees
+- [ ] `cargo test -p ah-background-proc test_crash_recovery_reaps_orphaned_taken_over_processes` — Crash-recovery reaping via persistent `(pid, start_time)` leases + OS-level `AH_SESSION_ID` / cgroup tags
+- [ ] `cargo test -p ah-cli --test background_proc_cli` — `pty-snapshot`, `send-keys`, `kill`, `list-background` CLI commands
+- [ ] `cargo test -p ah-recorder test_recorder_applies_non_interactive_env_and_auto_flags` — CI vars and auto-flags applied on spawn
+- [ ] Integration: Full pipeline from timeout to `ah agent monitor` / `[AH-ANTI-HALT]` feedback
 
 ---
 

@@ -10,7 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "nix/webui-csr.nix"
-EXPECTED_FINGERPRINT = "f9071caa3e41c5d3dc254c52e68f7f0a4b15ec5529915c7d0b6c80636bf39b56"
+EXPECTED_FINGERPRINT = "08914646965e99b64a23eb5621007555f26eed6713efba4b186bc8b4e03968b2"
 EXPECTED_CACHE_HASH = "sha256-A0nF+mdYAjuXL9+ngIcFhgSQRYxIrs4ooTcPhpiTcCA="
 
 
