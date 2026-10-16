@@ -426,6 +426,13 @@ pub struct ServerConfig {
     /// a multi-tenant identity provider. See `specs/Remote-Mode.md` §3.1.
     pub api_keys: Option<HashMap<String, String>>,
 
+    /// Named per-client API keys (Self-Hosted-Fleet M3), loaded from the
+    /// `AH_API_KEYS_DIR` directory by [`Self::with_api_key_env`]. Each
+    /// authenticates as the deployment owner; removing one revokes that client
+    /// and the sessions it exchanged its key for. See
+    /// [`crate::auth::NamedApiKeys`].
+    pub named_api_keys: Option<crate::auth::NamedApiKeys>,
+
     /// Additional configuration file to load
     pub config_file: Option<String>,
 
@@ -986,6 +993,7 @@ impl Default for ServerConfig {
             jwt_audiences: None,
             api_key: None,
             api_keys: None,
+            named_api_keys: None,
             config_file: None,
             rate_limit: RateLimitConfig::default(),
             acp: AcpConfig::default(),
@@ -1631,6 +1639,82 @@ pub struct TomlServerConfig {
     pub recordings_dir: Option<String>,
 }
 
+/// Environment variable naming a file that holds the shared API key (the file
+/// form of `AH_API_KEY`, for deployments that keep secrets out of the
+/// environment). Surrounding whitespace is trimmed.
+pub const API_KEY_FILE_ENV: &str = "AH_API_KEY_FILE";
+
+/// Environment variable naming a directory of named per-client API keys: one
+/// file per client, the file name being the client name (see
+/// [`crate::auth::NamedApiKeys::load_dir`]).
+pub const API_KEYS_DIR_ENV: &str = "AH_API_KEYS_DIR";
+
+/// Where a server's API-key credentials come from (Self-Hosted-Fleet M3).
+///
+/// Separate from the process environment so the resolution rules are
+/// testable; [`Self::from_process_env`] is what server binaries use.
+#[derive(Debug, Clone, Default)]
+pub struct ApiKeySources {
+    /// The shared key itself (`AH_API_KEY`).
+    pub api_key: Option<String>,
+    /// A file holding the shared key (`AH_API_KEY_FILE`).
+    pub api_key_file: Option<PathBuf>,
+    /// A directory of named per-client keys (`AH_API_KEYS_DIR`).
+    pub api_keys_dir: Option<PathBuf>,
+}
+
+impl ApiKeySources {
+    /// Read `AH_API_KEY`, [`API_KEY_FILE_ENV`] and [`API_KEYS_DIR_ENV`];
+    /// empty values count as unset.
+    pub fn from_process_env() -> Self {
+        let nonempty =
+            |name: &str| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
+        Self {
+            api_key: nonempty("AH_API_KEY"),
+            api_key_file: nonempty(API_KEY_FILE_ENV).map(PathBuf::from),
+            api_keys_dir: nonempty(API_KEYS_DIR_ENV).map(PathBuf::from),
+        }
+    }
+
+    /// Whether any API-key credential is configured (before reading files).
+    pub fn is_configured(&self) -> bool {
+        self.api_key.is_some() || self.api_key_file.is_some() || self.api_keys_dir.is_some()
+    }
+
+    /// Resolve the shared key and the named keys. Setting both the key and
+    /// the key file is an error (one would silently shadow the other); an
+    /// unreadable or empty key file and an invalid key directory are errors,
+    /// so a provisioning mistake never starts a server with fewer credentials
+    /// than the operator configured.
+    pub fn resolve(&self) -> Result<(Option<String>, Option<crate::auth::NamedApiKeys>), String> {
+        let api_key = match (&self.api_key, &self.api_key_file) {
+            (Some(_), Some(_)) => {
+                return Err(format!("set only one of AH_API_KEY and {API_KEY_FILE_ENV}"));
+            }
+            (Some(key), None) => Some(key.clone()),
+            (None, Some(path)) => {
+                let raw =
+                    zeroize::Zeroizing::new(std::fs::read_to_string(path).map_err(|error| {
+                        format!("read API key file {}: {error}", path.display())
+                    })?);
+                let key = raw.trim();
+                if key.is_empty() {
+                    return Err(format!("API key file {} is empty", path.display()));
+                }
+                Some(key.to_string())
+            }
+            (None, None) => None,
+        };
+        let named = self
+            .api_keys_dir
+            .as_deref()
+            .map(crate::auth::NamedApiKeys::load_dir)
+            .transpose()
+            .map_err(|error| format!("load named API keys: {error}"))?;
+        Ok((api_key, named))
+    }
+}
+
 /// Auth section of TOML config
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct TomlAuthConfig {
@@ -1775,6 +1859,20 @@ impl ServerConfig {
             self.api_key = api_key;
         }
         self
+    }
+
+    /// Fill the shared API key and the named per-client keys from resolved
+    /// [`ApiKeySources`], each only when no explicit configuration has already
+    /// populated it (the same precedence as [`Self::with_auth_env_fallbacks`]).
+    pub fn with_api_key_sources(mut self, sources: &ApiKeySources) -> Result<Self, String> {
+        let (api_key, named) = sources.resolve()?;
+        if self.api_key.is_none() {
+            self.api_key = api_key;
+        }
+        if self.named_api_keys.is_none() {
+            self.named_api_keys = named;
+        }
+        Ok(self)
     }
 
     /// Install the inbound message API's adapter keys from the runtime-secret
@@ -2372,6 +2470,66 @@ mod toml_tests {
 
         assert_eq!(merged.jwt_secret.as_deref(), Some("env-jwt-secret"));
         assert_eq!(merged.api_key.as_deref(), Some("env-api-key"));
+    }
+
+    #[test]
+    fn api_key_sources_resolve_file_and_named_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join("api-key");
+        std::fs::write(&key_file, "  shared-key-from-file\n").unwrap();
+        let keys_dir = dir.path().join("keys");
+        std::fs::create_dir(&keys_dir).unwrap();
+        std::fs::write(keys_dir.join("laptop"), "key-a").unwrap();
+
+        let config = ServerConfig::default()
+            .with_api_key_sources(&ApiKeySources {
+                api_key: None,
+                api_key_file: Some(key_file.clone()),
+                api_keys_dir: Some(keys_dir.clone()),
+            })
+            .unwrap();
+        assert_eq!(config.api_key.as_deref(), Some("shared-key-from-file"));
+        let named = config.named_api_keys.expect("named keys loaded");
+        assert_eq!(named.match_key("key-a"), Some("laptop"));
+
+        // An explicit key wins over the environment sources.
+        let explicit = ServerConfig {
+            api_key: Some("explicit".to_string()),
+            ..Default::default()
+        }
+        .with_api_key_sources(&ApiKeySources {
+            api_key_file: Some(key_file.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(explicit.api_key.as_deref(), Some("explicit"));
+
+        // Ambiguous or broken sources fail instead of silently dropping a key.
+        let both = ApiKeySources {
+            api_key: Some("k".to_string()),
+            api_key_file: Some(key_file),
+            api_keys_dir: None,
+        };
+        assert!(both.resolve().is_err());
+        let empty_file = dir.path().join("empty");
+        std::fs::write(&empty_file, "\n").unwrap();
+        assert!(
+            ApiKeySources {
+                api_key_file: Some(empty_file),
+                ..Default::default()
+            }
+            .resolve()
+            .is_err()
+        );
+        assert!(
+            ApiKeySources {
+                api_keys_dir: Some(dir.path().join("absent")),
+                ..Default::default()
+            }
+            .resolve()
+            .is_err()
+        );
+        assert!(!ApiKeySources::default().is_configured());
     }
 
     #[test]

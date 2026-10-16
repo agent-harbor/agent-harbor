@@ -221,7 +221,12 @@ OPTIONS (fleet QUIC service)
                               loopback) if the flag is omitted. Pass an
                               explicit `0.0.0.0:4433` for production
                               deployments that need a stable fleet
-                              address.
+                              address. On SIGTERM/SIGINT the server
+                              closes every executor connection with a
+                              QUIC application close before it exits,
+                              so executors reconnect as soon as a
+                              server is listening again
+                              (Self-Hosted-Fleet.md §3.3).
   --fleet-name <NAME>         Fleet name reported in inventory responses.
   --fleet-config <PATH>       YAML/JSON file with follower definitions
                               used for inventory resolution.
@@ -251,21 +256,39 @@ OPTIONS (server identity — fleet QUIC TLS)
                               Requires --server-cert.
   --server-ca <PATH>          [files] PEM CA bundle to verify enrolled
                               executors against.
-  --server-ca-cert <PATH>     SC22 D2: PEM-encoded CA certificate used
-                              to sign SVIDs handed out via
-                              `POST /api/v1/executors/enroll`. Honored
-                              in `files` and `spiffe` modes; ignored
-                              in `dev`. When set together with
-                              `--server-ca-key`, the in-process
-                              SvidIssuer + the fleet QUIC leaf cert
-                              both chain to THIS CA, so the
-                              enrolled-executor SVID and the QUIC
-                              server cert share a trust root without
-                              operator-managed PEM rotation between
-                              the two subsystems.
-  --server-ca-key <PATH>      [files|spiffe] PEM-encoded private key
-                              matching `--server-ca-cert`. Required
-                              when `--server-ca-cert` is set.
+  --server-ca-cert <PATH>     Persistent executor CA certificate (PEM)
+                              that signs the SVIDs handed out via
+                              `POST /api/v1/executors/enroll`; the
+                              fleet QUIC leaf cert chains to it too.
+                              Honored in every identity mode. When
+                              both CA files are absent the server
+                              generates them on first start (mode
+                              0600, directory 0700) and reuses them
+                              on every later start, so enrollments
+                              survive restarts and upgrades
+                              (Self-Hosted-Fleet.md §3.3). An existing
+                              pair is used unchanged. A certificate
+                              whose key is missing is refused; a key
+                              whose certificate is missing gets the
+                              certificate re-derived from it. Without
+                              the flags the CA is ephemeral and every
+                              restart invalidates every enrollment.
+  --server-ca-key <PATH>      PEM private key of `--server-ca-cert`.
+                              Required when `--server-ca-cert` is set.
+  --server-token-key <PATH>   Persistent token-signing key (any secret
+                              of at least 32 bytes; generated, mode
+                              0600, when absent). Bootstrap tokens are
+                              signed with a key derived from it, so a
+                              token minted before a restart redeems
+                              after it. On a server with API-key
+                              authentication and no `AH_JWT_SECRET`,
+                              the API-key session exchange signs its
+                              sessions with another key derived from
+                              it, so `ah login` sessions survive
+                              restarts as well.
+                              `ah server executor-gateway` never
+                              generates identity material: absent
+                              files are an error there.
   --server-spiffe-socket <PATH>
                               [spiffe] Path to the SPIFFE Workload API
                               Unix socket.
@@ -280,6 +303,30 @@ OPTIONS (server identity — fleet QUIC TLS)
   --executor-spiffe-prefix <PREFIX>
                               Convenience: appends `/*` automatically
                               when forming an allowed URI SAN.
+
+ENVIRONMENT (REST authentication)
+  AH_API_KEY                  Shared API key.
+  AH_API_KEY_FILE             File holding the shared API key (trimmed);
+                              mutually exclusive with AH_API_KEY.
+  AH_API_KEYS_DIR             Directory of named per-client API keys:
+                              one file per client, the file name is the
+                              client name (`[A-Za-z0-9._-]`, ≤ 64
+                              characters) and its trimmed content the
+                              key. Every named key authenticates as the
+                              deployment owner. A session exchanged for
+                              a named key carries the key's name
+                              (`ah_api_key` claim) and a binding to its
+                              value (`ah_api_key_binding`); removing the
+                              file, or replacing its content, revokes
+                              that client's key, access tokens and
+                              refresh grant, and no other client's
+                              (Credential-Threat-Model.md T7). Keys are
+                              read at start: a change takes effect at
+                              the next start (no live reload). An
+                              empty directory still requires
+                              authentication.
+  AH_JWT_SECRET               HS256 session secret (see
+                              `--server-token-key` for the default).
 
 OPTIONS (ACP access-point)
   --acp-uds <PATH>            Unix-domain socket for ACP clients
@@ -594,7 +641,8 @@ GLOBAL OPTIONS
 SUBCOMMANDS
   install --remote-server <URL>
           [--fleet-url <URL>]
-          [--bootstrap-token <TOKEN>]
+          [--bootstrap-token <TOKEN> | --bootstrap-token-file <PATH>]
+          [--unless-enrolled]
           [--name <ID>]
           [--identity-provider spiffe|files|vault|exec]
           [--identity-spiffe-socket <PATH>]
@@ -612,6 +660,18 @@ SUBCOMMANDS
                        self-enroll path, Executor-Enrollment.md §2.4.2). May also
                        be supplied via `AH_EXECUTOR_BOOTSTRAP_TOKEN`. Requires
                        `--identity-provider spiffe`.
+
+                       --bootstrap-token-file <PATH> reads the token from a file
+                       (whitespace trimmed) so it never appears in a process
+                       listing; mutually exclusive with --bootstrap-token.
+
+                       --unless-enrolled leaves an enrollment of this name that
+                       already holds an SVID untouched (the token is not even
+                       read). Declarative setups run the same install at every
+                       boot with it: the first run enrolls, later runs keep the
+                       live identity instead of replacing it with a spent token.
+                       The NixOS enrollment-daemon module's `enrollments`
+                       option does exactly this (Self-Hosted-Fleet.md §3.2).
 
                        --fleet-url <URL> is the dedicated QUIC gateway the daemon
                        dials with the redeemed SVID (the `fleet_url` the mint

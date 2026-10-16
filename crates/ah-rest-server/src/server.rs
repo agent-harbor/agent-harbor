@@ -638,13 +638,7 @@ impl Server {
     ) -> Router {
         let hosted_request_pool = hosted_cell.as_ref().map(|cell| cell.state.pool.clone());
         // Build auth config for tenant middleware
-        let auth_config = AuthConfig {
-            api_key: config.api_key.clone(),
-            api_keys: config.api_keys.clone(),
-            jwt_secret: config.jwt_secret.clone(),
-            jwt_issuers: config.jwt_issuers.clone(),
-            jwt_audiences: config.jwt_audiences.clone(),
-        };
+        let auth_config = AuthConfig::from_server_config(config);
         // SC20 §2.1: emit a startup log line documenting whether
         // authentication is enabled or whether the server will
         // silently accept unauthenticated requests.

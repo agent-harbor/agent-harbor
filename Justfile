@@ -566,6 +566,11 @@ test-nix-home-manager-switch:
 test-nixos-system-switch:
     {{root-dir}}/tests/nix-nixos-system-switch/run-switch-test.sh
 
+# Self-Hosted-Fleet M3: NixOS VM test of the fleet-hub module and declarative
+# executor enrollment, against the locally built `ah` (build it first).
+test-nixos-fleet-hub:
+    {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh
+
 # Exercise the exact SC28 devcontainer entrypoint in a NixOS VM, including
 # AgentHarborFS socket permissions, readiness failures, and process cleanup.
 test-devcontainer-agentharborfs-entrypoint:

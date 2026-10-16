@@ -107,6 +107,20 @@ pub struct InstallArgs {
     #[arg(long, env = "AH_EXECUTOR_BOOTSTRAP_TOKEN", hide_env_values = true)]
     pub bootstrap_token: Option<String>,
 
+    /// Read the bootstrap token from this file (surrounding whitespace
+    /// trimmed) instead of the command line or environment, so it never
+    /// appears in a process listing. This is how declarative deployments
+    /// (the NixOS enrollment-daemon module) hand a headless host its token.
+    #[arg(long = "bootstrap-token-file", conflicts_with = "bootstrap_token")]
+    pub bootstrap_token_file: Option<PathBuf>,
+
+    /// Leave an enrollment of this name untouched when it already holds an
+    /// SVID. Lets a declarative setup run the same install at every boot: the
+    /// first run enrolls, later runs keep the live identity instead of
+    /// replacing it with a token that has already been spent.
+    #[arg(long = "unless-enrolled")]
+    pub unless_enrolled: bool,
+
     /// Logical name for this enrollment. Defaults to the URL host.
     #[arg(long)]
     pub name: Option<String>,
@@ -261,11 +275,28 @@ impl EnrollArgs {
     }
 }
 
+/// The bootstrap token named by `--bootstrap-token` or `--bootstrap-token-file`.
+fn resolve_bootstrap_token(args: &InstallArgs) -> Result<Option<String>> {
+    match (&args.bootstrap_token, &args.bootstrap_token_file) {
+        (Some(_), Some(_)) => bail!("use only one of --bootstrap-token and --bootstrap-token-file"),
+        (Some(token), None) => Ok(Some(token.clone())),
+        (None, Some(path)) => {
+            let raw = fs::read_to_string(path)
+                .with_context(|| format!("read --bootstrap-token-file {}", path.display()))?;
+            let token = raw.trim();
+            if token.is_empty() {
+                bail!("--bootstrap-token-file {} is empty", path.display());
+            }
+            Ok(Some(token.to_string()))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
 async fn run_install(paths: &paths::EnrollmentPaths, args: InstallArgs) -> Result<()> {
     let name = derive_name(&args)?;
-    if args.bootstrap_token.is_some()
-        && !matches!(args.identity_provider, CliIdentityProvider::Spiffe)
-    {
+    let has_token_arg = args.bootstrap_token.is_some() || args.bootstrap_token_file.is_some();
+    if has_token_arg && !matches!(args.identity_provider, CliIdentityProvider::Spiffe) {
         bail!("--bootstrap-token requires --identity-provider spiffe");
     }
     // Fleet Connect M2: hold the registry lock across the whole
@@ -277,8 +308,22 @@ async fn run_install(paths: &paths::EnrollmentPaths, args: InstallArgs) -> Resul
     let mut registry =
         EnrollmentRegistry::load_or_default(&paths.registry_path()).context("load registry")?;
 
-    let bootstrap_source = args
-        .bootstrap_token
+    // Self-Hosted-Fleet M3: a declarative re-run (every boot) must not replace
+    // a live identity with a token that was already redeemed. Checked before
+    // the token is read, so a token file that was removed after enrollment does
+    // not fail the boot either.
+    if args.unless_enrolled
+        && registry.get(&name).is_some()
+        && crate::fleet::has_identity_material(paths, &name)
+    {
+        println_line(&format!(
+            "enrollment '{name}' already holds an identity; left unchanged"
+        ));
+        return Ok(());
+    }
+
+    let bootstrap_token = resolve_bootstrap_token(&args)?;
+    let bootstrap_source = bootstrap_token
         .as_deref()
         .map(|token| write_bootstrap_source(paths, &name, token))
         .transpose()?;
@@ -1347,5 +1392,63 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    /// Self-Hosted-Fleet M3: `--bootstrap-token-file` reads and trims the
+    /// token, refuses an empty file, and cannot be combined with the inline
+    /// flag.
+    #[test]
+    fn bootstrap_token_file_is_read_trimmed_and_exclusive() {
+        use clap::Parser as _;
+
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            install: super::InstallArgs,
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let token_file = dir.path().join("token");
+        std::fs::write(&token_file, "\n  header.payload.sig \n").unwrap();
+        let cli = Cli::try_parse_from([
+            "install",
+            "--remote-server",
+            "https://hub.example.test",
+            "--bootstrap-token-file",
+            token_file.to_str().unwrap(),
+            "--unless-enrolled",
+        ])
+        .unwrap();
+        assert!(cli.install.unless_enrolled);
+        assert_eq!(
+            super::resolve_bootstrap_token(&cli.install).unwrap().as_deref(),
+            Some("header.payload.sig")
+        );
+
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, " \n").unwrap();
+        let cli = Cli::try_parse_from([
+            "install",
+            "--remote-server",
+            "https://hub.example.test",
+            "--bootstrap-token-file",
+            empty.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(super::resolve_bootstrap_token(&cli.install).is_err());
+
+        assert!(
+            Cli::try_parse_from([
+                "install",
+                "--remote-server",
+                "https://hub.example.test",
+                "--bootstrap-token",
+                "t",
+                "--bootstrap-token-file",
+                token_file.to_str().unwrap(),
+            ])
+            .is_err(),
+            "the inline token and the token file are mutually exclusive"
+        );
     }
 }

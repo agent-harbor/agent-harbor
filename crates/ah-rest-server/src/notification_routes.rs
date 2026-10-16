@@ -107,13 +107,7 @@ pub fn build_nested_router(
     // injected and our `inject_tenant_id` middleware would 500.
     let tenant_config = TenantMiddlewareConfig {
         deployment_mode: config.deployment_mode,
-        auth_config: crate::auth::AuthConfig {
-            api_key: config.api_key.clone(),
-            api_keys: config.api_keys.clone(),
-            jwt_secret: config.jwt_secret.clone(),
-            jwt_issuers: config.jwt_issuers.clone(),
-            jwt_audiences: config.jwt_audiences.clone(),
-        },
+        auth_config: crate::auth::AuthConfig::from_server_config(config),
         hosted_platform: Some(state.hosted_platform.clone()),
         hosted_request_pool,
         sdk_tokens: Some(state.sdk_tokens.clone()),
