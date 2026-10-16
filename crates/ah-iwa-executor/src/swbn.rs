@@ -892,12 +892,39 @@ mod tests {
         for len in 0..=64usize {
             let candidate: String = real.as_str().chars().cycle().take(len).collect();
             assert_eq!(candidate.len(), len);
-            if let Ok(parsed) = SignedWebBundleId::parse(&candidate) {
-                assert_eq!(
+            match SignedWebBundleId::parse(&candidate) {
+                Ok(parsed) => assert_eq!(
                     parsed.as_str().len(),
                     ED25519_BUNDLE_ID_LEN,
                     "a parsed id is always {ED25519_BUNDLE_ID_LEN} characters"
-                );
+                ),
+                // Assert the refusal VALUE, not merely that it refused. M26
+                // unit 8 measured census row `S10` SURVIVED in pass 3 and found
+                // the reason is not equivalence: at `len == 64` the base32
+                // decode succeeds (64 is 0 mod 8 with a zero padding residue),
+                // so with the length check deleted `split_at_checked(32)`
+                // leaves an 8-byte suffix and the mutant refuses
+                // `WrongLength` where the shipped code refuses `NotABundleId`.
+                // This sweep already fed that input and threw the error away,
+                // which is the standard's own rule one shape over: a fixture
+                // that only observes the refusal tests termination, not the
+                // decision.
+                //
+                // `56` is transcribed as a BARE LITERAL rather than as
+                // `ED25519_BUNDLE_ID_LEN` or arithmetic on it, because a
+                // control derived from the constant it guards moves when the
+                // constant moves.
+                Err(error) => {
+                    assert_ne!(len, 56, "length 56 must parse, not refuse");
+                    assert_eq!(
+                        error,
+                        SwbnError::NotABundleId {
+                            id: candidate.clone(),
+                            len,
+                        },
+                        "every length but 56 must be refused as NOT A BUNDLE ID"
+                    );
+                }
             }
         }
         // And the one length that can succeed does, so the sweep is not
