@@ -92,6 +92,27 @@
   =agentharborfs-*=, =ah-domain-types= -- are not obviously of that family and need their own
   look.
 
+* Measured: these are Linux-oriented crates with almost no platform gating
+
+  Counting =/proc/= references against =cfg(target_os)= guards in each crate's =src/=:
+
+  | crate                | =/proc/= references | =cfg(target_os)= guards |
+  |----------------------+---------------------+-------------------------|
+  | ah-native-root       |                  15 |                       0 |
+  | llm-api-proxy        |                  19 |                       2 |
+  | ah-credential-broker |                  17 |                       3 |
+
+  So this is not a handful of tests with a stray assumption. =ah-native-root= reaches into
+  =/proc= fifteen times and gates nothing on the platform at all. These crates were written
+  for Linux and have simply never been compiled-and-run on macOS, because the darwin shard
+  never got this far.
+
+  That makes the fix a decision per crate rather than an edit per test: is =ah-native-root=
+  Linux-only (gate the crate, or its tests, and say so), or does it owe macOS an
+  implementation of the readers it needs? Gating a few of the twenty-three to make a number
+  go down would leave the crates in a less coherent state than one deliberate call does,
+  which is why none is changed here.
+
 * Expected
 
   Either the Linux-only readers are =cfg=-gated (or given a macOS implementation) so the
