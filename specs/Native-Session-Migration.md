@@ -1,0 +1,271 @@
+---
+title: Native Session Migration Between Agents
+status: Draft
+last_updated: 2026-10-16
+---
+
+# Native Session Migration Between Agents
+
+## Summary
+
+`ah session-file convert` turns one agent's native session file into another
+agent's. Migrating nine live AntiGravity (`agy`) conversations to Claude Code on
+2026-10-16 showed that every step of that path can be done wrong, and that the
+tool lets it happen silently: the wrong input is accepted, the session gets the
+wrong identity and working directory, and live state such as recurring
+schedules is dropped without a word.
+
+This specification makes the migration path **impossible to get wrong
+silently**. Every input the operator is likely to reach for either resolves to
+the right file or fails with a message naming the right one. Identity and
+working directory come from the source session, never from where the command
+happens to run. A single command installs the result where the target agent
+looks for it and prints the command that resumes it. State that cannot travel
+in a session file is reported and, where the target has an equivalent, re-armed
+through a resume prompt.
+
+It refines the `ah session-file` row of
+[Federated-Session-Search.md](Federated-Session-Search.md) and the converter
+reuse required by [Agent-Session-Supervision.md](Agent-Session-Supervision.md)
+§"AhrImportCapability". The AntiGravity on-disk layout is described in
+[docs/research/AntiGravity-Session-File-Format.md](../docs/research/AntiGravity-Session-File-Format.md).
+
+## Observed traps (2026-10-16)
+
+Each trap below was hit for real while converting `agy` conversations to
+Claude Code with `ah 0.6.11-dev`. Each requirement in the next section cites
+the traps it closes.
+
+| ID  | Trap                                                | What happened                                                                                                                                                                                                                                             |
+| --- | --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| T1  | The authoritative store is accepted as a transcript | `ah session-file inspect --agent anti-gravity ~/.gemini/antigravity/conversations/<id>.db` parsed a SQLite database as JSONL. It logged thousands of `WARN … JSON parse error` lines and reported `Parsed events: 0` for one conversation, but exited 0.  |
+| T2  | The lossy transcript is preferred                   | Discovery accepts only `transcript.jsonl`, which elides long fields (`truncated_fields`). `transcript_full.jsonl` sits next to it with the complete content: 17.7 MB against 8.1 MB for one conversation, with the same 4,003 steps.                      |
+| T3  | Discovery misses the real layout                    | The watcher docs name `~/.gemini/antigravity-cli/brain/<id>/…`. With `--app_data_dir=antigravity` the CLI writes `~/.gemini/antigravity/brain/<id>/…`, and `antigravity-cli/brain/<id>` is a symlink into it. Discovery skips symlinks.                   |
+| T4  | Session identity comes from the file name           | The session ID was taken from the file stem, `transcript_full`. That is not a UUID, does not match the conversation, and leaves Claude Code nothing to resume by.                                                                                         |
+| T5  | Working directory comes from the shell              | `cwd` was `std::env::current_dir()`, the directory the command ran in, and nothing in the output said so. The first conversion stamped a scratch directory on all nine sessions. The real workspace was available in the conversation database all along. |
+| T6  | Placement is left to the operator                   | For the result to resume, the operator had to know that Claude Code reads `~/.claude/projects/<slug>/<session-id>.jsonl`, how `<slug>` is derived, and that the file stem must equal the `sessionId` inside it.                                           |
+| T7  | Directory input fails without saying why            | `convert --from anti-gravity <dir>` on a directory of `<uuid>.jsonl` transcripts reported only `no supported native session files found`.                                                                                                                 |
+| T8  | Live state is dropped silently                      | Three conversations had recurring `schedule` crons (every 10, 15 and 20 minutes) driving fleet campaigns. One had one-shot waits on running background tasks. None of this can travel in a session file, and the converter said nothing about it.         |
+| T9  | The source keeps running                            | The `agy` processes were still live. Resuming the converted copy leaves two agents continuing one history, and neither knows about the other.                                                                                                             |
+| T10 | Resumability is unchecked                           | The Claude Code transcript format is internal and changes between releases (code.claude.com/docs/en/sessions). The writer stamps `version: "1.0.0"`, and nothing checks that the installed `claude` will accept the file.                                 |
+
+## Prior art
+
+No stock agent covers this, which is why Agent Harbor carries it (researched
+2026-10-16):
+
+- **Claude Code** `/import` / `claude import codex|gemini|cursor` (v2.1.213+)
+  imports configuration only: instructions, MCP servers, commands, subagents
+  and skills. It does not import conversations and has no AntiGravity source.
+  `/export` writes plain text only. `--resume` accepts a session ID or an
+  absolute path to a `.jsonl` file, and `--session-id <uuid>` names a new
+  session. An open request to import Codex sessions is
+  anthropics/claude-code#94572.
+- **Codex CLI** `/import` brings over Claude Code chats, the reverse direction
+  (up to 50 chats from the last 30 days).
+- **Third-party converters** exist (`txcript`, `session-convert`,
+  `codex-claude-transfer`). Only `txcript` claims an AntiGravity source.
+
+What a Claude Code session restores on resume, according to its documentation:
+`/goal`, the task list, and `CronCreate` jobs (except expired ones).
+Background Bash tasks, Monitor watches and self-paced `/loop` are never
+restored. Recurring cron jobs expire after 7 days. A converted file carries no
+Claude Code cron jobs, so state from the source agent has to be re-armed
+explicitly (R7).
+
+## Requirements
+
+### R1 — Resolve every reasonable source reference (T1, T2, T3, T7)
+
+For AntiGravity, the source argument of `convert`, `inspect`, `list` and
+`migrate` accepts any of the following, and they all resolve to the same
+transcript:
+
+- a bare conversation ID (UUID);
+- `…/conversations/<id>.db`;
+- `…/brain/<id>/` (directory or symlink);
+- `…/brain/<id>/.system_generated/logs/transcript.jsonl` or
+  `transcript_full.jsonl`.
+
+Resolution order is `transcript_full.jsonl`, then `transcript.jsonl`. Falling
+back to the truncated transcript prints a lossy-input warning naming the
+missing full file. `--require-full` turns that warning into an error.
+
+A bare ID is searched for under every AntiGravity data root:
+`~/.gemini/antigravity`, `~/.gemini/antigravity-cli`, and any root given with
+`--agy-data-dir` (repeatable). The `--app_data_dir` value of a running `agy`
+process names its root. When the ID matches nothing, the error lists the roots
+searched. When it matches in more than one root, the error lists the matches.
+
+Directory discovery follows a symlink when it points to a directory inside a
+known data root, and reports each conversation once, under its resolved
+transcript. With `--from <agent>`, a directory that holds no file that agent's
+discovery accepts fails with an error naming the file names it accepts, for
+example `expected transcript_full.jsonl or transcript.jsonl under brain/<id>/…`.
+
+### R2 — Refuse input that is not what the parser expects (T1)
+
+Before a JSONL-based parser starts, the input is sniffed. A SQLite header
+(`SQLite format 3\0`) or a first non-empty line that is not a JSON object makes
+the command fail before parsing begins. The error says what the file is and,
+for AntiGravity, names the transcript that R1 resolves it to. Formats whose
+native store really is SQLite (OpenCode) are exempt.
+
+A parse is a hard error when it yields zero events, or when more than half of
+the non-empty lines fail to parse. Per-line parse failures are counted and
+reported once in the summary, not logged one per line.
+
+### R3 — Session identity comes from the source (T4)
+
+The session ID is taken from, in order:
+
+1. `--session-id <id>`;
+2. the source's native metadata;
+3. a per-agent path rule. For AntiGravity this is the `<id>` component of
+   `brain/<id>/` or `conversations/<id>.db`.
+
+It is never taken from a generic file stem such as `transcript`,
+`transcript_full`, `chat_history` or `events`. A target that requires a UUID
+session ID (Claude Code; check each writer) keeps the source ID when it is a
+UUID, and otherwise gets a fresh v4 UUID that is reported in the output and the
+JSON result. When `--output` names a directory, the file is named
+`<session-id>.<ext>`. When it names a file for a target whose store is keyed by
+file stem (Claude Code), a stem that differs from the session ID is an error.
+
+### R4 — Working directory comes from the source (T5)
+
+The working directory is taken from, in order:
+
+1. `--cwd <dir>`;
+2. the source's native metadata. For AntiGravity this is the workspace
+   `file://` URI in the conversation database's `trajectory_metadata_blob`
+   (protobuf; decode the field properly, do not use `strings`);
+3. otherwise, an error for any target whose store is keyed by working
+   directory (Claude Code). The error names `--cwd`.
+
+The process working directory is never used implicitly. When the source
+records more than one workspace, the error lists them and asks for `--cwd`.
+The resolved directory must exist, unless `--allow-missing-cwd` is given.
+
+### R5 — `ah session migrate`: one command, installed and resumable (T6, T10)
+
+```
+ah session migrate <source-ref> --to <agent> [--from <agent>] [--session-id <id>] [--cwd <dir>]
+                   [--dry-run] [--verify] [--rearm-prompt-file <path>]
+```
+
+The command resolves the source (R1–R4), converts it, and **installs** the
+result into the target agent's native store. For Claude Code that is
+`$CLAUDE_CONFIG_DIR/projects/<slug>/<session-id>.jsonl`, with
+`CLAUDE_CONFIG_DIR` defaulting to `~/.claude`. `<slug>` is Claude Code's
+project-directory encoding of the canonical working directory: every character
+other than ASCII letters and digits becomes `-`. This encoding is separate from
+`claude_project_key`, which returns the raw path used for trust configuration.
+
+It then prints:
+
+- the installed path;
+- the exact resume command, for example
+  `cd '<cwd>' && claude --resume <session-id>`, followed by the re-arm prompt
+  when R7 produced one;
+- the R7 live-state report.
+
+Rules:
+
+- An existing session with the same ID in the target store is never
+  overwritten. The command fails and suggests `--session-id`.
+- `--dry-run` prints everything above without writing anything.
+- The writer stamps the target agent's installed version (`claude --version`)
+  unless `--target-version` is given. The fixed `1.0.0` default is removed.
+- `--verify` runs the target agent non-interactively against the installed
+  file, without persisting anything, and requires that it loads the history.
+  For Claude Code that is `claude -p --resume <id> --fork-session
+--no-session-persistence <probe>`. Verification can cost model tokens on a
+  large session, so it is opt-in and the help text says so.
+- `ah session-file convert` gains the R1–R4 behavior but stays a file-to-file
+  primitive. Its help text points to `ah session migrate` for installing.
+
+### R6 — Warn when the source is still live (T9)
+
+Before installing, `migrate` checks whether the source conversation is still
+held by a running agent. For AntiGravity, that means an `agy` process whose
+arguments name the conversation, or a held `presence/<id>.lock`. If it is, the
+output says the copy is a fork of a live conversation, that history added to
+the source afterwards will not reach the copy, and that the source should be
+stopped before the copy is used for anything but reading. A source agent is
+never stopped automatically.
+
+### R7 — Carry live state over, or report what was dropped (T8)
+
+The converter extracts the source's still-active scheduled and background work.
+For AntiGravity:
+
+- a recurring schedule is a `schedule` call with `CronExpression` whose
+  background task, announced in a later `GENERIC` step as
+  `background task with task id: <id>`, still has status `RUNNING` and was not
+  ended by a later `manage_task` `kill` of that ID;
+- a one-shot wait is a `schedule` call with `DurationSeconds` and
+  `TimerCondition`, under the same liveness rule;
+- a background command is a `run_command` whose task is still `RUNNING`.
+
+The extraction reads the authoritative `steps.status` from the conversation
+database when it is available, and the transcript otherwise.
+
+Every extracted item appears in the text output and in the JSON result, as
+`live_state[]` with `kind`, `schedule`, `prompt`, `source_task_id` and
+`disposition`. When the target is Claude Code, the items map as follows:
+
+| Source item                               | Disposition | Re-arm                                                                                                                                               |
+| ----------------------------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| recurring cron                            | `rearm`     | an instruction to create it with `CronCreate`, carrying the same cron expression and prompt, and noting the target's 7-day expiry for recurring jobs |
+| one-shot wait on a source background task | `dropped`   | none: the task belongs to the source agent's process                                                                                                 |
+| background command                        | `dropped`   | none. The report names the command and, when the source still runs, says the process may still be alive under it                                     |
+
+The re-arm instructions are assembled into one prompt. It states that the
+session was migrated from `<agent>`, lists what to re-create, and says what
+was dropped. `migrate` prints it as part of the resume command (Claude Code
+accepts a prompt argument after `--resume`) and writes it to
+`--rearm-prompt-file` when given. The prompt is **not** injected into the
+session file: a re-arm must run against the live session, and an injected user
+turn would only sit there until the operator typed something. The converter
+never writes Claude Code's `scheduled_tasks.json`, whose schema is
+undocumented.
+
+### R8 — Report fidelity honestly
+
+The text and JSON results always include:
+
+- parsed and skipped event counts;
+- whether the input was the lossy transcript;
+- the session-ID and working-directory sources (`flag`, `metadata`, `path`);
+- the live-state report.
+
+Tool calls keep their source tool names, such as `view_file` or
+`run_command`. The summary notes this, so that no one mistakes them for the
+target's tools.
+
+## Non-goals
+
+- Mapping source tool names to target tool names.
+- Migrating sub-agent conversations: AntiGravity `invoke_subagent` children
+  remain separate conversations.
+- Live two-way sync between agents.
+- Stopping the source agent.
+
+## Verification outline
+
+Fixtures are synthetic, built from the documented AntiGravity layout. Do not
+copy real conversations into fixtures: they contain private history. Each
+fixture provides:
+
+- a `brain/<uuid>/.system_generated/logs/` with both a truncated
+  `transcript.jsonl` and a `transcript_full.jsonl`;
+- `conversations/<uuid>.db`, a real SQLite file with a `trajectory_metadata_blob`
+  carrying a workspace URI and a `steps` table with statuses;
+- the `antigravity-cli/brain/<uuid>` symlink layout;
+- schedules in each liveness state: running cron, killed cron, finished
+  one-shot, running one-shot, running background command.
+
+The resume test runs the real `claude` binary against a temporary
+`CLAUDE_CONFIG_DIR`, pointed at the repository's scenario mock LLM server, so
+that it costs no tokens.
