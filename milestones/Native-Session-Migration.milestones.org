@@ -1,0 +1,208 @@
+#+TITLE: Native Session Migration Milestones
+
+* Document
+:PROPERTIES:
+:next_steps: M0 — synthetic AntiGravity fixtures and failing tests for traps T1–T10
+:last_updated: 2026-10-16
+:current_milestone: M0
+:executive_summary: Planned. Make agent-to-agent session migration (agy → Claude Code first) impossible to get wrong silently.
+:END:
+
+Executor table (old-school tmux fleet campaign, one driver session):
+
+| Host | Queue           | Notes                                                          |
+|------+-----------------+----------------------------------------------------------------|
+| m3   | M0 M1 M2 M3 M4 M5 | platform-neutral Rust; `claude` installed for the M5 resume test |
+
+* Introduction
+:PROPERTIES:
+:initiative_goals: Every likely source reference resolves correctly or fails with the right file named; identity and cwd come from the source; one command installs a resumable session; live state is re-armed or reported
+:related_specs: [[file:../specs/Native-Session-Migration.md][Native-Session-Migration.md]], [[file:../specs/Federated-Session-Search.md][Federated-Session-Search.md]], [[file:../specs/Agent-Session-Supervision.md][Agent-Session-Supervision.md]], [[file:../docs/research/AntiGravity-Session-File-Format.md][AntiGravity-Session-File-Format.md]]
+:END:
+
+The traps (T1–T10) and requirements (R1–R8) are in
+[[file:../specs/Native-Session-Migration.md][Native-Session-Migration.md]]. The
+code is mostly =crates/ah-cli/src/session_file_cmd.rs= (input discovery,
+=default_session_id=, =events_to_timeline=, which today uses
+=std::env::current_dir()= as cwd), the AntiGravity watcher in
+=crates/ah-agents/src/session_watchers/agy.rs= and its path inference in
+=session_watchers/mod.rs=, and the Claude Code writer in
+=crates/ah-agents/src/claude_code/session_writer.rs=.
+
+Do not copy real conversations from =~/.gemini= into fixtures or test logs:
+they contain private history. Build fixtures synthetically from the
+documented layout.
+
+* Milestones
+
+** M0: Synthetic AntiGravity fixtures and failing trap tests
+:PROPERTIES:
+:status: planned
+:depends_on:
+:complexity: medium
+:END:
+
+*** Deliverables
+- [ ] A fixture builder (test helper, not committed binaries) that creates an
+  AntiGravity data root in a temp dir: =antigravity/brain/<uuid>/.system_generated/logs/{transcript.jsonl,transcript_full.jsonl}=
+  (the first with =truncated_fields= elisions), =antigravity/conversations/<uuid>.db=
+  (a real SQLite file with =trajectory_metadata_blob= encoding a workspace
+  =file://= URI in the same protobuf field the real CLI uses, and a =steps= table
+  with statuses), and the =antigravity-cli/brain/<uuid>= symlink.
+- [ ] Transcript content covering user, planner and tool steps, plus schedules
+  in each liveness state: running cron, killed cron (=manage_task kill=), a
+  finished one-shot, a running one-shot =TimerCondition= wait, and a running
+  background =run_command=.
+- [ ] One CLI integration test per trap T1–T7 and T10, each failing against
+  the current code for the documented reason. T8 and T9 tests land with M4.
+
+*** Verification
+- test_name: cargo test -p ah-cli --test session_migration_cli
+  description: The trap tests compile and fail on the current behavior, each with the trap ID in its name
+  status: pending
+
+** M1: Source resolution and input sniffing (R1, R2)
+:PROPERTIES:
+:status: planned
+:depends_on: M0
+:complexity: medium
+:END:
+
+*** Deliverables
+- [ ] AntiGravity source references (bare ID, =.db=, =brain/<id>= directory or
+  symlink, either transcript) all resolve to =transcript_full.jsonl=, falling
+  back to =transcript.jsonl= with a lossy warning; add =--require-full=.
+- [ ] Bare-ID search across =~/.gemini/antigravity=, =~/.gemini/antigravity-cli=
+  and repeatable =--agy-data-dir=; errors that list the roots searched, or the
+  ambiguous matches.
+- [ ] Discovery that follows in-root symlinks and reports each conversation
+  once; =--from= errors that name the accepted file names.
+- [ ] Sniffing that rejects SQLite or non-JSON input for JSONL parsers before
+  parsing (OpenCode exempt); a hard error on zero parsed events or more than
+  50% bad lines; per-line warnings collapsed into one counted summary.
+- [ ] Watcher and research docs corrected: the =antigravity= vs
+  =antigravity-cli= roots, and which transcript is lossy.
+
+*** Verification
+- test_name: test_t1_agy_db_input_is_rejected_with_transcript_named
+  description: Passing conversations/<id>.db is resolved (convert) or rejected before parsing (inspect --agent with raw parser) with the transcript path in the message
+  status: pending
+- test_name: test_t2_full_transcript_preferred_over_truncated
+  description: All source reference forms resolve to transcript_full.jsonl; removing it falls back with a lossy warning, and --require-full errors
+  status: pending
+- test_name: test_t3_symlinked_cli_brain_dir_discovered_once
+  description: A directory scan over both roots finds each conversation exactly once
+  status: pending
+- test_name: test_t7_from_dir_error_names_expected_files
+  description: An empty --from anti-gravity directory errors naming transcript_full.jsonl / transcript.jsonl
+  status: pending
+
+** M2: Session identity and working directory from the source (R3, R4, R8)
+:PROPERTIES:
+:status: planned
+:depends_on: M1
+:complexity: medium
+:END:
+
+*** Deliverables
+- [ ] Session-ID precedence: =--session-id=, then native metadata, then the
+  per-agent path rule (AntiGravity: =brain/<id>= or =conversations/<id>.db=).
+  Generic stems are never used. UUID-requiring targets get the source UUID or
+  a reported fresh v4. Directory outputs are named =<session-id>.<ext>=; a
+  stem mismatch for stem-keyed targets is an error.
+- [ ] Working-directory precedence: =--cwd=, then native metadata (AntiGravity:
+  the decoded =trajectory_metadata_blob= workspace URI), else an error for
+  cwd-keyed targets. The process cwd is never used. Multiple workspaces are an
+  error that lists them. A missing directory is an error unless
+  =--allow-missing-cwd=.
+- [ ] The R8 fidelity fields in text and JSON output (event counts, lossy
+  flag, ID/cwd sources, a note that tool names are kept).
+
+*** Verification
+- test_name: test_t4_session_id_from_conversation_not_file_stem
+  description: Converting transcript_full.jsonl yields sessionId == the conversation UUID, in content and file name
+  status: pending
+- test_name: test_t5_cwd_from_agy_workspace_not_process_cwd
+  description: Running the conversion from an unrelated directory still stamps the fixture's workspace; a fixture without a workspace errors naming --cwd
+  status: pending
+
+** M3: =ah session migrate= installs a resumable session (R5)
+:PROPERTIES:
+:status: planned
+:depends_on: M2
+:complexity: medium
+:END:
+
+*** Deliverables
+- [ ] =ah session migrate <source-ref> --to <agent>=, with =--dry-run=,
+  =--verify=, =--session-id=, =--cwd= and =--rearm-prompt-file=.
+- [ ] Claude Code install path =$CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl=,
+  using a new slug function (every non-alphanumeric character becomes =-=,
+  applied to the canonical path) kept separate from =claude_project_key=.
+  Refuse to overwrite an existing session ID.
+- [ ] The installed agent version is stamped (=claude --version=) unless
+  =--target-version=; the =1.0.0= default is removed.
+- [ ] Output: the installed path and an exact, copy-pasteable resume command.
+- [ ] =convert --help= points to =migrate= for installing.
+
+*** Verification
+- test_name: test_t6_migrate_installs_under_claude_config_dir_slug
+  description: The migrated file lands at projects/<slug>/<uuid>.jsonl under a temp CLAUDE_CONFIG_DIR; a second migrate of the same ID refuses
+  status: pending
+- test_name: test_migrate_dry_run_writes_nothing
+  description: --dry-run prints the path and resume command and leaves the store untouched
+  status: pending
+
+** M4: Live state — schedules, background work, live source (R6, R7)
+:PROPERTIES:
+:status: planned
+:depends_on: M3
+:complexity: large
+:END:
+
+*** Deliverables
+- [ ] Extract AntiGravity live state using the liveness rules in R7, preferring
+  =steps.status= from the database over the transcript.
+- [ ] =live_state[]= in the JSON result and a readable report in text output.
+- [ ] For Claude Code targets, a re-arm prompt (CronCreate with the same
+  expression and prompt, the 7-day expiry noted; dropped items listed),
+  printed as part of the resume command and written to =--rearm-prompt-file=.
+  It is never injected into the session file.
+- [ ] Live-source detection (an =agy= process naming the conversation, or a
+  held presence lock) with the fork warning from R6.
+
+*** Verification
+- test_name: test_t8_running_cron_rearmed_killed_cron_ignored
+  description: Exactly the running cron appears with disposition rearm; the killed cron and the finished one-shot are absent; the running one-shot and background command are dropped
+  status: pending
+- test_name: test_t9_live_agy_source_warns_fork
+  description: With a fake agy process (a child process whose argv names the conversation) the migrate output carries the fork warning
+  status: pending
+  allowed_mocks: A stand-in process with agy-shaped argv; launching the real agy needs a signed-in account
+
+** M5: Real Claude Code resume end to end, and docs (R5 --verify, T10)
+:PROPERTIES:
+:status: planned
+:depends_on: M4
+:complexity: medium
+:END:
+
+*** Deliverables
+- [ ] An E2E test that migrates the fixture into a temp =CLAUDE_CONFIG_DIR=
+  and runs the real =claude -p --resume <id> --fork-session --no-session-persistence=
+  against the repository's scenario mock LLM. The test asserts that the
+  request the mock receives carries the converted history (the fixture's
+  first user message and a tool result). Skip it with a clear message when
+  =claude= is not on PATH.
+- [ ] =--verify= implemented on the same mechanism.
+- [ ] User documentation, "Migrating a session to another agent": the
+  =migrate= flow, what carries over, what is re-armed, what is dropped, and
+  the live-source caveat. Linked from the =ah session= help.
+- [ ] The =Federated-Session-Search.md= status row updated.
+
+*** Verification
+- test_name: e2e_migrated_agy_session_resumes_in_real_claude
+  description: The real claude binary loads the migrated session; the mock LLM sees the converted history in its first request
+  status: pending
+  vacuity_guard: Asserts the mock received a request whose messages include the fixture's unique first-user-message marker
+  negative_control: A session file with a mismatched sessionId/file stem is not found by claude --resume <id>
