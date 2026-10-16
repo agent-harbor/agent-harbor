@@ -1029,6 +1029,23 @@ request, and a deadline on a peer that connects and says nothing — a connectio
 that sends no bytes is inside every size limit there is, and before the deadline
 existed one such peer held the channel for the rest of the launch.
 
+The number of connections held at once is capped too, at **16**, a cap shared
+with the drain endpoint (§ "The drain endpoint"). Without it, a peer opening
+connections in a loop made the trusted host keep a descriptor, a task and a read
+buffer alive for every one of them, each for up to a whole read deadline. A
+saturated endpoint **stops accepting**; it does not accept and close. Excess
+peers wait in the socket's accept queue, which is bounded by the listen backlog
+and served in arrival order. A legitimate holder that has joined the queue is
+therefore accepted once the connections queued ahead of it have been answered or
+dropped, however fast a flooding peer reconnects. A peer that fills the backlog
+itself makes further `connect` calls wait or fail; that denies service only to
+the sandbox the peer runs in, and costs the host nothing beyond the backlog.
+Accept-and-close would instead hand each freed slot
+to whoever connects at that instant, so a peer reconnecting in a loop could turn
+a legitimate holder away on every attempt. Saturation is logged at `warn` under
+the endpoint's `operation`, at most once a minute, with the number of
+saturations since the previous warning.
+
 ## Consuming it from a coding agent
 
 The channel is deliberately a line-oriented stream because that is what coding
@@ -1370,7 +1387,9 @@ refusal drains nothing. A holder of the endpoint can take the next batch of
 append, retract or rewind. The peer is the untrusted agent, so a request is
 limited to 4 KiB. A connection that sends nothing is dropped after 10 seconds, on
 its own task so it never holds the endpoint. One request is answered per
-connection.
+connection. At most 16 connections are held at once, the cap the supervisor
+endpoint shares (§ "A sandboxed sub-session cannot be handed a path, so it is
+handed a capability").
 
 **At most once, still.** The endpoint drains through the same transactional
 cursor as the database route, and it serializes its answers. Parallel tool calls

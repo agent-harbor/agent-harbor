@@ -584,6 +584,7 @@ impl SupervisorNotifyEndpoint {
             crate::line_endpoint::LineLimits {
                 max_request_bytes: MAX_REQUEST_BYTES,
                 read_deadline: REQUEST_READ_DEADLINE,
+                max_connections: crate::line_endpoint::MAX_CONCURRENT_CONNECTIONS,
             },
             scope,
         )?;

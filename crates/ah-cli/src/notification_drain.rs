@@ -55,7 +55,10 @@
 //! **Bounded against its peer.** The peer is the untrusted agent, so a request
 //! is limited to [`MAX_REQUEST_BYTES`], a connection that says nothing is
 //! dropped after [`REQUEST_READ_DEADLINE`] (on its own task, so it never holds
-//! the endpoint), and exactly one request is answered per connection. Those
+//! the endpoint), at most
+//! [`MAX_CONCURRENT_CONNECTIONS`](crate::line_endpoint::MAX_CONCURRENT_CONNECTIONS)
+//! connections are held at once (further peers wait to be accepted, in
+//! arrival order), and exactly one request is answered per connection. Those
 //! bounds, the private directory and the serialized answers live in the
 //! serving half shared with the supervisor endpoint ([`crate::line_endpoint`]).
 //!
@@ -383,6 +386,7 @@ impl NotificationDrainEndpoint {
             crate::line_endpoint::LineLimits {
                 max_request_bytes: MAX_REQUEST_BYTES,
                 read_deadline: REQUEST_READ_DEADLINE,
+                max_connections: crate::line_endpoint::MAX_CONCURRENT_CONNECTIONS,
             },
             scope,
         )?;
