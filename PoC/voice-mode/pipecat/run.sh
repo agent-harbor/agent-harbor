@@ -13,45 +13,35 @@
 #   Any other flag goes to bot.py (./run.sh --help-bot lists them).
 #
 # Everything heavy lives under ~/.cache/agent-harbor/voice-poc/pipecat/:
-#   venv/  uv-managed Python 3.12 venv     python/  uv-managed interpreters
+#   venv/  Python 3.12 venv (Python from the dev shell)
 #   hf/    Hugging Face cache (MLX Whisper) models/kokoro/  Kokoro ONNX model + voices
-#   portaudio  GC root for the Nix PortAudio that PyAudio is linked against
+#
+# uv, Python, PortAudio and curl come from the dev shell in ../flake.nix
+# (../.envrc); the script enters it through direnv when started outside it.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -z "${PORTAUDIO_LIB:-}" ]] || ! command -v uv >/dev/null; then
+  exec direnv exec "$HERE/.." "$0" "$@"
+fi
 CACHE="${VOICE_POC_CACHE:-$HOME/.cache/agent-harbor/voice-poc/pipecat}"
 mkdir -p "$CACHE"
 
-NIX=(nix --extra-experimental-features 'nix-command flakes')
-
-# Re-exec inside a Nix shell that provides uv (no system uv/pip is assumed).
-if [[ -z "${VOICE_POC_IN_NIX:-}" ]]; then
-  export VOICE_POC_IN_NIX=1
-  exec "${NIX[@]}" shell nixpkgs#uv -c "$0" "$@"
-fi
-
 export UV_PROJECT_ENVIRONMENT="$CACHE/venv"
 export UV_CACHE_DIR="$CACHE/uv-cache"
-export UV_PYTHON_INSTALL_DIR="$CACHE/python"
-export UV_PYTHON=3.12
 export HF_HOME="$CACHE/hf"
 export VOICE_POC_CACHE="$CACHE"
 export PYTHONUNBUFFERED=1
 
-# PortAudio from Nix. PyAudio has no macOS arm64 wheel, so it is compiled
-# against this PortAudio, and the resulting extension records the absolute
-# /nix/store path of libportaudio.2.dylib. The --out-link makes that path a GC
-# root so `nix-collect-garbage` cannot pull it out from under the venv.
-PORTAUDIO="$("${NIX[@]}" build nixpkgs#portaudio --out-link "$CACHE/portaudio" --print-out-paths)"
-export CFLAGS="-I$PORTAUDIO/include ${CFLAGS:-}"
-export LDFLAGS="-L$PORTAUDIO/lib ${LDFLAGS:-}"
-export DYLD_FALLBACK_LIBRARY_PATH="$PORTAUDIO/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
-
+# PyAudio has no macOS arm64 wheel, so uv compiles it against the dev shell's
+# PortAudio (found through the shell's compiler flags), and the extension
+# records the absolute /nix/store path of libportaudio.2.dylib. nix-direnv's
+# GC root for the shell keeps that path alive.
 cd "$HERE"
 uv sync --frozen --quiet
 PY="$UV_PROJECT_ENVIRONMENT/bin/python"
 if ! "$PY" -c 'import pyaudio' 2>/dev/null; then
-  # PortAudio changed (nixpkgs update): rebuild PyAudio against the current one.
+  # PortAudio changed (dev shell update): rebuild PyAudio against the current one.
   uv sync --frozen --quiet --reinstall-package pyaudio
 fi
 
