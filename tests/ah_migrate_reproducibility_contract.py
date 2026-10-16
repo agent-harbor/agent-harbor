@@ -253,9 +253,11 @@ def validate_workflow(text: str) -> None:
     pull_request = triggers.get("pull_request")
     require(isinstance(pull_request, dict), "workflow: pull_request must be a mapping")
     branches = pull_request.get("branches")
+    # `dev` is the mainline; `agents` is where work lands before its
+    # promotion PR to `dev` (tests/agents_branch_ci_contract.py).
     require(
-        branches == ["dev"],
-        "workflow: Nix pull-request gate must target exactly the active dev mainline",
+        branches == ["dev", "agents"],
+        "workflow: Nix pull-request gate must target exactly the dev mainline and agents",
     )
     # Build devshell / Build package are required checks on `dev`, which merges
     # through a merge queue: the workflow must report on merge_group commits.
@@ -964,8 +966,8 @@ def validate_mutations(script: str, workflow: str, justfile: str) -> int:
     workflow_mutations = {
         "retarget-away-from-dev": replace_once(
             workflow,
-            "pull_request:\n    branches: [dev]",
-            "pull_request:\n    branches: [main]",
+            "pull_request:\n    branches: [dev, agents]",
+            "pull_request:\n    branches: [main, agents]",
         ),
         "run-gate-on-darwin": replace_once(
             workflow,

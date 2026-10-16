@@ -14,6 +14,8 @@
 # - Health check integration with systemd watchdog
 # - Provider-agnostic runtime EnvironmentFile secret boundaries
 # - Agent Client Protocol (ACP) gateway support
+# - Inbound email (agent mailboxes): the `[inbound-email]` section and its
+#   runtime secrets (settings.inboundEmail, inboundEmailSecrets)
 #
 # See specs/Multi-Tenant-Access-Point.status.org for design details.
 
@@ -70,6 +72,84 @@ let
     }
   );
 
+  inboundCfg = cfg.settings.inboundEmail;
+  inboundSecrets = cfg.inboundEmailSecrets;
+
+  dropNulls = lib.filterAttrs (_: value: value != null);
+
+  # The `[inbound-email]` section (specs/Configuration.md §`[inbound-email]`,
+  # `InboundEmailConfig` in crates/ah-config-types/src/inbound_email.rs). Unlike
+  # the module's other sections its keys are kebab-case: the type is declared
+  # `rename_all = "kebab-case", deny_unknown_fields`, so a snake_case key would
+  # stop the server. Unset optional keys are omitted so the server applies its
+  # own defaults. Secrets are never part of this section; see
+  # `inboundSecretFiles` below.
+  inboundEmailSection = lib.optionalAttrs inboundCfg.enable (
+    dropNulls {
+      "mail-domain" = inboundCfg.mailDomain;
+      "address-template" = inboundCfg.addressTemplate;
+      "max-message-bytes" = inboundCfg.maxMessageBytes;
+      "signature-window-seconds" = inboundCfg.signatureWindowSeconds;
+      "adapter-requests-per-minute" = inboundCfg.adapterRequestsPerMinute;
+    }
+    // lib.optionalAttrs (inboundCfg.imap != null) {
+      imap = dropNulls {
+        inherit (inboundCfg.imap)
+          host
+          username
+          port
+          tls
+          mailbox
+          ;
+        "recipient-header" = inboundCfg.imap.recipientHeader;
+        "poll-interval-seconds" = inboundCfg.imap.pollIntervalSeconds;
+      };
+    }
+  );
+
+  inboundMailboxesConfigured =
+    inboundCfg.enable && (inboundCfg.mailDomain != null || inboundCfg.addressTemplate != null);
+
+  # Mirrors the server's backend detection: real-hosted always serves from
+  # PostgreSQL (its DSN arrives through servingSecretsFile), otherwise the
+  # databaseUrl scheme decides.
+  usesPostgres = realHosted || lib.hasPrefix "postgres" cfg.settings.databaseUrl;
+
+  # The runtime-secret environment variables the server reads for inbound email
+  # (specs/Configuration.md §`[inbound-email]`, last paragraph), keyed by the
+  # name of the `inboundEmailSecrets.*File` option that supplies each one.
+  inboundSecretVariables = {
+    adapterKeysFile = "AH_INBOUND_EMAIL_KEYS";
+    revokedKeyIdsFile = "AH_INBOUND_EMAIL_REVOKED_KEY_IDS";
+    loginMailKeyFile = "AH_INBOUND_LOGIN_MAIL_KEY";
+    imapPasswordFile = "AH_INBOUND_EMAIL_IMAP_PASSWORD";
+    mailgunSigningKeyFile = "AH_INBOUND_EMAIL_MAILGUN_SIGNING_KEY";
+    sendgridVerificationKeyFile = "AH_INBOUND_EMAIL_SENDGRID_VERIFICATION_KEY";
+    postmarkBasicAuthFile = "AH_INBOUND_EMAIL_POSTMARK_BASIC_AUTH";
+  };
+
+  # variable name -> runtime path, for the secret files that are set.
+  inboundSecretFiles = lib.listToAttrs (
+    lib.concatMap (
+      option:
+      lib.optional (inboundSecrets.${option} != null) {
+        name = inboundSecretVariables.${option};
+        value = inboundSecrets.${option};
+      }
+    ) (lib.attrNames inboundSecretVariables)
+  );
+
+  # A secret counts as provided when its file option is set or the operator
+  # declares that the serving EnvironmentFile carries it.
+  inboundSecretProvided =
+    variable: inboundSecretFiles ? ${variable} || lib.elem variable inboundSecrets.fromEnvironmentFile;
+
+  # systemd credential name of a secret variable: AH_INBOUND_LOGIN_MAIL_KEY ->
+  # ah-inbound-login-mail-key.
+  credentialName = variable: lib.toLower (lib.replaceStrings [ "_" ] [ "-" ] variable);
+
+  isRuntimePath = path: lib.hasPrefix "/" path && !lib.hasPrefix "${builtins.storeDir}/" path;
+
   # Generate the ah-rest-server TOML configuration from Nix options.
   #
   # Uses `pkgs.formats.toml` (real TOML) rather than `lib.generators.toINI`:
@@ -124,7 +204,33 @@ let
     }
     // lib.optionalAttrs (authSection != { }) { auth = authSection; }
     // lib.optionalAttrs (platformSection != { }) { platform = platformSection; }
+    // lib.optionalAttrs (inboundEmailSection != { }) { "inbound-email" = inboundEmailSection; }
   );
+
+  serverCommand = ''
+    ${cfg.package}/bin/ah-rest-server \
+      --config ${configFile} \
+      --bind 127.0.0.1:${toString cfg.settings.port}
+  '';
+
+  # The server reads its inbound secrets only from its environment, so the
+  # secret files are handed to the unit with systemd `LoadCredential=` (readable
+  # by the service user only for the lifetime of the unit, see
+  # systemd.exec(5) "Credentials") and exported by this wrapper just before it
+  # execs the server. The wrapper is in the Nix store but holds credential
+  # names only, never a value. `$(< file)` strips trailing newlines, so a file
+  # written with `echo` works. Without inbound secret files the unit keeps its
+  # plain ExecStart.
+  serverLauncher = pkgs.writeShellScript "agent-harbor-access-point-start" ''
+    set -euo pipefail
+    ${lib.concatStrings (
+      lib.mapAttrsToList (variable: _: ''
+        ${variable}="$(< "$CREDENTIALS_DIRECTORY/${credentialName variable}")"
+        export ${variable}
+      '') inboundSecretFiles
+    )}
+    exec ${serverCommand}
+  '';
 
   servingEnvironmentFile =
     if realHosted then
@@ -493,6 +599,155 @@ in
           '';
         };
       };
+
+      # The `[inbound-email]` section: agent mailboxes
+      # (specs/Configuration.md §`[inbound-email]`,
+      # docs/operations/inbound-email-self-hosted.md). Numeric ranges are the
+      # bounds `ah_config_types::inbound_email` enforces at server start, encoded
+      # in the option types so an out-of-range value fails at evaluation.
+      inboundEmail = {
+        enable = lib.mkEnableOption ''
+          agent mailboxes: render the server's `[inbound-email]` section.
+          Exactly one of `mailDomain` and `addressTemplate` must then be set.
+          The section's secrets are configured with `inboundEmailSecrets`
+        '';
+
+        mailDomain = lib.mkOption {
+          type = lib.types.nullOr lib.types.nonEmptyStr;
+          default = null;
+          example = "mail.agent-harbor.com";
+          description = ''
+            Dedicated inbound mail domain; agent addresses are
+            `{slug}.{purpose}@<mailDomain>`. Rendered to
+            `inbound-email.mail-domain`. Mutually exclusive with
+            `addressTemplate`. Every address on the domain is read as an agent
+            mailbox, so it must receive mail only for Agent Harbor.
+          '';
+        };
+
+        addressTemplate = lib.mkOption {
+          type = lib.types.nullOr lib.types.nonEmptyStr;
+          default = null;
+          example = "agents+{slug}.{purpose}@example.com";
+          description = ''
+            Full inbound address template using the `{slug}` and `{purpose}`
+            placeholders, e.g. `"{slug}.{purpose}@ah.example.com"`, the
+            slug-less `"{purpose}@ah.example.com"` or plus-addressing
+            `"agents+{slug}.{purpose}@example.com"`. Rendered to
+            `inbound-email.address-template`. Mutually exclusive with
+            `mailDomain`. The grammar is checked by the server at start
+            (specs/Configuration.md §`[inbound-email]`).
+          '';
+        };
+
+        maxMessageBytes = lib.mkOption {
+          type = lib.types.nullOr (lib.types.ints.between 65536 104857600);
+          default = null;
+          example = 10485760;
+          description = ''
+            Largest raw message, in bytes, the inbound message API accepts
+            (`inbound-email.max-message-bytes`). Null keeps the server default
+            (25 MiB).
+          '';
+        };
+
+        signatureWindowSeconds = lib.mkOption {
+          type = lib.types.nullOr (lib.types.ints.between 30 3600);
+          default = null;
+          example = 120;
+          description = ''
+            How far an inbound message API signature timestamp may be from the
+            server clock (`inbound-email.signature-window-seconds`). Null keeps
+            the server default (300).
+          '';
+        };
+
+        adapterRequestsPerMinute = lib.mkOption {
+          type = lib.types.nullOr (lib.types.ints.between 1 1000000);
+          default = null;
+          example = 6000;
+          description = ''
+            Front-door rate limit of one adapter key on the inbound message API
+            (`inbound-email.adapter-requests-per-minute`). Null keeps the server
+            default (3000).
+          '';
+        };
+
+        imap = lib.mkOption {
+          default = null;
+          description = ''
+            A dedicated catch-all mailbox the server polls over IMAP, rendered
+            to the `[inbound-email.imap]` table. Null (the default) omits the
+            table. Requires `mailDomain` or `addressTemplate`, and the mailbox
+            password through `inboundEmailSecrets.imapPasswordFile` (or the
+            serving EnvironmentFile, declared in
+            `inboundEmailSecrets.fromEnvironmentFile`).
+          '';
+          type = lib.types.nullOr (
+            lib.types.submodule {
+              options = {
+                host = lib.mkOption {
+                  type = lib.types.nonEmptyStr;
+                  example = "imap.gmail.com";
+                  description = "IMAP server host name (`inbound-email.imap.host`).";
+                };
+                username = lib.mkOption {
+                  type = lib.types.nonEmptyStr;
+                  example = "catchall@mailhost.example.com";
+                  description = "Login of the catch-all mailbox (`inbound-email.imap.username`).";
+                };
+                port = lib.mkOption {
+                  type = lib.types.nullOr (lib.types.ints.between 1 65535);
+                  default = null;
+                  description = ''
+                    IMAP port (`inbound-email.imap.port`). Null keeps the server
+                    default: 993 with TLS, 143 without.
+                  '';
+                };
+                tls = lib.mkOption {
+                  type = lib.types.nullOr lib.types.bool;
+                  default = null;
+                  description = ''
+                    Implicit TLS (`inbound-email.imap.tls`). Null keeps the
+                    server default (`true`). `false` only for a server on the
+                    same host or a local TLS-terminating proxy.
+                  '';
+                };
+                mailbox = lib.mkOption {
+                  type = lib.types.nullOr lib.types.nonEmptyStr;
+                  default = null;
+                  description = "Folder to poll (`inbound-email.imap.mailbox`). Null keeps `INBOX`.";
+                };
+                recipientHeader = lib.mkOption {
+                  type = lib.types.nullOr (
+                    lib.types.enum [
+                      "delivered-to"
+                      "x-original-to"
+                      "envelope-to"
+                      "x-forwarded-to"
+                    ]
+                  );
+                  default = null;
+                  description = ''
+                    Trace header naming the original envelope recipient
+                    (`inbound-email.imap.recipient-header`). Null keeps
+                    `delivered-to`.
+                  '';
+                };
+                pollIntervalSeconds = lib.mkOption {
+                  type = lib.types.nullOr (lib.types.ints.between 5 3600);
+                  default = null;
+                  description = ''
+                    Seconds between polls
+                    (`inbound-email.imap.poll-interval-seconds`). Null keeps the
+                    server default (30).
+                  '';
+                };
+              };
+            }
+          );
+        };
+      };
     };
 
     secretsFile = lib.mkOption {
@@ -554,6 +809,52 @@ in
         value-free allowlist preflight.
       '';
     };
+
+    # Inbound email runtime secrets. Each `*File` option names a runtime file
+    # (outside the Nix store) that holds the raw value of one environment
+    # variable — not a `NAME=value` line. Strings rather than `types.path`, like
+    # migrationSecretsFile, so a path literal cannot copy a secret into the
+    # store.
+    inboundEmailSecrets =
+      let
+        secretFileOption =
+          variable: purpose:
+          lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            example = "/run/secrets/${credentialName variable}";
+            description = ''
+              Runtime file holding ${purpose}. Exported to the server as
+              `${variable}` (via systemd `LoadCredential=`). Must be an absolute
+              path outside the Nix store.
+            '';
+          };
+      in
+      {
+        adapterKeysFile = secretFileOption "AH_INBOUND_EMAIL_KEYS" "the inbound message API adapter keys, `<keyid>=<secret>[,<keyid>=<secret>...]`";
+        revokedKeyIdsFile = secretFileOption "AH_INBOUND_EMAIL_REVOKED_KEY_IDS" "revoked adapter key ids, `<keyid>[,...]`";
+        loginMailKeyFile = secretFileOption "AH_INBOUND_LOGIN_MAIL_KEY" "the login mail key (32 bytes as hex or base64, shared by every replica; `openssl rand -hex 32`). Required on PostgreSQL when agent mailboxes are enabled";
+        imapPasswordFile = secretFileOption "AH_INBOUND_EMAIL_IMAP_PASSWORD" "the password of the `settings.inboundEmail.imap` catch-all mailbox. Required when that table is set";
+        mailgunSigningKeyFile = secretFileOption "AH_INBOUND_EMAIL_MAILGUN_SIGNING_KEY" "the Mailgun HTTP webhook signing key (enables the Mailgun relay route)";
+        sendgridVerificationKeyFile = secretFileOption "AH_INBOUND_EMAIL_SENDGRID_VERIFICATION_KEY" "the SendGrid Parse webhook security policy's public key (enables the SendGrid relay route)";
+        postmarkBasicAuthFile = secretFileOption "AH_INBOUND_EMAIL_POSTMARK_BASIC_AUTH" "the Postmark inbound webhook Basic credentials, `<user>:<password>` (enables the Postmark relay route)";
+
+        fromEnvironmentFile = lib.mkOption {
+          type = lib.types.listOf (lib.types.enum (lib.attrValues inboundSecretVariables));
+          default = [ ];
+          example = [ "AH_INBOUND_LOGIN_MAIL_KEY" ];
+          description = ''
+            Inbound secret variables that the serving EnvironmentFile
+            (`servingSecretsFile` on a real-hosted deployment, `secretsFile`
+            otherwise) already carries, instead of a `*File` option. The module
+            cannot read that file, so this declaration is what lets the
+            evaluation-time checks (login mail key on PostgreSQL, IMAP password)
+            pass; the server still refuses to start if the variable is
+            actually missing. A variable may not be both listed here and set
+            through its `*File` option.
+          '';
+        };
+      };
 
     migrationPhase = lib.mkOption {
       type = lib.types.nullOr (lib.types.enum [ "full-current" ]);
@@ -718,6 +1019,71 @@ in
             ];
         '';
       }
+
+      # Inbound email. These encode, at evaluation, the start-up refusals of
+      # ah-rest-server (AddressTemplate::from_config, ImapPoller::from_config
+      # and the login-mail-key rule in config.rs).
+      {
+        assertion =
+          !inboundCfg.enable || ((inboundCfg.mailDomain != null) != (inboundCfg.addressTemplate != null));
+        message = ''
+          services.agent-harbor.access-point.settings.inboundEmail requires exactly
+          one of mailDomain and addressTemplate (setting both makes the address
+          shape ambiguous; setting neither leaves no agent mailboxes).
+        '';
+      }
+      {
+        assertion =
+          inboundCfg.enable
+          || (
+            inboundCfg.mailDomain == null
+            && inboundCfg.addressTemplate == null
+            && inboundCfg.maxMessageBytes == null
+            && inboundCfg.signatureWindowSeconds == null
+            && inboundCfg.adapterRequestsPerMinute == null
+            && inboundCfg.imap == null
+            && inboundSecretFiles == { }
+            && inboundSecrets.fromEnvironmentFile == [ ]
+          );
+        message = ''
+          services.agent-harbor.access-point inbound email options are set but
+          settings.inboundEmail.enable is false; they would be ignored.
+        '';
+      }
+      {
+        assertion =
+          !(inboundMailboxesConfigured && usesPostgres) || inboundSecretProvided "AH_INBOUND_LOGIN_MAIL_KEY";
+        message = ''
+          An access point on PostgreSQL with agent mailboxes refuses to start
+          without AH_INBOUND_LOGIN_MAIL_KEY (the key that seals held login mail,
+          shared by every replica). Set
+          services.agent-harbor.access-point.inboundEmailSecrets.loginMailKeyFile,
+          or add "AH_INBOUND_LOGIN_MAIL_KEY" to inboundEmailSecrets.fromEnvironmentFile
+          when the serving EnvironmentFile carries it.
+        '';
+      }
+      {
+        assertion = inboundCfg.imap == null || inboundSecretProvided "AH_INBOUND_EMAIL_IMAP_PASSWORD";
+        message = ''
+          settings.inboundEmail.imap requires the mailbox password: set
+          services.agent-harbor.access-point.inboundEmailSecrets.imapPasswordFile,
+          or add "AH_INBOUND_EMAIL_IMAP_PASSWORD" to
+          inboundEmailSecrets.fromEnvironmentFile.
+        '';
+      }
+      {
+        assertion = lib.all isRuntimePath (lib.attrValues inboundSecretFiles);
+        message = "services.agent-harbor.access-point.inboundEmailSecrets.*File must be absolute runtime paths outside the Nix store.";
+      }
+      {
+        assertion =
+          !lib.any (variable: inboundSecretFiles ? ${variable}) inboundSecrets.fromEnvironmentFile;
+        message = "An inbound email secret is both set through an inboundEmailSecrets.*File option and listed in inboundEmailSecrets.fromEnvironmentFile; choose one source.";
+      }
+      {
+        assertion = inboundSecrets.fromEnvironmentFile == [ ] || servingEnvironmentFile != null;
+        message = "inboundEmailSecrets.fromEnvironmentFile names secrets of the serving EnvironmentFile, but neither servingSecretsFile (real-hosted) nor secretsFile is set.";
+      }
     ];
 
     # System user and group for the service
@@ -842,14 +1208,15 @@ in
         Group = cfg.group;
 
         # Command to run
-        ExecStart = ''
-          ${cfg.package}/bin/ah-rest-server \
-            --config ${configFile} \
-            --bind 127.0.0.1:${toString cfg.settings.port}
-        '';
+        ExecStart = if inboundSecretFiles == { } then serverCommand else "${serverLauncher}";
 
         # Environment variables
         EnvironmentFile = lib.mkIf (servingEnvironmentFile != null) servingEnvironmentFile;
+
+        # Inbound email secret files, exported by serverLauncher.
+        LoadCredential = lib.mkIf (inboundSecretFiles != { }) (
+          lib.mapAttrsToList (variable: path: "${credentialName variable}:${path}") inboundSecretFiles
+        );
 
         # Working directory
         WorkingDirectory = cfg.stateDir;

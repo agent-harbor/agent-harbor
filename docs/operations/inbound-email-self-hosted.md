@@ -246,7 +246,62 @@ key, stale timestamp) counts per client IP against the general limit. Key ids
 are not secret, so someone who knows one can spend that key's allowance with
 requests that are then refused `401`; the adapter sees `429` and retries.
 
-## 5. Verify
+## 5. NixOS module
+
+On NixOS, the `services.agent-harbor.access-point` module
+([nix/nixos-modules/README.md](../../nix/nixos-modules/README.md#inbound-email-agent-mailboxes))
+renders the `[inbound-email]` section from typed options and passes the secrets
+to the server without copying them into the Nix store. Each
+`inboundEmailSecrets.*File` names a runtime file holding only the raw value
+(for example a sops-nix or agenix secret path); the unit loads it with systemd
+`LoadCredential=` and exports it as the matching `AH_INBOUND_*` variable.
+
+```nix
+{ config, ... }:
+{
+  services.agent-harbor.access-point = {
+    enable = true;
+
+    settings.inboundEmail = {
+      enable = true;
+      # Exactly one of the two:
+      addressTemplate = "{slug}.{purpose}@ah.example.com";
+      # mailDomain = "ah.example.com";
+
+      # IMAP catch-all backend (section 2); omit for the other backends.
+      imap = {
+        host = "imap.gmail.com";
+        username = "catchall@mailhost.example.com";
+        # recipientHeader = "x-original-to";
+        # pollIntervalSeconds = 30;
+      };
+
+      # adapterRequestsPerMinute = 3000;   # section 4.2
+    };
+
+    inboundEmailSecrets = {
+      # Required on PostgreSQL; optional on a single SQLite server.
+      loginMailKeyFile = config.sops.secrets."agent-harbor/inbound-login-mail-key".path;
+      # Required with `imap`.
+      imapPasswordFile = config.sops.secrets."agent-harbor/inbound-imap-password".path;
+      # Section 3 / 4, as needed:
+      # adapterKeysFile = "/run/secrets/inbound-email-keys";   # <keyid>=<secret>,...
+      # mailgunSigningKeyFile = "/run/secrets/inbound-mailgun-signing-key";
+      # sendgridVerificationKeyFile = "/run/secrets/inbound-sendgrid-public-key";
+      # postmarkBasicAuthFile = "/run/secrets/inbound-postmark-basic-auth";
+    };
+  };
+}
+```
+
+A misconfiguration the server would refuse at start fails the NixOS evaluation
+instead: both or neither of `addressTemplate` / `mailDomain`, agent mailboxes on
+PostgreSQL without the login mail key, `imap` without its password, or a secret
+file inside the Nix store. If your serving EnvironmentFile (`secretsFile`)
+already carries one of the variables, list its name in
+`inboundEmailSecrets.fromEnvironmentFile` instead of setting the file option.
+
+## 6. Verify
 
 1. Start the server and check its log for configuration errors.
 2. Send a mail from a DKIM-signing provider to an unknown purpose, e.g.

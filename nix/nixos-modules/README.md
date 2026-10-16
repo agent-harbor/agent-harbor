@@ -305,6 +305,91 @@ AH_DATABASE_URL=postgresql://user:pass@host:port/dbname
 | `settings.rateLimit.requestsPerSecond` | int  | 1       | Requests per second per IP |
 | `settings.rateLimit.burstSize`         | int  | 10      | Burst size                 |
 
+### Inbound Email (agent mailboxes)
+
+Renders the server's `[inbound-email]` section
+([specs/Configuration.md](../../specs/Configuration.md#inbound-email-section);
+setup guide:
+[docs/operations/inbound-email-self-hosted.md](../../docs/operations/inbound-email-self-hosted.md)).
+Nothing is rendered unless `settings.inboundEmail.enable` is true, so existing
+deployments are unchanged. Unset (null) keys are omitted and keep the server's
+defaults; ranges are enforced by the option types.
+
+| Option                                           | Type             | Default | Rendered key                                 |
+| ------------------------------------------------ | ---------------- | ------- | -------------------------------------------- |
+| `settings.inboundEmail.enable`                   | bool             | false   | renders `[inbound-email]`                    |
+| `settings.inboundEmail.mailDomain`               | string           | null    | `mail-domain`                                |
+| `settings.inboundEmail.addressTemplate`          | string           | null    | `address-template`                           |
+| `settings.inboundEmail.maxMessageBytes`          | int              | null    | `max-message-bytes` (65536 to 104857600)     |
+| `settings.inboundEmail.signatureWindowSeconds`   | int              | null    | `signature-window-seconds` (30 to 3600)      |
+| `settings.inboundEmail.adapterRequestsPerMinute` | int              | null    | `adapter-requests-per-minute` (1 to 1000000) |
+| `settings.inboundEmail.imap`                     | null / submodule | null    | `[inbound-email.imap]` table                 |
+| `settings.inboundEmail.imap.host` / `.username`  | string           | —       | `host` / `username` (required)               |
+| `settings.inboundEmail.imap.port`                | int              | null    | `port` (1 to 65535)                          |
+| `settings.inboundEmail.imap.tls`                 | bool             | null    | `tls`                                        |
+| `settings.inboundEmail.imap.mailbox`             | string           | null    | `mailbox`                                    |
+| `settings.inboundEmail.imap.recipientHeader`     | enum             | null    | `recipient-header`                           |
+| `settings.inboundEmail.imap.pollIntervalSeconds` | int              | null    | `poll-interval-seconds` (5 to 3600)          |
+
+The secrets are never configuration keys and never enter the Nix store. Each
+`inboundEmailSecrets.*File` option names a runtime file (absolute, outside
+`/nix/store`) holding the **raw value** of one variable (not a `NAME=value`
+line). The unit loads the files with systemd `LoadCredential=` and a small
+start wrapper exports them before it execs the server:
+
+| Option                                            | Exported as                                  |
+| ------------------------------------------------- | -------------------------------------------- |
+| `inboundEmailSecrets.adapterKeysFile`             | `AH_INBOUND_EMAIL_KEYS`                      |
+| `inboundEmailSecrets.revokedKeyIdsFile`           | `AH_INBOUND_EMAIL_REVOKED_KEY_IDS`           |
+| `inboundEmailSecrets.loginMailKeyFile`            | `AH_INBOUND_LOGIN_MAIL_KEY`                  |
+| `inboundEmailSecrets.imapPasswordFile`            | `AH_INBOUND_EMAIL_IMAP_PASSWORD`             |
+| `inboundEmailSecrets.mailgunSigningKeyFile`       | `AH_INBOUND_EMAIL_MAILGUN_SIGNING_KEY`       |
+| `inboundEmailSecrets.sendgridVerificationKeyFile` | `AH_INBOUND_EMAIL_SENDGRID_VERIFICATION_KEY` |
+| `inboundEmailSecrets.postmarkBasicAuthFile`       | `AH_INBOUND_EMAIL_POSTMARK_BASIC_AUTH`       |
+
+A deployment that already carries a variable in its serving EnvironmentFile
+(`servingSecretsFile` on a real-hosted deployment, `secretsFile` otherwise; the
+real-hosted preflight allowlists every `AH_INBOUND_*` name) lists it in
+`inboundEmailSecrets.fromEnvironmentFile` instead. The module cannot read that
+file; the declaration only satisfies the checks below.
+
+Hosted note (agent-harbor/infra `services/agent-harbor/default.nix`): in its
+`unified-hosted` access-point mode infra keeps this module's ExecStart and
+rendered TOML and sets `servingSecretsFile` to its runtime-rendered serving
+EnvironmentFile, so hosted enablement sets `settings.inboundEmail` here and
+either adds the `AH_INBOUND_*` values to that rendered file (declaring them in
+`fromEnvironmentFile`) or uses the `*File` options. Its other modes force
+their own ExecStart with infra's own `ah-access-point.toml`, which bypasses
+both the `[inbound-email]` section rendered here and the start wrapper that
+exports `LoadCredential=` secrets; there the section must be added to infra's
+TOML and the secrets delivered through `secretsFile` (`fromEnvironmentFile`).
+
+Evaluation fails, rather than the service at start, when:
+
+- `enable` is set without exactly one of `mailDomain` and `addressTemplate`;
+- inbound options are set while `enable` is false;
+- agent mailboxes are enabled on PostgreSQL (a `postgres*` `databaseUrl`, or
+  any real-hosted deployment) without `AH_INBOUND_LOGIN_MAIL_KEY`
+  (`loginMailKeyFile` or `fromEnvironmentFile`) — the server refuses to start
+  without it there;
+- `imap` is set without `AH_INBOUND_EMAIL_IMAP_PASSWORD`;
+- a secret file is relative or in the Nix store, a variable is given both as a
+  file and in `fromEnvironmentFile`, or `fromEnvironmentFile` is used without a
+  serving EnvironmentFile.
+
+```nix
+services.agent-harbor.access-point = {
+  settings.inboundEmail = {
+    enable = true;
+    mailDomain = "mail.example.com";   # or: addressTemplate = "agents+{slug}.{purpose}@example.com";
+  };
+  inboundEmailSecrets = {
+    loginMailKeyFile = config.sops.secrets."agent-harbor/inbound-login-mail-key".path;
+    adapterKeysFile = config.sops.secrets."agent-harbor/inbound-email-keys".path;
+  };
+};
+```
+
 ### `services.agent-harbor.load-balancer`
 
 | Option              | Type   | Default | Description                |
@@ -540,6 +625,19 @@ The access point test verifies:
   the restricted application login that creates the product delivery worker;
   the VM requires its exact inert creator edge and only one worker-parent edge
 - ACP gateway is accessible when enabled
+
+### Evaluation Test - Access Point Inbound Email Options
+
+```bash
+nix build .#checks.x86_64-linux.ah-access-point-inbound-email-eval-test
+```
+
+Evaluates the module (no VM, a stub server binary) and checks that the
+`[inbound-email]` section is absent by default, that `mailDomain` and
+`addressTemplate` (with the API limits and the IMAP table) render with the
+server's kebab-case keys, the evaluation-time refusals listed above, and that
+no secret value or path reaches the rendered TOML or the start wrapper while the
+wrapper exports each credential file as its variable.
 
 ### NixOS VM Test - Load Balancer Module
 
