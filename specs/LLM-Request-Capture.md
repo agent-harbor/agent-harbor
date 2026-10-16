@@ -609,7 +609,9 @@ The first production integration is in place:
   listener. CONNECT targets without a configured provider route are relayed as
   opaque tunnels: AH neither terminates their TLS nor reports them as captured
   LLM requests. Sandbox egress policy remains responsible for restricting such
-  destinations when the task's trust policy requires it.
+  destinations when the task's trust policy requires it. This is the local
+  listener's `CONNECT` policy only; the remote proxy service below refuses
+  such targets.
 - `ah agent record` creates and advertises a notification socket for supported
   `ah agent start --agent <agent> ...` recordings when the local proxy and
   redirect shims are available, allowing `ah agent start` to wrap the final
@@ -647,6 +649,74 @@ Useful developer overrides:
 The implementation still keeps live-provider verification outside CI. The
 `just test-mitm-*` commands remain the developer-operated smoke tests for
 current real client versions, credentials, and provider behavior.
+
+### Remote proxy service (`llm-api-proxy serve-remote`)
+
+`llm-api-proxy serve-remote` runs the MITM as a long-lived service that the
+agents of several devices route through (`specs/Remote-LLM-Proxy.md`). It
+shares the request path of the local listener above; it differs in how a
+connection reaches that path.
+
+```text
+llm-api-proxy serve-remote --state-dir DIR --public-name NAME... \
+    --device-tokens FILE [--listen ADDR] [--route HOST=URL]... \
+    [--upstream-ca-cert PEM]
+llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
+```
+
+- `--listen` defaults to `127.0.0.1:18443`. The listener is **TLS-first**: it
+  terminates TLS on a leaf for the `--public-name` values (DNS names or IP
+  addresses) before it reads any request, so device-to-proxy traffic and the
+  device token are encrypted in transit. It speaks HTTP/1.1.
+- `--state-dir` holds the proxy's persistent CA: `ca.pem` (mode `0644`),
+  `ca-key.pem` (`0600`) and `ca.json`
+  (`{sha256, not_after, rotated_at, name_constraints}`). They are generated on
+  the first start and reused afterwards. The CA is name-constrained to the
+  intercepted provider hosts plus the public names. A start refuses a state
+  directory that is incomplete, that is writable by group or others or owned
+  by another user, whose key is a symlink, owned by another user or
+  accessible to group or others, whose key does not belong to `ca.pem`, whose
+  `ca.pem` holds anything besides the one certificate (it is served
+  verbatim), whose `ca.json` does not describe `ca.pem`, or whose CA does not
+  permit every public name.
+- `serve-remote rotate-ca` replaces the key, certificate and metadata, each
+  written to a temporary file at its final mode and renamed into place
+  (`ca.json` last). `rotated_at` strictly increases. A running `serve-remote`
+  on that directory notices the changed `ca.json` on its next connection,
+  re-checks the directory, and serves the new CA from then on.
+- `GET /.well-known/agent-harbor/proxy-ca.pem` returns the CA certificate and
+  `GET /.well-known/agent-harbor/proxy-ca.json` returns the `ca.json` metadata.
+  Both are served without a token. The CA key is never served or logged.
+- Every other request must carry a device token in `Proxy-Authorization`, as
+  `Bearer <token>` or `Basic base64(<capture-session-id>:<token>)` (the
+  user-name part is reserved for a capture session id). The token is checked
+  on the request head, before the body is read and before any route lookup or
+  upstream connection: a missing header is answered
+  `407`, a malformed, unknown, revoked or expired token `401`, and a verifier
+  that cannot decide `503`. `--device-tokens` names a file of
+  `<sha256-hex-of-token> <device-id>` lines (`#` comments allowed); only token
+  digests are stored. The verifier is a trait, so other token sources can
+  replace the file.
+- `CONNECT host:port` to an intercepted provider host is answered `200`, and
+  the TLS inside the tunnel is intercepted with a leaf signed by the CA. The
+  tunnel serves `host` only: an inner TLS SNI naming another host closes it,
+  and an inner request (HTTP/1.1 `Host`, HTTP/2 `:authority`) naming another
+  host is answered `421 Misdirected Request` and not forwarded. Any other
+  target is answered `403` and is never dialed.
+- Base-URL clients send `/p/<provider-host>/<path>`; the request is forwarded
+  to `<provider-host>` as `/<path>`, with the query kept. A host outside the
+  route table is answered `403`, a path without the prefix `404`, and a path that would
+  resolve to another origin (`//...`, a backslash) is refused. Requests whose
+  upstream URL leaves the route's origin are not forwarded on either path.
+- The route table is exactly the intercepted provider host set, the same set
+  the CA's name constraints come from. `--route HOST=URL` changes the upstream
+  of a host already in that set (for simulated providers in tests) and is
+  refused for any other host. `--upstream-ca-cert` adds a CA trusted only by
+  the upstream client.
+
+On start the service prints
+`[llm-api-proxy] serve-remote listening on ADDR ca_sha256=HEX`; `rotate-ca`
+prints the new fingerprint and `rotated_at`.
 
 ## Automated Test Strategy
 

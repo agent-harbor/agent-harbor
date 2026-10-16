@@ -548,6 +548,17 @@ enum Commands {
         #[arg(long = "notification-socket")]
         notification_socket: Option<PathBuf>,
     },
+    /// Run the remote LLM proxy service (specs/Remote-LLM-Proxy.md): a TLS-first
+    /// listener with a persistent name-constrained CA that authenticates every
+    /// request with a device token and intercepts only the provider hosts.
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+    ServeRemote {
+        #[command(subcommand)]
+        action: Option<ServeRemoteAction>,
+
+        #[command(flatten)]
+        args: ServeRemoteArgs,
+    },
     /// Prototype launcher for one child command under command-trace connect redirection and raw TLS MITM.
     RawTlsMitmLaunch {
         /// Explicit origin IP socket address to redirect, for example 93.184.216.34:443. Repeat for multiple DNS answers.
@@ -988,6 +999,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .await?;
         }
+        Commands::ServeRemote { action, args } => match action {
+            Some(ServeRemoteAction::RotateCa {
+                state_dir,
+                public_names,
+            }) => run_rotate_ca(state_dir, public_names)?,
+            None => run_serve_remote(args).await?,
+        },
         Commands::RawTlsMitmLaunch {
             origins,
             host,
@@ -1140,6 +1158,110 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    Ok(())
+}
+
+/// `serve-remote` options (the listener itself).
+#[derive(clap::Args)]
+struct ServeRemoteArgs {
+    /// Address to bind the TLS listener to.
+    #[arg(long, default_value = "127.0.0.1:18443")]
+    listen: SocketAddr,
+
+    /// CA state directory: `ca.pem`, `ca-key.pem` (0600) and `ca.json`,
+    /// generated on the first start and reused afterwards.
+    #[arg(long = "state-dir", required = true)]
+    state_dir: Option<PathBuf>,
+
+    /// A DNS name or IP address the listener is reachable under. Its
+    /// certificate covers these names and the CA permits them. Repeatable.
+    #[arg(long = "public-name", required = true, action = clap::ArgAction::Append)]
+    public_names: Vec<llm_api_proxy::remote::ca::PublicName>,
+
+    /// Device token file: one `<sha256-hex-of-token> <device-id>` per line.
+    #[arg(long = "device-tokens", required = true)]
+    device_tokens: Option<PathBuf>,
+
+    /// Override the upstream of an intercepted provider host, in HOST=URL
+    /// form (for simulated providers). Cannot add a host. Repeatable.
+    #[arg(long = "route", value_name = "HOST=URL", action = clap::ArgAction::Append)]
+    routes: Vec<llm_api_proxy::remote::RouteOverride>,
+
+    /// Extra CA certificate PEM trusted only by the upstream client.
+    #[arg(long = "upstream-ca-cert")]
+    upstream_ca_cert: Option<PathBuf>,
+}
+
+/// `serve-remote` maintenance actions.
+#[derive(Subcommand)]
+enum ServeRemoteAction {
+    /// Replace the CA in a state directory with a new key and certificate.
+    /// A running `serve-remote` on that directory switches to it for new
+    /// connections.
+    RotateCa {
+        /// CA state directory.
+        #[arg(long = "state-dir")]
+        state_dir: PathBuf,
+
+        /// Public names the new CA permits (as for `serve-remote`). Repeatable.
+        #[arg(long = "public-name", required = true, action = clap::ArgAction::Append)]
+        public_names: Vec<llm_api_proxy::remote::ca::PublicName>,
+    },
+}
+
+/// Run `serve-remote` until the process is stopped.
+async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::error::Error>> {
+    use llm_api_proxy::remote::{RemoteProxyConfig, RemoteProxyServer, StaticTokenVerifier};
+
+    let state_dir = args.state_dir.ok_or("serve-remote requires --state-dir")?;
+    let token_file = args.device_tokens.ok_or("serve-remote requires --device-tokens")?;
+    let verifier = StaticTokenVerifier::from_file(&token_file)?;
+    if verifier.is_empty() {
+        tracing::warn!("device token file lists no tokens; every proxied request will be refused");
+    }
+    let server = RemoteProxyServer::bind(RemoteProxyConfig {
+        listen_addr: args.listen,
+        state_dir,
+        public_names: args.public_names,
+        route_overrides: args.routes,
+        upstream_ca_cert_path: args.upstream_ca_cert,
+        verifier: Arc::new(verifier),
+    })
+    .await?;
+    let addr = server.local_addr()?;
+    let metadata = server.ca_metadata();
+    tracing::info!(
+        %addr,
+        ca_sha256 = %metadata.sha256,
+        generated = server.generated_ca(),
+        "serve-remote listening"
+    );
+    #[allow(clippy::disallowed_methods)]
+    {
+        println!(
+            "[llm-api-proxy] serve-remote listening on {addr} ca_sha256={}",
+            metadata.sha256
+        );
+    }
+    server.run().await?;
+    Ok(())
+}
+
+/// Run `serve-remote rotate-ca`.
+fn run_rotate_ca(
+    state_dir: PathBuf,
+    public_names: Vec<llm_api_proxy::remote::ca::PublicName>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let rotated = llm_api_proxy::remote::CaStateDir::new(state_dir).rotate(&public_names)?;
+    let metadata = rotated.metadata();
+    #[allow(clippy::disallowed_methods)]
+    {
+        println!(
+            "[llm-api-proxy] rotated CA sha256={} rotated_at={}",
+            metadata.sha256,
+            metadata.rotated_at.to_rfc3339()
+        );
+    }
     Ok(())
 }
 
@@ -9427,6 +9549,94 @@ timeline:
                 "{args:?}"
             );
         }
+    }
+
+    /// `serve-remote` requires its listener options, and `serve-remote
+    /// rotate-ca` needs only the state directory and public names (and
+    /// refuses listener options).
+    #[test]
+    fn serve_remote_cli_parses_listener_and_rotate_ca() {
+        let cli = Cli::try_parse_from([
+            "llm-api-proxy",
+            "serve-remote",
+            "--state-dir",
+            "/tmp/state",
+            "--public-name",
+            "localhost",
+            "--public-name",
+            "192.0.2.10",
+            "--device-tokens",
+            "/tmp/tokens",
+            "--route",
+            "api.anthropic.com=https://localhost:1",
+        ])
+        .expect("serve-remote parses");
+        match cli.command {
+            Commands::ServeRemote { action: None, args } => {
+                assert_eq!(
+                    args.listen,
+                    "127.0.0.1:18443".parse::<SocketAddr>().expect("addr")
+                );
+                assert_eq!(args.public_names.len(), 2);
+                assert_eq!(args.routes.len(), 1);
+            }
+            _ => panic!("expected serve-remote"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["llm-api-proxy", "serve-remote", "--state-dir", "/tmp/state"])
+                .is_err(),
+            "serve-remote without public names and tokens is refused"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "llm-api-proxy",
+                "serve-remote",
+                "--state-dir",
+                "/tmp/state",
+                "--public-name",
+                "localhost",
+                "--device-tokens",
+                "/tmp/tokens",
+                "--route",
+                "www.example.com",
+            ])
+            .is_err(),
+            "a --route without HOST=URL is refused"
+        );
+
+        let cli = Cli::try_parse_from([
+            "llm-api-proxy",
+            "serve-remote",
+            "rotate-ca",
+            "--state-dir",
+            "/tmp/state",
+            "--public-name",
+            "localhost",
+        ])
+        .expect("rotate-ca parses");
+        assert!(matches!(
+            cli.command,
+            Commands::ServeRemote {
+                action: Some(ServeRemoteAction::RotateCa { .. }),
+                ..
+            }
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "llm-api-proxy",
+                "serve-remote",
+                "--state-dir",
+                "/tmp/state",
+                "rotate-ca",
+                "--state-dir",
+                "/tmp/state",
+                "--public-name",
+                "localhost",
+            ])
+            .is_err(),
+            "listener options do not combine with rotate-ca"
+        );
     }
 
     #[test]

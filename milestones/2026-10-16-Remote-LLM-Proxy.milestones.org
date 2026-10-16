@@ -4,9 +4,9 @@
 :PROPERTIES:
 :status: in_progress
 :last_updated: 2026-10-16
-:current_milestone: M1
-:executive_summary: Remote llm-api-proxy with a name-constrained, server-vouched CA and per-device tokens. M0 done (intercept hosts, constrained CA, trust env); M1 next.
-:next_steps: M0 is complete. Confirm decisions Q1-Q16 with the owner of specs/Remote-LLM-Proxy.md (in particular Q6, which refines spec step 3 so the device token never enters the agent environment), then execute M1: the llm-api-proxy serve-remote subcommand (TLS-first listener, CA lifecycle in a state directory built on remote::ca::generate, well-known CA endpoints, DeviceTokenVerifier with 407/401 before any upstream dial, DenyUnrouted CONNECT policy, /p/<host>/ base-URL routing).
+:current_milestone: M2
+:executive_summary: Remote llm-api-proxy with a name-constrained, server-vouched CA and per-device tokens. M0 done (intercept hosts, constrained CA, trust env); M1 done (serve-remote: TLS-first listener, persistent CA with rotate-ca, well-known CA endpoints, device-token auth, deny-by-default CONNECT, /p/<host>/ base-URL routing); M2 next.
+:next_steps: M1 is complete. Confirm decisions Q1-Q16 with the owner of specs/Remote-LLM-Proxy.md (in particular Q6 and the 407/401 split recorded in M1's Implementation Details), then execute M2: credential injection from the proxy host's registry and capture sessions, hung off remote::server's AuthenticatedDevice (which already carries the Basic user-name as capture_session_id) and the interceptor's AccountCacheCapture rewriting, which the remote listener currently constructs with Default.
 :END:
 
 * Introduction
@@ -130,7 +130,7 @@ Establish the single source for the provider hosts the remote proxy intercepts, 
 
 ** M1: llm-api-proxy serve-remote
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M0
 :complexity: large
 :END:
@@ -139,42 +139,46 @@ Add the =serve-remote= subcommand: a TLS-first listener that intercepts only rou
 
 *** Deliverables
 
-- [ ] =serve-remote= in the =llm-api-proxy= clap =Commands=: a listener that terminates TLS on its own certificate before reading the proxy request, then serves =CONNECT= (with interception of routed hosts) and base-URL requests.
-- [ ] CA lifecycle in a state directory: =ca.pem=, =ca-key.pem= (mode =0600=) and =ca.json= generated on first start, reused afterwards, and replaced by =llm-api-proxy rotate-ca= (new key, new =rotated_at=); the key is never logged or served.
-- [ ] Well-known endpoints =GET /.well-known/agent-harbor/proxy-ca.pem= and =GET /.well-known/agent-harbor/proxy-ca.json= (={sha256, not_after, name_constraints, rotated_at}=), served without a token.
-- [ ] =DeviceTokenVerifier= trait with a static verifier (token list file) for local use and tests; =407= for a missing =Proxy-Authorization=, =401= for an unknown token, both before any upstream dial.
-- [ ] =ConnectPolicy::DenyUnrouted= for the remote listener (=403= without dialing for non-provider targets, Q8); the local =raw-tls-mitm= passthrough behaviour (=tunnel_unconfigured_connect=) is unchanged.
-- [ ] Base-URL routing by path prefix =/p/<provider-host>/...= (Q7), refusing hosts outside the route table.
+- [x] =serve-remote= in the =llm-api-proxy= clap =Commands=: a listener that terminates TLS on its own certificate before reading the proxy request, then serves =CONNECT= (with interception of routed hosts) and base-URL requests.
+- [x] CA lifecycle in a state directory: =ca.pem=, =ca-key.pem= (mode =0600=) and =ca.json= generated on first start, reused afterwards, and replaced by =llm-api-proxy serve-remote rotate-ca= (new key, new =rotated_at=); the key is never logged or served.
+- [x] Well-known endpoints =GET /.well-known/agent-harbor/proxy-ca.pem= and =GET /.well-known/agent-harbor/proxy-ca.json= (={sha256, not_after, name_constraints, rotated_at}=), served without a token.
+- [x] =DeviceTokenVerifier= trait with a static verifier (token list file) for local use and tests; =407= for a missing =Proxy-Authorization=, =401= for an unknown token, both before any upstream dial.
+- [x] =ConnectPolicy::DenyUnrouted= for the remote listener (=403= without dialing for non-provider targets, Q8); the local =raw-tls-mitm= passthrough behaviour (=tunnel_unconfigured_connect=) is unchanged.
+- [x] Base-URL routing by path prefix =/p/<provider-host>/...= (Q7), refusing hosts outside the route table.
 
 *** Verification
 
 - test_name: serve_remote_generates_ca_once_with_0600_key_and_never_serves_key
-  description: (Planned file: crates/llm-api-proxy/tests/serve_remote.rs.) Starts serve-remote on a fresh state directory, restarts it, and checks that the CA files are created once (same fingerprint after restart), ca-key.pem has mode 0600, and neither the well-known endpoints, any other path, nor the captured log output contain the key material.
-  status: pending
+  file: crates/llm-api-proxy/tests/serve_remote.rs
+  description: Starts serve-remote on a fresh state directory, restarts it, and checks that the CA files are created once (same fingerprint after restart), ca-key.pem has mode 0600, and neither the well-known endpoints, any other path, nor the captured log output contain the key material.
+  status: passing 2026-10-16
   vacuity_guard: Asserts ca-key.pem exists and parses as a private key matching ca.pem before scanning responses and logs for it.
   negative_control: The certificate PEM is found in the proxy-ca.pem response, proving the scan reads real response bodies.
   falsifying_mutation: Concatenating the key into the proxy-ca.pem response, or creating the key with the default umask, turns the test red.
   allowed_mocks: none
 
 - test_name: serve_remote_ca_json_matches_served_pem
-  description: (Planned file: crates/llm-api-proxy/tests/serve_remote.rs.) The sha256, not_after and name_constraints in proxy-ca.json equal the values computed by inspect over the proxy-ca.pem body.
-  status: pending
+  file: crates/llm-api-proxy/tests/serve_remote.rs
+  description: The sha256, not_after and name_constraints in proxy-ca.json equal the values computed by inspect over the proxy-ca.pem body.
+  status: passing 2026-10-16
   vacuity_guard: Asserts the name_constraints list is non-empty and the sha256 is 64 hex characters.
   negative_control: The fingerprint of an unrelated throwaway CA differs from the reported value.
   falsifying_mutation: Hashing the PEM text instead of the DER certificate makes the values disagree.
   allowed_mocks: none
 
 - test_name: serve_remote_rejects_missing_and_unknown_token_before_upstream_connection
-  description: (Planned file: crates/llm-api-proxy/tests/serve_remote.rs.) With a loopback simulated provider that counts accepted TCP connections, CONNECT and base-URL requests without Proxy-Authorization get 407 and with an unknown token get 401, and the provider's connection count stays zero.
-  status: pending
+  file: crates/llm-api-proxy/tests/serve_remote.rs
+  description: With a loopback simulated provider that counts accepted TCP connections, CONNECT and base-URL requests without Proxy-Authorization get 407 and with an unknown token get 401, and the provider's connection count stays zero.
+  status: passing 2026-10-16
   vacuity_guard: A follow-up request with a valid static token reaches the provider and increments its count to one.
   negative_control: The valid-token request succeeds with the provider's response body.
   falsifying_mutation: Dialing the upstream before checking the token makes the connection count non-zero and turns the test red.
   allowed_mocks: Loopback HTTPS provider simulator (start_upstream_https pattern) instead of real providers (external determinism, no metered API calls).
 
 - test_name: serve_remote_refuses_unrouted_connect_without_dialing
-  description: (Planned file: crates/llm-api-proxy/tests/serve_remote.rs.) An authenticated CONNECT to a loopback listener that is not in the route table returns 403 and that listener records no accepted connection.
-  status: pending
+  file: crates/llm-api-proxy/tests/serve_remote.rs
+  description: An authenticated CONNECT to a loopback listener that is not in the route table returns 403 and that listener records no accepted connection.
+  status: passing 2026-10-16
   vacuity_guard: The decoy listener is verified reachable directly before the test request.
   negative_control: An authenticated CONNECT to a routed host succeeds.
   falsifying_mutation: Using the passthrough policy on the remote listener makes the decoy accept a connection.
@@ -183,35 +187,65 @@ Add the =serve-remote= subcommand: a TLS-first listener that intercepts only rou
 - test_name: raw_tls_mitm_local_connect_passthrough_unchanged
   file: crates/llm-api-proxy/tests/raw_tls_mitm.rs
   description: The local raw-tls-mitm listener still tunnels an unconfigured CONNECT target to the destination as before the policy refactor.
-  status: pending
+  status: passing 2026-10-16
   vacuity_guard: Asserts bytes written through the tunnel arrive at the loopback destination and the reply arrives back.
   negative_control: The remote listener in the same build refuses the same target (covered by serve_remote_refuses_unrouted_connect_without_dialing).
   falsifying_mutation: Defaulting the local listener to DenyUnrouted turns the test red.
   allowed_mocks: Loopback destination listener (blast-radius containment).
 
 - test_name: serve_remote_connect_over_tls_intercepts_routed_host
-  description: (Planned file: crates/llm-api-proxy/tests/serve_remote.rs.) A client speaking TLS to the listener, then CONNECT with a valid token to a routed host, then TLS to that host trusting only the proxy CA, reaches the simulated provider through interception.
-  status: pending
+  file: crates/llm-api-proxy/tests/serve_remote.rs
+  description: A client speaking TLS to the listener, then CONNECT with a valid token to a routed host, then TLS to that host trusting only the proxy CA, reaches the simulated provider through interception.
+  status: passing 2026-10-16
   vacuity_guard: The provider receives the exact request path and body; the client sees the provider's response.
   negative_control: A plaintext (non-TLS) CONNECT to the listener is refused.
   falsifying_mutation: Skipping the listener's TLS layer makes the plaintext negative control succeed.
   allowed_mocks: Loopback HTTPS provider simulator with the routed host name resolved to 127.0.0.1 by the test client (external determinism).
 
 - test_name: serve_remote_base_url_prefix_routes_to_provider_host
-  description: (Planned file: crates/llm-api-proxy/tests/serve_remote.rs.) A base-URL request to /p/<routed-host>/v1/messages with a valid token is forwarded to that provider host with the prefix stripped; /p/www.example.com/ is refused.
-  status: pending
+  file: crates/llm-api-proxy/tests/serve_remote.rs
+  description: A base-URL request to /p/<routed-host>/v1/messages with a valid token is forwarded to that provider host with the prefix stripped; /p/www.example.com/ is refused.
+  status: passing 2026-10-16
   vacuity_guard: Asserts the provider sees path /v1/messages and the forwarded body.
   negative_control: The unrouted prefix returns an error and the provider count is unchanged.
   falsifying_mutation: Forwarding the unstripped path makes the provider see /p/... and turns the test red.
   allowed_mocks: Loopback HTTPS provider simulator (external determinism).
 
 - test_name: serve_remote_rotate_ca_changes_fingerprint_and_rotated_at
-  description: (Planned file: crates/llm-api-proxy/tests/serve_remote.rs.) rotate-ca on the state directory produces a new key and certificate; after restart proxy-ca.json reports a different sha256 and a later rotated_at, and intercepted leaves chain to the new CA.
-  status: pending
+  file: crates/llm-api-proxy/tests/serve_remote.rs
+  description: rotate-ca on the state directory produces a new key and certificate; after restart proxy-ca.json reports a different sha256 and a later rotated_at, and intercepted leaves chain to the new CA.
+  status: passing 2026-10-16
   vacuity_guard: Asserts both fingerprints are well-formed and the new key file differs from the old one.
   negative_control: A restart without rotate-ca keeps the fingerprint.
   falsifying_mutation: Regenerating the certificate from the old key leaves the key unchanged and fails the key-differs assertion.
   allowed_mocks: none
+
+- test_name: serve_remote_reloads_rotated_ca_without_restart
+  file: crates/llm-api-proxy/tests/serve_remote.rs
+  description: rotate-ca on the state directory of a running serve-remote makes its next connections serve the new CA (proxy-ca.pem equals the new ca.pem, proxy-ca.json reports the new sha256) without a restart (Q14, rotation takes effect immediately).
+  status: passing 2026-10-16
+  vacuity_guard: proxy-ca.json is fetched before the rotation and its sha256 recorded, so the comparison is against the CA the process actually served.
+  negative_control: A listener handshake trusting only the old CA fails after the rotation.
+  falsifying_mutation: Building the listener's TLS acceptor once at bind time (no reload on a changed ca.json) keeps serving the old CA and turns the test red.
+  allowed_mocks: none
+
+- test_name: serve_remote_connect_tunnel_is_bound_to_its_connect_host
+  file: crates/llm-api-proxy/tests/serve_remote.rs
+  description: Inside an authenticated CONNECT tunnel to api.anthropic.com, an HTTP/1.1 request whose Host names another routed provider host or an unrouted host, an HTTP/2 stream whose :authority names another routed host, an absolute-form target naming a loopback decoy, and a tunnel whose TLS SNI names another routed host (with the tunnel's own Host) all fail without reaching anything upstream (421 for the host mismatches).
+  status: passing 2026-10-16
+  vacuity_guard: The second provider host is routed to the same counting simulator, so a misdirected request that was forwarded would be counted; the h2 cases assert ALPN h2 was negotiated.
+  negative_control: Each host's own tunnel is served (HTTP/1.1 to the second host, h2 to the first), and the provider count ends at exactly two.
+  falsifying_mutation: Not binding the tunnel to its CONNECT host (no tunnel_host on the interceptor context) serves the other routed host's request; dropping only the SNI check serves the SNI-mismatched tunnel.
+  allowed_mocks: Loopback HTTPS provider simulator and loopback decoy listener (external determinism, blast-radius containment).
+
+- test_name: serve_remote_refuses_unauthenticated_request_before_reading_its_body
+  file: crates/llm-api-proxy/tests/serve_remote.rs
+  description: A base-URL request that announces an 8 MB body and sends none of it is answered 407 (no token) or 401 (unknown token) at once, so the proxy authenticates on the head and never buffers an unauthenticated body.
+  status: passing 2026-10-16
+  vacuity_guard: The provider count stays zero for both refused requests.
+  negative_control: A valid-token request is forwarded with its body intact.
+  falsifying_mutation: Reading the body before authenticating makes the refused requests wait for the body and the test time out.
+  allowed_mocks: Loopback HTTPS provider simulator (external determinism).
 
 *** Key Source Files
 
@@ -219,8 +253,31 @@ Add the =serve-remote= subcommand: a TLS-first listener that intercepts only rou
 - crates/llm-api-proxy/src/mitm.rs - =TlsMitmProxy::bind=, =handle_connect_proxy_connection=, =handle_raw_tls_connection=, =tunnel_unconfigured_connect=, =issue_server_certificate=
 - crates/llm-api-proxy/src/remote/mod.rs - new =serve-remote= listener, =DeviceTokenVerifier=, =ConnectPolicy=
 - crates/llm-api-proxy/src/remote/ca.rs - CA state directory and rotation
+- crates/llm-api-proxy/src/remote/server.rs - new =serve-remote= listener (=RemoteProxyServer=, =RouteOverride=, =remote_routes=, =split_provider_prefix=)
+- crates/llm-api-proxy/src/remote/auth.rs - new =DeviceTokenVerifier=, =StaticTokenVerifier=, =proxy_credentials=, =authenticate=
+- crates/llm-api-proxy/src/remote/state.rs - new CA state directory (=CaStateDir=, =CaMetadata=, =ProxyCa=)
 - crates/llm-api-proxy/tests/serve_remote.rs - new integration tests
 - crates/llm-api-proxy/tests/raw_tls_mitm.rs - local passthrough regression
+- specs/LLM-Request-Capture.md - § Remote proxy service (=llm-api-proxy serve-remote=) documents the CLI
+
+*** Implementation Details
+
+- *Module layout.* =remote/state.rs= owns the CA state directory, =remote/auth.rs= device authentication, =remote/server.rs= the listener; =remote/ca.rs= (M0) is reused unchanged for generation, fingerprinting, inspection and =require_name_constrained=. =main.rs= only parses =serve-remote= / =serve-remote rotate-ca= and calls the library.
+- *=rotate-ca= placement.* It is a subcommand of =serve-remote= (=llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...=) rather than a top-level =llm-api-proxy rotate-ca=, keeping the remote proxy's operator surface under one command. =--public-name= is required on rotation so the new CA's constraints are stated explicitly rather than inferred from the old certificate.
+- *mitm.rs changes (minimal).* =TlsMitmProxy::bind= is split into a listener-independent =MitmInterceptor= (interception acceptor + shared per-connection context; =from_config= / =from_config_with_ca=) and the TCP listener, with no behaviour change. =ConnectPolicy= (=TunnelUnrouted= / =DenyUnrouted=) and =decide_connect= replace the inline route check in =handle_connect_proxy_connection=, which passes =TunnelUnrouted=. =handle_http11_connection= is split so =handle_http11_request= can serve a request the remote listener already read and re-addressed. A context flag =pin_upstream_origin= (set only by the remote listener) refuses any request whose upstream URL leaves its route's origin (absolute-form or scheme-relative targets): an authenticated device must not be able to steer the proxy, and in M2 its injected credentials, to an arbitrary host. The local listener keeps its historical behaviour (=raw_tls_mitm_local_connect_passthrough_unchanged= and the existing =raw_tls_mitm= suite).
+- *Listener flow.* TLS handshake (30 s timeout; leaf for the public names, ALPN =http/1.1=) -> one HTTP/1.1 request head (=read_http11_head=; head and body share a 120 s read deadline; =400= / =408= on failure) -> well-known GETs (no token) -> =authenticate= on the head -> body (=read_http11_body=, only after authentication, so an unauthenticated client cannot make the proxy buffer up to 16 MB) -> =CONNECT= (=decide_connect= with =DenyUnrouted=; =Intercept= -> =200= and =MitmInterceptor::serve_connect_tunnel= on the TLS stream, so the client nests a second TLS session for the provider host inside the listener's) or base-URL (=/p/<host>/<path>=). Inner tunnels offer h2 and HTTP/1.1. One request per listener connection, as in the local MITM's HTTP/1.1 path (=connection: close=).
+- *Tunnel binding.* =serve_connect_tunnel= sets =MitmProxyContext::tunnel_host= to the =CONNECT= host: an inner TLS SNI for another host closes the connection, and an inner request whose =Host= / =:authority= names another host (routed or not) is answered =421 Misdirected Request= (RFC 9110 §15.5.20, which also tells a client that coalesced the request to retry on a fresh connection) and never forwarded. Without it a device authenticated for one =CONNECT= target could reach every other routed host through the same tunnel. The local listener leaves =tunnel_host= unset.
+- *Status codes.* Missing =Proxy-Authorization= -> =407= with =Proxy-Authenticate: Bearer realm="agent-harbor-llm-proxy"=; malformed (bad scheme, bad base64, empty, over 1024 bytes, non-printable, duplicate header) or rejected (unknown / revoked / expired) -> =401= with =WWW-Authenticate=; verifier error -> =503=. This follows this milestone's deliverable (=407= missing, =401= unknown) for both =CONNECT= and base-URL mode, so a client can tell "no credential sent" (a relay fault) from "credential refused"; the alternative of keying the code on the mode instead (=407= for every =CONNECT= failure, =401= for every base-URL failure) was considered and not adopted. Unrouted =CONNECT= / unrouted =/p/= host -> =403=; base-URL path without the prefix or escaping the origin -> =404=; an inner tunnel request for another host -> =421=.
+- *=DeviceTokenVerifier=.* =fn verify(&self, &DeviceToken) -> BoxFuture<Result<TokenVerdict, VerifierError>>= (object-safe, =Send + Sync=), =TokenVerdict::{Accepted(DeviceIdentity), Rejected(Unknown|Revoked|Expired)}=, =VerifierError::Unavailable= -> fail closed. M3's server-introspection verifier implements the same trait (it can read the token through =DeviceToken::expose=). =DeviceToken= and =ProxyCredentials= redact the token in =Debug=; the token is never logged.
+- *Static token file.* One =<64 lowercase hex sha256> <device-id>= per line, =#= comments; duplicates and malformed lines are refused at start. Lookup is by digest only.
+- *=Proxy-Authorization= forms.* =Bearer <token>= and =Basic base64(<capture-session-id>:<token>)= (Q15); the user-name part is parsed into =AuthenticatedDevice::capture_session_id= but not validated until M2.
+- *CA state directory.* =load= (and generation/rotation) refuse a state directory writable by group or others or owned by another user (whoever can replace the key and certificate there controls the CA); =ca-key.pem= is opened =O_NOFOLLOW= and checked through the descriptor (regular file, owned by the effective user, no group/other bits); =ca.pem= must be exactly one =CERTIFICATE= PEM block, because it is served verbatim and certificate parsing alone skips a key block pasted next to it. First start generates =ca-key.pem= (=0600=), =ca.pem= (=0644=) and =ca.json= (=serde= =CaMetadata=, =deny_unknown_fields=); the directory is created =0700= when the proxy creates it. Each file is written to a fresh =O_EXCL= temp file at its final mode, synced and renamed into place, key first and =ca.json= last. =load= refuses: a partial directory (no silent regeneration over a pinned CA; =rotate-ca= recovers it), a key with group/other bits, a key that is not the certificate's (SPKI comparison), a certificate failing =require_name_constrained= against the configured public names or not permitting one of them, and a =ca.json= whose =sha256=, =not_after= or =name_constraints= differ from the certificate. =rotated_at= is the generation time and strictly increases across rotations even within clock resolution.
+- *Live reload.* Each new connection compares the on-disk =ca.json= with the CA in use; on a change it reloads the whole directory through =load= (fully re-checked) and rebuilds the listener acceptor and interceptor. A state that does not load (for example a rotation caught between its renames) keeps the current CA and logs why, and is retried on the next connection.
+- *Routes.* =remote_routes= maps every =remote_proxy_intercept_hosts()= entry to =https://<host>=; =--route HOST=URL= can only override an existing entry (=RouteNotIntercepted= otherwise). Startup also checks every routed host is permitted by the loaded CA.
+- *Extension points for M2.* Credential injection plugs into the interceptor's =AccountCacheCapture= (currently =Default= in =Generation::build=) or a successor fed by =AuthenticatedDevice=; capture-session issuance is a new well-known route next to the CA endpoints, and per-session logging can use the interceptor's =capture_tx= / =event_tx= sinks.
+- *Review hardening.* The review added the tunnel binding, authentication on the request head, and the state-directory / =ca.pem= checks above, with =serve_remote_connect_tunnel_is_bound_to_its_connect_host=, =serve_remote_refuses_unauthenticated_request_before_reading_its_body= and the =remote/state.rs= unit tests =load_refuses_ca_pem_carrying_anything_but_the_certificate= and =load_refuses_symlinked_key_and_group_writable_state_dir=. Each was checked to fail with its fix removed.
+- *Mutation checks run.* Bypassing =authenticate= and dialing a base-URL request before authenticating each made =serve_remote_rejects_missing_and_unknown_token_before_upstream_connection= fail (provider count non-zero); concatenating the key into the =proxy-ca.pem= response made =serve_remote_generates_ca_once_with_0600_key_and_never_serves_key= fail; never reloading a changed =ca.json= made =serve_remote_reloads_rotated_ca_without_restart= fail. Passing =TunnelUnrouted= on the remote listener made =serve_remote_refuses_unrouted_connect_without_dialing= fail (the decoy's =CONNECT= got =200=); passing =DenyUnrouted= on the local listener made =raw_tls_mitm_local_connect_passthrough_unchanged= fail (=403=); writing =ca-key.pem= at =0644= made =serve_remote_generates_ca_once_with_0600_key_and_never_serves_key= fail. The remote listener routes =ConnectDecision::Tunnel= through =tunnel_unconfigured_connect= rather than mapping it to =403=, so the policy value is the single control the first mutation exercises.
+- *Additional unit tests.* =remote/state.rs= (foreign key, mismatched metadata, unpermitted public name, partial state, group-readable key, monotonic =rotated_at=, extra PEM blocks in =ca.pem=, symlinked key, group-writable state directory), =remote/auth.rs= (header forms, malformed headers, redacted =Debug=, digest-only lookup, token-file validation), =remote/server.rs= (prefix splitting and origin-escape refusal, route table equals the intercepted set, override validation).
 
 ** M2: Credential Injection and Capture Sessions on the Proxy
 :PROPERTIES:

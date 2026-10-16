@@ -1,0 +1,780 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The `serve-remote` listener (`specs/Remote-LLM-Proxy.md` § The proxy
+//! service).
+//!
+//! # Connection flow
+//!
+//! 1. **TLS first.** Every connection starts with a TLS handshake on a leaf
+//!    for the proxy's public names, signed by its persistent CA, so
+//!    device-to-proxy traffic (including the device token) is encrypted even
+//!    on an untrusted network. Nothing is read before the handshake.
+//! 2. **One HTTP/1.1 request** is read inside that TLS session: first its
+//!    head; the body only once the request is authenticated (step 4), so an
+//!    unauthenticated client cannot make the proxy buffer a body.
+//! 3. `GET /.well-known/agent-harbor/proxy-ca.pem` and `.../proxy-ca.json` are
+//!    answered without a token: devices fetch the certificate before they can
+//!    verify anything, and both are public. The key is never served.
+//! 4. **Every other request is authenticated** through the
+//!    [`DeviceTokenVerifier`] before any route lookup or upstream dial:
+//!    `407` for a missing `Proxy-Authorization`, `401` for a malformed,
+//!    unknown, revoked or expired token, `503` when the verifier cannot
+//!    decide. No status is a fallback to an unauthenticated path.
+//! 5. `CONNECT host:port` to a routed provider host is answered `200` and the
+//!    TLS inside the tunnel is intercepted by the shared MITM request path
+//!    (`crate::mitm`). The tunnel is bound to `host`: an inner TLS SNI for
+//!    another host closes it, and an inner request (HTTP/1.1 `Host` or h2
+//!    `:authority`) for another host is answered `421` without being
+//!    forwarded. Any other target is refused with `403` without being
+//!    dialed ([`ConnectPolicy::DenyUnrouted`]).
+//! 6. Any other request is **base-URL mode**: `/p/<provider-host>/<path>` is
+//!    forwarded to `<provider-host>` as `/<path>`. A host outside the route
+//!    table is refused with `403`; a path without the prefix is `404`.
+//!
+//! # Routes
+//!
+//! The route table is exactly [`ah_domain_types::remote_proxy_intercept_hosts`],
+//! the function the CA's name constraints are generated from, so the proxy
+//! cannot route a host its CA cannot sign for. `--route HOST=URL` may only
+//! change the upstream of a host already in that table (tests point it at a
+//! loopback simulator); it can never add a host.
+//!
+//! # CA rotation
+//!
+//! The CA lives in a [`CaStateDir`]. Each new connection compares the
+//! on-disk `ca.json` with the CA in use; after `serve-remote rotate-ca` it
+//! reloads the directory (fully re-checked) and new connections use the new
+//! CA at once. A state that does not load keeps the current CA and logs why.
+//!
+//! # Extension points
+//!
+//! Requests reach the MITM request path only after [`authenticate`] produced
+//! an [`AuthenticatedDevice`]; credential injection and capture-session
+//! attribution hang off that value and the interceptor's existing
+//! account-bound header rewriting.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use anyhow::{Context as _, anyhow};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::crypto::aws_lc_rs;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+use super::auth::{AuthFailure, AuthenticatedDevice, DeviceTokenVerifier, authenticate};
+use super::ca::PublicName;
+use super::state::{CaMetadata, CaStateDir, CaStateError, ProxyCa, dns_name_permitted};
+use crate::mitm::{
+    ConnectDecision, ConnectPolicy, MitmInterceptor, MitmRoute, RawHttpRequest, TlsMitmConfig,
+    connect_authority_host, decide_connect, first_pem_cert_der, issue_server_certificate,
+    read_http11_body, read_http11_head, tunnel_unconfigured_connect, write_error_response,
+};
+
+/// Path of the published CA certificate (PEM).
+pub const WELL_KNOWN_CA_PEM: &str = "/.well-known/agent-harbor/proxy-ca.pem";
+/// Path of the published CA metadata ([`CaMetadata`] as JSON).
+pub const WELL_KNOWN_CA_JSON: &str = "/.well-known/agent-harbor/proxy-ca.json";
+/// Path prefix of base-URL requests: `/p/<provider-host>/<path>`.
+pub const BASE_URL_PREFIX: &str = "/p/";
+/// Authentication realm named in `407`/`401` challenges.
+pub const AUTH_REALM: &str = "agent-harbor-llm-proxy";
+
+/// How long a client may take to complete the listener's TLS handshake.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a client may take to send its request head and body.
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// An upstream override for one intercepted host (`--route HOST=URL`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteOverride {
+    /// The intercepted host whose upstream changes.
+    pub host: String,
+    /// The upstream base URL requests for that host are sent to.
+    pub upstream_base_url: String,
+}
+
+impl FromStr for RouteOverride {
+    type Err = RemoteProxyError;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let invalid = |reason: &'static str| RemoteProxyError::InvalidRoute {
+            route: input.to_string(),
+            reason,
+        };
+        let (host, url) = input.split_once('=').ok_or_else(|| invalid("expected HOST=URL"))?;
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            return Err(invalid("empty host"));
+        }
+        let parsed = reqwest::Url::parse(url.trim()).map_err(|_| invalid("URL does not parse"))?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err(invalid("URL must be http(s) with a host"));
+        }
+        Ok(Self {
+            host,
+            upstream_base_url: url.trim().to_string(),
+        })
+    }
+}
+
+/// Configuration of a remote proxy listener.
+pub struct RemoteProxyConfig {
+    /// Address to bind.
+    pub listen_addr: SocketAddr,
+    /// The CA state directory.
+    pub state_dir: PathBuf,
+    /// Names the listener is reachable under; its certificate covers them
+    /// and the CA permits them. At least one is required.
+    pub public_names: Vec<PublicName>,
+    /// Upstream overrides for intercepted hosts.
+    pub route_overrides: Vec<RouteOverride>,
+    /// Extra CA trusted only by the upstream client (for simulated providers).
+    pub upstream_ca_cert_path: Option<PathBuf>,
+    /// Decides whether a device token is valid.
+    pub verifier: Arc<dyn DeviceTokenVerifier>,
+}
+
+/// Errors starting a remote proxy.
+#[derive(Debug, thiserror::Error)]
+pub enum RemoteProxyError {
+    /// No `--public-name` was given.
+    #[error("serve-remote needs at least one --public-name for its listener certificate")]
+    NoPublicNames,
+    /// A `--route` value is malformed.
+    #[error("invalid --route {route:?}: {reason}")]
+    InvalidRoute {
+        /// The rejected value.
+        route: String,
+        /// What is wrong.
+        reason: &'static str,
+    },
+    /// A `--route` names a host the remote proxy does not intercept.
+    #[error(
+        "--route {0}: the remote proxy routes only the intercepted provider hosts \
+         (ah_domain_types::remote_proxy_intercept_hosts)"
+    )]
+    RouteNotIntercepted(String),
+    /// The CA state directory cannot be used.
+    #[error(transparent)]
+    State(#[from] CaStateError),
+    /// The listener's TLS material or interceptor cannot be built.
+    #[error("build listener TLS: {0:#}")]
+    Tls(anyhow::Error),
+    /// The address cannot be bound.
+    #[error("bind {addr}: {source}")]
+    Bind {
+        /// The address.
+        addr: SocketAddr,
+        /// The underlying error.
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// The remote proxy's route table: every intercepted host to its real
+/// `https://` origin, with `overrides` applied.
+pub fn remote_routes(
+    overrides: &[RouteOverride],
+) -> Result<HashMap<String, MitmRoute>, RemoteProxyError> {
+    let mut routes: HashMap<String, MitmRoute> = ah_domain_types::remote_proxy_intercept_hosts()
+        .into_iter()
+        .map(|host| {
+            (
+                host.to_string(),
+                MitmRoute {
+                    upstream_base_url: format!("https://{host}"),
+                    custom_backend_base_url: None,
+                },
+            )
+        })
+        .collect();
+    for route in overrides {
+        let entry = routes
+            .get_mut(&route.host)
+            .ok_or_else(|| RemoteProxyError::RouteNotIntercepted(route.host.clone()))?;
+        entry.upstream_base_url = route.upstream_base_url.clone();
+    }
+    Ok(routes)
+}
+
+/// Settings that do not change across CA rotations.
+struct Settings {
+    listen_addr: SocketAddr,
+    public_names: Vec<PublicName>,
+    routes: HashMap<String, MitmRoute>,
+    upstream_ca_cert_path: Option<PathBuf>,
+}
+
+/// Everything derived from one CA: the listener's TLS acceptor, the
+/// interceptor and the published metadata.
+struct Generation {
+    ca: ProxyCa,
+    ca_json: Vec<u8>,
+    listener_acceptor: TlsAcceptor,
+    interceptor: MitmInterceptor,
+}
+
+impl Generation {
+    fn build(ca: ProxyCa, settings: &Settings) -> anyhow::Result<Self> {
+        // The interceptor issues one leaf for every routed host; a CA that
+        // does not permit one of them would make every device reject it.
+        let constraints = &ca.metadata().name_constraints;
+        if let Some(host) =
+            settings.routes.keys().find(|host| !dns_name_permitted(constraints, host))
+        {
+            return Err(anyhow!(
+                "the CA does not permit routed host {host}; rotate the CA"
+            ));
+        }
+
+        let names: Vec<String> = settings.public_names.iter().map(ToString::to_string).collect();
+        let leaf = issue_server_certificate(ca.cert_pem(), ca.key_pem(), &names)
+            .context("issue listener certificate")?;
+        let ca_der = first_pem_cert_der(ca.cert_pem()).context("decode CA certificate")?;
+        let mut tls_config =
+            ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .context("configure listener TLS protocol versions")?
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![
+                        CertificateDer::from(leaf.cert_der),
+                        CertificateDer::from(ca_der),
+                    ],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_der)),
+                )
+                .context("build listener TLS config")?;
+        // The listener speaks HTTP/1.1 only: CONNECT and the base-URL request
+        // are parsed as HTTP/1.1. HTTP/2 is offered inside intercepted tunnels.
+        tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+        let interceptor = MitmInterceptor::from_config_with_ca(
+            TlsMitmConfig {
+                listen_addr: settings.listen_addr,
+                ca_cert_path: PathBuf::new(),
+                ca_key_path: PathBuf::new(),
+                routes: settings.routes.clone(),
+                upstream_ca_cert_path: settings.upstream_ca_cert_path.clone(),
+                enable_http2: true,
+                capture_tx: None,
+                event_tx: None,
+                request_shield_runtime: None,
+                response_rehydrator: None,
+                shield_event_tx: None,
+                pattern_event_tx: None,
+                allowlist: None,
+                plaintext_artifacts: None,
+                credential_broker: None,
+                request_record_tee: None,
+                capture_attribution: Default::default(),
+                account_cache: Default::default(),
+                monitor_bootstrap: None,
+                task_tracker: None,
+            },
+            ca.cert_pem(),
+            ca.key_pem(),
+        )?
+        .pin_upstream_origin();
+        let ca_json = serde_json::to_vec_pretty(ca.metadata()).context("serialise CA metadata")?;
+        Ok(Self {
+            ca,
+            ca_json,
+            listener_acceptor: TlsAcceptor::from(Arc::new(tls_config)),
+            interceptor,
+        })
+    }
+}
+
+struct Shared {
+    state: CaStateDir,
+    settings: Settings,
+    verifier: Arc<dyn DeviceTokenVerifier>,
+    current: RwLock<Arc<Generation>>,
+}
+
+impl Shared {
+    fn current(&self) -> Arc<Generation> {
+        self.current.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
+    /// The generation for a new connection, reloading the state directory
+    /// first if `ca.json` changed.
+    fn generation(&self) -> Arc<Generation> {
+        let current = self.current();
+        match self.state.read_metadata() {
+            Ok(on_disk) if &on_disk == current.ca.metadata() => current,
+            Ok(_) => self.reload(current),
+            Err(error) => {
+                tracing::warn!(%error, "cannot read CA metadata; keeping the current CA");
+                current
+            }
+        }
+    }
+
+    fn reload(&self, current: Arc<Generation>) -> Arc<Generation> {
+        let loaded = self
+            .state
+            .load(&self.settings.public_names)
+            .map_err(anyhow::Error::from)
+            .and_then(|ca| Generation::build(ca, &self.settings));
+        match loaded {
+            Ok(generation) => {
+                tracing::info!(
+                    previous_sha256 = %current.ca.metadata().sha256,
+                    sha256 = %generation.ca.metadata().sha256,
+                    "reloaded rotated CA"
+                );
+                let generation = Arc::new(generation);
+                *self.current.write().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    generation.clone();
+                generation
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "CA state changed but does not load; keeping the current CA"
+                );
+                current
+            }
+        }
+    }
+}
+
+/// A bound remote proxy listener.
+pub struct RemoteProxyServer {
+    listener: TcpListener,
+    shared: Arc<Shared>,
+    generated_ca: bool,
+}
+
+impl RemoteProxyServer {
+    /// Load (or, on first start, generate) the CA and bind the listener.
+    pub async fn bind(config: RemoteProxyConfig) -> Result<Self, RemoteProxyError> {
+        if config.public_names.is_empty() {
+            return Err(RemoteProxyError::NoPublicNames);
+        }
+        let settings = Settings {
+            listen_addr: config.listen_addr,
+            routes: remote_routes(&config.route_overrides)?,
+            public_names: config.public_names,
+            upstream_ca_cert_path: config.upstream_ca_cert_path,
+        };
+        let state = CaStateDir::new(config.state_dir);
+        let (ca, generated_ca) = state.load_or_generate(&settings.public_names)?;
+        let generation = Generation::build(ca, &settings).map_err(RemoteProxyError::Tls)?;
+        let listener = TcpListener::bind(config.listen_addr).await.map_err(|source| {
+            RemoteProxyError::Bind {
+                addr: config.listen_addr,
+                source,
+            }
+        })?;
+        Ok(Self {
+            listener,
+            shared: Arc::new(Shared {
+                state,
+                settings,
+                verifier: config.verifier,
+                current: RwLock::new(Arc::new(generation)),
+            }),
+            generated_ca,
+        })
+    }
+
+    /// The bound address (useful after binding port 0).
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    /// Metadata of the CA currently in use.
+    pub fn ca_metadata(&self) -> CaMetadata {
+        self.shared.current().ca.metadata().clone()
+    }
+
+    /// Whether [`RemoteProxyServer::bind`] generated the CA (first start).
+    pub fn generated_ca(&self) -> bool {
+        self.generated_ca
+    }
+
+    /// Accept and serve connections until the task is cancelled.
+    pub async fn run(self) -> anyhow::Result<()> {
+        loop {
+            let (stream, peer) = match self.listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    // Transient (for example EMFILE): keep serving.
+                    tracing::warn!(%error, "accept failed");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            let shared = self.shared.clone();
+            tokio::spawn(async move {
+                if let Err(error) = handle_connection(shared, stream, peer).await {
+                    tracing::debug!(%peer, error = %format!("{error:#}"), "remote proxy connection ended with an error");
+                }
+            });
+        }
+    }
+}
+
+async fn handle_connection(
+    shared: Arc<Shared>,
+    stream: TcpStream,
+    peer: SocketAddr,
+) -> anyhow::Result<()> {
+    let generation = shared.generation();
+    let mut tls = tokio::time::timeout(
+        TLS_HANDSHAKE_TIMEOUT,
+        generation.listener_acceptor.accept(stream),
+    )
+    .await
+    .map_err(|_| anyhow!("listener TLS handshake timed out"))?
+    .context("listener TLS handshake")?;
+
+    // The head and the body share one deadline. Only the head is read before
+    // the token is checked, so an unauthenticated client cannot make the
+    // proxy buffer a request body.
+    let read_deadline = tokio::time::Instant::now() + REQUEST_READ_TIMEOUT;
+    let read = tokio::time::timeout_at(read_deadline, read_http11_head(&mut tls)).await;
+    let head = request_read_step(&mut tls, read).await?;
+
+    // Public, token-free: the CA certificate and its metadata. Never the key.
+    if head.method.eq_ignore_ascii_case("GET") {
+        if head.target == WELL_KNOWN_CA_PEM {
+            let body = generation.ca.cert_pem().as_bytes();
+            return respond(
+                &mut tls,
+                200,
+                "OK",
+                &[("content-type", "application/x-pem-file")],
+                body,
+            )
+            .await;
+        }
+        if head.target == WELL_KNOWN_CA_JSON {
+            return respond(
+                &mut tls,
+                200,
+                "OK",
+                &[("content-type", "application/json")],
+                &generation.ca_json,
+            )
+            .await;
+        }
+    }
+
+    // Everything else is authenticated before its body is read and before
+    // any route lookup or dial.
+    let device = match authenticate(shared.verifier.as_ref(), &head.headers).await {
+        Ok(device) => device,
+        Err(failure) => {
+            tracing::info!(%peer, reason = failure.describe(), "refused unauthenticated request");
+            return respond_auth_failure(&mut tls, &failure).await;
+        }
+    };
+    tracing::debug!(%peer, device_id = %device.identity.device_id, method = %head.method, "authenticated request");
+
+    let read = tokio::time::timeout_at(read_deadline, read_http11_body(&mut tls, head)).await;
+    let request = request_read_step(&mut tls, read).await?;
+    if request.method.eq_ignore_ascii_case("CONNECT") {
+        serve_connect(&generation, tls, &request, &device).await
+    } else {
+        serve_base_url(&generation, tls, request, &device).await
+    }
+}
+
+/// Unwrap one step of reading the proxy request, answering `400` for a
+/// malformed request and `408` for one that missed its deadline.
+async fn request_read_step<T, W>(
+    writer: &mut W,
+    step: Result<anyhow::Result<T>, tokio::time::error::Elapsed>,
+) -> anyhow::Result<T>
+where
+    W: AsyncWrite + Unpin,
+{
+    match step {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => {
+            let _ = respond(writer, 400, "Bad Request", &[], b"malformed request").await;
+            Err(error.context("read proxy request"))
+        }
+        Err(_) => {
+            let _ = respond(writer, 408, "Request Timeout", &[], b"request timeout").await;
+            Err(anyhow!("proxy request read timed out"))
+        }
+    }
+}
+
+/// Answer an authenticated `CONNECT`: intercept a routed host, refuse
+/// anything else without dialing it.
+async fn serve_connect<S>(
+    generation: &Generation,
+    mut stream: S,
+    request: &RawHttpRequest,
+    device: &AuthenticatedDevice,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + AsyncWrite + Unpin,
+{
+    let decision = decide_connect(
+        generation.interceptor.routes(),
+        &request.target,
+        ConnectPolicy::DenyUnrouted,
+    );
+    match decision {
+        Ok(ConnectDecision::Intercept) => {
+            // `decide_connect` parsed the same authority, so this is present.
+            let host = connect_authority_host(&request.target)
+                .ok_or_else(|| anyhow!("CONNECT target is not host:port"))?;
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .context("write CONNECT response")?;
+            // The tunnel is bound to the host it was authorised for: neither
+            // the inner SNI nor any request's Host may name another one.
+            generation.interceptor.serve_connect_tunnel(stream, &host).await
+        }
+        // Unreachable under `DenyUnrouted`. The policy alone decides, so the
+        // listener's behaviour cannot drift from the policy it names.
+        Ok(ConnectDecision::Tunnel) => {
+            tunnel_unconfigured_connect(stream, request.target.trim()).await
+        }
+        Ok(ConnectDecision::Deny) => {
+            tracing::info!(
+                device_id = %device.identity.device_id,
+                target = %request.target,
+                "refused CONNECT to an unrouted host"
+            );
+            respond(
+                &mut stream,
+                403,
+                "Forbidden",
+                &[],
+                b"CONNECT target is not a provider host routed by this proxy",
+            )
+            .await
+        }
+        Err(_) => {
+            respond(
+                &mut stream,
+                400,
+                "Bad Request",
+                &[],
+                b"CONNECT target is not host:port",
+            )
+            .await
+        }
+    }
+}
+
+/// Answer an authenticated base-URL request (`/p/<provider-host>/<path>`).
+async fn serve_base_url<S>(
+    generation: &Generation,
+    mut stream: S,
+    mut request: RawHttpRequest,
+    device: &AuthenticatedDevice,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + AsyncWrite + Unpin,
+{
+    let Some((host, path)) = split_provider_prefix(&request.target) else {
+        return respond(
+            &mut stream,
+            404,
+            "Not Found",
+            &[],
+            b"base-URL requests use /p/<provider-host>/<path>",
+        )
+        .await;
+    };
+    if !generation.interceptor.routes().contains_key(&host) {
+        tracing::info!(
+            device_id = %device.identity.device_id,
+            host = %host,
+            "refused base-URL request to an unrouted host"
+        );
+        return respond(
+            &mut stream,
+            403,
+            "Forbidden",
+            &[],
+            b"provider host is not routed by this proxy",
+        )
+        .await;
+    }
+    request.host = host;
+    request.target = path;
+    if let Err(error) = generation.interceptor.serve_http11_request(&mut stream, request).await {
+        let _ = write_error_response(&mut stream, 502, "Bad Gateway").await;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Split `/p/<host>/<path>` into the lowercase host and the origin-form path
+/// (`/` when empty; the query is kept).
+///
+/// Returns `None` for a target without the prefix, with an empty host, or
+/// whose path could resolve to another origin (a scheme-relative `//...` or a
+/// backslash, which WHATWG URL parsing treats as `/` for `https`:
+/// <https://url.spec.whatwg.org/#special-scheme>).
+pub(crate) fn split_provider_prefix(target: &str) -> Option<(String, String)> {
+    let rest = target.strip_prefix(BASE_URL_PREFIX)?;
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (host, tail) = rest.split_at(end);
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let path = if tail.starts_with('/') {
+        tail.to_string()
+    } else {
+        format!("/{tail}")
+    };
+    if path.starts_with("//") || path.contains('\\') {
+        return None;
+    }
+    // Belt and braces: resolving the path must stay on the base origin.
+    let base = reqwest::Url::parse("https://provider.invalid/").ok()?;
+    let joined = base.join(&path).ok()?;
+    if joined.origin() != base.origin() {
+        return None;
+    }
+    Some((host, path))
+}
+
+async fn respond_auth_failure<W>(writer: &mut W, failure: &AuthFailure) -> anyhow::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let challenge = format!("Bearer realm=\"{AUTH_REALM}\"");
+    let body = failure.describe().as_bytes();
+    match failure {
+        AuthFailure::Missing => {
+            respond(
+                writer,
+                407,
+                "Proxy Authentication Required",
+                &[("proxy-authenticate", &challenge)],
+                body,
+            )
+            .await
+        }
+        AuthFailure::Malformed(_) | AuthFailure::Rejected(_) => {
+            let challenge = format!("{challenge}, error=\"invalid_token\"");
+            respond(
+                writer,
+                401,
+                "Unauthorized",
+                &[("www-authenticate", &challenge)],
+                body,
+            )
+            .await
+        }
+        AuthFailure::Unavailable => respond(writer, 503, "Service Unavailable", &[], body).await,
+    }
+}
+
+/// Write a complete response and close the connection.
+async fn respond<W>(
+    writer: &mut W,
+    status: u16,
+    reason: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> anyhow::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-length: {}\r\nconnection: close\r\n",
+        body.len()
+    );
+    if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
+        head.push_str("content-type: text/plain; charset=utf-8\r\n");
+    }
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    writer.write_all(head.as_bytes()).await?;
+    writer.write_all(body).await?;
+    writer.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_provider_prefix_strips_prefix_and_keeps_query() {
+        assert_eq!(
+            split_provider_prefix("/p/API.Anthropic.com/v1/messages?beta=true"),
+            Some((
+                "api.anthropic.com".to_string(),
+                "/v1/messages?beta=true".to_string()
+            ))
+        );
+        assert_eq!(
+            split_provider_prefix("/p/api.openai.com"),
+            Some(("api.openai.com".to_string(), "/".to_string()))
+        );
+        assert_eq!(
+            split_provider_prefix("/p/api.openai.com?x=1"),
+            Some(("api.openai.com".to_string(), "/?x=1".to_string()))
+        );
+    }
+
+    #[test]
+    fn split_provider_prefix_refuses_targets_that_leave_the_origin() {
+        for target in [
+            "/v1/messages",
+            "/p/",
+            "/p//v1",
+            "/p/api.anthropic.com//www.example.com/x",
+            "/p/api.anthropic.com/\\www.example.com/x",
+            "https://www.example.com/p/api.anthropic.com/x",
+        ] {
+            assert_eq!(split_provider_prefix(target), None, "{target:?}");
+        }
+    }
+
+    #[test]
+    fn remote_routes_cover_exactly_the_intercepted_hosts() {
+        let routes = remote_routes(&[]).expect("routes");
+        let hosts: std::collections::BTreeSet<&str> = routes.keys().map(String::as_str).collect();
+        let expected: std::collections::BTreeSet<&str> =
+            ah_domain_types::remote_proxy_intercept_hosts().into_iter().collect();
+        assert_eq!(hosts, expected);
+        for (host, route) in &routes {
+            assert_eq!(route.upstream_base_url, format!("https://{host}"));
+        }
+
+        let overridden = remote_routes(&["api.anthropic.com=https://localhost:1"
+            .parse::<RouteOverride>()
+            .expect("route")])
+        .expect("override");
+        assert_eq!(
+            overridden["api.anthropic.com"].upstream_base_url,
+            "https://localhost:1"
+        );
+        assert_eq!(overridden.len(), routes.len());
+
+        let error = remote_routes(&["www.example.com=https://localhost:1"
+            .parse::<RouteOverride>()
+            .expect("route")])
+        .expect_err("non-intercepted host");
+        assert!(matches!(error, RemoteProxyError::RouteNotIntercepted(_)));
+        assert!("api.anthropic.com".parse::<RouteOverride>().is_err());
+        assert!("api.anthropic.com=ftp://x".parse::<RouteOverride>().is_err());
+    }
+}
