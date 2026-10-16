@@ -47,7 +47,8 @@ use ah_agents::AgentLaunchConfig;
 use ah_agents::agent_compaction::launch::codex_hook_trust_hash;
 use ah_agents::notification_capability::hook::install_cline_hook;
 use ah_agents::notification_capability::{
-    CLINE_AGENT_KEY, NotificationHookLaunch, notification_capability_for_key,
+    BOUND_DATABASE_ENV, BOUND_SESSION_ENV, BOUND_TENANT_ENV, CLINE_AGENT_KEY, HookBinding,
+    NotificationHookLaunch, notification_capability_for_key,
 };
 use ah_agents::traits::AgentExecutor;
 use ah_notification_routing::{
@@ -216,15 +217,55 @@ impl Fixture {
         path
     }
 
-    fn hook_launch(&self, version: &str) -> NotificationHookLaunch {
-        NotificationHookLaunch::new(&self.ah, Some(version.to_string()))
+    /// The hook launch Agent Harbor hands an adapter: for `session_id`, this
+    /// fixture's database and its organization when `bound` (what `ah agent
+    /// start` does since the hook is bound at install time), or unbound (the
+    /// environment fallback).
+    fn hook_launch(&self, version: &str, session_id: &str, bound: bool) -> NotificationHookLaunch {
+        let launch = NotificationHookLaunch::new(&self.ah, Some(version.to_string()));
+        if bound {
+            launch.bound_to(
+                HookBinding::new(session_id, &self.database)
+                    .and_then(|binding| binding.with_tenant(ORG))
+                    .expect("valid binding"),
+            )
+        } else {
+            launch
+        }
     }
 
-    /// Install the hook for `agent` the way Agent Harbor does, and stand up
-    /// the fake agent that runs it inside `session_id`.
+    /// Install the hook for `agent` the way Agent Harbor does — bound to
+    /// `session_id`, in the agent home named `home` — and stand up the fake
+    /// agent that runs it inside `session_id`.
     async fn install(&self, agent: Agent, session_id: &str, log: &mut TestLog) -> FakeAgent {
-        let home = self.path(&format!("{}-home", agent.name()));
-        let work = self.path(&format!("{}-work", agent.name()));
+        self.install_with(
+            agent,
+            session_id,
+            Install {
+                home: format!("{}-home", agent.name()),
+                bound: true,
+                environment: LaunchEnvironment::Ambient,
+                gemini_strict_sanitization: false,
+            },
+            log,
+        )
+        .await
+    }
+
+    async fn install_with(
+        &self,
+        agent: Agent,
+        session_id: &str,
+        install: Install,
+        log: &mut TestLog,
+    ) -> FakeAgent {
+        let home = self.path(&install.home);
+        let work = self.path(&format!("{}-work", install.home));
+        let launch = |version| self.hook_launch(version, session_id, install.bound);
+        // The variables the agent process is launched with, which the hook it
+        // runs inherits: what the adapter set (`Some`) or removed (`None`) on
+        // the agent command.
+        let mut agent_process_env: Vec<(String, Option<String>)> = Vec::new();
         let hook = match agent {
             Agent::Codex => {
                 let config = AgentLaunchConfig::new(&home)
@@ -232,11 +273,12 @@ impl Fixture {
                     .api_key("test-key")
                     .copy_credentials(false)
                     .interactive(false)
-                    .notification_hook(self.hook_launch(CODEX_VERSION));
+                    .notification_hook(launch(CODEX_VERSION));
                 let cmd = ah_agents::codex().prepare_launch(config).await.expect("Codex launch");
                 let args: Vec<String> =
                     cmd.as_std().get_args().map(|a| a.to_string_lossy().to_string()).collect();
                 log.record(format!("codex launch args: {args:?}"));
+                agent_process_env = explicit_environment(&cmd);
                 InstalledHook::Codex(CodexHooks::from_args(&args))
             }
             Agent::Gemini => {
@@ -245,8 +287,11 @@ impl Fixture {
                     .api_key("test-key")
                     .copy_credentials(false)
                     .interactive(false)
-                    .notification_hook(self.hook_launch(GEMINI_VERSION));
-                ah_agents::gemini().prepare_launch(config).await.expect("Gemini CLI launch");
+                    .notification_hook(launch(GEMINI_VERSION));
+                let cmd =
+                    ah_agents::gemini().prepare_launch(config).await.expect("Gemini CLI launch");
+                agent_process_env = explicit_environment(&cmd);
+                log.record(format!("gemini launch env: {agent_process_env:?}"));
                 let settings =
                     std::fs::read_to_string(home.join(".gemini/settings.json")).expect("settings");
                 log.record(format!("gemini settings.json: {settings}"));
@@ -272,42 +317,173 @@ impl Fixture {
                 let hooks_dir = home.join(".cline").join("hooks");
                 let capability =
                     notification_capability_for_key(CLINE_AGENT_KEY, Some(CLINE_VERSION));
-                install_cline_hook(&hooks_dir, &capability, &self.hook_launch(CLINE_VERSION))
+                install_cline_hook(&hooks_dir, &capability, &launch(CLINE_VERSION))
                     .expect("install the Cline hook")
                     .expect("a verified Cline version gets the hook");
                 InstalledHook::Cline(hooks_dir)
             }
         };
-        FakeAgent {
-            hook,
-            environment: vec![
-                ("AH_SESSION_ID".into(), session_id.to_string()),
-                ("AH_TENANT_ID".into(), ORG.to_string()),
+        // The session environment as the launch path leaves it to the agent.
+        let session_environment = match install.environment {
+            LaunchEnvironment::Ambient => vec![
+                ("AH_SESSION_ID".to_string(), session_id.to_string()),
                 (
-                    "AH_HOME".into(),
+                    "AH_HOME".to_string(),
                     self.database.parent().unwrap().display().to_string(),
                 ),
                 (
-                    "AH_DAEMON_DB_PATH".into(),
+                    "AH_DAEMON_DB_PATH".to_string(),
                     self.database.display().to_string(),
                 ),
-                ("HOME".into(), home.display().to_string()),
-                (
-                    "XDG_CONFIG_HOME".into(),
-                    home.join(".config").display().to_string(),
-                ),
-                (
-                    "XDG_STATE_HOME".into(),
-                    home.join(".state").display().to_string(),
-                ),
-                (
-                    "XDG_DATA_HOME".into(),
-                    home.join(".data").display().to_string(),
-                ),
             ],
+            // `INTERNAL_ENV_VARS` (crates/ah-cli/src/agent/start.rs) scrubs
+            // these from every agent `ah agent start` launches, and only the
+            // sandbox and recorder paths re-add `AH_SESSION_ID`; `AH_TENANT_ID`
+            // is not scrubbed. The daemon database here is under a custom
+            // `AH_HOME`, so the default the hook would compute — under the
+            // agent's `HOME` — is not it.
+            LaunchEnvironment::AgentStart => Vec::new(),
+        };
+        let mut environment = vec![("AH_TENANT_ID".to_string(), ORG.to_string())];
+        environment.extend(session_environment);
+        environment.extend([
+            ("HOME".to_string(), home.display().to_string()),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                home.join(".config").display().to_string(),
+            ),
+            (
+                "XDG_STATE_HOME".to_string(),
+                home.join(".state").display().to_string(),
+            ),
+            (
+                "XDG_DATA_HOME".to_string(),
+                home.join(".data").display().to_string(),
+            ),
+        ]);
+        let mut removed: Vec<String> =
+            SESSION_VARIABLES.iter().map(|name| name.to_string()).collect();
+        for (name, value) in agent_process_env {
+            environment.retain(|(key, _)| *key != name);
+            match value {
+                Some(value) => environment.push((name, value)),
+                None => removed.push(name),
+            }
+        }
+        FakeAgent {
+            hook,
+            environment,
+            removed,
+            gemini_strict_sanitization: install.gemini_strict_sanitization,
             work,
         }
     }
+}
+
+/// Every variable a hook could find its session or database in. The fake
+/// agent removes them from the test process's own environment before it
+/// applies the launch's, so a value the test runner happens to carry never
+/// stands in for one the launch did not provide.
+const SESSION_VARIABLES: [&str; 7] = [
+    "AH_SESSION_ID",
+    "AH_TENANT_ID",
+    "AH_HOME",
+    "AH_DAEMON_DB_PATH",
+    BOUND_SESSION_ENV,
+    BOUND_DATABASE_ENV,
+    BOUND_TENANT_ENV,
+];
+
+/// The environment a launch path leaves the agent, and so its hooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchEnvironment {
+    /// The session variables are present (a recorder or sandbox launch with
+    /// the default `AH_HOME`).
+    Ambient,
+    /// What `ah agent start` leaves on its direct launch paths: no
+    /// `AH_SESSION_ID`, no `AH_HOME`, no `AH_DAEMON_DB_PATH`.
+    AgentStart,
+}
+
+/// How [`Fixture::install_with`] installs a hook.
+struct Install {
+    /// The agent home's directory name; two sessions given the same name
+    /// share one home, as Agent Harbor's managed agent homes are shared.
+    home: String,
+    /// Whether the hook is bound to its session at install time.
+    bound: bool,
+    environment: LaunchEnvironment,
+    /// Run the hook in the environment Gemini CLI's strict sanitization mode
+    /// leaves it (see [`gemini_strict_hook_environment`]).
+    gemini_strict_sanitization: bool,
+}
+
+/// The variables the adapter set or removed on the agent command.
+fn explicit_environment(cmd: &tokio::process::Command) -> Vec<(String, Option<String>)> {
+    cmd.as_std()
+        .get_envs()
+        .map(|(key, value)| {
+            (
+                key.to_string_lossy().to_string(),
+                value.map(|value| value.to_string_lossy().to_string()),
+            )
+        })
+        .collect()
+}
+
+/// What Gemini CLI's strict sanitization mode (on whenever `GITHUB_SHA` is set
+/// or `SURFACE=Github`) leaves of the environment it hands a command hook:
+/// every `GEMINI_CLI_` and `GIT_CONFIG_` name, and the always-allowed names;
+/// everything else — `AH_TENANT_ID` and `AH_SESSION_ID` included — is
+/// redacted. Transcribed from `shouldRedactEnvironmentVariable` and
+/// `ALWAYS_ALLOWED_ENVIRONMENT_VARIABLES`
+/// (third-party/gemini-cli/packages/core/src/services/environmentSanitization.ts),
+/// minus the value patterns, which only redact more and never touch a
+/// `GEMINI_CLI_` name.
+fn gemini_strict_hook_environment(environment: Vec<(String, String)>) -> Vec<(String, String)> {
+    const ALWAYS_ALLOWED: [&str; 32] = [
+        "PATH",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "PATHEXT",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "SYSTEMDRIVE",
+        "HOME",
+        "LANG",
+        "SHELL",
+        "TMPDIR",
+        "USER",
+        "LOGNAME",
+        "TERM",
+        "COLORTERM",
+        "ADDITIONAL_CONTEXT",
+        "AVAILABLE_LABELS",
+        "BRANCH_NAME",
+        "DESCRIPTION",
+        "EVENT_NAME",
+        "GITHUB_ENV",
+        "IS_PULL_REQUEST",
+        "ISSUES_TO_TRIAGE",
+        "ISSUE_BODY",
+        "ISSUE_NUMBER",
+        "ISSUE_TITLE",
+        "PULL_REQUEST_NUMBER",
+        "REPOSITORY",
+        "TITLE",
+        "TRIGGERING_ACTOR",
+    ];
+    environment
+        .into_iter()
+        .filter(|(key, _)| {
+            let key = key.to_uppercase();
+            key.starts_with("GEMINI_CLI_")
+                || key.starts_with("GIT_CONFIG_")
+                || ALWAYS_ALLOWED.contains(&key.as_str())
+        })
+        .collect()
 }
 
 /// Codex's `-c hooks={…}` override, read back the way Codex reads it.
@@ -380,6 +556,11 @@ enum InstalledHook {
 struct FakeAgent {
     hook: InstalledHook,
     environment: Vec<(String, String)>,
+    /// Variables removed from the hook's inherited environment first.
+    removed: Vec<String>,
+    /// Whether the agent filters the hook's environment as Gemini CLI does in
+    /// strict sanitization mode.
+    gemini_strict_sanitization: bool,
     work: PathBuf,
 }
 
@@ -440,14 +621,34 @@ impl FakeAgent {
             shell.arg("-c").arg(command);
             shell
         };
-        process
-            .current_dir(&self.work)
-            .env_remove("RUST_LOG")
-            .env_remove("AH_LOG_FILE")
-            .envs(self.environment.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        process.current_dir(&self.work);
+        if self.gemini_strict_sanitization {
+            // The environment the agent process has, filtered the way
+            // Gemini CLI's hook runner filters it before spawning the hook.
+            let mut agent_environment: Vec<(String, String)> = std::env::vars()
+                .filter(|(key, _)| {
+                    !self.removed.contains(key) && key != "RUST_LOG" && key != "AH_LOG_FILE"
+                })
+                .collect();
+            for (key, value) in &self.environment {
+                agent_environment.retain(|(existing, _)| existing != key);
+                agent_environment.push((key.clone(), value.clone()));
+            }
+            let mut hook_environment = gemini_strict_hook_environment(agent_environment);
+            // hookRunner.ts adds this after sanitizing.
+            hook_environment.push((
+                "GEMINI_PROJECT_DIR".to_string(),
+                self.work.display().to_string(),
+            ));
+            process.env_clear().envs(hook_environment);
+        } else {
+            process.env_remove("RUST_LOG").env_remove("AH_LOG_FILE");
+            for name in &self.removed {
+                process.env_remove(name);
+            }
+            process.envs(self.environment.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        }
+        process.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = process.spawn().expect("spawn the hook");
         child
             .stdin
@@ -915,4 +1116,213 @@ async fn test_hook_preserves_the_trust_label() {
             }
         }
     }
+}
+
+/// Regression: the installed hook delivers in the environment `ah agent
+/// start` actually leaves the agent — no `AH_SESSION_ID`, no `AH_HOME`, no
+/// `AH_DAEMON_DB_PATH`, with the session's database under a custom `AH_HOME`
+/// — because the launcher binds it to its session at install time. Before the
+/// binding, every one of these hook runs answered `{}` and the queue was
+/// never drained.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_bound_hook_delivers_without_the_session_environment() {
+    let mut log = TestLog::new("hook-bound-without-session-env");
+    let fixture = Fixture::new().await;
+
+    for agent in Agent::ALL {
+        let session = format!("ses-bound-{}", agent.name());
+        fixture.record_session(&session).await;
+        let fake = fixture
+            .install_with(
+                agent,
+                &session,
+                Install {
+                    home: format!("{}-agent-start-home", agent.name()),
+                    bound: true,
+                    environment: LaunchEnvironment::AgentStart,
+                    gemini_strict_sanitization: false,
+                },
+                &mut log,
+            )
+            .await;
+        log.record(format!(
+            "{agent:?} hook environment: {:?}",
+            fake.environment
+        ));
+        for (name, _) in &fake.environment {
+            assert!(
+                !["AH_SESSION_ID", "AH_HOME", "AH_DAEMON_DB_PATH"].contains(&name.as_str()),
+                "{agent:?}: the launch environment must not name the session or its database: \
+                 {name}"
+            );
+        }
+
+        let summary = format!("{} reviewer finished: bound delivery", agent.name());
+        fixture.append(&session, &summary).await;
+        let mut transcript = String::new();
+        let request = fake.tool_call(1, "test result: ok", &mut transcript);
+        log.record(format!(
+            "{agent:?} transcript:\n{transcript}\nrequest: {}",
+            request.body
+        ));
+        assert_eq!(
+            occurrences(&request.body.to_string(), &summary),
+            1,
+            "{agent:?}: the queued event must reach the next request without the session \
+             environment; request {}",
+            request.body
+        );
+    }
+}
+
+/// Agent Harbor's managed Gemini home — and with it `settings.json` — is
+/// shared by every Gemini session. Two sessions launched into one home get one
+/// hook between them, and each agent's hook drains its own session's queue
+/// only: a session id written into the shared file would hand one session's
+/// events to the other agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_sessions_sharing_a_gemini_home_drain_only_their_own_queue() {
+    let mut log = TestLog::new("hook-shared-gemini-home");
+    let fixture = Fixture::new().await;
+    let mut fakes = Vec::new();
+    for session in ["ses-shared-a", "ses-shared-b"] {
+        fixture.record_session(session).await;
+        let fake = fixture
+            .install_with(
+                Agent::Gemini,
+                session,
+                Install {
+                    home: "gemini-shared-home".to_string(),
+                    bound: true,
+                    environment: LaunchEnvironment::AgentStart,
+                    gemini_strict_sanitization: false,
+                },
+                &mut log,
+            )
+            .await;
+        fakes.push((session, fake));
+    }
+    // The second launch's settings: still exactly one AfterTool hook.
+    let settings: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture.path("gemini-shared-home").join(".gemini/settings.json"))
+            .expect("settings"),
+    )
+    .expect("settings JSON");
+    assert_eq!(
+        settings["hooks"]["AfterTool"].as_array().map(Vec::len),
+        Some(1),
+        "one session-independent hook for every session: {settings}"
+    );
+
+    for (session, _) in &fakes {
+        fixture.append(session, &format!("event for {session}")).await;
+    }
+    for (session, fake) in &fakes {
+        let mut transcript = String::new();
+        let body = fake.tool_call(1, "ok", &mut transcript).body.to_string();
+        log.record(format!(
+            "{session} transcript:\n{transcript}\nrequest: {body}"
+        ));
+        for (other, _) in &fakes {
+            assert_eq!(
+                occurrences(&body, &format!("event for {other}")),
+                usize::from(other == session),
+                "{session}'s agent must receive its own event and never {other}'s: {body}"
+            );
+        }
+    }
+}
+
+/// The environment fallback is kept: an unbound hook inside a session whose
+/// environment names the session and its database still delivers.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_unbound_hook_falls_back_to_the_session_environment() {
+    let mut log = TestLog::new("hook-unbound-fallback");
+    let fixture = Fixture::new().await;
+
+    for agent in Agent::ALL {
+        let session = format!("ses-unbound-{}", agent.name());
+        fixture.record_session(&session).await;
+        let fake = fixture
+            .install_with(
+                agent,
+                &session,
+                Install {
+                    home: format!("{}-unbound-home", agent.name()),
+                    bound: false,
+                    environment: LaunchEnvironment::Ambient,
+                    gemini_strict_sanitization: false,
+                },
+                &mut log,
+            )
+            .await;
+        let summary = format!("{} reviewer finished: environment delivery", agent.name());
+        fixture.append(&session, &summary).await;
+        let mut transcript = String::new();
+        let request = fake.tool_call(1, "ok", &mut transcript);
+        log.record(format!(
+            "{agent:?} transcript:\n{transcript}\nrequest: {}",
+            request.body
+        ));
+        assert_eq!(
+            occurrences(&request.body.to_string(), &summary),
+            1,
+            "{agent:?}: an unbound hook finds its session in the environment: {}",
+            request.body
+        );
+    }
+}
+
+/// Gemini CLI's strict sanitization mode (`GITHUB_SHA` set, or
+/// `SURFACE=Github`) redacts every variable outside a short allowlist from a
+/// command hook's environment — `AH_TENANT_ID` included — but never a
+/// `GEMINI_CLI_` name. The launch binds the session, its database **and its
+/// organization** under that prefix, so a session in a non-default
+/// organization still gets its events; without the bound organization the hook
+/// would resolve the session in the default tenant and find nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_gemini_strict_sanitization_keeps_the_session_binding() {
+    let mut log = TestLog::new("hook-gemini-strict-sanitization");
+    let fixture = Fixture::new().await;
+    assert_ne!(
+        ORG,
+        ah_local_db::DEFAULT_TENANT_ID,
+        "the session must be in a non-default organization for this to test anything"
+    );
+    let session = "ses-gemini-strict";
+    fixture.record_session(session).await;
+    let fake = fixture
+        .install_with(
+            Agent::Gemini,
+            session,
+            Install {
+                home: "gemini-strict-home".to_string(),
+                bound: true,
+                environment: LaunchEnvironment::AgentStart,
+                gemini_strict_sanitization: true,
+            },
+            &mut log,
+        )
+        .await;
+    log.record(format!("agent environment: {:?}", fake.environment));
+    assert!(
+        fake.environment.iter().any(|(name, _)| name == "AH_TENANT_ID"),
+        "the agent itself has AH_TENANT_ID; only the hook's sanitized environment loses it"
+    );
+
+    let summary = "gemini reviewer finished: strict sanitization";
+    fixture.append(session, summary).await;
+    let mut transcript = String::new();
+    let request = fake.tool_call(1, "ok", &mut transcript);
+    log.record(format!(
+        "transcript:\n{transcript}\nrequest: {}",
+        request.body
+    ));
+    assert_eq!(
+        occurrences(&request.body.to_string(), summary),
+        1,
+        "the queued event must reach the next request through Gemini's strict hook \
+         environment; request {}",
+        request.body
+    );
 }

@@ -15,9 +15,10 @@
 //! Channel). This module holds the parts that need no IMAP client and no
 //! server:
 //!
-//! * [`RawMailboxReader`] — the mailbox seam: fetch the unseen raw messages,
-//!   mark one seen. The IMAP implementation lives with the async IMAP client in
-//!   `ah-bot-manager`, wired by the server (`ah_rest_server::inbound_email::imap`).
+//! * [`RawMailboxReader`] / [`RawMailboxSession`] — the mailbox seam: open one
+//!   session per poll, fetch the unseen raw messages, mark each one seen. The
+//!   IMAP implementation lives with the async IMAP client in `ah-bot-manager`,
+//!   wired by the server (`ah_rest_server::inbound_email::imap`).
 //! * [`original_recipient`] — the routing key of a message in the catch-all
 //!   mailbox (below).
 //! * [`parse_inbound_email`] — the `InboundEmail` shape the login correlation
@@ -107,16 +108,38 @@ pub enum MailboxError {
 }
 
 /// The raw-mailbox read seam. In production an IMAP-backed reader (TLS by
-/// default) runs `UID SEARCH UNSEEN` + `UID FETCH BODY.PEEK[]` and
-/// `UID STORE +FLAGS (\Seen)`; tests substitute a fake IMAP server.
+/// default) logs in once per poll and runs `UID SEARCH UNSEEN` +
+/// `UID FETCH BODY.PEEK[]` and `UID STORE +FLAGS (\Seen)` on that one session;
+/// tests substitute a fake IMAP server.
 #[async_trait]
 pub trait RawMailboxReader: Send + Sync {
-    /// Fetch the currently unseen raw messages, without marking them seen.
-    async fn fetch_unseen(&self) -> Result<Vec<RawInboundMessage>, MailboxError>;
+    /// Open one authenticated session (one connection, one login) for a poll
+    /// cycle. Fetching and marking messages seen both go through it, because
+    /// mail providers throttle or lock out an account that logs in repeatedly.
+    async fn open(&self) -> Result<Box<dyn RawMailboxSession>, MailboxError>;
+}
+
+/// One authenticated mailbox session, opened by [`RawMailboxReader::open`] for
+/// a single poll cycle. Messages are identified by UID throughout, which stays
+/// stable while the session marks others seen (sequence numbers do not survive
+/// an expunge by another client).
+///
+/// A session is never reconnected: after any error the caller stops using it
+/// and ends the cycle, so messages it has not marked stay unseen for the next
+/// poll, which opens a fresh session.
+#[async_trait]
+pub trait RawMailboxSession: Send {
+    /// Fetch the currently unseen raw messages, oldest first, without marking
+    /// them seen.
+    async fn fetch_unseen(&mut self) -> Result<Vec<RawInboundMessage>, MailboxError>;
 
     /// Mark a message consumed (IMAP `\Seen`) so a later poll does not deliver
     /// it again. Idempotent.
-    async fn mark_seen(&self, uid: u32) -> Result<(), MailboxError>;
+    async fn mark_seen(&mut self, uid: u32) -> Result<(), MailboxError>;
+
+    /// End the session (IMAP `LOGOUT`), best effort: the cycle's outcome is
+    /// already decided, so a failure here is not reported.
+    async fn close(self: Box<Self>);
 }
 
 /// The original envelope recipient of a message in a catch-all mailbox.

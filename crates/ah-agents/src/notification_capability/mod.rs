@@ -33,6 +33,7 @@ pub use capability::{
     VerifiedHookContract, notification_capability, notification_capability_for_key,
 };
 pub use hook::{
-    HOOK_READER, HookFormat, HookInvocation, HookNotice, MAX_EVENTS_PER_DELIVERY, NOOP_OUTPUT,
+    BOUND_DATABASE_ENV, BOUND_SESSION_ENV, BOUND_TENANT_ENV, HOOK_READER, HookBinding, HookFormat,
+    HookInvocation, HookNotice, InvalidHookBinding, MAX_EVENTS_PER_DELIVERY, NOOP_OUTPUT,
     NoticeTrust, NotificationHookLaunch, UnsupportedHookEvent,
 };

@@ -23,7 +23,10 @@
 //!   `ImapEndpoint` run unmodified. The workspace has no real IMAP server
 //!   binary in its test environment (Mailpit, used elsewhere, has no IMAP
 //!   listener), and a catch-all mailbox's trace headers are exactly what the
-//!   tests need to control.
+//!   tests need to control. The fake also logs, per connection, the login
+//!   commands it received and the UIDs fetched and marked seen: a real server
+//!   exposes no such count, and how many logins a poll costs is what providers
+//!   throttle on, so the tests assert it directly.
 //! * **DNS** (`FixtureDns`, shared with the M2/M3 tests): real DNS would tie
 //!   the tests to the network and to zones nobody can publish test keys in.
 //!   The DKIM signatures are real.
@@ -65,7 +68,7 @@ use ah_rest_server::inbound_email::relay::{
 use ah_rest_server::inbound_email::{InboundEmailApi, InboundEmailSettings};
 use base64::Engine as _;
 use chrono::Utc;
-use fake_imap::{FakeImapServer, FakeImapState};
+use fake_imap::{FakeImapServer, FakeImapSessionLog, FakeImapState};
 use inbound_email_support::*;
 use reqwest::StatusCode;
 
@@ -133,6 +136,9 @@ struct Options {
     per_ip_limit: Option<u64>,
     /// `inbound-email.adapter-requests-per-minute`.
     adapter_limit: Option<u32>,
+    /// DNS names whose lookup fails transiently from the start, before the
+    /// IMAP source's first poll.
+    failing_dns: Vec<String>,
 }
 
 struct Fixture {
@@ -141,6 +147,7 @@ struct Fixture {
     mailboxes: Arc<LoginMailboxes>,
     agent: Arc<RecordingAgent>,
     template: AddressTemplate,
+    dns: Arc<FixtureDns>,
     _serve: tokio::task::JoinHandle<()>,
 }
 
@@ -162,6 +169,9 @@ async fn start(options: Options) -> Fixture {
         &format!("{DKIM_SELECTOR}._domainkey.example.com"),
         &dkim_key_record(),
     );
+    for name in &options.failing_dns {
+        dns.fail(name, true);
+    }
 
     let mut config = base_config();
     if let Some((port, header)) = options.imap {
@@ -213,7 +223,7 @@ async fn start(options: Options) -> Fixture {
             settings,
             keyring(),
             Arc::new(DbInboundNonceStore::new(Arc::clone(&state.db))),
-            InboundMailAuthenticator::new(dns),
+            InboundMailAuthenticator::new(dns.clone()),
             16,
         )
         .with_relay_secrets(relay),
@@ -255,6 +265,7 @@ async fn start(options: Options) -> Fixture {
         mailboxes,
         agent,
         template,
+        dns,
         _serve: serve,
     }
 }
@@ -528,6 +539,166 @@ async fn test_imap_missing_original_recipient_is_audited_drop() {
         vec![(MANAGER_RCPT.to_string(), "Via X-Original-To".to_string())]
     );
     wait_until_seen(&imap.state).await;
+}
+
+/// Wait until every message in `uids` is marked seen.
+async fn wait_until_uids_seen(state: &FakeImapState, uids: &[u32]) {
+    // Generous: polls run every 5 s and the suite may run under heavy load.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while state.test_only_list_unseen().iter().any(|uid| uids.contains(uid)) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the IMAP source marks {uids:?} seen"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// The connections that marked any message seen.
+fn marking_sessions(state: &FakeImapState) -> Vec<FakeImapSessionLog> {
+    state
+        .sessions()
+        .into_iter()
+        .filter(|session| !session.stored_seen.is_empty())
+        .collect()
+}
+
+/// A poll costs one login however many messages it processes: the source
+/// fetches three messages and marks each seen on the connection it fetched
+/// them on, by UID, and no connection logs in more than once. Providers
+/// throttle or lock out an account that logs in per message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_imap_poll_uses_one_login_per_cycle() {
+    let imap = FakeImapServer::start(IMAP_USER, IMAP_PASSWORD).await;
+    // Seeded before the server starts, so its first poll sees all three.
+    let uids: Vec<u32> = ["First", "Second", "Third"]
+        .into_iter()
+        .map(|subject| {
+            imap.state.inject_message(&as_delivered(
+                &user_mail_to("Alice <alice@gmail.com>", subject),
+                &[&format!("Delivered-To: {MANAGER_RCPT}")],
+            ))
+        })
+        .collect();
+    let fx = start(Options {
+        imap: Some((imap.port, ImapRecipientHeader::DeliveredTo)),
+        ..Options::default()
+    })
+    .await;
+    wait_until_uids_seen(&imap.state, &uids).await;
+
+    // A connection is logged when it is accepted, before its LOGIN arrives,
+    // so a poll that has just started may show none yet.
+    let sessions = imap.state.sessions();
+    assert!(
+        sessions.iter().all(|session| session.logins <= 1),
+        "no poll connection logs in more than once: {sessions:?}"
+    );
+    assert_eq!(
+        marking_sessions(&imap.state),
+        vec![FakeImapSessionLog {
+            logins: 1,
+            fetched: uids.clone(),
+            stored_seen: uids.clone(),
+        }],
+        "one session fetched and marked all three messages: {sessions:?}"
+    );
+    // Marked seen means queued for dispatch; wait for the dispatch records.
+    let records = fx.records_after(0, 3).await;
+    assert_eq!(outcomes(&records), vec!["delivered"; 3]);
+    assert_eq!(
+        fx.agent.calls(),
+        ["First", "Second", "Third"]
+            .map(|subject| (MANAGER_RCPT.to_string(), subject.to_string()))
+            .to_vec()
+    );
+}
+
+/// A transient ingestion failure (the sender's DKIM key lookup failing) ends
+/// the cycle at that message: the messages before it are marked seen on the
+/// poll's one session, it and every later message stay unseen, and once DNS
+/// recovers a later poll delivers them in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_imap_transient_failure_leaves_message_and_later_unseen() {
+    let imap = FakeImapServer::start(IMAP_USER, IMAP_PASSWORD).await;
+    let delivered = |subject: &str| {
+        as_delivered(
+            &user_mail_to("Alice <alice@gmail.com>", subject),
+            &[&format!("Delivered-To: {MANAGER_RCPT}")],
+        )
+    };
+    let first = imap.state.inject_message(&delivered("Before"));
+    // Signed by a domain whose key lookup fails transiently.
+    let flaky = imap.state.inject_message(&as_delivered(
+        &claude_login_mail(),
+        &[&format!("Delivered-To: {MANAGER_RCPT}")],
+    ));
+    let last = imap.state.inject_message(&delivered("After"));
+    let key_name = format!("{DKIM_SELECTOR}._domainkey.{CLAUDE_SENDER}");
+    let fx = start(Options {
+        imap: Some((imap.port, ImapRecipientHeader::DeliveredTo)),
+        failing_dns: vec![key_name.clone()],
+        ..Options::default()
+    })
+    .await;
+
+    wait_until_uids_seen(&imap.state, &[first]).await;
+    // Marked seen means queued for dispatch; wait for its dispatch record.
+    assert_eq!(outcomes(&fx.records_after(0, 1).await), vec!["delivered"]);
+    // Let several polls run (the interval is 5 s) against the failing lookup.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    // A connection is logged when it is accepted, before its LOGIN arrives:
+    // wait for a second poll to have fetched the remaining messages.
+    let fetched_rest = |session: &FakeImapSessionLog| session.fetched.contains(&last);
+    while imap.state.sessions().iter().filter(|s| fetched_rest(s)).count() < 2 {
+        assert!(std::time::Instant::now() < deadline, "a second poll runs");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        imap.state.test_only_list_unseen(),
+        vec![flaky, last],
+        "the deferred message and every later one stay unseen"
+    );
+    let sessions = imap.state.sessions();
+    assert!(
+        sessions.iter().all(|session| session.logins <= 1)
+            && sessions.iter().filter(|s| fetched_rest(s)).all(|s| s.logins == 1),
+        "every poll connection logs in exactly once: {sessions:?}"
+    );
+    assert_eq!(
+        sessions[0],
+        FakeImapSessionLog {
+            logins: 1,
+            fetched: vec![first, flaky, last],
+            stored_seen: vec![first],
+        },
+        "the first poll marked only the message decided before the failure"
+    );
+    assert!(
+        sessions[1..].iter().all(|session| session.stored_seen.is_empty()),
+        "later polls stop at the deferred message: {sessions:?}"
+    );
+    assert_eq!(
+        fx.agent.calls(),
+        vec![(MANAGER_RCPT.to_string(), "Before".to_string())]
+    );
+
+    fx.dns.fail(&key_name, false);
+    wait_until_uids_seen(&imap.state, &[flaky, last]).await;
+    fx.records_after(0, 3).await;
+    let marking = marking_sessions(&imap.state);
+    assert_eq!(
+        marking.last().map(|session| session.stored_seen.clone()),
+        Some(vec![flaky, last]),
+        "one later session marked both remaining messages: {marking:?}"
+    );
+    assert_eq!(
+        fx.agent.calls(),
+        ["Before", "After"]
+            .map(|subject| (MANAGER_RCPT.to_string(), subject.to_string()))
+            .to_vec(),
+        "the recovered poll delivered the later message"
+    );
 }
 
 // ---------------------------------------------------------------------------

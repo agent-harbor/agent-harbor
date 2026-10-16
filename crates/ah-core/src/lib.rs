@@ -64,6 +64,7 @@ pub mod session_writer;
 pub mod shim_event_adapter;
 pub mod slack_channel;
 pub mod starting_point_selector;
+pub mod state_roots;
 pub mod status_reporter;
 pub mod task;
 pub mod task_config;
@@ -274,6 +275,10 @@ pub use audit_manager::{AuditManager, AuditManagerConfig, AuditQuery};
 /// Critical for credential copying when Agent Harbor runs inside a sandboxed
 /// environment (e.g., Claude Code sets HOME to its agent sandbox directory).
 pub use user_home::resolve_real_user_home;
+
+/// Every directory Agent Harbor keeps host state under — the one list a view
+/// must keep live. See [`state_roots`].
+pub use state_roots::{ah_state_roots, ensure_ah_state_roots_exist};
 
 /// The home this process should treat as `~` — the resolver every **write**
 /// must go through, because it is the only one an isolated caller can redirect.

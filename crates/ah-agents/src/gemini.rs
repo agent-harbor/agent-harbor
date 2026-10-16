@@ -962,6 +962,12 @@ impl AgentExecutor for GeminiAgent {
         // (`packages/core/src/hooks/hookRegistry.ts`); a non-interactive launch
         // trusts the workspace below, an interactive one leaves that to the
         // operator's own trust decision.
+        //
+        // The hook in the shared managed home is session-independent; this
+        // launch's session binding travels in the Gemini process's environment
+        // (`notification_capability::hook`, "Binding the hook to its session"),
+        // collected here and applied after `config.env_vars` below.
+        let mut notification_binding_env = Vec::new();
         if let Some(launch) = &config.notification_hook {
             let capability = crate::notification_capability::notification_capability(
                 &ah_core::AgentType::Gemini,
@@ -971,6 +977,7 @@ impl AgentExecutor for GeminiAgent {
                 (Some(_), true) => {
                     install_gemini_notification_hook(&config.home_dir.join(".gemini"), launch)
                         .await?;
+                    notification_binding_env = launch.binding_environment();
                 }
                 (Some(_), false) => warn!(
                     component = "ah-agents",
@@ -1101,6 +1108,21 @@ impl AgentExecutor for GeminiAgent {
         // Add additional environment variables
         for (key, value) in &config.env_vars {
             cmd.env(key, value);
+        }
+
+        // The notification hook's session binding: this launch's own, or none.
+        // An inherited binding names another session (an enclosing Gemini
+        // launch's), and the hook honours it before `AH_SESSION_ID`, so
+        // it is removed rather than left to drain the wrong queue.
+        for name in [
+            crate::notification_capability::BOUND_SESSION_ENV,
+            crate::notification_capability::BOUND_DATABASE_ENV,
+            crate::notification_capability::BOUND_TENANT_ENV,
+        ] {
+            cmd.env_remove(name);
+        }
+        for (name, value) in &notification_binding_env {
+            cmd.env(name, value);
         }
 
         // Configure stdio based on interactive mode

@@ -7368,6 +7368,10 @@ fn agent_start_removes_internal_env_vars() {
         // to its own timeline, so the decision is pinned rather than left
         // to a comment (agentic-UX M10).
         crate::session_fork::ENV_SESSION_FORK_SOCKET,
+        // The session's tenant: the in-session notification readers resolve
+        // the session within it, and a tenancy claim is deliberately never a
+        // flag, so the environment is its only carrier.
+        "AH_TENANT_ID",
     ];
     let preserved_originals: Vec<Option<String>> =
         preserved_vars.iter().map(|var| std::env::var(var).ok()).collect();
@@ -7400,6 +7404,11 @@ fn agent_start_removes_internal_env_vars() {
         "AH_TASK_MANAGER_SOCKET",
         "AH_SESSION_ID",
         "AH_TMUX_SOCKET",
+        // A notification hook binding inherited from an enclosing launch
+        // would drain that launch's queue.
+        ah_agents::notification_capability::BOUND_SESSION_ENV,
+        ah_agents::notification_capability::BOUND_DATABASE_ENV,
+        ah_agents::notification_capability::BOUND_TENANT_ENV,
     ];
     for var in &expected {
         assert!(
@@ -11381,6 +11390,7 @@ async fn the_agent_version_probe_is_bounded_and_failure_tolerant() {
         AgentSoftware::Codex,
         &failing,
         Some(PathBuf::from("/opt/ah/bin/ah")),
+        None,
     )
     .await
     .expect("Codex has a hook contract, so a launch is requested");
@@ -11394,20 +11404,140 @@ async fn the_notification_hook_launch_probes_only_hook_agents() {
     let agent = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.64.0"));
     let ah = Some(PathBuf::from("/opt/ah/bin/ah"));
     assert!(
-        notification_hook_launch(AgentSoftware::Claude, &agent, ah.clone())
+        notification_hook_launch(AgentSoftware::Claude, &agent, ah.clone(), None)
             .await
             .is_none()
     );
-    assert!(notification_hook_launch(AgentSoftware::Gemini, &agent, None).await.is_none());
+    assert!(
+        notification_hook_launch(AgentSoftware::Gemini, &agent, None, None)
+            .await
+            .is_none()
+    );
     assert_eq!(
         agent.probes(),
         0,
         "nothing to install, so nothing is probed"
     );
-    let launch = notification_hook_launch(AgentSoftware::Gemini, &agent, ah)
+    let binding = notification_hook_binding(
+        Some("ses_01"),
+        Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
+        "org_a",
+    );
+    assert!(binding.is_some());
+    let launch = notification_hook_launch(AgentSoftware::Gemini, &agent, ah, binding.clone())
         .await
         .expect("Gemini CLI has a hook contract");
     assert_eq!(launch.agent_version.as_deref(), Some("0.64.0"));
     assert_eq!(launch.ah_binary, PathBuf::from("/opt/ah/bin/ah"));
+    assert_eq!(
+        launch.binding, binding,
+        "the session binding reaches the adapter"
+    );
     assert_eq!(agent.probes(), 1);
+}
+
+/// The hook is bound to the launch's session and to the daemon database
+/// resolved before the internal scrub, made absolute because the hook runs in
+/// the agent's working directory; anything that cannot be bound leaves the
+/// hook unbound (its environment fallback) instead of failing the launch.
+#[test]
+fn the_notification_hook_binding_names_the_session_and_an_absolute_database() {
+    let binding = notification_hook_binding(
+        Some("ses_01"),
+        Ok(PathBuf::from("/custom/ah-home/daemon.sqlite")),
+        "org_a",
+    )
+    .expect("bound");
+    assert_eq!(binding.session_id(), "ses_01");
+    assert_eq!(
+        binding.database(),
+        std::path::Path::new("/custom/ah-home/daemon.sqlite")
+    );
+    assert_eq!(
+        binding.tenant(),
+        Some("org_a"),
+        "the launch's organization is bound for the environment form"
+    );
+
+    let relative = notification_hook_binding(
+        Some("ses_01"),
+        Ok(PathBuf::from("rel/daemon.sqlite")),
+        "org_a",
+    )
+    .expect("a relative database is made absolute, not refused");
+    assert!(relative.database().is_absolute(), "{relative:?}");
+    assert!(relative.database().ends_with("rel/daemon.sqlite"));
+
+    assert_eq!(
+        notification_hook_binding(None, Ok(PathBuf::from("/db.sqlite")), "org_a"),
+        None,
+        "no session, nothing to bind"
+    );
+    assert_eq!(
+        notification_hook_binding(Some("ses_01"), Err(anyhow::anyhow!("no home")), "org_a"),
+        None
+    );
+    assert_eq!(
+        notification_hook_binding(Some("ses\n01"), Ok(PathBuf::from("/db.sqlite")), "org_a"),
+        None,
+        "an id that is not one is refused"
+    );
+    assert_eq!(
+        notification_hook_binding(Some("ses_01"), Ok(PathBuf::from("/db.sqlite")), "org\nb"),
+        None,
+        "an organization that is not an id is refused"
+    );
+}
+
+/// The sandbox environment keeps the session's tenant — the notification
+/// queue's in-session readers resolve the session within it — and admits a
+/// notification-hook binding only as an explicit entry from the adapter,
+/// never one inherited from an enclosing launch.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_sandbox_env_keeps_the_tenant_and_only_this_launchs_hook_binding() {
+    use ah_agents::notification_capability::{
+        BOUND_DATABASE_ENV, BOUND_SESSION_ENV, BOUND_TENANT_ENV,
+    };
+    let parent = vec![
+        ("AH_TENANT_ID".to_string(), "org_b".to_string()),
+        (BOUND_TENANT_ENV.to_string(), "org_parent".to_string()),
+        (BOUND_SESSION_ENV.to_string(), "ses_parent".to_string()),
+        (
+            BOUND_DATABASE_ENV.to_string(),
+            "/parent/daemon.sqlite".to_string(),
+        ),
+    ];
+    let inherited: BTreeMap<_, _> =
+        build_sandbox_process_environment(parent.clone(), std::iter::empty())
+            .into_iter()
+            .collect();
+    assert_eq!(
+        inherited.get("AH_TENANT_ID").map(String::as_str),
+        Some("org_b")
+    );
+    assert!(!inherited.contains_key(BOUND_SESSION_ENV), "{inherited:?}");
+    assert!(!inherited.contains_key(BOUND_DATABASE_ENV), "{inherited:?}");
+    assert!(!inherited.contains_key(BOUND_TENANT_ENV), "{inherited:?}");
+
+    let explicit: BTreeMap<_, _> = build_sandbox_process_environment(
+        parent,
+        vec![
+            (BOUND_SESSION_ENV.to_string(), Some("ses_child".to_string())),
+            (
+                BOUND_DATABASE_ENV.to_string(),
+                Some("/child/daemon.sqlite".to_string()),
+            ),
+        ],
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(
+        explicit.get(BOUND_SESSION_ENV).map(String::as_str),
+        Some("ses_child")
+    );
+    assert_eq!(
+        explicit.get(BOUND_DATABASE_ENV).map(String::as_str),
+        Some("/child/daemon.sqlite")
+    );
 }

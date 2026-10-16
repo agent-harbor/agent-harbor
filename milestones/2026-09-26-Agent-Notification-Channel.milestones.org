@@ -375,6 +375,33 @@
       events are never delivered twice: a persisted per-reader cursor
       (`agent_session_reader_cursors`, notification migration 0004) is read and
       advanced in one write transaction by ~AgentEventQueue::drain_for_reader~
+    - [X] The hook is **bound to its session at install time**
+      (~HookBinding~). Follow-up fix: the first cut located the session from
+      `AH_SESSION_ID` and the database from `AH_HOME`/`AH_DAEMON_DB_PATH`, but
+      `ah agent start` scrubs all three from the agent (re-adding only the
+      session id, on its sandbox and recorder paths), so on every other path,
+      and under any custom `AH_HOME`, the hook answered `{}` and never drained.
+      `ah agent start` now resolves the session id and the absolute daemon
+      database before its scrub and hands them to the adapters. Codex and Cline
+      carry them in the command (`--session=<id> --database=<path>`, shell-quoted,
+      then TOML-encoded for `-c` with DEL escaped). Gemini CLI's `settings.json`
+      lives in the managed home every Gemini session shares, so its command
+      stays session-independent and the binding travels in the Gemini process's
+      environment (`GEMINI_CLI_AH_NOTIFICATION_SESSION_ID`/`_DATABASE`, the
+      prefix Gemini's hook-env sanitization never redacts). The binding is
+      scrubbed from nested launches. The environment lookup remains as the
+      fallback. The organization never goes on a command line, since a
+      tenancy claim is never a flag: Codex and Cline hooks read `AH_TENANT_ID`
+      (now kept by the Linux sandbox allowlist; the macOS and Windows arms do
+      not filter the environment), and because Gemini's strict sanitization
+      redacts it, the Gemini binding also carries the launcher's organization
+      as `GEMINI_CLI_AH_NOTIFICATION_TENANT`, honoured only with the bound
+      session. `ah agent monitor` had the same database problem: it shares the
+      hook's session/database/organization resolution and gained `--database`.
+      The spec records that the binding names the database to the agent
+      (widening nothing the hook's own access does not), and that the static
+      Linux sandbox posture denies the hook's drain write, so a statically
+      sandboxed session gets no hook delivery (spec § "Implementation gap")
     - [X] Per-agent adapters for the three formats the survey identified, each
       pinned to the agent version it was verified against
       (~crates/ah-agents/src/notification_capability/hook.rs~, contracts cited
@@ -406,6 +433,24 @@
       description: An event marked external arrives labelled as untrusted in the agent's context rather than indistinguishable from substrate-generated text
       status: passing
       falsifying_mutation: Mapping Trust::External to NoticeTrust::Substrate in the hook's notice_of renders the external event as substrate: "Codex: [event 2] message.received · info · from chat:#ops · trust: substrate"
+      file: tests/e2e-tests/acp-client-runs-scenario/notification_hook_matrix.rs
+
+    - test_name: test_bound_hook_delivers_without_the_session_environment
+      description: Per agent, the installed hook delivers in the environment `ah agent start` leaves the agent (no AH_SESSION_ID, AH_HOME or AH_DAEMON_DB_PATH; database under a custom AH_HOME), because it is bound to its session at install time
+      status: passing
+      falsifying_mutation: Dropping the binding from the adapters (`NotificationHookLaunch::command` emits no `--session`/`--database`, `binding_environment` is empty — the pre-fix adapters) leaves the hook to its scrubbed environment: "Codex: the queued event must reach the next request without the session environment"
+      file: tests/e2e-tests/acp-client-runs-scenario/notification_hook_matrix.rs
+
+    - test_name: test_sessions_sharing_a_gemini_home_drain_only_their_own_queue
+      description: Two Gemini sessions launched into the one shared managed home get one hook between them, and each agent receives only its own session's events
+      status: passing
+      falsifying_mutation: Writing the bound command into the shared settings.json (`gemini_hook_settings` using `command` instead of `session_independent_command`) installs one hook per session: "one session-independent hook for every session" with two AfterTool groups naming ses-shared-a and ses-shared-b
+      file: tests/e2e-tests/acp-client-runs-scenario/notification_hook_matrix.rs
+
+    - test_name: test_gemini_strict_sanitization_keeps_the_session_binding
+      description: With Gemini CLI's strict hook-environment sanitization applied (only GEMINI_CLI_/GIT_CONFIG_ and always-allowed names survive, so AH_TENANT_ID is redacted), a session in a non-default organization still gets its event, because the launch binds the session, database and organization under the GEMINI_CLI_ prefix
+      status: passing
+      falsifying_mutation: Omitting GEMINI_CLI_AH_NOTIFICATION_TENANT from `NotificationHookLaunch::binding_environment` makes the hook resolve the session in the default tenant and deliver nothing: "the queued event must reach the next request through Gemini's strict hook environment"
       file: tests/e2e-tests/acp-client-runs-scenario/notification_hook_matrix.rs
 
     - test_name: test_unverified_agent_version_degrades_rather_than_assuming

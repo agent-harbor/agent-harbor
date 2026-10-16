@@ -365,6 +365,11 @@ DESCRIPTION
   Workspace, Outlook/M365, Fastmail, Proton Mail) or Tier-2 interactive agent-driven (`ah browser` +
   `ah desktop`) automation
   ([Email-Login-Link-Forwarding.md § Automated Forwarding Setup Across Email Providers](../Email-Login-Link-Forwarding.md#automated-forwarding-setup-across-email-providers)).
+  The first slice (Inbound Email M3B, draft awaiting review) is `setup --mode manual`, `status`,
+  `rotate`, `revoke` and `receive <ACCOUNT> --profile <NAME> [--timeout-seconds <N>] [--reveal]`
+  over the owner-scoped `/api/v1/login-mailboxes` routes, plus revocation of the account's login
+  mailbox by `ah credentials remove`
+  ([Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](../Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point)).
 - ☐ **Standalone transfer bundle `export` and `.ahc` `import` (H4):**
   `ah credentials export --account <ID> [--all] --out <FILE.ahc> [--include-session] [--include-factors] [--include-rotating]`
   and `ah credentials import <FILE.ahc> [--overwrite]`

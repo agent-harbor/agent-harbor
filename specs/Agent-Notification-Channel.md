@@ -569,11 +569,18 @@ individually defensible ones.
 ## The command
 
 ```text
-ah agent monitor [--session <id>] [--since <event-id>] [--format json]
+ah agent monitor [--session <id>] [--database <path>] [--since <event-id>] [--format json]
 ```
 
 - Streams events for the current session (resolved from the session environment)
   or an explicit `--session`.
+- Reads the queue from the daemon database the session environment names, or an
+  explicit `--database`. `ah agent start` scrubs `AH_HOME` and `AH_DAEMON_DB_PATH`
+  from the agent it launches, so inside a session launched under a custom
+  `AH_HOME` the in-session default does not find the session's database; a
+  launcher that starts the monitor for the agent (the M9 bootstrap) names it
+  explicitly. The session and database are resolved as a pair, exactly as for the
+  notification hook (§ "Hook-mediated delivery").
 - `--since` replays from a known event id, so a reader that restarts does not
   miss the gap. Events carry monotonic ids per session for exactly this.
 - Exits when the session ends, so a supervising reader sees termination as
@@ -938,11 +945,11 @@ agent's hook output carrying them. Delivery is therefore at the agent's **next t
 call or model step** — the moment it runs the hook — and never at the instant an
 event is produced.
 
-| Agent      | Installed as                                                     | Runs on                                                      | Reaches the model as                                                                |
-| ---------- | ---------------------------------------------------------------- | ------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
-| Codex      | one `-c hooks={…}` override, with the trust hash Codex requires  | `PostToolUse` (successful tool calls) and `UserPromptSubmit` | `hookSpecificOutput.additionalContext`, a developer message before the next request |
-| Gemini CLI | `hooks.AfterTool` merged into the session home's `settings.json` | `AfterTool`                                                  | `<hook_context>…</hook_context>` appended to the tool result                        |
-| Cline      | a `PostToolUse` script in a Cline hooks directory                | `PostToolUse`                                                | a `<hook_context source="PostToolUse" …>` user message after the tool results       |
+| Agent      | Installed as                                                            | Runs on                                                      | Reaches the model as                                                                |
+| ---------- | ----------------------------------------------------------------------- | ------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
+| Codex      | one `-c hooks={…}` override, with the trust hash Codex requires         | `PostToolUse` (successful tool calls) and `UserPromptSubmit` | `hookSpecificOutput.additionalContext`, a developer message before the next request |
+| Gemini CLI | `hooks.AfterTool` merged into the managed Gemini home's `settings.json` | `AfterTool`                                                  | `<hook_context>…</hook_context>` appended to the tool result                        |
+| Cline      | a `PostToolUse` script in a Cline hooks directory                       | `PostToolUse`                                                | a `<hook_context source="PostToolUse" …>` user message after the tool results       |
 
 - **Never twice.** A hook is a fresh process per tool call, so its position in the
   queue is persisted: one cursor per `(org_id, session_id, reader)` in
@@ -951,6 +958,70 @@ event is produced.
   the queue rather than both delivering it. The guarantee is at-most-once: a hook
   killed between committing its drain and printing its output loses that batch
   rather than delivering it twice.
+- **Bound to its session at install time.** The hook cannot find its session in
+  its environment: `ah agent start` scrubs `AH_SESSION_ID`, `AH_HOME` and
+  `AH_DAEMON_DB_PATH` from the agent (re-adding only the session id, and only on
+  its sandbox and recorder paths), Codex runs hooks through a login shell over a
+  replayed environment snapshot, and Gemini CLI redacts unlisted variables in
+  strict sanitization mode. So `ah agent start` resolves the session id and the
+  absolute path of the daemon database holding its queue **before** its scrub,
+  and the adapter binds the hook to them:
+  - Codex and Cline carry them in the command, as
+    `--session=<id> --database=<path>`. Each word is shell-quoted (the `=` form
+    keeps a value starting with `-` from parsing as a flag), and Codex's `-c`
+    value is then a TOML basic string, with DEL escaped as TOML requires. A
+    bound Cline script names one session, so its hooks directory must be that
+    session's own.
+  - Gemini CLI's `settings.json` is in the managed Gemini home, which every Gemini
+    session shares. A session id written there would make every Gemini session
+    drain that one session's queue, so the command stays session-independent and
+    the binding travels in the Gemini process's environment, as
+    `GEMINI_CLI_AH_NOTIFICATION_SESSION_ID` and `GEMINI_CLI_AH_NOTIFICATION_DATABASE`
+    (with the organization, below).
+    `GEMINI_CLI_` is the one prefix Gemini's hook-environment sanitization never
+    redacts. `ah agent start` scrubs an inherited binding, so a nested launch
+    never drains its parent's queue.
+
+  A session id that is empty, over 256 characters, padded with whitespace or
+  carrying a control character is not bound. Neither is a database path that is
+  not UTF-8 or contains NUL. Such a launch installs the unbound hook rather than
+  failing. The hook resolves its session and database **as a pair**, from the
+  first source that names a session: `--session` (database `--database`, else the
+  default), the Gemini pair, then `AH_SESSION_ID` (database `--database`, else
+  `AH_DAEMON_DB_PATH`, `$AH_HOME/daemon.sqlite` or the platform default). A bound
+  database is never paired with a session from another source.
+
+  The organization never goes on a command line. A tenancy claim is never a flag
+  (`AH_TENANT_ID` has no `--org` counterpart, for the reason § "Security" gives),
+  so Codex and Cline hooks, which inherit the agent's whole environment, read
+  `AH_TENANT_ID`. `ah agent start` does not scrub it, and its Linux sandbox
+  allowlist keeps it. The macOS and Windows sandbox arms do not filter the
+  agent's environment at all, so it reaches the agent there too. Gemini CLI's
+  strict sanitization mode (on whenever `GITHUB_SHA` is set or `SURFACE=Github`)
+  redacts `AH_TENANT_ID` from the hook. So the launcher's organization also
+  travels in the Gemini binding, as `GEMINI_CLI_AH_NOTIFICATION_TENANT`. Like
+  `AH_TENANT_ID`, this is an environment variable the launcher sets, not a
+  flag. The hook honours it only when the Gemini session variable is what named
+  the session. A stray one never moves an `AH_SESSION_ID` lookup into another
+  organization, and `ah agent start` scrubs an inherited one along with the
+  rest of the binding.
+
+  **The binding names the daemon database to the agent.** Codex's copy is on the
+  agent's own command line. Cline's is in a script in its hooks directory.
+  Gemini's is in the agent's environment, which Gemini's shell tool inherits.
+  This widens nothing the agent's filesystem view does not already grant. The
+  hook runs inside the agent's sandbox with the agent's privileges, so the agent
+  can open any database the hook can drain. Unsandboxed, in the dynamic Linux
+  posture, and in the macOS and Windows arms, that file is open to the agent
+  anyway, and keeping its name from the agent is not access control. In the static Linux posture
+  writes are default-denied outside the workspace and `mount_rw`. There the
+  hook's drain, which is a write, fails, and the hook answers `{}`. A statically
+  sandboxed session therefore gets no hook delivery (§ "Implementation gap"). The
+  supervisor channel solves the same problem with an append-only endpoint
+  (§ "A sandboxed sub-session cannot be handed a path, so it is handed a
+  capability"). A drain endpoint of the same shape is the corresponding design
+  for the hook.
+
 - **Bounded.** One run delivers at most eight events and says how many more wait
   for the next tool call.
 - **Never breaks the tool call.** Every failure — no session, no database, a session
@@ -1016,6 +1087,7 @@ organization was read from the request instead of the authenticated context.
 
 - The proxy first-response monitor bootstrap (§ [Proxy first-response monitor bootstrap](#proxy-first-response-monitor-bootstrap)) that intercepts the session's initial LLM request to synthesize the background `ah agent monitor` tool call for agents whose capability record declares a background stream watcher.
 - Active Proxy (`proxy-inject`) and TUI (`inject-next-turn`) queue readers for agents that cannot tail a background stream (M5–M6). Until M5 ships, nothing pushes events into a session whose hook tier degrades to `proxy-inject`: they stay in the queue for an agent that reads `ah agent monitor` itself. The hook-mediated (`native-hook`) reader shipped in M4 (§ "Hook-mediated delivery").
+- The hook drains the queue by writing the daemon database from inside the agent's sandbox. In the static Linux sandbox posture that write is default-denied, so a statically sandboxed Codex or Gemini CLI session gets no hook delivery: every run answers `{}` and logs the failure. Its events wait for an `ah agent monitor` reader. A drain endpoint bound outside the sandbox, shaped like the supervisor channel's append-only endpoint, would close this gap.
 - Class 1 anti-halting stall/timeout producer integration and configurable/capability-gated delivery between `ah agent monitor` and `[AH-ANTI-HALT]` auto-backgrounding (M7, M9).
 
 `SinkKind::AgentSession`, `ah agent monitor`, the `native-hook` reader (`ah agent notification-hook`), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, and `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`) are shipped. `workflow.milestone_landed`

@@ -37,6 +37,14 @@
 //!
 //! The IDLE notification path is intentionally simple: we keep an
 //! mpsc receiver per connected client; injections broadcast on it.
+//!
+//! ## Per-connection command log (Inbound Email M8)
+//!
+//! Every connection appends a [`FakeImapSessionLog`] to the shared state: how
+//! many login commands (`LOGIN` or `AUTHENTICATE`) it received and which UIDs
+//! it fetched and marked `\Seen`. Tests read it back with
+//! [`FakeImapState::sessions`] to assert how many logins a client spends per
+//! poll and on which connection it marked each message.
 
 #![allow(dead_code)]
 
@@ -56,11 +64,24 @@ struct FakeMessage {
     seen: bool,
 }
 
+/// What one connection to a [`FakeImapServer`] did, in arrival order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FakeImapSessionLog {
+    /// `LOGIN` and `AUTHENTICATE` commands received, successful or not.
+    pub logins: usize,
+    /// UIDs requested by `UID FETCH`.
+    pub fetched: Vec<u32>,
+    /// UIDs flagged `\Seen` by `UID STORE`.
+    pub stored_seen: Vec<u32>,
+}
+
 /// Shared state across all connections to a [`FakeImapServer`].
 #[derive(Debug, Default)]
 pub struct FakeImapStateInner {
     messages: Vec<FakeMessage>,
     next_uid: u32,
+    /// One entry per accepted connection, indexed by connection order.
+    sessions: Vec<FakeImapSessionLog>,
 }
 
 /// External handle the test uses to inject messages and read inbox
@@ -86,6 +107,7 @@ impl FakeImapState {
             inner: Arc::new(Mutex::new(FakeImapStateInner {
                 messages: Vec::new(),
                 next_uid: 1,
+                sessions: Vec::new(),
             })),
             notify: Arc::new(Notify::new()),
         }
@@ -148,6 +170,26 @@ impl FakeImapState {
     /// Test-only accessor: mark a UID seen.
     pub fn test_only_mark_seen(&self, uid: u32) {
         self.mark_seen(uid)
+    }
+
+    /// Snapshot of every connection's command log, in connection order.
+    pub fn sessions(&self) -> Vec<FakeImapSessionLog> {
+        self.inner.lock().expect("fake imap state mutex").sessions.clone()
+    }
+
+    /// Register a new connection; returns its index into the session log.
+    fn begin_session(&self) -> usize {
+        let mut guard = self.inner.lock().expect("fake imap state mutex");
+        guard.sessions.push(FakeImapSessionLog::default());
+        guard.sessions.len() - 1
+    }
+
+    /// Update connection `index`'s command log.
+    fn log_session(&self, index: usize, update: impl FnOnce(&mut FakeImapSessionLog)) {
+        let mut guard = self.inner.lock().expect("fake imap state mutex");
+        if let Some(log) = guard.sessions.get_mut(index) {
+            update(log);
+        }
     }
 
     /// Look up a message by UID and return its raw bytes.
@@ -245,6 +287,7 @@ async fn serve_session(
 
     // Per-session SELECT/INBOX state.
     let mut inbox_selected = false;
+    let session_index = state.begin_session();
     // Subscription map (tag -> state) for SELECT response.
     let _ = HashMap::<String, ()>::new();
 
@@ -269,6 +312,9 @@ async fn serve_session(
         let command_raw = parts.next().unwrap_or("");
         let rest = parts.next().unwrap_or("").to_string();
         let command = command_raw.to_ascii_uppercase();
+        if command == "LOGIN" || command == "AUTHENTICATE" {
+            state.log_session(session_index, |log| log.logins += 1);
+        }
         match command.as_str() {
             "CAPABILITY" => {
                 write_half.write_all(b"* CAPABILITY IMAP4rev1 IDLE LOGIN\r\n").await?;
@@ -340,6 +386,7 @@ async fn serve_session(
                     let _kw = args.next(); // "FETCH"
                     let uid_str = args.next().unwrap_or("");
                     let uid: u32 = uid_str.parse().unwrap_or(0);
+                    state.log_session(session_index, |log| log.fetched.push(uid));
                     if let Some(raw) = state.raw_by_uid(uid) {
                         let header = format!("* 1 FETCH (UID {uid} BODY[] {{{}}}\r\n", raw.len());
                         write_half.write_all(header.as_bytes()).await?;
@@ -360,6 +407,10 @@ async fn serve_session(
                     let uid_str = args.next().unwrap_or("");
                     let uid: u32 = uid_str.parse().unwrap_or(0);
                     if upper.contains("\\SEEN") {
+                        // Logged before the flag is set, so a test that
+                        // waits for the message to turn seen also finds the
+                        // store in this connection's log.
+                        state.log_session(session_index, |log| log.stored_seen.push(uid));
                         state.mark_seen(uid);
                     }
                     let reply = format!("{tag} OK UID STORE completed\r\n");
