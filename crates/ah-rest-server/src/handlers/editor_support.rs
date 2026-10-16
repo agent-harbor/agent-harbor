@@ -174,6 +174,9 @@ pub async fn stash_buffer(
     }
 
     let scope = resolve_editor_scope(&tenant_ctx, &state, &id).await?;
+    // The stash lives under the task's workspace on THIS server. A hosted
+    // task's workspace is a tenant-chosen path on its executor.
+    crate::hosted_placement::refuse_server_filesystem(&state.config, "The editor stash")?;
     let workspace = scope.workspace_path.as_ref().ok_or_else(|| {
         ServerError::BadRequest(format!(
             "task/session '{}' does not have a workspace path for editor stash storage",
@@ -245,6 +248,9 @@ pub async fn get_stash_buffer(
     }
 
     let scope = resolve_editor_scope(&tenant_ctx, &state, &id).await?;
+    // The stash lives under the task's workspace on THIS server. A hosted
+    // task's workspace is a tenant-chosen path on its executor.
+    crate::hosted_placement::refuse_server_filesystem(&state.config, "The editor stash")?;
     let workspace = scope.workspace_path.as_ref().ok_or_else(|| {
         ServerError::BadRequest(format!(
             "task/session '{}' does not have a workspace path for editor stash storage",

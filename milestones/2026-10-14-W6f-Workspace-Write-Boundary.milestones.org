@@ -1,0 +1,155 @@
+#+TITLE: W6f Workspace Write Boundary Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Complete W6h saved-branch CLI verification on the coordinator host, then adversarial review.
+  :last_updated: 2026-10-15
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make the complete workspace writable in every sandbox posture while leaving external Git metadata unbound.
+  :related_specs: specs/Sandboxing/Sandbox-Spec.md, specs/Sandboxing/Local-Sandboxing-on-Linux.md
+  :END:
+
+  Implements the owner's W6f decision for multi-repository work items.
+
+* Milestones
+
+** M0: Bind the workspace rather than individual repositories
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] State the workspace boundary once in the sandbox specification.
+    - [X] Replace Git ownership checks with a workspace boundary independent of Git pointers.
+    - [X] Verify static in-place, inherited branch, and real ZFS behavior (coordinator host review).
+    - [X] Prove regression tests by mutation and prepare the change for review.
+
+*** Verification
+    - test_name: w6f_in_place_whole_workspace_is_writable
+      description: Commit in manifest, sibling, and nested repositories from a member subdirectory; seal the external secret.
+      file: crates/ah-cli/tests/sandbox_repository_boundary.rs
+      status: passing
+    - test_name: w6f_zfs_whole_workspace_is_writable
+      description: Exercise the real ZFS and sandbox path without modifying source repositories.
+      file: crates/ah-cli/tests/sandbox_repository_boundary.rs
+      status: passing
+    - test_name: w6f_verified_branch_root_overrides_nearer_workspace_marker
+      description: Prefer the verified branch root over a nearer marker and retain cwd.
+      file: crates/ah-cli/tests/sandbox_repository_boundary.rs
+      status: passing
+
+    - test_name: w6f_snapshot_view_whole_workspace_is_writable
+      description: Commit across a copied workspace through real namespace mounts while leaving its source unchanged; verify the root identity for agent reruns.
+      file: crates/ah-cli/tests/sandbox_repository_boundary.rs
+      status: passing
+    - test_name: w6f_inherited_branch_cli_preserves_launch_cwd
+      description: Execute the complete CLI inside an inherited branch and preserve cwd.
+      file: crates/ah-cli/tests/sandbox_repository_boundary.rs
+      status: passing
+
+    - test_name: w6g_member_branch_view_covers_workspace
+      description: Catalog views export the native workspace root, preserve member cwd, reject cwd outside the view, and retain other providers' boundaries.
+      file: crates/ah-cli/src/rest_branch_cmd.rs
+      status: passing
+    - test_name: w6g_member_created_branch_static_workspace_commits
+      description: Create from a member subdirectory, then branch exec into a static sandbox and commit in manifest, sibling, member and nested repositories without modifying the source.
+      file: crates/ah-cli/tests/sandbox_repository_boundary.rs
+      status: passing
+    - test_name: w6g_member_create_exec_static_workspace_commits
+      description: Exercise the same commits and cwd assertions through branch create --exec.
+      file: crates/ah-cli/tests/sandbox_repository_boundary.rs
+      status: passing
+
+    - test_name: w6h_recorded_root_survives_source_changes
+      description: Persist the root through SQL, add a nearer marker, remove the source cwd and workspace, and retain the clone root and cwd.
+      file: crates/ah-cli/src/rest_branch_cmd.rs
+      status: passing
+    - test_name: w6h_legacy_branch_with_missing_source_uses_clone
+      description: A legacy locator without a root recovers at the clone when its source is missing.
+      file: crates/ah-cli/src/rest_branch_cmd.rs
+      status: passing
+    - test_name: w6h_branch_command_has_daemon_socket
+      description: The shared CLI command explicitly uses the configured or system snapshot-daemon socket.
+      file: crates/ah-cli/tests/sandbox_repository_boundary.rs
+      status: passing
+    - test_name: w6h_saved_branch_survives_source_changes
+      description: Create a real ZFS branch, add a source marker, remove the source cwd, then exec and enter the surviving clone.
+      file: crates/ah-cli/tests/sandbox_repository_boundary.rs
+      status: pending
+
+*** Implementation Details
+    Baseline 6199aac4c fails the in-place regression with EROFS at the manifest
+    repository. The ZFS baseline is blocked by the already recorded overflow
+    UID daemon-owner issue, not by the writable boundary. Reverting the core
+    and CLI policy plus the root-view helper produced 13 additional test
+    failures (15 failures versus 2 environment failures with the fix).
+    The in-place mutation fails with EROFS at the manifest repository.
+    Evidence and the
+    final session report live under =target/ah-w6f/=.
+
+    W6g follow-up:
+    The coordinator reports the W6f host suite passing on 065411b1e, including
+    real ZFS and inherited-CLI coverage, with the old narrowing mutation failing
+    15/20. The rebased starting point for this follow-up is b3bbbfafb.
+    W6g covers branches created below a member repository; their exported
+    identity must name the workspace while the process retains its launch cwd.
+    The static CLI runs remain assigned to the coordinator because this sandbox
+    lacks the memory controller. That does not block implementation or unit
+    mutation verification.
+
+    Library verification: 40 branch-command and branch-context tests passed.
+    Replacing the shared workspace planner with =plan_branch_view= makes
+    =w6g_member_branch_view_covers_workspace= fail (0 passed, 1 failed), as
+    does the unmodified baseline. The fix is restored. Evidence:
+    =target/ah-w6f/w6g-fixed-lib-retry.log= and
+    =target/ah-w6f/w6g-mutation.log=; the mutation patch is beside them.
+
+    The restored library suite passes 40/40. Both W6g CLI regressions compile
+    with =just test-rust-package-focused ah-cli --test sandbox_repository_boundary --no-run=;
+    compilation is not a static-posture runtime verdict. These integration
+    tests are outside the current =cargo nextest --lib= PR CI selection.
+    Host command:
+    =just test-rust-package-focused ah-cli --test sandbox_repository_boundary w6g_=
+    The shared planner and launcher now separate root identity from cwd;
+    =agent/start.rs= has one consumer-line change to retain that cwd on attach.
+
+    W6h follow-up:
+    The coordinator reports fb3fcfa22 passing the W6g host runs and CLI
+    mutation. W6h records the workspace root at creation, independently of
+    the launch cwd, so later marker changes and source deletion cannot change
+    a saved branch's boundary. Legacy records derive it when possible and
+    warn with the source path before falling back to the clone when not.
+    The nullable catalog field has matching SQLite and PostgreSQL migrations.
+    The shared CLI test command now sets the same daemon socket default as W6f.
+
+    Root mutation evidence: restoring live-source lookup fails both new library
+    regressions (0 passed, 2 failed): missing source returns ENOENT; a nearer
+    marker narrows the root to =clone/x=. See
+    =target/ah-w6f/w6h-root-mutation-retry.log= and the adjacent mutation patch.
+
+    Restored verification: 26 branch-command, 16 branch-context, 4 catalog,
+    4 migration-policy tests (including PostgreSQL), and the socket regression
+    pass. Removing the command's socket setting fails the socket test (0 passed,
+    1 failed); the fix is restored. Logs and reproducible patches are under
+    =target/ah-w6f/w6h-*=. The host CLI regression compiles with the socket test;
+    its ZFS runtime verdict remains assigned to the coordinator. Both new CLI
+    tests are integration tests outside the current PR CI library selection.
+
+*** Key Source Files
+    - crates/ah-core/src/repository_isolation.rs
+    - crates/ah-cli/src/sandbox.rs
+    - crates/ah-cli/src/agent/start.rs
+    - crates/ah-cli/src/branch_context.rs
+    - crates/ah-cli/src/rest_branch_cmd.rs
+    - crates/ah-cli/tests/sandbox_repository_boundary.rs
+
+*** Outstanding Tasks
+    - [X] Run W6g member-created branch CLI regressions on the coordinator host.
+    - [ ] Run =w6h_saved_branch_survives_source_changes= on the coordinator host.
+      This is an integration test in =crates/ah-cli/tests/sandbox_repository_boundary.rs=,
+      outside the current =cargo nextest --lib= PR CI selection.

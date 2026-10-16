@@ -31,8 +31,8 @@ use std::process::Stdio;
 use tokio::process::{Child, Command};
 use tracing::{debug, info};
 
-const DEFAULT_GROK_MODEL_ID: &str = "grok-build";
-const GROK_COMPOSER_TEST_MODEL_ID: &str = "grok-composer-2.5-fast";
+#[cfg(test)]
+const DEFAULT_GROK_MODEL_ID: &str = ah_domain_types::model_defaults::XAI;
 const DEFAULT_NONINTERACTIVE_MAX_TURNS: u32 = 2;
 const GROK_MAX_TURNS_ENV: &str = "AH_GROK_MAX_TURNS";
 const PRODUCTION_CLI_CHAT_PROXY_BASE_URL: &str = "https://cli-chat-proxy.grok.com/v1";
@@ -326,10 +326,7 @@ impl GrokAgent {
     }
 
     fn proxy_model_ids(config: &AgentLaunchConfig) -> Vec<String> {
-        let mut ids = vec![
-            DEFAULT_GROK_MODEL_ID.to_string(),
-            GROK_COMPOSER_TEST_MODEL_ID.to_string(),
-        ];
+        let mut ids = vec![ah_domain_types::model_defaults::provider_model("xai")];
         if let Some(model) =
             config.model.as_deref().map(str::trim).filter(|model| !model.is_empty())
         {
@@ -878,6 +875,7 @@ mod tests {
             task_manager_socket: None,
             skill_files: Vec::new(),
             system_prompt: None,
+            compaction: None,
         }
     }
 
@@ -1249,24 +1247,24 @@ exit 0
                 .and_then(toml::Value::as_str),
             Some(proxy_url)
         );
-        for model_id in [DEFAULT_GROK_MODEL_ID, GROK_COMPOSER_TEST_MODEL_ID] {
-            let model_config = parsed
-                .get("model")
-                .and_then(|value| value.get(model_id))
-                .unwrap_or_else(|| panic!("missing model config for {model_id}"));
-            assert_eq!(
-                model_config.get("base_url").and_then(toml::Value::as_str),
-                Some(proxy_url)
-            );
-            assert_eq!(
-                model_config.get("api_backend").and_then(toml::Value::as_str),
-                Some("responses")
-            );
-            assert_eq!(
-                model_config.get("env_key").and_then(toml::Value::as_str),
-                Some("XAI_API_KEY")
-            );
-        }
+        assert_eq!(parsed["model"].as_table().unwrap().len(), 1);
+        let model_id = DEFAULT_GROK_MODEL_ID;
+        let model_config = parsed
+            .get("model")
+            .and_then(|value| value.get(model_id))
+            .unwrap_or_else(|| panic!("missing model config for {model_id}"));
+        assert_eq!(
+            model_config.get("base_url").and_then(toml::Value::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            model_config.get("api_backend").and_then(toml::Value::as_str),
+            Some("responses")
+        );
+        assert_eq!(
+            model_config.get("env_key").and_then(toml::Value::as_str),
+            Some("XAI_API_KEY")
+        );
     }
 
     #[tokio::test]

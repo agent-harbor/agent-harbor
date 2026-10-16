@@ -478,12 +478,16 @@ impl AgentExecutor for OpenCode {
         }
 
         // Set custom HOME/XDG directories only for isolated-home launches.
+        // `XDG_CACHE_HOME` is deliberately not among them: the managed home
+        // isolates credentials, configuration and state, not caches, and the
+        // launcher exports the developer's cache location for every agent
+        // (specs/Credentials-Management.md § "Developer Caches In An AH-Managed
+        // Home").
         if using_custom_home {
             cmd.env("HOME", &config.home_dir);
             cmd.env("XDG_DATA_HOME", config.home_dir.join(".local/share"));
             cmd.env("XDG_CONFIG_HOME", config.home_dir.join(".config"));
             cmd.env("XDG_STATE_HOME", config.home_dir.join(".local/state"));
-            cmd.env("XDG_CACHE_HOME", config.home_dir.join(".cache"));
         }
 
         // Set current directory — as the OS cwd AND as `$PWD`.
@@ -793,6 +797,7 @@ mod tests {
             task_manager_socket: None,
             skill_files: Vec::new(),
             system_prompt: None,
+            compaction: None,
         }
     }
 

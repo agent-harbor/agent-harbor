@@ -87,16 +87,26 @@ pub enum SandboxMode {
 /// These limits protect the host from runaway processes within the sandbox.
 /// All limits are applied via the cgroup v2 interface.
 ///
+/// `Default` leaves every key unset. Unset keys are resolved against the host
+/// the sandbox runs on by [`crate::sandbox_defaults`], the one place that owns
+/// the defaults (`specs/Configuration.md` § Host-relative resource defaults).
+///
 /// See `specs/Sandboxing/Local-Sandboxing-on-Linux.md` Section 11 for details.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
+// Configuration files: an unknown `[sandbox.limits]` key is a validation error
+// (`specs/Sandboxing/Sandbox-Profile-Catalog.md`). Schema-only, so REST bodies
+// that carry this type keep serde's lenient decoding.
+#[schemars(deny_unknown_fields)]
 pub struct SandboxLimits {
     /// Maximum number of processes (PIDs) allowed in the sandbox.
     ///
-    /// Prevents fork-bomb attacks. Corresponds to cgroup v2 `pids.max`.
+    /// Prevents fork-bomb attacks. Corresponds to cgroup v2 `pids.max`, which
+    /// counts threads as well as processes.
     ///
-    /// Default: 1024
+    /// Default: 256 per available host CPU, at least 1024
+    /// ([`crate::sandbox_defaults`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pids_max: Option<u32>,
 
@@ -107,8 +117,7 @@ pub struct SandboxLimits {
     ///
     /// Accepts size suffixes: k, m, g (case-insensitive).
     ///
-    /// Default: resolved by the runtime policy. REST task creation currently
-    /// uses 80% of executor host physical memory when this field is omitted.
+    /// Default: 80% of the host's memory ([`crate::sandbox_defaults`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_max: Option<String>,
 
@@ -119,8 +128,9 @@ pub struct SandboxLimits {
     ///
     /// Accepts size suffixes: k, m, g (case-insensitive).
     ///
-    /// Default: resolved by the runtime policy. REST task creation currently
-    /// uses half of the resolved `memory-max` when this field is omitted.
+    /// Default: unset (no `memory.high`). With sandbox swap disabled, a
+    /// `memory.high` below a build's working set throttles it
+    /// ([`crate::sandbox_defaults`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_high: Option<String>,
 
@@ -130,9 +140,12 @@ pub struct SandboxLimits {
     /// allowed during each period (also in microseconds).
     /// Corresponds to cgroup v2 `cpu.max`.
     ///
-    /// Example: "80000 100000" means 80ms of CPU time per 100ms period (80% of one core).
+    /// Example: "1600000 100000" means 1.6s of CPU time per 100ms period
+    /// (16 CPUs' worth).
     ///
-    /// Default: "80000 100000"
+    /// Default: unset (no quota). CPU is shared between sessions by the
+    /// proportional `cpu.weight` of each sandbox's scope, which never idles a
+    /// core a build could use ([`crate::sandbox_defaults`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_max: Option<String>,
 
@@ -147,18 +160,6 @@ pub struct SandboxLimits {
     pub io_max: Option<String>,
 }
 
-impl Default for SandboxLimits {
-    fn default() -> Self {
-        Self {
-            pids_max: Some(1024),
-            memory_max: None,
-            memory_high: None,
-            cpu_max: Some("80000 100000".to_string()),
-            io_max: None,
-        }
-    }
-}
-
 /// Complete sandbox configuration.
 ///
 /// This struct defines all configurable options for the Linux local sandbox.
@@ -169,6 +170,11 @@ impl Default for SandboxLimits {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
+// Configuration files: an unknown `[sandbox]` key is a validation error, not a
+// silently ignored setting (`specs/Sandboxing/Sandbox-Profile-Catalog.md`;
+// issues/2026-10-05-a-misspelled-configuration-key-is-silently-ignored.org).
+// Schema-only, so REST bodies that carry this type keep serde's decoding.
+#[schemars(deny_unknown_fields)]
 pub struct SandboxConfig {
     /// Sandbox operating mode.
     ///
@@ -306,7 +312,9 @@ pub struct SandboxConfig {
     /// CLI: `--tmpfs-size <SIZE>`
     /// Env: `AH_SANDBOX_TMPFS_SIZE`
     ///
-    /// Default: "256m"
+    /// Default: half of the resolved `limits.memory-max`
+    /// ([`crate::sandbox_defaults`]). The tmpfs is charged to the sandbox's
+    /// memory cgroup, so it never exceeds the sandbox's memory budget.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tmpfs_size: Option<String>,
 
@@ -397,12 +405,9 @@ impl SandboxConfig {
         self.allow_kvm.unwrap_or(false)
     }
 
-    /// Get the effective tmpfs size, using the default ("256m") if not configured.
-    pub fn effective_tmpfs_size(&self) -> &str {
-        self.tmpfs_size.as_deref().unwrap_or("256m")
-    }
-
-    /// Get the effective resource limits, using defaults where not configured.
+    /// The configured resource limits (unset keys stay unset). Launch paths
+    /// resolve unset keys against the host with
+    /// [`crate::sandbox_defaults::resolve_sandbox_config_for_host`] first.
     pub fn effective_limits(&self) -> SandboxLimits {
         self.limits.clone().unwrap_or_default()
     }
@@ -727,14 +732,15 @@ mod tests {
         assert_eq!(SandboxMode::default(), SandboxMode::Dynamic);
     }
 
-    /// Verifies that `SandboxLimits` default values match the documented defaults.
+    /// `SandboxLimits::default` leaves every key unset: the defaults are
+    /// host-relative and resolved by `sandbox_defaults`, not baked in here.
     #[test]
     fn test_sandbox_limits_default() {
         let limits = SandboxLimits::default();
-        assert_eq!(limits.pids_max, Some(1024));
+        assert_eq!(limits.pids_max, None);
         assert_eq!(limits.memory_max, None);
         assert_eq!(limits.memory_high, None);
-        assert_eq!(limits.cpu_max, Some("80000 100000".to_string()));
+        assert_eq!(limits.cpu_max, None);
         assert_eq!(limits.io_max, None);
     }
 
@@ -748,7 +754,7 @@ mod tests {
         assert!(config.effective_containers());
         assert!(config.effective_vm());
         assert!(!config.effective_allow_kvm());
-        assert_eq!(config.effective_tmpfs_size(), "256m");
+        assert_eq!(config.tmpfs_size, None);
     }
 
     /// Verifies the shared fixture helper specifies every sandbox policy field

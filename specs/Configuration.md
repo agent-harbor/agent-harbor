@@ -68,6 +68,12 @@ layer comes from:
    `user-config-location` from it, and only then resolves and loads the user
    layer.
 
+The first of steps 2 and 3 that is set decides. A value it rejects (a
+relative path, or a bare `~`, which names a directory) does not hand the
+decision to the next step: the user file is the per-platform default, a
+warning names the rejected value and its source, and `ah config --explain`
+reports it as the reason.
+
 The key is honored **only at system scope** (and through the environment
 variable). A value in any other layer — user, workspace file, repo, repo-user,
 `--config`, or a database layer — cannot influence where the user layer was
@@ -1187,6 +1193,38 @@ registered, and `ah workspace materialize` reports it with the offending scopes.
 entry with that ID replaces it. Extensions contribute materializers through
 `[[project_materializers]]` parts ([Extensions](Extensions.md)).
 
+### `[execution-profiles.<name>]` Sections
+
+Shared [execution profiles](Execution-Profiles.md): how one run executes —
+workspace, projects and repositories, sandbox profile, agent and model,
+capabilities, credential references, network, executor requirements, budget,
+`max-runtime` and delivery (`ExecutionProfileBody`,
+`crates/ah-config-types/src/execution_profiles.rs`).
+
+```toml
+[execution-profiles.issue-triage]
+workspace = "product-workspace"          # name within the team, or the ws_ identity
+projects = ["frontend"]
+repositories = ["frontend", "shared"]    # grant: intersected across layers
+sandbox-profile = "restricted-container"
+agent = "claude"
+model = "sonnet"
+capabilities = ["issues.read", "issues.comment"]
+credential-refs = ["issue-tracker-bot"]
+budget = { unit = "usd", total = 5.0 }
+max-runtime = "30m"
+```
+
+The full field list, each field's merge rule (grants intersected, limits
+narrowed, executor requirements accumulated, the rest replaced) and the
+capability vocabulary are in
+[Execution Profiles § Implemented](Execution-Profiles.md#profile-schema). A
+profile is merged field by field across every layer that defines it,
+including the `execution-profiles` fragment of the database layers. There is
+no `concurrency` key: overlap is owned by whatever starts the run, and a
+profile that sets one fails its layer's validation. `ah execution-profile
+preview` shows the resolved fields and the layer each came from.
+
 ### `[repositories]` Section
 
 Multi-repository discovery/catalog configuration
@@ -1458,14 +1496,58 @@ see [Session-Sharing.md](Session-Sharing.md) for behavior.
 | `sharing.max-scope`         | enum                                                  | Operator ceiling on share scope                                                                 | none                             |
 | `sharing.redact-categories` | table                                                 | External-share redaction opt-ins: `file-paths`, `file-content`, `tool-output` (bool, all false) | off                              |
 
+### `[inbound-email]` Section
+
+Where the deployment's agent mailboxes live (`InboundEmailConfig`,
+`crates/ah-config-types/src/inbound_email.rs`; `deny_unknown_fields`). The address
+model is specified in [Communication-Channels.md §"Inbound email: agent mailboxes"](Communication-Channels.md#inbound-email-agent-mailboxes);
+the keys are parsed by `ah_credentials::inbound_address::AddressTemplate::from_config`.
+Set **exactly one** of the two keys:
+
+| Key                              | Type   | Purpose                                                                                                                                                               | Default |
+| -------------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `inbound-email.mail-domain`      | string | Dedicated inbound mail domain; addresses are `{slug}.{purpose}@<mail-domain>`. The hosted platform sets `mail.agent-harbor.com`.                                      | none    |
+| `inbound-email.address-template` | string | Self-hosted address template: `"{slug}.{purpose}@ah.example.com"`, slug-less `"{purpose}@ah.example.com"`, or plus-addressing `"agents+{slug}.{purpose}@example.com"` | none    |
+
+```toml
+[inbound-email]
+address-template = "agents+{slug}.{purpose}@example.com"
+```
+
+- Setting both keys is a configuration error (the address shape would be ambiguous).
+- Setting neither means the deployment has no inbound mailboxes: features that need
+  one (the `email_channel` enrollment factor, login-link forwarding) refuse with an
+  error naming these keys. There is no built-in default domain.
+- The template grammar is `[<mailbox>+]["{slug}."]"{purpose}"@<domain>`: the only
+  placeholders are `{slug}` and `{purpose}`; `{purpose}` is required and ends the local
+  part; `{slug}` is optional and, when present, is followed directly by `.`; the only
+  literal text allowed before them is a plus-addressing mailbox prefix ending in `+`;
+  the domain is a plain DNS name without placeholders. Templates are case-insensitive and
+  normalised to lowercase. Anything else is refused when the template is parsed.
+
+Two further keys tune the server's provider-neutral inbound message API
+(`POST /api/v1/inbound-email/messages`, [Communication-Channels.md §"The inbound
+message API"](Communication-Channels.md#inbound-email-agent-mailboxes)). The server
+reads the whole section from its own TOML file (`ah-rest-server --config`) and refuses
+to start when a value is out of range:
+
+| Key                                      | Type    | Purpose                                                                                       | Default           |
+| ---------------------------------------- | ------- | --------------------------------------------------------------------------------------------- | ----------------- |
+| `inbound-email.max-message-bytes`        | integer | Largest raw message the API accepts; larger requests are answered `413`. 65536 to 104857600.  | 26214400 (25 MiB) |
+| `inbound-email.signature-window-seconds` | integer | How far a request's signature timestamp may be from the server clock, either way. 30 to 3600. | 300               |
+
+The adapter keys that sign requests to the API are secrets and are **not**
+configuration keys: the server reads them from its runtime-secret environment
+(`AH_INBOUND_EMAIL_KEYS`, `AH_INBOUND_EMAIL_REVOKED_KEY_IDS`; see Communication-Channels.md).
+
 ### `[general]` / TUI keys and `[keymap]`
 
 The TUI root exposes many keys beyond those in [Keys](#keys) above
 (`TuiConfig`, `crates/ah-tui/src/tui_config.rs`): `multiplexer` /
 `default-multiplexer`, `theme`, `high-contrast`, `word-wrap`, `native-output`,
 `active-sessions-activity-rows`, `activity-lines-count`, `selection-dialog-style`,
-`workspace-terms-menu`, `autocomplete-behavior`, `scroll-behavior`,
-`mouse-interaction`, `output-format`, `agent-ui-style` (alias `output-flavor`).
+`workspace-suggestions`, `workspace-terms-menu`, `autocomplete-behavior`,
+`scroll-behavior`, `mouse-interaction`, `output-format`, `agent-ui-style` (alias `output-flavor`).
 `[general].*` keys are hoisted to the root at load time.
 
 `[keymap]` is a table of editor/TUI **action → key-chord** bindings
@@ -1561,16 +1643,17 @@ api_key_file = "~/.config/agent-harbor/keys/office-2.apikey"  # preferred over a
 name = "default"  # chosen when no other fleet is provided
 
   [[fleet.member]]
-  type = "container"   # refers to a sandbox profile by name (see [[sandbox-profile]] below)
+  type = "container"   # refers to a sandbox profile by name (see [sandbox-profiles.<name>] below)
   profile = "container"
 
   [[fleet.member]]
   type = "remote"      # special value; not a sandbox profile
   url  = "https://ah.office-1.corp/api"  # or `server = "office-1"`
 
-[[sandbox-profile]]
-name = "container"
-type = "container"      # predefined types with their own options
+[sandbox-profiles.container]
+kind = "devcontainer"   # a named sandbox profile; see Sandboxing/Sandbox-Profile-Catalog.md
+# The legacy `[[sandbox-profile]] name = "container" type = "container"` list is
+# still read, as this keyed form, with a deprecation warning.
 ```
 
 Catalog keys are written in `snake_case` (`auth_mode`, `api_key`, `api_key_file`, `user_id`) by `ah servers add`; the kebab-case spellings (`auth-mode`, `api-key`, `api-key-file`, `user-id`) are accepted too. `api_key_file` has the same semantics as `[[llm-provider]] api-key-file`: `~` is expanded, surrounding whitespace is trimmed, a missing or unreadable file is an error, and it takes precedence over an inline `api_key`.
@@ -1611,7 +1694,7 @@ name = "custom-anthropic"
 base-url = "https://api.anthropic.com"
 api-key-file = "~/.config/agent-harbor/keys/anthropic.key"
 api-style = "anthropic"
-model = "claude-3-opus-20240229"     # Optional default model
+model = "claude-fable-5-1"          # Optional explicit model override
 
 [[llm-provider]]
 name = "work-proxy"
@@ -2061,7 +2144,7 @@ allow-network = false    # Enable internet egress via slirp4netns (default: fals
 containers = false       # Allow rootless containers inside sandbox (default: false)
 vm = false               # Allow VMs inside sandbox (default: false)
 allow-kvm = false        # Expose /dev/kvm for VM acceleration (default: false)
-tmpfs-size = "256m"      # Size limit for isolated /tmp tmpfs mount (default: "256m")
+tmpfs-size = "8G"        # Size limit for isolated /tmp tmpfs mount (default: host-relative, see below)
 rw-paths = []            # Persistent carve-outs: direct host R/W; writes persist past teardown
 overlay-paths = []       # Overlay-backed caches: host reads pass through; writes are session-local and discarded at teardown
 blacklist-paths = []     # Always denied: reads and writes both fail with access-denied. Defaults include ~/.ssh, ~/.gnupg, cloud credentials (see Local-Sandboxing-on-Windows.md §5.2 + §5.3).
@@ -2070,11 +2153,11 @@ mmap-exec-allowlist = []     # Absolute paths permitted to be mmap'd executable 
 allow-escape = true          # Permit the supervisor-mediated escape hatch (M22)
 # sudo = { ... }             # Optional embedded per-session sudo broker; see the [sudo] Section
 
-  [sandbox.limits]
-  pids-max = 1024        # Maximum PIDs for fork-bomb protection
-  memory-max = "2G"      # Maximum memory limit
-  memory-high = "1G"     # Memory high watermark
-  cpu-max = "80000 100000"  # CPU quota/period (e.g., "80000 100000" for 80% of one core)
+  [sandbox.limits]         # Every key unset by default: host-relative, see below
+  pids-max = 4096        # Maximum PIDs (threads count) for fork-bomb protection
+  memory-max = "16G"     # Maximum memory limit
+  memory-high = "12G"    # Memory high watermark (no default)
+  cpu-max = "800000 100000"  # CPU quota/period: 800ms per 100ms = 8 CPUs (no default)
   io-max = ""            # I/O throttle settings (optional)
 ```
 
@@ -2089,8 +2172,43 @@ Behavior:
 - `static` mode makes the filesystem read-only with blacklists, no interactive gating
 - `--tmpfs-size` accepts size suffixes (k, m, g) or "0" to disable `/tmp` isolation entirely
 - Resource limits apply to the cgroup v2 subtree created for each sandbox session
+- Unset resource keys take the [host-relative resource defaults](#host-relative-resource-defaults)
 - `rw-paths`, `overlay-paths`, and `blacklist-paths` are compiled (along with per-platform defaults for known package caches and sensitive directories) into a per-session `PathPolicyConfig` recorded on the AgentHarborFS branch. Every VFS access consults this policy per [`AgentHarborFS-Per-process-FS-mounts.md`](AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md) and the spec §5.2 path-class table — `crates/ah-sandbox/src/path_policy_builder.rs` is the canonical compiler.
 - **`debug` defaults to `false` (security).** Enabling `debug` permits `ptrace`/debugging inside the sandbox, which is the wrong fail-state for any session that carries live credentials, a brokered egress, or hostile tool data: a prompt-injected agent could `ptrace` a sibling process, read `/proc/<pid>/mem`, or attach to the credential broker. `debug = true` is opt-in for local development only. For a **third-party BYOS grant** `debug` is a security-critical key forced to `false` after config merge and **cannot** be overridden by any scope (see [Security-critical keys and the monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor) and [Third-Party-Web-Integration.md → Third-party-grant policy floor](../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable)); a debug session with live credentials additionally requires explicit local/JIT approval, releases no BYOS material, and carries a visibly degraded security label.
+
+#### Host-relative resource defaults
+
+The resource keys (`tmpfs-size` and `[sandbox.limits]`) have no fixed default.
+A key that no layer, profile, flag or request sets is resolved when a sandbox
+is launched, against the host it runs on. This section is the only definition
+of those defaults; the CLI, REST and sandbox specs link here. Limits exist to
+protect the host and the other sessions on it, not to make an agent's build
+slower than the same build run by the developer
+([Local-Sandboxing-on-Linux § Goals](Sandboxing/Local-Sandboxing-on-Linux.md)).
+
+"The host" is measured from the launching process: its available CPUs
+(`std::thread::available_parallelism`, which applies the CPU affinity mask and
+the launcher's cgroup `cpu.max` quota) and its memory (physical memory, lowered
+to the smallest `memory.max` of the cgroups the launcher runs in).
+
+| Key           | Default                                     | Why                                                                                                                                                                                                                                                                                                                                                                          |
+| ------------- | ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cpu-max`     | none (no `cpu.max` quota)                   | A quota is not work-conserving: it throttles a build even when every other core is idle, and it caps the parallelism build tools detect. CPU is shared between sessions and the developer's own processes by cgroup v2's proportional `cpu.weight` ([cgroup-v2 § Weights](https://docs.kernel.org/admin-guide/cgroup-v2.html#weights)), which every sandbox scope has.       |
+| `memory-max`  | 80% of host memory; 2 GiB if unknown        | Memory is not work-conserving, so it needs a cap. An unknown host gets a bounded value, never an unlimited sandbox. When `memory-high` is set above this default, `memory-max` defaults to `memory-high`.                                                                                                                                                                    |
+| `memory-high` | none                                        | Sandboxes run with `memory.swap.max = 0`, so anonymous memory cannot be reclaimed; above `memory.high` the kernel throttles the cgroup's allocations ([cgroup-v2 § Memory Interface Files](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files)). A default below a parallel build's working set would stall it.                                       |
+| `pids-max`    | 256 × available CPUs, at least 1024         | `pids.max` counts threads. A parallel build runs a multi-threaded compiler or linker per CPU, so a fixed limit that fits a laptop fails a large host. It stays bounded for fork-bomb containment.                                                                                                                                                                            |
+| `io-max`      | none                                        | No I/O throttling unless configured.                                                                                                                                                                                                                                                                                                                                         |
+| `tmpfs-size`  | half of the resolved `memory-max` (≥ 1 MiB) | The kernel's own tmpfs default relative to RAM ([tmpfs](https://docs.kernel.org/filesystems/tmpfs.html)). The private `/tmp` and `/dev/shm` are charged to the sandbox's memory cgroup, so they never exceed its memory budget; the size limit turns a runaway `/tmp` into `ENOSPC` before it becomes an OOM kill. A dependency install no longer overflows a fixed 256 MiB. |
+
+An explicit value always wins, including `tmpfs-size = "0"` (no private
+`/tmp`). The resolution is
+`ah_config_types::sandbox_defaults::resolve_host_resources`, called by every
+launch path: `ah sandbox run`, `ah agent start` (and the direct launchers built
+on it), REST task creation (the executor host's capacity at task creation),
+and step 5 of the sandbox-profile reduction
+([Sandbox-Spec § Reduction at the edge](Sandboxing/Sandbox-Spec.md#reduction-at-the-edge)),
+so a profile's revision is the same on every host while the resolved
+`SandboxSpec` records the values the host produced.
 
 ### `[sudo]` Section
 
@@ -2183,7 +2301,7 @@ supported-agents = "all" # or ["codex","claude","grok","cursor"]
 # Repository-specific review agents
 [[review_agents]]
 name = "migrations"
-model = "sonnet"
+# Omit model to inherit the quality-first default.
 blocking = true
 prompt_file = ".agents/reviewers/migrations.md"
 trigger = "path:migrations/**"
@@ -2523,14 +2641,20 @@ merges the session's team and workspace layers for the Extensions consumed at
 launch and for `GET /api/v1/sessions/{id}/configuration`, and the client's
 `load_config` merges the DB workspace layer of an enrolled workspace. Plugin
 tenancy and `resolve_session_org_context` are per organization and select the
-org layer only. Add versioned
-`[execution-profiles]` using this resolver for every task-launch source. See
+org layer only. ✓ Versioned `[execution-profiles]` resolve through this
+resolver (WA4, [`[execution-profiles.<name>]`](#execution-profilesname-sections));
+every task-launch source adopts them in WA5. See
 [Workspace Repositories](Workspace-Repositories.md#configuration-source-and-precedence) and
 [Execution Profiles](Execution-Profiles.md).
 
 ## Planned Changes: Named Sandbox Profiles
 
-☐ Add the keyed `[sandbox-profiles.<name>]` table: reusable, named sandbox
+🚧 The schema, catalog and resolver are implemented (SBP-M2); launch paths do
+not call the resolver yet (SBP-M3), and the `sandbox-profiles` database
+fragment is SBP-M8. Unknown keys in `[sandbox]` and `[sandbox.limits]` are now
+validation errors.
+
+Add the keyed `[sandbox-profiles.<name>]` table: reusable, named sandbox
 presets that merge field by field across every scope, including the database
 layers (as the `sandbox-profiles` fragment). `sandbox.profile` selects one; the
 `[sandbox]` section becomes per-invocation overrides applied under the profile's
@@ -2544,3 +2668,176 @@ maximum artifact age, artifact directory, generic-profile aliases, fallback
 executors) that feeds the third-party grant router. It is settable only at the
 system and org scopes, where it is pinned. See
 [Sandbox Profiles § Operator inputs to the gate](Sandbox-Profiles.md#operator-inputs-to-the-gate).
+
+## Planned Changes: Repository LLM Provider/Account Policy and Credential Switching
+
+☐ Add per-repository LLM provider and account governance metadata under
+`[repo.llm-policy]` (and per-repository entries in `workspace/projects.toml` /
+`.agents/workspace.toml`), declarative account-routing rules under
+`[credentials.routing]` / `[[credentials.routing.rules]]`, the Manager pre-reduction
+triage policy under `[manager_agent.llm-policy]`, and the 5-hour session-limit
+wait-out knob under `[credentials.switching]`. See
+[Credentials Management → Repository-Scoped Provider and Account Routing & Restrictions](Credentials-Management.md#repository-scoped-provider-and-account-routing--restrictions-)
+and
+[Credentials Management → Configurable 5-Hour Session Limit Wait-Out Before Switching](Credentials-Management.md#configurable-5-hour-session-limit-wait-out-before-switching-).
+
+```toml
+# In <repo>/.agents/config.toml, <repo>/.agents/config.user.toml, or DB repo scope:
+[repo.llm-policy]
+# Note: classification, organization, and tags are honored for routing-rule matching
+# ONLY when declared in trusted layers (System, DB Org, DB Team, User, DB Workspace,
+# DB Repo, or an enrolled workspace manifest). Untrusted in-tree .agents/config.toml
+# may only narrow allowed-providers and allowed-accounts.
+classification    = "proprietary"             # open-source | personal | proprietary
+organization      = "company-a"               # optional owner/org slug
+tags              = ["hipaa", "client-a"]     # optional tags matched by routing rules
+allowed-providers = ["anthropic", "openai"]   # providers allowed to see this repo's code
+allowed-accounts  = ["company-a-work"]        # accounts allowed to see this repo's code
+
+# In user, workspace, DB team, DB org, or system config:
+[credentials.routing]
+default-unmatched-policy = "allow"            # allow (default) | deny (strict enterprise)
+
+[[credentials.routing.rules]]
+name               = "personal-projects"
+match              = { classification = ["personal", "open-source"] }
+allowed-providers  = ["anthropic", "openai", "google", "xai"]
+allowed-accounts   = ["personal"]
+preferred-accounts = ["personal"]
+
+[[credentials.routing.rules]]
+name               = "company-a-projects"
+match              = { organization = "company-a", remote-glob = "*github.com[:/]company-a/*" }
+allowed-providers  = ["anthropic", "openai"]
+allowed-accounts   = ["company-a-work", "company-a-backup"]
+preferred-accounts = ["company-a-work"]
+
+[manager_agent.llm-policy]
+# Optional dedicated policy for Manager manifest-only workspace triage when the full
+# unreduced workspace spans disjoint company policies (see Manager-Agent.md):
+triage-mode      = "manifest-only"            # intersection (default) | manifest-only
+allowed-providers = ["anthropic", "openai"]
+allowed-accounts  = ["personal"]
+
+[credentials.switching]
+# Wait out a rate/usage limit (whether a 5-hour session limit or a weekly limit)
+# up to N minutes before switching the session's associated account. If the limit
+# reset time is more than N minutes away, switch to an alternate account allowed by
+# the session's governed repository set.
+wait-out-session-limit-up-to = "15m"
+```
+
+- **Monotonic security-critical narrowing and pins**: `repo.llm-policy.allowed-providers`
+  and `repo.llm-policy.allowed-accounts` are security-critical data-governance keys
+  (`SecurityCriticalKey::RepoLlmPolicyAllowedProviders` and
+  `SecurityCriticalKey::RepoLlmPolicyAllowedAccounts` in
+  `crates/ah-config-types/src/policy_floor.rs:474`). Untrusted repository layers (`repo`,
+  `repo-user`, and an unenrolled `workspace.toml`) may **narrow** (intersect) the allowed
+  provider and account sets established by trusted layers (`System`, `DB Org`, `DB Team`,
+  `User`, `DB Workspace`, `DB Repo`), and **never widen** them. Trusted layers may pin routing
+  rules via `enforced`.
+- **Intersection across a session's governed repositories**: When a session (such as
+  an implementation session spawned after a Manager session reduces the workspace's
+  repositories) runs over a governed repository set
+  $\text{GovernedRepos}(S) = \text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$,
+  the effective policy is the intersection across all $r \in \text{GovernedRepos}(S)$,
+  enforced both at session start and during runtime proxy credential switching.
+- **Precedence mapping for session-limit wait-out**:
+  `credentials.switching.wait-out-session-limit-up-to` ↔
+  `AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO` ↔ `--wait-out-session-limit-up-to` (declared
+  as `Option<String>` with no clap `default_value` so it participates in standard layer
+  precedence; see [CLI Credentials Spec](CLI/credentials.md#planned-changes)).
+
+## Quality-first model defaults
+
+When both AH and native agent configuration omit a model/provider choice, Agent
+Harbor selects the quality-first model from `ah-domain-types::model_defaults`. Direct launchers, ACP bridges,
+implementation supervisors, local `ah ask` queries (also used by planning and
+research), the fallback agent catalog, and proxy model mappings share this
+policy. Precedence is explicit AH model flags/configuration, then native agent
+configuration (including provider/profile choices), then this policy. Native
+choices must not be displaced by a policy `--model` argument. The `default`
+sentinel requests that precedence chain. Custom ACP commands whose
+provider is unknown retain their own policy unless an explicit model is supplied.
+Proxy model mappings only route: they name the provider for a model pattern and
+no target model, so every request reaches the provider with the model it asked
+for — a family alias (`opus`, `sonnet`), a pinned dated ID
+(`claude-sonnet-4-5-20250929`) or an older generation (`claude-3-opus-…`) alike.
+The proxy matches patterns as substrings and cannot tell an alias from a pinned
+ID that contains it, so the policy is applied when the agent is launched, never
+by rewriting a request.
+
+The source of truth is
+[`model_defaults.rs`](../crates/ah-domain-types/src/model_defaults.rs).
+Deployment overrides are inherited environment configuration:
+
+| Route                                 | Built-in model                               | Override                      |
+| ------------------------------------- | -------------------------------------------- | ----------------------------- |
+| Claude Code, including its ACP bridge | `fable` (rolling CLI alias)                  | `AH_MODEL_DEFAULT_CLAUDE`     |
+| Anthropic API/proxy                   | `claude-fable-5-1`                           | `AH_MODEL_DEFAULT_ANTHROPIC`  |
+| OpenAI/Codex                          | `gpt-6-astra`                                | `AH_MODEL_DEFAULT_OPENAI`     |
+| Google/Gemini                         | `gemini-3.1-pro-preview`                     | `AH_MODEL_DEFAULT_GOOGLE`     |
+| xAI/Grok                              | `grok-4.7`                                   | `AH_MODEL_DEFAULT_XAI`        |
+| Native Qwen                           | `qwen3.7-max`                                | `AH_MODEL_DEFAULT_QWEN`       |
+| GitHub Copilot                        | OpenAI quality default                       | `AH_MODEL_DEFAULT_GITHUB`     |
+| Cursor                                | OpenAI quality default                       | `AH_MODEL_DEFAULT_CURSOR`     |
+| OpenRouter/OpenCode                   | OpenAI quality default with `openai/` prefix | `AH_MODEL_DEFAULT_OPENROUTER` |
+
+Per-launch `--model` and agent-specific model flags override these defaults.
+Existing configured agent choices and deployment endpoint model selections remain
+explicit choices. Empty override variables are treated as unset. Provider access
+restrictions must be handled by configuring an available model, not by silently
+falling back to a cheaper model. Browser service model selectors and agents that
+do not expose model selection remain provider-owned.
+
+Verified on 2026-10-12: the host's `claude --help` advertises `fable`, `opus`, and
+`sonnet` aliases; its Codex config selects `gpt-6-astra`. Provider documentation
+identifies [GPT-6 Astra](https://developers.openai.com/api/docs/models/gpt-6-astra)
+as OpenAI's most capable model, [Claude Fable 5.1](https://platform.claude.com/docs/en/models/overview)
+for demanding reasoning and long-horizon work,
+[Gemini 3.1 Pro](https://deepmind.google/models/model-cards/gemini-3-1-pro)
+as Google's most advanced model for complex tasks. The
+[API ID](https://ai.google.dev/gemini-api/docs/models/gemini-3.1-pro-preview)
+is a preview: capability takes precedence over release stability; no requirement
+for a stable-only model has been established. This replaces the Flash default.
+xAI identifies [Grok 4.7](https://docs.x.ai/developers/models) as its flagship.
+[Copilot's model catalog](https://docs.github.com/en/copilot/reference/ai-models/supported-models)
+lists GPT-6 Astra; availability still depends on account policy.
+[Qwen3.7-Max](https://qwen.ai/blog?id=qwen3.7&locale=en) is Qwen's flagship
+agent model. A Qwen client routed through the OpenAI proxy uses that proxy
+provider's quality default.
+
+ACP emits a durable `model_selected` orchestration event for an acknowledged
+or bridge-reported selection. The daemon persists that model in session agent
+metadata; REST also recovers it from event history. Agent children do not need
+the daemon database location or credentials to publish their selection.
+
+ACP startup waits for model-selection acknowledgement before sending a prompt.
+Bridges advertising a model in `configOptions` use `session/set_config_option`;
+older bridges use `session/set_model`. The pinned Claude bridge 0.52.0 uses the
+config-option interface.
+A rejected model selection preserves the provider's error message and fails the
+session. A retryable prompt failure ends only the interactive turn; a successful
+retry clears the failure. Process exit or a non-retryable error ends the session.
+Whether a failure is retryable is read from structured fields only: ACP's request-cancelled code
+(`-32800`) or a bridge-reported `data.errorKind` of `rate_limit` or
+`server_error`. Message text never makes an error retryable, and a usage limit is
+never retryable — the session fails with the provider's message as its reason.
+An implicit policy selection may defer to a bridge returning method-not-found;
+an explicit choice cannot. Model selection has a 15-second timeout.
+The source audit test `default_model_ids_have_one_source_of_truth`
+rejects model-ID-shaped literals in production code outside the shared source,
+with explicit exceptions for test fixtures and non-model identifiers.
+
+AntiGravity uses `gemini-3.1-pro-high`, including reasoning effort, with
+`AH_MODEL_DEFAULT_ANTIGRAVITY` as its override. `agy models` on 2026-10-12
+required sign-in in the review environment; availability is therefore an
+unverified assumption based on the documented native ID format. A rejection
+must be surfaced, never silently downgraded. Goose resolves native
+`GOOSE_PROVIDER` and `GOOSE_MODEL` before applying a policy for that provider;
+unknown/custom providers retain their own model configuration.
+
+OpenCode's native config and remembered recent/favorite model selection also
+precede policy. If stored credentials identify one known provider but no model
+was selected, AH uses that provider's policy model; custom or ambiguous
+credential sets retain native resolution.

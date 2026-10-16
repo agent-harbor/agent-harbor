@@ -4,7 +4,7 @@
   :PROPERTIES:
   :spec: Hosted-Tenant-Isolation.md
   :next_steps: The known-gap list is empty (Batch 9 closed the vault). M5 (Batch 14) makes the catalog rule a boot refusal and adds the access point's product posture checks; M8 and M10 need owner decisions before any code.
-  :last_updated: 2026-10-04
+  :last_updated: 2026-10-12
   :current_milestone: M5
   :executive_summary: 82 tenant tables forced-RLS (the 3 organization vault relations since B9), 3 personal vault relations forced on their user (class S, B9) and 1 reviewed no-request-access; executor inventory, presence and the gateway ownership lease org-keyed (B11c, B11d); instance_leases in the platform registry with a signed orchestrator and a fail-closed org-deletion step (B10); org_deletion_jobs org-scoped with a worker-scanned sweeper, and org deletion clears the resource ledger and resolves lease-less executors (B13); vault split into user-scoped personal and org-scoped relations, every vault-sync statement signed (B9); the known-gap list is empty; open: catalog-scan boot refusal (B14), access_epoch and blocked-deletion decisions.
   :END:
@@ -736,8 +736,10 @@
       the Batch 9 platform runs as tpwi_m2 and m14a failures; fixed in Batch
       R1: the platform PostgreSQL test fixtures release through the
       `HostedFixture` guard)
-    - [ ] [[file:../issues/2026-10-05-hosted-session-creation-outside-tasks-has-no-placement-and-runs-on-the-server.org][Hosted session creation outside POST /tasks has no placement]]
-      (found while fixing the O18 race in Batch R1)
+    - [X] Hosted session creation outside POST /tasks had no placement and ran
+      on the server (found while fixing the O18 race in Batch R1; fixed in
+      Batch P1, M11: every path places on the organization's executors and the
+      local executor claims nothing; the issue file is deleted)
 
 *** Verification
     - test_name: real_hosted_byo_task_command_roundtrip_uses_restricted_roles
@@ -779,3 +781,181 @@
     - test_name: blocked_org_deletion_released_only_through_the_decided_path
       description: a deletion held by a hidden lease, an unconfirmed host or a resource-ledger intent the organization can no longer clear is released only through the decided, audited path, and never by the deleting organization's own view
       status: pending
+
+** M11: Hosted session placement for every creation path (Batch P1)
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: M9
+   :complexity: large
+   :END:
+
+   Owner decision 2026-10-10: place every path. The design is in
+   [[file:../specs/Hosted-Tenant-Isolation.md][Hosted-Tenant-Isolation.md §Hosted session placement]].
+   Reproduced first at =853221c89= with the regressions below on a served,
+   real-hosted, BYO-gated server: =POST /api/v1/sessions=, SDK sub-sessions,
+   graph nodes and ACP =session/new= wrote unplaced =queued= sessions that the
+   server's local executor claimed. ACP took its organization from the client's
+   =tenantId=. The =manager-harness= engine ran Node on the server. Task-less
+   sessions had no recovery, and a seeded unplaced row was claimed.
+
+*** Deliverables
+    - [X] =hosted_placement.rs=: one executor choice (org's live executors for
+      the team, signed transaction, =requires=, a pin or a preference), one
+      atomic placement (session row, launch parameters and assignment in one
+      signed transaction; withdrawal on a later failure), per-session jobs that
+      end the session and reconcile the task from all of its sessions, and
+      recovery of every incomplete assignment, task-less included.
+    - [X] The local =TaskExecutor= claims, starts and resumes nothing in a hosted
+      deployment; a real-hosted deployment without the executor gateway refuses
+      session creation with =503=.
+    - [X] =POST /api/v1/tasks= (native and =manager-harness=; =requires=
+      honoured for the task's own sessions), =POST /api/v1/sessions=, SDK
+      sub-sessions (=409 no_matching_executor=, =executor.connected= when
+      nothing is connected), ACP =session/new= placed. Task-graph nodes are
+      refused with the hosted task graph (see the task-state item below).
+    - [X] ACP =session/new= and =session/list= take the organization from the
+      authenticated identity only, and in a real-hosted deployment re-verify
+      the caller's live membership on the hosted request pool (Batch P1
+      review).
+    - [X] The =agent-harbor= engine (in-server loop driver) is refused in hosted
+      mode and recorded as superseded; the =manager-harness= engine runs on the
+      executor as the =manager-harness= agent (executor-side launch in
+      =in_vm_local_services.rs=).
+    - [ ] Session branches on the parent's executor: blocked on an owner
+      decision about how an executor forks a workspace at a snapshot
+      ([[file:../issues/2026-10-10-a-hosted-session-cannot-be-branched-on-its-executor.org][issue]]);
+      until then a hosted branch is refused with =501= before any side effect.
+    - [X] The manager harness itself authenticates its session creation with
+      the SDK token and spawns sub-sessions through the SDK route, placed on the
+      task's fleet; it runs the model's snippets with the prompt's =m= global
+      (it bound =h=, so every snippet failed) (Batch S2).
+    - [X] Server-side snapshot, moment, checkpoint and seek routes and
+      =POST /api/v1/snapshots= read (and seek wrote) the hosted server's own
+      filesystem at a tenant-chosen workspace path (critical, measured); they
+      now refuse with =501= in a hosted deployment, after authorization.
+    - [X] The other routes that took a hosted task's or session's workspace
+      path as a server directory refuse with =501= (task diff, task
+      milestones, resolve-path, the session file/diff git-worktree fallback,
+      the =workspacePath= list filters, the editor stash, a sub-session's named
+      worktree); semantic search admits only a registered repository root;
+      hosted feedback content lives in the server's per-organization store;
+      the session store records no hosted session's Git inspection (upstream
+      `session_git` ran Git and `update-ref` at the session's path on the
+      server) (Batch P1 review).
+    - [X] Hosted task state (SDK loop state, graph, memory, milestone append,
+      context files and =taskContextFiles=, persisted thinking reports) was kept
+      at the task's tenant-chosen workspace path on the server, and two
+      organizations naming one path shared it (critical, measured). Owner
+      decision 2026-10-13: refuse in hosted mode for now. These routes answer
+      =501= after authorization, =taskContextFiles= is refused at task
+      creation, and the task routes' loop-state projections are absent
+      (Batch P1 review).
+    - [ ] Hosted task state served from the session's workspace on its
+      executor, which also re-enables hosted task-graph nodes (next batch;
+      [[file:../issues/2026-10-12-hosted-task-state-is-not-served-from-the-sessions-executor.org][issue]]).
+    - [X] ACP session methods other than =session/new= and =session/list= are
+      bound to the caller's organization and principal: =session/load=,
+      =prompt=, =cancel= (request and notification), =pause=, =resume= and the
+      =_ah/terminal/*= extensions resolve the caller as the REST tenant
+      middleware does and apply the REST session routes' ownership rule;
+      another organization's session answers as a missing one. ACP
+      =session/new= places the session under the caller's active team, as
+      =POST /api/v1/sessions= does (Batch S1; measured before the fix: org B
+      loaded, prompted, paused, resumed and cancelled org A's sessions).
+    - [X] An AHR import credits its importer only with blobs it holds (carried
+      in its upload, or fetched from its source and verified): the blob route,
+      the import's AHR export, its status and prefetch counts and a share of it
+      no longer serve another organization's blob a manifest merely names. An
+      import manifest with an entry under a file or symlink entry, or a path
+      named twice, is refused (Batch S1, HTI design rule 12).
+    - [X] The manager harness's SDK token is minted at dispatch, never stored
+      in its assignment row, expires with the dispatch, and a finished command
+      keeps no credential value; a recovered dispatch refreshes a still-queued
+      command's credentials (Batch S1, HTI design rule 14).
+    - [X] An executor's credentials are never in its durable command: the
+      command carries a single-use reference to a sealed grant
+      (=executor_credential_grants=, class G) bound to the command, its executor
+      and its organization, expiring with the command; the executor redeems it
+      over its SVID-authenticated connection at task start, and the first
+      redemption burns it (Batch S2, HTI design rule 14).
+    - [X] SDK tokens are signed with the deployment's =AH_SDK_TOKEN_HMAC_KEY=, so
+      they verify on every replica and after a restart; a hosted server refuses
+      to boot without it (Batch S2).
+    - [X] ACP =session/list= lists exactly the REST listing for the caller (its
+      active team and the organization-level sessions), and a live ACP
+      subscription stops within a second of its caller's membership being
+      revoked (Batch S2).
+    - [ ] Hosted snapshots, moments, checkpoints and seek on the session's
+      executor
+      ([[file:../issues/2026-10-10-hosted-session-snapshots-cannot-run-on-the-sessions-executor.org][issue]]).
+
+*** Verification
+    - test_name: hosted_byo_post_sessions_runs_on_the_orgs_executor_never_locally
+      description: POST /api/v1/sessions is placed on the org's executor, runs there, is finalized by its result, and reaches neither the other org's executor nor the local executor
+      status: passing
+    - test_name: hosted_byo_sub_sessions_run_on_the_tasks_fleet_and_the_graph_is_refused
+      description: a sub-session is placed on the task's executor and its completion leaves the task running until its own session ends; a hosted task graph is refused with 501 and starts no node
+      status: passing
+    - test_name: hosted_byo_sub_session_without_a_qualifying_executor_is_409
+      description: unmet requirements and an empty fleet are 409 no_matching_executor before any session exists
+      status: passing
+    - test_name: hosted_byo_acp_session_methods_answer_another_orgs_session_as_not_found
+      description: org B naming org A's ACP and task sessions in every session method gets exactly the not-found answer of a missing id, changes nothing and receives no update; a teamless member gets REST's 404 answer for a team session; a removed member is refused
+      status: passing
+    - test_name: hosted_byo_executor_credentials_reach_the_executor_only_through_a_single_use_reference
+      description: the durable command carries a reference and no credential; the grant is bound, sealed and expires with the command; a restart re-mints a queued command's reference; another executor, organization or command, a tampered or stale reference and a replay are refused; the redeemed SDK token works; no table holds the token; the finished command keeps no reference and its grant is deleted; a finished or expired command redeems nothing
+      status: passing
+    - test_name: a_credential_grant_is_redeemed_once_by_its_own_executor_while_its_command_is_in_flight
+      description: on SQLite and PostgreSQL, a grant is redeemed once, by its own executor and organization, only while its command is claimed or sent and unexpired; a recovered dispatch replaces it only while queued; the wrong key opens and spends nothing
+      status: passing
+    - test_name: the_gateway_redeems_a_grant_only_for_its_own_connection_and_only_once
+      description: the access point answers every refused redemption identically and releases the credentials once, for the connection's own executor and organization
+      status: passing
+    - test_name: a_credential_reference_is_redeemed_before_the_agent_runs_or_the_run_is_refused
+      description: the executor redeems a command's reference after its journal entry is started and before the agent runs; a refused or unredeemable reference fails the run without starting it, and a redelivery never presents it again
+      status: passing
+    - test_name: hosted_byo_sdk_tokens_verify_on_every_replica_and_after_a_restart
+      description: a token one replica minted is accepted by another replica and by the first after a restart; a server with another key refuses it
+      status: passing
+    - test_name: hosted_byo_manager_harness_spawns_a_placed_sub_session_through_the_sdk
+      description: the product's harness CLI, run with the redeemed credentials, spawns a sub-session through the SDK route; it is placed on the org's executor and no other org's executor receives work
+      status: passing
+    - test_name: hosted_byo_acp_session_list_is_scoped_to_the_callers_active_team
+      description: ACP session/list returns exactly REST's listing for the caller, never another team's or org's session, whatever tenantId the client sends
+      status: passing
+    - test_name: hosted_byo_acp_subscription_stops_when_the_callers_membership_is_revoked
+      description: a member's subscription delivers while it is a member; after its removal, a session's events reach a still-member and never the removed one
+      status: passing
+    - test_name: an_uploaded_ahr_manifest_reads_only_the_blobs_its_upload_carried
+      description: a manifest naming another org's hash yields no blob, export, status, prefetch or share access to it; each org still reads what it stored
+      status: passing
+    - test_name: an_import_manifest_entry_under_a_symlink_entry_is_refused
+      description: a manifest entry under a symlink or file entry, or a path named twice, is refused with 400 before anything is materialized
+      status: passing
+    - test_name: hosted_byo_acp_session_new_binds_the_callers_org_and_is_placed
+      description: ACP session/new ignores a forged tenantId and is placed on the caller's org's executor; a member removed from the organization is refused session/new and session/list over ACP, as over REST
+      status: passing
+    - test_name: hosted_byo_task_less_session_is_recovered_after_a_restart
+      description: a task-less session's executor result is applied by the next server after a restart
+      status: passing
+    - test_name: hosted_byo_local_executor_claims_nothing
+      description: an unplaced queued session in a BYO-gated deployment is never claimed by the server's executor
+      status: passing
+    - test_name: hosted_byo_task_engines_run_on_the_orgs_executor_or_are_refused
+      description: manager-harness runs on the org's executor with a working SDK token; agent-harbor is refused naming the workflow commands
+      status: passing
+    - test_name: hosted_byo_session_branch_never_runs_or_materializes_on_the_server
+      description: both branch routes refuse a hosted branch after authorization and leave no session
+      status: passing
+    - test_name: hosted_byo_session_snapshots_never_touch_the_servers_filesystem
+      description: the snapshot, moment, checkpoint, seek and POST /snapshots routes refuse a hosted session with 501 after authorization and never read or write the server's filesystem
+      status: passing
+    - test_name: hosted_byo_placement_never_borrows_another_users_executor
+      description: a hosted session or sub-session is never placed on another person's self-enrolled executor (Fleet Connect M1 owner predicate on connected executors)
+      status: passing
+    - test_name: hosted_byo_failed_assignment_leaves_no_session
+      description: a failed assignment insert rolls back the session row and its launch parameters
+      status: passing
+    - test_name: hosted_byo_workspace_routes_never_touch_the_servers_filesystem
+      description: the task diff, task milestones, resolve-path, the session git-worktree fallback, the workspacePath list filters, semantic search, a sub-session's named worktree, the editor stash, feedback content and the task-state routes (org A writes, org B reads the same path; both refused) never read or write the hosted server's filesystem at a tenant-chosen path; the task routes' loop-state projections are absent; the server checkout's git index is untouched
+      status: passing

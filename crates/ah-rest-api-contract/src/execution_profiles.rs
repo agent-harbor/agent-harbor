@@ -1,0 +1,481 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Wire contracts for shared execution profiles — `specs/Execution-Profiles.md`
+//! § "API and WebUI" and `specs/REST-Service/API.md` § "Execution Profiles"
+//! (milestone WA4 of
+//! `milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org`).
+//!
+//! - `POST /api/v1/execution-profiles/preview` takes an
+//!   [`ExecutionProfilePreviewRequest`] and returns an
+//!   [`ExecutionProfilePreview`]: the resolved fields with their origins, the
+//!   pinned sandbox profile, the dependency closure the workspace's project
+//!   materializer plans, the executor requirements and connections the run
+//!   needs, and field-level diagnostics. Preview is **pure**: it clones
+//!   nothing, runs no script, releases no token, registers no subscription
+//!   and creates no task.
+//! - `POST /api/v1/execution-profiles/{name}/publish` stores the profile's
+//!   normalized definition as an immutable [`ExecutionProfileRevision`];
+//!   `GET /api/v1/execution-profile-revisions/{revision}` reads one back.
+//!
+//! The diagnostic and origin types here are shared with the resolver
+//! (`ah-execution-profiles`), so the CLI, the server and the WebUI report the
+//! same field names, codes and origins.
+
+use std::collections::BTreeMap;
+
+use ah_config_types::execution_profiles::ExecutionProfileBody;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::types::CreateTaskRequest;
+
+// ---------------------------------------------------------------------------
+// Origins and diagnostics
+// ---------------------------------------------------------------------------
+
+/// Where a resolved field's value came from.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum FieldOrigin {
+    /// A configuration layer: its scope tag (`user`, `db-team`, …), the trust
+    /// tier of the loaded layer and where it came from (a file path or a
+    /// database fragment).
+    Layer {
+        /// The scope tag.
+        scope: String,
+        /// `configured`, `invoking-user` or `untrusted`.
+        tier: String,
+        /// The file or fragment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
+    /// A published profile revision.
+    Revision {
+        /// The revision digest.
+        revision: String,
+    },
+    /// A binding's execution overrides.
+    Binding {
+        /// The binding.
+        binding: String,
+    },
+    /// An explicit per-launch override.
+    Override,
+    /// An inline launch field.
+    Inline {
+        /// The request field it was normalized from
+        /// (`CreateTaskRequest.sandbox`, `ScheduledTask.timeout_secs`, …).
+        field: String,
+    },
+    /// Inherited from the parent contract (child sessions).
+    Parent,
+    /// The schema default.
+    Default,
+}
+
+impl std::fmt::Display for FieldOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Layer {
+                scope,
+                tier,
+                source,
+            } => match source {
+                Some(source) => write!(f, "{scope} scope ({tier}, {source})"),
+                None => write!(f, "{scope} scope ({tier})"),
+            },
+            Self::Revision { revision } => write!(f, "published revision {revision}"),
+            Self::Binding { binding } => write!(f, "binding {binding}"),
+            Self::Override => f.write_str("explicit override"),
+            Self::Inline { field } => write!(f, "inline {field}"),
+            Self::Parent => f.write_str("parent contract"),
+            Self::Default => f.write_str("default"),
+        }
+    }
+}
+
+/// How serious a diagnostic is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum DiagnosticSeverity {
+    /// The contract cannot be launched as resolved.
+    Error,
+    /// The contract can be launched; something deserves attention.
+    Warning,
+}
+
+/// What a diagnostic is about. Stable kebab-case codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum DiagnosticCode {
+    /// The value does not match the profile schema (unknown key, wrong type).
+    SchemaViolation,
+    /// A capability name outside the vocabulary.
+    UnknownCapability,
+    /// The value is well-formed but not acceptable.
+    InvalidValue,
+    /// Two fields that exclude each other are both set.
+    ExclusiveFields,
+    /// The same field is set inline and by the profile without an explicit
+    /// override.
+    AmbiguousField,
+    /// No such execution profile.
+    UnknownProfile,
+    /// No such published revision.
+    UnknownRevision,
+    /// No such sandbox profile in the catalog.
+    UnknownSandboxProfile,
+    /// No such workspace in the caller's team.
+    UnknownWorkspace,
+    /// Two budget layers count different units.
+    BudgetUnitMismatch,
+    /// Narrowing two network allowances left no egress.
+    NetworkNarrowedToNone,
+    /// A child asks for more than its parent's envelope.
+    WidensParent,
+    /// A child's budget exceeds what remains of its parent's.
+    ExceedsParentBudget,
+    /// A child's runtime exceeds what remains of its parent's.
+    ExceedsParentRuntime,
+    /// A binding's source credential and a profile's released credential
+    /// references were mixed.
+    CredentialNotInterchangeable,
+    /// The launch field is an operator decision a tenant of a multi-tenant
+    /// deployment may not make.
+    RefusedForTenant,
+    /// The dependency closure could not be computed without side effects.
+    ClosureUnavailable,
+    /// The dependency closure adds a repository outside the repository grant.
+    ClosureOutsideGrant,
+}
+
+impl DiagnosticCode {
+    /// The wire spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SchemaViolation => "schema-violation",
+            Self::UnknownCapability => "unknown-capability",
+            Self::InvalidValue => "invalid-value",
+            Self::ExclusiveFields => "exclusive-fields",
+            Self::AmbiguousField => "ambiguous-field",
+            Self::UnknownProfile => "unknown-profile",
+            Self::UnknownRevision => "unknown-revision",
+            Self::UnknownSandboxProfile => "unknown-sandbox-profile",
+            Self::UnknownWorkspace => "unknown-workspace",
+            Self::BudgetUnitMismatch => "budget-unit-mismatch",
+            Self::NetworkNarrowedToNone => "network-narrowed-to-none",
+            Self::WidensParent => "widens-parent",
+            Self::ExceedsParentBudget => "exceeds-parent-budget",
+            Self::ExceedsParentRuntime => "exceeds-parent-runtime",
+            Self::CredentialNotInterchangeable => "credential-not-interchangeable",
+            Self::RefusedForTenant => "refused-for-tenant",
+            Self::ClosureUnavailable => "closure-unavailable",
+            Self::ClosureOutsideGrant => "closure-outside-grant",
+        }
+    }
+}
+
+/// One field-level diagnostic.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct FieldDiagnostic {
+    /// The profile field (`repositories`, `executor.required-hosts`, …).
+    pub field: String,
+    /// What it is about.
+    pub code: DiagnosticCode,
+    /// How serious it is.
+    pub severity: DiagnosticSeverity,
+    /// A human explanation. Never quotes a secret: profiles carry credential
+    /// references, not values.
+    pub message: String,
+    /// Every origin involved (both sides of an ambiguity, every layer of a
+    /// conflict).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<FieldOrigin>,
+}
+
+impl FieldDiagnostic {
+    /// An error diagnostic.
+    pub fn error(
+        field: impl Into<String>,
+        code: DiagnosticCode,
+        message: impl Into<String>,
+        origins: Vec<FieldOrigin>,
+    ) -> Self {
+        Self {
+            field: field.into(),
+            code,
+            severity: DiagnosticSeverity::Error,
+            message: message.into(),
+            origins,
+        }
+    }
+
+    /// A warning diagnostic.
+    pub fn warning(
+        field: impl Into<String>,
+        code: DiagnosticCode,
+        message: impl Into<String>,
+        origins: Vec<FieldOrigin>,
+    ) -> Self {
+        Self {
+            severity: DiagnosticSeverity::Warning,
+            ..Self::error(field, code, message, origins)
+        }
+    }
+
+    /// Whether this diagnostic blocks a launch.
+    pub fn is_error(&self) -> bool {
+        self.severity == DiagnosticSeverity::Error
+    }
+}
+
+impl std::fmt::Display for FieldDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: {} ({})",
+            self.field,
+            self.message,
+            self.code.as_str()
+        )?;
+        if !self.origins.is_empty() {
+            let origins: Vec<String> = self.origins.iter().map(ToString::to_string).collect();
+            write!(f, " [from {}]", origins.join("; "))?;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Preview
+// ---------------------------------------------------------------------------
+
+/// `POST /api/v1/execution-profiles/preview`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExecutionProfilePreviewRequest {
+    /// The profile to preview, by name. Omitted: preview the anonymous profile
+    /// of `launch` alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Preview this published revision instead of the profile's live
+    /// configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// The workspace whose configuration scope the profile resolves in, by
+    /// `ws_` identity or name within the caller's team.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// Explicit overrides of the profile, under the profile merge rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<Object>))]
+    pub overrides: Option<ExecutionProfileBody>,
+    /// An inline launch, normalized to an anonymous profile; a field it sets
+    /// that the profile also sets without an override is ambiguous.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<Box<CreateTaskRequest>>,
+}
+
+/// The sandbox profile a contract pins.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PinnedSandboxProfile {
+    /// The catalog name.
+    pub name: String,
+    /// The normalized revision (`sha256:…`).
+    pub revision: String,
+    /// The sandbox kind.
+    pub kind: String,
+}
+
+/// The workspace a contract names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewWorkspace {
+    /// The `ws_<ULID>` identity.
+    pub id: String,
+    /// The name within its team.
+    pub name: String,
+}
+
+/// The workspace source revision a closure was planned from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ClosureSource {
+    /// Repository URL or path.
+    pub repository: String,
+    /// The requested revision.
+    pub revision: String,
+    /// The commit it resolved to.
+    pub commit: String,
+}
+
+/// One repository of the dependency closure.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ClosureRepository {
+    /// Stable repository ID.
+    pub id: String,
+    /// Path relative to the materialization root.
+    pub path: String,
+    /// Where it is fetched from.
+    pub url: String,
+    /// The pinned commit.
+    pub commit: String,
+    /// Why it is in the closure (`member of project frontend`, `dependency
+    /// of web`, `selected`).
+    pub reasons: Vec<String>,
+    /// Whether the repository grant covers it. A repository outside the grant
+    /// is also an `closure-outside-grant` diagnostic.
+    pub in_grant: bool,
+}
+
+/// A credential reference the materialization needs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ClosureCredential {
+    /// The reference (never a secret).
+    pub reference: String,
+    /// The repositories it fetches.
+    pub repositories: Vec<String>,
+}
+
+/// The dependency closure the workspace's project materializer planned.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewClosure {
+    /// The materializer.
+    pub materializer: String,
+    /// The resolution snapshot the plan was made from.
+    pub snapshot_id: String,
+    /// The workspace source revision of that snapshot.
+    pub source: ClosureSource,
+    /// How `plan` was isolated (`sandbox` or `unconfined`).
+    pub plan_isolation: String,
+    /// The requested projects.
+    pub projects: Vec<String>,
+    /// The closure.
+    pub repositories: Vec<ClosureRepository>,
+    /// Credentials the materialization needs.
+    pub required_credentials: Vec<ClosureCredential>,
+    /// Capabilities the materialization needs.
+    pub required_capabilities: Vec<String>,
+}
+
+/// Executor requirements of the resolved contract.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewExecutorRequirements {
+    /// Executor features every executor running the work must advertise.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<Object>))]
+    pub requires: Vec<Value>,
+    /// Executors the work must run on.
+    pub required_hosts: Vec<String>,
+    /// The sandbox kind the executor must host, when a sandbox profile is
+    /// pinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_kind: Option<String>,
+}
+
+/// Connections the run needs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewConnections {
+    /// Credential references released to the run.
+    pub credential_refs: Vec<String>,
+    /// Connector capabilities the run requests.
+    pub capabilities: Vec<String>,
+    /// Credential references the materialization needs.
+    pub materialization_credentials: Vec<String>,
+}
+
+/// The answer of `POST /api/v1/execution-profiles/preview`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionProfilePreview {
+    /// The previewed profile, if one was named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// The revision the profile would be published as (live configuration),
+    /// or the revision previewed. Absent when the profile does not resolve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// The resolved fields, in profile spelling.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Object))]
+    pub fields: Value,
+    /// Every resolved field's origins (several for grants and narrowed
+    /// fields, which every contributing layer constrains).
+    pub origins: BTreeMap<String, Vec<FieldOrigin>>,
+    /// The sandbox profile the contract pins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<PinnedSandboxProfile>,
+    /// The workspace the contract names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PreviewWorkspace>,
+    /// The dependency closure (absent with a `closure-unavailable` diagnostic
+    /// when it cannot be planned without side effects).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure: Option<PreviewClosure>,
+    /// Executor requirements.
+    pub executor_requirements: PreviewExecutorRequirements,
+    /// Connections and credentials the run needs.
+    pub required_connections: PreviewConnections,
+    /// Field-level diagnostics.
+    pub diagnostics: Vec<FieldDiagnostic>,
+    /// Whether the contract has no error diagnostic.
+    pub launchable: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Publication
+// ---------------------------------------------------------------------------
+
+/// `POST /api/v1/execution-profiles/{name}/publish`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PublishExecutionProfileRequest {
+    /// The workspace whose configuration scope the profile resolves in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+/// An immutable published profile revision.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionProfileRevision {
+    /// `sha256:` of the RFC 8785 canonical JSON of `document`.
+    pub revision: String,
+    /// The profile name it was published from.
+    pub name: String,
+    /// The profile schema version.
+    pub schema_version: u32,
+    /// The normalized definition: workspace identity, pinned sandbox profile
+    /// revision, sorted grants, canonical runtime.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Object))]
+    pub document: Value,
+    /// Who published it first.
+    pub published_by: String,
+    /// When it was first published (RFC 3339).
+    pub published_at: String,
+    /// Whether this request stored it (`false`: an identical revision already
+    /// existed, and it is returned unchanged).
+    pub created: bool,
+}

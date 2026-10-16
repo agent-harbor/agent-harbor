@@ -204,6 +204,7 @@ impl RestHarness {
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
+            side_effects: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(
@@ -279,6 +280,10 @@ impl RestHarness {
             email_dispatcher: None,
             email_api_per_row: None,
             email_quarantine: std::sync::Arc::new(crate::email_inbound::QuarantineStore::new()),
+            inbound_email: std::sync::Arc::new(
+                crate::inbound_email::InboundEmailApi::unconfigured(),
+            ),
+            inbound_login_mailboxes: std::sync::Arc::default(),
             email_supervisor: None,
             whatsapp_dispatcher: None,
             whatsapp_api_per_row: None,

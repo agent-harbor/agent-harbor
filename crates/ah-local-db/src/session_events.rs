@@ -23,7 +23,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use sqlx::{AnyPool, Row};
+use sqlx::{Any, AnyPool, Row, Transaction};
 
 use crate::db_time::{conn_is_postgres, db_now};
 use crate::dialect::{portable, portable_conn};
@@ -45,6 +45,10 @@ pub struct SessionEvent {
 pub enum SessionEventError {
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
+    /// The signed tenant transaction of a tenant-scoped store could not be
+    /// opened.
+    #[error("persistence error: {0}")]
+    Persistence(#[from] crate::Error),
 }
 
 /// Result alias.
@@ -52,13 +56,39 @@ pub type SessionEventResult<T> = std::result::Result<T, SessionEventError>;
 
 /// Durable session-event log + per-consumer cursor over `session_events` /
 /// `session_event_cursors`.
+///
+/// A store made with [`SessionEventStore::for_database`] runs every
+/// [`append`](SessionEventStore::append) in the organization's signed tenant
+/// transaction. Hosted request traffic needs that: the workspace feed's
+/// session producer runs inside the append and reads the session's row, which
+/// forced row-level security shows only to its own signed organization.
 pub struct SessionEventStore<'a> {
     pool: &'a AnyPool,
+    tenant: Option<(&'a crate::Database, String)>,
 }
 
 impl<'a> SessionEventStore<'a> {
     pub fn new(pool: &'a AnyPool) -> Self {
-        Self { pool }
+        Self { pool, tenant: None }
+    }
+
+    /// A store whose appends run in `org_id`'s signed tenant transaction
+    /// (`Database::begin_tenant_tx`). On SQLite without an org-context
+    /// provider that is a plain transaction, so local behaviour is unchanged.
+    pub fn for_database(database: &'a crate::Database, org_id: &str) -> Self {
+        Self {
+            pool: database.pool(),
+            tenant: Some((database, org_id.to_string())),
+        }
+    }
+
+    /// Open the transaction one append runs in: signed for the store's
+    /// organization when it has one, plain otherwise.
+    async fn begin(&self) -> SessionEventResult<Transaction<'a, Any>> {
+        match &self.tenant {
+            Some((database, org_id)) => Ok(database.begin_tenant_tx(org_id).await?),
+            None => Ok(self.pool.begin().await?),
+        }
     }
 
     /// Append an event, assigning the next monotonic per-session `seq`. Returns
@@ -91,7 +121,7 @@ impl<'a> SessionEventStore<'a> {
         .await?;
         // Bounded retry on a PK collision (two replicas racing the same next seq).
         for _ in 0..16 {
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.begin().await?;
             let next: i64 = sqlx::query(&next_sql)
                 .bind(session_id)
                 .fetch_one(&mut *tx)
@@ -109,6 +139,12 @@ impl<'a> SessionEventStore<'a> {
 
             match res {
                 Ok(_) => {
+                    // The workspace feed's session producer (EP17) records a
+                    // lifecycle event in the same transaction.
+                    crate::workspace_feed::mirror_session_event(
+                        &mut tx, session_id, next, kind, payload, &now,
+                    )
+                    .await?;
                     tx.commit().await?;
                     return Ok(next);
                 }
@@ -120,9 +156,10 @@ impl<'a> SessionEventStore<'a> {
             }
         }
         // Final attempt surfaces the real error.
+        let mut tx = self.begin().await?;
         let next: i64 = sqlx::query(&next_sql)
             .bind(session_id)
-            .fetch_one(self.pool)
+            .fetch_one(&mut *tx)
             .await?
             .try_get("next")?;
         sqlx::query(&insert_sql)
@@ -131,8 +168,11 @@ impl<'a> SessionEventStore<'a> {
             .bind(kind)
             .bind(payload)
             .bind(&now)
-            .execute(self.pool)
+            .execute(&mut *tx)
             .await?;
+        crate::workspace_feed::mirror_session_event(&mut tx, session_id, next, kind, payload, &now)
+            .await?;
+        tx.commit().await?;
         Ok(next)
     }
 
@@ -229,6 +269,11 @@ impl<'a> SessionEventStore<'a> {
                 .await;
             match res {
                 Ok(_) => {
+                    // The workspace feed's session producer (EP17).
+                    crate::workspace_feed::mirror_session_event(
+                        &mut tx, session_id, next, kind, payload, &now,
+                    )
+                    .await?;
                     tx.commit().await?;
                     return Ok(Some(next));
                 }

@@ -1,0 +1,27 @@
+#+TITLE: A branch created before the workspace root was recorded loses the whole-workspace boundary once its source is gone, and says so only in the log
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-15
+  :observed_in: agent-harbor e69a50b68 (fix(branch): record the workspace root when creating a branch), host review
+  :area: crates/ah-cli/src/rest_branch_cmd.rs (legacy branch fallback), branch_context.rs
+  :END:
+
+* Observed
+
+  1. A branch created by a build that did not record =workspace_root= (e.g. the installed 0.6.7),
+     entered after the directory it was created from was removed: =ah branch exec= / =enter= fall
+     back to running inside the clone at the recorded cwd, as designed, but that cwd then becomes
+     the sandbox boundary — from a static sandbox, commits in the clone's =ws=, =ws/y=, =ws/x= and
+     =ws/x/sib= all fail. The clone still contains the workspace markers from creation time, so the
+     root could be derived from the clone path instead.
+  2. The "Cannot resolve legacy branch source" warning is written only to
+     =~/.local/share/agent-harbor/agent-harbor.log=; neither =ah branch exec= nor =ah branch enter=
+     prints it, so the user is moved to a =/tmp/ah-zfs-clones/…= cwd without notice.
+
+* Expected
+
+  specs/Sandboxing: the writable boundary is the whole workspace wherever the agent starts. For a
+  legacy branch whose source is gone, derive the workspace root from the clone (the same
+  marker search, run against the clone), and print the fallback warning on stderr.

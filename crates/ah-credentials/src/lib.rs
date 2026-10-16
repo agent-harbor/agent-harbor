@@ -18,9 +18,11 @@ pub mod email_link;
 pub mod enrollment;
 pub mod error;
 pub mod health;
+pub mod inbound_address;
 pub mod kind;
 pub mod lineage;
 pub mod login_driver;
+pub mod login_mailboxes;
 pub mod profile_safe;
 pub mod references;
 pub mod refresh;
@@ -59,6 +61,9 @@ pub use health::{
     ProviderProbeConfig, check_account_health, check_health_status, get_verify_interval,
     should_verify_on_start,
 };
+pub use inbound_address::{
+    AddressTemplate, InboundAddressError, LoginToken, ParsedInboundAddress, Purpose, UserSlug,
+};
 pub use kind::{CredentialKind, CredentialScope, ExecutorId};
 pub use lineage::{HomeStrategy, LineageKey, managed_agent_home, resolve_agent_home};
 pub use login_driver::{
@@ -68,6 +73,7 @@ pub use login_driver::{
     setup_token_credential_json, setup_token_projection, shared_setup_token_path,
     store_shared_setup_token,
 };
+pub use login_mailboxes::{HeldLogin, LoginDeliveryError, LoginMailboxSource, LoginMailboxes};
 pub use profile_safe::{ProfileIssue, ProfileSafetyReport, inspect_home, repair_home};
 pub use references::{AccountCredentialReference, CredentialReferenceError};
 pub use refresh::{

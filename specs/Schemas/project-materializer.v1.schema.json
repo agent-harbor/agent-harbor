@@ -39,6 +39,12 @@
       "minLength": 1,
       "maxLength": 4096
     },
+    "tracked_branch": {
+      "description": "A branch name as git check-ref-format --branch accepts it, written without refs/heads/ and without glob characters. The full rules are checked where the branches are declared and where they are consumed; the schema refuses what is never one.",
+      "type": "string",
+      "minLength": 1,
+      "not": { "pattern": "^(refs/|-)|[*?\\[\\s~^:\\\\]" }
+    },
     "commit": {
       "description": "A full SHA-1 or SHA-256 object id.",
       "type": "string",
@@ -143,6 +149,12 @@
           "description": "Credential reference (never a secret) needed to fetch this repository.",
           "type": "string",
           "minLength": 1
+        },
+        "track": {
+          "description": "The branches of this repository the workspace event feed follows (specs/Workspace-Repositories.md, Tracked branches), possibly none. Each is a branch name without refs/heads/, valid under git check-ref-format --branch, with no glob character. It affects neither the closure nor what is materialized. Absent means none.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/tracked_branch" },
+          "uniqueItems": true
         }
       },
       "required": ["id", "path", "url", "commit", "depends_on", "reasons"],
@@ -191,10 +203,9 @@
       "properties": {
         "snapshot_id": { "$ref": "#/$defs/snapshot_id" },
         "projects": {
-          "description": "The projects the plan was made for, as requested.",
+          "description": "The projects the plan was made for, as requested; empty when the request selected none (the catalog alone).",
           "type": "array",
           "items": { "$ref": "#/$defs/project_name" },
-          "minItems": 1,
           "uniqueItems": true
         },
         "catalog": {
@@ -203,10 +214,9 @@
           "items": { "$ref": "#/$defs/catalog_project" }
         },
         "repositories": {
-          "description": "The dependency closure: every repository the materialization creates.",
+          "description": "The dependency closure: every repository the materialization creates. Empty only when the request selected no project.",
           "type": "array",
-          "items": { "$ref": "#/$defs/planned_repository" },
-          "minItems": 1
+          "items": { "$ref": "#/$defs/planned_repository" }
         },
         "build_inputs": {
           "type": "array",
@@ -395,9 +405,9 @@
           "properties": {
             "snapshot": { "$ref": "#/$defs/resolution_snapshot" },
             "projects": {
+              "description": "The projects to plan. An empty selection asks for the catalog alone: the plan lists every project of the catalog and an empty closure (how a server learns a workspace's projects before planning them all).",
               "type": "array",
               "items": { "$ref": "#/$defs/project_name" },
-              "minItems": 1,
               "uniqueItems": true
             },
             "repositories": {

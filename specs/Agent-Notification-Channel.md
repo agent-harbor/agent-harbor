@@ -314,6 +314,10 @@ what the kind's first and strongest arm is for.
 
 ### The final report
 
+For a session launched by another agent session, where its report comes from
+(an agent-written report file first) and how Agent Harbor annotates it are owned
+by [Sub-Session-Reporting.md](Sub-Session-Reporting.md#how-the-result-reaches-the-parent).
+
 A finished session advertises exactly one command: **`ah session report <id>`**. That
 is the whole retrieval interface, and `session.finished` carries it in `follow_up`.
 
@@ -389,7 +393,11 @@ releases what the run allocated. The rules:
 
 The notification may carry counts and states that Agent Harbor computed itself — "6
 reviewers, 5 passed, 1 failed" is derived from structured verdicts and is therefore
-`Trust::Substrate`. It must **not** inline a worker's prose. A reviewer's summary
+`Trust::Substrate`. A single session's summary may also carry, per
+[Sub-Session-Reporting.md](Sub-Session-Reporting.md#how-the-result-reaches-the-parent):
+the cause of a failure (one bounded line, control characters removed); the
+report's `outcome:` as one word of a closed vocabulary in Agent Harbor's spelling,
+labelled as the agent's claim; and Agent Harbor's own annotation labels. It must **not** inline a worker's prose. A reviewer's summary
 quotes the repository under review, so it is attacker-influenceable whenever the
 reviewed content is; inlining it would put external text behind a substrate label.
 
@@ -713,9 +721,15 @@ is bound and cannot be named in a request — the recipient session, the databas
 the organization, the session a confirmation is attributed to, and the workspace
 the artifact is looked for in. A request may narrow the workspace to a
 descendant of the launch's own and no further. The holder of such an endpoint
-can append one `issue.confirmed`, or retract one, and can do nothing else: it
-cannot read an event, write another kind, address another session, reach another
-database, or attribute a finding to a sibling.
+can append one `issue.confirmed`, retract one, or send a message to its fixed
+supervisor. The message operation forwards through the host's existing cross-agent
+messaging handler, retaining its authorization and delivery policy. Its sender,
+recipient and upstream URL are fixed at bind time; a request may repeat the sender
+and recipient but cannot change them. It does not grant access to arbitrary HTTP
+URLs or to host loopback. It cannot read an event, address another session, reach
+another database, or attribute a finding to a sibling. Parent messages use this
+carried Unix endpoint in the default sandbox posture; a refused endpoint never
+falls back to a broader transport.
 
 **The admission gate stays on the substrate's side of the boundary.** The
 endpoint re-validates the artifact's name and runs the same existence check

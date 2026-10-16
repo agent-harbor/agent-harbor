@@ -3272,6 +3272,18 @@ async fn run_test_server(
                     handle_openai_responses_stream(proxy_for_responses_stream.clone(), path)
                 }),
             )
+            // Codex's remote compaction endpoint (EP16): a provider that
+            // supports remote compaction is asked to compact here (v1), and a
+            // scenario's `compaction: true` role answers it. Both spellings, as
+            // for `/responses`, because a host-only base URL drops the `/v1`.
+            .route(
+                "/v1/responses/compact",
+                openai_responses_compact_router(proxy.clone(), notification_event_tx.clone()),
+            )
+            .route(
+                "/responses/compact",
+                openai_responses_compact_router(proxy.clone(), notification_event_tx.clone()),
+            )
             .route(
                 "/v1/messages",
                 post(move |headers: HeaderMap, body| {
@@ -3478,15 +3490,24 @@ fn is_openai_chat_session_title_request(body: &serde_json::Value) -> bool {
     })
 }
 
-fn synthetic_openai_chat_text_response(content: &str, streaming: bool) -> ProxyResponse {
+fn synthetic_openai_chat_text_response(
+    content: &str,
+    streaming: bool,
+    requested_model: Option<&str>,
+) -> ProxyResponse {
+    let selected_model = requested_model
+        .filter(|model| !model.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("openai"));
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let created = chrono::Utc::now().timestamp();
 
     if streaming {
         let escaped = serde_json::to_string(content).unwrap_or_else(|_| "\"Session\"".to_string());
+        let model = serde_json::to_string(&selected_model).expect("string serialization");
         let sse_data = format!(
-            "data: {{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"gpt-4o-mini\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{escaped}}},\"finish_reason\":null}}]}}\n\n\
-data: {{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"gpt-4o-mini\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":0,\"completion_tokens\":1,\"total_tokens\":1}}}}\n\n\
+            "data: {{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{escaped}}},\"finish_reason\":null}}]}}\n\n\
+data: {{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":0,\"completion_tokens\":1,\"total_tokens\":1}}}}\n\n\
 data: [DONE]\n\n"
         );
         return ProxyResponse {
@@ -3507,7 +3528,7 @@ data: [DONE]\n\n"
             "id": id,
             "object": "chat.completion",
             "created": created,
-            "model": "gpt-4o-mini",
+            "model": selected_model,
             "choices": [{
                 "index": 0,
                 "message": {
@@ -4079,15 +4100,15 @@ fn antigravity_available_models_payload() -> serde_json::Value {
                 "MODEL_PLACEHOLDER_M36",
                 "Agent Harbor Test Checkpoint",
             ),
-            "gemini-2.5-flash-lite": antigravity_model(
+            (ah_domain_types::model_defaults::identifiers::GEMINI_2_5_FLASH_LITE): antigravity_model(
                 "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE",
                 "Gemini 2.5 Flash Lite",
             ),
-            "gemini-2.5-flash": antigravity_model(
+            (ah_domain_types::model_defaults::identifiers::GEMINI_2_5_FLASH): antigravity_model(
                 "MODEL_GOOGLE_GEMINI_2_5_FLASH",
                 "Gemini 2.5 Flash",
             ),
-            "gemini-2.5-pro": antigravity_model(
+            (ah_domain_types::model_defaults::identifiers::GEMINI_2_5_PRO): antigravity_model(
                 "MODEL_GOOGLE_GEMINI_2_5_PRO",
                 "Gemini 2.5 Pro",
             ),
@@ -4350,13 +4371,13 @@ async fn handle_cursor_get_me() -> Response {
 
 async fn handle_cursor_get_usable_models() -> Response {
     cursor_proto_response(llm_api_proxy::cursor_proto::encode_cursor_model_list(
-        "gpt-4o",
+        &ah_domain_types::model_defaults::provider_model("cursor"),
     ))
 }
 
 async fn handle_cursor_get_default_model() -> Response {
     cursor_proto_response(llm_api_proxy::cursor_proto::encode_cursor_default_model(
-        "gpt-4o",
+        &ah_domain_types::model_defaults::provider_model("cursor"),
     ))
 }
 
@@ -4528,7 +4549,7 @@ async fn drive_cursor_run_sse(
     let prompt = resolve_cursor_initial_prompt(&state, &request_id, Duration::from_secs(5)).await;
 
     let initial_payload = serde_json::json!({
-        "model": "gpt-4o",
+        "model": ah_domain_types::model_defaults::provider_model("openai"),
         "messages": [{
             "role": "user",
             "content": prompt,
@@ -4628,7 +4649,7 @@ async fn drive_cursor_run_sse(
             send_cursor_message(tx, dispatch.encode_completed_frame()).await?;
 
             let tool_result_payload = serde_json::json!({
-                "model": "gpt-4o",
+                "model": ah_domain_types::model_defaults::provider_model("openai"),
                 "messages": [{
                     "role": "tool",
                     "tool_call_id": bookkeeping.tool_call_id,
@@ -5916,6 +5937,7 @@ async fn handle_chat_completion(
         return proxy_response_to_axum_response(synthetic_openai_chat_text_response(
             "File creation task",
             streaming,
+            body.get("model").and_then(serde_json::Value::as_str),
         ));
     }
 
@@ -6258,7 +6280,7 @@ fn openai_responses_failed_event(error_message: String, model: Option<&str>) -> 
             "id": format!("resp_{}", uuid::Uuid::new_v4()),
             "object": "response",
             "created_at": chrono::Utc::now().timestamp(),
-            "model": model.filter(|value| !value.is_empty()).unwrap_or("gpt-4o"),
+            "model": model.filter(|value| !value.is_empty()).map(str::to_owned).unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("openai")),
             "status": "failed",
             "output": [],
             "error": {
@@ -6286,6 +6308,7 @@ fn openai_responses_method_router(
             body,
             event_tx_for_http.clone(),
             capture_all,
+            false,
         )
     })
     .get(
@@ -6302,14 +6325,26 @@ fn openai_responses_method_router(
     )
 }
 
+/// The `/responses/compact` route of the scenario test server (EP16): the same
+/// handler as `/responses`, told it is serving the unary compaction endpoint.
+fn openai_responses_compact_router(
+    proxy: Arc<tokio::sync::RwLock<LlmApiProxy>>,
+    event_tx: EventSender,
+) -> MethodRouter {
+    post(move |headers: HeaderMap, body| {
+        handle_openai_responses(proxy.clone(), headers, body, event_tx.clone(), false, true)
+    })
+}
+
 async fn handle_openai_responses(
     proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
     headers: HeaderMap,
     axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
     event_tx: EventSender,
     _capture_all_llm_requests: bool,
+    compact_endpoint: bool,
 ) -> Response {
-    tracing::info!("Received OpenAI Responses API request");
+    tracing::info!(compact_endpoint, "Received OpenAI Responses API request");
     let proxy_guard = proxy.read().await;
 
     // Determine mode based on proxy configuration
@@ -6320,10 +6355,21 @@ async fn handle_openai_responses(
     };
 
     // Extract relevant headers for session lookup
-    let request_headers = extract_headers_for_proxy(&headers);
+    let mut request_headers = extract_headers_for_proxy(&headers);
 
-    // OpenAI Responses API always uses streaming
-    let streaming = body.get("stream").and_then(|s| s.as_bool()).unwrap_or(true);
+    // OpenAI Responses API always uses streaming, except the unary
+    // `/responses/compact` endpoint (EP16), whose request carries no `stream`
+    // field and whose answer is one JSON document. The scenario player sees a
+    // payload and headers rather than the path, so the endpoint travels on an
+    // internal header no client can set (it is not in the extracted list).
+    let streaming =
+        !compact_endpoint && body.get("stream").and_then(|s| s.as_bool()).unwrap_or(true);
+    if compact_endpoint {
+        request_headers.insert(
+            llm_api_proxy::compaction::REQUEST_ENDPOINT_HEADER.to_string(),
+            llm_api_proxy::compaction::RESPONSES_COMPACT_PATH.to_string(),
+        );
+    }
     let request_id = format!("req-{}", uuid::Uuid::new_v4());
     let request_payload_for_events = body.clone();
     let proxy_request = llm_api_proxy::proxy::ProxyRequest {
@@ -6371,6 +6417,16 @@ async fn handle_openai_responses(
                 }
             }
             proxy_response_to_axum_response(response)
+        }
+        Err(e) if compact_endpoint => {
+            tracing::error!("Proxy error on /responses/compact: {}", e);
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({
+                    "error": {"message": format!("Proxy error: {e}"), "type": "server_error"}
+                })),
+            )
+                .into_response()
         }
         Err(e) => {
             tracing::error!("Proxy error: {}", e);
@@ -6522,7 +6578,7 @@ async fn handle_openai_responses_websocket(
                     "model": payload
                         .get("model")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("gpt-4o"),
+                        .map(str::to_owned).unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("openai")),
                     "status": "in_progress"
                 }
             });
@@ -6784,7 +6840,7 @@ fn openai_responses_payload_to_ws_events(payload: &serde_json::Value) -> Vec<ser
             "model": payload
                 .get("model")
                 .and_then(|value| value.as_str())
-                .unwrap_or("gpt-4o"),
+                .map(str::to_owned).unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("openai")),
             "status": "in_progress"
         }
     });
@@ -6986,7 +7042,7 @@ async fn handle_openai_responses_stream(
         "response": {
             "id": response_id,
             "created_at": chrono::Utc::now().timestamp(),
-            "model": "gpt-4o",
+            "model": ah_domain_types::model_defaults::provider_model("openai"),
             "status": "in_progress"
         }
     });
@@ -8224,6 +8280,33 @@ mod tests {
         path
     }
 
+    #[test]
+    fn synthetic_completions_preserve_the_requested_model() {
+        let log =
+            std::env::temp_dir().join(format!("synthetic-model-{}.log", uuid::Uuid::new_v4()));
+        let response = synthetic_openai_chat_text_response("title", false, Some("account-model"));
+        std::fs::write(&log, response.payload.to_string()).unwrap();
+        assert_eq!(response.payload["model"], "account-model");
+        let response = synthetic_openai_chat_text_response("title", true, Some("account-model"));
+        for data in response
+            .sse_data
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+        {
+            if data == "[DONE]" {
+                continue;
+            }
+            let chunk: serde_json::Value = serde_json::from_str(data).unwrap();
+            assert_eq!(chunk["model"], "account-model");
+        }
+        let response = synthetic_openai_chat_text_response("title", false, None);
+        assert_eq!(
+            response.payload["model"],
+            ah_domain_types::model_defaults::provider_model("openai")
+        );
+    }
+
     /// Empty `llmResponse` entries separate dialect-native rounds, but are not
     /// turns in AMP's one-request-per-turn protocol. Keep this direct test
     /// beside the converter so the grouping invariant cannot be covered only
@@ -9409,7 +9492,7 @@ timeline:
     #[test]
     fn openai_chat_session_title_request_is_detected() {
         let body = serde_json::json!({
-            "model": "gpt-4o-mini",
+            "model": ah_domain_types::model_defaults::provider_model("openai"),
             "messages": [
                 {
                     "role": "system",

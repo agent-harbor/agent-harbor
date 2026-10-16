@@ -94,7 +94,8 @@ const DEFAULT_PROVIDER: &str = "openai";
 
 /// Default model embedded when the session metadata does not carry one.
 /// Same caveat as [`DEFAULT_PROVIDER`]: a fallback, never an override.
-const DEFAULT_MODEL: &str = "gpt-4";
+#[cfg(test)]
+const DEFAULT_MODEL: &str = ah_domain_types::model_defaults::OPENAI;
 
 // ============================================================================
 // Legacy (pre-1.1.x) JSON structures — retained ONLY for the read watcher and
@@ -728,7 +729,7 @@ impl OpenCodeSessionWriter {
         // that names one wins, and the constants are only a last resort for a
         // database that records neither.
         let mut provider = DEFAULT_PROVIDER.to_string();
-        let mut model = DEFAULT_MODEL.to_string();
+        let mut model = ah_domain_types::model_defaults::provider_model("openai");
         let mut model_seen = false;
         for row in msg_rows {
             let (message_id, data) =
@@ -816,7 +817,10 @@ impl AgentSessionWriter for OpenCodeSessionWriter {
             .provider
             .clone()
             .unwrap_or_else(|| DEFAULT_PROVIDER.to_string());
-        let model = session_metadata.model.clone().unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        let model = session_metadata
+            .model
+            .clone()
+            .unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("openai"));
         let version = "0.0.0";
         let base_ms = session_metadata.started_at.timestamp_millis().max(0);
         let messages = self.events_to_messages(timeline, up_to_event_index, base_ms);

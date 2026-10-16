@@ -33,9 +33,16 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Error type for sandbox operations.
 pub use error::Error;
 
-/// Configuration for sandbox execution.
+/// One command to execute inside a sandbox provider: the root filesystem,
+/// working directory, environment and argv of a single execution.
+///
+/// This is an **execution request**, not configuration: the sandbox
+/// configuration types are `ah_config_types::sandbox::SandboxConfig` (the
+/// `[sandbox]` section) and the resolved `ah_domain_types::sandbox::SandboxSpec`
+/// (`specs/Sandboxing/Sandbox-Spec.md`). It was called `SandboxConfig` until
+/// SBP-M1, which renamed it so that name stays with the configuration type.
 #[derive(Debug, Clone)]
-pub struct SandboxConfig {
+pub struct SandboxExecRequest {
     /// Root filesystem for the sandbox.
     pub rootfs: std::path::PathBuf,
     /// Working directory inside the sandbox.
@@ -59,7 +66,7 @@ pub struct SandboxResult {
 #[async_trait]
 pub trait SandboxProvider: Send + Sync {
     /// Execute a command in the sandbox.
-    async fn execute(&self, config: &SandboxConfig) -> Result<SandboxResult>;
+    async fn execute(&self, config: &SandboxExecRequest) -> Result<SandboxResult>;
 
     /// Check if this provider is available on the current system.
     fn is_available() -> bool

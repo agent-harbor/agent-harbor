@@ -255,11 +255,13 @@ fn spawn_resize_forwarder(
     tokio::spawn(async {})
 }
 
-/// Connect to a local session socket.
+/// Connect to a local session socket. The attach forwards the user's
+/// keystrokes and paints what it receives, so a listener a sandboxed process
+/// bound at the path is refused.
 pub async fn connect_local(
     socket_path: &std::path::Path,
 ) -> Result<ah_core::task_manager_ipc::BoxedIpcStream> {
-    ah_core::task_manager_ipc::connect(socket_path)
+    ah_core::task_manager_ipc::connect_trusted(socket_path)
         .await
         .with_context(|| format!("connecting to session socket {}", socket_path.display()))
 }

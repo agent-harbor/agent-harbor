@@ -2308,11 +2308,15 @@ impl AgentHarborFsDaemon {
     /// names as an open of it reports it (`DirEntry::file_index`;
     /// `FsCore::readdir_all_with_identities`) — the `FileId` a Windows listing
     /// reports (`Local-Sandboxing-on-Windows.md` § 5.8 "File identity").
+    /// With `with_dot_entries`, the stream's first read leads with the `.`
+    /// and `..` entries a Windows listing holds
+    /// (`FsCore::listing_dot_entries`; `agentharborfs_proto::dot_entries`).
     pub fn handle_dir_read(
         &mut self,
         handle: u64,
         client_pid: u32,
         with_identities: bool,
+        with_dot_entries: bool,
     ) -> Result<Vec<DirEntry>, (String, u32)> {
         debug!(
             component = COMPONENT,
@@ -2338,8 +2342,33 @@ impl AgentHarborFsDaemon {
         //
         // Use `readdir_all` so a single dir_read RPC returns the full
         // remaining entry list at once.
-        let listing = {
+        let (dots, listing) = {
             let core = self.core.lock().unwrap();
+            // Asked before the read that takes the listing: only that, the
+            // stream's first, carries them.
+            let dots = if with_dot_entries {
+                match core.listing_dot_entries(&pid, handle_id) {
+                    Ok(dots) => dots,
+                    Err(e) => {
+                        let errno = fs_error_to_errno(&e);
+                        return Err((format!("readdir failed: {:?}", e), errno));
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            let dots: Vec<DirEntry> = dots
+                .into_iter()
+                .map(|dot| DirEntry {
+                    name: dot.name.as_bytes().to_vec(),
+                    kind: 1, // directory
+                    len: 0,
+                    link_kind: 0,
+                    file_index: dot.file_index,
+                    attributes: dot.metadata.map_or(0, |m| m.attributes),
+                    windows: dot.metadata.map(Into::into),
+                })
+                .collect();
             let listing = if with_identities {
                 core.readdir_all_with_identities(&pid, handle_id)
             } else {
@@ -2352,7 +2381,7 @@ impl AgentHarborFsDaemon {
             // them: the object's own, as a listing of where it keeps them
             // reports them (`Local-Sandboxing-on-Windows.md` § 1.2, § 5.8
             // "File size and times"; `FsCore::listing_object_metadata`).
-            listing.map(|entries| {
+            let listing = listing.map(|entries| {
                 let metadata = if cfg!(windows) {
                     let names: Vec<&str> = entries.iter().map(|(e, _)| e.name.as_str()).collect();
                     core.listing_object_metadata(&pid, handle_id, &names).unwrap_or_default()
@@ -2366,7 +2395,8 @@ impl AgentHarborFsDaemon {
                         (entry, identity, metadata.get(i).copied().flatten())
                     })
                     .collect::<Vec<_>>()
-            })
+            });
+            (dots, listing)
         };
         match listing {
             Ok(entries) => {
@@ -2397,7 +2427,7 @@ impl AgentHarborFsDaemon {
                         windows: metadata.map(Into::into),
                     })
                     .collect();
-                Ok(proto_entries)
+                Ok(dots.into_iter().chain(proto_entries).collect())
             }
             Err(e) => {
                 warn!(
@@ -4509,6 +4539,7 @@ pub fn handle_client_connection_with_options(
                                     handle,
                                     client_pid,
                                     dir_read_req.with_identities,
+                                    dir_read_req.with_dot_entries,
                                 ) {
                                     Ok(entries) => {
                                         debug!(

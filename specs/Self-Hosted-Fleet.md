@@ -197,6 +197,54 @@ A session placed on executor X needs the account's credential on X:
 in [Configuration.md](Configuration.md); this campaign implements them because
 a fleet is typically configured from one dotfiles repository on every OS.
 
+### 3.8 A desktop workstation as the interface to the fleet
+
+One workstation — typically the operator's desktop — is where they watch and
+steer the whole fleet graphically. It works in **Connected Servers mode**
+([Remote-Mode.md](Remote-Mode.md) §1, §3; [Auto-Daemonization.md](Auto-Daemonization.md);
+milestones `2026-09-25-Federated-Remote-Daemon`): the workstation's **local
+daemon** — the one it runs anyway to feed the tray — holds a persistent,
+authenticated connection to the hub (`[servers.<name>]`, signed in with §3.1),
+and is the only thing every local surface talks to: the tray/menu-bar icon,
+the desktop app and its local WebUI, the TUI and the CLI. Through it the
+workstation:
+
+- **sees every session in the fleet** (coarse lifecycle sync from the hub, with
+  origin badges for server and executor), and raises a session to its full
+  event and PTY stream when a local UI opens it;
+- **attaches to, prompts, stops and inspects** any fleet session through the
+  daemon's routing table — the local WebUI terminal panel and `ah session attach`
+  drive the remote PTY exactly as for a local session;
+- **launches tasks on the fleet**: a task started locally (CLI, TUI, desktop
+  app) with a fleet target is created on the hub and placed on the chosen
+  executor or on one with the required features (§3.4);
+- **receives notifications** for fleet sessions (completion, needs input,
+  login requests) in its tray channel and as OS notifications;
+- is **set up once**: the desktop app's first-run wizard adds the hub (URL plus
+  API key or API-key file), signs in, and sets the resident modes (the
+  workstation may or may not also accept remote tasks).
+
+The hub's own WebUI (every `ah server` serves it) remains available for
+browsers without a local daemon, behind a browser sign-in (§3.9).
+
+Verified on `agents` (2026-10-13, a test OSS hub with one enrolled executor):
+work requested for an enrolled executor runs on the hub because the
+enrolled-executor placement is hosted-only (`handlers/tasks.rs`); the executor
+summary counts enrolled executors only in hosted mode
+(`handlers/executors.rs`); the WebUI new-task form sends a fixed local runtime
+and no executor (`webui/app/src/contexts/DraftContext.tsx`); tasks without a
+repository fall back to a non-existent `/tmp/workspace`; hosted-only routes
+crash in OSS. Most WebUI pages otherwise work against an OSS server.
+
+### 3.9 Browser access to the hub's WebUI (optional)
+
+For browsers without a local daemon (another computer, a phone), the hub's
+WebUI needs a sign-in: today the WebUI authenticates with cookies only, an
+API-key OSS hub accepts only an `Authorization` header, and the login page is
+platform-only. An OSS sign-in exchanges the API key for a session cookie (with
+CSRF), honoured by the tenant middleware in single-user mode; the terminal
+WebSocket and event stream then authenticate through the cookie.
+
 ## 4. Platform split
 
 Most of the work is OS-independent and is developed and tested on Linux. Only

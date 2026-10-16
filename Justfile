@@ -2677,6 +2677,12 @@ test-umount-fuse-scope:
 test-zfs-test-delegation:
     @scripts/tests/test-zfs-test-delegation.sh
 
+# Verify that the test-suite wrapper hands Windows tests a PATH cmd.exe can
+# still search: duplicates and missing entries dropped, order and lookups
+# kept (scripts/lib/windows-search-path.sh). The identity elsewhere.
+test-windows-search-path:
+    scripts/tests/test-windows-search-path.sh
+
 # Run all spec linting/validation in one go
 lint-specs:
     scripts/lint-specs.sh
@@ -4091,6 +4097,10 @@ test-assert-webui-ps1:
 # Validate that the release dev shell carries the package verifier's extractors.
 test-release-shell-tools:
     @"{{root-dir}}/tests/release-shell-tools-test"
+
+# Validate that collecting the Windows installers needs nothing beyond pwsh.
+test-collect-windows-artifacts:
+    @"{{root-dir}}/tests/collect-windows-artifacts-test"
 
 # Validate that every Windows ah.exe build compiles whisper.cpp's ggml portably.
 test-windows-ggml-portable:
@@ -7195,8 +7205,14 @@ build-cli-linux-arm64:
 # the dev env's LLVM 21 (libclang) + the MSVC toolchain repro.nim locates.
 # `--features` only applies to ah-cli; the other three packages have no such
 # feature, and cargo applies the flag to the package that defines it.
+#
+# ONNX Runtime is loaded by ah.exe at run time on Windows (`ort` load-dynamic;
+# see crates/ah-semantic-index/Cargo.toml), so the build places Microsoft's
+# pinned onnxruntime.dll, with its license and notices, beside ah.exe
+# (scripts/provision-onnxruntime-windows.py); electron-builder.yml ships them.
 build-cli-windows-x64:
     env {{ggml-portable-env-x64}} CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+    python3 "{{root-dir}}/scripts/provision-onnxruntime-windows.py" --arch x64 --dest "{{root-dir}}/target/x86_64-pc-windows-msvc/release"
 
 # Build CLI binaries for Windows arm64
 # Output: target/aarch64-pc-windows-msvc/release/
@@ -7206,6 +7222,7 @@ build-cli-windows-x64:
 #   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
 build-cli-windows-arm64:
     env {{ggml-portable-env-arm64}} CC_aarch64_pc_windows_msvc=clang-cl CXX_aarch64_pc_windows_msvc=clang-cl CFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CXXFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target aarch64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+    python3 "{{root-dir}}/scripts/provision-onnxruntime-windows.py" --arch arm64 --dest "{{root-dir}}/target/aarch64-pc-windows-msvc/release"
 
 # ============================================================================
 # Electron Windows Desktop Application

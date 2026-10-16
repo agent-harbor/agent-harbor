@@ -40,6 +40,13 @@ pub struct SchemaRoot {
 
     /// Sandbox configuration for Linux local sandboxing.
     /// See `specs/Sandboxing/Local-Sandboxing-on-Linux.md` for details.
+    ///
+    /// The schema is the section's own (not `anyOf [section, null]`, which a
+    /// TOML document can never be null for anyway), so a misspelled key inside
+    /// `[sandbox]` is reported by name rather than as "matches none of the
+    /// permitted shapes".
+    #[serde(default)]
+    #[schemars(with = "ah_config_types::sandbox::SandboxConfig")]
     pub sandbox: Option<ah_config_types::sandbox::SandboxConfig>,
 
     /// Outbound Secret Shielding manifest.
@@ -80,6 +87,14 @@ pub struct SchemaRoot {
     /// See `specs/Session-Sharing.md` §"Custom Domains and Permalink Base URL".
     pub sharing: Option<ah_config_types::sharing::SharingConfig>,
 
+    /// Inbound-email (agent mailbox) address model: `inbound-email.mail-domain`
+    /// or `inbound-email.address-template`. See `specs/Communication-Channels.md`
+    /// §"Inbound email: agent mailboxes" and `specs/Configuration.md`
+    /// §"`[inbound-email]` Section"; parsed by
+    /// `ah_credentials::inbound_address::AddressTemplate::from_config`.
+    #[serde(default, rename = "inbound-email")]
+    pub inbound_email: Option<ah_config_types::inbound_email::InboundEmailConfig>,
+
     /// Experimental, off-by-default feature gates.
     /// `experimental.plugins` is the master gate for the Plugin Framework.
     /// See `specs/Plugin-Framework.md`.
@@ -98,7 +113,29 @@ pub struct SchemaRoot {
     pub server: Vec<ah_config_types::server::Server>,
     #[serde(default)]
     pub fleet: Vec<ah_config_types::server::Fleet>,
-    /// Named sandbox profiles for fleet configurations (reusable sandbox definitions)
+    /// Named sandbox profiles (`[sandbox-profiles.<name>]`): reusable sandbox
+    /// presets that merge field by field across every layer. See
+    /// `specs/Sandboxing/Sandbox-Profile-Catalog.md`; the catalog and resolver
+    /// are `ah_config_types::sandbox_profiles`.
+    #[serde(default, rename = "sandbox-profiles")]
+    pub sandbox_profiles: Option<
+        std::collections::BTreeMap<String, ah_config_types::sandbox_profiles::SandboxProfileBody>,
+    >,
+    /// Named execution profiles (`[execution-profiles.<name>]`): how one run
+    /// executes, shared by every launch path. Merged field by field across
+    /// layers by `ah-execution-profiles` (grants intersected, never unioned).
+    /// There is no `concurrency` key: overlap belongs to the caller. See
+    /// `specs/Execution-Profiles.md`.
+    #[serde(default, rename = "execution-profiles")]
+    pub execution_profiles: Option<
+        std::collections::BTreeMap<
+            String,
+            ah_config_types::execution_profiles::ExecutionProfileBody,
+        >,
+    >,
+    /// Deprecated: the legacy `[[sandbox-profile]]` list (`name`, `type`), read
+    /// by the catalog as `[sandbox-profiles.<name>] kind = <type>` with a
+    /// deprecation warning naming the file.
     #[serde(default, rename = "sandbox-profile")]
     pub sandbox_profile: Vec<ah_config_types::server::SandboxProfile>,
 

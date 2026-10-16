@@ -16,7 +16,7 @@ mod tests;
 pub use namespaces::{NamespaceConfig, NamespaceManager};
 pub use process::{
     AgentHarborFsOverlayConfig, MountNamespaceScope, PinnedDirectory, ProcessConfig,
-    ProcessEnvironmentPolicy, ProcessManager, SandboxOutput, SandboxedChild,
+    ProcessEnvironmentPolicy, ProcessManager, SLIRP_HOST_ADDR, SandboxOutput, SandboxedChild,
     exit_code_for_exec_failure,
 };
 pub use session::{
@@ -72,6 +72,8 @@ pub struct Sandbox {
     mount_namespace_scope: process::MountNamespaceScope,
     /// See [`Sandbox::with_launcher_lifecycle`].
     launcher_lifecycle: bool,
+    /// See [`Sandbox::with_host_loopback_ports`].
+    host_loopback_ports: Vec<u16>,
 }
 
 impl Default for Sandbox {
@@ -132,6 +134,7 @@ impl Sandbox {
             filesystem_manager: None,
             mount_namespace_scope: process::MountNamespaceScope::default(),
             launcher_lifecycle: false,
+            host_loopback_ports: Vec::new(),
         }
     }
 
@@ -166,6 +169,7 @@ impl Sandbox {
             filesystem_manager: None,
             mount_namespace_scope: process::MountNamespaceScope::default(),
             launcher_lifecycle: false,
+            host_loopback_ports: Vec::new(),
         }
     }
 
@@ -297,6 +301,13 @@ impl Sandbox {
         self
     }
 
+    /// Let the command reach these TCP ports of the host's loopback, and
+    /// only these (see [`process::ProcessManager::with_host_loopback_ports`]).
+    pub fn with_host_loopback_ports(mut self, ports: Vec<u16>) -> Self {
+        self.host_loopback_ports = ports;
+        self
+    }
+
     pub fn with_filesystem(mut self, config: sandbox_fs::FilesystemConfig) -> Self {
         self.filesystem_config = Some(config.clone());
         self.filesystem_manager = Some(sandbox_fs::FilesystemManager::with_config(config));
@@ -425,6 +436,18 @@ impl Sandbox {
     /// in the child process. This avoids the Linux kernel restriction that prevents
     /// combining CLONE_NEWUSER with CLONE_NEWPID in multi-threaded processes (like tokio).
     pub async fn exec_process(&mut self) -> Result<()> {
+        self.exec_process_observed(None).await
+    }
+
+    /// Execute while reporting trusted lifecycle facts from inside the PID
+    /// namespace, before remaining workload processes are retired.
+    pub async fn exec_process_observed(
+        &mut self,
+        observation: Option<(
+            (String, String),
+            process::workload_observation::WorkloadObserver,
+        )>,
+    ) -> Result<()> {
         info!("Executing process in sandbox: {:?}", self.process_config);
 
         // NOTE: We do NOT call enter_namespaces() here because we're in a tokio runtime
@@ -442,7 +465,11 @@ impl Sandbox {
             debug!("Sandbox cgroups initialized and current process attached");
         }
 
-        self.build_process_manager().exec_as_pid1()
+        let mut manager = self.build_process_manager();
+        if let Some((marker, observer)) = observation {
+            manager = manager.with_workload_observer(marker, observer);
+        }
+        manager.exec_as_pid1()
     }
 
     /// [`exec_process`](Self::exec_process), but reporting the command's own
@@ -488,6 +515,8 @@ impl Sandbox {
         if self.launcher_lifecycle {
             process_manager = process_manager.with_launcher_lifecycle();
         }
+        process_manager =
+            process_manager.with_host_loopback_ports(self.host_loopback_ports.clone());
 
         // Pass filesystem configuration to the process manager for bind mounts.
         // This is critical for ZFS/Btrfs/Git snapshot providers that create mounts

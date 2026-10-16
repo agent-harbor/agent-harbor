@@ -105,6 +105,61 @@ therefore adds one producer and one log:
 The Coordinator is thus a consumer of facts the substrate records — session state
 and commits — which is what keeps it from becoming a tax on every other agent.
 
+**Implemented (EP17, 2026-10-14).** The log is `workspace_feed_events`, ordered
+per workspace, with `workspace_feed_checkpoints` holding each subscriber's
+checkpoint (`ah_local_db::workspace_feed`). Each event records its fact under a
+key unique in its workspace, so a replayed fact is never appended twice. Every
+writer of `session_events` records the lifecycle events in the same transaction:
+`session.started`, `session.awaiting_input`, `session.resumed` and
+`session.ended`. The notification channel's `session.finished` and
+`session.slow` are mirrored when they are published. A session whose task named
+no workspace reaches no log. On hosted PostgreSQL the mirror reads the session's
+row under forced row-level security, so request traffic appends session events
+in the session organization's signed tenant transaction; a mirror that cannot
+see the session is logged as an error, never skipped silently, and the
+session's own event is still recorded. The commit producer is
+`ah_rest_server::workspace_feed::CommitProducer`. Its first sweep of a repository
+records the branch tips as a baseline and appends nothing. Later sweeps append
+`commit` or `merge` for each newly reachable commit, then the events derived
+from its paths: `issue.opened` and `issue.closed`, `milestone.status` and
+`plan.executive_summary`, `glossary.entry` and `spec.added`. Each sweep ends with
+`branch.created`, `branch.advanced` or `branch.deleted`. A force-push is a
+`branch.advanced` with `forced` set. Merge commits derive no path events,
+because the commits they bring in are recorded themselves. The producer reads
+its repositories and branches from a `TrackedRepositorySource`.
+
+The branches a workspace tracks are part of its repository membership
+([Workspace Repositories → Tracked branches](Workspace-Repositories.md#project-materializer-protocol)).
+The plain Git membership file declares them per repository with `track`; without
+it the repository's `ref` is tracked when it is a branch of the remote, the
+remote's `HEAD` branch when `ref` is absent, and nothing when it is a tag or a
+commit. The Reprobuild adapter will track each repo fragment's `branch` (planned,
+Workspace-and-Execution-Profiles WA2b). The materializer's `plan` reports them as
+each repository's `track`.
+
+**Implemented (EP17, 2026-10-15).** The server builds its
+`TrackedRepositorySource` from the catalog and that membership
+(`ah_rest_server::workspace_feed_sweep::CatalogTrackedRepositories`): for each
+workspace whose enrollment is in force and accepted a revision, it plans every
+project of the workspace's catalog from the resolution snapshot recorded for the
+accepted commit in its project materializer directory (the catalog records the
+commit, not the source's location, so the server plans what `ah workspace
+materialize` or a launch resolved, as an execution profile preview does), and
+each repository of the closure with a non-empty `track` is swept. A workspace
+whose accepted commit nobody resolved yet has nothing to sweep. The server plans
+with its built-in plain Git materializer, as previews do; planning through the
+materializer a workspace names is planned with the Reprobuild adapter
+(Workspace-and-Execution-Profiles WA2b). The sweep starts
+with the server, runs at once and then every `workspace_feed_sweep_interval` (one
+minute by default); a server without a project materializer directory (a
+multi-tenant one that is not configured with one) does not start it. It is
+tenant-global and runs on the background login. A multi-tenant server fetches
+network URLs only (`https`, `http`, `ssh`, `git` and the scp-like form), never a
+local path or `file://`, and runs Git with only those transports allowed. Every
+key of the feed's tables leads with the organization, so rows that another
+organization writes under the same workspace identity neither collide with nor
+reveal this workspace's positions, dedup keys, checkpoints or branch tips.
+
 ## What it is allowed to assert
 
 The type's [citation discipline](Persistent-Agents.md#what-a-persistent-agent-may-assert)

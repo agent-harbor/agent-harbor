@@ -2,15 +2,15 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 OSS login, M2 operator-token ergonomics
-  :last_updated: 2026-10-13
-  :current_milestone: M1
+  :next_steps: M3 durable OSS hub identity; desktop interface M13-M17 after the session commands
+  :last_updated: 2026-10-14
+  :current_milestone: M3
   :executive_summary: Let one person enroll every machine they own as an executor of a self-hosted OSS Agent Harbor server (through ah login, or the operator path on headless machines), start and steer coding-agent sessions on any executor from any machine, attached to and driven from the user's terminal multiplexer through ah session attach, and run them with credentials synced through the blind vault relay.
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: ah login enrolls executors against an OSS (API-key) server; a durable OSS hub identity; session placement on chosen executors of a SingleUser server; session commands that authenticate to OSS servers; remote sessions attached to and driven from any supported terminal multiplexer through ah session attach; credentials available on every executor without plaintext on the server; a consistent user-config location and lossless configuration writes on every OS.
+  :initiative_goals: ah login enrolls executors against an OSS (API-key) server; a durable OSS hub identity; session placement on chosen executors of a SingleUser server; session commands that authenticate to OSS servers; remote sessions attached to and driven from any supported terminal multiplexer through ah session attach; credentials available on every executor without plaintext on the server; a consistent user-config location and lossless configuration writes on every OS; a desktop workstation (tray, desktop app, WebUI) as the graphical interface to the whole fleet.
   :related_specs: [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]], [[file:../specs/Credential-Threat-Model.md][Credential-Threat-Model.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/CLI/login.md][CLI/login.md]], [[file:../specs/Remote-Mode.md][Remote-Mode.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]]
   :END:
 
@@ -37,45 +37,95 @@
 
 ** M1: ah login against an OSS (API-key) server
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: medium
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] ah-rest-server: POST /api/v1/auth/api-key/session exchanges an ApiKey for an HS256 session JWT and refresh token whose subject is the deployment owner (Self-Hosted-Fleet.md §3.1); refresh_token grant on /api/v1/auth/token for these sessions.
-    - [ ] ah-cli: resolve_server resolves [servers.<name>] catalog entries; an api_key/api_key_file entry logs in through the exchange, stores the session in the SessionStore and pokes the daemon (ReconcileFleet).
-    - [ ] Self-enroll accepts the exchanged session on a SingleUser server; the daemon writes the auto enrollment row and connects.
-    - [ ] specs/CLI/login.md and Executor-Enrollment.md §2.4 document the OSS flow; the browser-vs-device default contradiction between CLI/login.md and Platform-Login-and-Credential-Sync.md is resolved.
+    - [X] ah-rest-server: POST /api/v1/auth/api-key/session exchanges an ApiKey for an HS256 session JWT and refresh token whose subject is the deployment owner (Self-Hosted-Fleet.md §3.1); refresh_token grant on /api/v1/auth/token for these sessions.
+    - [X] ah-cli: resolve_server resolves [servers.<name>] catalog entries; an api_key/api_key_file entry logs in through the exchange, stores the session in the SessionStore and pokes the daemon (ReconcileFleet).
+    - [X] Self-enroll accepts the exchanged session on a SingleUser server; the daemon writes the auto enrollment row and connects.
+    - [X] specs/CLI/login.md and Executor-Enrollment.md §2.4 document the OSS flow; the browser-vs-device default contradiction between CLI/login.md and Platform-Login-and-Credential-Sync.md is resolved.
 
 *** Verification
     - test_name: test_oss_api_key_session_exchange
+      file: crates/ah-rest-server/tests/oss_api_key_session.rs
       description: An ApiKey yields a JWT and refresh token; a wrong key yields 401; the API key never appears in the stored session
-      status: pending
+      status: passing
     - test_name: test_login_catalog_name_against_single_user_server
+      file: crates/ah-cli/tests/login_api_key_e2e.rs
       description: ah login --server <name> against an in-process SingleUser server stores a session from the catalog entry's api_key_file
-      status: pending
+      status: passing
     - test_name: test_login_self_enrolls_executor_on_single_user_server
+      file: crates/ah-cli/tests/login_api_key_e2e.rs
       description: After login the daemon self-enrolls, enrollments.toml has a source=auto row, and the server lists the executor as connected
-      status: pending
+      status: passing
+
+*** Implementation Details
+    - The exchange and the refresh_token grant are mounted only on a single-user, non-hosted
+      server (the hosted platform router owns /api/v1/auth/token there) and are tenant-exempt;
+      each route authenticates its own caller. Without a JWT secret both fail closed (503).
+    - The refresh token is an HS256 JWT signed with a key derived from the session secret and
+      marked token_use=oss_refresh, so it never validates as an access token, and an access
+      token is never spendable as a refresh token. The grant is stateless.
+    - resolve_login_target resolves [servers.<name>] catalog entries through the same
+      ServerEntry::resolve_api_key the credential-sync transport uses; --api-key-file overrides
+      the entry's key and enables a URL-only login. The key travels only in the exchange's
+      Authorization header and is never persisted.
+    - Root cause of the self-enroll listing gap: the executor listing dropped the gateway-backed
+      (source=auto) entry when the in-memory host registry already held the same executor id
+      without provenance; the gateway's provenance now fills that entry in.
+
+*** Key Source Files
+    - crates/ah-rest-server/src/handlers/api_key_session.rs - ApiKey to session exchange and the refresh_token grant
+    - crates/ah-rest-server/src/server.rs - single-user, non-hosted route mounting
+    - crates/ah-rest-server/src/middleware/tenant.rs - tenant exemption for the two routes
+    - crates/ah-rest-server/src/handlers/capabilities.rs - provenance fill-in on an executor id collision
+    - crates/ah-cli/src/login/api_key.rs - CLI exchange, session store write, daemon poke
+    - crates/ah-cli/src/login/mod.rs - resolve_login_target, catalog-name resolution, --api-key-file
+
+*** Outstanding Tasks
+    - [ ] The CLI does not yet renew a stored OSS session through the refresh_token grant (its existing refresh path calls the hosted platform's /api/v1/auth/refresh); re-running ah login re-exchanges the key. Wire it in the milestone that first needs a session to outlive its 1h access token.
 
 ** M2: Operator enrollment ergonomics
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: small
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] ah executors mint-token --server <name> [--executor-id <id>] [--ttl <dur>] wraps POST /api/v1/executors/bootstrap-token.
-    - [ ] CLI/server.md and Executor-Enrollment.md §2.3 document ah enroll install --bootstrap-token and --fleet-url.
+    - [X] ah executors mint-token --server <name> [--executor-id <id>] [--ttl <dur>] wraps POST /api/v1/executors/bootstrap-token.
+    - [X] CLI/server.md and Executor-Enrollment.md §2.3 document ah enroll install --bootstrap-token and --fleet-url.
 
 *** Verification
     - test_name: test_executors_mint_token_then_enroll_install
+      file: crates/ah-cli/tests/executors_mint_token_m2.rs
       description: A minted token redeems through ah enroll install against an in-process SingleUser hub and the executor connects
-      status: pending
+      status: passing
+
+*** Implementation Details
+    - mint-token resolves --server through the [servers.<name>] catalog: an api_key/api_key_file
+      entry authenticates with ApiKey (ServerEntry::resolve_api_key), any other entry with the
+      bearer session ah login stored for its URL; a raw URL falls through to login::resolve_server.
+    - --ttl accepts seconds or an Ns/Nm/Nh suffix; the server accepts 60-900 s and rejects
+      anything else (it does not clamp), defaulting to 600 s.
+    - The human output prints the token, fleet_url, the server-namespaced executor_id, the expiry
+      and a ready-to-paste ah enroll install line; --json emits the same four fields.
+    - ah executors is an alias of ah executor.
+    - The acceptance test runs a real ah server start (REST + fleet QUIC, ApiKey-authenticated),
+      the real CLI and the real enrollment daemon, and asserts the server's issued_svids and
+      executor_gateways rows, so the executor's mTLS connection is proven from the server side.
+
+*** Key Source Files
+    - crates/ah-cli/src/executor/mint_token.rs - MintTokenArgs::run, resolve_target, parse_ttl_seconds
+    - crates/ah-cli/src/executor/mod.rs - ExecutorCommands::MintToken dispatch
+    - crates/ah-cli/tests/executors_mint_token_m2.rs - test_executors_mint_token_then_enroll_install
+    - specs/CLI/server.md - ah executors mint-token, ah enroll install --bootstrap-token/--fleet-url
+    - specs/Executor-Enrollment.md - §2.3 operator token handoff
 
 ** M3: Durable OSS hub identity
    :PROPERTIES:
@@ -88,6 +138,8 @@
 *** Deliverables
     - [ ] The OSS server takes a persistent SVID CA and token-signing key from configured paths, generating them on first start, so enrollments survive restarts and upgrades.
     - [ ] The NixOS fleet-hub module exposes the CA and key paths, BYO executors, the gateway URL, the listener binding and an API-key file as options.
+    - [ ] The NixOS enrollment-daemon module accepts a bootstrap token from a file, so headless hosts enroll declaratively (Self-Hosted-Fleet.md §3.2).
+    - [ ] The hub's certificate covers the address in AH_EXECUTOR_GATEWAY_URL when listening on 0.0.0.0, so executors can enroll by IP.
     - [ ] The OSS server accepts multiple named API keys so each client can have its own.
 
 *** Verification
@@ -108,7 +160,7 @@
 
 *** Deliverables
     - [ ] Daemon-enrolled executors advertise the executor-feature catalog (os.linux, os.macos, os.windows, …) at Hello.
-    - [ ] On a SingleUser server ah agent start --executor <id> places the session on that executor; --requires <feature> places it on a matching executor; an unsatisfiable request fails listing the connected executors.
+    - [ ] On a SingleUser server ah agent start --executor <id> places the session on that executor; --requires <feature> places it on a matching executor; an unsatisfiable request fails listing the connected executors. Today the enrolled-executor placement in handlers/tasks.rs runs only for hosted deployments and fleet.required_hosts checks an in-memory registry that enrolled executors never join; ah task create --api-base-url --executor runs locally.
 
 *** Verification
     - test_name: test_single_user_executor_placement
@@ -194,42 +246,105 @@
 
 ** M8: Consistent user-config location (loader)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: medium
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] user-config-location (system scope) and AH_USER_CONFIG_LOCATION implemented as specified in Configuration.md; every user-scope writer targets the resolved file.
-    - [ ] The TUI Settings dialog uses the resolved path and preserves keys it does not own.
+    - [X] user-config-location (system scope) and AH_USER_CONFIG_LOCATION implemented as specified in Configuration.md; every user-scope writer targets the resolved file.
+    - [X] The TUI Settings dialog uses the resolved path and preserves keys it does not own.
 
 *** Verification
     - test_name: test_user_config_location_xdg_from_system_layer
+      file: crates/config-core/src/lib.rs
       description: A system file with user-config-location = "xdg" makes the loader read and writers write $XDG_CONFIG_HOME/agent-harbor/config.toml
-      status: pending
+      status: passing
     - test_name: test_settings_dialog_preserves_foreign_keys
+      file: crates/ah-tui/tests/settings_dialog_tests.rs
       description: Saving from the Settings dialog keeps [servers.*] and other keys it does not manage
-      status: pending
+      status: passing
+    - test_name: test_settings_dialog_user_scope_saves_to_resolved_path
+      file: crates/ah-tui/tests/settings_dialog_tests.rs
+      description: A User-scope save lands in the resolved user file and keeps [servers.*]; nothing is written at a per-platform path
+      status: passing
+    - test_name: test_user_config_location_rejects_relative_values
+      file: crates/config-core/src/paths.rs
+      description: A relative value or a bare ~ is rejected and reported, and does not promote a lower-precedence source
+      status: passing
+    - test_name: test_user_config_location_notice_names_the_file_left_behind_once
+      file: crates/ah-cli/src/config.rs
+      description: After a switch, a non-empty per-platform file is named in a notice once
+      status: passing
+    - test_name: test_explain_reports_user_config_location
+      file: crates/ah-cli/src/config_commands.rs
+      description: ah config --explain prints the resolved user file with its reason, the file left behind, and non-system values as ignored
+      status: passing
+    - test_name: user_config_path_follows_user_config_location
+      file: crates/ah-core/src/onboard/config.rs
+      description: Onboarding writes the resolved user file
+      status: passing
+
+*** Implementation Details
+    - config_core::paths::resolve_user_config_path_with_reason implements the precedence AH_HOME,
+      AH_USER_CONFIG_LOCATION, the system file's user-config-location, platform default.
+      discover_paths, onboarding, ah config set, ah servers add/remove, ah server remote-tasks,
+      the Extras store and the TUI Settings dialog all write the path it returns.
+    - The first of the environment variable and the system key that is set decides; a value it
+      rejects (relative path, bare ~) yields the platform default with a Rejected reason and a
+      once-per-process warning, rather than promoting the next source. Configuration.md says so.
+    - ah config --explain prints the resolved user file with the reason, the per-platform file a
+      switch left behind, and every non-system, non-environment layer that set the key as
+      ignored. The loader prints a one-time notice for the file left behind, recorded by a marker
+      under <local data>/agent-harbor/notices.
+    - The Settings dialog saves as a patch of the keys it owns (set or, for a cleared MCP path or
+      an empty default-agent list, removed); the User scope commits through commit_patch_cas.
+    - ah config set at user scope commits through write_config_key_cas; the other writers still
+      use the non-CAS atomic writer (tracked under M9).
+
+*** Key Source Files
+    - crates/config-core/src/paths.rs - resolve_user_config_path_with_reason, UserConfigLocationReason, stranded_platform_user_config
+    - crates/config-core/src/writer.rs - insert_toml_dotted, remove_toml_dotted
+    - crates/ah-cli/src/config.rs - notice_stranded_platform_config
+    - crates/ah-cli/src/config_commands.rs - render_user_config_location, set_config_value
+    - crates/ah-core/src/onboard/config.rs - user_config_path
+    - crates/ah-tui/src/view_model/settings_dialog.rs - ConfigurationScope::config_path, save_to_scope, owned_edits, owned_removals
 
 ** M9: Compare-and-swap configuration writes (Linux)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: medium
    :requires: os.linux
    :END:
 
+   NOTE (2026-10-13): landed + independently verified. config-core/src/writer.rs
+   gains commit_patch_cas/write_config_key_cas: renameat2(RENAME_EXCHANGE) swap with
+   swap-back + patch re-application on conflict (bounded retry), a check-then-rename
+   fallback (errno EINVAL/ENOSYS/ENOTSUP/EXDEV or disable_atomic_swap), an advisory
+   .lock sidecar via fs2, and a CasReport recording CommitMethod + conflict count;
+   symlink/read-only/nix-store guards reused via prepare_write_target. The macOS
+   renamex_np(RENAME_SWAP) path is wired on the same unix branch (present/compiled,
+   but NOT macOS-verified — M10 remains unclaimed until tested on APFS);
+   the Windows ReplaceFileW backend is gated under cfg(windows) (lands with M11).
+   Both tests built and RUN GREEN on Linux (and all 11 writer-module tests pass).
+
 *** Deliverables
-    - [ ] The config writer commits through renameat2(RENAME_EXCHANGE) with swap-back and patch re-application on conflict, a check-then-rename fallback and an advisory sidecar lock, as specified in Configuration.md (Writing configuration files).
+    - [X] The config writer commits through renameat2(RENAME_EXCHANGE) with swap-back and patch re-application on conflict, a check-then-rename fallback and an advisory sidecar lock, as specified in Configuration.md (Writing configuration files).
 
 *** Verification
     - test_name: test_config_cas_detects_concurrent_writer
+      file: crates/config-core/src/writer.rs
       description: A write racing an external edit swaps back, re-applies the patch on the new base and keeps both changes
-      status: pending
+      status: passing
     - test_name: test_config_cas_fallback_without_exchange
+      file: crates/config-core/src/writer.rs
       description: On a filesystem without RENAME_EXCHANGE the check-then-rename path is used and recorded
-      status: pending
+      status: passing
+
+*** Outstanding Tasks
+    - [ ] Route the remaining writers through the compare-and-swap commit, as Configuration.md (Writing configuration files) requires of every writer: only ah config set at user scope and the TUI Settings dialog's User scope use it; ah servers add/remove, onboarding (persist_selections and the ah onboard keys), ah server remote-tasks, the always-on toggle, ah extras, ah config --delete and the non-user scopes still use the non-CAS atomic writer. The patch is a toml::Value round-trip, so comments and formatting are not preserved yet either.
 
 ** M10: macOS: compare-and-swap commit and system configuration path
    :PROPERTIES:
@@ -285,3 +400,127 @@
       description: The acceptance run passes with one Linux, one macOS and one Windows executor
       status: pending
 
+
+** M13: Workstation daemon federated with an OSS hub
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1, M5
+   :complexity: large
+   :requires: os.linux
+   :external_prereqs: Federated-Remote-Daemon M1, M2, M3
+   :END:
+
+*** Deliverables
+    - [ ] Federated-Remote-Daemon M1-M3 implemented (persistent upstream connection per [servers.*] entry, coarse lifecycle sync with on-demand elevation, session routing table with brokered view/attach/prompt/stop/diff), and their milestones file updated.
+    - [ ] The upstream connection authenticates to an OSS hub with the catalog entry's session (M1) or API key (api_key_file).
+    - [ ] The Remote-Mode milestones file and its section 6 roadmap table reflect what is implemented; the stale --remote-server option is removed from CLI/webui.md.
+
+*** Verification
+    - test_name: test_workstation_daemon_syncs_oss_fleet_sessions
+      description: A local daemon connected to an in-process OSS hub lists a session running on an enrolled executor, with its origin, and tracks its status changes
+      status: pending
+    - test_name: test_session_attach_brokered_through_local_daemon
+      description: ah session attach and stop for a fleet session, with no --server, are routed by the local daemon to the hub and drive the remote PTY
+      status: pending
+
+** M14: Launching on the fleet from the workstation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4, M13
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] A task started on the workstation (CLI, TUI, local WebUI) with a fleet target is created on the hub through the local daemon and placed per M4 (executor or required features).
+    - [ ] The local WebUI new-task form offers the fleet target, an executor picker and required features; sessions show their server and executor.
+    - [ ] The hub's executor summary counts enrolled executors in single-user mode.
+    - [ ] Tasks without a repository get a real scratch workspace.
+    - [ ] Hosted-only WebUI routes are hidden or guarded in OSS.
+
+*** Verification
+    - test_name: test_workstation_launches_on_chosen_fleet_executor
+      description: A task launched from the workstation's local WebUI with an executor selected runs on that enrolled executor of the hub and appears with its origin
+      status: pending
+    - test_name: test_executor_summary_counts_enrolled_single_user
+      description: The executor summary on a single-user hub counts a healthy enrolled executor
+      status: pending
+    - test_name: test_no_repo_task_gets_scratch_workspace
+      description: A task without a repository starts in a created scratch workspace
+      status: pending
+    - test_name: test_oss_hides_hosted_routes
+      description: Navigating to hosted-only routes in OSS shows a not-available page, not a crash
+      status: pending
+
+** M15: Fleet sessions in the local WebUI
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M13
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] The local WebUI session list merges fleet sessions with origin badges, from the daemon's lifecycle index.
+    - [ ] The local WebUI terminal panel attaches to a fleet session's PTY through the daemon (interactive and read-only), raising the session to its full stream while open.
+
+*** Verification
+    - test_name: test_local_webui_lists_fleet_sessions
+      description: The local WebUI API of a federated daemon lists sessions from the hub with server and executor origin
+      status: pending
+    - test_name: test_local_webui_terminal_drives_fleet_session
+      description: Playwright types into the local WebUI terminal panel of a session on an enrolled executor and sees the agent respond
+      status: pending
+
+** M16: Notifications and first-run setup for a self-hosted hub
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M13
+   :complexity: medium
+   :requires: os.linux
+   :external_prereqs: Fleet-Connect M6
+   :END:
+
+*** Deliverables
+    - [ ] Completion, needs-input and login-request events of fleet sessions reach the workstation's tray channel and OS notifications.
+    - [ ] The desktop app's first-run wizard adds a self-hosted hub (URL plus API key or file), signs in (M1) and sets the resident modes.
+
+*** Verification
+    - test_name: test_fleet_session_events_reach_tray_channel
+      description: A needs-input event of a session on an enrolled executor appears in the federated workstation's tray channel
+      status: pending
+    - test_name: test_wizard_onboards_self_hosted_hub
+      description: The wizard against an in-process OSS hub ends with a catalog entry, a session and a connected federated daemon
+      status: pending
+
+** M17: macOS desktop acceptance
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M14, M15, M16
+   :complexity: medium
+   :requires: os.macos
+   :END:
+
+*** Deliverables
+    - [ ] On a Mac with the packaged app: Tier 1 and the daemon autostart at login, federated with an OSS hub; the menu-bar icon shows fleet scope; the desktop app lists fleet sessions, launches on a chosen executor, attaches to its terminal; notifications arrive.
+
+*** Verification
+    - test_name: macos_desktop_fleet_acceptance
+      description: Acceptance on a packaged build covering autostart, federation, tray fleet scope, launching on an executor, terminal attach and notifications
+      status: pending
+
+** M18: Browser sign-in to the hub's WebUI (optional)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] OSS sign-in exchanging the API key for a session cookie with CSRF protection, honoured by the tenant middleware in single-user mode; an OSS login screen; terminal WebSocket and event stream authenticate through the cookie.
+
+*** Verification
+    - test_name: test_oss_browser_sign_in_cookie
+      description: From a non-loopback browser, signing in with the API key yields a session cookie; API calls and the terminal WebSocket succeed; without it they return 401; CSRF is enforced on mutations
+      status: pending

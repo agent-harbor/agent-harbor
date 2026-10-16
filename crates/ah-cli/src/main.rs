@@ -95,6 +95,30 @@ fn terminate_for_broken_stdout() -> ! {
     std::process::exit(0);
 }
 
+/// The supervisor's stderr is the agent's terminal, so an incomplete
+/// retirement goes to its own log file. Supervision has ended and lifecycle
+/// signals stay blocked, so starting the logging thread here is safe.
+#[cfg(unix)]
+fn report_command_supervisor_exit(exit: &ah_proc_contain::command_supervisor::Exit) {
+    use ah_proc_contain::retirement::RetirementState;
+    let RetirementState::TimedOut(survivors) = &exit.retirement else {
+        return;
+    };
+    if let Ok(_guard) = ah_logging::init_to_file(
+        "ah-command-supervisor",
+        ah_logging::Level::WARN,
+        ah_logging::LogFormat::Plaintext,
+        &get_standard_log_path_for_component("ah-command-supervisor"),
+        None,
+    ) {
+        tracing::warn!(
+            ?survivors,
+            code = exit.code,
+            "Command supervisor retirement deadline expired with unconfirmed survivors"
+        );
+    }
+}
+
 /// Drive `ah` from a thread whose stack we size ourselves.
 ///
 /// This replaces `#[tokio::main]`, which runs `block_on` on the process main
@@ -120,6 +144,32 @@ fn terminate_for_broken_stdout() -> ! {
 /// configuration below is exactly what `#[tokio::main]` builds, so nothing
 /// about scheduling changes; only the stack under it does.
 fn main() -> Result<()> {
+    #[cfg(unix)]
+    let report_store = std::env::args_os()
+        .nth(1)
+        .filter(|arg| arg == ah_proc_contain::command_supervisor::ARGUMENT)
+        .and_then(|_| ah_cli::session_report::launch_reports_dir());
+    #[cfg(unix)]
+    if let Some(exit) = ah_proc_contain::command_supervisor::run_if_requested_observed(|event| {
+        let Ok(id) = std::env::var("AH_SESSION_ID") else {
+            return;
+        };
+        let Some(dir) = &report_store else {
+            return;
+        };
+        match event {
+            ah_proc_contain::command_supervisor::CommandEvent::BeforeTeardown => {
+                ah_cli::session_settle::observe_before_teardown(dir, &id);
+            }
+            ah_proc_contain::command_supervisor::CommandEvent::NotStarted => {
+                ah_cli::session_settle::observe_agent_not_started(dir, &id);
+            }
+            ah_proc_contain::command_supervisor::CommandEvent::Started => {}
+        }
+    })? {
+        report_command_supervisor_exit(&exit);
+        std::process::exit(exit.code);
+    }
     // The built-in plain Git project materializer: `ah` re-executes itself to
     // serve one protocol request, so the adapter exists wherever `ah` is
     // installed. Dispatched before the runtime, Clap, configuration and
@@ -754,7 +804,7 @@ async fn run() -> Result<()> {
         }
         Some(Commands::Server(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Servers(args)) => args.run(&config_result, cli.json).await,
-        Some(Commands::Executor(args)) => args.run(&config_result.config, cli.json).await,
+        Some(Commands::Executor(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Enroll(args)) => args.run(&config_result).await,
         Some(Commands::Editor(args)) => args.run().await,
         Some(Commands::EditorMux(args)) => args.run().await,
@@ -816,6 +866,10 @@ async fn run() -> Result<()> {
         Some(Commands::Workspace(ref args)) => {
             let cwd = std::env::current_dir()?;
             ah_cli::workspace_cmd::run(args, &cwd, &config_result).await
+        }
+        Some(Commands::ExecutionProfile(ref args)) => {
+            let cwd = std::env::current_dir()?;
+            ah_cli::execution_profile_cmd::run(args, &cwd, &config_result).await
         }
         Some(Commands::Desktop(ref desktop_args)) => match desktop_args.subcommand {
             ah_cli::use_cmd::desktop::DesktopCommands::Session(ref args) => {

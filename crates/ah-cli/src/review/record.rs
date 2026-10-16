@@ -707,6 +707,7 @@ mod tests {
                 attempts: &attempts,
                 failure: None,
                 conclusion: None,
+                ..Default::default()
             },
         )
         .expect("store the run's report");
@@ -798,6 +799,7 @@ mod tests {
                 attempts: &attempts,
                 failure: None,
                 conclusion: None,
+                ..Default::default()
             },
         )
         .expect("record the live phase");

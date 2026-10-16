@@ -1,0 +1,31 @@
+#+TITLE: Nix development shells silently skip the clippy pre-commit hook
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ 65cd9e60a plus session-activity working tree
+  :area: .pre-commit-config.yaml clippy hook, Nix development environment
+  :END:
+
+* Observed
+  Entering nix develop sets NIX_BUILD_TOP to a temporary nix-shell directory.
+  The clippy hook treats any nonempty NIX_BUILD_TOP as a package build, returns
+  success without running cargo clippy, and prek displays "clippy Passed".
+  This includes the development-shell commit path required by this repository.
+  The WebUI type-check hook uses the same early-exit guard (lines 693-696),
+  so it also skips its check in a normal development shell.
+
+* Expected
+  The hook should distinguish a package build from a development shell. A
+  successful development-shell lint gate must mean that Rust was checked.
+
+* Evidence
+  /tmp/ah-activity-nix-build-marker.log records the single-variable diagnostic:
+  NIX_BUILD_TOP='/tmp/nix-shell.i6XX09'. No other environment values were printed.
+  /tmp/ah-activity-hooks.log reports clippy Passed with that variable present.
+  The clippy hook's early exit is at .pre-commit-config.yaml:309-312.
+  Removing only NIX_BUILD_TOP from the hook subprocess environment starts the
+  actual cargo-clippy process and all-targets/all-features compilation, captured
+  in /tmp/ah-activity-hooks-final.log. The session-activity validation uses this
+  stricter invocation without modifying or disabling any hook.

@@ -247,8 +247,20 @@ pub async fn run_conformance(
         version_refusal(&client, fixture, options).await,
     );
 
-    // resolve
-    let exclusions = [dirs.cache_dir.clone()];
+    // resolve. The preparer itself records the snapshot it resolved under its
+    // state directory (for pure previews); that is the preparer's write, not
+    // the materializer's, so it is excluded with the cache.
+    let exclusions = [dirs.cache_dir.clone(), dirs.state_dir.join("snapshots")];
+    // The preparer's state directory exists wherever a preparer runs; only
+    // its snapshot record is written by `resolve`.
+    if let Err(error) = std::fs::create_dir_all(&dirs.state_dir) {
+        report.record(
+            checks::RESOLVE_CACHE_ONLY,
+            Err(format!(
+                "cannot create the preparer state directory: {error}"
+            )),
+        );
+    }
     let before = fingerprint_all(&fixture.watched_roots, &exclusions);
     let snapshot = preparer().resolve(&fixture.source).await;
     let after = fingerprint_all(&fixture.watched_roots, &exclusions);

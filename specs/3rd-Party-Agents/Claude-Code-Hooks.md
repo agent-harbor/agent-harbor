@@ -150,6 +150,12 @@ Runs before Claude Code is about to run a compact operation.
 - `manual` - Invoked from `/compact`
 - `auto` - Invoked from auto-compact (due to full context window)
 
+### PostCompact
+
+Runs after a compact operation completes, with the same `manual` / `auto`
+matchers. Present in Claude Code 2.1.272 (EP16 observes compactions with the
+pair; see [Persistent Agents](../Persistent-Agents.md#bounding-an-accumulating-agent-compaction)).
+
 ### SessionStart
 
 Runs when Claude Code starts a new session or resumes an existing session (which
@@ -275,7 +281,11 @@ from running indefinitely.
 ### PreCompact Input
 
 For `manual`, `custom_instructions` comes from what the user passes into
-`/compact`. For `auto`, `custom_instructions` is empty.
+`/compact`. For `auto`, `custom_instructions` is empty (`null` in 2.1.272).
+2.1.272 also sends `cwd` and `prompt_id`. The `/compact` argument reaches the
+model appended to Claude Code's summarization prompt ("Your task is to create a
+detailed summary of the conversation so far ...") under "Additional
+Instructions:".
 
 ```json
 {
@@ -284,6 +294,23 @@ For `manual`, `custom_instructions` comes from what the user passes into
   "hook_event_name": "PreCompact",
   "trigger": "manual",
   "custom_instructions": ""
+}
+```
+
+### PostCompact Input
+
+`compact_summary` is the summary the compaction produced (the text the model
+answered the summarization request with). Observed from Claude Code 2.1.272:
+
+```json
+{
+  "session_id": "abc123",
+  "transcript_path": "~/.claude/projects/.../00893aaf-19fa-41d2-8238-13269b9b3ca0.jsonl",
+  "cwd": "/path/to/project",
+  "prompt_id": "1741149b-0523-482f-abe2-3916b2e8f432",
+  "hook_event_name": "PostCompact",
+  "trigger": "manual",
+  "compact_summary": "..."
 }
 ```
 

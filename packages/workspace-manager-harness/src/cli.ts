@@ -16,7 +16,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { runManagerAgentLoop, type LlmMessage, type ManagerLoopEvent } from './agent-loop.js';
-import type { SessionConfig, SessionInfo } from './harness-types.js';
+import { createRestApiCallbacks, resolveApiUrl, sdkEnvironmentFrom } from './rest-callbacks.js';
 
 // =============================================================================
 // Argument parsing (minimal, no external deps)
@@ -104,7 +104,8 @@ Options:
   --task TEXT           Task description (inline)
   --task-file PATH      Read task from file
   --workspace PATH      Workspace root (default: cwd)
-  --api-url URL         Agent Harbor REST API URL (default: http://localhost:8374/api/v1)
+  --api-url URL         Agent Harbor REST API URL (default: AH_SDK_BASE_URL, then
+                        http://localhost:8374/api/v1)
   --llm-endpoint URL    LLM API endpoint (default: http://localhost:18081)
   --parent-session-id ID  Parent session ID for event fan-out
   --max-turns N         Maximum turns (default: 50)
@@ -142,65 +143,6 @@ async function createLlmSender(endpoint: string) {
     }
     return content;
   };
-}
-
-// =============================================================================
-// REST API Callbacks
-// =============================================================================
-
-function createRestApiCallbacks(
-  apiUrl: string,
-  defaultWorkspace: string,
-  parentSessionId?: string,
-) {
-  const createSession = async (config: SessionConfig): Promise<SessionInfo> => {
-    const agentType = config.agent?.type ?? 'claude-code';
-    const agentVersion = config.agent?.version ?? 'latest';
-
-    const response = await fetch(`${apiUrl}/tasks`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        prompt: config.prompt,
-        repo: { mode: 'none' },
-        runtime: { type: 'disabled' },
-        agents: [
-          {
-            type: agentType,
-            version: agentVersion,
-            settings: config.agent?.settings ?? { model: 'sonnet' },
-          },
-        ],
-        output: { format: 'text', flavor: 'native' },
-        workspacePath: defaultWorkspace,
-        ...(config.taskId ? { parentTaskId: config.taskId } : {}),
-        ...(parentSessionId ? { parentSessionId } : {}),
-        ...(config.labels ? { labels: config.labels } : {}),
-      }),
-    });
-    if (!response.ok) {
-      const body = await response.text();
-      throw new Error(`Failed to create session (${response.status}): ${body}`);
-    }
-    const data = (await response.json()) as {
-      task_id?: string;
-      session_ids?: string[];
-    };
-    const sessionId = data.session_ids?.[0];
-    if (!sessionId) {
-      throw new Error('No session ID returned');
-    }
-    return {
-      id: sessionId,
-      status: 'queued',
-      taskId: data.task_id,
-      prompt: config.prompt,
-      role: config.role,
-      agent: { type: agentType, version: agentVersion },
-    };
-  };
-
-  return { createSession };
 }
 
 // =============================================================================
@@ -272,9 +214,17 @@ async function main(): Promise<void> {
   const llmEndpoint = args.llmEndpoint ?? 'http://localhost:18081';
   const sendToLlm = await createLlmSender(llmEndpoint);
 
-  // Create REST API callbacks
-  const apiUrl = args.apiUrl ?? 'http://localhost:8374/api/v1';
-  const { createSession } = createRestApiCallbacks(apiUrl, workspace, args.parentSessionId);
+  // Create REST API callbacks. With the task-scoped SDK credentials a placed
+  // harness receives (AH_SDK_TOKEN, AH_TASK_ID, AH_SDK_BASE_URL), sessions are
+  // the task's sub-sessions, created with the token through the SDK route.
+  const sdk = sdkEnvironmentFrom(process.env);
+  const apiUrl = resolveApiUrl(sdk, args.apiUrl);
+  const { createSession } = createRestApiCallbacks(
+    apiUrl,
+    workspace,
+    args.parentSessionId ?? sdk?.parentSessionId,
+    sdk,
+  );
 
   // Run the loop
   const result = await runManagerAgentLoop({

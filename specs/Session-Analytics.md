@@ -405,3 +405,28 @@ lifecycle events, `manager_reply`, and session-leadership migration.
 
 - [`crates/ah-analytics/tests/prevented_halts.rs`](../crates/ah-analytics/tests/prevented_halts.rs): Verification of prevented-halts metric calculation and telemetry emissions
 - [`crates/ah-analytics/tests/verification.rs`](../crates/ah-analytics/tests/verification.rs): Statistical accuracy and aggregation validation across recorded sessions
+
+### Native CLI turn boundaries
+
+Claude's per-session `Stop` hook emits `SessionAwaitingInput` with source
+`claude-stop-hook`. `UserPromptSubmit` emits `SessionResumed` attributed to the
+human. The hook uses recorder IPC independently of filesystem snapshots, so a
+missing snapshot provider does not suppress the lifecycle signal.
+
+For Codex recordings, the native `task_complete` event is turn-end evidence.
+The recorder labels the resulting wait `codex-task-complete`. Assistant
+preambles, silent reasoning and model/proxy waits are insufficient, regardless
+of their duration. A subsequent native work event resumes the session.
+
+Native activity forwarding uses a bounded queue so a slow daemon cannot block
+PTY or recorder IPC handling. Queue overflow is counted and logged; the native
+recording retains the durable activity when live projection is unavailable.
+
+Launch VCS metadata must remove URL credentials before storage. Session failure
+reasons preserve the first causal error, not later cleanup diagnostics. Exported
+agent text is labelled external and rendered as literal Markdown content.
+
+Session inspection projects these durable boundaries as `awaiting_input` and
+`awaiting_input_source`. The last three events populate `recent_events`; activity
+advances `updatedAt`. Public event timestamps and history cursors use milliseconds,
+including when the underlying recording used legacy seconds.

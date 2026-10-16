@@ -221,6 +221,17 @@ Precedence: for ordinary resolution the standard layer precedence applies (CLI/`
 
 **Subsystem Config Type**: `ProjectMaterializers` (map of `ProjectMaterializerEntry`)
 
+### 4e. Execution Profiles (ah-config-types, ah-execution-profiles, ah-cli, ah-rest-server crates)
+
+**Primary Crates**: `ah-config-types`, `ah-execution-profiles`, `ah-cli`, `ah-rest-server`
+
+- `execution-profiles.<name>.*` — a shared [execution profile](Execution-Profiles.md): `workspace`, `snapshot-preference`, `projects`, `repositories`, `repository-source`, `workspace-path`, `sandbox-profile`, `sandbox`, `sudo`, `secret-shielding`, `starting-point`, `working-copy-mode`, `agent`, `model`, `agents`, `task-executor`, `extras`, `auto-answer`, `workspace-template`, `capabilities`, `credential-refs`, `tools.*`, `network`, `allow-lower-tier-sandbox`, `allow-wildcard-egress`, `runtime`, `executor.*`, `budget`, `max-runtime`, `delivery`, `sub-sessions`, `description`. Merged field by field across layers (including the `execution-profiles` database fragment): `repositories`, `capabilities`, `credential-refs` and the `tools` lists are **grants**, intersected across every contributing layer and never unioned; `network`, `budget`, `max-runtime` and the permission flags narrow; executor requirements accumulate. No `concurrency` key.
+  - **CLI**: `ah execution-profile preview|publish|revision`.
+  - **Default**: none.
+  - **Sources**: Configuration.md ("`[execution-profiles.<name>]` Sections"), Execution-Profiles.md ("Profile schema", "Merge and narrowing rules")
+
+**Subsystem Config Type**: `ExecutionProfileBody` (map entries of `[execution-profiles]`)
+
 ### 5. Logging/Debug Configuration (ah-logging crate)
 
 **Primary Crate**: `ah-logging`

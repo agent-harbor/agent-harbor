@@ -23,7 +23,7 @@ use crate::viewer::{
 };
 use ah_agents::{CommandTraceBridge, CommandTraceBridgeConfig};
 use ah_core::task_manager::SessionEvent as CoreSessionEvent;
-use ah_core::task_manager_ipc::{BoxedIpcStream, IpcListener, connect as ipc_connect};
+use ah_core::task_manager_ipc::{IpcListener, connect as ipc_connect};
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_recorder::{
@@ -83,7 +83,6 @@ use std::sync::{
 };
 use std::thread;
 use tokio::io::AsyncWriteExt;
-type OwnedWriteHalf = tokio::io::WriteHalf<BoxedIpcStream>;
 #[cfg(unix)]
 use tokio::signal;
 use tokio::{
@@ -962,6 +961,189 @@ fn feed_session_file_event_into_fusion(
     }
 }
 
+/// Codex preambles and silent reasoning are not turn boundaries. Only a native
+/// task_complete record is sufficient evidence to report awaiting input.
+#[derive(Default)]
+struct NativeTurnSettle {
+    pending_tools: std::collections::HashSet<String>,
+    candidate: Option<std::time::Instant>,
+    awaiting: bool,
+}
+
+impl NativeTurnSettle {
+    fn observe(
+        &mut self,
+        event: &ah_agents::SessionFileEvent,
+        now: std::time::Instant,
+    ) -> Option<SessionEvent> {
+        use ah_agents::session_watchers::SessionEntryType;
+        match &event.entry_type {
+            SessionEntryType::AgentMessage {
+                is_thinking: false,
+                content,
+            } if !content.trim().is_empty() => {
+                self.candidate = None;
+            }
+            SessionEntryType::ToolUse { tool_id, .. } => {
+                if let Some(tool_id) = tool_id {
+                    self.pending_tools.insert(tool_id.clone());
+                }
+                self.candidate = None;
+            }
+            SessionEntryType::ToolResult { tool_id, .. } => {
+                self.pending_tools.remove(tool_id);
+                self.candidate = None;
+            }
+            SessionEntryType::UserMessage { .. } | SessionEntryType::AgentMessage { .. } => {
+                self.candidate = None;
+            }
+            SessionEntryType::Unknown { .. }
+                if event
+                    .raw_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    .is_some_and(|value| {
+                        value.pointer("/payload/type").and_then(serde_json::Value::as_str)
+                            == Some("task_complete")
+                    }) =>
+            {
+                self.pending_tools.clear();
+                self.candidate = Some(now);
+                return None;
+            }
+            _ => return None,
+        }
+        if std::mem::take(&mut self.awaiting) {
+            let deliverer = if matches!(&event.entry_type, SessionEntryType::UserMessage { .. }) {
+                ah_rest_api_contract::SessionDeliverer::Human
+            } else {
+                ah_rest_api_contract::SessionDeliverer::System
+            };
+            return Some(SessionEvent::session_resumed(
+                deliverer,
+                chrono::Utc::now().timestamp_millis() as u64,
+            ));
+        }
+        None
+    }
+
+    fn settled(&mut self, now: std::time::Instant) -> Option<SessionEvent> {
+        if self.candidate.is_some_and(|candidate| now >= candidate) {
+            self.candidate = None;
+            self.awaiting = true;
+            Some(SessionEvent::session_awaiting_input(
+                "codex-task-complete",
+                chrono::Utc::now().timestamp_millis() as u64,
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod native_turn_settle_tests {
+    use super::*;
+    use ah_agents::{SessionEntryType, SessionFileEvent};
+
+    #[test]
+    fn codex_settle_requires_assistant_output_and_no_outstanding_tool() {
+        let log_path = std::env::temp_dir().join(format!(
+            "codex_settle_requires_assistant_output_and_no_outstanding_tool-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &log_path,
+            "Running codex_settle_requires_assistant_output_and_no_outstanding_tool\n",
+        )
+        .unwrap();
+        let mut settle = NativeTurnSettle::default();
+        let now = std::time::Instant::now();
+        let event = |entry_type| {
+            SessionFileEvent::new(
+                "event".into(),
+                entry_type,
+                0,
+                ah_core::observed_events::AgentType::Codex,
+            )
+        };
+        let assistant = event(SessionEntryType::AgentMessage {
+            content: "Done".into(),
+            is_thinking: false,
+        });
+        assert!(
+            settle.settled(now + Duration::from_secs(30)).is_none(),
+            "silence alone is not turn end"
+        );
+        settle.observe(
+            &event(SessionEntryType::ToolUse {
+                tool_name: "shell".into(),
+                tool_id: Some("call".into()),
+                args: serde_json::json!({}),
+            }),
+            now,
+        );
+        settle.observe(&assistant, now);
+        assert!(
+            settle.settled(now + Duration::from_secs(30)).is_none(),
+            "tool still running"
+        );
+        settle.observe(
+            &event(SessionEntryType::ToolResult {
+                tool_id: "call".into(),
+                content: "ok".into(),
+                is_error: false,
+            }),
+            now,
+        );
+        settle.observe(&assistant, now);
+        assert!(settle.settled(now + Duration::from_secs(4)).is_none());
+        assert!(
+            settle.settled(now + Duration::from_secs(300)).is_none(),
+            "preamble plus long reasoning is still working"
+        );
+        let mut complete = event(SessionEntryType::Unknown {
+            description: "complete".into(),
+        });
+        complete.raw_json =
+            Some(r#"{"type":"event_msg","payload":{"type":"task_complete"}}"#.into());
+        settle.observe(&complete, now);
+        let awaiting = settle.settled(now).unwrap();
+        assert!(
+            matches!(awaiting, SessionEvent::SessionAwaitingInput(wait) if wait.request == b"codex-task-complete")
+        );
+        assert!(
+            settle.settled(now + Duration::from_secs(10)).is_none(),
+            "one boundary per turn"
+        );
+        let resume = settle.observe(
+            &event(SessionEntryType::UserMessage {
+                content: "next".into(),
+            }),
+            now,
+        );
+        assert!(matches!(resume, Some(SessionEvent::SessionResumed(_))));
+    }
+}
+
+/// Ingest a native event on the direct recorder path, including final drain.
+async fn feed_direct_session_file_event(
+    session: &mut RecordingSession,
+    tool_names: &mut HashMap<String, String>,
+    projector: &mut ah_agents::NativeSessionApiProjector,
+    client: &mut Option<DaemonEventForwarder>,
+    event: &ah_agents::SessionFileEvent,
+) {
+    feed_session_file_event_into_fusion(session, tool_names, event);
+    // Match passthrough's bounded public projection, retaining its tool-name
+    // correlation for the entire watcher lifetime (including the final drain).
+    if let Some(event) = projector.project(event) {
+        if let Err(error) = send_sse_event(client, event).await {
+            warn!(%error, "Failed to forward direct native session activity");
+        }
+    }
+}
+
 #[cfg(test)]
 mod session_metadata_tests {
     use super::{
@@ -975,7 +1157,7 @@ mod session_metadata_tests {
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn write_test_log(test_name: &str, contents: &str) -> PathBuf {
+    pub(super) fn write_test_log(test_name: &str, contents: &str) -> PathBuf {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock should be after epoch")
@@ -997,6 +1179,7 @@ mod session_metadata_tests {
     /// Tests override only the fields they care about.
     fn minimal_record_args() -> RecordArgs {
         RecordArgs {
+            before_teardown: None,
             command: "echo".to_string(),
             args: Vec::new(),
             env_vars: Vec::new(),
@@ -1540,6 +1723,30 @@ fn capture_artifact_encoder(out_dir: &Path) -> ah_llm_cost::ObservationEncoder {
     ah_llm_cost::ObservationEncoder::new(format!("capture-artifacts:{}", out_dir.display()))
 }
 
+/// The EP16 remote-compaction label of a captured request, mirroring
+/// `llm_api_proxy::compaction::remote_compaction` (this crate does not depend
+/// on the proxy): `responses_compact` for the `/responses/compact` endpoint,
+/// `compaction_trigger` for a Responses input carrying that item, else empty.
+fn remote_compaction_label(path: &str, request: Option<&serde_json::Value>) -> Vec<u8> {
+    let path = path.split('?').next().unwrap_or(path).trim_end_matches('/');
+    if path.ends_with("/responses/compact") {
+        return b"responses_compact".to_vec();
+    }
+    let triggered = request
+        .and_then(|body| body.get("input"))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("type").and_then(serde_json::Value::as_str) == Some("compaction_trigger")
+            })
+        });
+    if triggered {
+        b"compaction_trigger".to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
 fn llm_api_call_data_from_capture(
     capture: &RequestCaptureRecord,
     request_body: &[u8],
@@ -1611,6 +1818,9 @@ fn llm_api_call_data_from_capture(
         cache_write_5m_tokens: breakdown.cache_write_5m,
         cache_write_1h_tokens: breakdown.cache_write_1h,
         cache_observation_json,
+        // A remote compaction (EP16) is a Responses request to the compaction
+        // endpoint, or one whose input carries a `compaction_trigger` item.
+        remote_compaction: remote_compaction_label(&capture.path, request_json.as_ref()),
     })
 }
 
@@ -1956,6 +2166,31 @@ fn session_event_from_llm_api_call(
 #[cfg(test)]
 mod request_capture_record_tests {
     use super::*;
+
+    /// EP16: the recorder's reconstruction labels remote compactions as the
+    /// proxy does.
+    #[test]
+    fn remote_compaction_label_matches_the_proxy() {
+        assert_eq!(
+            remote_compaction_label("/v1/responses/compact", None),
+            b"responses_compact"
+        );
+        assert_eq!(
+            remote_compaction_label(
+                "/v1/responses",
+                Some(&serde_json::json!({"input": [{"type": "compaction_trigger"}]}))
+            ),
+            b"compaction_trigger"
+        );
+        assert!(
+            remote_compaction_label(
+                "/v1/responses",
+                Some(&serde_json::json!({"input": [{"type": "compaction", "encrypted_content": "x"}]}))
+            )
+            .is_empty()
+        );
+        assert!(remote_compaction_label("/v1/messages", None).is_empty());
+    }
 
     fn llm_call(
         raw_usage_json: serde_json::Value,
@@ -2552,13 +2787,25 @@ type RecordedChildTerminationDeadline = (tokio::time::Instant, u32);
 /// Deliver a graceful lifecycle signal and arm one bounded escalation window.
 /// Repeated signals do not move an existing deadline forward, so signal floods
 /// cannot keep an uncooperative child alive indefinitely.
+///
+/// On Unix the PTY leader is the command supervisor, which accepts the signal
+/// from its parent and sends it to every member of the tree itself; it alone
+/// is signalled, as for the forced stop, so the agent receives it once.
 fn arm_recorded_child_termination(
     session: &mut RecordingSession,
     agent_pid: Option<u32>,
     signal: u32,
     deadline: &mut Option<RecordedChildTerminationDeadline>,
 ) {
-    if let Err(error) = deliver_recorded_child_signal(session, agent_pid, signal) {
+    #[cfg(unix)]
+    let delivered = agent_pid.context("recorded supervisor PID is unavailable").and_then(|pid| {
+        let signal =
+            libc::c_int::try_from(signal).context("recorded child signal exceeds c_int")?;
+        ah_recorder::pty_utils::signal_pty_supervisor(pid, signal).map_err(Into::into)
+    });
+    #[cfg(not(unix))]
+    let delivered = deliver_recorded_child_signal(session, agent_pid, signal);
+    if let Err(error) = delivered {
         error!(signal, %error, "Failed to deliver graceful signal to recorded process tree");
         if let Err(kill_error) = session.kill_child() {
             error!(signal, error = %kill_error, "Fallback child termination failed");
@@ -2570,9 +2817,33 @@ fn arm_recorded_child_termination(
     ));
 }
 
-fn force_recorded_child_termination(session: &mut RecordingSession, agent_pid: Option<u32>) {
-    if let Err(error) = deliver_recorded_child_signal(session, agent_pid, 9) {
-        error!(%error, "Failed to deliver SIGKILL to recorded process tree");
+fn force_recorded_child_termination(
+    session: &mut RecordingSession,
+    agent_pid: Option<u32>,
+    supervised: bool,
+) {
+    // Keep the subreaper alive until it confirms retirement. Killing the
+    // supervisor itself would orphan exactly the descendants it must reap.
+    #[cfg(unix)]
+    let signal = if supervised { libc::SIGUSR1 as u32 } else { 9 };
+    #[cfg(not(unix))]
+    let signal = {
+        let _ = supervised;
+        9
+    };
+    #[cfg(unix)]
+    let delivered = if supervised {
+        agent_pid.context("recorded supervisor PID is unavailable").and_then(|pid| {
+            ah_recorder::pty_utils::signal_pty_supervisor(pid, signal as libc::c_int)
+                .map_err(Into::into)
+        })
+    } else {
+        deliver_recorded_child_signal(session, agent_pid, signal)
+    };
+    #[cfg(not(unix))]
+    let delivered = deliver_recorded_child_signal(session, agent_pid, signal);
+    if let Err(error) = delivered {
+        error!(%error, signal, "Failed to deliver forced stop to recorded process tree");
         if let Err(kill_error) = session.kill_child() {
             error!(error = %kill_error, "Fallback child kill failed");
         }
@@ -2767,6 +3038,9 @@ fn resolve_esc_action(
 /// Record an agent session with PTY capture
 #[derive(Parser, Debug, Clone)]
 pub struct RecordArgs {
+    /// Launcher-owned observation before recording teardown destroys process evidence.
+    #[arg(skip)]
+    pub before_teardown: Option<ah_recorder::passthrough_recorder::SessionExitObserver>,
     /// Command to execute
     #[arg(required = true)]
     pub command: String,
@@ -3386,18 +3660,71 @@ fn absolute_runtime_path(path: PathBuf) -> Result<PathBuf> {
     }
 }
 
+/// A bounded live projection queue. The AHR writer remains the durable source
+/// when a slow daemon cannot keep up. Dropped projections are counted and logged.
+struct DaemonEventForwarder {
+    tx: tokio::sync::mpsc::Sender<SessionEvent>,
+    worker: tokio::task::JoinHandle<()>,
+    dropped: u64,
+}
+
+impl DaemonEventForwarder {
+    fn new(mut client: ah_server::recorder::DaemonSessionClient) -> Self {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
+        let worker = tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                // Retry the queued event before accepting another, keeping the
+                // client's replay queue bounded too. This worker may wait on
+                // the daemon; the PTY producer never does. close() bounds drain.
+                if let Err(error) = client.send(event).await {
+                    warn!(%error, "Daemon projection paused; retrying pending event");
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        if client.flush_pending().await.is_ok() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), client.close()).await;
+        });
+        Self {
+            tx,
+            worker,
+            dropped: 0,
+        }
+    }
+
+    fn send(&mut self, event: SessionEvent) {
+        if self.tx.try_send(event).is_err() {
+            self.dropped += 1;
+            if self.dropped.is_power_of_two() {
+                warn!(
+                    dropped = self.dropped,
+                    "Daemon live projection backpressure; events remain in AHR"
+                );
+            }
+        }
+    }
+
+    async fn close(self) -> Result<()> {
+        drop(self.tx);
+        let mut worker = self.worker;
+        if tokio::time::timeout(Duration::from_secs(6), &mut worker).await.is_err() {
+            worker.abort();
+            let _ = worker.await;
+            warn!("Daemon projection drain timed out");
+        }
+        Ok(())
+    }
+}
+
 async fn send_sse_event(
-    daemon_client: &mut Option<ah_server::recorder::DaemonSessionClient>,
+    daemon_client: &mut Option<DaemonEventForwarder>,
     event: SessionEvent,
 ) -> Result<()> {
     if let Some(client) = daemon_client {
-        // M9 client owns reconnect-with-resume; surface non-fatal errors at
-        // warn level rather than failing the whole recorder pipeline.
-        if let Err(err) = client.send(event).await {
-            warn!(error = %err, "DaemonSessionClient::send failed");
-        }
-    } else {
-        debug!("send_sse_event: no daemon client available, event not sent");
+        client.send(event);
     }
     Ok(())
 }
@@ -4383,10 +4710,13 @@ async fn setup_session_socket(
                     }
                     continue;
                 }
-                accepted = listener.accept() => accepted,
+                accepted = listener.accept_with_peer() => accepted,
             };
             match accepted {
-                Ok(stream) => {
+                Ok((stream, peer)) => {
+                    // Anyone who can reach the socket may follow the output;
+                    // only an unsandboxed process may steer the session.
+                    let steering = ah_core::recorder_control::authorize_steering(&peer);
                     let session_socket = session_socket_main.clone();
                     let inject_tx = inject_tx.clone();
                     let signal_tx = signal_tx.clone();
@@ -4471,6 +4801,19 @@ async fn setup_session_socket(
                                 }
                                 message = TaskManagerMessage::read_from(&mut reader) => message,
                             };
+                            if let (
+                                Ok(
+                                    TaskManagerMessage::InjectInput(_)
+                                    | TaskManagerMessage::Signal(_)
+                                    | TaskManagerMessage::PtyResize(_)
+                                    | TaskManagerMessage::DeliverQuestionAnswer(_),
+                                ),
+                                Err(refusal),
+                            ) = (&message, &steering)
+                            {
+                                warn!(%refusal, "Ignoring a session-socket control frame from a sandboxed follower");
+                                continue;
+                            }
                             match message {
                                 Ok(TaskManagerMessage::InjectInput(bytes)) => {
                                     let _ = inject_tx.send(bytes);
@@ -4610,6 +4953,25 @@ fn spawn_passthrough_lifecycle_shutdown(
         info!(reason, "Stopping passthrough recorder process tree");
         shutdown.shutdown();
     }))
+}
+
+async fn forward_passthrough_activity(
+    feed: &mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
+    events: Option<&mpsc::Sender<SessionEvent>>,
+    event: SessionEvent,
+) -> Result<()> {
+    feed.send(ah_recorder::passthrough_recorder::SessionEventFeed {
+        tool_use_id: None,
+        event_kind_tag: EVENT_TAG_AGENT_MESSAGE,
+        payload: serde_json::to_vec(&event)?,
+        expects_snapshot: false,
+    })
+    .await
+    .context("Passthrough activity feed closed")?;
+    if let Some(events) = events {
+        events.send(event).await.context("Passthrough daemon event feed closed")?;
+    }
+    Ok(())
 }
 
 pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
@@ -4778,8 +5140,18 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
     #[cfg(unix)]
     let parent_lifetime_bound = args.task_manager_socket.is_some();
 
+    // Hooks must reach the recorder even when its PTY loop is delegated to
+    // PassthroughRecorder. Publish the endpoint before spawning the child.
+    let (_hook_socket_owner, hook_socket, hook_server, mut hook_rx) =
+        setup_recorder_ipc_socket(Arc::new(std::sync::atomic::AtomicU64::new(0))).await?;
+    env_vars.push((
+        "AH_RECORDER_IPC_SOCKET".into(),
+        hook_socket.to_string_lossy().into_owned(),
+    ));
+
     // Configure the passthrough recorder
     let config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
+        before_teardown: args.session_id.clone().zip(args.before_teardown.clone()),
         command: args.command,
         args: args.args,
         env_vars,
@@ -4868,6 +5240,38 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
     // FM1 (passthrough): a local native watcher forwards parsed events into the
     // recorder's fusion buffer. The remote path never enters this branch.
     let session_watcher_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let feed_tx = recorder.session_event_feed_sender_with_source_stop(session_watcher_stop.clone());
+    let hook_feed = feed_tx.clone();
+    let hook_events = event_forwarder.as_ref().map(|sink| sink.sender());
+    let hook_stop = session_watcher_stop.clone();
+    let hook_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            tokio::select! {
+                _ = tick.tick() => if hook_stop.load(std::sync::atomic::Ordering::SeqCst) { break; },
+                command = hook_rx.recv() => match command {
+                    Some(ah_recorder::ipc::IpcCommand::Activity { awaiting_input, response_tx }) => {
+                        let now = chrono::Utc::now().timestamp_millis() as u64;
+                        let event = if awaiting_input {
+                            SessionEvent::session_awaiting_input("claude-stop-hook", now)
+                        } else {
+                            SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, now)
+                        };
+                        let result = forward_passthrough_activity(&hook_feed, hook_events.as_ref(), event).await;
+                        let response = match result {
+                            Ok(()) => ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns()),
+                            Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                        };
+                        let _ = response_tx.send(response);
+                    }
+                    Some(ah_recorder::ipc::IpcCommand::Snapshot { response_tx, .. }) => {
+                        let _ = response_tx.send(ah_recorder::ipc::Response::error("Snapshot requests use the passthrough snapshot channel".into()));
+                    }
+                    Some(ah_recorder::ipc::IpcCommand::Shutdown) | None => break,
+                }
+            }
+        }
+    });
     let mut watcher_forward_handle: Option<tokio::task::JoinHandle<()>> = None;
     if session_watcher_active {
         if let (Some(agent_type), Some(watcher_plan)) = (recorder_watcher_agent_type, watcher_plan)
@@ -4882,14 +5286,41 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
                 watcher_plan,
                 session_watcher_stop.clone(),
             ) {
-                let feed_tx = recorder
-                    .session_event_feed_sender_with_source_stop(session_watcher_stop.clone());
+                let feed_tx = feed_tx.clone();
                 let structured_event_tx = event_forwarder.as_ref().map(|sink| sink.sender());
                 watcher_forward_handle = Some(tokio::spawn(async move {
                     let mut fusion_tool_names: HashMap<String, String> = HashMap::new();
                     let mut api_projector = ah_agents::NativeSessionApiProjector::default();
                     let mut seen_codex_user_messages = HashSet::new();
-                    while let Some(ev) = session_file_event_rx.recv().await {
+                    let mut settle = (structured_agent_type
+                        == ah_core::observed_events::AgentType::Codex)
+                        .then(NativeTurnSettle::default);
+                    let mut tick = tokio::time::interval(Duration::from_millis(250));
+                    loop {
+                        let ev = tokio::select! {
+                            event = session_file_event_rx.recv() => match event { Some(event) => event, None => break },
+                            _ = tick.tick() => {
+                                if let Some(event) = settle.as_mut().and_then(|s| s.settled(std::time::Instant::now())) {
+                                    if let Err(error) = forward_passthrough_activity(&feed_tx, structured_event_tx.as_ref(), event).await {
+                                        warn!(%error, "Failed to forward native turn settlement");
+                                    }
+                                }
+                                continue;
+                            }
+                        };
+                        if let Some(event) =
+                            settle.as_mut().and_then(|s| s.observe(&ev, std::time::Instant::now()))
+                        {
+                            if let Err(error) = forward_passthrough_activity(
+                                &feed_tx,
+                                structured_event_tx.as_ref(),
+                                event,
+                            )
+                            .await
+                            {
+                                warn!(%error, "Failed to forward native turn resume");
+                            }
+                        }
                         let Some((event, tag, tool_use_id, expects_snapshot)) =
                             fusion_feed_from_session_file_event(&ev, &mut fusion_tool_names)
                         else {
@@ -4944,8 +5375,13 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
     let lifecycle_shutdown_task =
         spawn_passthrough_lifecycle_shutdown(recorder.shutdown_handle(), parent_lifetime_bound)?;
 
+    // Only the producers retain feed senders during finalization.
+    drop(feed_tx);
     // Run until completion.
     let recorder_result = recorder.run().await;
+    session_watcher_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    hook_server.shutdown().await;
+    let _ = hook_task.await;
     #[cfg(unix)]
     {
         lifecycle_shutdown_task.abort();
@@ -5769,14 +6205,14 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // PtyData/PtyResize/ExitStatus framing fanned out by the REST
     // server's TaskSocketHub for terminal followers, plus inbound
     // InjectInput / Signal messages from the task manager.
-    let mut daemon_client: Option<ah_server::recorder::DaemonSessionClient> =
-        if args.task_manager_socket.is_some() {
-            let session_id =
-                args.session_id.as_ref().cloned().unwrap_or_else(|| "unknown".to_string());
-            Some(open_daemon_session_client(&session_id))
-        } else {
-            None
-        };
+    let mut daemon_client: Option<DaemonEventForwarder> = if args.task_manager_socket.is_some() {
+        let session_id = args.session_id.as_ref().cloned().unwrap_or_else(|| "unknown".to_string());
+        Some(DaemonEventForwarder::new(open_daemon_session_client(
+            &session_id,
+        )))
+    } else {
+        None
+    };
 
     if let Some(event) = session_metadata_event(&args) {
         if let Err(error) = send_sse_event(&mut daemon_client, event).await {
@@ -5784,98 +6220,41 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         }
     }
 
-    let mut events_sender: Option<OwnedWriteHalf> = if let Some(task_manager_socket) =
-        args.task_manager_socket.as_ref()
-    {
-        debug!(
-            "Setting up task manager socket for event streaming, path: {}",
-            task_manager_socket
-        );
-        // Connect to the task manager socket
-        match ipc_connect(std::path::Path::new(task_manager_socket)).await {
-            Ok(stream) => {
-                // First, send the session ID (length-prefixed)
-                let session_id = args.session_id.as_ref().unwrap_or(&"unknown".to_string()).clone();
-                let session_id_bytes = session_id.as_bytes();
-                let session_id_len = session_id_bytes.len() as u32;
-                let len_bytes = session_id_len.to_le_bytes();
-
-                let (mut reader, mut writer) = tokio::io::split(stream);
-
-                if let Err(e) = writer.write_all(&len_bytes).await {
-                    warn!(
-                        "Failed to send session ID length to task manager socket: {}",
-                        e
-                    );
-                    None
-                } else if let Err(e) = writer.write_all(session_id_bytes).await {
-                    warn!("Failed to send session ID to task manager socket: {}", e);
-                    None
-                } else {
-                    info!("Task manager event streaming socket established");
-
-                    // Spawn listener for inbound inject messages
-                    let inject_tx = tm_inject_tx.clone();
-                    let signal_tx = tm_signal_tx.clone();
-                    tokio::spawn(async move {
-                        loop {
-                            match TaskManagerMessage::read_from(&mut reader).await {
-                                Ok(TaskManagerMessage::InjectInput(bytes)) => {
-                                    let _ = inject_tx.send(bytes);
-                                }
-                                Ok(TaskManagerMessage::Signal(sig)) => {
-                                    let _ = signal_tx.send(sig);
-                                }
-                                Ok(TaskManagerMessage::SendPrompt(_))
-                                | Ok(TaskManagerMessage::SessionEvent(_))
-                                | Ok(TaskManagerMessage::SessionEventSeq(_))
-                                | Ok(TaskManagerMessage::PtyData(_))
-                                | Ok(TaskManagerMessage::PtyResize(_))
-                                | Ok(TaskManagerMessage::CommandChunk(_))
-                                | Ok(TaskManagerMessage::PtyExit(_))
-                                | Ok(TaskManagerMessage::ExitStatus(_))
-                                | Ok(TaskManagerMessage::SessionFileEvent(_))
-                                | Ok(TaskManagerMessage::RegisterSession(_))
-                                | Ok(TaskManagerMessage::RegisterRunner(_))
-                                | Ok(TaskManagerMessage::PassthroughPing(_))
-                                | Ok(TaskManagerMessage::PassthroughPong(_))
-                                | Ok(TaskManagerMessage::BacklogFloor(_))
-                                | Ok(TaskManagerMessage::RegisterPromptSubscriber(_))
-                                | Ok(TaskManagerMessage::SendPromptOperation(_))
-                                | Ok(TaskManagerMessage::PromptDeliveryAck(_))
-                                | Ok(TaskManagerMessage::PromptSubscriberReady(_))
-                                | Ok(TaskManagerMessage::TerminalStatusPublished(_))
-                                | Ok(TaskManagerMessage::ProducerDrained(_))
-                                | Ok(TaskManagerMessage::DeliverQuestionAnswer(_)) => {
-                                    // PTY recorder doesn't handle SendPrompt — that's
-                                    // for the ACP launcher's socket reader.
-                                    // DeliverQuestionAnswer arrives on the session
-                                    // socket (setup_session_socket), not here.
-                                    // Recorder should not receive the rest; ignore.
-                                }
-                                Err(e) => {
-                                    warn!("Task manager socket read failed: {}", e);
-                                    break;
-                                }
-                            }
-                        }
-                    });
-
-                    Some(writer)
-                }
+    // The recorder's control connection: terminal frames to the task manager,
+    // `InjectInput` / `Signal` / `PtyResize` back. The agent shares this socket
+    // (`AH_TASK_MANAGER_SOCKET` above) but cannot register on it: the task
+    // manager only accepts a process the kernel attests runs outside every
+    // sandbox, which this recorder does and its agent does not (see
+    // `ah_core::recorder_control`). The capability minted here identifies this
+    // recorder across the link's reconnects, e.g. after a daemon restart.
+    let control_link: Option<crate::recorder_control_link::RecorderControlLink> =
+        match (args.task_manager_socket.as_ref(), args.session_id.as_ref()) {
+            (Some(task_manager_socket), Some(session_id)) => {
+                let capability = ah_core::recorder_control::RecorderControlCapability::mint();
+                Some(crate::recorder_control_link::RecorderControlLink::spawn(
+                    crate::recorder_control_link::LinkConfig {
+                        socket: PathBuf::from(task_manager_socket),
+                        session_id: session_id.clone(),
+                        session_socket: args.session_socket.as_ref().map(PathBuf::from),
+                        capability,
+                        start_offset: 0,
+                    },
+                    crate::recorder_control_link::InboundRoutes {
+                        inject: tm_inject_tx.clone(),
+                        signal: tm_signal_tx.clone(),
+                        resize: session_resize_tx.clone(),
+                    },
+                ))
             }
-            Err(e) => {
-                warn!(
-                    "Failed to connect to task manager socket {}: {}",
-                    task_manager_socket, e
-                );
+            (Some(_), None) => {
+                warn!("no session id: this recorder cannot register a control connection");
                 None
             }
-        }
-    } else {
-        debug!("No task manager socket requested");
-        None
-    };
+            (None, _) => {
+                debug!("No task manager socket requested");
+                None
+            }
+        };
 
     // AHR-Event-Fusion spec hooks_available policy:
     //   - hooks available → shim snapshots suppressed (hooks are more precise)
@@ -6306,9 +6685,28 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         None => (args.command.clone(), args.args.clone()),
     };
 
+    // Keep process ownership even when an adapter changes groups or double-forks.
+    // The dedicated supervisor inherits the PTY and owns only this execution.
+    #[cfg(unix)]
+    let (spawn_command, spawn_args) = (
+        ah_proc_contain::command_supervisor::executable()
+            .context("resolve command supervisor re-exec executable")?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("supervisor executable path is not UTF-8"))?,
+        std::iter::once(ah_proc_contain::command_supervisor::ARGUMENT.to_owned())
+            .chain(std::iter::once(spawn_command))
+            .chain(spawn_args)
+            .collect::<Vec<_>>(),
+    );
+
     // Spawn command in PTY
     let (mut recorder, rx) = PtyRecorder::spawn(&spawn_command, &spawn_args, pty_config.clone())
-        .context("Failed to spawn command in PTY")?;
+        .context(if cfg!(unix) {
+            "Failed to spawn command supervisor re-exec in PTY"
+        } else {
+            "Failed to spawn command in PTY"
+        })?;
 
     info!("Command spawned, starting capture");
 
@@ -6679,6 +7077,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         tokio::sync::mpsc::Receiver<ah_agents::SessionFileEvent>,
     > = None;
     let mut fusion_tool_names: HashMap<String, String> = HashMap::new();
+    let mut direct_api_projector = ah_agents::NativeSessionApiProjector::default();
+    let use_settle_heuristic = args.agent_software.as_deref() == Some("codex");
+    let mut turn_settle = NativeTurnSettle::default();
     if session_watcher_active {
         if let (Some(agent_type), Some(session_watcher_plan)) =
             (recorder_watcher_agent_type, session_watcher_plan)
@@ -7055,7 +7456,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         // Check for shutdown signal first
         if !running.load(Ordering::SeqCst) {
             info!("Received shutdown signal, terminating session");
-            force_recorded_child_termination(&mut session, agent_pid);
+            force_recorded_child_termination(&mut session, agent_pid, true);
             break;
         }
 
@@ -7096,7 +7497,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             } => {
                 let graceful_signal = termination_deadline.map(|(_, signal)| signal);
                 warn!(agent_pid = ?agent_pid, ?graceful_signal, "Recorded process tree ignored graceful signal; escalating to SIGKILL");
-                force_recorded_child_termination(&mut session, agent_pid);
+                force_recorded_child_termination(&mut session, agent_pid, true);
                 termination_deadline = None;
             }
             // Handle user input events when input reading is enabled.
@@ -7712,17 +8113,37 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 }
             } => {
                 if let Some(ev) = session_file_event {
-                    feed_session_file_event_into_fusion(
+                    if use_settle_heuristic {
+                        if let Some(event) = turn_settle.observe(&ev, std::time::Instant::now()) {
+                            let _ = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
+                            agent_event_idx = agent_event_idx.saturating_add(1);
+                            if let Err(error) = send_sse_event(&mut daemon_client, event).await {
+                                warn!(%error, "Failed to forward estimated turn resume");
+                            }
+                        }
+                    }
+                    feed_direct_session_file_event(
                         &mut session,
                         &mut fusion_tool_names,
+                        &mut direct_api_projector,
+                        &mut daemon_client,
                         &ev,
-                    );
+                    ).await;
                 }
             }
             // FM1: periodically flush fusion items whose correlation counterpart
             // never arrived (e.g. a ToolUse with no shim snapshot for a read-only
             // tool), so they are not stranded until session end.
             _ = fusion_flush_tick.tick(), if session_watcher_active => {
+                if use_settle_heuristic {
+                    if let Some(event) = turn_settle.settled(std::time::Instant::now()) {
+                        let _ = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
+                        agent_event_idx = agent_event_idx.saturating_add(1);
+                        if let Err(error) = send_sse_event(&mut daemon_client, event).await {
+                            warn!(%error, "Failed to forward estimated turn end");
+                        }
+                    }
+                }
                 if let Err(error) = session.flush_fusion_timed_out() {
                     warn!(%error, "Failed to flush timed-out fusion items");
                 }
@@ -7793,17 +8214,20 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
                         let exit_code = code.unwrap_or(u32::MAX);
                         process_exit_code = Some(exit_code);
+                        // Snapshot process evidence before exit notifications can
+                        // trigger teardown elsewhere, as well as our finalizer.
+                        if let Some((id, observe)) = args.session_id.as_deref().zip(args.before_teardown.as_ref()) {
+                            (observe.observe)(&observe.context, id);
+                        }
+
 
                         // Always notify the task manager of the child exit status. This is more
                         // robust than relying on higher-level Status SessionEvents alone because it
                         // guarantees the local task manager can transition the dashboard card into
                         // a terminal state (Stop → Clear) even when the agent doesn't emit an
                         // explicit completion status.
-                        if let Some(sender) = events_sender.as_mut() {
-                            let msg = TaskManagerMessage::ExitStatus(exit_code);
-                            if let Err(e) = msg.write_to(sender).await {
-                                warn!("Failed to send ExitStatus message: {}", e);
-                            }
+                        if let Some(link) = control_link.as_ref() {
+                            link.send_frame(TaskManagerMessage::ExitStatus(exit_code)).await;
                         }
 
                         // Followers (passthrough mode) should exit immediately rather than waiting
@@ -7839,6 +8263,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             warn!(%error, "Ignoring invalid PTY resize event");
                             continue;
                         }
+                        // Where this output lands in the recording's PTY stream:
+                        // every branch below records all of it, in order.
+                        let pty_offset_before = session.current_byte_offset();
                         needs_redraw = true;
                         if let PtyEvent::Data(ref data) = pty_event {
                             last_pty_output_at = Some(std::time::Instant::now());
@@ -8234,16 +8661,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             }
                         }
 
-                        // Forward PTY data over task manager socket for followers
-                        if let Some(sender) = events_sender.as_mut() {
+                        // Forward PTY data over task manager socket for followers,
+                        // with the PTY offset it was recorded at.
+                        if let Some(link) = control_link.as_ref() {
                             match &pty_event {
-                                PtyEvent::Data(data) => {
-                                    let _ = TaskManagerMessage::PtyData(data.clone()).write_to(sender).await;
-                                }
-                                PtyEvent::Resize { cols, rows } => {
-                                    let resize = TaskManagerMessage::PtyResize((*cols, *rows));
-                                    let _ = resize.write_to(sender).await;
-                                }
+                                PtyEvent::Data(data) => link.forward_pty(pty_offset_before, data),
+                                PtyEvent::Resize { cols, rows } => link
+                                    .forward_frame(TaskManagerMessage::PtyResize((*cols, *rows))),
                                 _ => {}
                             }
                         }
@@ -8315,14 +8739,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             // if the PTY event stream closes without delivering an Exit event.
                             let exit_code = u32::MAX;
 
-                            if let Some(sender) = events_sender.as_mut() {
-                                let msg = TaskManagerMessage::ExitStatus(exit_code);
-                                if let Err(e) = msg.write_to(sender).await {
-                                    warn!(
-                                        "Failed to send ExitStatus after PTY channel closed: {}",
-                                        e
-                                    );
-                                }
+                            if let Some(link) = control_link.as_ref() {
+                                link.send_frame(TaskManagerMessage::ExitStatus(exit_code)).await;
                             }
 
                             if let Some(sock) = session_socket_broadcast.as_ref() {
@@ -8370,6 +8788,24 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             current_offset,
                             ts_ns,
                         )));
+                    }
+                    Some(ah_recorder::ipc::IpcCommand::Activity { awaiting_input, response_tx }) => {
+                        let now = chrono::Utc::now().timestamp_millis() as u64;
+                        let event = if awaiting_input {
+                            SessionEvent::session_awaiting_input("claude-stop-hook", now)
+                        } else {
+                            SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, now)
+                        };
+                        let result = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
+                        agent_event_idx = agent_event_idx.saturating_add(1);
+                        let response = match result {
+                            Ok(()) => match send_sse_event(&mut daemon_client, event).await {
+                                Ok(()) => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
+                                Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                            },
+                            Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                        };
+                        let _ = response_tx.send(response);
                     }
                     Some(ah_recorder::ipc::IpcCommand::Shutdown) => {
                         info!("Received IPC shutdown command");
@@ -8592,11 +9028,16 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             let mut closed = false;
             while std::time::Instant::now() < drain_deadline {
                 match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
-                    Ok(Some(ev)) => feed_session_file_event_into_fusion(
-                        &mut session,
-                        &mut fusion_tool_names,
-                        &ev,
-                    ),
+                    Ok(Some(ev)) => {
+                        feed_direct_session_file_event(
+                            &mut session,
+                            &mut fusion_tool_names,
+                            &mut direct_api_projector,
+                            &mut daemon_client,
+                            &ev,
+                        )
+                        .await
+                    }
                     Ok(None) => {
                         closed = true;
                         break;
@@ -8621,6 +9062,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     ipc_server.shutdown().await;
     if let Some(mut server) = session_socket_server.take() {
         server.shutdown().await;
+    }
+
+    // Deliver the control link's last frames (the child's exit) and close it:
+    // nothing reaches this session's PTY any more.
+    if let Some(link) = control_link {
+        link.close(Duration::from_secs(5)).await;
     }
 
     // Finalize recording
@@ -8965,6 +9412,184 @@ mod recorded_child_termination_tests {
         format!("log={} ({size} bytes)", path.display())
     }
 
+    /// Python stands in only for the private control receiver: real PTY, fork,
+    /// signal handlers and the production recorder force-stop function remain.
+    /// The receiver delays retirement to make a wrongly broadcast USR1 visible.
+    #[tokio::test]
+    async fn forced_recorded_stop_signals_only_supervisor() {
+        let (mut log, log_path) = create_log("forced_recorded_stop_signals_only_supervisor");
+        let scratch = tempfile::tempdir().expect("fixture directory");
+        let marker = scratch.path().join("agent-received-usr1");
+        let script = r#"
+import os, signal, sys, time
+r, w = os.pipe()
+child = os.fork()
+if child == 0:
+    os.close(r)
+    signal.signal(signal.SIGUSR1, lambda *_: open(sys.argv[1], 'w').close())
+    os.write(w, b'x')
+    while True: signal.pause()
+os.close(w)
+os.read(r, 1)
+def stop(*_):
+    time.sleep(.3)
+    os.kill(child, signal.SIGKILL)
+    os.waitpid(child, 0)
+    sys.exit(37)
+signal.signal(signal.SIGUSR1, stop)
+print('READY', flush=True)
+while True: signal.pause()
+"#;
+        let (mut recorder, rx) = PtyRecorder::spawn(
+            "python3",
+            &[
+                "-c".into(),
+                script.into(),
+                marker.to_string_lossy().into_owned(),
+            ],
+            PtyRecorderConfig::default(),
+        )
+        .expect("spawn PTY control fixture");
+        let pid = recorder.child_pid().expect("PTY leader PID");
+        let mut guard = ProcessGroupGuard { pid, armed: true };
+        let writer = recorder.take_writer();
+        let (capture, killer, _) = recorder.start_capture_and_get_killer();
+        let mut session = RecordingSession::new(writer, capture, killer, rx, None, None);
+        let mut output = Vec::new();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                match session.next_event().await {
+                    Some(PtyEvent::Data(bytes)) => {
+                        output.extend_from_slice(&bytes);
+                        if output.windows(5).any(|part| part == b"READY") {
+                            break;
+                        }
+                    }
+                    other => panic!("fixture readiness: {other:?}; {}", log_hint(&log_path)),
+                }
+            }
+        })
+        .await
+        .expect("fixture readiness timeout");
+        force_recorded_child_termination(&mut session, Some(pid), true);
+        let code = timeout(Duration::from_secs(5), async {
+            loop {
+                match session.next_event().await {
+                    Some(PtyEvent::Exit { code }) => break code,
+                    Some(PtyEvent::Data(bytes)) => output.extend_from_slice(&bytes),
+                    Some(PtyEvent::Resize { .. }) => {}
+                    other => panic!("fixture exit: {other:?}; {}", log_hint(&log_path)),
+                }
+            }
+        })
+        .await
+        .expect("fixture exit timeout");
+        guard.armed = false;
+        writeln!(
+            log,
+            "code={code:?}, output={}",
+            String::from_utf8_lossy(&output)
+        )
+        .expect("log output");
+        assert_eq!(code, Some(37), "{}", log_hint(&log_path));
+        assert!(
+            !marker.exists(),
+            "USR1 reached the agent group; {}",
+            log_hint(&log_path)
+        );
+    }
+
+    /// A graceful stop goes to the supervisor alone, which fans it out once.
+    /// The stand-in supervisor forwards TERM to its agent the way the real one
+    /// signals every member; the agent counts what it receives. Signalling
+    /// the supervisor's whole group delivered a second TERM to the agent.
+    #[tokio::test]
+    async fn graceful_recorded_stop_reaches_the_agent_once() {
+        let (mut log, log_path) = create_log("graceful_recorded_stop_reaches_the_agent_once");
+        let scratch = tempfile::tempdir().expect("fixture directory");
+        let received = scratch.path().join("agent-term-count");
+        let script = r#"
+import os, signal, sys, time
+r, w = os.pipe()
+child = os.fork()
+if child == 0:
+    os.close(r)
+    def count(*_):
+        with open(sys.argv[1], 'a') as f: f.write('TERM\n')
+    signal.signal(signal.SIGTERM, count)
+    os.write(w, b'x')
+    while True: signal.pause()
+os.close(w)
+os.read(r, 1)
+def stop(*_):
+    # Apart in time, so two deliveries cannot merge into one pending TERM.
+    time.sleep(.3)
+    os.kill(child, signal.SIGTERM)
+    time.sleep(.3)
+    os.kill(child, signal.SIGKILL)
+    os.waitpid(child, 0)
+    sys.exit(35)
+signal.signal(signal.SIGTERM, stop)
+print('READY', flush=True)
+while True: signal.pause()
+"#;
+        let (mut recorder, rx) = PtyRecorder::spawn(
+            "python3",
+            &[
+                "-c".into(),
+                script.into(),
+                received.to_string_lossy().into_owned(),
+            ],
+            PtyRecorderConfig::default(),
+        )
+        .expect("spawn PTY supervisor stand-in");
+        let pid = recorder.child_pid().expect("PTY leader PID");
+        let mut guard = ProcessGroupGuard { pid, armed: true };
+        let writer = recorder.take_writer();
+        let (capture, killer, _) = recorder.start_capture_and_get_killer();
+        let mut session = RecordingSession::new(writer, capture, killer, rx, None, None);
+        let mut output = Vec::new();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                match session.next_event().await {
+                    Some(PtyEvent::Data(bytes)) => {
+                        output.extend_from_slice(&bytes);
+                        if output.windows(5).any(|part| part == b"READY") {
+                            break;
+                        }
+                    }
+                    other => panic!("fixture readiness: {other:?}; {}", log_hint(&log_path)),
+                }
+            }
+        })
+        .await
+        .expect("fixture readiness timeout");
+        let mut deadline = None;
+        arm_recorded_child_termination(&mut session, Some(pid), 15, &mut deadline);
+        let code = timeout(Duration::from_secs(5), async {
+            loop {
+                match session.next_event().await {
+                    Some(PtyEvent::Exit { code }) => break code,
+                    Some(PtyEvent::Data(bytes)) => output.extend_from_slice(&bytes),
+                    Some(PtyEvent::Resize { .. }) => {}
+                    other => panic!("fixture exit: {other:?}; {}", log_hint(&log_path)),
+                }
+            }
+        })
+        .await
+        .expect("fixture exit timeout");
+        guard.armed = false;
+        let count = std::fs::read_to_string(&received).unwrap_or_default().lines().count();
+        writeln!(
+            log,
+            "code={code:?}, agent TERM count={count}, output={}",
+            String::from_utf8_lossy(&output)
+        )
+        .expect("log output");
+        assert_eq!(code, Some(35), "{}", log_hint(&log_path));
+        assert_eq!(count, 1, "agent TERM count; {}", log_hint(&log_path));
+    }
+
     /// Closing a tmux pane sends SIGHUP. A child that ignores it must keep the
     /// recorder alive until the bounded deadline and then be force-killed.
     #[tokio::test]
@@ -9053,7 +9678,7 @@ mod recorded_child_termination_tests {
         );
 
         tokio::time::sleep_until(first_deadline.0).await;
-        force_recorded_child_termination(&mut session, Some(pid));
+        force_recorded_child_termination(&mut session, Some(pid), false);
         let exit_code = timeout(Duration::from_secs(3), async {
             loop {
                 match session.next_event().await {
@@ -10680,6 +11305,83 @@ mod session_socket_tests {
             .expect("append descriptor-pressure test result");
     }
 
+    /// W1 host review of 68cdafdf8, item 4: the follower socket obeyed
+    /// `InjectInput` / `Signal` / `DeliverQuestionAnswer` from any process
+    /// that reached it. A sandboxed connector (a new user and PID namespace,
+    /// as every sandbox runs its workload) is ignored; the same frames from
+    /// this — unsandboxed — process still steer the session.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_sandboxed_follower_cannot_steer_the_session() {
+        let dir = tempdir().expect("tmpdir");
+        let socket_path = dir.path().join("session.sock");
+        let (inject_tx, mut inject_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (signal_tx, mut signal_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resize_tx, mut resize_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (answer_tx, mut answer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_session_socket, mut server) =
+            setup_session_socket(&socket_path, inject_tx, signal_tx, resize_tx, answer_tx)
+                .await
+                .expect("session socket");
+
+        let steer = |input: &[u8]| {
+            let mut frames =
+                TaskManagerMessage::InjectInput(input.to_vec()).to_length_prefixed_bytes();
+            frames.extend(TaskManagerMessage::Signal(15).to_length_prefixed_bytes());
+            frames.extend(TaskManagerMessage::PtyResize((100, 40)).to_length_prefixed_bytes());
+            frames.extend(
+                TaskManagerMessage::DeliverQuestionAnswer(input.to_vec())
+                    .to_length_prefixed_bytes(),
+            );
+            frames
+        };
+        let sandboxed =
+            ah_ipc::peer::nested_namespace_peer::spawn(&socket_path, &steer(b"sandboxed"))
+                .expect("fork the sandboxed follower");
+        // Give the sandboxed frames time to arrive first.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // The unsandboxed control.
+        let mut host = ipc_connect(&socket_path).await.expect("connect");
+        host.write_all(&steer(b"host")).await.expect("steer");
+
+        let injected = timeout(Duration::from_secs(10), inject_rx.recv()).await.expect("input");
+        assert_eq!(
+            injected.as_deref(),
+            Some(&b"host"[..]),
+            "only the unsandboxed input arrives"
+        );
+        let answer = timeout(Duration::from_secs(10), answer_rx.recv()).await.expect("answer");
+        assert_eq!(answer.as_deref(), Some(&b"host"[..]));
+        assert_eq!(
+            timeout(Duration::from_secs(10), signal_rx.recv()).await.expect("signal"),
+            Some(15)
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(10), resize_rx.recv()).await.expect("resize"),
+            Some((100, 40))
+        );
+        drop(host);
+        drop(sandboxed);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            inject_rx.try_recv().is_err(),
+            "sandboxed input reached the agent"
+        );
+        assert!(
+            answer_rx.try_recv().is_err(),
+            "sandboxed answer reached the agent"
+        );
+        assert!(
+            signal_rx.try_recv().is_err(),
+            "sandboxed signal reached the agent"
+        );
+        assert!(
+            resize_rx.try_recv().is_err(),
+            "sandboxed resize reached the agent"
+        );
+        server.shutdown().await;
+    }
+
     /// A command-only client writes a control frame and closes without reading
     /// PTY output. Its answer must be consumed even when backlog replay cannot
     /// fit in the outbound socket buffer.
@@ -12010,11 +12712,114 @@ mod daemon_session_client_migration_tests {
         }
     }
 
+    /// The fake child only supplies PTY ownership; watcher parsing, fusion,
+    /// IPC transport and the daemon AHR writer are real.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn record_direct_fusion_routes_tool_use_into_daemon_events_ahr() {
+        use ah_recorder::{AhrWriter, PtyEvent, RecordingSession, WriterConfig};
+        let env = InProcDaemon::new();
+        let session_id = "sess-direct-fusion";
+        let mut client = Some(super::DaemonEventForwarder::new(make_inproc_client(
+            &env, session_id,
+        )));
+        let writer = AhrWriter::create(
+            env._tmp.path().join("recording.ahr"),
+            WriterConfig::default(),
+        )
+        .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<PtyEvent>();
+        drop(tx);
+        let mut session = RecordingSession::new(
+            None,
+            std::thread::spawn(|| Ok(())),
+            Box::new(super::fm1_recorder_fusion_tests::NoopChildKiller),
+            rx,
+            Some(writer),
+            None,
+        );
+        session.enable_fusion_buffer(super::FusionConfig::default());
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/dual_ui/codex.rollout.jsonl");
+        let events = super::fm1_recorder_fusion_tests::drain_codex_events(fixture).await;
+        assert!(!events.is_empty());
+        let mut tool_names = std::collections::HashMap::new();
+        let mut projector = ah_agents::NativeSessionApiProjector::default();
+        for event in &events {
+            super::feed_direct_session_file_event(
+                &mut session,
+                &mut tool_names,
+                &mut projector,
+                &mut client,
+                event,
+            )
+            .await;
+        }
+        session.flush_fusion_all().unwrap();
+        session.finalize().await.unwrap();
+        send_sse_event(
+            &mut client,
+            SessionEvent::status(
+                SessionStatus::Completed,
+                Utc::now().timestamp_millis() as u64,
+            ),
+        )
+        .await
+        .unwrap();
+        client.take().unwrap().close().await.unwrap();
+        let events_path = events_ahr_path(&env.recordings_dir, session_id);
+        let events = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let events = reconstruct_session_events(&events_path).unwrap_or_default();
+                if matches!(events.last(), Some(SessionEvent::Status(status)) if status.status == SessionStatus::Completed) { break events; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("daemon must persist final status barrier");
+        let log = super::session_metadata_tests::write_test_log(
+            "record_direct_fusion_routes_tool_use_into_daemon_events_ahr",
+            &format!("{events:#?}"),
+        );
+        assert!(
+            events.iter().any(|event| matches!(event, SessionEvent::ToolUse(tool)
+            if tool.timestamp > 1_000_000_000_000)),
+            "tool_use in milliseconds missing; log={}",
+            log.display()
+        );
+        assert!(
+            events.iter().any(|event| matches!(event, SessionEvent::Log(_))),
+            "agent log missing; log={}",
+            log.display()
+        );
+    }
+
+    /// A deliberately unread bounded channel models a stalled socket writer;
+    /// the producer's real queue path must stay nonblocking and count overflow.
+    #[tokio::test]
+    async fn recorder_daemon_backpressure_never_blocks_the_producer() {
+        let log = std::env::temp_dir().join(format!(
+            "recorder-backpressure-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut client = super::DaemonEventForwarder {
+            tx,
+            worker: tokio::spawn(async {}),
+            dropped: 0,
+        };
+        for _ in 0..100 {
+            client.send(SessionEvent::status(SessionStatus::Running, 1));
+        }
+        std::fs::write(&log, format!("dropped={}\n", client.dropped)).unwrap();
+        assert_eq!(client.dropped, 99, "{}", log.display());
+        client.close().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn record_send_sse_event_routes_status_into_daemon_events_ahr() {
         let env = InProcDaemon::new();
         let session_id = "sess-record-1";
-        let mut client = Some(make_inproc_client(&env, session_id));
+        let mut client = Some(super::DaemonEventForwarder::new(make_inproc_client(
+            &env, session_id,
+        )));
 
         let status_event =
             SessionEvent::status(SessionStatus::Running, Utc::now().timestamp_millis() as u64);
@@ -12062,7 +12867,7 @@ mod fm1_recorder_fusion_tests {
     use std::time::Duration;
 
     #[derive(Debug)]
-    struct NoopChildKiller;
+    pub(super) struct NoopChildKiller;
     impl portable_pty::ChildKiller for NoopChildKiller {
         fn kill(&mut self) -> std::io::Result<()> {
             Ok(())
@@ -12072,7 +12877,9 @@ mod fm1_recorder_fusion_tests {
         }
     }
 
-    async fn drain_codex_events(path: std::path::PathBuf) -> Vec<ah_agents::SessionFileEvent> {
+    pub(super) async fn drain_codex_events(
+        path: std::path::PathBuf,
+    ) -> Vec<ah_agents::SessionFileEvent> {
         let mut watcher = CodexSessionWatcher::new(path);
         let mut rx = watcher.start(false).await.expect("start codex watcher");
         let mut events = Vec::new();

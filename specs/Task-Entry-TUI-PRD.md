@@ -119,6 +119,7 @@ Active when the cursor is inside the text description area.
     - `/` or `~` — filesystem path completion (directory-level suggestions for the current path level)
     - `` ` `` — shell command completion
     - Regular typing (1+ characters) — workspace terms from `WorkspaceTermsEnumerator` (repository token index, can be disabled via `workspace_terms_menu = false`)
+  - All of the above are gated as a whole by `workspace-suggestions`. **It currently defaults to off**, so the triggers above are inert unless a user sets `workspace-suggestions = on`. That is a known deviation from this section, not the intent: with it on, the dashboard's key-input echo measures 20.49 s against the 20 s budget in `ds011_draft_card_text_entry` (4.38 s with it off), because a live autocomplete floods `rx_ui` and the dashboard loop's `select_biased!` prefers that arm over key events. The default flips once the suggestion refresh is off the input path. [status:planned]
   - Visuals: Ghost text for inline suggestions, popup menu for multiple choices.
   - Actions: `keys:indent-or-complete` accepts suggestion.
 

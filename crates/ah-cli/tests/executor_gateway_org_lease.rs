@@ -358,6 +358,7 @@ impl Gateway {
                 // This test is about gateway lease ownership, not placement,
                 // so it registers no assignable host.
                 host_registry: None,
+                credential_key: None,
             };
             let (outcomes, finished) = (outcomes.clone(), finished.clone());
             tokio::spawn(async move {

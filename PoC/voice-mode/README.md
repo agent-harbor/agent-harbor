@@ -15,6 +15,10 @@ be compared by ear rather than on paper. None of this ships.
 | `moshi/`             | Kyutai Moshi (MLX), full-duplex speech-to-speech                                                 | Moshi's own model |
 | `wake-and-voice-id/` | Wake word ("{name}, …") and speaker verification, measured on your own recordings                | —                 |
 
+Results so far on which names work as the Manager's wake word (including the
+developer's own voice) are in
+[wake-and-voice-id/name-selection.md](wake-and-voice-id/name-selection.md).
+
 ## The brain contract
 
 Every prototype except Moshi talks to the same brain so the comparison is

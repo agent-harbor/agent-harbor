@@ -109,6 +109,8 @@ pub(crate) enum RunEvent {
     Settled {
         failed: bool,
         #[serde(default)]
+        failure: Option<String>,
+        #[serde(default)]
         attempts: Vec<AttemptEvent>,
     },
 }
@@ -152,6 +154,8 @@ pub(crate) struct FinishedEvent {
     #[serde(default)]
     workspaces: BTreeMap<String, PathBuf>,
     verdicts: Vec<VerdictEvent>,
+    #[serde(default)]
+    failure: Option<String>,
     phases: BTreeMap<String, String>,
     #[serde(default)]
     unexplained_reviewer_failure: bool,
@@ -283,6 +287,7 @@ impl ReviewRun {
                     attempts,
                     failure: None,
                     conclusion: None,
+                    ..ReportProgress::default()
                 },
             )
             .map(|_| ())
@@ -310,6 +315,7 @@ impl ReviewRun {
                                 attempts: &attempts,
                                 failure: None,
                                 conclusion: None,
+                                ..ReportProgress::default()
                             },
                         );
                     }
@@ -417,8 +423,20 @@ impl ReviewRun {
             .find(|event| matches!(event, RunEvent::Finished(_) | RunEvent::Settled { .. }));
         match last {
             Some(RunEvent::Finished(finished)) => self.finish(finished).await,
-            Some(RunEvent::Settled { failed, attempts }) => self.settle(*failed, attempts).await,
-            _ => self.settle(true, &[]).await,
+            Some(RunEvent::Settled {
+                failed,
+                failure,
+                attempts,
+            }) => self.settle(*failed, failure.as_deref(), attempts, events).await,
+            _ => {
+                self.settle(
+                    true,
+                    Some("review loop ended without a terminal event"),
+                    &[],
+                    events,
+                )
+                .await
+            }
         }
         // Written before the loop was handed the run; removed once the run has
         // finished with its resources, so a later `ah review cleanup` sees a
@@ -505,8 +523,9 @@ impl ReviewRun {
                     phase: None,
                     disposition: progress.disposition().map(ReviewDisposition::as_str),
                     attempts: &attempts,
-                    failure: None,
+                    failure: input.failure.as_deref(),
                     conclusion: None,
+                    ..ReportProgress::default()
                 },
             )
         }) {
@@ -551,37 +570,96 @@ impl ReviewRun {
     /// detailed report a run assembled is never overwritten with a bare
     /// outcome; and the retry counts survive this path too, because a run that
     /// died early is a run whose caller has nothing but this report.
-    async fn settle(&self, failed: bool, attempts: &[AttemptEvent]) {
-        let outcome = if failed {
-            TerminalOutcome::Failed
-        } else {
-            TerminalOutcome::Succeeded
-        };
+    async fn settle(
+        &self,
+        failed: bool,
+        failure: Option<&str>,
+        attempts: &[AttemptEvent],
+        events: &[RunEvent],
+    ) {
+        // In-place runs still have reviewers. Preserve their last terminal
+        // outcomes; a missing outcome is cancelled, never an implicit pass.
+        let workers = self
+            .reviewers
+            .iter()
+            .map(|id| {
+                let outcome = events
+                    .iter()
+                    .rev()
+                    .find_map(|event| match event {
+                        RunEvent::Reviewer {
+                            reviewer,
+                            state,
+                            outcome,
+                            ..
+                        } if reviewer == id && state == "finished" => outcome.as_deref(),
+                        _ => None,
+                    })
+                    .and_then(|value| outcome_from(value).ok())
+                    .unwrap_or(TerminalOutcome::Cancelled);
+                let mut worker = ah_notification_routing::WorkerVerdict::new(id, outcome);
+                worker.narrative = crate::session_report::harvest_narrative(
+                    &self.run_dir.join(format!("ah-review-{id}.json")),
+                );
+                worker
+            })
+            .collect::<Vec<_>>();
+        let had_reviewers = events.iter().any(|event| matches!(event, RunEvent::Reviewer { .. }));
+        let worker_failed = workers.iter().any(|worker| worker.outcome == TerminalOutcome::Failed);
+        let worker_summary = workers
+            .iter()
+            .filter(|worker| worker.outcome != TerminalOutcome::Succeeded)
+            .map(|worker| format!("{} {}", worker.id, worker.outcome.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut finished = FinishedRun::fan_out(
+            &self.run_id,
+            "review",
+            "reviewers",
+            workers,
+            self.started.elapsed(),
+        );
+        if failed && !worker_failed {
+            finished = finished.with_run_steps(vec![RunStep::failed(if had_reviewers {
+                "review execution"
+            } else {
+                "review setup"
+            })]);
+        }
+        let outcome = finished.outcome;
+        let mut artifacts = review_artifact_coordinate_paths(&self.run_dir)
+            .into_iter()
+            .filter(|(_, path)| path.exists())
+            .collect::<Vec<_>>();
+        for reviewer in &self.reviewers {
+            let path = self.run_dir.join(format!("ah-review-{reviewer}.json"));
+            if path.is_file() {
+                artifacts.push(("reviewer report", path));
+            }
+        }
+        let failure = failure
+            .or_else(|| (!worker_summary.is_empty() && failed).then_some(worker_summary.as_str()));
         let sessions = self.sessions.as_ref();
         if let Some(sessions) = sessions {
             sessions.remember_reviewers(&self.reviewers);
         }
         if let Ok(dir) = reports_dir() {
             if matches!(load_report(&dir, &self.run_id), Ok(report) if report.is_running()) {
-                let mut finished =
-                    FinishedRun::session(&self.run_id, "review", outcome, self.started.elapsed());
-                if failed {
-                    finished = finished.with_run_steps(vec![RunStep::failed("review setup")]);
-                }
                 let attempts: Vec<_> = attempts.iter().map(AttemptEvent::to_report).collect();
                 if let Err(report_error) = finish_report_with_progress(
                     &dir,
                     &finished,
                     &BTreeMap::new(),
-                    &review_artifact_coordinate_paths(&self.run_dir),
+                    &artifacts,
                     None,
                     None,
                     &ReportProgress {
                         phase: None,
                         disposition: None,
                         attempts: &attempts,
-                        failure: None,
+                        failure,
                         conclusion: None,
+                        ..ReportProgress::default()
                     },
                 ) {
                     tracing::warn!(
@@ -640,6 +718,100 @@ fn read_new_events(file: &Path, offset: &mut u64, partial: &mut String) -> Vec<R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Exercises the production settlement and persisted report, without a daemon:
+    // the event stream is precisely what the loop writes for an in-place failure.
+    #[tokio::test]
+    async fn in_place_failure_preserves_failed_and_cancelled_reviewers() {
+        use super::super::test_support::{TestEnvVarGuard, log_failure_hint, write_test_log};
+        let home = tempfile::tempdir().unwrap();
+        let _home = TestEnvVarGuard::set("AH_HOME", home.path().to_str().unwrap());
+        let run = ReviewRun {
+            run_dir: home.path().join("run"),
+            run_id: "git-dir-review-regression".into(),
+            reviewers: vec!["security".into(), "architecture".into(), "idioms".into()],
+            sessions: None,
+            agent: AgentSoftware::Codex,
+            loop_mode: "off".into(),
+            started: Instant::now(),
+        };
+        std::fs::create_dir_all(&run.run_dir).unwrap();
+        let worker_report = run.run_dir.join("ah-review-security.json");
+        std::fs::write(
+            &worker_report,
+            r#"{"summary":"unsafe Git metadata link","verdict":"fail"}"#,
+        )
+        .unwrap();
+        run.start_report(&BTreeMap::new());
+        let events = [
+            r#"{"event":"reviewer","reviewer":"security","state":"finished","outcome":"failed"}"#,
+            r#"{"event":"reviewer","reviewer":"architecture","state":"finished","outcome":"cancelled"}"#,
+            r#"{"event":"reviewer","reviewer":"idioms","state":"finished","outcome":"cancelled"}"#,
+            r#"{"event":"settled","failed":true}"#,
+        ].iter().map(|event| serde_json::from_str(event).unwrap()).collect::<Vec<_>>();
+        run.settle_from(&events).await;
+        let report = load_report(&reports_dir().unwrap(), &run.run_id).unwrap();
+        let log = write_test_log(
+            "in-place-failure-workers",
+            &serde_json::to_string_pretty(&report).unwrap(),
+        );
+        let hint = log_failure_hint(&log);
+        assert_eq!(report.tally.failed, 1, "{hint}");
+        assert_eq!(report.tally.cancelled, 2, "{hint}");
+        assert!(report.next_action().contains("security"), "{hint}");
+        assert!(
+            !report.next_action().contains("every worker passed"),
+            "{hint}"
+        );
+        assert!(!report.verdict().contains("review setup"), "{hint}");
+        assert_eq!(
+            report.workers[0].narrative.as_deref(),
+            Some("unsafe Git metadata link"),
+            "{hint}"
+        );
+        let artifacts = serde_json::to_string(&report.artifacts).unwrap();
+        assert!(artifacts.contains("ah-review-security.json"), "{hint}");
+        assert!(!artifacts.contains("parallel-reviewers.json"), "{hint}");
+    }
+
+    // The loop failed its setup before any reviewer started: the report names
+    // setup and the loop's reason, and no reviewer reads as passed.
+    #[tokio::test]
+    async fn a_setup_failure_in_the_loop_reports_setup_and_the_reason() {
+        use super::super::test_support::{TestEnvVarGuard, log_failure_hint, write_test_log};
+        let home = tempfile::tempdir().unwrap();
+        let _home = TestEnvVarGuard::set("AH_HOME", home.path().to_str().unwrap());
+        let run = ReviewRun {
+            run_dir: home.path().join("run"),
+            run_id: "git-dir-review-setup-regression".into(),
+            reviewers: vec!["security".into(), "architecture".into()],
+            sessions: None,
+            agent: AgentSoftware::Codex,
+            loop_mode: "off".into(),
+            started: Instant::now(),
+        };
+        std::fs::create_dir_all(&run.run_dir).unwrap();
+        run.start_report(&BTreeMap::new());
+        let events = [r#"{"event":"settled","failed":true,"failure":"review setup: no launch slot for codex at /w/x"}"#]
+            .iter()
+            .map(|event| serde_json::from_str(event).unwrap())
+            .collect::<Vec<_>>();
+        run.settle_from(&events).await;
+        let report = load_report(&reports_dir().unwrap(), &run.run_id).unwrap();
+        let log = write_test_log(
+            "setup-failure-in-the-loop",
+            &serde_json::to_string_pretty(&report).unwrap(),
+        );
+        let hint = log_failure_hint(&log);
+        assert_eq!(report.outcome.as_deref(), Some("failed"), "{hint}");
+        assert_eq!(report.tally.succeeded, 0, "{hint}");
+        assert!(report.verdict().contains("review setup"), "{hint}");
+        assert!(
+            report.next_action().contains("no launch slot for codex at /w/x"),
+            "{hint}"
+        );
+        assert!(!report.next_action().contains("passed"), "{hint}");
+    }
 
     /// The phase vocabulary the loop speaks is the report's own: every phase
     /// name parses, an unknown one is refused, and a phase the loop leaves out

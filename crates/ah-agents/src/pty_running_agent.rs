@@ -127,7 +127,18 @@ pub struct PtyRunningAgent {
     /// to the ACP path. When absent, the pipe still emits the
     /// [`SessionEvent::AgentQuestion`] on the event channel and holds park state.
     session: TokioMutex<Option<SharedSession>>,
+    /// Every chunk of the agent's terminal output, as it arrives, for
+    /// consumers that must see the stream rather than the rolling
+    /// [`Self::current_buffer`] snapshot — the Gemini CLI compaction observer
+    /// scans it for the notice that ends a compaction (EP16,
+    /// `crate::agent_compaction::ScreenSignalScanner`).
+    output_tx: broadcast::Sender<Vec<u8>>,
 }
+
+/// Capacity of [`PtyRunningAgent::subscribe_output`]'s channel, in chunks. A
+/// subscriber that falls this far behind loses the oldest chunks
+/// (`RecvError::Lagged`), never blocks the reader.
+const OUTPUT_CHANNEL_CHUNKS: usize = 1024;
 
 /// The child + PTY reader-pump owned by a [`PtyRunningAgent::spawn`] instance.
 struct SpawnedChild {
@@ -172,6 +183,7 @@ impl PtyRunningAgent {
             screen_size: TokioMutex::new(crate::native_tui_question::ScreenSize::default()),
             parked_question: TokioMutex::new(None),
             session: TokioMutex::new(None),
+            output_tx: broadcast::channel(OUTPUT_CHANNEL_CHUNKS).0,
         }
     }
 
@@ -209,6 +221,21 @@ impl PtyRunningAgent {
         args: &[String],
         extra_env: &[(String, String)],
         redirect: CommandRedirect,
+    ) -> anyhow::Result<Self> {
+        Self::spawn_in(session_id, command, args, extra_env, redirect, None)
+    }
+
+    /// [`Self::spawn`] with the agent started in `working_dir` (the OS cwd and
+    /// `$PWD`, see `ah_core::child_working_dir`) instead of this process's
+    /// working directory.
+    #[cfg(unix)]
+    pub fn spawn_in(
+        session_id: impl Into<String>,
+        command: impl AsRef<std::ffi::OsStr>,
+        args: &[String],
+        extra_env: &[(String, String)],
+        redirect: CommandRedirect,
+        working_dir: Option<&Path>,
     ) -> anyhow::Result<Self> {
         use std::os::unix::process::CommandExt;
 
@@ -292,6 +319,9 @@ impl PtyRunningAgent {
         for (k, v) in command_redirect_agent_env(&redirect, &base_preload) {
             cmd.env(k, v);
         }
+        if let Some(working_dir) = working_dir {
+            ah_core::child_working_dir::set_child_working_dir(&mut cmd, working_dir);
+        }
 
         if supervise.is_none() {
             // Direct path: the AGENT is the PTY child and does the
@@ -317,10 +347,18 @@ impl PtyRunningAgent {
         // Parent no longer needs the slave; the child holds dup'd copies.
         drop(pair.slave);
 
-        // Split the master into a reader (pumped into the output buffer) and a
-        // writer (handed to the adapter for `send_input`).
+        // A reader (pumped into the output buffer) and a writer (handed to the
+        // adapter for `send_input`) on TWO descriptors of the master, never one
+        // `tokio::fs::File` split in two. Such a File keeps one state for both
+        // directions: a write that lands while a read is in flight discards
+        // that read's data and seeks before writing, which a PTY refuses, so
+        // output was lost and a write could stall behind the read loop.
+        // `PtyMasterHandle::from_owned_fd` makes the master non-blocking; the
+        // flag lives on the open file description, which the dup shares.
+        let writer_fd = ah_recorder::dup_fd(&pair.master)?;
         let master = ah_recorder::PtyMasterHandle::from_owned_fd(pair.master)?;
-        let (mut reader, writer) = master.split();
+        let (mut reader, _unused_writer) = master.split();
+        let writer = tokio::fs::File::from_std(std::fs::File::from(writer_fd));
 
         let (events_tx, _) = broadcast::channel(256);
         let output_buffer = Arc::new(TokioMutex::new(VecDeque::with_capacity(
@@ -330,6 +368,8 @@ impl PtyRunningAgent {
         // Pump PTY output into the rolling buffer so `is_at_prompt`/tests can
         // observe what the agent produced.
         let buf_for_task = Arc::clone(&output_buffer);
+        let (output_tx, _) = broadcast::channel(OUTPUT_CHANNEL_CHUNKS);
+        let output_tx_for_task = output_tx.clone();
         let reader_task = tokio::spawn(async move {
             let mut chunk = [0u8; 4096];
             loop {
@@ -343,6 +383,9 @@ impl PtyRunningAgent {
                             }
                             buf.push_back(b);
                         }
+                        drop(buf);
+                        // No subscriber is not an error.
+                        let _ = output_tx_for_task.send(chunk[..n].to_vec());
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -371,6 +414,7 @@ impl PtyRunningAgent {
             screen_size: TokioMutex::new(crate::native_tui_question::ScreenSize::default()),
             parked_question: TokioMutex::new(None),
             session: TokioMutex::new(None),
+            output_tx,
         })
     }
 
@@ -388,6 +432,19 @@ impl PtyRunningAgent {
         Err(anyhow::anyhow!(
             "PtyRunningAgent::spawn is not yet implemented on this platform (needs ConPTY-based spawn)"
         ))
+    }
+
+    /// Windows stub for [`PtyRunningAgent::spawn_in`].
+    #[cfg(not(unix))]
+    pub fn spawn_in(
+        session_id: impl Into<String>,
+        command: impl AsRef<std::ffi::OsStr>,
+        args: &[String],
+        extra_env: &[(String, String)],
+        redirect: CommandRedirect,
+        _working_dir: Option<&Path>,
+    ) -> anyhow::Result<Self> {
+        Self::spawn(session_id, command, args, extra_env, redirect)
     }
 
     /// The [`CommandRedirect`] currently injected into the owned spawn. For
@@ -408,6 +465,13 @@ impl PtyRunningAgent {
             }
             buf.push_back(b);
         }
+        drop(buf);
+        let _ = self.output_tx.send(bytes.to_vec());
+    }
+
+    /// Subscribe to the agent's terminal output from now on, chunk by chunk.
+    pub fn subscribe_output(&self) -> broadcast::Receiver<Vec<u8>> {
+        self.output_tx.subscribe()
     }
 
     /// Snapshot of the current rolling output buffer. Useful for tests
@@ -1468,6 +1532,20 @@ mod tests {
         assert_eq!(snapshot.as_slice(), b"hello world");
     }
 
+    /// EP16: a subscriber sees every chunk fed after it subscribed, in order,
+    /// which the rolling snapshot cannot promise.
+    #[tokio::test]
+    async fn output_subscribers_see_the_stream_from_subscription() {
+        let (agent, _reader) = make_agent("pty-5b");
+        agent.feed_output(b"before").await;
+        let mut output = agent.subscribe_output();
+        agent.feed_output(b"one").await;
+        agent.feed_output(b"two").await;
+        assert_eq!(output.recv().await.unwrap(), b"one");
+        assert_eq!(output.recv().await.unwrap(), b"two");
+        assert!(output.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn new_instance_rejects_redirect_and_reports_incapable() {
         // A `new`-wrapped adapter does not own a spawn, so it cannot inject a
@@ -1604,6 +1682,98 @@ mod tests {
         assert!(agent.capabilities().command_redirect);
         agent.stop().await.expect("stop");
         assert!(!agent.is_running().await);
+    }
+
+    /// Regression: keystrokes written while the agent is printing must neither
+    /// be lost nor lose output. Reading and writing went through ONE
+    /// `tokio::fs::File` (a `tokio::io::split` of the master), and that type
+    /// discards an in-flight read's data (and tries to seek, which a PTY
+    /// refuses) when a write lands on it, so a TUI driven while it redraws
+    /// could drop keystrokes and freeze its output — found driving Gemini CLI
+    /// char by char for EP16.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn interleaved_input_and_output_lose_nothing() {
+        use ah_running_agent::RunningAgent;
+        // Echo every line back, while also printing continuously so reads are
+        // always in flight when keystrokes are written.
+        let agent = PtyRunningAgent::spawn(
+            "pty-interleave",
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                "stty -echo; (while :; do echo noise; sleep 0.002; done) & \
+                 while IFS= read -r l; do echo \"got:$l\"; done"
+                    .to_string(),
+            ],
+            &[],
+            CommandRedirect::Local,
+        )
+        .expect("spawn");
+        let mut output = agent.subscribe_output();
+        const LINES: usize = 60;
+        let reader = tokio::spawn(async move {
+            let mut seen = String::new();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                if (0..LINES).all(|n| seen.contains(&format!("got:line-{n}-end"))) {
+                    return Ok(seen);
+                }
+                match tokio::time::timeout_at(deadline, output.recv()).await {
+                    Ok(Ok(chunk)) => seen.push_str(&String::from_utf8_lossy(&chunk)),
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                    _ => return Err(seen),
+                }
+            }
+        });
+        for n in 0..LINES {
+            for byte in format!("line-{n}-end\r").bytes() {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    agent.send_input(AgentInput::Keystrokes(vec![byte])),
+                )
+                .await
+                .expect("a keystroke write stalled")
+                .expect("write");
+            }
+        }
+        let result = reader.await.expect("reader task");
+        agent.stop().await.expect("stop");
+        if let Err(seen) = result {
+            let missing: Vec<usize> =
+                (0..LINES).filter(|n| !seen.contains(&format!("got:line-{n}-end"))).collect();
+            panic!("lines lost through the PTY: {missing:?}");
+        }
+    }
+
+    /// `spawn_in` starts the agent in the given directory, and its output
+    /// reaches a subscriber.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_in_runs_the_agent_in_its_working_dir() {
+        use ah_running_agent::RunningAgent;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = dunce::canonicalize(dir.path()).expect("canonical dir");
+        let agent = PtyRunningAgent::spawn_in(
+            "pty-cwd",
+            "/bin/sh",
+            &["-c".to_string(), "pwd -P; sleep 30".to_string()],
+            &[],
+            CommandRedirect::Local,
+            Some(&dir),
+        )
+        .expect("spawn");
+        let mut output = agent.subscribe_output();
+        let mut seen = String::from_utf8_lossy(&agent.current_buffer().await).into_owned();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !seen.contains(&dir.display().to_string()) {
+            let chunk = tokio::time::timeout_at(deadline, output.recv())
+                .await
+                .unwrap_or_else(|_| panic!("no pwd output; saw {seen:?}"))
+                .expect("output");
+            seen.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        agent.stop().await.expect("stop");
     }
 
     // --- SBI-M4b sibling: AgentHarborFS static-binary LEAK guard ------------------

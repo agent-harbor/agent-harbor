@@ -450,6 +450,7 @@ impl SessionSandbox {
                 .collect::<Result<Vec<_>>>()?,
             session_state_dir: None,
             static_mode: true,
+            ipc_endpoint_dirs: Vec::new(),
         };
 
         // Identity map written directly by the parent: no setuid helper.

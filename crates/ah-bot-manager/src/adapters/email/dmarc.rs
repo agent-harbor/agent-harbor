@@ -25,8 +25,9 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
+use cfdkim::DKIMError;
+use cfdkim::dns::Lookup;
 use trust_dns_resolver::TokioAsyncResolver;
-use trust_dns_resolver::error::ResolveErrorKind;
 
 /// DMARC action a sender domain's policy resolves to.  Maps RFC 7489
 /// §6.6.3 `p=` tag values.
@@ -52,6 +53,18 @@ impl DmarcAction {
     }
 }
 
+/// DKIM identifier alignment mode, the `adkim=` tag
+/// ([RFC 7489 §3.1.1](https://www.rfc-editor.org/rfc/rfc7489#section-3.1.1)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DmarcAlignment {
+    /// `adkim=r` (the default): the DKIM `d=` domain and the `From:` domain
+    /// share an organizational domain.
+    #[default]
+    Relaxed,
+    /// `adkim=s`: the DKIM `d=` domain and the `From:` domain are identical.
+    Strict,
+}
+
 /// Resolved DMARC policy for a domain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DmarcPolicy {
@@ -61,6 +74,12 @@ pub struct DmarcPolicy {
     /// `pct` tag — percentage of mail the policy applies to (0–100).
     /// Defaults to 100 when absent.
     pub pct: u8,
+    /// `sp=` tag — the action for subdomains of the publishing domain, when
+    /// the record publishes one
+    /// ([RFC 7489 §6.3](https://www.rfc-editor.org/rfc/rfc7489#section-6.3)).
+    pub sp: Option<DmarcAction>,
+    /// `adkim=` tag — DKIM identifier alignment mode. Defaults to relaxed.
+    pub adkim: DmarcAlignment,
 }
 
 impl DmarcPolicy {
@@ -69,15 +88,24 @@ impl DmarcPolicy {
         Self {
             p,
             pct: pct.min(100),
+            sp: None,
+            adkim: DmarcAlignment::Relaxed,
         }
     }
 
     /// `p=none, pct=100` — the canonical "nothing to do" policy used
     /// when no record is published.
     pub fn none() -> Self {
-        Self {
-            p: DmarcAction::None,
-            pct: 100,
+        Self::new(DmarcAction::None, 100)
+    }
+
+    /// The policy that applies to a subdomain of the publishing domain: the
+    /// `sp=` action when the record has one, otherwise `p=`
+    /// ([RFC 7489 §6.6.3](https://www.rfc-editor.org/rfc/rfc7489#section-6.6.3)).
+    pub fn for_subdomain(&self) -> DmarcPolicy {
+        DmarcPolicy {
+            p: self.sp.unwrap_or(self.p),
+            ..self.clone()
         }
     }
 }
@@ -132,6 +160,8 @@ pub fn parse_dmarc_record(raw: &str) -> Option<DmarcPolicy> {
     let normalized = raw.trim();
     // Tags are separated by `;` with optional whitespace.
     let mut p: Option<DmarcAction> = None;
+    let mut sp: Option<DmarcAction> = None;
+    let mut adkim = DmarcAlignment::Relaxed;
     let mut pct: u8 = 100;
     let mut saw_v_dmarc1 = false;
     for tag in normalized.split(';') {
@@ -151,6 +181,14 @@ pub fn parse_dmarc_record(raw: &str) -> Option<DmarcPolicy> {
             "p" => {
                 p = Some(DmarcAction::from_tag(val));
             }
+            "sp" => {
+                sp = Some(DmarcAction::from_tag(val));
+            }
+            "adkim" => {
+                if val.eq_ignore_ascii_case("s") {
+                    adkim = DmarcAlignment::Strict;
+                }
+            }
             "pct" => {
                 if let Ok(n) = val.parse::<u8>() {
                     pct = n.min(100);
@@ -165,7 +203,46 @@ pub fn parse_dmarc_record(raw: &str) -> Option<DmarcPolicy> {
     Some(DmarcPolicy {
         p: p.unwrap_or(DmarcAction::None),
         pct,
+        sp,
+        adkim,
     })
+}
+
+/// Outcome of looking up the DMARC record published at one name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DmarcLookup {
+    /// Exactly one valid `v=DMARC1` record is published at `_dmarc.<domain>`.
+    Found(DmarcPolicy),
+    /// No valid DMARC record is published there. Per
+    /// [RFC 7489 §6.6.3](https://www.rfc-editor.org/rfc/rfc7489#section-6.6.3)
+    /// this includes the case where several `v=DMARC1` records are
+    /// published: the set is ambiguous and is ignored.
+    NotFound,
+    /// The DNS query failed transiently; the caller cannot tell whether a
+    /// policy exists.
+    TempError(String),
+}
+
+/// Look up the DMARC record of `domain` (`_dmarc.<domain>` TXT) through the
+/// shared TXT-lookup seam ([`cfdkim::dns::Lookup`]) that DKIM key retrieval
+/// also uses, so tests answer both from one fixture resolver.
+///
+/// The production resolver ([`cfdkim::dns::from_tokio_resolver`]) maps
+/// NXDOMAIN / no-records to [`DKIMError::NoKeyForSignature`] and every other
+/// failure to [`DKIMError::KeyUnavailable`]; the former is
+/// [`DmarcLookup::NotFound`], the latter [`DmarcLookup::TempError`].
+pub async fn lookup_dmarc_record(domain: &str, resolver: &dyn Lookup) -> DmarcLookup {
+    let lookup_name = format!("_dmarc.{}", domain.trim_end_matches('.'));
+    let records = match resolver.lookup_txt(&lookup_name).await {
+        Ok(records) => records,
+        Err(DKIMError::KeyUnavailable(reason)) => return DmarcLookup::TempError(reason),
+        Err(_) => return DmarcLookup::NotFound,
+    };
+    let mut policies = records.iter().filter_map(|record| parse_dmarc_record(record));
+    match (policies.next(), policies.next()) {
+        (Some(policy), None) => DmarcLookup::Found(policy),
+        _ => DmarcLookup::NotFound,
+    }
 }
 
 /// Resolve the DMARC policy for `sender_domain` by looking up
@@ -177,27 +254,12 @@ pub async fn resolve_dmarc_policy(
     sender_domain: &str,
     resolver: Arc<TokioAsyncResolver>,
 ) -> DmarcPolicy {
-    let lookup_name = format!("_dmarc.{}", sender_domain.trim_end_matches('.'));
-    let lookup = match resolver.txt_lookup(&lookup_name).await {
-        Ok(l) => l,
-        Err(err) => {
-            // NXDOMAIN → no DMARC record published.
-            return match err.kind() {
-                ResolveErrorKind::NoRecordsFound { .. } => DmarcPolicy::none(),
-                _ => DmarcPolicy::none(),
-            };
-        }
-    };
-    for txt in lookup.iter() {
-        let mut joined = String::new();
-        for data in txt.iter() {
-            joined.push_str(&String::from_utf8_lossy(data));
-        }
-        if let Some(policy) = parse_dmarc_record(&joined) {
-            return policy;
-        }
+    let lookup = cfdkim::dns::from_tokio_resolver(resolver.as_ref().clone());
+    match lookup_dmarc_record(sender_domain, lookup.as_ref()).await {
+        DmarcLookup::Found(policy) => policy,
+        // No record and a failed lookup are treated the same — proceed.
+        DmarcLookup::NotFound | DmarcLookup::TempError(_) => DmarcPolicy::none(),
     }
-    DmarcPolicy::none()
 }
 
 /// Combine the resolved policy + the per-tenant override + the DKIM
@@ -266,6 +328,18 @@ mod tests_unit {
         let p = parse_dmarc_record("v=DMARC1; p=quarantine").expect("parses");
         assert_eq!(p.p, DmarcAction::Quarantine);
         assert_eq!(p.pct, 100);
+    }
+
+    #[test]
+    fn parse_subdomain_policy_and_strict_alignment() {
+        let p = parse_dmarc_record("v=DMARC1; p=none; sp=reject; adkim=s").expect("parses");
+        assert_eq!(p.p, DmarcAction::None);
+        assert_eq!(p.sp, Some(DmarcAction::Reject));
+        assert_eq!(p.adkim, DmarcAlignment::Strict);
+        assert_eq!(p.for_subdomain().p, DmarcAction::Reject);
+        let relaxed = parse_dmarc_record("v=DMARC1; p=quarantine").expect("parses");
+        assert_eq!(relaxed.adkim, DmarcAlignment::Relaxed);
+        assert_eq!(relaxed.for_subdomain().p, DmarcAction::Quarantine);
     }
 
     #[test]

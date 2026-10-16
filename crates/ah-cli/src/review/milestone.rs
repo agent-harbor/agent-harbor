@@ -7,8 +7,7 @@
 //! closes a milestone.
 
 use super::ReviewMilestoneArgs;
-
-use super::subject::*;
+use anyhow::Context as _;
 
 /// `ah review milestone <ID> [FILE]`: run the integrity + completion gate for a
 /// milestone and, on pass, close it (flip `:status:` to `completed`).
@@ -17,8 +16,15 @@ use super::subject::*;
 /// the gate lives in exactly one place; `ah review` is the outer loop's single
 /// close step (implement → review), never a hand-edit of `:status:`.
 pub(crate) async fn review_milestone(args: ReviewMilestoneArgs) -> anyhow::Result<()> {
-    let repo_root = git_repo_root()
-        .unwrap_or_else(|_| std::env::current_dir().expect("cannot determine current directory"));
+    // A checkout whose `.git` Git cannot open is refused, not resolved to the
+    // enclosing repository (`specs/CLI/review.md` § "WHAT A RUN REPORTS ABOUT
+    // ITSELF"); a directory outside any repository gates its own milestones.
+    let cwd = std::env::current_dir()
+        .and_then(|cwd| cwd.canonicalize())
+        .context("failed to resolve the review's working directory")?;
+    let repo_root = ah_core::repository_isolation::usable_worktree(&cwd)
+        .context("refusing to review this checkout")?
+        .unwrap_or(cwd);
     println!(
         "Reviewing milestone {} (integrity + completion gate)...\n",
         args.id

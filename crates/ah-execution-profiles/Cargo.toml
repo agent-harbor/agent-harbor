@@ -1,0 +1,43 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-execution-profiles"
+description = "Shared execution profiles: layered resolution with intersected grants, inline-launch normalization, child narrowing, immutable revisions and pure preview"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+ah-config-types = { workspace = true }
+ah-domain-types = { workspace = true }
+# Published revisions and the workspace catalog, read and written in the
+# organization's tenant transaction (`db`).
+ah-local-db = { workspace = true }
+# The preview's dependency closure comes from the workspace materializer's
+# pure `plan` (WA2).
+ah-project-materializer = { workspace = true }
+ah-rest-api-contract = { workspace = true }
+async-trait = { workspace = true }
+# Validates one profile or binding table against its generated schema, so a
+# misspelled key is a field-level diagnostic naming the key.
+jsonschema = { version = "0.29", default-features = false }
+schemars = { version = "0.8", features = ["preserve_order"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+# The configuration schema gate (`schema_faults`) the profile table is
+# validated by when a configuration layer loads.
+config-core = { workspace = true }
+proptest = "1.6"
+# Raw statements that prove the database itself refuses to change a
+# published revision.
+sqlx = { version = "0.8", default-features = false, features = ["any"] }
+# The planner's snapshot-staleness tests record snapshots in a temporary
+# preparer state directory.
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

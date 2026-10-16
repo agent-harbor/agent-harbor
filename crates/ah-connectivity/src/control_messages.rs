@@ -696,6 +696,69 @@ pub enum ControlMessage {
 
     /// Executor→server: the attach was refused (Fleet-Connect M9).
     AttachErr(AttachErr),
+
+    /// Executor→server: redeem the single-use credential reference of an
+    /// `ExecuteAgent` command the executor is about to run. See
+    /// [`RedeemCredentials`].
+    RedeemCredentials(RedeemCredentials),
+
+    /// Server→executor: the credentials a redemption delivered.
+    CredentialsRedeemed(CredentialsRedeemed),
+
+    /// Server→executor: the redemption was refused.
+    CredentialRedemptionRefused(CredentialRedemptionRefused),
+}
+
+/// Redeem the single-use credential reference an `ExecuteAgent` command
+/// carries (`specs/Durable-Execution-State-and-HA.md` §4, "No long-lived
+/// secrets in durable payloads").
+///
+/// The executor sends it on a fresh bidirectional stream of its own
+/// SVID-authenticated connection when it starts the run, and the gateway that
+/// terminates the connection answers with [`CredentialsRedeemed`] or
+/// [`CredentialRedemptionRefused`] on the same stream. The message names no
+/// executor and no organization: the gateway takes both from the connection's
+/// validated SVID, never from the peer, and redeems only a grant bound to that
+/// executor, that organization and `command_id`. The reference is spent by the
+/// first redemption, whatever its outcome for the caller.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RedeemCredentials {
+    /// The durable command (the fencing `operation_id` the run was delivered
+    /// with) whose reference this is.
+    pub command_id: String,
+    /// The opaque reference the command carried.
+    pub reference: String,
+}
+
+impl std::fmt::Debug for RedeemCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedeemCredentials")
+            .field("command_id", &self.command_id)
+            .field("reference", &"<redacted>")
+            .finish()
+    }
+}
+
+/// The credentials a [`RedeemCredentials`] delivered. The wrapped types
+/// redact every value in their `Debug` rendering.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialsRedeemed {
+    pub bundle: ah_executor_control_proto::CredentialBundle,
+}
+
+/// A refused [`RedeemCredentials`]. The gateway answers every refusal the same
+/// way (`code` [`ah_executor_control_proto::CREDENTIALS_REFUSED_CODE`]): an
+/// unknown reference, a spent one, one bound to another executor or command,
+/// an expired one and one whose command is no longer in flight are not told
+/// apart to the peer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialRedemptionRefused {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// Attach to a session's live terminal over the enrollment channel.
@@ -782,6 +845,11 @@ impl ControlMessage {
             ControlMessage::AttachSessionTerminal(_) => None,
             ControlMessage::AttachOk(_) => None,
             ControlMessage::AttachErr(_) => None,
+            // A redemption is bound to the connection's validated SVID; a
+            // tenant field the peer supplies would invite trusting it.
+            ControlMessage::RedeemCredentials(_) => None,
+            ControlMessage::CredentialsRedeemed(_) => None,
+            ControlMessage::CredentialRedemptionRefused(_) => None,
         }
     }
 
@@ -831,6 +899,9 @@ impl ControlMessage {
             ControlMessage::AttachSessionTerminal(_) => Ok(()),
             ControlMessage::AttachOk(_) => Ok(()),
             ControlMessage::AttachErr(_) => Ok(()),
+            ControlMessage::RedeemCredentials(_) => Ok(()),
+            ControlMessage::CredentialsRedeemed(_) => Ok(()),
+            ControlMessage::CredentialRedemptionRefused(_) => Ok(()),
         }
     }
 }
@@ -838,6 +909,43 @@ impl ControlMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The redemption messages carry no tenant (the connection's SVID is the
+    /// only authority), keep their wire tags, and never render a reference or
+    /// a credential value in `Debug` output.
+    #[test]
+    fn credential_redemption_messages_round_trip_and_redact() {
+        let redeem = ControlMessage::RedeemCredentials(RedeemCredentials {
+            command_id: "cmd-1".to_string(),
+            reference: "ahcr1.secret-reference".to_string(),
+        });
+        let json = serde_json::to_string(&redeem).expect("serialize");
+        assert!(json.contains("\"type\":\"redeem-credentials\""), "{json}");
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(&json).expect("decode"),
+            redeem
+        );
+        assert_eq!(redeem.org_id(), None);
+        assert!(redeem.validate_tenant("any-org").is_ok());
+        let rendered = format!("{redeem:?}");
+        assert!(rendered.contains("cmd-1") && !rendered.contains("secret-reference"));
+
+        let granted = ControlMessage::CredentialsRedeemed(CredentialsRedeemed {
+            bundle: ah_executor_control_proto::CredentialBundle {
+                credential_env: vec![ah_executor_control_proto::AgentCredentialEnv {
+                    name: "AH_SDK_TOKEN".to_string(),
+                    value: "secret-token".to_string(),
+                }],
+                credential_files: Vec::new(),
+            },
+        });
+        let json = serde_json::to_string(&granted).expect("serialize");
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(&json).expect("decode"),
+            granted
+        );
+        assert!(!format!("{granted:?}").contains("secret-token"));
+    }
 
     #[test]
     fn test_authz_context_creation() {

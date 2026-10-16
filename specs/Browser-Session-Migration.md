@@ -1,168 +1,277 @@
 ---
-title: Browser Session Capture & Cross-Executor Migration
+title: Browser Session Capture, Personal-Browser Import & Cross-Executor Migration
 status: Draft
-last_updated: 2026-09-08
+last_updated: 2026-10-15
+related:
+  - Credential-Automation.md
+  - Credential-Minting-and-Sync.md
+  - Hard-Credential-Enrollment-and-Transfer.md
+  - Agent-Browsers/Agent-Browser-Profiles.md
+  - Browser-Automation/Browser-Command.md
 ---
 
-# Browser Session Capture & Cross-Executor Migration
+# Browser Session Capture, Personal-Browser Import & Cross-Executor Migration
 
-## Summary
+Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ6, CRED-AREQ9
+([Credential-Automation.md § Authoritative Requirements](Credential-Automation.md#authoritative-requirements)).
 
-Many agent credentials are not portable tokens but **live browser sessions** — cookies,
-`localStorage`, and `IndexedDB` established by an interactive login. Today Agent Harbor
-treats browser profiles as **per-user, per-machine** and does not move them between
-executors ([Agent-Browser-Profiles.md](Agent-Browsers/Agent-Browser-Profiles.md): "Profiles
-generally do not port across different machines/OSes"). That forces a fresh interactive
-login on every executor and blocks the availability and multi-OS-testing wins of a single
-logged-in account shared across the fleet.
+## Overview
 
-This spec defines how to **capture a browser session as a portable, encrypted
-`SessionBundle`, sync it through the vault like any agent credential, and re-inject it on
-another executor** — and, just as importantly, where this is **impossible by design** and
-must fall back to re-authentication or executor routing.
+Many provider credentials and user onboarding starting points live in **authenticated browser
+sessions** — cookies, `localStorage`, and `IndexedDB` established in a user's personal browser
+profiles (such as multiple Google Chrome profiles used to manage separate Claude Code and Codex
+subscriptions) or in Agent Harbor's own managed browser profiles. Raw on-disk browser profile
+directories are per-user and per-machine ([Agent-Browser-Profiles.md](Agent-Browsers/Agent-Browser-Profiles.md))
+because their cookie databases are encrypted with OS-bound keys (macOS Keychain, Linux Secret
+Service, Windows DPAPI / App-Bound Encryption).
 
-It is the persistence/portability substrate consumed by
-[Credential-Automation.md](Credential-Automation.md) for cookie-based provider
-credentials, and it extends the existing `browser-credentials-migration` crate (today a
-same-machine cookie importer) into a cross-executor mechanism.
+This specification defines how Agent Harbor:
 
-This spec covers only the **browser cookie session** kind in that document's credential-kind
-taxonomy (§"Credential kinds and multi-executor strategy"). Rotating OAuth tokens are _not_
-migrated — they are per-executor lineages recovered by re-running the login flow. A session
-migration grants the same access as the original login, so the migratability verdict and the
-target executor are surfaced under the unattended-authentication **autonomy dial**, and — for a
-provider whose session is device-bound — migration is refused in favor of per-executor re-auth.
+1. **Discovers and identifies all personal browser profiles** on the user's workstation, resolving
+   human-readable profile names, signed-in emails, active LLM provider sessions (`claude.ai`,
+   `chatgpt.com`, `cursor.com`, `gemini.google.com`, `grok.com`), and co-located web-mail sessions.
+2. **Captures and decrypts browser sessions on the source machine** into a portable, cleartext
+   `SessionBundle`, maps each source profile to its own Agent Harbor account and managed browser
+   profile (never clobbering multiple accounts into a single `default` profile), and seals the
+   `SessionBundle` into the zero-knowledge vault (`SecretTier::BrowserSession`).
+3. **Synchronizes and re-injects `Migratable` `SessionBundle`s across executors** so web/chat
+   automations and profile-driven token minting start warm without repeating login ceremonies — while
+   detecting and refusing `DeviceBound` (DBSC) sessions that cannot port across hardware.
 
-## The key insight
+## Implementation Status
 
-On-disk cookie encryption (Chrome **App-Bound Encryption**, macOS **Keychain**, Linux
-keyring) is **not** the fundamental blocker for our case, because Agent Harbor controls
-the source executor where the profile _and its OS keys_ live. Any browser will surrender
-its cookies in **cleartext** once we drive it:
+| Component                                                                         | Status | Notes                                                                                                                                                            |
+| --------------------------------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SessionBundle` schema, AES-256-GCM sealing, and `DeviceBoundPolicy` (DBSC gate)  | ✓      | [`crates/browser-credentials-migration/src/session.rs`](../crates/browser-credentials-migration/src/session.rs)                                                  |
+| Cross-browser SQLite cookie reader/writer (`Chromium`, `Firefox`)                 | ✓      | [`crates/browser-credentials-migration/src/lib.rs`](../crates/browser-credentials-migration/src/lib.rs)                                                          |
+| Linux & macOS browser installation and OSCrypt survey (`ah-browser-detect`)       | ✓      | [`crates/ah-browser-detect/src/lib.rs`](../crates/ah-browser-detect/src/lib.rs), [`import.rs`](../crates/ah-cli/src/login_acquisition/import.rs)                 |
+| Collector A: Playwright `storageState` → `SessionBundle` and target injection     | ⚠     | [`session.rs`](../crates/browser-credentials-migration/src/session.rs); verify-failure discard e2e pending                                                       |
+| Rich Chromium `Local State` / `Preferences` profile-identity & web-mail discovery | ☐      | Planned (M20): resolve human profile names, emails, and co-located web-mail sessions alongside `Default` / `Profile N` paths                                     |
+| Collector B → Vault `SessionBundle` pipeline with 1:1 account/profile mapping     | ☐      | Planned (M20 / M21): batch decrypt personal profiles into distinct AH accounts + vault-sealed `SessionBundle`s instead of overwriting a single `default` profile |
 
-- **CDP** `Network.getAllCookies` / `Storage.getCookies` return **decrypted** httpOnly
-  values, because the request goes to the running browser process (which holds the key),
-  not to the encrypted on-disk DB — sidestepping App-Bound Encryption entirely.
-- **Playwright** `context.storageState({ indexedDB: true })` returns a portable JSON
-  snapshot of **cookies + localStorage + IndexedDB + OPFS + virtual WebAuthn credentials**
-  (only `sessionStorage` is excluded), and is documented as reusable across machines.
+## Decryption at the Source Boundary
 
-So the rule is: **never copy encrypted blobs across machines** (the target's OS key
-differs, so they are undecryptable there). Instead **decrypt/dump to cleartext on the
-source, transport the sealed cleartext bundle through the vault, and inject on the
-target.**
+Serves: CRED-AREQ2, CRED-AREQ3.
 
-## The hard ceilings (cannot be overcome by extraction)
+On-disk cookie encryption (Chrome App-Bound Encryption, macOS Keychain, Linux keyring) blocks raw
+file copying between machines, because the target machine does not possess the source machine's OS
+keystore key. However, Agent Harbor runs on the **source machine** where the browser profile and its
+OS keys reside:
 
-1. **Device-Bound Session Credentials (DBSC)** and equivalents (Microsoft Entra token
-   protection, passkey-bound sessions). Chrome binds the session to a TPM-held private key
-   and the server only refreshes short-lived cookies on proof of possession; a copied
-   cookie is **useless on another device by design**. DBSC reached GA on Windows in Chrome
-   146 (2026) and is default-on for Google/Workspace accounts and spreading. For a
-   DBSC-protected session, migration is **impossible** — the bundle is marked
-   `DeviceBound` and the fallback is per-executor re-auth or routing to the holding
-   executor.
-2. **Device-fingerprint + IP anti-fraud** (banks, some social/LLM providers). Even a valid
-   migrated cookie arrives on a new device fingerprint and egress IP, which can trigger
-   step-up auth or session kill. Partial mitigations: carry the profile's **stable
-   fingerprint** (the `fingerprint` block already in Agent-Browser-Profiles v2 metadata)
-   and pin egress IP via a proxy (the Mechanism-B egress broker in
-   [Restricted-Sessions-and-Credential-Isolation.md](Restricted-Sessions-and-Credential-Isolation.md)).
-   Reduces friction; does not guarantee success for the strictest sites.
+- **Direct OS-keystore decryption (same-machine fast path):** All Chromium profiles within a single
+  browser installation (`Default`, `Profile 1`, `Profile 2`, …) share the **same** OS keystore item
+  (for example, `"Chrome Safe Storage"` in the macOS Keychain or the browser's Secret Service entry
+  on Linux). Fetching that master key once per browser installation lets Agent Harbor decrypt cookie
+  values across all selected profiles in memory with at most a single OS keychain prompt.
+- **CDP `Network.getAllCookies` / `Storage.getCookies`:** Requests sent to a running browser process
+  return decrypted `httpOnly` cookie values directly from the browser's in-memory cookie monster,
+  bypassing on-disk encryption schemes (including Windows App-Bound Encryption).
+- **Playwright `context.storageState({ indexedDB: true })`:** Produces a portable JSON snapshot of
+  decrypted cookies, `localStorage`, and `IndexedDB` state.
 
-Both ceilings are **detected and surfaced**, never silently ignored: a bundle that cannot
-be trusted to migrate is labeled as such and the credential is handled by re-auth.
+**Core rule:** Never copy OS-encrypted cookie blobs into the vault or across machines. Always
+**decrypt or dump to cleartext on the source machine, seal the cleartext `SessionBundle` inside the
+vault envelope, sync through the vault, and inject into the target executor's profile.**
 
-## The `SessionBundle`
+## Portability Ceilings
 
-A provider-agnostic, versioned, portable session artifact:
+Serves: CRED-AREQ2, CRED-AREQ8.
 
-```
+1. **Device-Bound Session Credentials (DBSC) and hardware-bound tokens:** Where a provider binds a
+   session to a TPM-held private key (Google/Workspace accounts with DBSC, Microsoft Entra token
+   protection), the server refreshes short-lived cookies only on cryptographic proof of possession.
+   A copied cookie is useless on another device by design. `detect_migratability` marks such
+   sessions `Migratability::DeviceBound`, `plan_migration` refuses cross-executor transfer, and the
+   target executor falls back to local re-authentication or executor routing.
+2. **Device-fingerprint and IP anti-fraud checks:** Even when cookies are portable, arriving with a
+   mismatched User-Agent, viewport, locale, or timezone can trigger step-up challenges. Every
+   `SessionBundle` therefore carries the source profile's stable `Fingerprint`
+   ([Agent-Browser-Profiles.md](Agent-Browsers/Agent-Browser-Profiles.md) schema v2) and applies it
+   when seeding the target profile.
+
+Both ceilings are surfaced explicitly via `migratability` and `dropped` records on the bundle —
+never silently ignored.
+
+## The `SessionBundle` Artifact
+
+Serves: CRED-AREQ2, CRED-AREQ6.
+
+`SessionBundle` ([`session.rs`](../crates/browser-credentials-migration/src/session.rs)) is the
+provider-agnostic, versioned, portable browser-session payload:
+
+```text
 SessionBundle {
-  origins:      [Origin],            // scheme+host the bundle is scoped to
-  cookies:      [Cookie],            // name/value/domain/path/expiry/secure/httpOnly/sameSite
-  local_storage:   { origin -> [(key, value)] },
-  indexed_db:      { origin -> opaque snapshot }?,   // optional; large
-  fingerprint:  Fingerprint,         // UA/viewport/timezone/locale/platform (from profile v2)
-  migratability: Migratable | DeviceBound | Unknown,
-  provenance:   { captured_on_executor, captured_at, verify_status },
-  expiry_hint:  DateTime?,           // soonest cookie/token expiry, best-effort
+  version:       u8,                  // SESSION_BUNDLE_VERSION (1)
+  origins:       Vec<String>,         // scheme+host origins scoped into the bundle
+  cookies:       Vec<SessionCookie>,  // cleartext name/value/domain/path/expires/secure/httpOnly/sameSite
+  local_storage: BTreeMap<String, Vec<(String, String)>>,
+  indexed_db:    Option<Value>,       // optional Playwright IndexedDB snapshot
+  fingerprint:   Fingerprint,         // UA, viewport, timezone, locale, platform
+  migratability: Migratability,       // Migratable | DeviceBound | Unknown
+  provenance:    Provenance,          // captured_on_executor, captured_at, verify_status
+  expiry_hint:   Option<DateTime<Utc>>,
+  dropped:       Vec<DroppedItem>,    // explicit audit of any non-portable origin/cookie/store
 }
 ```
 
-It is sealed as a vault object of kind `browser-session` (envelope-encrypted like every
-credential), synced by `ah-vault-sync`, and — when shared — signed by the authorized
-refresher (the M7 provenance rule) exactly as token credentials are.
+When sealed into the vault, `SessionBundle` is encrypted under the account's per-object DEK as a
+`browser-session` vault object (`acct/<account>/<provider>:browser-session`), synced by
+`ah-vault-sync-client`, and — when shared with a team — signed by the designated authorized
+refresher.
 
-## Collectors (source → bundle)
+## Multi-Profile Personal Browser Discovery
 
-Two collectors, selected by what the source is:
+Serves: CRED-AREQ9.
 
-### Collector A — AH-managed agent profiles (the common case)
+Power users commonly isolate multiple subscriptions for the same provider (for example, several
+Claude Pro/Max or ChatGPT Plus/Pro accounts) across separate personal browser profiles (`Default`,
+`Profile 1`, `Profile 2`, … in Google Chrome, Brave, or Edge, or named profiles in Firefox).
 
-AH profiles are Chromium driven by Playwright, so capture is a single
-`context.storageState({ indexedDB: true })` against the profile, normalized into a
-`SessionBundle`. This is the mechanism the refresh scheduler uses to persist a session
-after a successful (re)login, and to move it between executors. Browser-agnostic across
-Playwright's Chromium / Firefox / WebKit builds.
+When surveying installed browsers (`ah credentials scan --browsers`, `ah browser-profiles discover`,
+or the onboarding wizard), Agent Harbor resolves rich identity and session metadata for every
+profile:
 
-### Collector B — import from the user's _personal_ browser (onboarding / zero-friction)
+1. **Human-readable profile identity:**
+   - **Chromium family:** Reads `<user-data-dir>/Local State` (`profile.info_cache.<profile_dir>`)
+     and `<profile_dir>/Preferences` (`profile.name`, `account_info`) to extract the user's chosen
+     profile display name (e.g., `"Work — Claude #2"`), avatar/gaia email (e.g.,
+     `zahary+claude2@example.com`), and directory name (`Profile 2`).
+   - **Firefox:** Reads `profiles.ini` (`Name`, `Path`, `Default`) to pair the profile slug with its
+     directory.
+2. **Active AI provider session detection:**
+   - Checks each profile's cookie store for unexpired session cookies matching known provider domain
+     groups (`claude.ai` / `platform.claude.com`, `chatgpt.com` / `auth.openai.com`, `cursor.com`,
+     `gemini.google.com` / `accounts.google.com`, `grok.com` / `x.com`) and classifies each
+     detected session's migratability (`Migratable` vs. `DeviceBound`).
+3. **Co-located web-mail session detection:**
+   - Checks the same profile for active web-mail sessions (`mail.google.com`,
+     `outlook.office.com` / `outlook.live.com`, `app.fastmail.com`, `mail.proton.me`,
+     `mail.yahoo.com`, `mail.zoho.com`, `icloud.com`). Detecting which email provider is already
+     logged in inside that browser profile enables automated magic-link forwarding setup for that
+     account ([Email-Login-Link-Forwarding.md](Email-Login-Link-Forwarding.md)).
 
-Two techniques, best-effort, same-machine (the OS key lives there):
+## Collectors (Source Profile → `SessionBundle`)
 
-- **File + decrypt** — the existing `browser-credentials-migration` path, extended for the
-  current encryption schemes: Windows Chrome **App-Bound v20** (via the elevation COM
-  interface), macOS **Keychain "Safe Storage"** (AES-128-CBC; may prompt), macOS
-  **Safari** `Cookies.binarycookies` (requires Full Disk Access / TCC), Linux v10/v11.
-  Prior-art crates to port or study: `rookie`, `cookie-scoop`, `decrypt-cookies`
-  (HackBrowserData), `SweetCookieKit`.
-- **Launch-and-dump via CDP** — the more robust path that beats App-Bound Encryption:
-  copy the profile to a throwaway `--user-data-dir` (**required on Chrome 136+**, which
-  refuses `--remote-debugging-port` on the default profile), launch a fresh Chrome with
-  the debugging port, and read cleartext via `Storage.getCookies`.
+Serves: CRED-AREQ2, CRED-AREQ9.
 
-Both feed the same `SessionBundle`, so downstream code is source-agnostic.
+### Collector A — AH-Managed Agent Browser Profiles
 
-## Injector (bundle → target profile)
+AH-managed profiles run Chromium under Electron/Playwright. Collector A captures
+`context.storageState({ indexedDB: true })`, merges the profile's v2 `Fingerprint`, runs
+`detect_migratability`, and seals the resulting `SessionBundle` into the vault. The refresh
+orchestrator uses Collector A after every successful login or refresh so other executors receive the
+updated warm session.
 
-On the target executor: create a fresh Chromium context/profile, apply the bundle via
-`context.addCookies()` + a localStorage/IndexedDB seed (Playwright `storageState` on
-context creation), apply the fingerprint, then **verify** with the provider's
-`verifyLogin`. On verify failure the injection is discarded and the credential falls back
-to re-auth — a migrated-but-rejected session is never treated as valid.
+### Collector B — Personal Browser Profiles (Single or Batch Import)
 
-## Per-browser support matrix
+Collector B imports sessions from one or many personal browser profiles into Agent Harbor:
 
-| Family                                         | Import from disk                         | Drive + dump (CDP/Playwright)          | Notes                                                 |
-| ---------------------------------------------- | ---------------------------------------- | -------------------------------------- | ----------------------------------------------------- |
-| Chromium (Chrome, Edge, Brave, Opera, Vivaldi) | ✓ (Win App-Bound via COM)                | ✓ best                                 | Chrome 136 debug-port restriction on personal profile |
-| Firefox / LibreWolf                            | ✓ (`cookies.sqlite` plaintext)           | ✓ via Playwright                       | simplest cross-machine                                |
-| Safari (macOS)                                 | ✓ `binarycookies` + Keychain (needs FDA) | ✗ (no CDP; Playwright-WebKit ≠ Safari) | import-only                                           |
+1. **1:1 Account and Profile Mapping (No `default`-Profile Clobbering):**
+   - When importing multiple personal browser profiles (or when a single profile is imported for a
+     named account), Agent Harbor never overwrites a single shared `default` profile with colliding
+     cookies for the same domain.
+   - Instead, each imported `(source_browser_profile, provider)` pair is mapped to: - A distinct **Credential Registry account** in `accounts.toml` (default slug derived from the
+     provider and sanitized profile display name or email, e.g., `claude-work-2`, overridable by
+     the user). - A dedicated **AH Agent Browser Profile** (`<AGENT_BROWSER_PROFILES_DIR>/<account-slug>/`)
+     whose `metadata.json` (schema v2) records `loginExpectations`, `authenticatedOrigins`,
+     `fingerprint`, and a `sourceBrowserProfile` provenance block (`browserId`, `profileDir`,
+     `displayName`). Recording `sourceBrowserProfile` allows subsequent `ah credentials import
+--from-browser --refresh` runs to re-sync updated soft credentials from the user's personal
+     browser profiles without re-prompting for profile mappings. - A **vault-sealed `SessionBundle`** under `acct/<account-slug>/<provider>:browser-session`.
+2. **Extraction Techniques:**
+   - **Path B1 — Batch OS-Keystore Decrypt + LevelDB Read (Default Fast Path):**
+     - Resolves the browser installation's OS encryption key once (e.g., one Keychain lookup for
+       Chrome on macOS) and reuses it across all selected profiles (`Default`, `Profile 1`, …).
+     - Reads SQLite `Cookies` (`Network/Cookies` or `Cookies`) from a read-only snapshot so import
+       succeeds even while the user's personal browser is open and holding a WAL lock.
+     - Decrypts matching provider cookies to cleartext, reads matching origin `localStorage` entries
+       from `<profile_dir>/Local Storage` LevelDB, synthesizes the `Fingerprint` from the browser's
+       version and OS, and constructs the `SessionBundle` while also writing the cookies into the
+       account's local AH browser profile.
+   - **Path B2 — Copy-on-Write CDP / Playwright Dump (Full-State Fallback):**
+     - Used when a provider requires `IndexedDB` state or when Windows App-Bound Encryption (`v20`)
+       prevents direct SQLite decryption.
+     - Clones the profile's storage essentials into a temporary `--user-data-dir` (required on
+       Chrome 136+, which refuses `--remote-debugging-port` on the default user-data directory),
+       launches headless stock Chrome with CDP enabled, and extracts cleartext state via
+       `Storage.getCookies` / `context.storageState({ indexedDB: true })`.
+
+### Per-Browser Support Matrix
+
+| Family                                         | Direct Store Decrypt (Path B1)                       | Drive + Dump via CDP/Playwright (Path B2) | Multi-Profile Metadata Source                  |
+| ---------------------------------------------- | ---------------------------------------------------- | ----------------------------------------- | ---------------------------------------------- |
+| Chromium (Chrome, Edge, Brave, Opera, Vivaldi) | ✓ (macOS Keychain, Linux v10/v11, Win DPAPI/COM v20) | ✓ (via throwaway `--user-data-dir` copy)  | `Local State` (`info_cache`) + `Preferences`   |
+| Firefox / LibreWolf                            | ✓ (`cookies.sqlite` plaintext)                       | ✓ (via Playwright Firefox)                | `profiles.ini` (`Name`, `Path`)                |
+| Safari (macOS)                                 | ✓ (`Cookies.binarycookies`, requires Full Disk)      | ✗ (no CDP; import-only)                   | Single user store (`~/Library/Containers/...`) |
+
+## Injector (`SessionBundle` → Target Executor Profile)
+
+Serves: CRED-AREQ2, CRED-AREQ3.
+
+When an executor pulls a `Migratable` `SessionBundle` from the vault (via `ah credentials pull` or
+daemon background sync):
+
+1. It creates or updates the corresponding AH Agent Browser Profile
+   (`<AGENT_BROWSER_PROFILES_DIR>/<account-slug>/`), writing `metadata.json` with the bundle's
+   `Fingerprint` and `authenticatedOrigins`.
+2. It seeds the profile's Chromium cookie store (`browsers/chromium/Cookies` in `--password-store=basic`
+   plaintext/v10 mode) and `localStorage` / `IndexedDB` state.
+3. On first session use or explicit `ah credentials verify --method web`, it runs the provider
+   adapter's `verifyLogin`. If the provider rejects the migrated session, `VerifyStatus::Failed` is
+   recorded, the injected session is discarded, and the account transitions to re-authentication
+   (unattended if hard credentials are enrolled under `StoredFactors`, or raising a `LoginRequest`
+   under `HumanAlways`).
 
 ## Security
 
-- Bundles are **plaintext session state**; they are only ever at rest inside the vault
-  envelope (never written unencrypted outside a live browser profile) and, when shared,
-  carry the authorized-refresher signature.
-- A migrated session grants the same access as the original login; migratability and the
-  target executor are surfaced in the disclosure so the user grants it knowingly (aligns
-  with the propose→consent model in
-  [Restricted-Sessions-and-Credential-Isolation.md](Restricted-Sessions-and-Credential-Isolation.md)).
-- **No silent truncation**: `DeviceBound`/`Unknown` migratability, and any dropped
-  origins/cookies during capture, are recorded on the bundle and shown, so "migrated"
-  never overstates what actually moved.
+Serves: CRED-AREQ6, CRED-AREQ8.
 
-## Milestones
+- **Never persist unencrypted bundles:** `SessionBundle` contains cleartext bearer cookies and
+  `localStorage` tokens. Outside a live browser profile directory (`0700` / `0600` owner-only), it
+  is only ever serialized inside the vault's authenticated encryption envelope.
+- **Explicit consent and provenance:** Importing from personal browser profiles displays the
+  discovered profile names, emails, and matched services so the user explicitly chooses which
+  profiles enter the vault. When shared with a team, the `SessionBundle` carries the designated
+  refresher's Ed25519 signature.
+- **No silent truncation:** Any origin or cookie skipped because of `DeviceBoundPolicy`, expiry, or
+  unreadable encryption is recorded in `SessionBundle.dropped` and surfaced in CLI/UI reports.
 
-Delivered as milestones **M5** (AH-profile capture + inject + vault object + DBSC gate) and
-**M6** (personal-browser import hardening) of
-[`Credential-Automation.milestones.org`](../milestones/Credential-Automation.milestones.org).
+## Planned Changes
 
-## Related specs
+Tracked in
+[`milestones/Credential-Automation.milestones.org`](../milestones/Credential-Automation.milestones.org):
 
-[Credential-Automation.md](Credential-Automation.md) ·
-[Agent-Browsers/Agent-Browser-Profiles.md](Agent-Browsers/Agent-Browser-Profiles.md) ·
-[Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md) ·
-[Restricted-Sessions-and-Credential-Isolation.md](Restricted-Sessions-and-Credential-Isolation.md) ·
-[Browser-Automation/Browser-Command.md](Browser-Automation/Browser-Command.md) ·
-[Computer-Use/Computer-Use.md](Computer-Use/Computer-Use.md).
+- ☐ **M20**: Rich multi-profile browser discovery (`Local State` / `Preferences` display names,
+  signed-in emails, and co-located web-mail detection), 1:1 account + AH browser profile creation,
+  single-prompt batch OS-keystore decryption into vault-sealed `SessionBundle`s, and profile-driven
+  batch token minting (`claude setup-token`, `codex login`).
+- ☐ **M21**: Wire `SessionBundle` vault objects (`acct/<account>/<provider>:browser-session`) into
+  `vault_bridge` push/pull reconciliation so `ah credentials push` and `pull` sync portable browser
+  sessions alongside CLI tokens.
+
+---
+
+## Implementation
+
+- [`crates/browser-credentials-migration/src/session.rs`](../crates/browser-credentials-migration/src/session.rs):
+  `SessionBundle`, `SessionCookie`, `Fingerprint`, `Migratability`, `DeviceBoundPolicy`,
+  `from_playwright_storage_state`, `to_playwright_storage_state`, `plan_migration`, `seal`, and
+  `unseal`.
+- [`crates/browser-credentials-migration/src/chromium.rs`](../crates/browser-credentials-migration/src/chromium.rs)
+  and [`crates/browser-credentials-migration/src/firefox.rs`](../crates/browser-credentials-migration/src/firefox.rs):
+  Chromium and Firefox installation/profile discovery and SQLite cookie reading/writing.
+- [`crates/ah-browser-detect/src/lib.rs`](../crates/ah-browser-detect/src/lib.rs):
+  per-OS browser installation survey, OSCrypt classification, and import-blocker detection.
+- [`crates/ah-cli/src/login_acquisition/import.rs`](../crates/ah-cli/src/login_acquisition/import.rs):
+  `SessionImporter` and `RookieCookieBackend` for Linux/macOS cookie decryption and validation.
+- [`crates/ah-cli/src/browser_profiles/commands.rs`](../crates/ah-cli/src/browser_profiles/commands.rs):
+  `ah browser-profiles discover`, `import-cookies`, and `copy-cookies`.
+
+## Key Integration Tests
+
+- [`crates/browser-credentials-migration/tests/session_migration.rs`](../crates/browser-credentials-migration/tests/session_migration.rs):
+  verifies `SessionBundle` capture from Playwright `storageState`, vault envelope seal/unseal,
+  target profile injection, verify-failure discard, and DBSC refusal for Google/Microsoft origins.
+- [`crates/browser-credentials-migration/src/chromium.rs`](../crates/browser-credentials-migration/src/chromium.rs):
+  unit tests for Chromium cookie domain filtering, `v10` decryption, and `0600` permission
+  hardening.

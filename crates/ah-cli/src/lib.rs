@@ -44,6 +44,7 @@ pub mod editor;
 pub mod editor_mux;
 pub mod enroll;
 pub mod exec_cmd;
+pub mod execution_profile_cmd;
 pub mod executor;
 pub mod extras;
 pub mod extras_resolve;
@@ -103,6 +104,7 @@ pub mod session_id_resolve;
 pub mod session_join;
 pub mod session_progress;
 pub mod session_report;
+pub mod session_settle;
 pub mod session_watch;
 pub mod show_execution;
 pub mod snapshot_cmd;
@@ -110,6 +112,9 @@ pub mod spec;
 pub mod spec_authoritative;
 pub mod ssh;
 pub mod starting_points;
+pub mod sub_session_reporting;
+/// Parent-only messaging over the supervisor capability.
+pub mod supervisor_message;
 pub mod supervisor_notify;
 pub mod system;
 pub mod table_utils;
@@ -414,6 +419,7 @@ pub enum Commands {
     /// Manage the connected-servers catalog (`[servers.<name>]`, Remote-Mode M3).
     Servers(server_catalog::ServersArgs),
     /// Executor management commands
+    #[command(alias = "executors")]
     Executor(executor::ExecutorArgs),
     /// Manage the per-host enrollment-daemon's enrollment registry (M9).
     Enroll(enroll::EnrollArgs),
@@ -464,6 +470,10 @@ pub enum Commands {
     Voice(voice::VoiceArgs),
     /// Workspace management commands (list, show, create)
     Workspace(workspace_cmd::WorkspaceArgs),
+    /// Shared execution profiles: pure preview, publication, revisions
+    /// (`specs/Execution-Profiles.md`).
+    #[command(name = "execution-profile")]
+    ExecutionProfile(execution_profile_cmd::ExecutionProfileArgs),
     /// Desktop automation commands (accessibility tree, actions, OCR, …)
     #[command(name = "desktop")]
     Desktop(use_cmd::desktop::DesktopArgs),
@@ -780,6 +790,7 @@ impl Cli {
             Some(Commands::Vm(_)) => {}
             Some(Commands::Voice(_)) => {}
             Some(Commands::Workspace(_)) => {}
+            Some(Commands::ExecutionProfile(_)) => {}
             Some(Commands::Desktop(_)) => {}
             Some(Commands::Claude(_)) => {}
             Some(Commands::Codex(_)) => {}

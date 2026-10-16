@@ -300,9 +300,23 @@ JSON (keys sorted, no insignificant whitespace) of its other fields, and the
 preparer recomputes it before `plan` sees the snapshot. A plan lists the requested
 projects, the catalog, the closure (each repository's ID, path, URL, ref, pinned
 commit, `depends_on`, credential reference and reasons — `project`, `selected`, or
-`dependency` of another), build inputs, required credentials and required
+`dependency` of another; and the branches the workspace event feed
+tracks, `track`), build inputs, required credentials and required
 capabilities. `materialize` returns each repository's path and commit, the
 dependency links, and `git-head` evidence (`HEAD` and its tree) per repository.
+A `plan` that selects no project answers the catalog alone, with an empty
+closure: that is how a server learns a workspace's projects before it plans
+them all (the workspace event feed's sweep, below).
+
+✓ The preparer records every snapshot it resolves under its state directory
+(`snapshots/`, indexed by materializer and source repository and revision, and
+by materializer and the commit the source resolved to). A pure
+[execution profile preview](Execution-Profiles.md#pure-preview) plans from the
+latest recorded snapshot instead of calling `resolve`, which fetches: locally by
+the checkout and `HEAD` (what `ah workspace materialize` resolves), on a server
+by the enrolled commit. A recorded snapshot is verified against its content
+address when it is read. Recording is the preparer's own write, so the
+conformance suite's "`resolve` writes only to the cache" check excludes it.
 
 **Isolation of each operation.** `describe` and `plan` run in the Linux session
 sandbox (`sandbox_core::SessionSandbox`): an isolated network in which only
@@ -412,6 +426,7 @@ workspace source repository (`.agents/projects.toml` unless the descriptor's
 path = "libs/lib"
 url = "https://git.example.invalid/acme/lib.git"
 ref = "v2.1.0"                # branch, tag or commit; default HEAD
+track = ["main", "release"]   # branches the workspace event feed follows (optional)
 
 [repositories.app]
 path = "app"
@@ -424,11 +439,48 @@ description = "The web application"
 repositories = ["app"]
 ```
 
-Any other key is an error, so a build hook cannot be declared. `resolve` fetches
+The keys of a repository are `path`, `url`, `ref`, `depends-on`, `credential` and
+`track`; a project's are `description` and `repositories`. Any other key is an
+error, so a build hook cannot be declared. `resolve` fetches
 the source revision and every repository's ref into bare repositories of the
 cache and pins each to a commit; `plan` computes the closure under `depends-on`;
 `materialize` makes self-contained clones (no alternates, no hard links) checked
 out, detached, at the pinned commits.
+
+**Tracked branches.** ✓ Implemented by WA2. `track` declares the branches of the
+repository that the workspace event feed follows
+([Coordinator → What it is fed](Coordinator-Agent.md#what-it-is-fed)). It
+affects neither the closure nor what is materialized. Each entry is a branch
+name, written without `refs/heads/` and valid under
+[`git check-ref-format --branch`](https://git-scm.com/docs/git-check-ref-format);
+an entry that is empty, carries a `refs/` prefix, contains a glob character
+(`*`, `?`, `[`) or repeats another entry is an error of the membership file.
+`track = []` declares that the repository is not followed. When `track` is
+absent, the repository's `ref` is followed if `resolve` finds it to be a branch
+of the remote (`refs/heads/<ref>`); an absent `ref` follows the branch the
+remote's `HEAD` names. A `ref` that is a tag or a commit follows nothing. A
+listed branch that the remote lacks is not an error: the feed records it when it
+appears. `resolve` records the tracked branches of every repository in the
+snapshot, and `plan` reports them as each repository's `track` (an array of
+branch names, possibly empty) for each repository of the closure; the schema
+makes the field optional, so a materializer that predates it reports nothing
+tracked. Consumers check the entries with the same rules
+(`ah_project_materializer::track`). A server builds the feed's sweep list from
+the enrolled workspace's membership: it plans every project of the catalog at
+the accepted source revision through the workspace's materializer, and each
+repository's URL and non-empty `track` become one tracked repository; a
+repository that no project reaches is not followed. The catalog records the
+accepted revision as a commit and not the source's location, so the server
+plans from the resolution snapshot its preparer recorded for that commit (as a
+[pure preview](Execution-Profiles.md#pure-preview) does) rather than resolving
+it; a workspace whose accepted commit was never resolved into the server's
+project materializer directory has nothing to sweep yet. Nothing records which
+materializer a workspace uses yet, so the server plans with the built-in plain
+Git materializer, the one previews select too: a workspace whose accepted
+commit only another materializer resolved has no plain Git snapshot and is not
+swept. Planned (WA2b): the workspace names its materializer, and the sweep and
+previews plan through that one, reporting a workspace whose materializer the
+server cannot run instead of skipping it.
 
 **Reprobuild adapter.** Consumes Reprobuild's projects/repo-sets/repo fragments and
 lock records through Reprobuild commands, without duplicating its metadata parser
@@ -441,6 +493,9 @@ them rather than working around them (recorded upstream in reprobuild-pm):
 - [Materializing a project set at its lock pins](https://github.com/metacraft-labs/reprobuild-pm/blob/latest/issues/2026-10-09-no-command-materializes-a-project-set-at-its-lock-pins.md)
 - [Opting out of the host-shared clones pool](https://github.com/metacraft-labs/reprobuild-pm/blob/latest/issues/2026-10-09-workspace-clones-cannot-opt-out-of-the-host-shared-pool.md)
 - [`repro ws enable --dry-run` records membership](https://github.com/metacraft-labs/reprobuild-pm/blob/latest/issues/2026-10-09-workspace-enable-dry-run-records-membership.md)
+
+Planned (WA2b): the adapter reports each repository's `track` as the one branch its
+repo fragment declares (`branch`), and as empty when the fragment declares none.
 
 AH owns the protocol and authorization; materializers own their membership and
 build conventions. A conformance suite, runnable against any materializer
@@ -536,6 +591,46 @@ search, notification, and Coordinator routing. Local discovery and indexing use
 only the visible view. An agent cannot restore a parked repository; expanding the
 selection is a new preparation with a new recorded contract. Placement refuses
 dependencies/capabilities unavailable on the chosen executor.
+
+**Per-repository LLM provider and account restrictions over the reduced session view ☐**
+(_Serves: `RAR-AREQ1`, `RAR-AREQ2`, `RAR-AREQ3`, `RAR-AREQ5`_).
+Each repository in a workspace may carry metadata restricting which LLM providers
+(`allowed-providers`) and which specific named LLM credential accounts
+(`allowed-accounts`) are allowed to see its code, plus classification
+attributes (`classification` ∈ `open-source` | `personal` | `proprietary`,
+`organization`, `tags`) matched from trusted sources by declarative routing rules
+([Credentials Management → Repository-Scoped Provider and Account Routing & Restrictions](Credentials-Management.md#repository-scoped-provider-and-account-routing--restrictions)).
+This metadata may be declared in `<repo>/.agents/config.toml` under
+`[repo.llm-policy]` (monotonic narrowing only), on the repository's entry in the
+workspace's configured `membership-path` (e.g. `workspace/projects.toml`) or
+`.agents/workspace.toml`, in the DB repo configuration layer, or via trusted
+`[[credentials.routing.rules]]`.
+
+When a [Manager session](Manager-Agent.md) receives a task and reduces the set of
+repositories in the workspace for an implementation sub-session (parking excluded
+repositories in `<session-root>/.ah-parked/<repo-id>`), only the **remaining list
+of repositories** in the session's active view (together with any
+$\text{HistoryExposedRepos}(S)$ carried in inherited transcript history)
+participates in LLM provider and account selection:
+
+- The session's effective allowed providers and allowed accounts are the
+  **intersection** across $\text{GovernedRepos}(S) = \text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$:
+  $\bigcap_{r \in \text{GovernedRepos}(S)} \text{AllowedProviders}(r)$ and
+  $\bigcap_{r \in \text{GovernedRepos}(S)} \text{AllowedAccounts}(r)$.
+- For a newly spawned implementation sub-session with a clean history
+  ($\text{HistoryExposedRepos}(S) = \emptyset$), parked repositories in `.ah-parked/`
+  are hidden by the sandbox and **excluded** from the intersection, so a workspace
+  that mixes personal, open-source, and company-governed repositories can run
+  implementation sessions on a coherent subset whose allowed accounts intersect
+  non-emptily.
+- Because an agent cannot restore a parked repository in place, expanding the
+  repository selection creates a **new preparation with a new recorded contract**.
+  If the expanded preparation carries parent transcript history (e.g. via fork or
+  `--seed-from`), the intersection covers the union of the parent's governed
+  repositories and the expanded set; if the parent's `associated_account` is
+  not permitted by that combined intersection, transcript-carrying continuation is
+  refused (`disjoint-repository-llm-policy`) and a fresh session without inherited
+  history must be started.
 
 ### Graph WebUI
 

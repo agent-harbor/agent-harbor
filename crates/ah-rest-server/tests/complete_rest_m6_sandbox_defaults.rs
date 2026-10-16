@@ -125,6 +125,7 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         enrollment_service: None,
         sandbox_host_capacity: Arc::new(FixedSandboxHostCapacityProvider {
             capacity: SandboxHostCapacity {
+                available_cpus: Some(24),
                 physical_memory_bytes: Some(host_memory_bytes),
             },
         }),
@@ -138,6 +139,7 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
         editor_windows: Arc::new(ah_rest_server::state::EditorWindowRegistry::new()),
         workspace_events: Default::default(),
+        side_effects: Default::default(),
         voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
         voice_calls: Arc::new(ah_rest_server::state::VoiceCallStore::new()),
         manager_thinking_assistants: Arc::new(
@@ -221,6 +223,10 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         email_dispatcher: None,
         email_api_per_row: None,
         email_quarantine: std::sync::Arc::new(ah_rest_server::email_inbound::QuarantineStore::new()),
+        inbound_email: std::sync::Arc::new(
+            ah_rest_server::inbound_email::InboundEmailApi::unconfigured(),
+        ),
+        inbound_login_mailboxes: std::sync::Arc::default(),
         email_supervisor: None,
         whatsapp_dispatcher: None,
         whatsapp_api_per_row: None,
@@ -393,7 +399,10 @@ async fn e2e_complete_rest_m6_explicit_sandbox_overrides_default() -> anyhow::Re
     assert_eq!(default_sandbox.allow_kvm, Some(true));
     let default_limits = default_sandbox.limits.as_ref().expect("default limits");
     assert_eq!(default_limits.memory_max.as_deref(), Some("8589934592"));
-    assert_eq!(default_limits.memory_high.as_deref(), Some("4294967296"));
+    assert_eq!(default_limits.memory_high, None);
+    assert_eq!(default_limits.cpu_max, None, "no default CPU quota");
+    assert_eq!(default_limits.pids_max, Some(24 * 256));
+    assert_eq!(default_sandbox.tmpfs_size.as_deref(), Some("4294967296"));
 
     let mut explicit_sandbox = stable_test_sandbox_config();
     explicit_sandbox.debug = Some(false);

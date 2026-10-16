@@ -744,6 +744,16 @@ Entries accept a short form (`{ "feature": "os.windows" }`, with an optional `at
 
 `requires` here is the **outer bound** of the task's envelope. A sub-session (`POST /tasks/{id}/sub-sessions`) or a task-graph node may declare its own `requires`, and the two lists are matched together as a conjunction — which can only ever narrow the reachable set, never extend it. Work whose requirements no member of the task's fleet satisfies is refused with `409 { "error": "no_matching_executor", "unmet": [{ "name": "os.windows", "reason": "..." }] }`, naming the feature that was missing rather than landing somewhere wrong.
 
+**Hosted deployments run every session on the organization's own executors.** In a multi-tenant platform deployment with the BYO executor gateway enabled (`platform.byo_executor_enabled`), the server never runs a tenant's session itself. Every path that creates one places it on a live executor of the caller's organization, and the server's own executor claims nothing. The contract for each path is in [Hosted-Tenant-Isolation.md §Hosted session placement](../Hosted-Tenant-Isolation.md#hosted-session-placement). For this endpoint:
+
+- The candidates are the organization's live executors that serve the active team, and the task's `requires` binds the task's own sessions too. `labels["agentHarbor.executorId"]` pins one executor.
+- No executor connected (or the pinned one not live) is `503`. Requirements no connected executor satisfies is `409 no_matching_executor`. Both are returned before any task row exists.
+- `llmProvider` is refused: the agent's credentials stay on the executor host.
+- `workspace_path` is a path on the executor. The server does not validate it against its own allowed prefixes.
+- The session row, its launch parameters and its executor assignment commit in one transaction. The session's executor result ends the session, and the task is final once all of its sessions are.
+
+A hosted deployment without the executor gateway refuses session creation with `503`.
+
 Each entry of `agents` may also carry a `tier` name. That mapping is what a sub-session's `tier` field resolves against: the caller names `heavy`, the server resolves it, and no response says which agent or model backed it. A task that declares no tiers resolves every tier to its own agent; a task that declares some **refuses** a tier it does not declare rather than falling back to its most capable agent. See [Task-Orchestration-SDK.md §Requirements, not resources](../Task-Orchestration-SDK.md).
 
 **Pinning a task to a specific executor** is done through the `fleet` block by declaring a single-host fleet:
@@ -902,13 +912,9 @@ Notes:
   - `rw-paths`: Array of paths to bind-mount read-write (e.g., `["/home/user/project"]`)
   - `overlay-paths`: Array of paths to mount as overlayfs for apparent writes without modifying host
   - `blacklist-paths`: Array of paths blocked/hidden from the sandbox (e.g., `["~/.ssh", "~/.gnupg"]`)
-  - `tmpfs-size`: Size limit for isolated `/tmp` tmpfs mount (e.g., `"256m"`, `"1G"`)
-  - `limits`: Resource limits via cgroups v2. Default values are **policy** rather than contract — clients that care about exact limits should specify them explicitly in the request. Tests in particular SHOULD pass the full `limits` block so they are resilient to default-policy changes.
-    - `pids-max`: Maximum number of processes (default: 1024)
-    - `memory-max`: Hard memory limit. Default is **80% of the executor host's physical memory** as reported by the platform at task creation time; the server computes the value when the field is omitted from the request. Specify an explicit value (`"2G"`, `"500m"`, …) to override.
-    - `memory-high`: Memory high watermark for reclaim. Default is **half of `memory-max`** (so 40% of physical memory when `memory-max` is also defaulted).
-    - `cpu-max`: CPU quota/period (default: `"80000 100000"` = 80% of one core).
-    - `io-max`: I/O throttle settings. No default — unlimited unless specified.
+  - `tmpfs-size`: Size limit for isolated `/tmp` tmpfs mount (e.g., `"256m"`, `"1G"`). Default: host-relative (below).
+  - `limits`: Resource limits via cgroups v2: `pids-max`, `memory-max`, `memory-high`, `cpu-max`, `io-max`. Default values are **policy** rather than contract — clients that care about exact limits should specify them explicitly in the request. Tests in particular SHOULD pass the full `limits` block so they are resilient to default-policy changes.
+  - Omitted `tmpfs-size` and `limits` keys are resolved at task creation against the executor host's capacity by the [host-relative resource defaults](../Configuration.md#host-relative-resource-defaults), the same resolution the local CLI uses; the session record carries the resolved values. Explicit values are kept.
 
 - `secretShielding` (optional): Enables **Outbound Secret Shielding** for the session — the LLM proxy reversibly tokenizes local project secrets so they never reach the provider, restoring them on the response so the agent stays functional. See [Outbound-Secret-Shielding](../Outbound-Secret-Shielding.md) and the `[secret-shielding]` config in [Configuration](../Configuration.md). Server-provided values merge over the executor's user/project/org config.
   - `mode`: `"off"` | `"on"` | `"strict"`. `strict` blocks outbound bodies it cannot fully scan; it requires monitoring enabled (a `strict` request with monitoring disabled is rejected with `409`).
@@ -943,8 +949,8 @@ Notes:
 
   - `engine`: Execution mode
     - `"native"` (default for REST API): Execute directly — the server creates sessions and spawns agents immediately.
-    - `"agent-harbor"` (alias `"ah"`): Launch the TypeScript Loop Driver for orchestrated multi-phase execution. The loop driver manages the full session lifecycle: manager agent → strategy selection → implementation → review → supervisor approval. Sessions are created by the loop driver via the REST API, so `session_ids` in the response will be empty.
-    - `"manager-harness"` (alias `"mh"`, experimental): Orchestrated execution via the Manager Harness — an LLM-driven coordinator that uses the REST API to spawn and supervise sessions. Coexists with `"agent-harbor"` as an alternative loop strategy; see [Long-Horizon Task Execution §Manager Agent Execution Modes](../Long-Horizon-Task-Execution.md#manager-agent-execution-modes) for the relationship between the two engines.
+    - `"agent-harbor"` (alias `"ah"`, **superseded**): Launch the TypeScript Loop Driver inside the server process for orchestrated multi-phase execution. The loop driver manages the full session lifecycle: manager agent → strategy selection → implementation → review → supervisor approval. Sessions are created by the loop driver via the REST API, so `session_ids` in the response will be empty. What the loop driver did now lives in the workflow commands (`ah implement`, `ah plan`, `ah spec`, `ah research`, `ah review`) and the `ah-lib` workflow library ([Long-Horizon Task Execution §TypeScript Loop Driver](../Long-Horizon-Task-Execution.md#typescript-loop-driver-orchestration)). A hosted deployment refuses this engine with `400` naming them, before any side effect: it would run a tenant's orchestration on the hosted server.
+    - `"manager-harness"` (alias `"mh"`, experimental): Orchestrated execution via the Manager Harness — an LLM-driven coordinator that uses the REST API to spawn and supervise sessions. Coexists with `"agent-harbor"` as an alternative loop strategy; see [Long-Horizon Task Execution §Manager Agent Execution Modes](../Long-Horizon-Task-Execution.md#manager-agent-execution-modes) for the relationship between the two engines. In a hosted deployment the harness runs on the organization's executor, not in the server. The task gets one placed session, and its executor runs the `manager-harness` agent against the hosted API with a task-scoped SDK token delivered with the command ([Hosted-Tenant-Isolation.md §Engines](../Hosted-Tenant-Isolation.md#engines)).
   - `nodejsInterpreter` (optional): Node.js interpreter for the loop driver
     - `"auto"` (default): Try Electron first, fall back to system `node`
     - `"electron"`: Use bundled Electron binary
@@ -1255,6 +1261,19 @@ Streams PTY backlog followed by live terminal output for a session. Events are S
 - `type: "terminal_resize"`, `cols`, `rows`, `timestamp`
 
 Auth: same as other session endpoints (API key/JWT/tenant scoped). Intended for follower terminals and dashboards that do not use ACP.
+
+The backlog has two sources: the bounded in-memory backlog the server keeps
+while it relays the session, and the session's `recording.ahr`. They are
+joined by PTY byte offset: whatever lies in front of the in-memory backlog (all
+of it after a server restart, or what the in-memory cap evicted) is replayed
+from the recording, and every byte is sent once, in order, whichever source it
+came from. The recording is read incrementally, never loaded whole.
+
+For an ended session the recording is the whole stream, and the stream closes
+after it instead of waiting for live output that cannot come. A live stream
+closes after the session's exit (the final `PtyExit`). This is also how a
+client renders an ended session's terminal: the terminal WebSocket refuses an
+ended session with `409 no_live_execution`.
 
 `/pty` is **read-only** and lossy-by-design (SSE, JSON-wrapped, no upstream
 channel). Interactive attachment uses the WebSocket endpoint below.
@@ -2539,14 +2558,14 @@ implementations.
 
 Implemented Editor-Support M29 AgentHarborFS sync endpoints:
 
-- `GET /api/v1/agentharborfs/blobs/{algorithm}/{hash}` — read exact CAS blob bytes. The initial implementation supports `algorithm=b3`; unsupported algorithms and invalid hashes return Problem+JSON errors.
+- `GET /api/v1/agentharborfs/blobs/{algorithm}/{hash}` — read exact CAS blob bytes. The initial implementation supports `algorithm=b3`; unsupported algorithms and invalid hashes return Problem+JSON errors. In a multi-tenant deployment a blob is served only when one of the caller's own snapshots or branches contains it, or one of its own imports holds it (carried in the upload, or fetched and verified from the import's source); otherwise `404`. A hash an import's manifest only names is not the importer's ([Cross-Machine-Branch-Sharing.md](../AgentHarborFS/Cross-Machine-Branch-Sharing.md#lazy-blob-fetch)).
 - `GET /api/v1/agentharborfs/branches/{id}/manifest` — return the branch head snapshot manifest. Supports `prefix`, `limit`, and `cursor`; `ETag` is the full canonical manifest hash.
 - `GET /api/v1/agentharborfs/snapshots/{id}/manifest` — return a snapshot manifest by local snapshot id or `ah1s:` content id, with the same pagination semantics.
 - `GET /api/v1/agentharborfs/branches/{id}/ahr` — export the branch head as `application/vnd.ah.ahr`, defaulting to `includeSnapshot=full` so the returned recording carries the manifest, blobs, and snapshot index needed for offline import.
 - `GET /api/v1/agentharborfs/snapshots/{id}/ahr` — export a snapshot as `application/vnd.ah.ahr`, with the same `includeSnapshot` query behavior and AHR snapshot payload records as branch export.
 - `GET /api/v1/agentharborfs/branches/{id}/status` — return local materialization and fetch-progress shape for the branch head. Local branches report complete materialization/fetch; imported branches report local CAS materialization plus structured import evidence including source blob request counts, verified blob hashes, and hash-mismatch errors.
 - `POST /api/v1/agentharborfs/imports` — import a loopback-hosted branch URL into a stable local read-only AgentHarborFS mount. The implementation accepts `agent-harbor://fs/branch/{bid}?host={loopback-http-base}` and, in multi-tenant deployments, requires any share capability token to be supplied out of band so the receiver can fetch source manifests and blobs with `Authorization: Bearer <token>`. Query-string bearer tokens are legacy single-user compatibility only.
-- `POST /api/v1/agentharborfs/imports/ahr` — import an uploaded AHR file that carries AgentHarborFS snapshot payload records. The server decodes `SNAPSHOT_MANIFEST`, seeds carried `SNAPSHOT_BLOB` payloads into the receiver CAS, registers a read-only import mount, and reports fetch-needed/offline evidence when a slim manifest entry's blob was not carried.
+- `POST /api/v1/agentharborfs/imports/ahr` — import an uploaded AHR file that carries AgentHarborFS snapshot payload records. The server decodes `SNAPSHOT_MANIFEST`, seeds carried `SNAPSHOT_BLOB` payloads into the receiver CAS, registers a read-only import mount, and reports fetch-needed/offline evidence when a slim manifest entry's blob was not carried. In a multi-tenant deployment only the carried blobs are the import's: an entry whose blob was not carried stays fetch-needed even when the shared store holds those bytes. A manifest entry under a file or symlink entry, or a path named twice, is refused with `400`.
 - `DELETE /api/v1/agentharborfs/imports/{id}` — remove the local imported mount and release CAS pins for that import.
 - `POST /api/v1/agentharborfs/branches/{id}/prefetch` — for imported branches, fetch and verify a likely-needed set of blobs. The default set includes non-default-ignored files plus the top 200 most-recent manifest entries; `prefixes`, `globs`, and `limit` may narrow the request.
 - `POST /api/v1/agentharborfs/share` — issue a loopback share URL and short-lived bearer token for a branch or snapshot export. Multi-tenant responses must not embed the raw bearer token in the URL.
@@ -2559,6 +2578,8 @@ Implemented M9 session convenience endpoint:
 Implemented M10 session branching endpoint:
 
 - `POST /api/v1/sessions/{id}/branch` — forks a new session from a persisted AgentHarborFS snapshot owned by the parent session. The request must include `snapshotId`, `momentId`, or both. A `momentId` is the minimal M10 fork reference and resolves against the parent session's snapshots by local snapshot id, content id, or snapshot `name`. M12 adds the richer `POST /api/v1/sessions/{id}/session-branch` endpoint for branching by timeline timestamp, moment, or filesystem snapshot.
+
+  **Hosted deployments.** A hosted branch runs on its parent's executor, which holds the parent's snapshot. The server never materializes a snapshot or runs a branch itself. The executor protocol cannot yet fork a workspace at a snapshot, so until it can, both branch routes answer `501 Not Implemented` for a hosted session. The refusal comes after the parent is authorized (another organization's session is still `404`) and before any side effect ([Hosted-Tenant-Isolation.md §Branches](../Hosted-Tenant-Isolation.md#branches-decided-placement-not-yet-implemented)).
 
   Request:
 
@@ -3252,13 +3273,25 @@ thin TypeScript/Python wrappers described in
 task-scoped: any endpoint outside this allowlist returns `403`, as does any SDK
 endpoint addressed to another task or another task's session.
 
-M19 limitation: SDK tokens carry task scope but not tenant claims. Multi-tenant
-deployments currently resolve `AhSdkToken` requests through the default tenant
-context; tenant-bound SDK tokens are future work.
+SDK tokens carry the task and its organization as signed claims, and a
+multi-tenant deployment resolves an `AhSdkToken` request in that organization.
+Every replica of a deployment signs them with the deployment's
+`AH_SDK_TOKEN_HMAC_KEY`, so any replica verifies any replica's token
+([Task-Orchestration-SDK.md](../Task-Orchestration-SDK.md)).
 
 - `GET /api/v1/sdk` - discover SDK version, task id, and capabilities.
 - `POST /api/v1/tasks/{id}/sub-sessions` - spawn a task-scoped sub-session
-  using infrastructure choices inherited from the task.
+  using infrastructure choices inherited from the task. In a hosted deployment
+  the sub-session is placed on the task's fleet:
+  the organization's live executors serving the task's team that satisfy the
+  task's and the sub-session's `requires`, preferring the executor the task
+  already runs on. Nothing qualifying is `409 no_matching_executor`, before any
+  session exists. A fleet with nothing connected reports `executor.connected`
+  in `unmet`. The sub-session's outcome never finalizes its task; the task is
+  final once all of its sessions are. The hosted task graph (and so
+  graph-node admission), loop state, memory and context files answer `501`:
+  they are task state the server kept at the task's workspace path, and a
+  hosted task's workspace is on its executor.
 - `GET /api/v1/tasks/{id}/loop-state` - read task loop state. The response body
   includes `stateJson` and `etag`, and the HTTP response carries the same ETag.
 - `PUT /api/v1/tasks/{id}/loop-state` - write task loop state. Requires
@@ -3493,7 +3526,7 @@ The following table maps "chat operations" onto the existing session endpoints:
 
 | Chat operation                      | Use the session endpoint                                                                                        |
 | ----------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| Start a new chat                    | `POST /api/v1/tasks` (or `POST /api/v1/sessions`) with the desired agent and prompt                             |
+| Start a new chat                    | `POST /api/v1/tasks` (or `POST /api/v1/sessions`) with the desired agent and prompt (hosted: see below)         |
 | Send a follow-up message            | [`POST /api/v1/sessions/{id}/prompt`](#send-prompt-to-existing-session)                                         |
 | Stream live messages                | [`GET /api/v1/sessions/{id}/events`](#logs-and-events) (SSE; user/agent/tool events appear in order)            |
 | Browse history                      | [`GET /api/v1/sessions/{id}/events/history`](#paginated-event-history)                                          |
@@ -3501,6 +3534,8 @@ The following table maps "chat operations" onto the existing session endpoints:
 | Attach files / images to a message  | Use workspace/upload APIs and reference those files from the text prompt; REST prompt bodies are text-only      |
 | Available models / agents catalogue | [`GET /api/v1/agents`](#capability-discovery) and [`GET /api/v1/runtimes`](#capability-discovery)               |
 | Autocomplete (files, commands, …)   | [`GET /api/v1/repositories/{id}/autocomplete`](#repository-autocomplete) with optional `session_id` query param |
+
+**`POST /api/v1/sessions` in a hosted deployment.** The session is placed on a live executor of the caller's organization, serving the active team. A session bound to a task (`taskId`) prefers the executor the task already runs on. Nothing connected is `503`. `workspacePath` is a path on that executor and is not checked against the server's prefixes. The session is task-less unless `taskId` names a task; a task-less session's executor result ends the session, and it is recovered after a server restart like any placed session ([Hosted-Tenant-Isolation.md §Hosted session placement](../Hosted-Tenant-Isolation.md#hosted-session-placement)).
 
 Earlier drafts of this spec proposed a parallel `/sessions/{id}/chat/*` surface with its own messages, threads, attachments, suggestions, and per-session model catalogue endpoints; that surface has been retired in favor of consolidation on the session model above. The Manager-Followup popup in the WebUI is the canonical example of this consolidation: it submits via `appendContextFile` and surfaces results through the same SSE stream the rest of the Task Details page consumes.
 
@@ -3580,7 +3615,7 @@ Endpoints for session history navigation, branching, and time-travel functionali
   }
   ```
 
-- `POST /api/v1/sessions/{id}/fs-snapshots` → Create a manual filesystem snapshot at current time.
+- `POST /api/v1/sessions/{id}/fs-snapshots` → Create a manual filesystem snapshot at current time. In a hosted deployment this route, `moments`, `checkpoint`, `seek` and `POST /api/v1/snapshots` answer `501 Not Implemented` (after authorization): a hosted session's workspace is on its executor, and the hosted server never reads or writes it. The same holds for the task diff, task milestones, `resolve-path`, the session file and diff routes' local git fallback, the `workspacePath` list filters, the editor stash and a sub-session's named worktree ([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
 
   Request:
 
@@ -4839,6 +4874,40 @@ field is pinned (`pinnedBy` names the pinning layer); `409` on an
 unresolvable (they are listed); `422` on validation errors, including reserved
 built-in names, `extends` cycles and unknown keys, each naming its field.
 
+#### Execution Profiles
+
+✓ [Execution profiles](../Execution-Profiles.md) resolve from the caller's
+organization, team and (when the request names one) workspace configuration
+layers — the `execution-profiles` fragment of each — as a session of that team
+and workspace resolves them. The caller's team is its active team, re-verified
+against live membership; another team's workspace or revision answers `404`.
+
+- `POST /api/v1/execution-profiles/preview`
+  (`ExecutionProfilePreviewRequest { profile?, revision?, workspace?, overrides?, launch? }`)
+  → `200` `ExecutionProfilePreview`: the resolved `fields` with their `origins`
+  (a layer's scope, trust tier and source; a published revision; a binding;
+  an explicit override; an inline launch field), the pinned `sandbox` profile,
+  the `workspace`, the dependency `closure` (materializer, snapshot, source
+  commit, plan isolation, and each repository with its `reasons` and `inGrant`),
+  `executorRequirements`, `requiredConnections`, the `revision` the profile
+  would publish as, field-level `diagnostics` (`field`, `code`, `severity`,
+  `message`, `origins`) and `launchable`. `launch` is a `CreateTaskRequest`
+  normalized to an anonymous profile; a field it sets that the profile also
+  sets without an explicit override is an `ambiguous-field` error. Any team
+  member. **Pure**: the server clones and fetches nothing, starts no process,
+  releases no credential, registers no subscription and creates no task; the
+  closure is planned from the workspace source's last recorded resolution, and
+  is absent with a `closure-unavailable` warning when there is none.
+- `POST /api/v1/execution-profiles/{name}/publish`
+  (`PublishExecutionProfileRequest { workspace? }`) → `201` with the new
+  `ExecutionProfileRevision { revision, name, schemaVersion, document,
+publishedBy, publishedAt, created }`, or `200` with the existing one when the
+  team already published the same content. Needs `ManageTeamResources`
+  (`403` otherwise). A profile that does not resolve to a launchable contract
+  is `422` with its diagnostics. Published revisions are immutable.
+- `GET /api/v1/execution-profile-revisions/{revision}` → the team's published
+  revision, verified against its content address; `404` when the team has none.
+
 #### Marketplace
 
 - `GET /api/v1/marketplace/extensions` → browse the offered Marketplace catalog
@@ -4898,6 +4967,19 @@ not a marketplace-specific RPC.
     not deleted) with the admin-supplied `remediation` (inline string) and/or
     `remediationFile` (file reference) — reported under
     `disabled` — so a session in progress is never silently broken.
+
+#### Inbound Email
+
+- `POST /api/v1/inbound-email/messages` → the provider-neutral inbound message
+  API through which mail adapters (the hosted Cloudflare Email Worker, an
+  operator's MTA hook) deliver raw RFC 5322 messages, with the SMTP envelope in
+  `X-AH-Envelope-*` headers and an HMAC-SHA256 request signature
+  (`X-AH-Signature`) under a per-adapter key. Not a user endpoint: it is exempt
+  from session / tenant authentication and authenticates every request by its
+  signature. Answers `202`, `400`, `401`, `413` or a retryable `503`. The
+  authoritative contract — headers, canonical signing string with a test
+  vector, retry deduplication, sender verification — is
+  [Communication-Channels.md §"The inbound message API"](../Communication-Channels.md#inbound-email-agent-mailboxes).
 
 ### Authentication Examples
 
@@ -5200,6 +5282,10 @@ Capability and infrastructure commands:
 - `ah remote repos` → `GET /api/v1/repos`; `ah workspace list|show|enroll|register|unenroll`
   → `GET /api/v1/workspaces`, `GET /api/v1/workspaces/{id}`,
   `PUT|DELETE /api/v1/workspaces/{id}/enrollment`.
+- `ah execution-profile preview|publish|revision` →
+  `POST /api/v1/execution-profiles/preview`,
+  `POST /api/v1/execution-profiles/{name}/publish`,
+  `GET /api/v1/execution-profile-revisions/{revision}`.
 - `ah remote starting-points list|show|delete` →
   `GET/DELETE /api/v1/starting-points[...]`.
 - `ah agent followers list` → QUIC `SessionFollowers` stream for

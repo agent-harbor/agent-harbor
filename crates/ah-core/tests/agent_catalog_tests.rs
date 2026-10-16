@@ -399,15 +399,16 @@ async fn test_default_catalog_contents() {
     );
 
     // Non-experimental agents should not be marked as experimental
-    // Claude now has per-model entries; check all are non-experimental
+    // The offline fallback advertises exactly the configured quality default.
     let claude_agents: Vec<_> = catalog
         .agents
         .iter()
         .filter(|a| a.agent.software == AgentSoftware::Claude)
         .collect();
-    assert!(
-        claude_agents.len() >= 3,
-        "Default catalog should contain at least 3 Claude model entries (opus, sonnet, haiku)"
+    assert_eq!(claude_agents.len(), 1);
+    assert_eq!(
+        claude_agents[0].default_model,
+        ah_domain_types::model_defaults::provider_model("claude")
     );
     for claude in &claude_agents {
         assert!(
@@ -438,148 +439,51 @@ async fn test_agent_catalog_lists_grok() {
         .expect("default catalog must include Grok Build");
 
     assert_eq!(grok.display_name, "Grok Build");
-    assert_eq!(grok.default_model, "grok-build");
+    assert_eq!(
+        grok.default_model,
+        ah_domain_types::model_defaults::provider_model("xai")
+    );
     assert!(
         !grok.experimental,
         "Grok Build should be production-listed in the catalog"
     );
-    assert!(
-        grok.capabilities.supported_models.contains(&"grok-build".to_string()),
-        "Grok catalog entry should include the default Grok Build model"
-    );
-    assert!(
-        grok.capabilities
-            .supported_models
-            .contains(&"grok-composer-2.5-fast".to_string()),
-        "Grok catalog entry should include the fast composer model"
+    assert_eq!(
+        grok.capabilities.supported_models,
+        vec![ah_domain_types::model_defaults::provider_model("xai")]
     );
     assert!(grok.capabilities.capabilities.contains(&AgentCapability::CodeGeneration));
     assert!(grok.capabilities.capabilities.contains(&AgentCapability::FileEditing));
     assert!(grok.capabilities.capabilities.contains(&AgentCapability::TerminalAccess));
 }
 
-/// Regression test: default catalog must have per-model entries for Claude and Codex
-/// so the agent selector shows individual model choices (e.g. "Claude Opus 4.6")
-/// rather than a single aggregated entry.
-#[tokio::test]
-async fn test_default_catalog_per_model_entries() {
-    let catalog = RemoteAgentCatalog::default_catalog();
-
-    // Claude should have 5 per-model entries: opus, sonnet, haiku + older generations
-    let claude_entries: Vec<_> = catalog
-        .agents
-        .iter()
-        .filter(|a| a.agent.software == AgentSoftware::Claude)
-        .collect();
-    assert_eq!(
-        claude_entries.len(),
-        5,
-        "Default catalog should have 5 Claude entries (3 current + 2 older)"
-    );
-
-    // Verify each Claude model entry
-    let opus = claude_entries
-        .iter()
-        .find(|a| a.default_model == "opus")
-        .expect("Claude catalog should have an opus entry");
-    assert_eq!(opus.display_name, "Claude Opus 4.6");
-    assert_eq!(opus.capabilities.supported_models, vec!["opus"]);
-
-    let sonnet = claude_entries
-        .iter()
-        .find(|a| a.default_model == "sonnet")
-        .expect("Claude catalog should have a sonnet entry");
-    assert_eq!(sonnet.display_name, "Claude Sonnet 4.5");
-    assert_eq!(sonnet.capabilities.supported_models, vec!["sonnet"]);
-
-    let haiku = claude_entries
-        .iter()
-        .find(|a| a.default_model == "haiku")
-        .expect("Claude catalog should have a haiku entry");
-    assert_eq!(haiku.display_name, "Claude Haiku 4.5");
-    assert_eq!(haiku.capabilities.supported_models, vec!["haiku"]);
-
-    // Older generations
-    let sonnet35 = claude_entries
-        .iter()
-        .find(|a| a.default_model == "claude-3-5-sonnet-20241022")
-        .expect("Claude catalog should have a Sonnet 3.5 entry");
-    assert_eq!(sonnet35.display_name, "Claude Sonnet 3.5");
-
-    let haiku35 = claude_entries
-        .iter()
-        .find(|a| a.default_model == "claude-3-5-haiku-20241022")
-        .expect("Claude catalog should have a Haiku 3.5 entry");
-    assert_eq!(haiku35.display_name, "Claude Haiku 3.5");
-
-    // Codex should have 9 per-model entries (6 base + 3 reasoning efforts)
-    let codex_entries: Vec<_> = catalog
-        .agents
-        .iter()
-        .filter(|a| a.agent.software == AgentSoftware::Codex)
-        .collect();
-    assert_eq!(
-        codex_entries.len(),
-        9,
-        "Default catalog should have 9 Codex entries (6 base + 3 reasoning efforts)"
-    );
-
-    let codex_models: Vec<&str> = codex_entries.iter().map(|a| a.default_model.as_str()).collect();
-    assert_eq!(
-        codex_models[..3],
-        ["gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex"],
-        "Codex base models should be ordered newest-to-oldest"
-    );
-    assert!(codex_models.contains(&"gpt-5.4"));
-    assert!(codex_models.contains(&"gpt-5.3-codex"));
-    assert!(codex_models.contains(&"gpt-5.2-codex"));
-    assert!(codex_models.contains(&"gpt-5.2-codex/high"));
-    assert!(codex_models.contains(&"gpt-5.2-codex/medium"));
-    assert!(codex_models.contains(&"gpt-5.2-codex/low"));
-    assert!(codex_models.contains(&"gpt-5.1-codex"));
-    assert!(codex_models.contains(&"gpt-5.1-codex-mini"));
-    assert!(codex_models.contains(&"gpt-5.1"));
-}
-
-/// Regression test: to_agent_choice() on per-model entries produces correct display names
+/// Offline choices and launch defaults share one configurable policy. Actual
+/// additional choices are discovered from the provider, not baked-in old IDs.
 #[test]
-fn test_per_model_to_agent_choice_display_names() {
+fn test_default_catalog_per_model_entries() {
     let catalog = RemoteAgentCatalog::default_catalog();
-
-    // Convert all agents to choices and verify display names
-    let claude_choices: Vec<_> = catalog
-        .agents
-        .iter()
-        .filter(|a| a.agent.software == AgentSoftware::Claude)
-        .map(|a| a.to_agent_choice())
-        .collect();
-
-    let display_names: Vec<String> = claude_choices.iter().map(|c| c.display_name()).collect();
-    assert!(
-        display_names.contains(&"Claude Opus 4.6".to_string()),
-        "Agent choices should include 'Claude Opus 4.6', got: {:?}",
-        display_names
-    );
-    assert!(
-        display_names.contains(&"Claude Sonnet 4.5".to_string()),
-        "Agent choices should include 'Claude Sonnet 4.5', got: {:?}",
-        display_names
-    );
-    assert!(
-        display_names.contains(&"Claude Haiku 4.5".to_string()),
-        "Agent choices should include 'Claude Haiku 4.5', got: {:?}",
-        display_names
-    );
-    assert!(
-        display_names.contains(&"Claude Sonnet 3.5".to_string()),
-        "Agent choices should include 'Claude Sonnet 3.5', got: {:?}",
-        display_names
-    );
-    assert!(
-        display_names.contains(&"Claude Haiku 3.5".to_string()),
-        "Agent choices should include 'Claude Haiku 3.5', got: {:?}",
-        display_names
-    );
+    for software in [
+        AgentSoftware::Claude,
+        AgentSoftware::Codex,
+        AgentSoftware::Copilot,
+        AgentSoftware::Gemini,
+        AgentSoftware::Opencode,
+        AgentSoftware::Grok,
+    ] {
+        let entries: Vec<_> =
+            catalog.agents.iter().filter(|entry| entry.agent.software == software).collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "one offline policy entry for {software:?}"
+        );
+        let expected = ah_domain_types::model_defaults::agent_model(software).unwrap();
+        assert_eq!(entries[0].default_model, expected);
+        assert_eq!(entries[0].capabilities.supported_models, vec![expected]);
+        assert_eq!(
+            entries[0].to_agent_choice().display_name(),
+            entries[0].display_name
+        );
+    }
 }
 
 /// Test that experimental agents have appropriate capabilities
@@ -694,43 +598,36 @@ async fn test_copilot_not_experimental() {
 /// Test that Copilot supports multiple models
 #[tokio::test]
 async fn test_copilot_multiple_models() {
-    let catalog = RemoteAgentCatalog::default_catalog();
-
+    let mut catalog = RemoteAgentCatalog::default_catalog();
     let copilot = catalog
         .agents
-        .iter()
-        .find(|a| a.agent.software == AgentSoftware::Copilot)
-        .expect("Copilot should be present in default catalog");
-
-    // Verify all supported models are present
-    let expected_models = vec![
-        "claude-sonnet-4.5",
-        "claude-sonnet-4",
-        "claude-haiku-4.5",
-        "gpt-5",
-        "gpt-5.1",
-        "gpt-5.1-codex-mini",
-        "gpt-5.1-codex",
-        "gemini-3-pro-preview",
+        .iter_mut()
+        .find(|agent| agent.agent.software == AgentSoftware::Copilot)
+        .unwrap();
+    let expected = vec![
+        copilot.default_model.clone(),
+        "account-model-a".into(),
+        "account-model-b".into(),
     ];
-
-    assert_eq!(
-        copilot.capabilities.supported_models.len(),
-        expected_models.len(),
-        "Copilot should support exactly {} models",
-        expected_models.len()
-    );
-
-    for model in &expected_models {
-        assert!(
-            copilot.capabilities.supported_models.contains(&model.to_string()),
-            "Copilot should support model: {}",
-            model
-        );
+    copilot.capabilities.supported_models = expected.clone();
+    // Authenticated discovery may advertise explicit choices beyond the offline
+    // quality fallback. Enumeration and refresh must preserve every choice.
+    let enumerator = MockAgentsEnumerator::new(catalog);
+    for catalog in [
+        enumerator.enumerate_agents().await.unwrap(),
+        enumerator.refresh().await.unwrap(),
+    ] {
+        let copilot = catalog
+            .agents
+            .iter()
+            .find(|agent| agent.agent.software == AgentSoftware::Copilot)
+            .unwrap();
+        assert_eq!(copilot.capabilities.supported_models, expected);
+        assert_eq!(copilot.default_model, expected[0]);
     }
 }
 
-/// Test that Copilot's default model is claude-sonnet-4.5
+/// Copilot uses the configured GitHub quality default.
 #[tokio::test]
 async fn test_copilot_default_model() {
     let catalog = RemoteAgentCatalog::default_catalog();
@@ -742,8 +639,9 @@ async fn test_copilot_default_model() {
         .expect("Copilot should be present in default catalog");
 
     assert_eq!(
-        copilot.default_model, "claude-sonnet-4.5",
-        "Copilot's default model should be claude-sonnet-4.5"
+        copilot.default_model,
+        ah_domain_types::model_defaults::provider_model("github"),
+        "Copilot must follow the shared model policy"
     );
 }
 
@@ -848,10 +746,9 @@ async fn test_copilot_metadata_creation_in_remote_catalog() {
     assert_eq!(copilot.display_name, "GitHub Copilot");
     assert!(!copilot.experimental);
 
-    // Verify it has multiple models in supported_models
-    assert!(
-        copilot.capabilities.supported_models.len() > 1,
-        "Copilot should support multiple models"
+    assert_eq!(
+        copilot.capabilities.supported_models,
+        vec![ah_domain_types::model_defaults::provider_model("github")]
     );
 }
 
@@ -866,25 +763,10 @@ async fn test_copilot_supported_models_list() {
         .find(|a| a.agent.software == AgentSoftware::Copilot)
         .expect("Copilot should be present in default catalog");
 
-    // Verify each expected model is present in the supported_models list
-    let expected_models = vec![
-        "claude-sonnet-4.5",
-        "claude-sonnet-4",
-        "claude-haiku-4.5",
-        "gpt-5",
-        "gpt-5.1",
-        "gpt-5.1-codex-mini",
-        "gpt-5.1-codex",
-        "gemini-3-pro-preview",
-    ];
-
-    for model_id in expected_models {
-        assert!(
-            copilot.capabilities.supported_models.contains(&model_id.to_string()),
-            "Copilot should support model: {}",
-            model_id
-        );
-    }
+    assert_eq!(
+        copilot.capabilities.supported_models,
+        vec![ah_domain_types::model_defaults::provider_model("github")]
+    );
 }
 
 /// Test that Copilot version "latest" is used in default catalog

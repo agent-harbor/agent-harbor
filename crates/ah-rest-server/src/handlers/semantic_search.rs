@@ -103,6 +103,14 @@ async fn tenant_owns_workspace_path(
     }
 
     let tenant_ctx = team_ctx.tenant();
+    if !crate::hosted_placement::local_execution_allowed(&state.config) {
+        // A hosted session's workspace path names a directory on its
+        // organization's executor, never one on this server, so a session never
+        // lets a tenant open an index at a server path. Only a registered
+        // repository root does (below), as for `POST /api/v1/snapshots`.
+        return tenant_owns_repository_root(state, team_ctx, include_org_level, workspace_path)
+            .await;
+    }
     let org_id = tenant_ctx.org_id().as_ref();
     let sessions = state
         .session_store
@@ -165,6 +173,18 @@ async fn tenant_owns_workspace_path(
         }
     }
 
+    tenant_owns_repository_root(state, team_ctx, include_org_level, workspace_path).await
+}
+
+/// Whether `workspace_path` is the root of a repository registered to the
+/// caller's organization (and team scope).
+async fn tenant_owns_repository_root(
+    state: &AppState,
+    team_ctx: &TeamContext,
+    include_org_level: bool,
+    workspace_path: &str,
+) -> ServerResult<bool> {
+    let tenant_ctx = team_ctx.tenant();
     let repo_store = RepoStore::for_database(state.db.as_ref(), tenant_ctx)
         .with_team(team_ctx.team().cloned())
         .with_org_level_access(include_org_level);

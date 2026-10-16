@@ -1361,6 +1361,12 @@ pub struct DirReadRequest {
     /// `readdir`, `FindFirstFileW`) leaves it off.  Appended at the END so
     /// `handle` keeps its wire offset.
     pub with_identities: bool,
+    /// Whether the stream's first read leads with the `.` and `..` entries
+    /// a Windows listing of the directory holds
+    /// ([`crate::dot_entries`]; `FsCore::listing_dot_entries`), each with
+    /// its identity, attributes and record as the other entries carry them.
+    /// A POSIX `readdir` caller leaves it off. Appended at the END.
+    pub with_dot_entries: bool,
 }
 
 /// DirRead response payload with directory entries
@@ -2829,23 +2835,26 @@ impl Request {
     }
 
     pub fn dir_read(handle: u64) -> Self {
-        Self::DirRead((
-            b"1".to_vec(),
-            DirReadRequest {
-                handle,
-                with_identities: false,
-            },
-        ))
+        Self::dir_read_windows(handle, false, false)
     }
 
     /// [`Self::dir_read`] whose entries carry the identities of the objects
     /// they name ([`DirReadRequest::with_identities`]).
     pub fn dir_read_with_identities(handle: u64) -> Self {
+        Self::dir_read_windows(handle, true, false)
+    }
+
+    /// [`Self::dir_read`] as a Windows listing asks for it: with the
+    /// entries' identities ([`DirReadRequest::with_identities`]), and with
+    /// the `.` and `..` entries leading the stream
+    /// ([`DirReadRequest::with_dot_entries`]).
+    pub fn dir_read_windows(handle: u64, with_identities: bool, with_dot_entries: bool) -> Self {
         Self::DirRead((
             b"1".to_vec(),
             DirReadRequest {
                 handle,
-                with_identities: true,
+                with_identities,
+                with_dot_entries,
             },
         ))
     }

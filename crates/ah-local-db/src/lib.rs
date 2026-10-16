@@ -11,6 +11,7 @@ pub mod admission;
 pub mod branch_workspaces;
 pub mod command_journal;
 pub mod commands;
+pub mod compaction_events;
 pub mod config_files;
 pub mod config_fragments;
 pub mod connection;
@@ -20,6 +21,8 @@ pub mod delegated_agents;
 pub mod dialect;
 pub mod enrollment;
 pub mod event_spool;
+pub mod execution_profiles;
+pub mod executor_credential_grants;
 pub mod executor_epoch;
 pub mod executor_features;
 pub mod executor_gateways;
@@ -29,6 +32,7 @@ pub mod fork_sessions;
 pub mod hook_consent;
 pub mod hosted_executor_assignments;
 pub mod image_gc_reconciliation;
+pub mod inbound_email_nonces;
 pub mod instance_leases;
 pub mod migrations;
 pub mod models;
@@ -60,6 +64,7 @@ pub mod tenant;
 pub mod vault_storage;
 pub mod vm_lifecycle;
 pub mod workspace_catalog;
+pub mod workspace_feed;
 pub mod workspace_references;
 
 /// Result type for database operations.
@@ -124,6 +129,9 @@ pub use enrollment::{
     BootstrapPickupRow, BootstrapPickupStore, ConsumeJtiOutcome, EnrollmentJtiStore, IssuedSvidRow,
     IssuedSvidStore, PickupRedeemOutcome,
 };
+
+/// Replay / retry state of the provider-neutral inbound message API.
+pub use inbound_email_nonces::{InboundEmailNonceStore, NonceClaim, NonceState};
 
 /// Delegated Agent audit-log row (re-exported from the domain-types
 /// crate where the canonical definition lives; surfaced here so
@@ -193,6 +201,10 @@ pub use config_files::{ConfigFile, ConfigFilesStore, FileScope, NewConfigFile};
 pub use config_fragments::{
     ConfigFragment, ConfigFragmentsStore, FragmentScope, NewConfigFragment, assemble_documents,
 };
+pub use execution_profiles::{
+    ActivationConflict, BindingRevision, ExecutionProfileRevisions, NewBinding, NewRevision,
+    ORG_LEVEL_TEAM_KEY, ProfileBinding, PublishedRevision,
+};
 /// Persisted per-command consent records for untrusted `[branch]` lifecycle
 /// hooks (M17): a repo/repo-user hook is consent-gated, the consent is durable
 /// so it is not re-prompted, and a changed command text re-prompts.
@@ -224,7 +236,13 @@ pub use task_operations::{
 };
 pub use workspace_catalog::{
     AcceptedSource, CatalogConflict, CatalogWorkspace, CreateOutcome, EnrollOutcome, Enrollment,
-    EnrollmentRecord, EnrollmentState, SourceKind, UnenrollOutcome, WorkspaceCatalog,
+    EnrollmentRecord, EnrollmentState, HOSTED_WORKSPACE_FEED_SWEEP_POLICY,
+    HOSTED_WORKSPACE_FEED_SWEEP_POLICY_USING, SourceKind, UnenrollOutcome, WorkspaceCatalog,
+};
+pub use workspace_feed::{
+    FeedAppendOutcome, FeedArtifact, FeedClass, FeedEvent, NewFeedEvent, RefMove, RefUpdateOutcome,
+    SessionMirrorOutcome, SessionNotification, WorkspaceFeedError, WorkspaceFeedResult,
+    WorkspaceFeedStore,
 };
 pub use workspace_references::{
     CatalogEntryRef, ConfigKeyReference, ReferenceFamily, ReferenceSite, SessionConfigScope,
@@ -365,6 +383,18 @@ pub use executor_gateways::{
     verify_executor_gateway_database,
 };
 pub use executor_team_authorizations::{ExecutorTeamAuthorization, ExecutorTeamAuthorizationStore};
+
+/// Executor credential grants (Durable-Execution-State-and-HA §4, "No
+/// long-lived secrets in durable payloads"): the sealed, single-use grant a
+/// durable `ExecuteAgent` command references instead of carrying credential
+/// values, redeemed by the executor over its SVID-authenticated connection.
+pub use executor_credential_grants::{
+    CREDENTIAL_REFERENCE_PREFIX, CredentialGrantInstall, CredentialRedemptionError,
+    CredentialSealError, EXECUTOR_CREDENTIAL_KEY_ENV, ExecutorCredentialGrantStore,
+    ExecutorCredentialKey, GrantBinding, HOSTED_CREDENTIAL_GRANTS_DELIVERY_POLICY,
+    HOSTED_CREDENTIAL_GRANTS_GATEWAY_POLICY, HOSTED_CREDENTIAL_GRANTS_GATEWAY_UPDATE_COLUMNS,
+    NewCredentialGrant, SealedCredentialGrant, reference_sha256, seal_credential_grant,
+};
 pub use hosted_executor_assignments::{
     HostedExecutorAssignment, HostedExecutorAssignmentStore, NewHostedExecutorAssignment,
 };

@@ -70,6 +70,10 @@ import type {
   CreateWorkspaceRequest,
   CatalogWorkspace,
   EnrollWorkspaceRequest,
+  ExecutionProfilePreview,
+  ExecutionProfilePreviewRequest,
+  ExecutionProfileRevision,
+  PublishExecutionProfileRequest,
   DeleteOrgConfirmation,
   DeleteSnapshotResponse,
   DeleteAgentHarborFsBranchResponse,
@@ -561,6 +565,10 @@ function normalizeSession(value: unknown): Session {
     session.headSnapshot = headSnapshot as NonNullable<Session['headSnapshot']>;
   }
 
+  session.awaiting_input = raw['awaiting_input'] as boolean | undefined;
+  session.awaiting_input_source = raw['awaiting_input_source'] as string | undefined;
+  session.failure_reason = raw['failure_reason'] as string | undefined;
+  session.reported_outcome = raw['reported_outcome'] as string | undefined;
   if (raw['recent_events'] !== undefined) {
     session.recent_events = raw['recent_events'] as NonNullable<Session['recent_events']>;
   }
@@ -3148,6 +3156,53 @@ export class ApiClient {
     return this.request(`/workspaces/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
+  }
+
+  /**
+   * Previews a launch's execution contract
+   * (`POST /api/v1/execution-profiles/preview`): the resolved fields with
+   * their origins, the dependency closure and field-level diagnostics. Pure:
+   * the server clones, runs, releases and creates nothing.
+   *
+   * @param data - The profile, overrides and inline launch to preview
+   * @returns The preview
+   */
+  async previewExecutionProfile(
+    data: ExecutionProfilePreviewRequest,
+  ): Promise<ExecutionProfilePreview> {
+    return this.request('/execution-profiles/preview', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Publishes a profile as an immutable revision of the caller's team
+   * (`POST /api/v1/execution-profiles/{name}/publish`).
+   *
+   * @param name - The profile name
+   * @param data - The workspace whose configuration scope it resolves in
+   * @returns The stored revision (`created` false when it already existed)
+   */
+  async publishExecutionProfile(
+    name: string,
+    data: PublishExecutionProfileRequest = {},
+  ): Promise<ExecutionProfileRevision> {
+    return this.request(`/execution-profiles/${encodeURIComponent(name)}/publish`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Reads a published execution profile revision of the caller's team
+   * (`GET /api/v1/execution-profile-revisions/{revision}`).
+   *
+   * @param revision - The revision (`sha256:…`)
+   * @returns The revision
+   */
+  async getExecutionProfileRevision(revision: string): Promise<ExecutionProfileRevision> {
+    return this.request(`/execution-profile-revisions/${encodeURIComponent(revision)}`);
   }
 
   /**

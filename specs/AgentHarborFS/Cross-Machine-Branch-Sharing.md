@@ -1,7 +1,7 @@
 ---
 title: Cross-Machine Branch Sharing
 status: proposed
-last_updated: 2026-05-12
+last_updated: 2026-10-14
 ---
 
 # Cross-Machine Branch Sharing
@@ -201,7 +201,9 @@ On the first `read(2)` against a not-yet-fetched file (or chunk of a chunked fil
 3. Daemon verifies the response by recomputing `H(bytes) == hash`; rejects mismatches.
 4. Stores the blob locally (CAS-keyed) and serves the read.
 
-Subsequent reads of the same blob hit the local CAS — no network. Cross-branch deduplication is automatic because blobs are content-keyed: if the receiver already has a blob (from any prior import or from their own work), it is reused.
+Subsequent reads of the same blob hit the local CAS — no network. Storage deduplication is automatic because blobs are content-keyed.
+
+**A hash in a manifest is a claim, not a capability.** A manifest is written by whoever sent it, so it can name the hash of content its sender never had. Where the receiver's blob store holds one user's content (a single-user daemon), a blob already present is that user's and step 1 reuses it, whichever import or work stored it. Where the store is shared by several organizations (a hosted server), an import reuses only the blobs it holds: those its own AHR upload carried and those it fetched from its source and verified itself. Any other blob is fetched from the source as in step 2, even when the store already holds the bytes, or refused for an offline AHR import ("not carried"). The same holds for everything an import hands out as its own: the blob route, a share of the import, its AHR export, and the fetch status and prefetch counts, which never report another organization's blob as present ([Hosted-Tenant-Isolation.md](../Hosted-Tenant-Isolation.md#design-rules-for-hosted-data-access), design rule 12).
 
 ### Prefetch and warm-up
 
@@ -251,7 +253,9 @@ Only carries blobs for files that are:
 - Currently dirty in the working tree (unsaved changes the agent was iterating on), OR
 - Listed in a configurable allowlist (`record.snapshot.include` in [Configuration](../Configuration.md)).
 
-Excludes everything covered by `.gitignore` plus a default exclusion list (`node_modules/`, `target/`, `.cache/`, `__pycache__/`, etc., overridable). The manifest still lists every file in the workspace (with hashes) — only the _blob payloads_ are omitted. A receiver opening a slim AHR sees all the right paths and metadata; opening an excluded file triggers a `404` style error ("blob not carried; if the source host is reachable, the daemon will lazy-fetch") and falls back to remote fetch when available.
+Excludes everything covered by `.gitignore` plus a default exclusion list (`node_modules/`, `target/`, `.cache/`, `__pycache__/`, etc., overridable). The manifest still lists every file in the workspace (with hashes) — only the _blob payloads_ are omitted. A receiver opening a slim AHR sees all the right paths and metadata; opening an excluded file triggers a `404` style error ("blob not carried; if the source host is reachable, the daemon will lazy-fetch") and falls back to remote fetch when available. On a store shared by several organizations an omitted blob stays "not carried" even if the store holds those bytes for someone else (see [Lazy blob fetch](#lazy-blob-fetch)).
+
+An imported manifest must describe a tree. Every path names one entry, and every entry's ancestors are directories: an entry under a file or symlink entry is refused before anything is stored or materialized. Otherwise a manifest naming `a` as a symlink to a directory outside the import, then `a/x` as a file, would make a receiver without FUSE, which materializes the tree on disk, write `a/x` through the link. A materialized file is created exclusively, never through a link already at its path, and every directory above it is created one component at a time and refused if it already exists as anything but a directory, so a filesystem that resolves two spellings to one entry (a case-insensitive one) cannot route a write through a link either.
 
 Typical size: a few MB for a normal feature-branch session (the actual touched files plus the patches). Suitable for pasting into a bug report.
 

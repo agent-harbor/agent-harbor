@@ -1,0 +1,27 @@
+#+TITLE: A leading --config option breaks recorded session launch
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ 65cd9e60a plus session-activity working tree
+  :area: recorder re-exec argv construction
+  :END:
+
+* Observed
+  Launching =ah --config <file> session new --agent claude --non-interactive
+  --detach --no-sandbox --working-copy in-place --json= returns a session id,
+  but its detached log reports =unexpected argument '--no-record' found= and
+  =Usage: ah --config <CONFIG>=. The fake ACP bridge never starts.
+
+* Expected
+  Global configuration options remain before the subcommand; recorder-only
+  launcher flags belong after the actual launcher subcommand.
+
+* Evidence
+  =crates/ah-cli/tests/direct_session_activity.rs= initially exercised this
+  argv and captured the error in
+  =/var/tmp/ah-activity-test-root/.aht-b06e07af/run-170060/acp-direct-failure-*.log=.
+  The activity regression now uses the equivalent isolated AH_HOME/config.toml
+  so it can independently exercise ACP model errors. Recorder opener/re-exec
+  edits belong to the parallel recorder-channel session and remain out of scope.

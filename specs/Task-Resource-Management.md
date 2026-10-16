@@ -132,7 +132,10 @@ the clone bound in it — stays alive, and ZFS refuses to destroy the clone
   `SIGINT` or `SIGTERM` the launcher receives after the agent exited only cuts
   the `SIGTERM` grace short; the launcher still removes the clone and exits with
   the agent's status. One received before the agent was started means the agent
-  is not started, and the launch ends as killed by that signal.
+  is not started, and the launch ends as killed by that signal. A signal the
+  launcher inherited as ignored (`nohup`'s `SIGHUP`, a background job's
+  `SIGINT`) stays ignored — for the launcher and the agent — and so is never
+  received.
 - **The launch's status is the agent's**, even when the clone cannot be removed
   afterwards. That failure is reported as a warning; the clone's intent is
   already `terminating`, which is the reaper's authority to retry it (§4).

@@ -2472,6 +2472,22 @@ impl Settings {
         }
 
         // Click-to-open-file (Session-Viewer-UI-Extensions M5).
+        // Autocomplete keys. `[general].*` is hoisted to the root at load time,
+        // so both `workspace-suggestions = off` and `[general]
+        // workspace-suggestions = off` arrive here as a root key.
+        //
+        // These were not read at all. `workspace-terms-menu` is documented in
+        // Configuration.md and written by the settings dialog, and setting it
+        // did nothing; `workspace-suggestions` had no key, so the feature could
+        // not be turned off even deliberately. Reading them is what makes the
+        // new `true` default a default rather than a hard-coded value.
+        if let Some(v) = config.json.get("workspace-suggestions") {
+            settings.workspace_suggestions = parse_on_off(v);
+        }
+        if let Some(v) = config.json.get("workspace-terms-menu") {
+            settings.workspace_terms_menu = parse_on_off(v);
+        }
+
         // `[session-viewer]` keys: click-to-open / file-open-split-mode.
         if let Some(sv) = config.json.get("session-viewer").and_then(|v| v.as_object()) {
             if let Some(v) = sv.get("click-to-open") {
@@ -2613,7 +2629,31 @@ impl Settings {
         self.autocomplete_show_border.unwrap_or(true)
     }
 
-    /// Whether workspace-driven suggestions are enabled (default false).
+    /// Whether workspace-driven suggestions are enabled (default **false**,
+    /// which contradicts the specification -- see below).
+    ///
+    /// `InlineAutocomplete::with_dependencies` starts
+    /// `suspended: !workspace_suggestions`, and a suspended autocomplete
+    /// returns from `after_textarea_change` before it looks at the text, so
+    /// this `false` is what makes the dashboard's `@`, `/`, `~` and terms
+    /// completion inert in every build a user can run. Every test of the
+    /// feature sets `Some(true)` explicitly, which is why the suite never
+    /// noticed. `Task-Entry-TUI-PRD.md` describes those triggers as present.
+    ///
+    /// It stays `false` because turning it on is not yet shippable, not
+    /// because the specification is wrong. Flipping it to `true` and running
+    /// `ah-tui` measures key-input echo in `ds011_draft_card_text_entry` at
+    /// **20.49 s against a 20 s budget**, up from 4.38 s, and
+    /// `shift_enter_multiline_pty` at 10.10 s, up from 4.01 s -- a live
+    /// autocomplete floods `rx_ui`, which the dashboard loop's
+    /// `select_biased!` prefers over the key-event arm. That test's own
+    /// comment is explicit that a multi-second echo is a product defect and
+    /// the budget must not simply be raised.
+    ///
+    /// The work is therefore: get the suggestion refresh off the input path,
+    /// re-measure those two cases, and then flip this. Until then the feature
+    /// is reachable deliberately -- `workspace-suggestions = on` is now read
+    /// from the configuration, which it previously was not.
     pub fn workspace_suggestions(&self) -> bool {
         self.workspace_suggestions.unwrap_or(false)
     }

@@ -11,6 +11,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+ah-proc-contain = { workspace = true }
 # Executable and plan digests. Blake3 is the digest the Extensions / Active
 # Proxy package manifests already pin executables with
 # (`specs/Extensions.md` §"Concrete Active Proxy package schema").
@@ -64,7 +65,6 @@ libc = { workspace = true }
 # `RegisterWaitForSingleObject` for root-exit observation on the system
 # thread pool (same version and feature names as `ah-proc-contain`).
 [target.'cfg(windows)'.dependencies]
-ah-proc-contain = { workspace = true }
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
   "Win32_Storage_FileSystem",

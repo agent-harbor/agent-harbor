@@ -982,9 +982,38 @@ pub struct RoleConfig {
     /// delay is applied outside the scenario player's lock, so a delayed role
     /// never holds up another role's playback.
     pub response_delay_ms: Option<u64>,
+    /// This role answers the agent's **context compactions** (Enabled
+    /// Practices EP16, `specs/Persistent-Agents.md` § "Bounding an
+    /// Accumulating Agent: Compaction").
+    ///
+    /// A compaction is a request the agent makes on its own conversation, not
+    /// a turn of it, so a compaction role differs from an ordinary one in four
+    /// ways:
+    ///
+    /// - It also matches a **remote** compaction request — Codex's
+    ///   `POST /responses/compact`, or a Responses request whose input carries a
+    ///   `compaction_trigger` item — routed to it ahead of every other
+    ///   predicate, including the API key. `compaction: true` alone is
+    ///   therefore a routing predicate: it matches remote compactions only.
+    ///   A LOCAL compaction is an ordinary summarisation request and is matched
+    ///   by `promptContains` as usual (naming the instructions the substrate
+    ///   carried, or the agent's own summarisation prompt).
+    /// - A request it answers is never classified as a utility request (the
+    ///   mock otherwise answers summarisation-looking requests itself).
+    /// - It is never remembered as the conversation's role: the agent's next
+    ///   turn after a compaction belongs to the conversation's own role again.
+    /// - Its reply to a remote compaction is shaped as one `compaction` output
+    ///   item whose `encrypted_content` is the scripted assistant text, which
+    ///   the agent echoes back on its next request as the compacted context.
+    pub compaction: Option<bool>,
 }
 
 impl RoleConfig {
+    /// Whether this role answers the agent's context compactions.
+    pub fn is_compaction_role(&self) -> bool {
+        self.compaction == Some(true)
+    }
+
     /// Whether this role says how a request is recognised as belonging to it.
     ///
     /// Content first (`promptContains` / `promptExcludes`), and otherwise an
@@ -994,6 +1023,7 @@ impl RoleConfig {
             || self.prompt_excludes.is_some()
             || self.match_header.is_some()
             || self.match_api_key == Some(true)
+            || self.is_compaction_role()
     }
 }
 

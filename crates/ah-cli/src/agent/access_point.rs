@@ -1851,6 +1851,18 @@ impl AccessPointArgs {
             );
         }
 
+        // Executors redeem their commands' credential references here, and
+        // a durable command never carries a credential value, so a gateway
+        // without the deployment's credential key could run no credentialed
+        // command (Durable-Execution-State-and-HA.md §4).
+        executor_credential_key_from_env()?.with_context(|| {
+            format!(
+                "ah server executor-gateway requires {} (the key every REST replica seals \
+                 executor credential grants with)",
+                ah_local_db::EXECUTOR_CREDENTIAL_KEY_ENV
+            )
+        })?;
+
         self.no_rest = true;
         self.no_access_point_loop = true;
         info!(%node_id, "starting dedicated production executor-gateway role");
@@ -2610,6 +2622,7 @@ impl AccessPointArgs {
             database,
             executor_router,
             host_registry,
+            credential_key: executor_credential_key_from_env()?,
         };
 
         // Accept incoming QUIC connections in a loop
@@ -3825,6 +3838,103 @@ pub struct ExecutorConnectionContext {
     /// gateway is a machine a task can be placed on, and assignment reads this
     /// registry and nothing else. `None` for callers with no REST stack.
     pub host_registry: Option<Arc<ah_rest_server::fleet_assignment::DynamicHostRegistry>>,
+    /// The deployment's executor credential key (`AH_EXECUTOR_CREDENTIAL_KEY`),
+    /// with which this gateway opens the credential grant an executor redeems
+    /// for its command ([`redeem_executor_credentials`]). `None`: every
+    /// redemption is refused.
+    pub credential_key: Option<ah_local_db::ExecutorCredentialKey>,
+}
+
+/// The deployment's executor credential key from `AH_EXECUTOR_CREDENTIAL_KEY`,
+/// if one is set. A value that does not decode is an error, never a silently
+/// absent key.
+pub fn executor_credential_key_from_env() -> Result<Option<ah_local_db::ExecutorCredentialKey>> {
+    match std::env::var(ah_local_db::EXECUTOR_CREDENTIAL_KEY_ENV) {
+        Ok(raw) if !raw.trim().is_empty() => {
+            ah_local_db::ExecutorCredentialKey::decode(&raw).map(Some).with_context(|| {
+                format!(
+                    "{} must be exactly 32 bytes as hex or base64",
+                    ah_local_db::EXECUTOR_CREDENTIAL_KEY_ENV
+                )
+            })
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Answer an executor's [`ControlMessage::RedeemCredentials`]: release the
+/// credentials of the command it names, burning the grant
+/// (`specs/Durable-Execution-State-and-HA.md` §4, "No long-lived secrets in
+/// durable payloads").
+///
+/// The executor and the organization are this connection's: the executor id
+/// its certificate proved and the organization its issued SVID authorizes,
+/// never anything the message says. The store releases a grant only when it is
+/// bound to exactly those and to the named command, the reference matches,
+/// the grant is unspent and unexpired, and the command is still in flight
+/// ([`ah_local_db::ExecutorCredentialGrantStore::redeem`]). Every refusal is
+/// answered identically, so a peer learns nothing about grants it may not
+/// redeem; the reason is audited here, and no reference or credential value is
+/// ever logged.
+pub async fn redeem_executor_credentials(
+    database: Option<&Database>,
+    key: Option<&ah_local_db::ExecutorCredentialKey>,
+    executor_id: &str,
+    org_id: &str,
+    request: &ah_connectivity::control_messages::RedeemCredentials,
+) -> ControlMessage {
+    let refused = |reason: &str| {
+        warn!(
+            target: "ah_audit",
+            event = "executor_credential_redemption_refused",
+            executor_id = %executor_id,
+            org_id = %org_id,
+            command_id = %request.command_id,
+            reason = %reason,
+            "refused an executor's credential redemption"
+        );
+        ControlMessage::CredentialRedemptionRefused(
+            ah_connectivity::control_messages::CredentialRedemptionRefused {
+                code: ah_executor_control_proto::CREDENTIALS_REFUSED_CODE.to_string(),
+                message: None,
+            },
+        )
+    };
+    let (Some(database), Some(key)) = (database, key) else {
+        return refused(
+            "this gateway has no durable store or no AH_EXECUTOR_CREDENTIAL_KEY to redeem with",
+        );
+    };
+    let binding = ah_local_db::GrantBinding {
+        org_id,
+        executor_id,
+        command_id: &request.command_id,
+    };
+    let plaintext = match ah_local_db::ExecutorCredentialGrantStore::new(database.pool())
+        .redeem(key, &binding, &request.reference)
+        .await
+    {
+        Ok(plaintext) => plaintext,
+        Err(error) => return refused(&error.to_string()),
+    };
+    match serde_json::from_slice::<ah_executor_control_proto::CredentialBundle>(&plaintext) {
+        Ok(bundle) => {
+            info!(
+                target: "ah_audit",
+                event = "executor_credential_redeemed",
+                executor_id = %executor_id,
+                org_id = %org_id,
+                command_id = %request.command_id,
+                credential_env = bundle.credential_env.len(),
+                credential_files = bundle.credential_files.len(),
+                "an executor redeemed its command's credential grant"
+            );
+            ControlMessage::CredentialsRedeemed(
+                ah_connectivity::control_messages::CredentialsRedeemed { bundle },
+            )
+        }
+        Err(_) => refused("the redeemed credential bundle does not decode"),
+    }
 }
 
 /// Handle a single executor QUIC connection.
@@ -3861,6 +3971,7 @@ pub async fn handle_executor_connection(
         database,
         executor_router,
         host_registry,
+        credential_key,
     } = context;
     let expected_tenant_id = expected_tenant_id.as_str();
     let remote_addr = connection.remote_address();
@@ -4440,6 +4551,29 @@ pub async fn handle_executor_connection(
                                 );
                                 let _ = bi_send.finish();
                                 break;
+                            }
+                            // Batch S2: the executor redeems its command's
+                            // single-use credential reference, bound to this
+                            // connection's SVID-proven executor and
+                            // organization.
+                            Ok(ControlMessage::RedeemCredentials(redeem)) => {
+                                let answer = redeem_executor_credentials(
+                                    database.as_deref(),
+                                    credential_key.as_ref(),
+                                    &executor_id,
+                                    &authoritative_tenant_id,
+                                    &redeem,
+                                )
+                                .await;
+                                if let Err(err) = send_control_message(&mut bi_send, &answer).await
+                                {
+                                    warn!(
+                                        executor_id = %executor_id,
+                                        command_id = %redeem.command_id,
+                                        error = %err,
+                                        "Failed to answer a credential redemption"
+                                    );
+                                }
                             }
                             Ok(other) => {
                                 warn!(
@@ -7133,6 +7267,122 @@ mod tests {
                 assert_eq!(e.code, Some("ECONNREFUSED".to_string()));
             }
             _ => panic!("expected TunnelError message"),
+        }
+    }
+
+    /// Batch S2: the gateway answers an executor's credential redemption from
+    /// the grant bound to the connection's own executor and organization. It
+    /// releases the credentials once; every refusal (another executor, another
+    /// organization, a replay, no key) is the same answer, carrying nothing.
+    #[tokio::test]
+    async fn the_gateway_redeems_a_grant_only_for_its_own_connection_and_only_once() {
+        let log = FailureLog::new("gateway-credential-redemption");
+        let database = Database::open_in_memory().await.expect("open the gateway database");
+        let key = ah_local_db::ExecutorCredentialKey::from_bytes(&[0x24; 32]).expect("key");
+        let bundle = ah_executor_control_proto::CredentialBundle {
+            credential_env: vec![ah_executor_control_proto::AgentCredentialEnv {
+                name: "AH_SDK_TOKEN".to_string(),
+                value: "gateway-test-token".to_string(),
+            }],
+            credential_files: Vec::new(),
+        };
+        let org = "33333333-3333-4333-8333-333333333333";
+        let binding = ah_local_db::GrantBinding {
+            org_id: org,
+            executor_id: "exec-own",
+            command_id: "command-1",
+        };
+        let sealed = ah_local_db::seal_credential_grant(
+            &key,
+            &binding,
+            &serde_json::to_vec(&bundle).expect("encode the bundle"),
+        )
+        .expect("seal");
+        let store = ah_local_db::CommandStore::new(database.pool());
+        store
+            .enqueue_with_credential_grant(
+                &ah_local_db::EnqueueCommand {
+                    command_id: "command-1".to_string(),
+                    executor_id: "exec-own".to_string(),
+                    cell_id: "cell".to_string(),
+                    shard_id: "shard".to_string(),
+                    org_id: org.to_string(),
+                    shard_epoch: 1,
+                    verb: "execute_agent".to_string(),
+                    payload: Some("{}".to_string()),
+                    idempotent: false,
+                    priority: 0,
+                    expires_in_secs: Some(600),
+                },
+                &ah_local_db::NewCredentialGrant {
+                    secret_sha256: &sealed.secret_sha256,
+                    sealed_bundle: &sealed.sealed_bundle,
+                },
+            )
+            .await
+            .expect("enqueue the credentialed command");
+        store
+            .claim_next_for(
+                "gateway",
+                &[ah_local_db::OwnedExecutor::in_org("exec-own", org)],
+                60,
+            )
+            .await
+            .expect("claim")
+            .expect("the command is due");
+        let request = ah_connectivity::control_messages::RedeemCredentials {
+            command_id: "command-1".to_string(),
+            reference: sealed.reference.clone(),
+        };
+
+        let refusal = ControlMessage::CredentialRedemptionRefused(
+            ah_connectivity::control_messages::CredentialRedemptionRefused {
+                code: ah_executor_control_proto::CREDENTIALS_REFUSED_CODE.to_string(),
+                message: None,
+            },
+        );
+        let no_key =
+            redeem_executor_credentials(Some(&database), None, "exec-own", org, &request).await;
+        let other_executor =
+            redeem_executor_credentials(Some(&database), Some(&key), "exec-other", org, &request)
+                .await;
+        let other_org = redeem_executor_credentials(
+            Some(&database),
+            Some(&key),
+            "exec-own",
+            "44444444-4444-4444-8444-444444444444",
+            &request,
+        )
+        .await;
+        let granted =
+            redeem_executor_credentials(Some(&database), Some(&key), "exec-own", org, &request)
+                .await;
+        let replay =
+            redeem_executor_credentials(Some(&database), Some(&key), "exec-own", org, &request)
+                .await;
+        log.append(format!(
+            "no_key={no_key:?}\nother_executor={other_executor:?}\nother_org={other_org:?}\n\
+             granted={granted:?}\nreplay={replay:?}\n"
+        ));
+        for (what, answer) in [
+            ("no key", &no_key),
+            ("another executor", &other_executor),
+            ("another organization", &other_org),
+            ("a replay", &replay),
+        ] {
+            assert_eq!(
+                answer, &refusal,
+                "{what}: refusals must be indistinguishable"
+            );
+        }
+        assert_eq!(
+            granted,
+            ControlMessage::CredentialsRedeemed(
+                ah_connectivity::control_messages::CredentialsRedeemed { bundle }
+            )
+        );
+        for answer in [&no_key, &other_executor, &other_org, &replay] {
+            assert!(!format!("{answer:?}").contains("gateway-test-token"));
         }
     }
 }

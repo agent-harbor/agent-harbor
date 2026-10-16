@@ -794,7 +794,7 @@
       # `claude-agent-acp`. Keep accepting the old name so older nixpkgs
       # revisions remain evaluable while newer revisions pick up the renamed
       # package.
-      claude-code-acp-upstream = pkgs.claude-code-acp or pkgs.claude-agent-acp;
+      claude-code-acp-upstream = pkgs.claude-agent-acp or pkgs.claude-code-acp;
 
       # nixpkgs's claude-agent-acp wrapper has a bug: it tries to inject
       # CLAUDE_CODE_EXECUTABLE via `wrapProgram --prefix VAR VALUE`, but

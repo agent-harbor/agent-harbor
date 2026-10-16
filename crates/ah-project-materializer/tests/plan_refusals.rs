@@ -115,6 +115,7 @@ fn valid_plan(input: &Input) -> Plan {
                     project: "main".to_string(),
                 }],
                 credential: None,
+                track: Vec::new(),
             }
         })
         .collect();

@@ -22,8 +22,8 @@ use std::time::Instant;
 use ah_executor_control_proto::{
     AgentCredentialEnv, AgentCredentialFile, AgentExitPayload, BranchDiffPayload,
     BranchFilePayload, BranchFileWrittenPayload, BranchStatusPayload, BranchesPayload,
-    FencedPullRpcRequest, PullRpcError, PullRpcRequest, PullRpcResponse, RpcFencing,
-    SessionDiffPathPayload, SessionDiffPayload, SessionFilePayload, SessionLogsPayload,
+    CredentialBundle, FencedPullRpcRequest, PullRpcError, PullRpcRequest, PullRpcResponse,
+    RpcFencing, SessionDiffPathPayload, SessionDiffPayload, SessionFilePayload, SessionLogsPayload,
     read_frame_bytes, read_message, write_message,
 };
 use ah_local_db::{
@@ -106,6 +106,21 @@ pub async fn dispatch_fenced(
     fence: &ExecutorEpochFence,
     fenced: FencedPullRpcRequest,
 ) -> PullRpcResponse {
+    dispatch_fenced_with_redeemer(services, fence, fenced, None).await
+}
+
+/// [`dispatch_fenced`] for a connection that can redeem credential references
+/// ([`CredentialRedeemer`]). An `ExecuteAgent` that carries a reference has it
+/// redeemed after its journal entry is `started` and before the agent runs;
+/// without a redeemer, or when the gateway refuses, the run fails with
+/// [`ah_executor_control_proto::CREDENTIALS_REFUSED_CODE`] and never starts
+/// without its credentials.
+pub async fn dispatch_fenced_with_redeemer(
+    services: &dyn LocalServices,
+    fence: &ExecutorEpochFence,
+    fenced: FencedPullRpcRequest,
+    redeemer: Option<&dyn CredentialRedeemer>,
+) -> PullRpcResponse {
     if let Err(envelope) = fence.check(&fenced.fencing).await {
         return PullRpcResponse::Error(envelope);
     }
@@ -121,6 +136,7 @@ pub async fn dispatch_fenced(
             fence.pool(),
             &fenced.fencing.operation_id,
             fenced.request,
+            redeemer,
         )
         .await;
     }
@@ -146,6 +162,7 @@ async fn dispatch_non_idempotent_journaled(
     pool: &AnyPool,
     command_id: &str,
     request: PullRpcRequest,
+    redeemer: Option<&dyn CredentialRedeemer>,
 ) -> PullRpcResponse {
     let journal = CommandJournalStore::new(pool);
     let decision = match journal.begin_or_dedupe(command_id, false).await {
@@ -166,7 +183,15 @@ async fn dispatch_non_idempotent_journaled(
                     "command journal mark_started failed: {e}"
                 )));
             }
-            let response = dispatch(services, request).await;
+            // The run's credentials, if the command references them: redeemed
+            // now, at task start, after `started` is durable, so a redelivery
+            // after a crash is `outcome_unknown` and never presents the spent
+            // reference again.
+            let response =
+                match redeem_execute_agent_credentials(request, command_id, redeemer).await {
+                    Ok(request) => dispatch(services, request).await,
+                    Err(refused) => PullRpcResponse::Error(refused),
+                };
             // Persist the terminal outcome with the serialized response so a
             // later redelivery returns the SAME wire result without re-running.
             let result = serde_json::to_string(&response).ok();
@@ -231,6 +256,172 @@ fn decode_stored_response(
 }
 
 use crate::server::enrollment_pool::EnrollmentActivity;
+
+/// Redeems the single-use credential reference of an `ExecuteAgent` command
+/// (`specs/Durable-Execution-State-and-HA.md` §4, "No long-lived secrets in
+/// durable payloads"). A durable command carries no credential value, only a
+/// reference to a grant the server sealed for this executor and command.
+#[async_trait]
+pub trait CredentialRedeemer: Send + Sync {
+    /// Exchange `reference` for the credentials of `command_id`. Every
+    /// failure is a [`PullRpcError`] with
+    /// [`ah_executor_control_proto::CREDENTIALS_REFUSED_CODE`].
+    async fn redeem(
+        &self,
+        command_id: &str,
+        reference: &str,
+    ) -> Result<CredentialBundle, PullRpcError>;
+}
+
+/// The production [`CredentialRedeemer`]: the executor's own
+/// SVID-authenticated QUIC connection to its gateway. It opens a fresh
+/// bidirectional stream, sends a
+/// [`ah_connectivity::control_messages::RedeemCredentials`] and reads the
+/// gateway's answer. The gateway binds the redemption to the connection's
+/// validated SVID, never to anything this message says about who is asking.
+pub struct ConnectionCredentialRedeemer {
+    conn: quinn::Connection,
+}
+
+/// How long one redemption may take before it counts as a transport failure.
+const CREDENTIAL_REDEMPTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How often a redemption that failed in transport (not refused) is tried.
+const CREDENTIAL_REDEMPTION_ATTEMPTS: u32 = 3;
+
+/// The largest answer a redemption reads: a bundle of credential files, far
+/// below the pull-RPC frame limit.
+const CREDENTIAL_REDEMPTION_MAX_BYTES: usize = 1024 * 1024;
+
+impl ConnectionCredentialRedeemer {
+    pub fn new(conn: quinn::Connection) -> Self {
+        Self { conn }
+    }
+
+    async fn redeem_once(
+        &self,
+        command_id: &str,
+        reference: &str,
+    ) -> Result<ah_connectivity::control_messages::ControlMessage, String> {
+        use ah_connectivity::control_messages::{ControlMessage, RedeemCredentials};
+        let (mut send, mut recv) = self
+            .conn
+            .open_bi()
+            .await
+            .map_err(|err| format!("open a redemption stream: {err}"))?;
+        let message = ControlMessage::RedeemCredentials(RedeemCredentials {
+            command_id: command_id.to_string(),
+            reference: reference.to_string(),
+        });
+        let encoded = serde_json::to_vec(&message)
+            .map_err(|err| format!("encode the redemption request: {err}"))?;
+        send.write_all(&encoded)
+            .await
+            .map_err(|err| format!("send the redemption: {err}"))?;
+        send.finish().map_err(|err| format!("finish the redemption request: {err}"))?;
+        let answer = recv
+            .read_to_end(CREDENTIAL_REDEMPTION_MAX_BYTES)
+            .await
+            .map_err(|err| format!("read the redemption answer: {err}"))?;
+        serde_json::from_slice(&answer)
+            .map_err(|err| format!("decode the redemption answer: {err}"))
+    }
+}
+
+#[async_trait]
+impl CredentialRedeemer for ConnectionCredentialRedeemer {
+    async fn redeem(
+        &self,
+        command_id: &str,
+        reference: &str,
+    ) -> Result<CredentialBundle, PullRpcError> {
+        use ah_connectivity::control_messages::ControlMessage;
+        let mut last_failure = String::new();
+        for attempt in 1..=CREDENTIAL_REDEMPTION_ATTEMPTS {
+            match tokio::time::timeout(
+                CREDENTIAL_REDEMPTION_TIMEOUT,
+                self.redeem_once(command_id, reference),
+            )
+            .await
+            {
+                Ok(Ok(ControlMessage::CredentialsRedeemed(granted))) => return Ok(granted.bundle),
+                Ok(Ok(ControlMessage::CredentialRedemptionRefused(refused))) => {
+                    return Err(PullRpcError::credentials_refused(format!(
+                        "the gateway refused the credential reference of command {command_id} \
+                         ({}){}",
+                        refused.code,
+                        refused.message.map(|message| format!(": {message}")).unwrap_or_default()
+                    )));
+                }
+                Ok(Ok(other)) => {
+                    last_failure =
+                        format!("unexpected answer {:?}", std::mem::discriminant(&other));
+                }
+                Ok(Err(failure)) => last_failure = failure,
+                Err(_) => {
+                    last_failure = format!(
+                        "no answer within {}s",
+                        CREDENTIAL_REDEMPTION_TIMEOUT.as_secs()
+                    );
+                }
+            }
+            warn!(
+                component = "pull-rpc-dispatcher",
+                command_id = %command_id,
+                attempt,
+                failure = %last_failure,
+                "credential redemption failed in transport"
+            );
+            if attempt < CREDENTIAL_REDEMPTION_ATTEMPTS {
+                tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
+                    .await;
+            }
+        }
+        Err(PullRpcError::credentials_refused(format!(
+            "the credential reference of command {command_id} could not be redeemed: \
+             {last_failure}"
+        )))
+    }
+}
+
+/// Replace an `ExecuteAgent`'s credential reference by the credentials it
+/// redeems for, before the agent runs. A request without a reference is
+/// returned unchanged. The reference is never logged.
+async fn redeem_execute_agent_credentials(
+    mut request: PullRpcRequest,
+    command_id: &str,
+    redeemer: Option<&dyn CredentialRedeemer>,
+) -> Result<PullRpcRequest, PullRpcError> {
+    let PullRpcRequest::ExecuteAgent {
+        credential_env,
+        credential_files,
+        credential_reference,
+        ..
+    } = &mut request
+    else {
+        return Ok(request);
+    };
+    let Some(reference) = credential_reference.take() else {
+        return Ok(request);
+    };
+    let redeemer = redeemer.ok_or_else(|| {
+        PullRpcError::credentials_refused(format!(
+            "command {command_id} references its credentials, and this executor has no \
+             connection to redeem them over"
+        ))
+    })?;
+    let bundle = redeemer.redeem(command_id, &reference).await?;
+    debug!(
+        component = "pull-rpc-dispatcher",
+        command_id = %command_id,
+        credential_env = bundle.credential_env.len(),
+        credential_files = bundle.credential_files.len(),
+        "redeemed the command's credential reference"
+    );
+    credential_env.extend(bundle.credential_env);
+    credential_files.extend(bundle.credential_files);
+    Ok(request)
+}
 
 /// Side-effecting trait the dispatcher calls into. Production wires this
 /// to the in-VM AgentHarborFS branch service + recorder; tests inject mocks.
@@ -709,6 +900,16 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
             );
             PullRpcResponse::Ack
         }
+        // A reference still here was never redeemed: the request reached this
+        // executor outside a fenced durable command (the only path that
+        // redeems), and the run never starts without its credentials.
+        PullRpcRequest::ExecuteAgent {
+            credential_reference: Some(_),
+            ..
+        } => PullRpcResponse::Error(PullRpcError::credentials_refused(
+            "execute_agent: the command references its credentials, which are redeemed only \
+             for a fenced durable command",
+        )),
         PullRpcRequest::ExecuteAgent {
             session_id,
             agent,
@@ -720,6 +921,7 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
             fs_snapshots,
             credential_files,
             credential_env,
+            credential_reference: None,
             output_files,
         } => {
             let req = ExecuteAgentRequest {
@@ -761,6 +963,7 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
 async fn serve_one_fenced_stream(
     services: Arc<dyn LocalServices>,
     fence: ExecutorEpochFence,
+    redeemer: Arc<dyn CredentialRedeemer>,
     send: &mut quinn::SendStream,
     recv: &mut quinn::RecvStream,
 ) {
@@ -789,7 +992,13 @@ async fn serve_one_fenced_stream(
                 shard_epoch = fenced.fencing.shard_epoch,
                 "dispatching fenced pull-RPC"
             );
-            dispatch_fenced(services.as_ref(), &fence, fenced).await
+            dispatch_fenced_with_redeemer(
+                services.as_ref(),
+                &fence,
+                fenced,
+                Some(redeemer.as_ref()),
+            )
+            .await
         }
         Err(_) => match serde_json::from_slice::<PullRpcRequest>(&bytes) {
             Ok(request) => {
@@ -840,15 +1049,21 @@ pub async fn serve_connection_fenced_with_activity(
     fence: ExecutorEpochFence,
     activity: Option<Arc<Mutex<EnrollmentActivity>>>,
 ) {
+    // A credential reference is redeemed over this same connection: the
+    // gateway at its other end authenticated this executor's SVID.
+    let redeemer: Arc<dyn CredentialRedeemer> =
+        Arc::new(ConnectionCredentialRedeemer::new(conn.clone()));
     loop {
         match conn.accept_bi().await {
             Ok((mut send, mut recv)) => {
                 let services = services.clone();
                 let fence = fence.clone();
                 let activity = activity.clone();
+                let redeemer = redeemer.clone();
                 tokio::spawn(async move {
                     with_pull_rpc_activity(activity, async move {
-                        serve_one_fenced_stream(services, fence, &mut send, &mut recv).await;
+                        serve_one_fenced_stream(services, fence, redeemer, &mut send, &mut recv)
+                            .await;
                     })
                     .await;
                 });
@@ -1170,6 +1385,227 @@ mod tests {
         path
     }
 
+    /// Records the credentials each `ExecuteAgent` reached the agent with.
+    #[derive(Default)]
+    struct CredentialCapturingService {
+        runs: Mutex<Vec<(Vec<AgentCredentialEnv>, Vec<AgentCredentialFile>)>>,
+    }
+
+    #[async_trait]
+    impl LocalServices for CredentialCapturingService {
+        async fn get_session_diff(
+            &self,
+            _session_id: &str,
+        ) -> Result<SessionDiffPayload, PullRpcError> {
+            Err(PullRpcError::not_implemented("not used by this test"))
+        }
+
+        async fn read_branch_file(
+            &self,
+            _branch_id: &str,
+            _path: &str,
+        ) -> Result<BranchFilePayload, PullRpcError> {
+            Err(PullRpcError::not_implemented("not used by this test"))
+        }
+
+        async fn write_branch_file(
+            &self,
+            _branch_id: &str,
+            _path: &str,
+            _bytes: Vec<u8>,
+        ) -> Result<BranchFileWrittenPayload, PullRpcError> {
+            Err(PullRpcError::not_implemented("not used by this test"))
+        }
+
+        async fn execute_agent(
+            &self,
+            request: ExecuteAgentRequest<'_>,
+        ) -> Result<AgentExitPayload, PullRpcError> {
+            self.runs.lock().await.push((
+                request.credential_env.to_vec(),
+                request.credential_files.to_vec(),
+            ));
+            Ok(AgentExitPayload {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                output_files: Vec::new(),
+            })
+        }
+    }
+
+    /// A gateway stand-in: grants exactly one reference for exactly one
+    /// command, once.
+    struct OneShotRedeemer {
+        command_id: String,
+        reference: String,
+        bundle: CredentialBundle,
+        redeemed: Mutex<u32>,
+    }
+
+    #[async_trait]
+    impl CredentialRedeemer for OneShotRedeemer {
+        async fn redeem(
+            &self,
+            command_id: &str,
+            reference: &str,
+        ) -> Result<CredentialBundle, PullRpcError> {
+            let mut redeemed = self.redeemed.lock().await;
+            if command_id != self.command_id || reference != self.reference || *redeemed > 0 {
+                return Err(PullRpcError::credentials_refused(
+                    "refused by the test gateway",
+                ));
+            }
+            *redeemed += 1;
+            Ok(self.bundle.clone())
+        }
+    }
+
+    fn referenced_execute_agent(reference: Option<&str>) -> PullRpcRequest {
+        PullRpcRequest::ExecuteAgent {
+            session_id: Some("session-ref".to_string()),
+            agent: ah_executor_control_proto::MANAGER_HARNESS_AGENT.to_string(),
+            prompt: Some("go".to_string()),
+            cwd: None,
+            model: None,
+            acp_agent_cmd: None,
+            non_interactive: true,
+            fs_snapshots: None,
+            credential_files: Vec::new(),
+            credential_env: Vec::new(),
+            credential_reference: reference.map(str::to_string),
+            output_files: Vec::new(),
+        }
+    }
+
+    fn fenced(command_id: &str, request: PullRpcRequest) -> FencedPullRpcRequest {
+        FencedPullRpcRequest {
+            fencing: RpcFencing {
+                cell_id: "cell".to_string(),
+                org_id: "org".to_string(),
+                shard_id: "shard".to_string(),
+                shard_epoch: 1,
+                operation_id: command_id.to_string(),
+            },
+            request,
+        }
+    }
+
+    /// Batch S2: a durable `ExecuteAgent` carries only a credential
+    /// reference. The executor redeems it at task start, before the agent
+    /// runs, and the agent receives exactly the redeemed credentials. A
+    /// refused reference, an executor with no connection to redeem over, and a
+    /// reference that reaches the unfenced path all fail with
+    /// `credentials_refused` and never run the agent without its credentials.
+    #[tokio::test]
+    async fn a_credential_reference_is_redeemed_before_the_agent_runs_or_the_run_is_refused() {
+        let log = create_test_log("credential-reference-redemption");
+        let db = ah_local_db::Database::open_in_memory().await.expect("in-memory db");
+        let fence = ExecutorEpochFence::new(db.pool().clone());
+        let services = CredentialCapturingService::default();
+        let bundle = CredentialBundle {
+            credential_env: vec![AgentCredentialEnv {
+                name: "AH_SDK_TOKEN".to_string(),
+                value: "redeemed-token".to_string(),
+            }],
+            credential_files: vec![AgentCredentialFile {
+                relative_path: ".config/token".to_string(),
+                contents_utf8: "redeemed-file".to_string(),
+            }],
+        };
+        let redeemer = OneShotRedeemer {
+            command_id: "cmd-ok".to_string(),
+            reference: "ahcr1.reference-ok".to_string(),
+            bundle: bundle.clone(),
+            redeemed: Mutex::new(0),
+        };
+
+        let response = dispatch_fenced_with_redeemer(
+            &services,
+            &fence,
+            fenced(
+                "cmd-ok",
+                referenced_execute_agent(Some("ahcr1.reference-ok")),
+            ),
+            Some(&redeemer),
+        )
+        .await;
+        assert!(
+            matches!(response, PullRpcResponse::AgentExited(_)),
+            "{response:?}"
+        );
+        {
+            let runs = services.runs.lock().await;
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].0, bundle.credential_env);
+            assert_eq!(runs[0].1, bundle.credential_files);
+        }
+
+        // A reference the gateway refuses (here: another command's).
+        let refused = dispatch_fenced_with_redeemer(
+            &services,
+            &fence,
+            fenced(
+                "cmd-other",
+                referenced_execute_agent(Some("ahcr1.reference-ok")),
+            ),
+            Some(&redeemer),
+        )
+        .await;
+        // No connection to redeem over.
+        let unconnected = dispatch_fenced(
+            &services,
+            &fence,
+            fenced(
+                "cmd-unconnected",
+                referenced_execute_agent(Some("ahcr1.reference-x")),
+            ),
+        )
+        .await;
+        // The unfenced path never redeems.
+        let unfenced = dispatch(
+            &services,
+            referenced_execute_agent(Some("ahcr1.reference-y")),
+        )
+        .await;
+        std::fs::write(
+            &log,
+            format!("refused={refused:?}\nunconnected={unconnected:?}\nunfenced={unfenced:?}\n"),
+        )
+        .expect("record the refusals");
+        for response in [&refused, &unconnected, &unfenced] {
+            assert!(
+                matches!(response, PullRpcResponse::Error(error)
+                    if error.code == ah_executor_control_proto::CREDENTIALS_REFUSED_CODE),
+                "{response:?}"
+            );
+        }
+        assert_eq!(
+            services.runs.lock().await.len(),
+            1,
+            "a refused reference must never run the agent"
+        );
+
+        // A redelivery of the run that redeemed is answered from the journal:
+        // the spent reference is never presented again.
+        let redelivered = dispatch_fenced_with_redeemer(
+            &services,
+            &fence,
+            fenced(
+                "cmd-ok",
+                referenced_execute_agent(Some("ahcr1.reference-ok")),
+            ),
+            Some(&redeemer),
+        )
+        .await;
+        assert!(
+            matches!(redelivered, PullRpcResponse::AgentExited(_)),
+            "{redelivered:?}"
+        );
+        assert_eq!(*redeemer.redeemed.lock().await, 1);
+        assert_eq!(services.runs.lock().await.len(), 1);
+    }
+
     #[derive(Default)]
     struct BlockingExecuteAgentService {
         started: Arc<Notify>,
@@ -1385,6 +1821,7 @@ mod tests {
                 fs_snapshots: None,
                 credential_files: Vec::new(),
                 credential_env: Vec::new(),
+                credential_reference: None,
                 output_files: Vec::new(),
             },
         )
@@ -1420,6 +1857,7 @@ mod tests {
             fs_snapshots: None,
             credential_files: Vec::new(),
             credential_env: Vec::new(),
+            credential_reference: None,
             output_files: Vec::new(),
         };
         let peer_closed = async move {
@@ -1460,6 +1898,7 @@ mod tests {
             fs_snapshots: None,
             credential_files: Vec::new(),
             credential_env: Vec::new(),
+            credential_reference: None,
             output_files: Vec::new(),
         };
         let activity_for_task = activity.clone();

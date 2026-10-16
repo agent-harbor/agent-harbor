@@ -12,6 +12,15 @@ repository.workspace = true
 [dependencies]
 tokio = { workspace = true, features = ["net", "time"] }
 
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = [
+  "macros",
+  "rt-multi-thread",
+  "net",
+  "time",
+] }
+
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 

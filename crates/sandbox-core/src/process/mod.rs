@@ -71,6 +71,8 @@ mod setup_helper;
 mod setup_log;
 /// Captured, asynchronously supervised execution: [`SandboxedChild`].
 mod supervised;
+/// Trusted workload lifecycle observation before namespace teardown.
+pub mod workload_observation;
 
 /// How long [`ProcessManager::reap`] waits for the setup's last diagnostics
 /// once the sandbox has exited. Draining takes microseconds; the bound only
@@ -169,6 +171,12 @@ struct LaunchOptions {
     /// directory pinned when it was validated (see [`pinned`] and
     /// [`ProcessManager::with_pinned_bind`]), never by resolving the path.
     pinned_binds: Vec<pinned::PinnedBind>,
+    /// Host loopback ports the workload may reach through slirp4netns's
+    /// [`SLIRP_HOST_ADDR`]; empty (the default) keeps the host's loopback
+    /// out of reach (see [`ProcessManager::with_host_loopback_ports`]).
+    host_loopback_ports: Vec<u16>,
+    /// Opt-in process attribution marker for trusted pre-retirement reporting.
+    observation_marker: Option<(String, String)>,
 }
 
 /// Everything computed in the parent before forking that the children need.
@@ -600,6 +608,23 @@ fn default_dns_upstream() -> std::net::SocketAddr {
 /// permit DNS to it, otherwise the sandboxed agent cannot resolve the very
 /// hostnames the allowlist admits.
 const SLIRP_DNS_ADDR: &str = "10.0.2.3";
+
+/// The address at which slirp4netns (default CIDR `10.0.2.0/24`) forwards to
+/// the host's own `127.0.0.1` — unless it runs with `--disable-host-loopback`,
+/// as every sandbox's does unless [`ProcessManager::with_host_loopback_ports`]
+/// names ports.
+pub const SLIRP_HOST_ADDR: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 0, 2, 2);
+
+/// The nftables ruleset that narrows the host loopback slirp4netns exposes at
+/// [`SLIRP_HOST_ADDR`] to `ports` (TCP): any other packet to that address is
+/// dropped. An `output` base chain of its own, so it holds alongside any
+/// egress allowlist (a packet must pass every base chain on the hook).
+fn build_host_loopback_nft_ruleset(ports: &[u16]) -> String {
+    let ports = ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+    format!(
+        "table inet ah_host_loopback {{\n  chain output {{\n    type filter hook output priority -10; policy accept;\n    ip daddr {SLIRP_HOST_ADDR} tcp dport {{ {ports} }} accept\n    ip daddr {SLIRP_HOST_ADDR} drop\n  }}\n}}\n"
+    )
+}
 
 /// Build the nftables ruleset that enforces a per-host egress allowlist inside
 /// the sandbox's network namespace (EX8).
@@ -1184,6 +1209,8 @@ pub struct ProcessManager {
     mount_namespace_scope: MountNamespaceScope,
     /// Launch options outside the public config literal.
     launch_options: LaunchOptions,
+    #[serde(skip)]
+    workload_observer: Option<workload_observation::WorkloadObserver>,
 }
 
 impl Default for ProcessManager {
@@ -1207,6 +1234,7 @@ impl ProcessManager {
             filesystem_config: None,
             mount_namespace_scope: MountNamespaceScope::default(),
             launch_options: LaunchOptions::default(),
+            workload_observer: None,
         }
     }
 
@@ -1228,6 +1256,18 @@ impl ProcessManager {
     /// is enabled. Invalid host names fail the launch as well.
     pub fn with_hosts_only_resolution(mut self, names: Vec<String>) -> Self {
         self.launch_options.hosts_only_resolution = Some(names);
+        self
+    }
+
+    /// Let the workload reach these TCP ports of the host's `127.0.0.1`
+    /// through slirp4netns, at [`SLIRP_HOST_ADDR`], and nothing else there.
+    /// Without it (the default) slirp4netns runs with
+    /// `--disable-host-loopback`: local services on the host — the Agent
+    /// Harbor REST server among them — are not the sandbox's to reach. Only
+    /// meaningful with [`ProcessConfig::allow_internet`]; installing the
+    /// narrowing firewall fails the launch closed.
+    pub fn with_host_loopback_ports(mut self, ports: Vec<u16>) -> Self {
+        self.launch_options.host_loopback_ports = ports;
         self
     }
 
@@ -1684,8 +1724,11 @@ impl ProcessManager {
                 drop(setup_exec);
                 // Without the forwarder the setup still runs; only its
                 // diagnostics are lost, which is reported here.
-                let setup_log = match setup_log::SetupLogForwarder::start(log_read, child.as_raw())
-                {
+                let setup_log = match setup_log::SetupLogForwarder::start(
+                    log_read,
+                    child.as_raw(),
+                    self.workload_observer.clone(),
+                ) {
                     Ok(forwarder) => Some(forwarder),
                     Err(e) => {
                         warn!(
@@ -2356,7 +2399,7 @@ impl ProcessManager {
         // interpose runtime) are carried across it, so a workspace under /tmp
         // no longer costs the sandbox its private /tmp (agent-harbor#589).
         if self.private_tmp_enabled() {
-            self.mount_private_tmp_carrying_mounts(child_env)?;
+            self.mount_private_tmp_carrying_mounts(&plan, child_env)?;
         } else {
             debug!("Private /tmp disabled (tmpfs_size=0); host /tmp stays visible");
         }
@@ -2368,7 +2411,7 @@ impl ProcessManager {
         // The minimal /dev replaces the host's before /dev/shm is mounted
         // in it (a tmpfs on /dev would cover an earlier /dev/shm).
         if self.launch_options.minimal_dev {
-            self.mount_minimal_dev()?;
+            self.mount_minimal_dev(&plan)?;
         }
         self.mount_private_dev_shm(&plan)?;
         let mounted_overlays = self.mount_ephemeral_overlays(&plan)?;
@@ -2630,11 +2673,13 @@ impl ProcessManager {
             self.install_hosts_only_resolution(hosts_file)?;
         }
 
-        // Static mode: hide blacklisted paths and the host session IPC
-        // directories (user bus, ssh-agent, ...), then seal the whole tree
-        // read-only and re-open exactly the planned writable areas. Dynamic
-        // mode seals only its configured read-only paths. This must be the
-        // last mount step: anything mounted after sealing would be writable.
+        // Hide the host session IPC directories (user bus, ssh-agent, ...;
+        // every posture) and blacklisted paths (static mode). Static mode then
+        // seals the whole tree read-only and re-opens exactly the planned
+        // writable areas; dynamic mode seals only its configured read-only
+        // paths. Agent Harbor's endpoint directories are sealed in both. This
+        // must be the last mount step: anything mounted after sealing would
+        // be writable.
         self.hide_planned_paths(&plan, &mounted_overlays)?;
         self.apply_sealing(&plan, &mounted_overlays)?;
 
@@ -3448,6 +3493,18 @@ impl ProcessManager {
         Ok(())
     }
 
+    /// Narrow the host loopback slirp4netns kept to
+    /// [`ProcessManager::with_host_loopback_ports`]. Nothing to do when none
+    /// are named: slirp4netns then runs with `--disable-host-loopback`.
+    fn setup_host_loopback_firewall(&self) -> Result<()> {
+        let ports = &self.launch_options.host_loopback_ports;
+        if ports.is_empty() {
+            return Ok(());
+        }
+        info!(?ports, "Narrowing the host loopback to its allowed ports");
+        self.load_nft_ruleset(&build_host_loopback_nft_ruleset(ports))
+    }
+
     /// Load an nftables ruleset via `nft -f -`, mapping a non-zero exit to a
     /// fail-closed error. Shared by the static (EX8) and dynamic (EX8b) paths.
     fn load_nft_ruleset(&self, ruleset: &str) -> Result<()> {
@@ -3714,9 +3771,15 @@ impl ProcessManager {
         // Those flags cause slirp4netns to set up its own user namespace (writing uid_map),
         // which conflicts with sandbox-core's pre-existing namespace setup and causes
         // slirp4netns to crash.
+        //
+        // --disable-host-loopback: without it slirp4netns forwards
+        // `SLIRP_HOST_ADDR` (10.0.2.2) to the host's 127.0.0.1, where
+        // unauthenticated local services listen (the Agent Harbor REST server
+        // among them). Only a launch that names host loopback ports keeps it,
+        // narrowed to those ports by `build_host_loopback_nft_ruleset`.
         let netns_path = format!("/proc/self/fd/{}", netns_fd);
         let userns_path = format!("/proc/self/fd/{}", userns_fd);
-        let args = [
+        let mut args = vec![
             "--configure",
             "--mtu",
             "1500",
@@ -3724,9 +3787,11 @@ impl ProcessManager {
             "path",
             "--userns-path",
             &userns_path,
-            &netns_path,
-            "tap0",
         ];
+        if self.launch_options.host_loopback_ports.is_empty() {
+            args.push("--disable-host-loopback");
+        }
+        args.extend([netns_path.as_str(), "tap0"]);
 
         debug!("Starting slirp4netns with args: {:?}", args);
 
@@ -3966,6 +4031,7 @@ mod tests {
             blacklist_paths: Vec::new(),
             session_state_dir: None,
             static_mode: false,
+            ipc_endpoint_dirs: Vec::new(),
         };
         let refused = |manager: ProcessManager| matches!(manager.prepare_launch(), Err(Error::Config(m)) if m.contains("pinned bind"));
         assert!(refused(with_ns().with_pinned_bind(&pinned)));

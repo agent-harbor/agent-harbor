@@ -247,6 +247,60 @@ const OWNER_SCOPE_PREDICATE: &str = r#"
                            )
 "#;
 
+/// Whether the Fleet Connect M1 (§2.4.5) owner predicate admits `executor_id`
+/// for `requesting_user_id` in `org_id`: the executor has no live
+/// owner-scoped issuance, or one owned by the requesting user, or one widened
+/// to a team the user is a live member of. The same predicate the scoped
+/// candidate enumeration applies ([`OWNER_SCOPE_PREDICATE`]), for an executor
+/// that has no advertised inventory to enumerate (a hosted placement starts
+/// from the organization's connected executors, not from its inventory).
+///
+/// `requesting_user_id = None` admits only executors with no live owner-scoped
+/// issuance: a caller that cannot name a principal cannot borrow someone's
+/// laptop. Runs on `conn`, normally the organization's signed transaction.
+pub async fn owner_admits_executor_on(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    executor_id: &str,
+    requesting_user_id: Option<&str>,
+) -> Result<bool> {
+    let sql = portable_conn(
+        conn,
+        &format!(
+            r#"
+            SELECT CAST(CASE
+                     WHEN NOT EXISTS (
+                         SELECT 1 FROM issued_svids s
+                          WHERE s.vm_id = ef.executor_id
+                            AND s.tenant = ?
+                            AND s.revoked_at IS NULL
+                            AND s.owner_user_id IS NOT NULL
+                     ) THEN 1
+                     WHEN EXISTS (
+                         SELECT 1 FROM issued_svids s
+                          WHERE s.vm_id = ef.executor_id
+                            AND s.tenant = ?
+                            AND s.revoked_at IS NULL
+                            {OWNER_SCOPE_PREDICATE}
+                     ) THEN 1
+                     ELSE 0
+                   END AS BIGINT) AS admitted
+              FROM (SELECT CAST(? AS TEXT) AS executor_id) ef
+            "#
+        ),
+    );
+    let admitted: i64 = sqlx::query(&sql)
+        .bind(org_id)
+        .bind(org_id)
+        .bind(requesting_user_id)
+        .bind(requesting_user_id)
+        .bind(executor_id)
+        .fetch_one(&mut *conn)
+        .await?
+        .try_get("admitted")?;
+    Ok(admitted == 1)
+}
+
 /// Which of the two candidate-enumeration filters a [`PlacementScope`] is being
 /// applied as.
 ///

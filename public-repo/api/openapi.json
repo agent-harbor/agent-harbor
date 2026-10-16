@@ -9,7 +9,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "version": "0.6.8"
+    "version": "0.6.11"
   },
   "servers": [
     {
@@ -2351,6 +2351,91 @@
         },
         "additionalProperties": false
       },
+      "ClosureCredential": {
+        "type": "object",
+        "description": "A credential reference the materialization needs.",
+        "required": [
+          "reference",
+          "repositories"
+        ],
+        "properties": {
+          "reference": {
+            "type": "string",
+            "description": "The reference (never a secret)."
+          },
+          "repositories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The repositories it fetches."
+          }
+        }
+      },
+      "ClosureRepository": {
+        "type": "object",
+        "description": "One repository of the dependency closure.",
+        "required": [
+          "id",
+          "path",
+          "url",
+          "commit",
+          "reasons",
+          "inGrant"
+        ],
+        "properties": {
+          "commit": {
+            "type": "string",
+            "description": "The pinned commit."
+          },
+          "id": {
+            "type": "string",
+            "description": "Stable repository ID."
+          },
+          "inGrant": {
+            "type": "boolean",
+            "description": "Whether the repository grant covers it. A repository outside the grant\nis also an `closure-outside-grant` diagnostic."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path relative to the materialization root."
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Why it is in the closure (`member of project frontend`, `dependency\nof web`, `selected`)."
+          },
+          "url": {
+            "type": "string",
+            "description": "Where it is fetched from."
+          }
+        }
+      },
+      "ClosureSource": {
+        "type": "object",
+        "description": "The workspace source revision a closure was planned from.",
+        "required": [
+          "repository",
+          "revision",
+          "commit"
+        ],
+        "properties": {
+          "commit": {
+            "type": "string",
+            "description": "The commit it resolved to."
+          },
+          "repository": {
+            "type": "string",
+            "description": "Repository URL or path."
+          },
+          "revision": {
+            "type": "string",
+            "description": "The requested revision."
+          }
+        }
+      },
       "Concurrency": {
         "type": "object",
         "description": "Bounded process concurrency. Cross-session sharing is not expressible.",
@@ -3765,6 +3850,38 @@
           }
         }
       },
+      "DiagnosticCode": {
+        "type": "string",
+        "description": "What a diagnostic is about. Stable kebab-case codes.",
+        "enum": [
+          "schema-violation",
+          "unknown-capability",
+          "invalid-value",
+          "exclusive-fields",
+          "ambiguous-field",
+          "unknown-profile",
+          "unknown-revision",
+          "unknown-sandbox-profile",
+          "unknown-workspace",
+          "budget-unit-mismatch",
+          "network-narrowed-to-none",
+          "widens-parent",
+          "exceeds-parent-budget",
+          "exceeds-parent-runtime",
+          "credential-not-interchangeable",
+          "refused-for-tenant",
+          "closure-unavailable",
+          "closure-outside-grant"
+        ]
+      },
+      "DiagnosticSeverity": {
+        "type": "string",
+        "description": "How serious a diagnostic is.",
+        "enum": [
+          "error",
+          "warning"
+        ]
+      },
       "DismissSuggestionRequest": {
         "type": "object",
         "description": "Request body for `POST /suggestions/{sid}/dismiss`.",
@@ -4398,6 +4515,194 @@
           }
         },
         "additionalProperties": false
+      },
+      "ExecutionProfilePreview": {
+        "type": "object",
+        "description": "The answer of `POST /api/v1/execution-profiles/preview`.",
+        "required": [
+          "fields",
+          "origins",
+          "executorRequirements",
+          "requiredConnections",
+          "diagnostics",
+          "launchable"
+        ],
+        "properties": {
+          "closure": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PreviewClosure",
+                "description": "The dependency closure (absent with a `closure-unavailable` diagnostic\nwhen it cannot be planned without side effects)."
+              }
+            ]
+          },
+          "diagnostics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FieldDiagnostic"
+            },
+            "description": "Field-level diagnostics."
+          },
+          "executorRequirements": {
+            "$ref": "#/components/schemas/PreviewExecutorRequirements",
+            "description": "Executor requirements."
+          },
+          "fields": {
+            "type": "object",
+            "description": "The resolved fields, in profile spelling."
+          },
+          "launchable": {
+            "type": "boolean",
+            "description": "Whether the contract has no error diagnostic."
+          },
+          "origins": {
+            "type": "object",
+            "description": "Every resolved field's origins (several for grants and narrowed\nfields, which every contributing layer constrains).",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/FieldOrigin"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previewed profile, if one was named."
+          },
+          "requiredConnections": {
+            "$ref": "#/components/schemas/PreviewConnections",
+            "description": "Connections and credentials the run needs."
+          },
+          "revision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The revision the profile would be published as (live configuration),\nor the revision previewed. Absent when the profile does not resolve."
+          },
+          "sandbox": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PinnedSandboxProfile",
+                "description": "The sandbox profile the contract pins."
+              }
+            ]
+          },
+          "workspace": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PreviewWorkspace",
+                "description": "The workspace the contract names."
+              }
+            ]
+          }
+        }
+      },
+      "ExecutionProfilePreviewRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/execution-profiles/preview`.",
+        "properties": {
+          "launch": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CreateTaskRequest",
+                "description": "An inline launch, normalized to an anonymous profile; a field it sets\nthat the profile also sets without an override is ambiguous."
+              }
+            ]
+          },
+          "overrides": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Explicit overrides of the profile, under the profile merge rules."
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The profile to preview, by name. Omitted: preview the anonymous profile\nof `launch` alone."
+          },
+          "revision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Preview this published revision instead of the profile's live\nconfiguration."
+          },
+          "workspace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The workspace whose configuration scope the profile resolves in, by\n`ws_` identity or name within the caller's team."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ExecutionProfileRevision": {
+        "type": "object",
+        "description": "An immutable published profile revision.",
+        "required": [
+          "revision",
+          "name",
+          "schemaVersion",
+          "document",
+          "publishedBy",
+          "publishedAt",
+          "created"
+        ],
+        "properties": {
+          "created": {
+            "type": "boolean",
+            "description": "Whether this request stored it (`false`: an identical revision already\nexisted, and it is returned unchanged)."
+          },
+          "document": {
+            "type": "object",
+            "description": "The normalized definition: workspace identity, pinned sandbox profile\nrevision, sorted grants, canonical runtime."
+          },
+          "name": {
+            "type": "string",
+            "description": "The profile name it was published from."
+          },
+          "publishedAt": {
+            "type": "string",
+            "description": "When it was first published (RFC 3339)."
+          },
+          "publishedBy": {
+            "type": "string",
+            "description": "Who published it first."
+          },
+          "revision": {
+            "type": "string",
+            "description": "`sha256:` of the RFC 8785 canonical JSON of `document`."
+          },
+          "schemaVersion": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The profile schema version.",
+            "minimum": 0
+          }
+        }
       },
       "Executor": {
         "type": "object",
@@ -5866,6 +6171,183 @@
           "information",
           "custom_form"
         ]
+      },
+      "FieldDiagnostic": {
+        "type": "object",
+        "description": "One field-level diagnostic.",
+        "required": [
+          "field",
+          "code",
+          "severity",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/DiagnosticCode",
+            "description": "What it is about."
+          },
+          "field": {
+            "type": "string",
+            "description": "The profile field (`repositories`, `executor.required-hosts`, …)."
+          },
+          "message": {
+            "type": "string",
+            "description": "A human explanation. Never quotes a secret: profiles carry credential\nreferences, not values."
+          },
+          "origins": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FieldOrigin"
+            },
+            "description": "Every origin involved (both sides of an ambiguity, every layer of a\nconflict)."
+          },
+          "severity": {
+            "$ref": "#/components/schemas/DiagnosticSeverity",
+            "description": "How serious it is."
+          }
+        }
+      },
+      "FieldOrigin": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "A configuration layer: its scope tag (`user`, `db-team`, …), the trust\ntier of the loaded layer and where it came from (a file path or a\ndatabase fragment).",
+            "required": [
+              "scope",
+              "tier",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "layer"
+                ]
+              },
+              "scope": {
+                "type": "string",
+                "description": "The scope tag."
+              },
+              "source": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The file or fragment."
+              },
+              "tier": {
+                "type": "string",
+                "description": "`configured`, `invoking-user` or `untrusted`."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A published profile revision.",
+            "required": [
+              "revision",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "revision"
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "description": "The revision digest."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A binding's execution overrides.",
+            "required": [
+              "binding",
+              "kind"
+            ],
+            "properties": {
+              "binding": {
+                "type": "string",
+                "description": "The binding."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "binding"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "An explicit per-launch override.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "override"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "An inline launch field.",
+            "required": [
+              "field",
+              "kind"
+            ],
+            "properties": {
+              "field": {
+                "type": "string",
+                "description": "The request field it was normalized from\n(`CreateTaskRequest.sandbox`, `ScheduledTask.timeout_secs`, …)."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "inline"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Inherited from the parent contract (child sessions).",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "parent"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The schema default.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "default"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Where a resolved field's value came from."
       },
       "FilterQuery": {
         "type": "object",
@@ -7945,6 +8427,29 @@
           }
         }
       },
+      "PinnedSandboxProfile": {
+        "type": "object",
+        "description": "The sandbox profile a contract pins.",
+        "required": [
+          "name",
+          "revision",
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "The sandbox kind."
+          },
+          "name": {
+            "type": "string",
+            "description": "The catalog name."
+          },
+          "revision": {
+            "type": "string",
+            "description": "The normalized revision (`sha256:…`)."
+          }
+        }
+      },
       "PipelineStage": {
         "type": "object",
         "description": "Pipeline stage information for shell command pipelines.\nNote: This struct doesn't derive SSZ because it's stored as JSON bytes.",
@@ -7990,6 +8495,147 @@
           "macos-x86_64",
           "macos-aarch64"
         ]
+      },
+      "PreviewClosure": {
+        "type": "object",
+        "description": "The dependency closure the workspace's project materializer planned.",
+        "required": [
+          "materializer",
+          "snapshotId",
+          "source",
+          "planIsolation",
+          "projects",
+          "repositories",
+          "requiredCredentials",
+          "requiredCapabilities"
+        ],
+        "properties": {
+          "materializer": {
+            "type": "string",
+            "description": "The materializer."
+          },
+          "planIsolation": {
+            "type": "string",
+            "description": "How `plan` was isolated (`sandbox` or `unconfined`)."
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The requested projects."
+          },
+          "repositories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ClosureRepository"
+            },
+            "description": "The closure."
+          },
+          "requiredCapabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Capabilities the materialization needs."
+          },
+          "requiredCredentials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ClosureCredential"
+            },
+            "description": "Credentials the materialization needs."
+          },
+          "snapshotId": {
+            "type": "string",
+            "description": "The resolution snapshot the plan was made from."
+          },
+          "source": {
+            "$ref": "#/components/schemas/ClosureSource",
+            "description": "The workspace source revision of that snapshot."
+          }
+        }
+      },
+      "PreviewConnections": {
+        "type": "object",
+        "description": "Connections the run needs.",
+        "required": [
+          "credentialRefs",
+          "capabilities",
+          "materializationCredentials"
+        ],
+        "properties": {
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Connector capabilities the run requests."
+          },
+          "credentialRefs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Credential references released to the run."
+          },
+          "materializationCredentials": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Credential references the materialization needs."
+          }
+        }
+      },
+      "PreviewExecutorRequirements": {
+        "type": "object",
+        "description": "Executor requirements of the resolved contract.",
+        "required": [
+          "requires",
+          "requiredHosts"
+        ],
+        "properties": {
+          "requiredHosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Executors the work must run on."
+          },
+          "requires": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Executor features every executor running the work must advertise."
+          },
+          "sandboxKind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The sandbox kind the executor must host, when a sandbox profile is\npinned."
+          }
+        }
+      },
+      "PreviewWorkspace": {
+        "type": "object",
+        "description": "The workspace a contract names.",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The `ws_<ULID>` identity."
+          },
+          "name": {
+            "type": "string",
+            "description": "The name within its team."
+          }
+        }
       },
       "ProblemDetails": {
         "type": "object",
@@ -8080,6 +8726,20 @@
             "description": "The AH user this delivery is on behalf of. Must match the caller's own\nidentity or a capability grant the caller holds."
           }
         }
+      },
+      "PublishExecutionProfileRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/execution-profiles/{name}/publish`.",
+        "properties": {
+          "workspace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The workspace whose configuration scope the profile resolves in."
+          }
+        },
+        "additionalProperties": false
       },
       "PublishExtraRequest": {
         "type": "object",
@@ -9538,7 +10198,7 @@
               "string",
               "null"
             ],
-            "description": "Size limit for isolated `/tmp` tmpfs mount.\n\nThe sandbox mounts a private tmpfs at `/tmp` with this size limit.\nAccepts size suffixes: k, m, g (case-insensitive).\nSet to \"0\" to disable `/tmp` isolation.\n\nCLI: `--tmpfs-size <SIZE>`\nEnv: `AH_SANDBOX_TMPFS_SIZE`\n\nDefault: \"256m\""
+            "description": "Size limit for isolated `/tmp` tmpfs mount.\n\nThe sandbox mounts a private tmpfs at `/tmp` with this size limit.\nAccepts size suffixes: k, m, g (case-insensitive).\nSet to \"0\" to disable `/tmp` isolation.\n\nCLI: `--tmpfs-size <SIZE>`\nEnv: `AH_SANDBOX_TMPFS_SIZE`\n\nDefault: half of the resolved `limits.memory-max`\n([`crate::sandbox_defaults`]). The tmpfs is charged to the sandbox's\nmemory cgroup, so it never exceeds the sandbox's memory budget."
           },
           "vm": {
             "type": [
@@ -9567,14 +10227,14 @@
       },
       "SandboxLimits": {
         "type": "object",
-        "description": "Resource limits for sandbox cgroups v2 integration.\n\nThese limits protect the host from runaway processes within the sandbox.\nAll limits are applied via the cgroup v2 interface.\n\nSee `specs/Sandboxing/Local-Sandboxing-on-Linux.md` Section 11 for details.",
+        "description": "Resource limits for sandbox cgroups v2 integration.\n\nThese limits protect the host from runaway processes within the sandbox.\nAll limits are applied via the cgroup v2 interface.\n\n`Default` leaves every key unset. Unset keys are resolved against the host\nthe sandbox runs on by [`crate::sandbox_defaults`], the one place that owns\nthe defaults (`specs/Configuration.md` § Host-relative resource defaults).\n\nSee `specs/Sandboxing/Local-Sandboxing-on-Linux.md` Section 11 for details.",
         "properties": {
           "cpu-max": {
             "type": [
               "string",
               "null"
             ],
-            "description": "CPU quota and period for the sandbox.\n\nFormat: \"quota period\" where quota is the maximum CPU time in microseconds\nallowed during each period (also in microseconds).\nCorresponds to cgroup v2 `cpu.max`.\n\nExample: \"80000 100000\" means 80ms of CPU time per 100ms period (80% of one core).\n\nDefault: \"80000 100000\""
+            "description": "CPU quota and period for the sandbox.\n\nFormat: \"quota period\" where quota is the maximum CPU time in microseconds\nallowed during each period (also in microseconds).\nCorresponds to cgroup v2 `cpu.max`.\n\nExample: \"1600000 100000\" means 1.6s of CPU time per 100ms period\n(16 CPUs' worth).\n\nDefault: unset (no quota). CPU is shared between sessions by the\nproportional `cpu.weight` of each sandbox's scope, which never idles a\ncore a build could use ([`crate::sandbox_defaults`])."
           },
           "io-max": {
             "type": [
@@ -9588,14 +10248,14 @@
               "string",
               "null"
             ],
-            "description": "Memory high watermark for the sandbox.\n\nWhen exceeded, memory reclaim is triggered but processes are not killed.\nCorresponds to cgroup v2 `memory.high`.\n\nAccepts size suffixes: k, m, g (case-insensitive).\n\nDefault: resolved by the runtime policy. REST task creation currently\nuses half of the resolved `memory-max` when this field is omitted."
+            "description": "Memory high watermark for the sandbox.\n\nWhen exceeded, memory reclaim is triggered but processes are not killed.\nCorresponds to cgroup v2 `memory.high`.\n\nAccepts size suffixes: k, m, g (case-insensitive).\n\nDefault: unset (no `memory.high`). With sandbox swap disabled, a\n`memory.high` below a build's working set throttles it\n([`crate::sandbox_defaults`])."
           },
           "memory-max": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Maximum memory limit for the sandbox.\n\nWhen this limit is exceeded, the OOM killer is invoked.\nCorresponds to cgroup v2 `memory.max`.\n\nAccepts size suffixes: k, m, g (case-insensitive).\n\nDefault: resolved by the runtime policy. REST task creation currently\nuses 80% of executor host physical memory when this field is omitted."
+            "description": "Maximum memory limit for the sandbox.\n\nWhen this limit is exceeded, the OOM killer is invoked.\nCorresponds to cgroup v2 `memory.max`.\n\nAccepts size suffixes: k, m, g (case-insensitive).\n\nDefault: 80% of the host's memory ([`crate::sandbox_defaults`])."
           },
           "pids-max": {
             "type": [
@@ -9603,7 +10263,7 @@
               "null"
             ],
             "format": "int32",
-            "description": "Maximum number of processes (PIDs) allowed in the sandbox.\n\nPrevents fork-bomb attacks. Corresponds to cgroup v2 `pids.max`.\n\nDefault: 1024",
+            "description": "Maximum number of processes (PIDs) allowed in the sandbox.\n\nPrevents fork-bomb attacks. Corresponds to cgroup v2 `pids.max`, which\ncounts threads as well as processes.\n\nDefault: 256 per available host CPU, at least 1024\n([`crate::sandbox_defaults`]).",
             "minimum": 0
           }
         }
@@ -9757,174 +10417,218 @@
         }
       },
       "Session": {
-        "type": "object",
-        "description": "Session information",
-        "required": [
-          "id",
-          "task",
-          "agent",
-          "runtime",
-          "workspace",
-          "vcs",
-          "status",
-          "createdAt",
-          "updatedAt",
-          "links"
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SessionActivity",
+            "description": "Bounded metadata reconstructed from the durable session events."
+          },
+          {
+            "type": "object",
+            "required": [
+              "id",
+              "task",
+              "agent",
+              "runtime",
+              "workspace",
+              "vcs",
+              "status",
+              "createdAt",
+              "updatedAt",
+              "links"
+            ],
+            "properties": {
+              "agent": {
+                "$ref": "#/components/schemas/AgentChoice"
+              },
+              "agentharborfsBranchId": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "AgentHarborFS branch backing this session's writable fork workspace."
+              },
+              "baseSnapshot": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SnapshotReference",
+                    "description": "Snapshot used as this session branch's base filesystem state."
+                  }
+                ]
+              },
+              "continuesFrom": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "If this session is a compaction continuation, the session it continues from.\n\nDistinct from `parent_session_ids`: continuations represent the same logical\nsession split due to context window limits, not a fork in the DAG."
+              },
+              "createdAt": {
+                "type": "string",
+                "format": "date-time",
+                "description": "Wall-clock time the session record was created.\n\nPart of the standard session object per the \"Session Object Structure\"\nsection of `specs/REST-Service/API.md`, which lists `createdAt`\nalongside `id`/`status`/`prompt`. Always present - distinct from\n[`Session::started_at`], which only becomes `Some` once the agent\nactually begins executing."
+              },
+              "ended_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "forkedFrom": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SessionForkPoint",
+                    "description": "Durable fork point metadata for sessions created by branching from a\npersisted timeline moment or AgentHarborFS snapshot."
+                  }
+                ]
+              },
+              "headSnapshot": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SnapshotReference",
+                    "description": "Current head snapshot for the backing AgentHarborFS branch when known."
+                  }
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "links": {
+                "$ref": "#/components/schemas/SessionLinks"
+              },
+              "llmProvider": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/LlmProviderConfig",
+                    "description": "LLM provider configuration for agent execution.\n\nWhen set, the executor uses this to configure agent environment variables:\n- OpenCode/Codex: `OPENAI_BASE_URL`, `OPENAI_API_KEY`/`CODEX_API_KEY`\n- Claude Code: `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`\n- Goose: `OPENAI_HOST`, `OPENAI_API_KEY`"
+                  }
+                ]
+              },
+              "org_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "parentSessionIds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Parent session IDs for DAG topology.\n\nSessions form a directed acyclic graph (DAG):\n- Empty for root sessions or parallel-start sessions\n- Single entry for simple branching (e.g., manager spawns implementation)\n- Multiple entries for merge nodes (e.g., supervisor merges impl + reviews)"
+              },
+              "project_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "runtime": {
+                "$ref": "#/components/schemas/RuntimeConfig"
+              },
+              "sandbox": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SandboxConfig",
+                    "description": "Sandbox configuration for this session's agent execution.\n\nControls security isolation settings including network access,\ncontainer/VM support, and resource limits."
+                  }
+                ]
+              },
+              "started_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "startingPointFallbackReason": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Human-readable reason why the starting-point resolver fell back away\nfrom an image-backed artifact."
+              },
+              "startingPointSelection": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/StartingPointSelection",
+                    "description": "First-class starting-point selection metadata derived from the selected\nstarting point, artifact identity, and fallback reason."
+                  }
+                ]
+              },
+              "status": {
+                "$ref": "#/components/schemas/SessionStatus"
+              },
+              "task": {
+                "$ref": "#/components/schemas/TaskInfo"
+              },
+              "updatedAt": {
+                "type": "string",
+                "format": "date-time",
+                "description": "Wall-clock time the session record was last mutated.\n\nPart of the standard session object per the \"Session Object Structure\"\nsection of `specs/REST-Service/API.md`. Equals `created_at` at\nconstruction and is advanced by every server-side mutation choke point\n(status transitions, event/log appends, liveness refreshes) via\n`InternalSession::touch`."
+              },
+              "vcs": {
+                "$ref": "#/components/schemas/VcsInfo"
+              },
+              "workspace": {
+                "$ref": "#/components/schemas/WorkspaceInfo"
+              }
+            }
+          }
         ],
+        "description": "Session information"
+      },
+      "SessionActivity": {
+        "type": "object",
+        "description": "Event-derived session metadata shared by show, list and REST clients.",
         "properties": {
-          "agent": {
-            "$ref": "#/components/schemas/AgentChoice"
+          "awaiting_input": {
+            "type": "boolean",
+            "description": "Whether the session is waiting for user input."
           },
-          "agentharborfsBranchId": {
+          "awaiting_input_source": {
             "type": [
               "string",
               "null"
             ],
-            "description": "AgentHarborFS branch backing this session's writable fork workspace."
+            "description": "Explicit hook/request identity or a clearly labelled heuristic."
           },
-          "baseSnapshot": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/SnapshotReference",
-                "description": "Snapshot used as this session branch's base filesystem state."
-              }
-            ]
-          },
-          "continuesFrom": {
+          "failure_reason": {
             "type": [
               "string",
               "null"
             ],
-            "description": "If this session is a compaction continuation, the session it continues from.\n\nDistinct from `parent_session_ids`: continuations represent the same logical\nsession split due to context window limits, not a fork in the DAG."
+            "description": "Provider or execution error for a failed session."
           },
-          "createdAt": {
-            "type": "string",
-            "format": "date-time",
-            "description": "Wall-clock time the session record was created.\n\nPart of the standard session object per the \"Session Object Structure\"\nsection of `specs/REST-Service/API.md`, which lists `createdAt`\nalongside `id`/`status`/`prompt`. Always present - distinct from\n[`Session::started_at`], which only becomes `Some` once the agent\nactually begins executing."
-          },
-          "ended_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "format": "date-time"
-          },
-          "forkedFrom": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/SessionForkPoint",
-                "description": "Durable fork point metadata for sessions created by branching from a\npersisted timeline moment or AgentHarborFS snapshot."
-              }
-            ]
-          },
-          "headSnapshot": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/SnapshotReference",
-                "description": "Current head snapshot for the backing AgentHarborFS branch when known."
-              }
-            ]
-          },
-          "id": {
-            "type": "string"
-          },
-          "links": {
-            "$ref": "#/components/schemas/SessionLinks"
-          },
-          "llmProvider": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/LlmProviderConfig",
-                "description": "LLM provider configuration for agent execution.\n\nWhen set, the executor uses this to configure agent environment variables:\n- OpenCode/Codex: `OPENAI_BASE_URL`, `OPENAI_API_KEY`/`CODEX_API_KEY`\n- Claude Code: `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`\n- Goose: `OPENAI_HOST`, `OPENAI_API_KEY`"
-              }
-            ]
-          },
-          "org_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "parentSessionIds": {
+          "recent_events": {
             "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "Parent session IDs for DAG topology.\n\nSessions form a directed acyclic graph (DAG):\n- Empty for root sessions or parallel-start sessions\n- Single entry for simple branching (e.g., manager spawns implementation)\n- Multiple entries for merge nodes (e.g., supervisor merges impl + reviews)"
+            "items": {},
+            "description": "Last three public events, oldest first, for initial activity rendering."
           },
-          "project_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "runtime": {
-            "$ref": "#/components/schemas/RuntimeConfig"
-          },
-          "sandbox": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/SandboxConfig",
-                "description": "Sandbox configuration for this session's agent execution.\n\nControls security isolation settings including network access,\ncontainer/VM support, and resource limits."
-              }
-            ]
-          },
-          "started_at": {
+          "reported_outcome": {
             "type": [
               "string",
               "null"
             ],
-            "format": "date-time"
-          },
-          "startingPointFallbackReason": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Human-readable reason why the starting-point resolver fell back away\nfrom an image-backed artifact."
-          },
-          "startingPointSelection": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/StartingPointSelection",
-                "description": "First-class starting-point selection metadata derived from the selected\nstarting point, artifact identity, and fallback reason."
-              }
-            ]
-          },
-          "status": {
-            "$ref": "#/components/schemas/SessionStatus"
-          },
-          "task": {
-            "$ref": "#/components/schemas/TaskInfo"
-          },
-          "updatedAt": {
-            "type": "string",
-            "format": "date-time",
-            "description": "Wall-clock time the session record was last mutated.\n\nPart of the standard session object per the \"Session Object Structure\"\nsection of `specs/REST-Service/API.md`. Equals `created_at` at\nconstruction and is advanced by every server-side mutation choke point\n(status transitions, event/log appends, liveness refreshes) via\n`InternalSession::touch`."
-          },
-          "vcs": {
-            "$ref": "#/components/schemas/VcsInfo"
-          },
-          "workspace": {
-            "$ref": "#/components/schemas/WorkspaceInfo"
+            "description": "The `outcome:` the session's own report states — `done`, `partial`,\n`blocked` or `failed` — once it has settled with one\n(`specs/Sub-Session-Reporting.md` § \"How the result reaches the\nparent\": \"Triage without opening every report\"). The agent's claim,\nvalidated against that closed vocabulary; `ah session report <id>` has\nAgent Harbor's annotations on it."
           }
         }
       },

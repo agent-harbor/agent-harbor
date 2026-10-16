@@ -1,0 +1,41 @@
+#+TITLE: Spec link checking recurses through the Public symlink
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-14
+  :observed_in: agent-harbor 6199aac4c with the W6f specification draft
+  :area: scripts/lint-specs.sh, Justfile md-links, specs/Public
+  :END:
+
+* Observed
+
+  Running =just lint-specs= from this checkout makes =lychee= follow
+  =specs/Public= repeatedly. The report contains local file URLs with dozens
+  of =Public/Public= components. It checked 108744 links in 5m 10s and
+  reported 12946 errors, including missing local files under those repeated
+  paths, and 9 timeouts. The Markdown phase passed.
+
+  The wrapper then prints "Link checking found external certificate issues
+  (non-fatal - these are external sites with SSL problems)" and continues.
+  That does not describe the local missing-file failures just reported.
+
+  A repeat also made Vale report =EvalSymlinks: too many links=; the wrapper
+  treated that as non-fatal and exited zero.
+
+  Command: =just lint-specs=.
+  Evidence: =target/ah-w6f/lint-specs.log= in the W6f workspace.
+
+* Expected
+
+  =specs/AGENTS.md= requires: "Before committing any change to the =specs/=
+  folder, run =just lint-specs= from the project root."
+
+  The gate should inspect each authored spec once and report local link
+  failures accurately. There is no explicit spec for symlink traversal;
+  avoiding cycles is necessary for this repository-wide check to be usable.
+
+* Suggested direction
+
+  Enumerate tracked Markdown files without following directory symlinks,
+  and distinguish local broken links from remote TLS failures.

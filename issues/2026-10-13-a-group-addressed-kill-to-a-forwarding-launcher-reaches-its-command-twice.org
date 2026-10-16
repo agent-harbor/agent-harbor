@@ -1,0 +1,45 @@
+#+TITLE: A group-addressed kill(2) to a forwarding launcher reaches its command twice
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-13
+  :observed_in: design analysis while closing the path-preservation review's double-forwarding warning (branch fix/unsandboxed-stop-reaps-agent-tree)
+  :area: crates/sandbox-core/src/process/forward_signals.rs
+  :END:
+
+* Observed
+
+  =sandbox-core='s launcher forwarding (=Sandbox::with_launcher_lifecycle=)
+  re-sends SIGHUP, SIGINT and SIGTERM to its command, which keeps the
+  launcher's process group. It now skips a signal the command received
+  itself when that is knowable: a kernel signal (=SI_KERNEL=, sent to the
+  terminal's foreground group) while the command is in the launcher's
+  group, and a tree-wide stop marked =SI_QUEUE= /
+  =ah_proc_contain::walk::TREE_SIGNAL= (the command supervisor, and
+  =ProcessTree::stop=).
+
+  A plain =kill(-pgid, SIGTERM)= from anybody else (a terminal multiplexer
+  closing a pane, a shell's job control, an external supervisor) arrives with
+  =si_code == SI_USER=, exactly like =kill(launcher_pid, SIGTERM)=: the kernel
+  records nothing that tells the two apart. The launcher therefore forwards
+  it, and the command, which was in the group, receives SIGTERM twice.
+
+* Expected
+
+  One termination request reaches the command once (the forwarding module's
+  own rule: a second copy turns one Ctrl-C into two, enough for an
+  interactive agent to exit).
+
+* Options
+
+  - Run the command in a process group of its own and hand it the terminal's
+    foreground (=tcsetpgrp=) while relaying job-control stops as =sudo= does;
+    a group signal to the launcher's group then never reaches the command.
+  - Have every ah-side sender that addresses a group (recorder fallbacks,
+    =ah session stop=) mark its signals the way =TREE_SIGNAL= does.
+
+* Verification needed
+
+  A test that sends =kill(-pgid, SIGTERM)= to a forwarding launcher whose
+  command counts its SIGTERMs, expecting one.

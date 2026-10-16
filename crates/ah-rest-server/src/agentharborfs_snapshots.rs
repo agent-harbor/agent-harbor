@@ -289,7 +289,6 @@ struct SnapshotServiceState {
 
 struct WorkspaceGraph {
     core: FsCore,
-    _backstore_dir: tempfile::TempDir,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -410,6 +409,18 @@ impl BranchMutation {
     }
 }
 
+/// An AHR payload import whose blobs are stored and whose runtime is built,
+/// before its filesystem is mounted and it is registered
+/// ([`AgentHarborFsSnapshotService::register_import`]).
+struct PreparedImport {
+    import_id: String,
+    branch_id: String,
+    org_id: Option<String>,
+    mount_path: PathBuf,
+    source_url: String,
+    runtime: Arc<ImportedBranchRuntime>,
+}
+
 struct ImportedBranch {
     import_id: String,
     branch_id: String,
@@ -443,8 +454,38 @@ struct ImportedBranchRuntime {
     // fallback works off `manifest` directly, so this is dead when FUSE is off.
     #[cfg_attr(not(agentharborfs_fuse), allow(dead_code))]
     nodes: BTreeMap<u64, ImportedNode>,
+    /// Which blobs of the shared store this import may read
+    /// ([`ImportedBranchRuntime::fetch_verified_blob`]).
+    blob_trust: Mutex<ImportBlobTrust>,
     blob_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     evidence: Mutex<ImportEvidenceState>,
+}
+
+/// Which blobs of the server's blob store an import may read as its own.
+///
+/// The store is content-addressed and shared: in a multi-tenant deployment it
+/// holds every tenant's content, and an import's manifest is only its
+/// importer's claim. A hash in it may name another tenant's content, so the
+/// store's holding those bytes proves nothing about the importer
+/// (`specs/Hosted-Tenant-Isolation.md` design rule 12).
+enum ImportBlobTrust {
+    /// A single-user deployment: everything in the store is the one user's,
+    /// so a blob already present is reused rather than fetched again
+    /// (Cross-Machine-Branch-Sharing.md, "Lazy blob fetch").
+    SharedStore,
+    /// A tenant's import reads only the blobs it holds: the ones its upload
+    /// carried, and the ones it fetched from its source and verified.
+    Possessed(BTreeSet<String>),
+}
+
+impl ImportBlobTrust {
+    /// The trust for an import by `org_id` whose upload carried `carried`.
+    fn for_import(org_id: Option<&str>, carried: BTreeSet<String>) -> Self {
+        match org_id {
+            None => Self::SharedStore,
+            Some(_) => Self::Possessed(carried),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -516,13 +557,14 @@ impl AgentHarborFsSnapshotService {
     }
 
     fn ensure_workspace_graph<'a>(
+        &self,
         state: &'a mut SnapshotServiceState,
         workspace_key: &Path,
     ) -> ServerResult<&'a mut WorkspaceGraph> {
         if !state.workspaces.contains_key(workspace_key) {
             state.workspaces.insert(
                 workspace_key.to_path_buf(),
-                WorkspaceGraph::new(workspace_key)?,
+                WorkspaceGraph::new(&self.storage_root, workspace_key)?,
             );
         }
 
@@ -907,10 +949,15 @@ impl AgentHarborFsSnapshotService {
         })
     }
 
+    /// Export `manifest` and its blobs as an AHR file. The blobs of an
+    /// imported branch (`import`) are read through the import, so the export
+    /// carries only blobs the import holds, never bytes the shared store holds
+    /// for another tenant under a hash the import's manifest names.
     fn export_ahr_for_manifest(
         &self,
         manifest: AgentHarborFsManifestResponse,
         include_snapshot: AgentHarborFsAhrIncludeSnapshot,
+        import: Option<&ImportedBranchRuntime>,
     ) -> ServerResult<AgentHarborFsAhrExport> {
         if include_snapshot == AgentHarborFsAhrIncludeSnapshot::Slim {
             return Err(ServerError::NotImplemented(
@@ -956,7 +1003,10 @@ impl AgentHarborFsSnapshotService {
         let mut carried_blobs = 0usize;
         let mut carried_bytes = 0u64;
         for (hash, expected_size) in &unique_blobs {
-            let bytes = self.cas.read_blob(hash).map_err(|err| map_cas_read_error(err, hash))?;
+            let bytes = match import {
+                Some(import) => import.blob_for_hash(hash)?,
+                None => self.cas.read_blob(hash).map_err(|err| map_cas_read_error(err, hash))?,
+            };
             if bytes.len() as u64 != *expected_size {
                 return Err(ServerError::Internal(format!(
                     "AgentHarborFS CAS blob '{}' has {} bytes, manifest expected {}",
@@ -1323,15 +1373,14 @@ impl Default for AgentHarborFsSnapshotService {
 }
 
 impl WorkspaceGraph {
-    fn new(workspace_path: &Path) -> ServerResult<Self> {
-        let backstore_dir = tempfile::tempdir().map_err(|err| {
-            ServerError::Internal(format!("failed to create AgentHarborFS backstore: {}", err))
-        })?;
+    /// The workspace's AgentHarborFS core, over a persistent store under
+    /// `storage_root/stores/` (one per workspace): its snapshots and branches
+    /// survive the server (`AgentHarborFS-Persistence.md`).
+    fn new(storage_root: &Path, workspace_path: &Path) -> ServerResult<Self> {
+        let key = blake3::hash(workspace_path.to_string_lossy().as_bytes());
+        let store = storage_root.join("stores").join(&key.to_hex()[..32]);
         let config = FsConfig {
-            backstore: BackstoreMode::HostFs {
-                root: backstore_dir.path().to_path_buf(),
-                prefer_native_snapshots: false,
-            },
+            backstore: BackstoreMode::Persistent { root: store },
             overlay: OverlayConfig {
                 enabled: true,
                 lower_root: Some(workspace_path.to_path_buf()),
@@ -1343,7 +1392,6 @@ impl WorkspaceGraph {
 
         Ok(Self {
             core: FsCore::new(config).map_err(map_fs_error)?,
-            _backstore_dir: backstore_dir,
         })
     }
 
@@ -1380,7 +1428,7 @@ impl AgentHarborFsSnapshotManager for AgentHarborFsSnapshotService {
             .state
             .lock()
             .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
-        let graph = Self::ensure_workspace_graph(&mut state, &workspace_key)?;
+        let graph = self.ensure_workspace_graph(&mut state, &workspace_key)?;
         let snapshot_id = graph.create_materialized_snapshot(request.name.as_deref())?;
         let metadata = graph.core.snapshot_metadata(snapshot_id).map_err(map_fs_error)?;
         let content_path = self.persist_snapshot_content(graph, snapshot_id)?;
@@ -1528,8 +1576,14 @@ impl AgentHarborFsSnapshotManager for AgentHarborFsSnapshotService {
         let snapshot_id = SnapshotId::from_str(&record.local_id)
             .map_err(|err| ServerError::Internal(format!("invalid stored snapshot id: {}", err)))?;
 
-        if let Some(graph) = state.workspaces.get_mut(&record.workspace_key) {
-            graph.core.snapshot_delete(snapshot_id).map_err(map_fs_error)?;
+        // The workspace's store outlives the server, so its snapshot is
+        // deleted there even when nothing opened the store yet this run.
+        if Path::new(&record.workspace_key).is_dir() {
+            let graph = self.ensure_workspace_graph(&mut state, &record.workspace_key)?;
+            match graph.core.snapshot_delete(snapshot_id) {
+                Ok(()) | Err(agentharborfs_core::FsError::NotFound) => {}
+                Err(err) => return Err(map_fs_error(err)),
+            }
         }
 
         remove_file_if_exists(self.record_path(&record.local_id))?;
@@ -2018,8 +2072,11 @@ impl AgentHarborFsSnapshotManager for AgentHarborFsSnapshotService {
                 .map(|imported| imported.runtime.clone())
                 .collect::<Vec<_>>()
         };
+        // An import's manifest is its uploader's claim: a hash in it is the
+        // tenant's only when the import holds the blob (carried it, or fetched
+        // and verified it from its source).
         for runtime in imported_runtimes {
-            if runtime.manifest.entries.iter().any(|entry| entry.hash == hash) {
+            if runtime.holds_manifest_blob(hash)? {
                 return Ok(true);
             }
         }
@@ -2173,8 +2230,9 @@ impl AgentHarborFsSnapshotManager for AgentHarborFsSnapshotService {
         id: &str,
         include_snapshot: AgentHarborFsAhrIncludeSnapshot,
     ) -> ServerResult<AgentHarborFsAhrExport> {
+        let import = self.import_runtime_for_branch(id)?;
         let manifest = self.branch_manifest(id, &AgentHarborFsManifestQuery::default())?;
-        self.export_ahr_for_manifest(manifest, include_snapshot)
+        self.export_ahr_for_manifest(manifest, include_snapshot, import.as_deref())
     }
 
     fn export_snapshot_ahr(
@@ -2183,7 +2241,7 @@ impl AgentHarborFsSnapshotManager for AgentHarborFsSnapshotService {
         include_snapshot: AgentHarborFsAhrIncludeSnapshot,
     ) -> ServerResult<AgentHarborFsAhrExport> {
         let manifest = self.snapshot_manifest(id, &AgentHarborFsManifestQuery::default())?;
-        self.export_ahr_for_manifest(manifest, include_snapshot)
+        self.export_ahr_for_manifest(manifest, include_snapshot, None)
     }
 
     fn delete_import(
@@ -2381,6 +2439,19 @@ impl AgentHarborFsSnapshotManager for AgentHarborFsSnapshotService {
             )));
         }
         let record = self.valid_share_record(token)?;
+        if record.scope == ShareScope::Branch {
+            if let Some(runtime) = self.import_runtime_for_branch(&record.identifier)? {
+                // As for the tenant's own blob route: a share of an import
+                // grants only the blobs the import holds.
+                return if runtime.holds_manifest_blob(hash)? {
+                    Ok(())
+                } else {
+                    Err(ServerError::Forbidden(
+                        "AgentHarborFS share token is not scoped to this blob".to_string(),
+                    ))
+                };
+            }
+        }
         let query = AgentHarborFsManifestQuery::default();
         let manifest = match record.scope {
             ShareScope::Branch => self.branch_manifest(&record.identifier, &query)?,
@@ -2442,6 +2513,7 @@ impl AgentHarborFsSnapshotService {
             token,
             source_host_id: spec.source_host_id.clone(),
             proxy_mode: spec.proxy_mode.clone(),
+            blob_trust: ImportBlobTrust::for_import(org_id.as_deref(), BTreeSet::new()),
             manifest,
             cas: self.cas.clone(),
         })?);
@@ -2497,6 +2569,23 @@ impl AgentHarborFsSnapshotService {
         source_base_url: Url,
         org_id: Option<String>,
     ) -> ServerResult<CreateAgentHarborFsImportResponse> {
+        let prepared =
+            self.prepare_ahr_import(payload, branch_id, source_url, source_base_url, org_id)?;
+        let mount_session = spawn_import_mount(prepared.runtime.clone(), &prepared.mount_path)?;
+        self.register_import(prepared, mount_session)
+    }
+
+    /// Everything an AHR payload import does before its filesystem is mounted:
+    /// store and verify the payload's blobs, and build the import's runtime over
+    /// its manifest.
+    fn prepare_ahr_import(
+        &self,
+        payload: AhrSnapshotPayload,
+        branch_id: String,
+        source_url: String,
+        source_base_url: Url,
+        org_id: Option<String>,
+    ) -> ServerResult<PreparedImport> {
         let import_id = Uuid::new_v4().to_string();
         let local_branch_id =
             Self::local_import_branch_id(&branch_id, org_id.as_deref(), &import_id);
@@ -2507,6 +2596,13 @@ impl AgentHarborFsSnapshotService {
                 .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
             Self::ensure_import_branch_id_available_locked(&state, &local_branch_id)?;
         }
+        // A manifest that is not a tree is refused before any of its blobs is
+        // stored or pinned (`ImportedBranchRuntime::new` checks it again for
+        // every import kind).
+        validate_import_manifest_shape(&payload.manifest)?;
+        // The blobs this upload proves it holds: each one is stored and
+        // verified against its own hash, and only those count as the import's.
+        let mut carried = BTreeSet::new();
         for blob in payload.blobs.values() {
             if blob.algorithm != "b3" {
                 return Err(ServerError::BadRequest(format!(
@@ -2531,9 +2627,10 @@ impl AgentHarborFsSnapshotService {
                     blob.hash, write.hash
                 )));
             }
+            carried.insert(write.hash);
         }
 
-        for hash in payload.blobs.keys() {
+        for hash in &carried {
             self.cas.pin_blob(hash, &import_id).map_err(|err| {
                 ServerError::Internal(format!("failed to pin AHR snapshot blob: {err}"))
             })?;
@@ -2559,15 +2656,40 @@ impl AgentHarborFsSnapshotService {
             proxy_mode: None,
             manifest: payload.manifest,
             cas: self.cas.clone(),
+            blob_trust: ImportBlobTrust::for_import(org_id.as_deref(), carried),
         })?);
         runtime.set_snapshot_index_evidence(
             read_evidence.index_entries,
             read_evidence.indexed_blob_reads,
         );
-        let mount_session = spawn_import_mount(runtime.clone(), &mount_path)?;
+        Ok(PreparedImport {
+            import_id,
+            branch_id: local_branch_id,
+            org_id,
+            mount_path,
+            source_url,
+            runtime,
+        })
+    }
+
+    /// Make a prepared import visible under its branch id, once its filesystem
+    /// is mounted.
+    fn register_import(
+        &self,
+        prepared: PreparedImport,
+        mount_session: ImportMountSession,
+    ) -> ServerResult<CreateAgentHarborFsImportResponse> {
+        let PreparedImport {
+            import_id,
+            branch_id,
+            org_id,
+            mount_path,
+            source_url,
+            runtime,
+        } = prepared;
         let imported = ImportedBranch {
             import_id: import_id.clone(),
-            branch_id: local_branch_id.clone(),
+            branch_id: branch_id.clone(),
             org_id,
             mount_path: mount_path.clone(),
             runtime,
@@ -2578,13 +2700,13 @@ impl AgentHarborFsSnapshotService {
             .state
             .lock()
             .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
-        Self::ensure_import_branch_id_available_locked(&state, &local_branch_id)?;
-        state.imports_by_branch.insert(local_branch_id.clone(), import_id.clone());
+        Self::ensure_import_branch_id_available_locked(&state, &branch_id)?;
+        state.imports_by_branch.insert(branch_id.clone(), import_id.clone());
         state.imports.insert(import_id.clone(), imported);
 
         Ok(CreateAgentHarborFsImportResponse {
             import_id,
-            branch_id: local_branch_id,
+            branch_id,
             mount_path: mount_path.to_string_lossy().to_string(),
             source_url,
         })
@@ -3189,25 +3311,31 @@ fn materialize_static_import_tree(
         let target = mount_path.join(&relative);
         match entry.kind {
             AgentHarborFsManifestEntryKind::Directory => {
-                fs::create_dir_all(&target).map_err(|err| {
-                    ServerError::Internal(format!(
-                        "failed to create AgentHarborFS static import directory '{}': {err}",
-                        target.display()
-                    ))
-                })?;
+                create_static_import_dir(mount_path, Path::new(&relative))?;
                 dirs.push((target, readonly_dir_mode(entry.mode)));
             }
             AgentHarborFsManifestEntryKind::File => {
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|err| {
-                        ServerError::Internal(format!(
-                            "failed to create AgentHarborFS static import parent '{}': {err}",
-                            parent.display()
-                        ))
-                    })?;
+                if let Some(parent) = Path::new(&relative).parent() {
+                    create_static_import_dir(mount_path, parent)?;
                 }
                 let bytes = runtime.fetch_verified_blob(&entry)?;
-                fs::write(&target, bytes).map_err(|err| {
+                // `create_new` (O_CREAT|O_EXCL) never follows a link already at
+                // the target, and `create_static_import_dir` created every
+                // ancestor as a directory without following a link.
+                // `validate_import_manifest_shape` already refused a manifest
+                // that puts an entry under a symlink entry; these keep a write
+                // from leaving the mount even when the filesystem resolves a
+                // path the manifest check could not see as the same entry.
+                let mut file =
+                    fs::OpenOptions::new().write(true).create_new(true).open(&target).map_err(
+                        |err| {
+                            ServerError::Internal(format!(
+                                "failed to create AgentHarborFS static import file '{}': {err}",
+                                target.display()
+                            ))
+                        },
+                    )?;
+                std::io::Write::write_all(&mut file, &bytes).map_err(|err| {
                     ServerError::Internal(format!(
                         "failed to write AgentHarborFS static import file '{}': {err}",
                         target.display()
@@ -3225,13 +3353,8 @@ fn materialize_static_import_tree(
                 })?;
             }
             AgentHarborFsManifestEntryKind::Symlink => {
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|err| {
-                        ServerError::Internal(format!(
-                            "failed to create AgentHarborFS static import parent '{}': {err}",
-                            parent.display()
-                        ))
-                    })?;
+                if let Some(parent) = Path::new(&relative).parent() {
+                    create_static_import_dir(mount_path, parent)?;
                 }
                 let bytes = runtime.fetch_verified_blob(&entry)?;
                 std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&bytes), &target).map_err(
@@ -3254,6 +3377,61 @@ fn materialize_static_import_tree(
                 path.display()
             ))
         })?;
+    }
+    Ok(())
+}
+
+/// Create the directory `relative` of a static import under `root`, one
+/// component at a time, and refuse any component that already exists as
+/// anything but a real directory.
+///
+/// [`validate_import_manifest_shape`] refuses an entry under a symlink entry by
+/// comparing manifest paths exactly, but a filesystem can resolve two
+/// spellings to one directory entry. On a case-insensitive filesystem, the
+/// macOS default and the host where this fallback runs, a symlink entry `A`
+/// and a file entry `a/x` pass that check, and `fs::create_dir_all` would then
+/// accept `a` (the link, followed) and the file would be written wherever `A`
+/// points. `fs::symlink_metadata` is `lstat(2)`: it describes a link itself,
+/// never its target, so a link reached under any spelling is refused here. A
+/// missing component is created with `fs::create_dir` (`mkdir(2)`), which fails
+/// on anything already at that name rather than following it. Nothing else
+/// writes into a static import while it is materialized.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn create_static_import_dir(root: &Path, relative: &Path) -> ServerResult<()> {
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(ServerError::BadRequest(format!(
+                "invalid AgentHarborFS import path '{}'",
+                relative.display()
+            )));
+        };
+        current.push(name);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(ServerError::BadRequest(format!(
+                    "AgentHarborFS import path '{}' passes through '{}', which is not a \
+                     directory of the import",
+                    relative.display(),
+                    current.display()
+                )));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&current).map_err(|err| {
+                    ServerError::Internal(format!(
+                        "failed to create AgentHarborFS static import directory '{}': {err}",
+                        current.display()
+                    ))
+                })?;
+            }
+            Err(err) => {
+                return Err(ServerError::Internal(format!(
+                    "failed to inspect AgentHarborFS static import path '{}': {err}",
+                    current.display()
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -3400,10 +3578,15 @@ struct ImportedBranchRuntimeConfig {
     proxy_mode: Option<String>,
     manifest: AgentHarborFsManifestResponse,
     cas: DiskBlobStore,
+    /// Which blobs of the shared store the import may read: for a tenant's
+    /// import, the ones its own upload carried (none for an import fetched
+    /// lazily from its source).
+    blob_trust: ImportBlobTrust,
 }
 
 impl ImportedBranchRuntime {
     fn new(config: ImportedBranchRuntimeConfig) -> ServerResult<Self> {
+        validate_import_manifest_shape(&config.manifest)?;
         let nodes = imported_manifest_tree(&config.manifest)?;
         Ok(Self {
             import_id: config.import_id,
@@ -3416,9 +3599,54 @@ impl ImportedBranchRuntime {
             manifest: config.manifest,
             cas: config.cas,
             nodes,
+            blob_trust: Mutex::new(config.blob_trust),
             blob_locks: Mutex::new(HashMap::new()),
             evidence: Mutex::new(ImportEvidenceState::default()),
         })
+    }
+
+    /// Whether this import holds `hash` ([`ImportBlobTrust`]): for a tenant's
+    /// import, its upload carried it or it fetched it from its source and
+    /// verified it.
+    fn possesses(&self, hash: &str) -> ServerResult<bool> {
+        let trust = self.blob_trust.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &*trust {
+            ImportBlobTrust::SharedStore => {
+                self.cas.has_blob(hash).map_err(|err| map_cas_read_error(err, hash))
+            }
+            ImportBlobTrust::Possessed(held) => Ok(held.contains(hash)),
+        }
+    }
+
+    /// Whether `hash` is a blob of this import's manifest that the import
+    /// holds: what the import may hand out as its own (the blob route, a
+    /// share of the import).
+    fn holds_manifest_blob(&self, hash: &str) -> ServerResult<bool> {
+        if !self.file_entries().iter().any(|entry| entry.hash == hash) {
+            return Ok(false);
+        }
+        self.possesses(hash)
+    }
+
+    fn record_possession(&self, hash: &str) {
+        let mut trust = self.blob_trust.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let ImportBlobTrust::Possessed(held) = &mut *trust {
+            held.insert(hash.to_string());
+        }
+    }
+
+    /// The bytes of the manifest entry with `hash`, read the way
+    /// [`Self::fetch_verified_blob`] reads them.
+    fn blob_for_hash(&self, hash: &str) -> ServerResult<Vec<u8>> {
+        let entry = self
+            .file_entries()
+            .into_iter()
+            .find(|entry| entry.hash == hash)
+            .cloned()
+            .ok_or_else(|| {
+                ServerError::NotFound(format!("AgentHarborFS blob '{hash}' not found"))
+            })?;
+        self.fetch_verified_blob(&entry)
     }
 
     fn manifest_blob_hashes(&self) -> Vec<String> {
@@ -3479,12 +3707,10 @@ impl ImportedBranchRuntime {
         let mut blobs_fetched = 0usize;
         let mut bytes_fetched = 0u64;
         let mut missing_blobs = Vec::new();
+        // What this import holds, never what the shared store holds: the
+        // store's presence of another tenant's blob is not this import's.
         for entry in &file_entries {
-            if self
-                .cas
-                .has_blob(&entry.hash)
-                .map_err(|err| map_cas_read_error(err, &entry.hash))?
-            {
+            if self.possesses(&entry.hash)? {
                 blobs_fetched += 1;
                 bytes_fetched += entry.size;
             } else {
@@ -3559,11 +3785,7 @@ impl ImportedBranchRuntime {
             return Ok(false);
         }
         for entry in self.file_entries() {
-            if !self
-                .cas
-                .has_blob(&entry.hash)
-                .map_err(|err| map_cas_read_error(err, &entry.hash))?
-            {
+            if !self.possesses(&entry.hash)? {
                 return Ok(false);
             }
         }
@@ -3579,11 +3801,7 @@ impl ImportedBranchRuntime {
         let mut already_local_blobs = 0usize;
         let mut bytes_fetched = 0u64;
         for entry in &entries {
-            if self
-                .cas
-                .has_blob(&entry.hash)
-                .map_err(|err| map_cas_read_error(err, &entry.hash))?
-            {
+            if self.possesses(&entry.hash)? {
                 already_local_blobs += 1;
                 continue;
             }
@@ -3644,12 +3862,18 @@ impl ImportedBranchRuntime {
         selected.into_values().take(limit).collect()
     }
 
+    /// The verified bytes of a manifest entry, for this import.
+    ///
+    /// A blob is read from the shared store only when this import possesses
+    /// it ([`Self::possesses`]). Otherwise it is fetched from the import's
+    /// source and verified, even when the store already holds those bytes
+    /// because another tenant stored them: a manifest hash the importer never
+    /// carried must not become the importer's
+    /// (`specs/Hosted-Tenant-Isolation.md` design rule 12).
+    /// An offline AHR import has no source to fetch from, so an uncarried blob
+    /// is refused.
     fn fetch_verified_blob(&self, entry: &AgentHarborFsManifestEntry) -> ServerResult<Vec<u8>> {
-        if self
-            .cas
-            .has_blob(&entry.hash)
-            .map_err(|err| map_cas_read_error(err, &entry.hash))?
-        {
+        if self.possesses(&entry.hash)? {
             self.record_local_hit();
             return self
                 .cas
@@ -3671,11 +3895,7 @@ impl ImportedBranchRuntime {
                 "AgentHarborFS import blob single-flight lock poisoned".to_string(),
             )
         })?;
-        if self
-            .cas
-            .has_blob(&entry.hash)
-            .map_err(|err| map_cas_read_error(err, &entry.hash))?
-        {
+        if self.possesses(&entry.hash)? {
             self.record_local_hit();
             return self
                 .cas
@@ -3777,6 +3997,7 @@ impl ImportedBranchRuntime {
         self.cas.pin_blob(&entry.hash, &self.import_id).map_err(|err| {
             ServerError::Internal(format!("failed to pin imported AgentHarborFS blob: {err}"))
         })?;
+        self.record_possession(&entry.hash);
         self.record_verified(entry.hash.clone(), bytes.len() as u64);
         Ok(bytes)
     }
@@ -3932,6 +4153,46 @@ fn ensure_import_parent_dirs(
             path_to_ino.insert(child_path.clone(), ino);
         }
         current = child_path;
+    }
+    Ok(())
+}
+
+/// Refuse an import manifest whose tree cannot be materialized without
+/// writing through a link.
+///
+/// A manifest is the importer's claim. One that names `a` as a symlink to a
+/// directory outside the import and then `a/x` as a file would, on a server
+/// without FUSE, write `a/x` through the link
+/// (`materialize_static_import_tree`), outside the import's mount. So every
+/// path names exactly one entry, and every entry's ancestors are directories:
+/// never a file or a symlink entry.
+fn validate_import_manifest_shape(manifest: &AgentHarborFsManifestResponse) -> ServerResult<()> {
+    let mut kinds = HashMap::<&str, &AgentHarborFsManifestEntryKind>::new();
+    for entry in &manifest.entries {
+        normalize_manifest_entry_path(&entry.path)?;
+        if kinds.insert(entry.path.as_str(), &entry.kind).is_some() {
+            return Err(ServerError::BadRequest(format!(
+                "AgentHarborFS import manifest names '{}' more than once",
+                entry.path
+            )));
+        }
+    }
+    for entry in &manifest.entries {
+        let mut ancestor = entry.path.as_str();
+        while let Some((parent, _)) = ancestor.rsplit_once('/') {
+            let kind = match kinds.get(parent) {
+                Some(AgentHarborFsManifestEntryKind::Symlink) => Some("symlink"),
+                Some(AgentHarborFsManifestEntryKind::File) => Some("file"),
+                Some(AgentHarborFsManifestEntryKind::Directory) | None => None,
+            };
+            if let Some(kind) = kind {
+                return Err(ServerError::BadRequest(format!(
+                    "AgentHarborFS import manifest entry '{}' lies under the {kind} entry '{parent}'",
+                    entry.path
+                )));
+            }
+            ancestor = parent;
+        }
     }
     Ok(())
 }
@@ -5615,6 +5876,56 @@ mod tests {
         assert_eq!(legacy.token.as_deref(), Some("url-token"));
     }
 
+    /// The service's workspace cores are persistent stores under its storage
+    /// root: a snapshot taken by one service instance is deleted from the
+    /// store by the next one, so nothing accumulates across restarts.
+    #[test]
+    fn a_restarted_service_deletes_snapshots_from_the_persistent_store() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let storage = tempfile::tempdir().expect("storage tempdir");
+        fs::write(workspace.path().join("file.txt"), b"content\n").expect("write workspace file");
+        let request = |name: &str| CreateAgentHarborFsSnapshot {
+            workspace_path: workspace.path().to_string_lossy().to_string(),
+            session_id: None,
+            branch_id: None,
+            name: Some(name.to_string()),
+            org_id: None,
+        };
+        let (first, second) = {
+            let service =
+                AgentHarborFsSnapshotService::new_with_storage_root(storage.path().to_path_buf())
+                    .expect("service");
+            let first = service.create_snapshot(request("first")).expect("first snapshot");
+            let second = service.create_snapshot(request("second")).expect("second snapshot");
+            (first, second)
+        };
+        let stores = storage.path().join("stores");
+        assert_eq!(fs::read_dir(&stores).expect("stores dir").count(), 1);
+        let store = fs::read_dir(&stores).unwrap().next().unwrap().unwrap().path();
+
+        let service =
+            AgentHarborFsSnapshotService::new_with_storage_root(storage.path().to_path_buf())
+                .expect("restarted service");
+        service.delete_snapshot(&first.id).expect("delete the first snapshot");
+        drop(service);
+
+        // Only the second snapshot is left in the store.
+        let core = FsCore::new(FsConfig {
+            backstore: BackstoreMode::Persistent { root: store },
+            overlay: OverlayConfig {
+                enabled: true,
+                lower_root: Some(fs::canonicalize(workspace.path()).unwrap()),
+                materialization: MaterializationMode::Eager,
+                ..OverlayConfig::default()
+            },
+            ..FsConfig::default()
+        })
+        .expect("reopen the workspace store");
+        let ids: Vec<String> =
+            core.snapshot_list().into_iter().map(|(id, _)| id.to_string()).collect();
+        assert_eq!(ids, vec![second.id.clone()]);
+    }
+
     #[test]
     fn deleting_branch_revokes_share_tokens_for_deleted_branch() {
         let workspace = tempfile::tempdir().expect("workspace tempdir");
@@ -5697,6 +6008,7 @@ mod tests {
                 proxy_mode: None,
                 manifest,
                 cas: service.cas.clone(),
+                blob_trust: ImportBlobTrust::Possessed(BTreeSet::new()),
             })
             .expect("import runtime"),
         );
@@ -5753,6 +6065,444 @@ mod tests {
             !state.share_token_hashes_by_id.contains_key(&token_id),
             "delete_import must remove stale imported-branch token id index entries"
         );
+    }
+
+    /// A file, directory or symlink of an S1 test payload: its manifest kind,
+    /// its bytes, and whether the payload carries them.
+    struct S1Entry<'a> {
+        path: &'a str,
+        kind: AgentHarborFsManifestEntryKind,
+        bytes: &'a [u8],
+        carried: bool,
+    }
+
+    /// An uploaded AHR payload: a manifest naming `entries`, carrying the blobs
+    /// of the entries marked `carried`. The manifest is the uploader's claim;
+    /// nothing ties its hashes to the bytes it carries.
+    fn s1_payload(source_id: &str, entries: &[S1Entry<'_>]) -> AhrSnapshotPayload {
+        let manifest_entries = entries
+            .iter()
+            .map(|entry| AgentHarborFsManifestEntry {
+                path: entry.path.to_string(),
+                kind: entry.kind.clone(),
+                hash: blake3::hash(entry.bytes).to_hex().to_string(),
+                size: entry.bytes.len() as u64,
+                mode: match entry.kind {
+                    AgentHarborFsManifestEntryKind::Directory => 0o755,
+                    AgentHarborFsManifestEntryKind::Symlink => 0o777,
+                    AgentHarborFsManifestEntryKind::File => 0o644,
+                },
+                uid: None,
+                gid: None,
+                mtime_nanos: None,
+            })
+            .collect::<Vec<_>>();
+        let blobs = entries
+            .iter()
+            .filter(|entry| entry.carried)
+            .map(|entry| {
+                let hash = blake3::hash(entry.bytes).to_hex().to_string();
+                (
+                    hash.clone(),
+                    SnapshotBlobPayload {
+                        algorithm: "b3".to_string(),
+                        hash,
+                        bytes: entry.bytes.to_vec(),
+                    },
+                )
+            })
+            .collect();
+        AhrSnapshotPayload {
+            manifest: AgentHarborFsManifestResponse {
+                version: 1,
+                source_kind: "branch".to_string(),
+                source_id: source_id.to_string(),
+                snapshot_id: format!("s1-snapshot-{source_id}"),
+                algorithm: "b3".to_string(),
+                manifest_hash: format!("s1-manifest-{source_id}"),
+                total_entries: manifest_entries.len(),
+                entries: manifest_entries,
+                next_cursor: None,
+            },
+            blobs,
+            index: Default::default(),
+            read_evidence: Default::default(),
+        }
+    }
+
+    /// The mount session of an import a test registers without a filesystem
+    /// mount (import mounts are not implemented on Windows).
+    fn s1_unmounted_session() -> ImportMountSession {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            ImportMountSession::MaterializedDirectory
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            ImportMountSession
+        }
+    }
+
+    /// `POST /api/v1/agentharborfs/imports/ahr` for `org_id`, through the
+    /// production upload path up to the filesystem mount.
+    fn s1_upload(
+        service: &AgentHarborFsSnapshotService,
+        payload: AhrSnapshotPayload,
+        org_id: &str,
+    ) -> ServerResult<CreateAgentHarborFsImportResponse> {
+        let branch_id = branch_id_for_ahr_payload(&payload);
+        let source_url = format!("agent-harbor://fs/ahr/{}", payload.manifest.manifest_hash);
+        let prepared = service.prepare_ahr_import(
+            payload,
+            branch_id,
+            source_url,
+            offline_ahr_source_url()?,
+            Some(org_id.to_string()),
+        )?;
+        service.register_import(prepared, s1_unmounted_session())
+    }
+
+    /// Batch S1, item 2 (`specs/Hosted-Tenant-Isolation.md` design rule 12):
+    /// an uploaded AHR manifest credits its uploader only with the blobs the
+    /// upload carried. Org B uploads a manifest naming the hash of org A's
+    /// content, which org B never had; the blob store holds those bytes (org A
+    /// stored them), and no route may hand them, or their presence, to org B.
+    #[test]
+    fn an_uploaded_ahr_manifest_reads_only_the_blobs_its_upload_carried() {
+        let storage = tempfile::tempdir().expect("storage tempdir");
+        let service =
+            AgentHarborFsSnapshotService::new_with_storage_root(storage.path().join("service"))
+                .expect("service");
+        let secret: &[u8] = b"S1: org A's secret content\n";
+        let secret_hash = blake3::hash(secret).to_hex().to_string();
+        let own: &[u8] = b"S1: org B's own content\n";
+        let own_hash = blake3::hash(own).to_hex().to_string();
+
+        // Org A stores its content: a full AHR import of its own.
+        let org_a = s1_upload(
+            &service,
+            s1_payload(
+                "s1-org-a",
+                &[S1Entry {
+                    path: "secret.txt",
+                    kind: AgentHarborFsManifestEntryKind::File,
+                    bytes: secret,
+                    carried: true,
+                }],
+            ),
+            "org-a",
+        )
+        .expect("org A imports its own content");
+        // Org B names org A's hash without carrying it, beside a file it does carry.
+        let org_b = s1_upload(
+            &service,
+            s1_payload(
+                "s1-org-b",
+                &[
+                    S1Entry {
+                        path: "stolen.txt",
+                        kind: AgentHarborFsManifestEntryKind::File,
+                        bytes: secret,
+                        carried: false,
+                    },
+                    S1Entry {
+                        path: "own.txt",
+                        kind: AgentHarborFsManifestEntryKind::File,
+                        bytes: own,
+                        carried: true,
+                    },
+                ],
+            ),
+            "org-b",
+        )
+        .expect("org B's upload is accepted (a slim payload is legitimate)");
+
+        let mut leaks = Vec::new();
+        // `GET /api/v1/agentharborfs/blobs/b3/{hash}` for org B.
+        if service
+            .blob_visible_to_tenant("b3", &secret_hash, "org-b", false)
+            .expect("blob visibility")
+        {
+            leaks.push("the blob route serves org A's blob to org B".to_string());
+        }
+        // `GET /api/v1/agentharborfs/branches/{id}/ahr` of org B's import.
+        match service.export_branch_ahr(&org_b.branch_id, AgentHarborFsAhrIncludeSnapshot::Full) {
+            Ok(export) => {
+                let staged = tempfile::NamedTempFile::new().expect("stage the export");
+                fs::write(staged.path(), &export.bytes).expect("write the export");
+                let carried = AhrSnapshotPayloadReader::new(staged.path())
+                    .read_payload()
+                    .expect("read the export")
+                    .expect("the export carries a payload");
+                if carried.blobs.contains_key(&secret_hash) {
+                    leaks.push("org B's import exports org A's blob".to_string());
+                }
+            }
+            Err(error) => {
+                assert!(
+                    error.to_string().contains("not carried"),
+                    "the export must refuse because the blob was never carried: {error}"
+                );
+            }
+        }
+        // `GET /api/v1/agentharborfs/branches/{id}/status`: a presence oracle.
+        let status = service.branch_status(&org_b.branch_id).expect("org B's import status");
+        if !status.fetch.missing_blobs.contains(&secret_hash) {
+            leaks.push(format!(
+                "org B's import status reports org A's blob as present: {:?}",
+                status.fetch
+            ));
+        }
+        // `POST /api/v1/agentharborfs/branches/{id}/prefetch`: the same oracle.
+        match service.prefetch_branch(&org_b.branch_id, &AgentHarborFsPrefetchRequest::default()) {
+            Ok(prefetch) if prefetch.already_local_blobs > 1 => leaks.push(format!(
+                "org B's prefetch counts org A's blob as already local: {prefetch:?}"
+            )),
+            Ok(_) => {}
+            Err(error) => assert!(
+                error.to_string().contains("not carried"),
+                "the prefetch must fail only because the blob was never carried: {error}"
+            ),
+        }
+        // A branch-scoped share capability over org B's import, used for the
+        // blob route. `create_share` does not issue one for an import branch
+        // today, so the capability is installed the way
+        // `deleting_import_revokes_share_tokens_for_imported_branch` installs
+        // it; what is under test is what such a capability grants.
+        let share_token = "s1-import-share-token";
+        {
+            let token_hash = share_token_hash(share_token);
+            let mut state = service.state.lock().expect("snapshot service state");
+            state
+                .share_token_hashes_by_id
+                .insert(share_token_id_from_hash(&token_hash), token_hash.clone());
+            state.share_tokens_by_hash.insert(
+                token_hash,
+                ShareTokenRecord {
+                    scope: ShareScope::Branch,
+                    identifier: org_b.branch_id.clone(),
+                    org_id: Some("org-b".to_string()),
+                    expires_at_unix_ms: AgentHarborFsSnapshotService::now_unix_ms() + 300_000,
+                    revoked: false,
+                },
+            );
+        }
+        if service.authorize_share_blob(share_token, "b3", &secret_hash).is_ok() {
+            leaks.push("org B's share of its import authorizes org A's blob".to_string());
+        }
+        assert!(
+            leaks.is_empty(),
+            "an uploaded manifest made org A's content readable by org B:\n{}",
+            leaks.join("\n")
+        );
+
+        // Controls: each organization still reads what it actually stored.
+        assert!(
+            service
+                .blob_visible_to_tenant("b3", &secret_hash, "org-a", false)
+                .expect("blob visibility"),
+            "org A must read its own blob"
+        );
+        assert!(
+            service
+                .blob_visible_to_tenant("b3", &own_hash, "org-b", false)
+                .expect("blob visibility"),
+            "org B must read the blob its upload carried"
+        );
+        service
+            .authorize_share_blob(share_token, "b3", &own_hash)
+            .expect("org B's share authorizes the blob it carried");
+        let status_a = service.branch_status(&org_a.branch_id).expect("org A's import status");
+        assert!(
+            status_a.fetch.missing_blobs.is_empty(),
+            "org A's carried blob is present: {:?}",
+            status_a.fetch
+        );
+    }
+
+    /// Batch S1, item 2: an import manifest whose entry lies under a symlink
+    /// entry is refused before anything is materialized. Writing `link/x`
+    /// through `link -> <dir>` would follow the link out of the import's mount.
+    #[test]
+    fn an_import_manifest_entry_under_a_symlink_entry_is_refused() {
+        let storage = tempfile::tempdir().expect("storage tempdir");
+        let service =
+            AgentHarborFsSnapshotService::new_with_storage_root(storage.path().join("service"))
+                .expect("service");
+        let outside = tempfile::tempdir().expect("a directory outside the import");
+        let target = outside.path().to_string_lossy().to_string();
+        for (label, entries) in [
+            (
+                "file under a symlink",
+                vec![
+                    S1Entry {
+                        path: "link",
+                        kind: AgentHarborFsManifestEntryKind::Symlink,
+                        bytes: target.as_bytes(),
+                        carried: true,
+                    },
+                    S1Entry {
+                        path: "link/escaped.txt",
+                        kind: AgentHarborFsManifestEntryKind::File,
+                        bytes: b"S1: written through the link\n",
+                        carried: true,
+                    },
+                ],
+            ),
+            (
+                "file under a file",
+                vec![
+                    S1Entry {
+                        path: "plain",
+                        kind: AgentHarborFsManifestEntryKind::File,
+                        bytes: b"S1: a file\n",
+                        carried: true,
+                    },
+                    S1Entry {
+                        path: "plain/child.txt",
+                        kind: AgentHarborFsManifestEntryKind::File,
+                        bytes: b"S1: a child of a file\n",
+                        carried: true,
+                    },
+                ],
+            ),
+            (
+                "the same path twice",
+                vec![
+                    S1Entry {
+                        path: "twice",
+                        kind: AgentHarborFsManifestEntryKind::Directory,
+                        bytes: b"twice",
+                        carried: false,
+                    },
+                    S1Entry {
+                        path: "twice",
+                        kind: AgentHarborFsManifestEntryKind::Symlink,
+                        bytes: target.as_bytes(),
+                        carried: true,
+                    },
+                ],
+            ),
+        ] {
+            let uploaded = s1_upload(&service, s1_payload("s1-symlink", &entries), "org-b");
+            let error = uploaded.expect_err(&format!(
+                "an import manifest with a {label} must be refused"
+            ));
+            assert!(
+                matches!(error, ServerError::BadRequest(_)),
+                "the {label} refusal is the uploader's error: {error:?}"
+            );
+            for entry in entries.iter().filter(|entry| entry.carried) {
+                let hash = blake3::hash(entry.bytes).to_hex().to_string();
+                assert!(
+                    !service.cas.has_blob(&hash).expect("query the blob store"),
+                    "the refused {label} manifest stored its blob for '{}'",
+                    entry.path
+                );
+            }
+        }
+    }
+
+    /// Batch S1, item 2, on a server without FUSE
+    /// (`materialize_static_import_tree`): an uploaded manifest that places a
+    /// file under a symlink entry pointing outside the import never writes
+    /// there.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn static_import_materialization_never_writes_through_a_symlink() {
+        let storage = tempfile::tempdir().expect("storage tempdir");
+        let service =
+            AgentHarborFsSnapshotService::new_with_storage_root(storage.path().join("service"))
+                .expect("service");
+        let outside = tempfile::tempdir().expect("a directory outside the import");
+        let target = outside.path().to_string_lossy().to_string();
+        let payload = s1_payload(
+            "s1-static",
+            &[
+                S1Entry {
+                    path: "link",
+                    kind: AgentHarborFsManifestEntryKind::Symlink,
+                    bytes: target.as_bytes(),
+                    carried: true,
+                },
+                S1Entry {
+                    path: "link/escaped.txt",
+                    kind: AgentHarborFsManifestEntryKind::File,
+                    bytes: b"S1: written through the link\n",
+                    carried: true,
+                },
+            ],
+        );
+        let result = s1_upload(&service, payload, "org-b").and_then(|imported| {
+            let runtime = service
+                .import_runtime_for_branch(&imported.branch_id)?
+                .expect("the import is registered");
+            materialize_static_import_tree(runtime, Path::new(&imported.mount_path))
+        });
+        assert!(
+            !outside.path().join("escaped.txt").exists(),
+            "the import wrote outside its mount: {result:?}"
+        );
+        assert!(result.is_err(), "the escaping manifest must be refused");
+    }
+
+    /// Batch S1, item 2, the materialization's own guard: a static import
+    /// never writes through a link it meets on disk, even when the manifest is
+    /// valid. On a case-insensitive filesystem (the macOS default) a symlink
+    /// entry `A` and a file entry `a/x` pass `validate_import_manifest_shape`,
+    /// which compares paths exactly, and the filesystem then resolves `a` to
+    /// the link. The test reproduces that resolution on any filesystem by
+    /// placing the link at `a` itself before materializing the valid manifest
+    /// `a/x`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn static_import_materialization_never_follows_a_link_on_disk() {
+        let storage = tempfile::tempdir().expect("storage tempdir");
+        let service =
+            AgentHarborFsSnapshotService::new_with_storage_root(storage.path().join("service"))
+                .expect("service");
+        let outside = tempfile::tempdir().expect("a directory outside the import");
+        for (label, path) in [
+            ("a parent", "a/escaped.txt"),
+            ("a grandparent", "a/b/escaped.txt"),
+        ] {
+            let imported = s1_upload(
+                &service,
+                s1_payload(
+                    &format!("s1-aliased-{}", path.matches('/').count()),
+                    &[S1Entry {
+                        path,
+                        kind: AgentHarborFsManifestEntryKind::File,
+                        bytes: b"S1: written through an aliased link\n",
+                        carried: true,
+                    }],
+                ),
+                "org-b",
+            )
+            .expect("the manifest is a valid tree");
+            let mount = PathBuf::from(&imported.mount_path);
+            fs::create_dir_all(&mount).expect("create the import root");
+            std::os::unix::fs::symlink(outside.path(), mount.join("a"))
+                .expect("place the aliasing link");
+            let runtime = service
+                .import_runtime_for_branch(&imported.branch_id)
+                .expect("look up the import")
+                .expect("the import is registered");
+            let result = materialize_static_import_tree(runtime, &mount);
+            let escaped = fs::read_dir(outside.path())
+                .expect("list the outside directory")
+                .map(|entry| entry.expect("outside entry").path())
+                .collect::<Vec<_>>();
+            assert!(
+                escaped.is_empty(),
+                "materializing through {label} link wrote outside the import: {escaped:?} \
+                 ({result:?})"
+            );
+            assert!(
+                matches!(result, Err(ServerError::BadRequest(_))),
+                "a path through {label} link is the manifest's error: {result:?}"
+            );
+        }
     }
 
     #[test]

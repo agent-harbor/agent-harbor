@@ -370,6 +370,10 @@ pub struct ConfigResult {
     pub clamped_keys: crate::security_floor::ClampedConsumerKeys,
     /// What the substitution changed in `config.sandbox`.
     pub sandbox_clamp: crate::security_floor::SandboxClampReport,
+    /// Every layer of this resolution, lowest precedence first, with its scope,
+    /// trust tier and origin: the input of the catalogs that merge named
+    /// entries across layers (`[sandbox-profiles]`, `[execution-profiles]`).
+    pub effective: ah_config_types::sandbox_profiles::EffectiveConfig,
     /// The workspace this resolution ran in and its configuration source — the
     /// one `.agents/workspace.toml` merged at the workspace-file scope, or why
     /// none was. `None` outside any workspace. Reported by `ah config --explain`
@@ -458,6 +462,88 @@ fn warn_about_workspace_source(source: &WorkspaceSource) {
         // A closed stderr must not fail configuration loading.
         let _ = writeln!(std::io::stderr().lock(), "{message}");
     }
+}
+
+/// Where the "file left behind" notice records that it was shown:
+/// `<local data dir>/agent-harbor/notices`. Data directories keep their
+/// per-platform location whatever `user-config-location` says
+/// (`specs/Configuration.md`), so the record does not move with the switch.
+fn stranded_notice_marker_dir() -> Option<PathBuf> {
+    ah_core::user_home::resolve_effective_local_data_dir()
+        .map(|dir| dir.join("agent-harbor").join("notices"))
+}
+
+/// The one-time notice of `specs/Configuration.md` §"Choosing the user
+/// configuration location": when `user-config-location` moved the user file
+/// and the old per-platform file exists and is non-empty, name it once, so a
+/// value left behind there is not silently lost.
+///
+/// "Once" is recorded per (old file, resolved file) pair by a marker file in
+/// `marker_dir`; without a usable marker directory the notice falls back to
+/// once per process. Standard error, because configuration is resolved before
+/// logging exists.
+fn notice_stranded_platform_config(
+    paths: &config_core::paths::Paths,
+    marker_dir: Option<&std::path::Path>,
+) {
+    static SHOWN_THIS_PROCESS: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if SHOWN_THIS_PROCESS.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    if write_stranded_notice(paths, marker_dir, &mut std::io::stderr().lock()) {
+        SHOWN_THIS_PROCESS.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// [`notice_stranded_platform_config`] without the per-process guard: writes
+/// the notice to `sink` unless the marker records that it was already shown,
+/// records the marker, and returns whether it wrote.
+fn write_stranded_notice(
+    paths: &config_core::paths::Paths,
+    marker_dir: Option<&std::path::Path>,
+    sink: &mut dyn std::io::Write,
+) -> bool {
+    use sha2::Digest as _;
+
+    let (_, reason) = config_core::paths::resolve_user_config_path_with_reason(&paths.system);
+    let Some(stranded) = config_core::paths::stranded_platform_user_config(&paths.user, &reason)
+    else {
+        return false;
+    };
+
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(stranded.as_os_str().as_encoded_bytes());
+    hasher.update([0]);
+    hasher.update(paths.user.as_os_str().as_encoded_bytes());
+    let marker = marker_dir.map(|dir| {
+        dir.join(format!(
+            "user-config-location-{}",
+            hex::encode(hasher.finalize())
+        ))
+    });
+    if marker.as_deref().is_some_and(std::path::Path::exists) {
+        return false;
+    }
+
+    // A closed stderr must not fail configuration loading.
+    let _ = writeln!(
+        sink,
+        "notice: the user configuration file is now {} ({reason}); {} still holds settings \
+         and is no longer read. Move what you need into the new file. \
+         (`ah config --explain` shows this again.)",
+        paths.user.display(),
+        stranded.display()
+    );
+    if let Some(marker) = marker {
+        // Best effort: an unwritable marker only means the notice may repeat.
+        let _ = marker
+            .parent()
+            .map(std::fs::create_dir_all)
+            .transpose()
+            .and_then(|_| std::fs::write(&marker, stranded.as_os_str().as_encoded_bytes()));
+    }
+    true
 }
 
 /// Load and merge configuration from all sources (system, user, repo, repo-user, env, CLI)
@@ -562,6 +648,10 @@ fn resolve_layers(
         paths.cli_config = Some(PathBuf::from(config_path));
     }
 
+    // A per-platform user file left behind by a `user-config-location` switch
+    // is never read again; say so once rather than lose it silently.
+    notice_stranded_platform_config(&paths, stranded_notice_marker_dir().as_deref());
+
     // The workspace's one configuration source.
     if let Some(resolution) = &workspace {
         warn_about_workspace_source(&resolution.source);
@@ -637,6 +727,10 @@ fn resolve_layers(
         report
     };
 
+    // The layers themselves, for the catalogs that merge named entries across
+    // them (sandbox profiles, execution profiles), taken before `resolved` is
+    // consumed.
+    let effective = resolved.sandbox_effective_config();
     Ok(ConfigResult {
         config,
         provenance: resolved.provenance,
@@ -649,6 +743,7 @@ fn resolve_layers(
         sandbox_clamp,
         workspace,
         db_workspace: None,
+        effective,
     })
 }
 
@@ -2536,5 +2631,80 @@ editor = "vim"
         let paths = layered_paths(dir.path(), "ui = \"tui\"", "", "", "");
         let resolved = load_all(&paths, None).unwrap();
         assert!(command_execution_from_resolved(&resolved.json).unwrap().is_empty());
+    }
+
+    /// Self-Hosted-Fleet M8 (`specs/Configuration.md`, "Choosing the user
+    /// configuration location"): when `user-config-location` moves the user
+    /// file and the old per-platform file still holds settings, a notice names
+    /// it — once. A second load with the marker recorded stays quiet, and a
+    /// load without a switch never prints it.
+    #[test]
+    #[serial]
+    fn test_user_config_location_notice_names_the_file_left_behind_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let xdg = dir.path().join("xdg");
+        let resolved = dir.path().join("dotfiles").join("config.toml");
+        let saved: Vec<_> = [
+            "AH_HOME",
+            "AH_USER_CONFIG_LOCATION",
+            "HOME",
+            "XDG_CONFIG_HOME",
+        ]
+        .into_iter()
+        .map(|key| (key, std::env::var_os(key)))
+        .collect();
+        std::env::remove_var("AH_HOME");
+        std::env::set_var("HOME", &home);
+        std::env::set_var("XDG_CONFIG_HOME", &xdg);
+        std::env::set_var("AH_USER_CONFIG_LOCATION", &resolved);
+
+        let left_behind = config_core::paths::platform_user_config_path();
+        std::fs::create_dir_all(left_behind.parent().unwrap()).unwrap();
+        std::fs::write(&left_behind, "ui = \"tui\"\n").unwrap();
+
+        let paths = config_core::paths::Paths {
+            system: dir.path().join("no-system.toml"),
+            user: config_core::paths::resolve_user_config_path(&dir.path().join("no-system.toml")),
+            repo: None,
+            repo_user: None,
+            cli_config: None,
+        };
+        assert_eq!(paths.user, resolved);
+        let markers = dir.path().join("notices");
+
+        let mut first = Vec::new();
+        assert!(write_stranded_notice(&paths, Some(&markers), &mut first));
+        let text = String::from_utf8(first).unwrap();
+        assert!(text.contains(&left_behind.display().to_string()), "{text}");
+        assert!(text.contains(&resolved.display().to_string()), "{text}");
+
+        let mut second = Vec::new();
+        assert!(
+            !write_stranded_notice(&paths, Some(&markers), &mut second),
+            "the notice is one-time: {}",
+            String::from_utf8_lossy(&second)
+        );
+
+        // Without the switch (platform default) nothing is reported.
+        std::env::remove_var("AH_USER_CONFIG_LOCATION");
+        let default_paths = config_core::paths::Paths {
+            user: config_core::paths::platform_user_config_path(),
+            ..paths.clone()
+        };
+        let mut none = Vec::new();
+        assert!(!write_stranded_notice(
+            &default_paths,
+            Some(&dir.path().join("fresh")),
+            &mut none
+        ));
+        assert!(none.is_empty());
+
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
     }
 }

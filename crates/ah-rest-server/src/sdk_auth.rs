@@ -60,6 +60,45 @@ pub struct SdkTokenClaims {
     pub role: String,
 }
 
+/// The environment variable that carries the deployment's SDK token signing
+/// key: exactly 32 bytes, hex or standard base64. A hosted deployment requires
+/// it on every REST replica and refuses to boot without it.
+pub const SDK_TOKEN_HMAC_KEY_ENV: &str = "AH_SDK_TOKEN_HMAC_KEY";
+
+/// The deployment-shared key that signs and verifies SDK tokens.
+///
+/// A token is a bearer the hosted API accepts through the front door, where
+/// any replica may serve the request, and a placed manager harness keeps
+/// using its token across a replica's restart. Before Batch S2 every process
+/// signed with a key it generated at startup, so a token verified only on the
+/// process that minted it
+/// (`issues/2026-10-14-an-sdk-token-verifies-only-on-the-server-process-that-minted-it.org`).
+/// Like the organization-context key (`AH_ORG_CONTEXT_HMAC_KEY`) it is
+/// configured once per deployment, required in a hosted deployment, held by
+/// no database, and never rendered: `Debug` prints a redaction marker.
+#[derive(Clone)]
+pub struct SdkTokenKey(Arc<[u8; 32]>);
+
+impl std::fmt::Debug for SdkTokenKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SdkTokenKey([REDACTED])")
+    }
+}
+
+impl SdkTokenKey {
+    /// A key from exactly 32 bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let bytes: [u8; 32] = bytes.try_into().ok()?;
+        Some(Self(Arc::new(bytes)))
+    }
+
+    /// Decode an operator-supplied key in the encodings the deployment's other
+    /// keys accept (exactly 32 bytes as hex or standard base64).
+    pub fn decode(raw: &str) -> Option<Self> {
+        Self::from_bytes(&ah_platform_api::hosted_boot::decode_kek(raw)?)
+    }
+}
+
 /// In-process signer/verifier for Manager SDK tokens.
 #[derive(Clone)]
 pub struct SdkTokenIssuer {
@@ -94,11 +133,39 @@ impl SdkTokenIssuer {
         }
     }
 
+    /// Create an issuer that signs with the deployment's shared key, so every
+    /// process of the deployment verifies the tokens of every other one.
+    pub fn from_key(key: &SdkTokenKey) -> Self {
+        Self {
+            secret: Arc::new(key.0.to_vec()),
+            ttl_secs: DEFAULT_TOKEN_TTL_SECS,
+        }
+    }
+
+    /// The issuer a server process uses: the deployment's shared key when one
+    /// is configured, otherwise a key of its own. A hosted deployment cannot
+    /// reach the second branch (its boot refuses to start without the key);
+    /// a local, single-user server is the one process that verifies its
+    /// tokens.
+    pub fn for_deployment(key: Option<&SdkTokenKey>) -> Self {
+        key.map(Self::from_key).unwrap_or_else(Self::new_ephemeral)
+    }
+
     /// Create an issuer with a deterministic secret. Intended for tests.
     pub fn with_secret(secret: impl Into<Vec<u8>>) -> Self {
         Self {
             secret: Arc::new(secret.into()),
             ttl_secs: DEFAULT_TOKEN_TTL_SECS,
+        }
+    }
+
+    /// The same issuer (same signing key), minting tokens that expire `ttl`
+    /// after they are minted instead of the default 30 days. A token that is
+    /// delivered through a durable row is bounded to the work it serves.
+    pub fn expiring_in(&self, ttl: std::time::Duration) -> Self {
+        Self {
+            secret: Arc::clone(&self.secret),
+            ttl_secs: i64::try_from(ttl.as_secs()).unwrap_or(DEFAULT_TOKEN_TTL_SECS),
         }
     }
 
@@ -722,6 +789,37 @@ mod tests {
         assert!(authorize_task_sdk_tail(&Method::PUT, "/loop-state").is_ok());
         let err = authorize_task_sdk_tail(&Method::PATCH, "/loop-state").unwrap_err();
         assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+    }
+
+    /// A token minted by one process of a deployment verifies on every other
+    /// process of it, and after a restart, when they share the configured key;
+    /// a process with a key of its own verifies only its own tokens. The key
+    /// never renders.
+    #[test]
+    fn a_shared_key_verifies_tokens_across_processes() {
+        let key = SdkTokenKey::decode(&"5a".repeat(32)).expect("a 32-byte hex key decodes");
+        let minting = SdkTokenIssuer::for_deployment(Some(&key));
+        let token = minting.mint_manager_token_for_tenant("task-1", Some("org-1")).expect("mint");
+        // Another replica, or the same one after a restart: a fresh issuer
+        // from the same configuration.
+        let other_replica = SdkTokenIssuer::for_deployment(Some(&key));
+        let claims = other_replica.validate(&token).expect("another replica verifies");
+        assert_eq!(claims.task_id, "task-1");
+        assert_eq!(claims.org_id.as_deref(), Some("org-1"));
+        // The same key, expiring sooner, still verifies.
+        assert!(minting.expiring_in(std::time::Duration::from_secs(60)).validate(&token).is_ok());
+
+        let unshared = SdkTokenIssuer::for_deployment(None);
+        assert!(
+            unshared.validate(&token).is_err(),
+            "a process without the deployment key must not verify its tokens"
+        );
+        let other_key = SdkTokenKey::from_bytes(&[1u8; 32]).expect("key");
+        assert!(SdkTokenIssuer::from_key(&other_key).validate(&token).is_err());
+
+        assert!(SdkTokenKey::decode(&"5a".repeat(31)).is_none());
+        assert!(SdkTokenKey::from_bytes(&[0u8; 31]).is_none());
+        assert_eq!(format!("{key:?}"), "SdkTokenKey([REDACTED])");
     }
 
     // Regression: `SdkTokenIssuer` used to derive `Debug`, which formatted the

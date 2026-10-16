@@ -1,0 +1,728 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Resolve the writable workspace independently of the launch cwd.
+//! Git pointers never enlarge this boundary; snapshot relocation keeps metadata
+//! in the same view as its worktree.
+
+use anyhow::{Context, Result, bail};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+#[derive(Debug)]
+struct Repository {
+    worktree: PathBuf,
+    git_dir: PathBuf,
+    common_dir: PathBuf,
+    objects: PathBuf,
+}
+
+/// One snapshot/bind boundary, plus the launch directory inside that boundary.
+/// Keep these separate: broadening the snapshot must never change the process cwd.
+#[derive(Debug)]
+pub struct RepositoryIsolation {
+    /// The whole writable workspace and source directory to snapshot.
+    pub root: PathBuf,
+    /// The canonical launch directory, independent of the snapshot boundary.
+    pub cwd: PathBuf,
+    repository: Option<Repository>,
+}
+
+fn git(cwd: &Path, args: &[&str]) -> Result<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .output()
+        .context("run Git repository discovery")?;
+    if !output.status.success() {
+        bail!(
+            "not a usable git repository at {}: {}",
+            cwd.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8(output.stdout)?.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+fn git_path(cwd: &Path, args: &[&str]) -> Result<PathBuf> {
+    let value = git(cwd, args)?;
+    let path = PathBuf::from(value);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        cwd.join(path)
+    };
+    fs::canonicalize(&path).with_context(|| format!("resolve Git metadata {}", path.display()))
+}
+
+/// The worktree of the repository Git uses for the canonical directory `cwd`,
+/// or `None` when no `.git` marker is above it. Refuses a `.git` marker Git
+/// cannot open, or one Git resolves past to some enclosing repository (a
+/// dangling `x/.git -> ../.repo/projects/x.git` inside another checkout), and a
+/// directory inside a Git directory: in each case `git rev-parse` alone would
+/// silently answer with the wrong repository, or none.
+pub fn usable_worktree(cwd: &Path) -> Result<Option<PathBuf>> {
+    if let Some(git_dir) = cwd.ancestors().find(|dir| dir.file_name() == Some(".git".as_ref())) {
+        bail!(
+            "not a usable git repository at {}: it is inside the Git directory {}",
+            cwd.display(),
+            git_dir.display()
+        );
+    }
+    let marker = cwd.ancestors().find(|dir| fs::symlink_metadata(dir.join(".git")).is_ok());
+    let Some(marker) = marker else {
+        return Ok(None);
+    };
+    let worktree = git_path(cwd, &["rev-parse", "--show-toplevel"])?;
+    if worktree != marker {
+        bail!(
+            "not a usable git repository at {}: Git discovered {} instead",
+            marker.display(),
+            worktree.display()
+        );
+    }
+    Ok(Some(worktree))
+}
+
+/// Find an enclosing declared workspace, as repro/repo-tool lays it out.
+/// Do not infer a writable boundary from sibling repositories or Git pointers:
+/// either could widen a launch to an unrelated tree or the user's home.
+/// The nearest marker wins; without one Git's toplevel is the fallback.
+pub fn workspace_root(cwd: &Path) -> Result<PathBuf> {
+    let cwd = fs::canonicalize(cwd).context("resolve launch directory")?;
+    for dir in cwd.ancestors() {
+        if dir.join(".ah-workspace").exists()
+            || dir.join(".repro-workspace.toml").is_file()
+            || dir.join("repro-workspace.toml").is_file()
+            || dir.join(".repro/workspace.toml").is_file()
+            || dir.join(".repo").is_dir()
+            || (dir.join("projects").is_dir()
+                && dir.join("repos").is_dir()
+                && dir.join("repo-sets").is_dir())
+        {
+            return Ok(dir.to_path_buf());
+        }
+    }
+    Ok(usable_worktree(&cwd)?.unwrap_or(cwd))
+}
+
+impl RepositoryIsolation {
+    /// Discover the workspace without widening it to follow Git metadata.
+    /// Unusable repositories remain errors, notably for review subjects.
+    pub fn discover(cwd: &Path) -> Result<Self> {
+        let cwd = fs::canonicalize(cwd).context("resolve launch directory")?;
+        let repository = if let Some(worktree) = usable_worktree(&cwd)? {
+            let git_dir = git_path(&cwd, &["rev-parse", "--absolute-git-dir"])?;
+            let common_dir = git_path(
+                &cwd,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )?;
+            let objects = git_path(
+                &cwd,
+                &[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "objects",
+                ],
+            )?;
+            Some(Repository {
+                worktree,
+                git_dir,
+                common_dir,
+                objects,
+            })
+        } else {
+            None
+        };
+        let root = workspace_root(&cwd)?;
+        if root.parent().is_none() {
+            bail!("refusing to use the filesystem root as a workspace");
+        }
+        Ok(Self {
+            root,
+            cwd,
+            repository,
+        })
+    }
+
+    /// Verify that a native snapshot can capture worktree and metadata together.
+    pub fn check_same_filesystem(&self) -> Result<()> {
+        // A native snapshot does not capture a child filesystem's live mounts.
+        // Refuse that topology rather than letting Git mutate live metadata.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let device = fs::metadata(&self.root)?.dev();
+            if let Some(repo) = &self.repository {
+                for path in [
+                    &self.cwd,
+                    &repo.worktree,
+                    &repo.git_dir,
+                    &repo.common_dir,
+                    &repo.objects,
+                ] {
+                    if fs::metadata(path)?.dev() != device {
+                        bail!(
+                            "Git metadata/worktree {} is on a different filesystem from snapshot root {}; cannot isolate them in one snapshot",
+                            path.display(),
+                            self.root.display()
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Bind the entire workspace, in either posture. Metadata outside it
+    /// remains unbound, even if an earlier session retargeted a Git pointer.
+    pub fn git_binds(&self) -> Vec<PathBuf> {
+        vec![self.root.clone()]
+    }
+
+    /// The launch cwd in a materialized snapshot of `root`.
+    pub fn cwd_in(&self, snapshot_root: &Path) -> Result<PathBuf> {
+        Ok(snapshot_root.join(self.cwd.strip_prefix(&self.root)?))
+    }
+
+    /// Make every Git link in a materialized snapshot of `root` resolve to
+    /// metadata captured in that same snapshot. A link that already does (the
+    /// relative `.git -> ../.repo/projects/x.git` of a repo-tool workspace) is
+    /// left alone; one that would reach the live source (an absolute gitfile, a
+    /// linked worktree's absolute `gitdir`) is rewritten relative, so it also
+    /// survives the view being bound back at the original path. This runs
+    /// before any branch/ref/index mutation, and it never writes the source.
+    pub fn relocate(&self, snapshot_root: &Path) -> Result<()> {
+        let Some(repo) = &self.repository else {
+            return Ok(());
+        };
+        let snapshot_root = fs::canonicalize(snapshot_root)?;
+        if snapshot_root == self.root {
+            bail!("refusing to relocate Git metadata in the live workspace");
+        }
+        let mapped = |source: &Path| -> Result<PathBuf> {
+            let candidate = snapshot_root.join(source.strip_prefix(&self.root)?);
+            let resolved = fs::canonicalize(&candidate).with_context(|| {
+                format!(
+                    "Git metadata missing from snapshot: {}",
+                    candidate.display()
+                )
+            })?;
+            if !resolved.starts_with(&snapshot_root) {
+                bail!(
+                    "Git metadata {} escapes snapshot {}",
+                    candidate.display(),
+                    snapshot_root.display()
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if fs::metadata(&resolved)?.dev() != fs::metadata(&snapshot_root)?.dev() {
+                    bail!(
+                        "Git metadata {} is not on the snapshot filesystem",
+                        resolved.display()
+                    );
+                }
+            }
+            Ok(resolved)
+        };
+        let worktree = mapped(&repo.worktree)?;
+        let git_dir = mapped(&repo.git_dir)?;
+        let common_dir = mapped(&repo.common_dir)?;
+        let objects = mapped(&repo.objects)?;
+        // Never turn a cloned metadata symlink into a write to its live target.
+        for file in [
+            git_dir.join("commondir"),
+            git_dir.join("gitdir"),
+            common_dir.join("config"),
+            git_dir.join("config.worktree"),
+        ] {
+            if let Ok(metadata) = fs::symlink_metadata(&file) {
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    bail!(
+                        "cannot safely relocate Git metadata file {}",
+                        file.display()
+                    );
+                }
+            }
+        }
+        let entry = worktree.join(".git");
+        let metadata = fs::symlink_metadata(&entry)?;
+        let entry_ok = if metadata.file_type().is_symlink() {
+            resolves_to(&entry, &git_dir)
+        } else if metadata.is_file() {
+            pointer_resolves_to(&entry, Some("gitdir: "), &git_dir)
+        } else {
+            true // an embedded .git directory moved with the worktree
+        };
+        if !entry_ok {
+            fs::remove_file(&entry)?;
+            fs::write(
+                &entry,
+                format!("gitdir: {}\n", relative(&worktree, &git_dir)?.display()),
+            )?;
+        }
+        let commondir = git_dir.join("commondir");
+        if commondir.exists() && !pointer_resolves_to(&commondir, None, &common_dir) {
+            fs::write(
+                &commondir,
+                format!("{}\n", relative(&git_dir, &common_dir)?.display()),
+            )?;
+        }
+        let back_pointer = git_dir.join("gitdir");
+        if back_pointer.exists() && !pointer_resolves_to(&back_pointer, None, &entry) {
+            fs::write(
+                &back_pointer,
+                format!("{}\n", relative(&git_dir, &entry)?.display()),
+            )?;
+        }
+        let objects_entry = common_dir.join("objects");
+        if fs::symlink_metadata(&objects_entry)?.file_type().is_symlink()
+            && !resolves_to(&objects_entry, &objects)
+        {
+            #[cfg(unix)]
+            {
+                fs::remove_file(&objects_entry)?;
+                std::os::unix::fs::symlink(relative(&common_dir, &objects)?, &objects_entry)?;
+            }
+        }
+        // Relative core.worktree coordinates already survive relocation. Only
+        // absolute values need rebasing, relative to the config's Git directory
+        // (the common repo may describe a different, main worktree).
+        for (directory, name) in [(&common_dir, "config"), (&git_dir, "config.worktree")] {
+            let config = directory.join(name);
+            if !config.exists() {
+                continue;
+            }
+            let output = Command::new("git")
+                .arg("config")
+                .arg("--file")
+                .arg(&config)
+                .arg("--get")
+                .arg("core.worktree")
+                .output()?;
+            if output.status.success() {
+                let value = String::from_utf8(output.stdout)?;
+                let target = PathBuf::from(value.trim_end_matches(['\r', '\n']));
+                if target.is_absolute() {
+                    let target = mapped(&target)?;
+                    let status = Command::new("git")
+                        .arg("config")
+                        .arg("--file")
+                        .arg(&config)
+                        .arg("core.worktree")
+                        .arg(relative(directory, &target)?)
+                        .status()?;
+                    if !status.success() {
+                        bail!("cannot relocate snapshot core.worktree");
+                    }
+                }
+            }
+        }
+        // Alternate object stores (`objects/info/alternates`) are deliberately
+        // left in place: Git only ever reads an alternate, never writes it, so
+        // the view's refs, index and new objects stay in the snapshot. Copying
+        // them in would cost a full repack of the repository on every launch.
+        // Any other symlink in the metadata (`refs`, `packed-refs`, `logs`,
+        // `hooks`, `worktrees`, ...) that leaves the snapshot would send Git's
+        // writes to the live tree, whatever path the view is presented at.
+        let mut visited = Vec::new();
+        for dir in [&git_dir, &common_dir, &objects] {
+            refuse_escaping_links(dir, &snapshot_root, &mut visited)?;
+        }
+        let found = git_path(&worktree, &["rev-parse", "--absolute-git-dir"])?;
+        let common = git_path(
+            &worktree,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?;
+        if found != git_dir || common != common_dir {
+            bail!("prepared repository does not use the snapshot's Git metadata");
+        }
+        Ok(())
+    }
+}
+
+fn resolves_to(link: &Path, target: &Path) -> bool {
+    fs::canonicalize(link).is_ok_and(|resolved| resolved == target)
+}
+
+/// A gitfile/commondir/gitdir names a path, relative to its own directory or
+/// absolute; read it the way Git does.
+fn pointer_resolves_to(file: &Path, strip: Option<&str>, target: &Path) -> bool {
+    fs::read_to_string(file).is_ok_and(|text| {
+        let text = text.trim_end_matches(['\r', '\n']);
+        let Some(value) = strip.map_or(Some(text), |prefix| text.strip_prefix(prefix)) else {
+            return false;
+        };
+        resolves_to(&file.parent().unwrap_or(file).join(value), target)
+    })
+}
+
+/// Refuse a symlink below `dir` whose target lies outside `snapshot_root`.
+/// Directories a link leads to inside the snapshot are checked too.
+fn refuse_escaping_links(
+    dir: &Path,
+    snapshot_root: &Path,
+    visited: &mut Vec<PathBuf>,
+) -> Result<()> {
+    if visited.iter().any(|seen| dir.starts_with(seen)) {
+        return Ok(());
+    }
+    visited.push(dir.to_path_buf());
+    for entry in
+        fs::read_dir(dir).with_context(|| format!("read Git metadata {}", dir.display()))?
+    {
+        let path = entry?.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            // A dangling link is judged by where it points.
+            let target = fs::canonicalize(&path).unwrap_or_else(|_| {
+                lexically_normal(
+                    &path.parent().unwrap_or(dir).join(fs::read_link(&path).unwrap_or_default()),
+                )
+            });
+            if !target.starts_with(snapshot_root) {
+                bail!(
+                    "Git metadata link {} leads outside the snapshot to {}; cannot isolate it",
+                    path.display(),
+                    target.display()
+                );
+            }
+            if target.is_dir() {
+                refuse_escaping_links(&target, snapshot_root, visited)?;
+            }
+        } else if metadata.is_dir() {
+            refuse_escaping_links(&path, snapshot_root, visited)?;
+        }
+    }
+    Ok(())
+}
+
+fn lexically_normal(path: &Path) -> PathBuf {
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                normal.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => normal.push(other),
+        }
+    }
+    normal
+}
+
+fn relative(from: &Path, to: &Path) -> Result<PathBuf> {
+    let ancestor = from
+        .ancestors()
+        .find(|parent| to.starts_with(parent))
+        .context("paths have no common ancestor")?;
+    let mut result = PathBuf::new();
+    for _ in from.strip_prefix(ancestor)?.components() {
+        result.push("..");
+    }
+    result.push(to.strip_prefix(ancestor)?);
+    Ok(result)
+}
+
+// The fixtures build Git directories out of Unix symlinks.
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn a_relocated_absolute_gitfile_names_the_clones_git_dir_and_only_reads_alternates() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("source");
+        let repo = source.join("x");
+        let git_dir = source.join(".repo/x.git");
+        let cache = fixture.path().join("cache");
+        let clone = fixture.path().join("clone");
+        let (mut log, log_path) = tempfile::Builder::new()
+            .prefix("repository-isolation-")
+            .suffix(".log")
+            .tempfile()
+            .unwrap()
+            .keep()
+            .unwrap();
+        let mut command = |cwd: &Path, args: &[&str]| {
+            let result = git(cwd, args);
+            writeln!(log, "git -C {} {args:?}: {result:?}", cwd.display()).unwrap();
+            result.unwrap_or_else(|error| panic!("{error:#}; log: {}", log_path.display()))
+        };
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(git_dir.parent().unwrap()).unwrap();
+        fs::create_dir(&cache).unwrap();
+        fs::write(source.join(".ah-workspace"), "").unwrap();
+        command(&repo, &["init", "-q"]);
+        command(&repo, &["config", "user.name", "Isolation test"]);
+        command(
+            &repo,
+            &["config", "user.email", "isolation@example.invalid"],
+        );
+        command(&repo, &["config", "commit.gpgsign", "false"]);
+        command(&repo, &["config", "core.hooksPath", "/dev/null"]);
+        command(&repo, &["config", "core.worktree", repo.to_str().unwrap()]);
+        command(&repo, &["commit", "--allow-empty", "-qm", "host"]);
+        let host_head = command(&repo, &["rev-parse", "HEAD"]);
+        fs::rename(repo.join(".git"), &git_dir).unwrap();
+        fs::write(
+            repo.join(".git"),
+            format!("gitdir: {}\n", git_dir.display()),
+        )
+        .unwrap();
+        fs::rename(git_dir.join("objects"), cache.join("objects")).unwrap();
+        let objects = source.join(".repo/object-store");
+        fs::create_dir_all(objects.join("info")).unwrap();
+        std::os::unix::fs::symlink("../object-store", git_dir.join("objects")).unwrap();
+        fs::write(
+            objects.join("info/alternates"),
+            format!("{}\n", cache.join("objects").display()),
+        )
+        .unwrap();
+        let isolation = RepositoryIsolation::discover(&repo).unwrap();
+        assert_eq!(isolation.root, source);
+        isolation.check_same_filesystem().unwrap();
+        let copied = Command::new("cp")
+            .args(["-a", "--reflink=auto"])
+            .arg(source.join("."))
+            .arg(&clone)
+            .output()
+            .unwrap();
+        assert!(
+            copied.status.success(),
+            "copy failed: {copied:?}; log: {}",
+            log_path.display()
+        );
+        let cache_before = count_files(&cache);
+        isolation.relocate(&clone).unwrap();
+        let cloned_repo = clone.join("x");
+        // The source's gitfile is absolute and names the live git dir; the
+        // clone's must name the clone's own copy, whatever path it is read at.
+        assert_eq!(
+            fs::read_to_string(cloned_repo.join(".git")).unwrap(),
+            "gitdir: ../.repo/x.git\n",
+            "log: {}",
+            log_path.display()
+        );
+        command(
+            &cloned_repo,
+            &["commit", "--allow-empty", "-qm", "isolated"],
+        );
+        assert_eq!(
+            command(&cloned_repo, &["log", "--format=%s"]),
+            "isolated\nhost",
+            "log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            command(&repo, &["rev-parse", "HEAD"]),
+            host_head,
+            "host ref changed; log: {}",
+            log_path.display()
+        );
+        // The alternate is read, never written: the clone's new objects land
+        // in its own object store.
+        assert_eq!(
+            count_files(&cache),
+            cache_before,
+            "log: {}",
+            log_path.display()
+        );
+        assert!(clone.join(".repo/object-store/info/alternates").exists());
+    }
+
+    fn count_files(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    count_files(&entry.path())
+                } else {
+                    1
+                }
+            })
+            .sum()
+    }
+
+    /// The workspace captures both the member and its relative Git links;
+    /// relocation leaves links already confined to the snapshot untouched.
+    #[test]
+    fn repo_tool_metadata_and_worktrees_share_the_workspace_boundary() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("source");
+        let repo = source.join("x");
+        fs::create_dir_all(&repo).unwrap();
+        // The marker declares the whole multi-repository workspace.
+        fs::write(source.join(".ah-workspace"), "").unwrap();
+        git(&repo, &["init", "-q"]).unwrap();
+        fs::create_dir_all(source.join(".repo/projects")).unwrap();
+        fs::rename(repo.join(".git"), source.join(".repo/projects/x.git")).unwrap();
+        std::os::unix::fs::symlink("../.repo/projects/x.git", repo.join(".git")).unwrap();
+        let isolation = RepositoryIsolation::discover(&repo).unwrap();
+        assert_eq!(isolation.root, fs::canonicalize(&source).unwrap());
+        assert_eq!(isolation.cwd, fs::canonicalize(&repo).unwrap());
+
+        let clone = fixture.path().join("clone");
+        let copied = Command::new("cp").arg("-a").arg(&source).arg(&clone).status().unwrap();
+        assert!(copied.success());
+        isolation.relocate(&clone).unwrap();
+        assert_eq!(
+            fs::read_link(clone.join("x/.git")).unwrap(),
+            Path::new("../.repo/projects/x.git")
+        );
+    }
+
+    /// A `.git` marker git cannot open must not fall through to an enclosing
+    /// repository: that is the dangling-symlink review workspace.
+    #[test]
+    fn a_dangling_git_link_is_refused_not_resolved_to_an_enclosing_repository() {
+        let fixture = tempfile::tempdir().unwrap();
+        let outer = fixture.path().join("outer");
+        fs::create_dir_all(outer.join("x")).unwrap();
+        fs::write(outer.join(".ah-workspace"), "").unwrap();
+        git(&outer, &["init", "-q"]).unwrap();
+        std::os::unix::fs::symlink("../.repo/projects/x.git", outer.join("x/.git")).unwrap();
+        let error = RepositoryIsolation::discover(&outer.join("x")).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not a usable git repository"),
+            "{error:#}"
+        );
+    }
+
+    /// A declared workspace includes all its members but not a repository
+    /// beside it. Without a marker, a lone repository is its own boundary.
+    #[test]
+    fn the_nearest_workspace_marker_bounds_the_repository() {
+        let fixture = tempfile::tempdir().unwrap();
+        let m = fixture.path().join("m");
+        let dev = m.join("dev");
+        fs::create_dir_all(&dev).unwrap();
+        let repo = dev.join("codetracer");
+        fs::create_dir_all(m.join("godot-demo-hcr")).unwrap();
+        git(&m.join("godot-demo-hcr"), &["init", "-q"]).unwrap();
+        fs::write(dev.join(".ah-workspace"), "").unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]).unwrap();
+        fs::create_dir_all(dev.join(".repo/projects")).unwrap();
+        fs::rename(repo.join(".git"), dev.join(".repo/projects/codetracer.git")).unwrap();
+        std::os::unix::fs::symlink("../.repo/projects/codetracer.git", repo.join(".git")).unwrap();
+        fs::create_dir(repo.join("src")).unwrap();
+        let isolation = RepositoryIsolation::discover(&repo.join("src")).unwrap();
+        assert_eq!(isolation.root, fs::canonicalize(&dev).unwrap());
+        assert_eq!(isolation.cwd, fs::canonicalize(repo.join("src")).unwrap());
+
+        // A plain repository is its own boundary.
+        let plain = m.join("godot-demo-hcr");
+        assert_eq!(
+            RepositoryIsolation::discover(&plain).unwrap().root,
+            fs::canonicalize(&plain).unwrap()
+        );
+    }
+
+    /// A metadata symlink other than the ones `relocate` rewrites (`.git`,
+    /// `commondir`, `gitdir`, `objects`) that reaches the live tree is refused.
+    #[test]
+    fn a_metadata_link_that_leaves_the_snapshot_is_refused() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().join("x");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]).unwrap();
+        let shared_logs = fixture.path().join("shared-logs");
+        fs::create_dir(&shared_logs).unwrap();
+        std::os::unix::fs::symlink(&shared_logs, repo.join(".git/logs")).unwrap();
+        let isolation = RepositoryIsolation::discover(&repo).unwrap();
+        let clone = fixture.path().join("clone");
+        assert_eq!(isolation.root, fs::canonicalize(&repo).unwrap());
+        let copied = Command::new("cp").arg("-a").arg(&repo).arg(&clone).status().unwrap();
+        assert!(copied.success());
+        let error = isolation.relocate(&clone).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("logs leads outside the snapshot"),
+            "{error:#}"
+        );
+
+        // The same link, relative and inside the snapshot, is accepted.
+        fs::remove_file(clone.join(".git/logs")).unwrap();
+        fs::create_dir(clone.join("shared-logs")).unwrap();
+        std::os::unix::fs::symlink("../shared-logs", clone.join(".git/logs")).unwrap();
+        isolation.relocate(&clone).unwrap();
+    }
+
+    /// W6f replaces per-repository binds with a declared workspace boundary.
+    #[test]
+    fn workspace_markers_win_over_member_and_nested_git_roots() {
+        let fixture = tempfile::Builder::new()
+            .prefix("w6f-unit-")
+            .tempdir_in(std::env::var_os("HOME").unwrap())
+            .unwrap();
+        let ws = fixture.path().join("ws");
+        let member = ws.join("member");
+        fs::create_dir_all(member.join("nested/sub")).unwrap();
+        git(&member, &["init", "-q"]).unwrap();
+        git(&member.join("nested"), &["init", "-q"]).unwrap();
+        for marker in [
+            ".ah-workspace",
+            ".repro-workspace.toml",
+            ".repro/workspace.toml",
+        ] {
+            let file = ws.join(marker);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "").unwrap();
+            let isolation = RepositoryIsolation::discover(&member.join("nested/sub")).unwrap();
+            assert_eq!(isolation.git_binds(), vec![fs::canonicalize(&ws).unwrap()]);
+            fs::remove_file(file).unwrap();
+        }
+        assert_eq!(
+            workspace_root(&member.join("nested/sub")).unwrap(),
+            fs::canonicalize(member.join("nested")).unwrap()
+        );
+    }
+
+    /// A Git pointer is never a reason to widen a writable boundary, even
+    /// when it names a perfectly usable separate Git directory.
+    #[test]
+    fn external_git_metadata_does_not_widen_the_workspace() {
+        let fixture = tempfile::Builder::new()
+            .prefix("w6f-unit-")
+            .tempdir_in(std::env::var_os("HOME").unwrap())
+            .unwrap();
+        let ws = fixture.path().join("ws");
+        let secret = fixture.path().join("secret");
+        fs::create_dir_all(&ws).unwrap();
+        git(&ws, &["init", "-q"]).unwrap();
+        fs::rename(ws.join(".git"), &secret).unwrap();
+        fs::write(ws.join(".git"), format!("gitdir: {}\n", secret.display())).unwrap();
+        let isolation = RepositoryIsolation::discover(&ws).unwrap();
+        assert_eq!(isolation.git_binds(), vec![fs::canonicalize(&ws).unwrap()]);
+        let clone = fixture.path().join("clone");
+        assert!(Command::new("cp").arg("-a").arg(&ws).arg(&clone).status().unwrap().success());
+        assert!(isolation.relocate(&clone).is_err());
+    }
+
+    /// Inside `.git` Git reports no worktree; that is refused, not widened.
+    #[test]
+    fn a_launch_inside_a_git_directory_is_refused() {
+        let fixture = tempfile::tempdir().unwrap();
+        git(fixture.path(), &["init", "-q"]).unwrap();
+        let error = RepositoryIsolation::discover(&fixture.path().join(".git/refs")).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("inside the Git directory"),
+            "{error:#}"
+        );
+    }
+}

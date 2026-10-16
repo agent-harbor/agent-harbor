@@ -35,7 +35,7 @@ EXPECTED_ACTIVE_BUILDER = (
     'cp -a ${rustWorkspaceFilesetSource} "$out"',
     'chmod -R u+w "$out"',
     'mkdir -p "$out/platform/crates"',
-    'for crate in ah-platform-api ah-auth ah-vault-sync ah-billing ah-platform-access-point; do',
+    'for crate in ah-platform-api ah-auth ah-vault-sync ah-billing ah-platform-access-point ah-admin-api; do',
     'if [ -d "${inputs.platform}/crates/$crate" ]; then',
     'cp -a "${inputs.platform}/crates/$crate" "$out/platform/crates/$crate"',
     'else',
@@ -47,6 +47,13 @@ EXPECTED_ACTIVE_BUILDER = (
     '--replace-fail \'  "crates/ah-rest-server",\' \\',
     '\'  "crates/ah-rest-server",',
     '"platform/crates/ah-platform-access-point",\'',
+    'fi',
+    'if [ -d "$out/platform/crates/ah-admin-api" ] \\',
+    '&& ! grep -Fq \'"platform/crates/ah-admin-api"\' "$out/Cargo.toml"; then',
+    'substituteInPlace "$out/Cargo.toml" \\',
+    '--replace-fail \'  "crates/ah-rest-server",\' \\',
+    '\'  "crates/ah-rest-server",',
+    '"platform/crates/ah-admin-api",\'',
     'fi',
     'mkdir -p "$out/webui/app/dist/client"',
     'cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/"',
@@ -491,14 +498,23 @@ def main() -> None:
         1,
     ))
     syntax_valid_source("comment out active platform loop", packages.replace(
-        "              for crate in ah-platform-api ah-auth ah-vault-sync ah-billing ah-platform-access-point; do",
-        "              # for crate in ah-platform-api ah-auth ah-vault-sync ah-billing ah-platform-access-point; do",
+        "              for crate in ah-platform-api ah-auth ah-vault-sync ah-billing ah-platform-access-point ah-admin-api; do",
+        "              # for crate in ah-platform-api ah-auth ah-vault-sync ah-billing ah-platform-access-point ah-admin-api; do",
         1,
     ))
-    syntax_valid_source("platform copy changed to no-op comment", packages.replace(
+    # Scoped to the rustWorkspaceSource block on purpose. An identical
+    # `cp -a "${inputs.platform}/crates/$crate" ...` line exists EARLIER in
+    # packages.nix, in the ah-migrate-hosted loop, so a positional
+    # `.replace(..., 1)` mutates that one instead -- outside the region these
+    # assertions cover, which makes the mutation land and the contract pass,
+    # reporting "hostile mutation accepted" rather than catching anything.
+    def in_builder(old, new):
+        at = packages.index('rustWorkspaceSource = pkgs.runCommandLocal')
+        return packages[:at] + packages[at:].replace(old, new, 1)
+
+    syntax_valid_source("platform copy changed to no-op comment", in_builder(
         '                  cp -a "${inputs.platform}/crates/$crate" "$out/platform/crates/$crate"',
         '                  : # cp -a "${inputs.platform}/crates/$crate" "$out/platform/crates/$crate"',
-        1,
     ))
     builder_policy = "effective Rust builder shell program differs from exact reviewed filtered/platform/WebUI policy"
     syntax_valid_source("CSR copy guarded by false branch", packages.replace(

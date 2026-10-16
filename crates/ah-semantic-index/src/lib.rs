@@ -8,6 +8,8 @@
 
 pub mod docset_ingester;
 pub mod embedding;
+#[cfg(feature = "fastembed")]
+mod onnx_runtime;
 pub mod scanner;
 mod sqlite_backend;
 

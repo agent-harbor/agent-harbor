@@ -106,6 +106,10 @@ refused with the pinning scope named. No provider for a slot is valid and means
 
 ### Prompt assembly
 
+A launch that is a _sub-session launch_ (launched by another agent session)
+additionally receives the sub-session reporting fragment; which launches qualify
+and what it says are owned by [Sub-Session-Reporting.md](Sub-Session-Reporting.md).
+
 All launch paths that give an agent Agent Harbor instructions — `ah agent start
 --role`, the `ah <agent>` and `ah session new` launchers, SDK and workflow
 spawns (including sub-sessions a session spawns for itself), and review agents —

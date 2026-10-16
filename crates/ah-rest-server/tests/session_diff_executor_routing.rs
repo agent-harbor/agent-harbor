@@ -340,6 +340,7 @@ async fn insert_vm_session(
         starting_point_selection: None,
         starting_point_fallback_reason: None,
         head_snapshot: None,
+        activity: Default::default(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
             events: format!("/api/v1/sessions/{session_id}/events"),
@@ -354,6 +355,7 @@ async fn insert_vm_session(
                 logs: Vec::<LogEntry>::new(),
                 events: Vec::<SessionEvent>::new(),
                 observed_timeline: None,
+                output: None,
                 fleet_assignment: None,
             },
             None,

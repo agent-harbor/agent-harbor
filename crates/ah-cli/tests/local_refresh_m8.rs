@@ -210,8 +210,14 @@ async fn test_refreshed_shared_credential_is_signed_and_synced() {
 
     let report = {
         let mut v = ah_vault::Vault::open(&creds);
-        reseal_shared(&mut v, PASSPHRASE, "work", AgentSoftware::Codex, &plaintext)
-            .expect("reseal refreshed shared credential")
+        reseal_shared(
+            &mut v,
+            Some(PASSPHRASE.to_string()),
+            "work",
+            AgentSoftware::Codex,
+            &plaintext,
+        )
+        .expect("reseal refreshed shared credential")
     };
 
     // The refreshed credential was re-sealed + signed + queued for exactly the

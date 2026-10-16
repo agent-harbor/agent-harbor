@@ -55,11 +55,6 @@ path = "src/bin/deferred_delete_probe.rs"
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 signal-hook = "0.3"
 
-# `process_tree`: stopping what an agent leaves in its branch view
-# (`branch_context::leftovers`).
-[target.'cfg(target_os = "linux")'.dependencies]
-ah-proc-contain = { workspace = true }
-
 [target.'cfg(target_os = "macos")'.dependencies]
 agentharborfs = { workspace = true }
 ah-macos-launcher = { workspace = true }
@@ -83,7 +78,6 @@ libc = "0.2"
 nix = { workspace = true, features = ["fs", "ioctl", "user"] }
 
 [target.'cfg(windows)'.dependencies]
-ah-proc-contain = { workspace = true }
 ah-sandbox-windows = { workspace = true }
 winapi = { version = "0.3", features = [
   "handleapi",
@@ -310,10 +304,12 @@ cloud-whisper = ["ah-voice/cloud-whisper"]
 neural-vad-onnx = ["ah-voice/neural-vad-onnx"]
 voice = ["local-whisper", "cloud-whisper", "neural-vad-onnx"]
 
-# M5 — link the platform-native OS keystore backends into ah-vault so
-# `ah credentials unlock-method set os-keychain` / `unlock` can select the real
-# OS keystore at runtime. Off by default because the native backends pull
-# platform store crates (and, on Linux, may require libdbus / Secret Service).
+# M5 — link the Linux OS keystore backends (Secret Service / kernel keyutils)
+# into ah-vault so `ah credentials unlock-method set os-keychain` and the shared
+# vault unlock can use them. macOS (Keychain) and Windows (Credential Manager)
+# always link their native store — ah-vault declares those as target
+# dependencies — so this feature is only the Linux opt-in: off by default there
+# because the Secret Service backend needs libdbus.
 vault-os-keychain = ["ah-vault/os-keychain-native"]
 
 # M5/M17 — passthrough to ah-vault's `tpm` feature so the TPM 2.0 sealing unlock
@@ -375,6 +371,8 @@ ah-domain-types = { workspace = true, features = ["clap"] }
 # Mock REST client for testing
 ah-egress-broker = { workspace = true }
 ah-enroll-config = { workspace = true }
+# `ah execution-profile`: resolution and the pure preview (WA4).
+ah-execution-profiles = { workspace = true }
 # M15 — executor-resident pull-RPC protocol (wire types for the dispatcher
 # inside `server::pull_rpc_dispatcher`).
 ah-executor-control-proto = { workspace = true }
@@ -417,6 +415,10 @@ ah-native-root = { workspace = true }
 # session-record resolver that scopes a session id to its own organization).
 ah-notification-routing = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
+# The private command-supervisor re-exec handled in `main` (Unix), and on Linux
+# `process_tree`: stopping what an agent leaves in its branch view
+# (`branch_context::leftovers`).
+ah-proc-contain = { workspace = true }
 ah-project-materializer = { workspace = true }
 ah-recorder = { workspace = true }
 # SSH-Remote-Sessions (`ah task --remote`): SSH transport + remote-session
@@ -545,6 +547,7 @@ sandbox-core = { workspace = true, features = [
   "net",
   "devices",
 ] }
+sandbox-fs = { workspace = true }
 sandbox-seccomp = { workspace = true }
 schemars = "0.8"
 scopeguard = "1.2.0"

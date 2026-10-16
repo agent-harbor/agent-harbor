@@ -95,6 +95,8 @@ pub enum OrchestrationKind {
     MemoryUpdated,
     /// Queried the semantic index for specs
     SpecsSearched,
+    /// The agent acknowledged or reported its selected model.
+    ModelSelected,
 }
 
 impl fmt::Display for OrchestrationKind {
@@ -110,6 +112,7 @@ impl fmt::Display for OrchestrationKind {
             OrchestrationKind::ReviewRequested => write!(f, "review_requested"),
             OrchestrationKind::MemoryUpdated => write!(f, "memory_updated"),
             OrchestrationKind::SpecsSearched => write!(f, "specs_searched"),
+            OrchestrationKind::ModelSelected => write!(f, "model_selected"),
         }
     }
 }
@@ -128,6 +131,7 @@ impl OrchestrationKind {
             "review_requested" => OrchestrationKind::ReviewRequested,
             "memory_updated" => OrchestrationKind::MemoryUpdated,
             "specs_searched" => OrchestrationKind::SpecsSearched,
+            "model_selected" => OrchestrationKind::ModelSelected,
             _ => OrchestrationKind::TaskCreated,
         }
     }

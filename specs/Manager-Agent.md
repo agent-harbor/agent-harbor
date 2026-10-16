@@ -114,8 +114,60 @@ interface TaskContext {
   user_preferences: Preference[]; // from Agent Memory
   project_constraints: string[]; // derived from memory + specs
   suggested_strategy: ExecutionStrategy;
+  selected_repositories?: string[]; // reduced repository set for implementation agents
 }
 ```
+
+### Workspace Repository Reduction and LLM Account Routing ☐
+
+_Serves: `RAR-AREQ3`, `RAR-AREQ5`_
+
+A [Workspace](Workspaces.md) is a collection of repositories (sometimes governed by a workspace
+repository), and across a developer's or organization's workspace those repositories may span
+open-source, personal private, and company-governed proprietary projects with distinct LLM
+governance policies ([Credentials Management → Repository-Scoped Provider and Account Routing & Restrictions](Credentials-Management.md#repository-scoped-provider-and-account-routing--restrictions)).
+
+When a task starts and is received by the Manager session:
+
+1. **Manager session pre-reduction credential governance (`RAR-AREQ5`)**:
+   - **Compatible full-workspace intersection**: When the full workspace repository set has a
+     non-empty provider and account intersection, the Manager session launches using an account
+     permitted by that intersection.
+   - **Disjoint multi-tenant workspace (manifest-only triage mode)**: When a workspace contains
+     repositories with disjoint account restrictions (for example, a personal repository allowing
+     only `personal` alongside a corporate repository allowing only `company-a`), the full-workspace
+     code intersection is empty. In this case, the Manager session launches in **manifest-only
+     triage mode**: all member repository worktrees remain parked in `.ah-parked/` (hidden by the
+     sandbox so only the workspace manifest, project names/descriptions, and task prompt are
+     accessible), and the Manager's credential is selected under `[manager_agent.llm-policy]` (or
+     the workspace root repository's `[repo.llm-policy]`). Semantic search and file reads during
+     manifest-only triage are restricted to repositories whose policy permits the Manager's account.
+2. **Workspace repository reduction**: During **Task Analysis** and **Decision & Action**, the
+   Manager Agent determines which repositories in the workspace are needed for the implementation
+   work and reduces the workspace for spawned implementation sub-sessions (via sub-session
+   `repositories` grants or execution-profile session views; see
+   [Workspace Repositories → Full workspace starting points and session views](Workspace-Repositories.md#full-workspace-starting-points-and-session-views)
+   and [CLI Repository Selection](CLI-Repository-Selection.md)). Excluded repositories remain parked
+   in `<session-root>/.ah-parked/<repo-id>` and hidden by the session sandbox.
+3. **Clean-history handoff and remaining-repository credential selection**:
+   - Each implementation sub-session starts with a **fresh conversation history**
+     ($\text{HistoryExposedRepos}(S_{\text{impl}}) = \emptyset$), and its `TaskContext` prompt is
+     filtered so it never embeds raw code or semantic snippets from repositories outside
+     $\text{RemainingRepos}(S_{\text{impl}})$.
+   - When the implementation agent is ready to start work in that reduced workspace, credential
+     selection evaluates the **remaining list of repositories**
+     ($\text{GovernedRepos}(S_{\text{impl}}) = \text{RemainingRepos}(S_{\text{impl}})$):
+     - Each remaining repository contributes its `allowed-providers` and `allowed-accounts` (from
+       trusted routing rules `[[credentials.routing.rules]]`, workspace membership metadata, DB repo
+       fragments, and in-repo `[repo.llm-policy]`).
+     - The implementation session's effective allowed LLM providers and accounts are the
+       **intersection** across the remaining repositories. Because parked repositories are excluded,
+       reducing a mixed workspace to a single company's repository subset allows the implementation
+       session to select that company's LLM account cleanly.
+     - If the Manager selects a subset of repositories whose `allowed-providers` or
+       `allowed-accounts` have an empty intersection, sub-session admission fails closed with
+       `disjoint-repository-llm-policy` naming the conflicting repositories so the Manager can split
+       the work into separate implementation sub-sessions per repository policy boundary.
 
 ## Heartbeat System
 

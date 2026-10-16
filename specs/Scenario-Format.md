@@ -274,7 +274,8 @@ expect:
 
     A role **MUST** declare how a request is recognized as belonging to it.
     Scenario load is refused, naming the offending roles, when it declares none
-    of the four below. This is not a style rule: under fan-out several
+    of the four below (or `compaction: true`, which routes remote compactions;
+    see below). This is not a style rule: under fan-out several
     sub-sessions are in flight and their requests interleave in no fixed order,
     so a role matched by nothing can only fall back to arrival order, which has
     no defined behaviour. The refusal exists because that shortcut comes back by
@@ -333,6 +334,41 @@ expect:
       overlap for a known interval, so that "neither blocked the other" is an
       observable fact rather than a race the mock always wins
       (`tests/scenarios/agent-fork/agent_fork.yaml`).
+    - `compaction`: `true` — this role answers the agent's **context
+      compactions** (`tests/scenarios/agent-compaction/*.yaml`). Optional; a
+      scenario without it plays exactly as before. A compaction is a request
+      the agent makes on its own conversation rather than a turn of it, so a
+      compaction role differs from an ordinary one in four ways:
+      - A **remote** compaction is routed to it ahead of every other predicate,
+        the API key included: Codex's `POST /responses/compact` (served by the
+        test server on `/v1/responses/compact` and `/responses/compact`), or a
+        Responses request whose `input` carries a `compaction_trigger` item.
+        `compaction: true` alone is therefore a routing predicate, matching
+        remote compactions only. A **local** compaction is an ordinary
+        summarization request and is matched by `promptContains` as usual —
+        naming the instructions the substrate carried, or the agent's own
+        summarization prompt. With several compaction roles, a remote
+        compaction goes to the first by name.
+      - It answers each request routed to it with its next scripted
+        `llmResponse`, in order, without user-input matching: a compaction has
+        no turn of its own to match (a remote one sent over the Responses
+        WebSocket carries only its `compaction_trigger`).
+      - A request it answers is never classified as a utility request (the
+        mock otherwise answers summarization-looking requests itself), and it
+        is never remembered as the conversation's role, so the turn after a
+        compaction belongs to the conversation's role again even under Codex's
+        per-thread role cache.
+      - Its reply to a remote compaction is one `compaction` output item whose
+        `encrypted_content` is the scripted assistant text: the unary
+        `{"output": [item]}` for `/responses/compact`, and an ordinary
+        Responses stream holding only that item, then `response.completed`
+        with the turn's `usage`, for a `compaction_trigger` request. The agent
+        sends the item back on its next request as the compacted context.
+
+      The request log records a remote compaction's protocol on the request
+      and response entries as `remote_compaction` (`responses_compact` or
+      `compaction_trigger`), with `path` `/v1/responses/compact` for the
+      former.
 
   - Optional seed objects for mock server endpoints.
 

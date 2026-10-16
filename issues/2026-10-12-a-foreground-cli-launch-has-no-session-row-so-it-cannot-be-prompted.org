@@ -1,0 +1,70 @@
+#+TITLE: A foreground CLI launch has no session row, so `ah session prompt` answers 404 while every read finds it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor fix/recorder-daemon-channel working tree on 65cd9e60a (the build that fixes the recorder↔daemon channel)
+  :area: crates/ah-rest-server/src/session_delivery.rs (deliver_to_session_as_inner), crates/ah-cli/src/detach.rs (run_detachable), crates/ah-cli/src/run_sessions.rs (register_launch)
+  :END:
+
+* Observed
+
+  A foreground interactive launch (no `--detach`), with a stand-in agent
+  behind `AH_CLAUDE_BINARY`, a private `AH_HOME` and daemon:
+
+  #+begin_src sh
+  ah claude --no-viewer --no-sandbox --working-copy in-place --cwd "$work" </dev/null &
+  #+end_src
+
+  Polled once a second for six seconds, then prompted:
+
+  #+begin_example
+  t=1 GET /api/v1/sessions/8fe24fa5-… = 200 status=running
+  …
+  t=6 GET /api/v1/sessions/8fe24fa5-… = 200 status=running
+  $ ah --json session prompt 8fe24fa5-… hello-steer
+  Error: Server returned error status 404 Not Found: … "Session with ID '8fe24fa5-…' not found"
+  #+end_example
+
+  `POST /api/v1/sessions/{id}/prompt` with curl gives the same 404. The same
+  launch with `--detach` is prompted and the bytes reach the agent's PTY
+  (`crates/ah-cli/tests/recorder_daemon_channel.rs`,
+  `a_detached_launch_streams_its_terminal_and_takes_a_prompt`). The recorder's
+  control route is registered with the daemon in both cases, and typed input
+  through `ah session attach` reaches the foreground session's PTY
+  (`a_foreground_launch_is_streamed_attached_typed_into_and_viewed`).
+
+* Expected
+
+  `specs/Session-Lifecycle.md` § "Unified Delivery": "The caller does not
+  need to know whether an agent process is alive, or which kind of launcher
+  started it". For a `Live` session without a structured consumer the
+  transport is "the **PTY that wraps the session's TUI**, written as
+  newline-terminated terminal input."
+
+* Evidence
+
+  - `handlers::sessions::require_tenant_session` resolves a session without a
+    durable `sessions` row through its legacy session-material path (the
+    recording), which is why GET answers 200 `running`.
+  - `session_delivery::deliver_to_session_as_inner` re-reads the session with
+    `session_store.get_session(session_id)` and maps `None` to
+    `ServerError::SessionNotFound`. A foreground launch has no row:
+    `detach::run_detachable` registers one (`RunSessions::register_launch`)
+    only on the detached path; the foreground path runs the body directly.
+  - `crates/ah-cli/tests/session_forks_itself.rs` records the same split for
+    `ah session branch` before M10 fixed that handler.
+
+* Suggested direction
+
+  Either register foreground launches the way detached ones are registered
+  (the launcher already knows the id before the recorder starts), or let the
+  delivery boundary fall back to `require_tenant_session`'s resolution when
+  the store has no row. The first also gives `ah session show` a task prompt.
+  Regression cell: the foreground cell in `recorder_daemon_channel.rs` plus
+  `ah session prompt`, asserting the bytes reach the PTY.
+
+* Related
+
+  - `issues/2026-10-12-a-cli-launched-task-falls-back-to-pending-when-its-sessions-end.org`

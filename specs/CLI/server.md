@@ -593,6 +593,8 @@ GLOBAL OPTIONS
 
 SUBCOMMANDS
   install --remote-server <URL>
+          [--fleet-url <URL>]
+          [--bootstrap-token <TOKEN>]
           [--name <ID>]
           [--identity-provider spiffe|files|vault|exec]
           [--identity-spiffe-socket <PATH>]
@@ -600,6 +602,23 @@ SUBCOMMANDS
           [--default]
                        Add or update an enrollment row. Idempotent keyed by
                        --name (defaults to the URL host).
+
+                       --bootstrap-token <TOKEN> stages a short-lived, single-use
+                       enrollment capability (minted by `ah executors mint-token`
+                       or copied out of the hosted executor-setup UI). It is
+                       written mode 0600 and redeemed by the enrollment daemon at
+                       `POST {remote-server}/api/v1/executors/enroll`; the daemon
+                       mints no token of its own (contrast the automatic
+                       self-enroll path, Executor-Enrollment.md §2.4.2). May also
+                       be supplied via `AH_EXECUTOR_BOOTSTRAP_TOKEN`. Requires
+                       `--identity-provider spiffe`.
+
+                       --fleet-url <URL> is the dedicated QUIC gateway the daemon
+                       dials with the redeemed SVID (the `fleet_url` the mint
+                       returns; for hosted Agent Harbor this is
+                       `https://exec.agent-harbor.com:443`). It is distinct from
+                       `--remote-server`, which is the HTTPS origin the token is
+                       redeemed against.
 
                        Running `install` against a server that already has an
                        automatic (`source=auto`) row PROMOTES that row to
@@ -639,6 +658,54 @@ BEHAVIOR:
   name cannot inherit a stale SVID.
 - See `Executor-Enrollment.md` §2.3 for the full semantics and the
   underlying control-socket protocol.
+
+### ah executors mint-token
+
+```text
+ah executors mint-token --server <NAME>
+                        [--executor-id <ID>]
+                        [--ttl <DURATION>]
+                        [--project-id <ID>]
+
+DESCRIPTION
+  Operator-side ergonomics for adding a machine to a SHARED fleet. Resolves a
+  `[servers.<NAME>]` catalog entry (its URL and ApiKey/session credentials, the
+  same resolution `ah servers add` / `ah login` use) and calls
+  `POST /api/v1/executors/bootstrap-token`, printing the single-use bootstrap
+  token, the fleet QUIC URL, the server-namespaced executor id and the token's
+  expiry. The output is exactly what the target host needs for
+  `ah enroll install --remote-server <URL> --fleet-url <FLEET_URL>
+  --bootstrap-token <TOKEN>`.
+
+  This is the counterpart to automatic self-enrollment (Executor-Enrollment.md
+  §2.4): self-enrollment adds the caller's OWN machine with no ceremony and is
+  gated on `executor.self_enroll`; `mint-token` adds a machine to a shared fleet
+  and is gated on `executor.admin` / `ManageExecutors` (§2.4.5). The minted
+  capability is owner-less, so placement makes it available to the whole org/team
+  scope rather than to a single user.
+
+OPTIONS
+  --server <NAME>      The `[servers.<NAME>]` catalog entry to mint against
+                       (required). An `api_key`/`api_key_file` entry
+                       authenticates with `Authorization: ApiKey <key>`; any
+                       other entry uses the bearer session `ah login` stored for
+                       that URL.
+  --executor-id <ID>   Human-facing executor id to scope the capability to
+                       (defaults to this host's hostname). The server namespaces
+                       it per tenant; re-minting with the same id binds the same
+                       fleet row rather than creating a second one.
+  --ttl <DURATION>     Capability lifetime: a plain number of seconds or an
+                       `Ns`/`Nm`/`Nh` suffix (e.g. `600`, `10m`, `15m`). The
+                       server accepts 1 to 15 minutes (60-900 s) and rejects
+                       anything outside that window; 10 minutes when omitted.
+  --project-id <ID>    Optional project scope recorded on the capability.
+
+  Accepts the global `--json` flag; the JSON form emits `executor_id`,
+  `bootstrap_token`, `fleet_url` and `expires_at_unix`.
+```
+
+`ah executors` is an alias of `ah executor`; both spellings reach this command.
+See `Executor-Enrollment.md` §2.3 for how the minted token is redeemed.
 
 ### ah executor enroll
 

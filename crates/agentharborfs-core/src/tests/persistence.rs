@@ -398,3 +398,56 @@ fn deleting_a_snapshot_keeps_the_branches_built_on_it() {
     assert_eq!(read_file(&core, &pid, "/b"), b"b1");
     assert!(core.snapshot_list().is_empty());
 }
+
+/// A configuration that names a persistent store opens it through the
+/// ordinary constructor, so every host that builds its core from a
+/// configuration gets persistence from the configuration alone.
+#[test]
+fn fs_core_new_opens_a_persistent_backstore() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let config = || FsConfig {
+        backstore: BackstoreMode::Persistent {
+            root: store.clone(),
+        },
+        ..store_config(&store)
+    };
+    {
+        let core = FsCore::new(config()).unwrap();
+        let pid = core.register_process(1000, 1000, 0, 0);
+        write_file(&core, &pid, "/f", b"kept");
+        core.snapshot_create(Some("s")).unwrap();
+    }
+    let core = FsCore::new(config()).unwrap();
+    let pid = core.register_process(1000, 1000, 0, 0);
+    assert_eq!(read_file(&core, &pid, "/f"), b"kept");
+    assert_eq!(core.snapshot_list().len(), 1);
+}
+
+/// `branch_create_from_current` shares an unlisted snapshot with the source
+/// branch; deleting the new branch deletes it, so repeated short-lived
+/// branches (the REST capture path) leave nothing behind, also after a
+/// reopen.
+#[test]
+fn branches_from_current_leave_no_snapshot_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    {
+        let core = open(&store);
+        let pid = core.register_process(1000, 1000, 0, 0);
+        write_file(&core, &pid, "/f", b"v1");
+        for i in 0..5 {
+            let b = core.branch_create_from_current(None).unwrap();
+            in_branch(&core, &pid, b, || write_file(&core, &pid, "/g", b"g"));
+            core.branch_delete(b, true).unwrap();
+            write_file(&core, &pid, "/f", format!("v{}", i + 2).as_bytes());
+        }
+        assert!(core.snapshots.lock().unwrap().is_empty());
+    }
+    let core = open(&store);
+    let pid = core.register_process(1000, 1000, 0, 0);
+    assert!(core.snapshots.lock().unwrap().is_empty());
+    assert_eq!(core.branch_list().len(), 1);
+    assert_eq!(read_file(&core, &pid, "/f"), b"v6");
+    assert!(!exists(&core, &pid, "/g"));
+}

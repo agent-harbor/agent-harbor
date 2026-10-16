@@ -16,8 +16,9 @@
   publishes `session.finished` when the session ends and nothing before that. An
   empty-start session waits for its next prompt indefinitely, so a caller watching
   it with `ah agent monitor` can see no event at all for the life of the
-  conversation, including after a failed turn
-  (`issues/2026-10-07-a-failed-agent-turn-leaves-the-session-running-and-unreported.org`).
+  conversation. (A failed turn on an ACP launch now settles the session as
+  `failed` and publishes `session.finished`; the paths that still report nothing
+  are in `issues/2026-10-12-failed-turns-outside-acp-launches-are-unreported.org`.)
 
 * Expected
 
@@ -74,5 +75,6 @@
 
 * Related
 
-  - `issues/2026-10-07-a-failed-agent-turn-leaves-the-session-running-and-unreported.org`
+  - `issues/2026-10-12-failed-turns-outside-acp-launches-are-unreported.org`
+    (successor to the closed 2026-10-07 failed-turn issue)
   - `specs/Agent-Notification-Channel.md` § "Implementation gap"

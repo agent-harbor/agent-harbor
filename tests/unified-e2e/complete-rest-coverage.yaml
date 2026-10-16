@@ -505,6 +505,24 @@ endpoints:
         e2e_wa1_db_workspace_scope_reaches_sessions,
         e2e_wa1_unenroll_reaches_other_machines_through_resolution,
       ]
+  - endpoint: POST /api/v1/execution-profiles/preview
+    scenarios:
+      [
+        e2e_wa4_preview_has_no_side_effects,
+        e2e_wa4_hosted_publication_and_revisions_are_team_scoped,
+      ]
+  - endpoint: POST /api/v1/execution-profiles/{name}/publish
+    scenarios:
+      [
+        e2e_wa4_publish_and_read_back_revisions,
+        e2e_wa4_hosted_publication_and_revisions_are_team_scoped,
+      ]
+  - endpoint: GET /api/v1/execution-profile-revisions/{revision}
+    scenarios:
+      [
+        e2e_wa4_publish_and_read_back_revisions,
+        e2e_wa4_hosted_publication_and_revisions_are_team_scoped,
+      ]
   - endpoint: POST /api/v1/workspaces/prepare
     scenarios: [prepare_workspace_inplace_returns_remote_handle]
   - endpoint: POST /api/v1/workspaces/cleanup

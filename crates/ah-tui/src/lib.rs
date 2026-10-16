@@ -19,6 +19,7 @@ pub mod inline_prompt;
 pub mod msg;
 pub mod native_tui_question_pipe;
 pub mod record;
+pub mod recorder_control_link;
 pub mod replay;
 pub mod scheduled_tasks;
 pub mod session_viewer_deps;

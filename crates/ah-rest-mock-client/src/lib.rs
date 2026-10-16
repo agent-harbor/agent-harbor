@@ -28,13 +28,14 @@ use tokio::sync::broadcast;
 
 /// Helper function to create AgentChoice from display name
 fn create_agent_choice(display_name: &str, count: usize) -> AgentChoice {
+    let fallback = ah_domain_types::model_defaults::provider_model("claude");
     let (software, model) = match display_name {
         "Claude 3.5 Sonnet" => (AgentSoftware::Claude, "sonnet"),
         "Claude Opus" | "Claude 3 Opus" => (AgentSoftware::Claude, "opus"),
         "GPT-4" => (AgentSoftware::Codex, "gpt-4"),
         "GPT-5" => (AgentSoftware::Codex, "gpt-5"),
         "GPT-3.5 Turbo" => (AgentSoftware::Codex, "gpt-3.5-turbo"),
-        _ => (AgentSoftware::Claude, "sonnet"), // default fallback
+        _ => (AgentSoftware::Claude, fallback.as_str()), // default fallback
     };
     AgentChoice {
         agent: AgentSoftwareBuild {
@@ -1046,7 +1047,7 @@ impl ah_core::RestApiClient for MockRestClient {
                             software: AgentSoftware::Claude,
                             version: "latest".to_string(),
                         },
-                        model: "sonnet".to_string(),
+                        model: ah_domain_types::model_defaults::provider_model("claude"),
                         count: 1,
                         settings: std::collections::HashMap::new(),
                         display_name: Some("Claude Code".to_string()),
@@ -1101,6 +1102,7 @@ impl ah_core::RestApiClient for MockRestClient {
                     starting_point_selection: None,
                     starting_point_fallback_reason: None,
                     head_snapshot: None,
+                    activity: Default::default(),
                     links: ah_rest_api_contract::SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", task.id),
                         events: format!("/api/v1/sessions/{}/events", task.id),

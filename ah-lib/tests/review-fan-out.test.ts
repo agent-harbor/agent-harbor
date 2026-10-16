@@ -566,6 +566,24 @@ describe('archiveReviewReports', () => {
 // ---------------------------------------------------------------------------
 
 describe('the review loop', () => {
+  it('settles a run whose execution cannot be resolved with the reason', async () => {
+    const { planFile, eventsFile } = writePlan(['security']);
+    const status = await runReviewFanOut(invocation(planFile), {
+      policy: {
+        resolveExecution: () => {
+          throw new Error('no launch slot for claude');
+        },
+      },
+    });
+    expect(status).toBe(1);
+    expect(world.launches()).toHaveLength(0);
+    expect(events(eventsFile).at(-1)).toMatchObject({
+      event: 'settled',
+      failed: true,
+      failure: 'no launch slot for claude',
+    });
+  });
+
   it('runs the default shape one reviewer at a time in the checkout, and cancels the rest on a failure', async () => {
     const reviewers = ['security', 'architecture', 'idioms'];
     const { planFile, eventsFile } = writePlan(reviewers);

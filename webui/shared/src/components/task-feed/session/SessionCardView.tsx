@@ -30,7 +30,8 @@ export const SessionCardView = (props: SessionCardViewProps) => {
 
   // Determine if the task is actively running (for pulsing indicator)
   const isRunning = () =>
-    props.sessionStatus === 'running' || props.sessionStatus === 'provisioning';
+    !props.awaitingInput &&
+    (props.sessionStatus === 'running' || props.sessionStatus === 'provisioning');
 
   // Determine if the task is paused and waiting for user input
   const isPaused = () => props.sessionStatus === 'paused';
@@ -119,6 +120,27 @@ export const SessionCardView = (props: SessionCardViewProps) => {
               </span>
             </Show>
 
+            <Show when={props.awaitingInput}>
+              <span title={props.awaitingInputSource}>
+                {props.awaitingInputSource?.startsWith('settle-heuristic:')
+                  ? 'Awaiting input (estimated)'
+                  : 'Awaiting input'}
+              </span>
+            </Show>
+            <Show when={props.reportedOutcome}>
+              <span
+                class={props.reportedOutcome === 'done' ? 'text-green-600' : 'text-amber-600'}
+                title="The agent's own outcome line; `ah session report` has Agent Harbor's checks"
+                data-testid="session-reported-outcome"
+              >
+                outcome: {props.reportedOutcome}
+              </span>
+            </Show>
+            <Show when={props.failureReason}>
+              <span class="text-red-500 truncate" title={props.failureReason}>
+                {props.failureReason}
+              </span>
+            </Show>
             {/* Repo badge */}
             <span class="text-secondary truncate">{props.repoName}</span>
             <span class="text-muted mx-1">·</span>

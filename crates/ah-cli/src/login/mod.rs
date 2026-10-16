@@ -25,6 +25,7 @@
 //! accepted and threaded through for the M3 vault unlock; M2 stores no secret
 //! from it.
 
+pub mod api_key;
 pub mod browser_flow;
 pub mod device_flow;
 pub mod pkce;
@@ -90,6 +91,13 @@ pub struct LoginArgs {
     /// Read the vault passphrase from this file (headless; threaded to M3).
     #[arg(long = "passphrase-file")]
     pub passphrase_file: Option<PathBuf>,
+
+    /// Log in to an OSS single-user server by exchanging the API key in this
+    /// file for a session (Self-Hosted-Fleet §3.1). Use with `--server <URL>`
+    /// when no `[servers.<name>]` catalog entry exists yet; the CLI then offers
+    /// to add one. Ignored when the resolved server already carries an API key.
+    #[arg(long = "api-key-file", value_name = "PATH")]
+    pub api_key_file: Option<PathBuf>,
 
     /// Emit machine-readable JSON instead of human text.
     #[arg(long = "json")]
@@ -223,7 +231,9 @@ fn device_name_hint() -> String {
 
 impl LoginArgs {
     pub async fn run(self, config: &ConfigResult) -> Result<()> {
-        let server = resolve_server(self.server.as_deref(), config)?;
+        let target =
+            resolve_login_target(self.server.as_deref(), self.api_key_file.as_deref(), config)?;
+        let server = target.url.clone();
         let credentials_dir = credentials_dir(config)?;
 
         // Executor-Enrollment.md §2.4.3: the human-facing device name defaults
@@ -234,6 +244,51 @@ impl LoginArgs {
         // Headless passphrase plumbing: accept the value so M3 vault unlock can
         // consume it, but store nothing secret in M2.
         let _passphrase = read_passphrase_opt(self.passphrase_file.as_deref())?;
+
+        // Self-Hosted-Fleet §3.1: an OSS single-user server authenticates with an
+        // API key, not a browser/device OAuth flow. When the resolved server
+        // carries one (from a catalog entry or `--api-key-file`), exchange it for
+        // a session instead of running an OAuth grant.
+        if let Some(api_key) = target.api_key.clone() {
+            let outcome =
+                api_key::sign_in_with_api_key(&server, &api_key, device_name, &credentials_dir)
+                    .await?;
+            let SignInOutcome {
+                session_path,
+                refreshed,
+                fleet_summary,
+                ..
+            } = outcome;
+            if self.json {
+                crate::rest_cli::print_json(&serde_json::json!({
+                    "status": "logged_in",
+                    "server": server,
+                    "auth": "api_key",
+                    "refreshed": refreshed,
+                    "session_path": session_path,
+                    "fleet": fleet_summary
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok()),
+                }))?;
+            } else {
+                if refreshed {
+                    print_line(&format!("Refreshed existing session for {server}."));
+                }
+                print_line(&format!("Logged in to {server}."));
+                if fleet_summary.is_some() {
+                    print_line(
+                        "This computer is joining your fleet; run `ah enroll status` to check.",
+                    );
+                }
+                // "Offer to add one" when logging in by URL with no catalog entry.
+                if target.catalog_name.is_none() {
+                    print_line(&format!(
+                        "Tip: save this server with `ah servers add <name> {server} --api-key-file <PATH>`."
+                    ));
+                }
+            }
+            return Ok(());
+        }
 
         // Mode selection (design §"`ah login`"): the local-browser
         // Authorization-Code + PKCE flow is used when a browser is usable AND
@@ -315,29 +370,150 @@ impl LoginArgs {
     }
 }
 
-/// Resolve the platform server using the same precedence the REST CLI helpers
-/// use, so `ah login --server` behaves like every other REST-backed command.
-pub fn resolve_server(flag: Option<&str>, config: &ConfigResult) -> Result<String> {
+/// A resolved login destination: where to connect, and (for an OSS API-key
+/// server) the key to exchange for a session.
+#[derive(Clone)]
+pub struct LoginTarget {
+    /// Base URL to connect to.
+    pub url: String,
+    /// The OSS API key to exchange for a session, when the resolved server
+    /// authenticates with one. `None` selects the OAuth/device login path.
+    pub api_key: Option<String>,
+    /// The `[servers.<name>]` catalog entry this resolved from, if any. `None`
+    /// for a raw-URL login, which is when the CLI offers to save the server.
+    pub catalog_name: Option<String>,
+}
+
+// Hand-written so the API key can never reach a log line through `{:?}`.
+impl std::fmt::Debug for LoginTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginTarget")
+            .field("url", &self.url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("catalog_name", &self.catalog_name)
+            .finish()
+    }
+}
+
+/// Whether `value` is a raw `http(s)` URL rather than a catalog name.
+fn is_http_url(value: &str) -> bool {
+    value.starts_with("http://") || value.starts_with("https://")
+}
+
+/// Read an `--api-key-file` path into a trimmed key, or `None` when no path was
+/// given. A given-but-unreadable or empty file is an error naming the file (the
+/// key material never appears in the error).
+fn read_api_key_file_opt(path: Option<&std::path::Path>) -> Result<Option<String>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("read --api-key-file {}", path.display()))?;
+    let key = raw.trim();
+    if key.is_empty() {
+        bail!("--api-key-file {} is empty", path.display());
+    }
+    Ok(Some(key.to_string()))
+}
+
+/// The server a login-family command targets, before any credential is read:
+/// either a raw URL or a `[servers.<name>]` catalog entry.
+enum ResolvedServer {
+    Url(String),
+    Catalog {
+        name: String,
+        entry: ah_config_types::server::ServerEntry,
+    },
+}
+
+impl ResolvedServer {
+    fn url(&self) -> &str {
+        match self {
+            Self::Url(url) => url,
+            Self::Catalog { entry, .. } => &entry.url,
+        }
+    }
+}
+
+/// Resolve `--server` (or the configured / environment default) to a raw URL
+/// or a catalog entry. A value that is not an `http(s)` URL is a catalog name,
+/// whether it came from `--server` or from the configured `remote-server`; an
+/// unknown name is an error that says how to register it.
+fn resolve_server_entry(flag: Option<&str>, config: &ConfigResult) -> Result<ResolvedServer> {
     let candidate = flag
         .map(ToString::to_string)
         .or_else(|| config.config.startup().remote_server.clone())
         .or_else(|| config.config.network().service_base_url.clone())
         .or_else(|| std::env::var("AH_REMOTE_SERVER").ok().filter(|s| !s.is_empty()))
         .or_else(|| std::env::var("AH_REST_BASE_URL").ok().filter(|s| !s.is_empty()));
-
     let Some(server) = candidate else {
         bail!(
-            "ah login requires a platform server: pass --server <URL>, set remote-server in config, \
+            "ah login requires a server: pass --server <NAME|URL>, set remote-server in config, \
              or export AH_REMOTE_SERVER / AH_REST_BASE_URL"
         );
     };
-
-    if !(server.starts_with("http://") || server.starts_with("https://")) {
-        bail!(
-            "server names are not wired in this checkout; pass a raw http(s) URL instead of '{server}'"
-        );
+    if is_http_url(&server) {
+        return Ok(ResolvedServer::Url(server));
     }
-    Ok(server)
+
+    let catalog = crate::server_catalog::load_catalog(&config.paths.user)
+        .context("read the [servers] catalog")?;
+    match catalog.get(&server) {
+        Some(entry) => Ok(ResolvedServer::Catalog {
+            entry: entry.clone(),
+            name: server,
+        }),
+        None => bail!(
+            "server '{server}' is not configured: register it with `ah servers add {server} <URL>` \
+             or pass a raw http(s) URL"
+        ),
+    }
+}
+
+/// Resolve the login destination, honouring `[servers.<name>]` catalog entries
+/// (Self-Hosted-Fleet.md §3.1). `--server` may name a catalog entry or be a raw
+/// `http(s)` URL. An `auth_mode = "api_key"` entry (`api_key_file`, preferred,
+/// or an inline `api_key`) — or an explicit `--api-key-file`, which takes
+/// precedence — selects the OSS API-key exchange instead of an OAuth grant.
+///
+/// This reads the catalog with the same `ServerEntry::resolve_api_key` the
+/// credential-sync transport uses, so login and sync cannot disagree about what
+/// a named server is.
+pub fn resolve_login_target(
+    flag: Option<&str>,
+    api_key_file: Option<&std::path::Path>,
+    config: &ConfigResult,
+) -> Result<LoginTarget> {
+    let override_key = read_api_key_file_opt(api_key_file)?;
+    match resolve_server_entry(flag, config)? {
+        ResolvedServer::Url(url) => Ok(LoginTarget {
+            url,
+            api_key: override_key,
+            catalog_name: None,
+        }),
+        ResolvedServer::Catalog { name, entry } => {
+            let api_key = match override_key {
+                Some(key) => Some(key),
+                None => entry
+                    .resolve_api_key()
+                    .map_err(|err| anyhow::anyhow!("server '{name}': {err}"))?,
+            };
+            Ok(LoginTarget {
+                url: entry.url,
+                api_key,
+                catalog_name: Some(name),
+            })
+        }
+    }
+}
+
+/// Resolve the platform server URL using the same precedence the REST CLI
+/// helpers use, so `ah login --server` behaves like every other REST-backed
+/// command. Accepts a raw `http(s)` URL or a `[servers.<name>]` catalog name;
+/// unlike [`resolve_login_target`] it never reads an API key, so callers that
+/// only need the URL (logout, credential sharing) do not depend on a key file.
+pub fn resolve_server(flag: Option<&str>, config: &ConfigResult) -> Result<String> {
+    Ok(resolve_server_entry(flag, config)?.url().to_string())
 }
 
 /// The credentials storage directory (`{config-dir}/credentials`), matching
@@ -359,7 +535,7 @@ pub fn unlock_marker_path(credentials_dir: &std::path::Path) -> PathBuf {
     credentials_dir.join("vault").join("session-unlocked")
 }
 
-fn write_unlock_marker(credentials_dir: &std::path::Path) -> Result<()> {
+pub(crate) fn write_unlock_marker(credentials_dir: &std::path::Path) -> Result<()> {
     let vault_dir = credentials_dir.join("vault");
     // Only create the marker if a vault exists (umk.json present): with no
     // vault there is nothing to lock and we must not fabricate vault state.

@@ -850,8 +850,12 @@ pub async fn handle_session_command(
     resolve_session_id_prefixes(&mut cmd, config).await?;
     match cmd {
         SessionCommands::New(args) => {
-            let args = *args;
+            let mut args = *args;
             let agent = resolve_session_new_agent(args.agent.as_deref(), repo_path, cli_config)?;
+            if args.common.model.is_none() {
+                let merged = crate::config::load_config(repo_path, cli_config, None)?;
+                args.common.model = configured_session_model(agent, &merged.resolved_json);
+            }
             crate::agent_launchers::AgentLaunch {
                 agent,
                 prompt: args.prompt,
@@ -875,7 +879,7 @@ pub async fn handle_session_command(
                 print_json(&response)
             } else {
                 for session in response.items {
-                    write_stdout_line(format!("{}\t{:?}", session.id, session.status))?;
+                    write_stdout_line(format_session_list_row(&session))?;
                 }
                 Ok(())
             }
@@ -1693,12 +1697,32 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
     // The fleet is asked ONLY when local missed. `resolve_attach` guarantees
     // it would not consult the callback on a local hit; not making the call at
     // all is the same guarantee enforced where the call actually happens.
-    let fleet_has_it = if local_socket.is_some() {
-        false
+    //
+    // With no server configured, "here" still includes this machine's daemon.
+    // A session launched directly from a terminal (`ah claude`, …) has no
+    // session socket for the local probe to find: its recorder reports to the
+    // daemon instead (`specs/Auto-Daemonization.md` § "The two-process model"),
+    // and the daemon serves the terminal on the same WebSocket a fleet attach
+    // uses (`specs/REST-Service/API.md` § "Attach Session Terminal": "the
+    // single endpoint behind both `ah session attach` … and the WebUI").
+    // Without this step such a session was "No session … here or in your
+    // fleet" on the very machine running it.
+    let mut via_local_daemon = false;
+    let (server, fleet_has_it) = if local_socket.is_some() {
+        (server, false)
     } else {
         match &server {
-            Some(origin) => session_exists_in_fleet(config, &args, origin).await,
-            None => false,
+            Some(origin) => {
+                let has_it = session_exists_in_fleet(config, &args, origin).await;
+                (server, has_it)
+            }
+            None => match local_daemon_origin_holding(config, &args).await {
+                Some(origin) => {
+                    via_local_daemon = true;
+                    (Some(origin), true)
+                }
+                None => (None, false),
+            },
         }
     };
 
@@ -1752,8 +1776,13 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
                 prediction_mode,
                 prediction_threshold,
                 // A fleet attach crosses a network, which is exactly the case
-                // predictive echo exists for.
-                crate::show_execution::PredictionTransport::RemoteViaDaemon,
+                // predictive echo exists for. This machine's own daemon does
+                // not.
+                if via_local_daemon {
+                    crate::show_execution::PredictionTransport::Local
+                } else {
+                    crate::show_execution::PredictionTransport::RemoteViaDaemon
+                },
             )
             .await?
         }
@@ -1814,6 +1843,16 @@ async fn session_exists_in_fleet(config: &Config, args: &SessionAttachArgs, orig
         return false;
     };
     target.rest_client().get_session(&args.session_id).await.is_ok()
+}
+
+/// The origin of this machine's daemon when it holds `args.session_id`.
+///
+/// Observer mode: an attach must not start a daemon just to learn that it
+/// knows nothing. `None` when no daemon is running or it has no such session.
+async fn local_daemon_origin_holding(config: &Config, args: &SessionAttachArgs) -> Option<String> {
+    let target = args.rest.client_or_observe_local_daemon(config).await.ok()?;
+    target.rest_client().get_session(&args.session_id).await.ok()?;
+    Some(target.base_url().as_str().trim_end_matches('/').to_string())
 }
 
 /// Dispatch `ah session join <TARGET>` — the liberal front door to attaching to
@@ -2337,23 +2376,51 @@ async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<(
     let daemon_socket = args.daemon_socket.clone();
     let prediction_mode = args.predict;
     let prediction_threshold = std::time::Duration::from_millis(args.predict_threshold_ms);
+    // The local daemon is the last route to the session's terminal: a session
+    // launched directly from a terminal has no session socket to discover.
+    let terminal_server = Some(target.base_url().as_str().trim_end_matches('/').to_string());
+    // The follower reports whether it reached the session BEFORE the viewer
+    // starts. Otherwise a failure was only a log line and the viewer opened
+    // over a terminal that would never receive a byte — indistinguishable from
+    // a session that is merely quiet.
+    // An async channel: this function runs on the runtime, and waiting here
+    // must not take a worker thread from it.
+    let (connected_tx, connected_rx) = tokio::sync::oneshot::channel::<Result<()>>();
     let bridge = std::thread::Builder::new()
         .name("ah-session-view-follower".to_string())
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => rt,
                 Err(e) => {
-                    tracing::error!(error = %e, "session view: failed to build follower runtime");
+                    let _ = connected_tx.send(Err(anyhow::anyhow!(
+                        "failed to build follower runtime: {e}"
+                    )));
                     return;
                 }
             };
             rt.block_on(async move {
-                if let Err(e) = run_session_view_follower(
-                    session_id,
+                let resolved = resolve_session_view_stream(
+                    &session_id,
                     session_socket,
-                    execution_id,
+                    execution_id.as_deref(),
                     remote_via_daemon,
                     daemon_socket,
+                    terminal_server,
+                )
+                .await;
+                let (stream, transport) = match resolved {
+                    Ok(resolved) => {
+                        let _ = connected_tx.send(Ok(()));
+                        resolved
+                    }
+                    Err(error) => {
+                        let _ = connected_tx.send(Err(error));
+                        return;
+                    }
+                };
+                if let Err(e) = follow_session_view_stream(
+                    stream,
+                    transport,
                     prediction_mode,
                     prediction_threshold,
                     pty_tx,
@@ -2367,6 +2434,25 @@ async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<(
             });
         })
         .context("spawning session-view follower thread")?;
+    // Every route `resolve_session_view_stream` tries is bounded, so this
+    // answers instead of hanging on an unresponsive server.
+    let join_bridge = |bridge: std::thread::JoinHandle<()>| async move {
+        let _ = tokio::task::spawn_blocking(move || bridge.join()).await;
+    };
+    match connected_rx.await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            join_bridge(bridge).await;
+            return Err(error.context(format!("cannot view session {}", args.session_id)));
+        }
+        Err(_) => {
+            join_bridge(bridge).await;
+            bail!(
+                "cannot view session {}: the follower exited before connecting",
+                args.session_id
+            );
+        }
+    }
 
     let deps = ah_tui::agent_session_loop::build_follower_session_view_deps(
         client,
@@ -2380,7 +2466,7 @@ async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<(
     let result = ah_tui::agent_session_loop::run_session_viewer(deps).await;
     // The follower thread exits when its stdio pipes close (viewer dropped) or the
     // remote session ends; join best-effort so we don't leak it.
-    let _ = bridge.join();
+    join_bridge(bridge).await;
     result
 }
 
@@ -2398,22 +2484,87 @@ pub async fn run_session_view_follower(
     prediction_mode: crate::show_execution::PredictionMode,
     prediction_threshold: std::time::Duration,
     pty_tx: crossbeam_channel::Sender<Vec<u8>>,
-    mut keystroke_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    keystroke_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     // Session-Sharing M14: forwards the recorder-advertised backlog floor (the
     // recording-byte offset of the earliest replayed backlog byte) to the viewer
     // loop, which raises its pre-backlog seek floor to it.
     backlog_floor_tx: crossbeam_channel::Sender<u64>,
 ) -> Result<()> {
-    use crate::show_execution::{FollowerOptions, FollowerStdio, run_follower_with_options};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (stream, transport) = resolve_session_view_stream(
+        &session_id,
+        session_socket,
+        execution_id.as_deref(),
+        remote_via_daemon,
+        daemon_socket,
+        None,
+    )
+    .await?;
+    follow_session_view_stream(
+        stream,
+        transport,
+        prediction_mode,
+        prediction_threshold,
+        pty_tx,
+        keystroke_rx,
+        backlog_floor_tx,
+    )
+    .await
+}
 
-    // Resolve the byte stream. Both branches yield a `BoxedIpcStream`
-    // (`AsyncRead + AsyncWrite + Unpin + Send + 'static`) so the follower runs
-    // unchanged over either transport.
-    let (stream, transport) = if remote_via_daemon {
-        let execution = execution_id
-            .as_deref()
-            .context("--remote-via-daemon requires --id <EXECUTION_ID>")?;
+/// Resolve the follower-protocol byte stream `ah session view` reads.
+///
+/// In order: `--remote-via-daemon`'s tunnel; an explicit `--session-socket`;
+/// a recorder session socket discovered on this machine; and, when
+/// `terminal_server` names a REST origin, that server's
+/// `WS /sessions/{id}/terminal?framing=binary` — "the session-socket follower
+/// protocol verbatim" (`specs/REST-Service/API.md` § "Attach Session
+/// Terminal"). The last is what reaches a session launched directly from a
+/// terminal, whose recorder serves no session socket and reports to the local
+/// daemon instead. Every failure is returned, naming each route tried.
+pub async fn resolve_session_view_stream(
+    session_id: &str,
+    session_socket: Option<PathBuf>,
+    execution_id: Option<&str>,
+    remote_via_daemon: bool,
+    daemon_socket: Option<PathBuf>,
+    terminal_server: Option<String>,
+) -> Result<(
+    ah_core::task_manager_ipc::BoxedIpcStream,
+    crate::show_execution::PredictionTransport,
+)> {
+    resolve_session_view_stream_within(
+        SESSION_VIEW_ATTACH_TIMEOUT,
+        session_id,
+        session_socket,
+        execution_id,
+        remote_via_daemon,
+        daemon_socket,
+        terminal_server,
+    )
+    .await
+}
+
+/// How long the terminal WebSocket step of `ah session view` may take to
+/// attach. Without a bound an unresponsive server left the command hung with
+/// neither a viewer nor an error.
+pub const SESSION_VIEW_ATTACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// [`resolve_session_view_stream`] with an explicit bound on every network
+/// step.
+pub async fn resolve_session_view_stream_within(
+    timeout: std::time::Duration,
+    session_id: &str,
+    session_socket: Option<PathBuf>,
+    execution_id: Option<&str>,
+    remote_via_daemon: bool,
+    daemon_socket: Option<PathBuf>,
+    terminal_server: Option<String>,
+) -> Result<(
+    ah_core::task_manager_ipc::BoxedIpcStream,
+    crate::show_execution::PredictionTransport,
+)> {
+    if remote_via_daemon {
+        let execution = execution_id.context("--remote-via-daemon requires --id <EXECUTION_ID>")?;
         let daemon_sock = if let Some(p) = daemon_socket {
             p
         } else if let Ok(env) = std::env::var("AH_DAEMON_SOCKET") {
@@ -2423,27 +2574,87 @@ pub async fn run_session_view_follower(
                 "--remote-via-daemon: daemon socket path not provided and AH_DAEMON_SOCKET missing"
             );
         };
-        let stream = ah_server::rpc::client::open_session_socket_tunnel_via_daemon(
-            &daemon_sock,
-            &session_id,
-            execution,
+        let stream = tokio::time::timeout(
+            timeout,
+            ah_server::rpc::client::open_session_socket_tunnel_via_daemon(
+                &daemon_sock,
+                session_id,
+                execution,
+            ),
         )
         .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "opening session-socket tunnel via daemon: no answer within {}s",
+                timeout.as_secs_f32()
+            )
+        })?
         .map_err(|e| anyhow::anyhow!("opening session-socket tunnel via daemon: {e}"))?;
-        (
+        return Ok((
             stream,
             crate::show_execution::PredictionTransport::RemoteViaDaemon,
-        )
-    } else {
-        let socket_path = match session_socket {
-            Some(p) => p,
-            None => discover_session_socket(&session_id, execution_id.as_deref())?,
-        };
-        let stream = ah_core::task_manager_ipc::connect(&socket_path)
-            .await
-            .with_context(|| format!("connecting to session socket {}", socket_path.display()))?;
-        (stream, crate::show_execution::PredictionTransport::Local)
+        ));
+    }
+
+    let socket_path = match session_socket {
+        Some(p) => Ok(p),
+        None => discover_session_socket(session_id, execution_id),
     };
+    let socket_error = match socket_path {
+        Ok(socket_path) => {
+            let stream =
+                ah_core::task_manager_ipc::connect_trusted(&socket_path).await.with_context(
+                    || format!("connecting to session socket {}", socket_path.display()),
+                )?;
+            return Ok((stream, crate::show_execution::PredictionTransport::Local));
+        }
+        Err(error) => error,
+    };
+
+    let Some(server) = terminal_server else {
+        return Err(socket_error);
+    };
+    let (cols, rows) = crate::session_attach_terminal::current_viewport();
+    let attach = crate::session_attach::connect(crate::session_attach::AttachRequest {
+        server: server.clone(),
+        session_id: session_id.to_string(),
+        read_only: false,
+        backlog: None,
+        cols,
+        rows,
+    });
+    let stream = match tokio::time::timeout(timeout, attach).await {
+        Ok(attached) => attached,
+        Err(_) => Err(anyhow::anyhow!(
+            "{server} did not answer the terminal attach within {}s",
+            timeout.as_secs_f32()
+        )),
+    }
+    .with_context(|| {
+        format!(
+            "session {session_id} has no session socket on this machine ({socket_error:#}), \
+             and {server} could not attach its terminal"
+        )
+    })?;
+    Ok((
+        Box::new(stream) as ah_core::task_manager_ipc::BoxedIpcStream,
+        crate::show_execution::PredictionTransport::Local,
+    ))
+}
+
+/// Drive the in-process follower over `stream`, bridging its PTY output onto
+/// `pty_tx` and its keystroke input from `keystroke_rx`.
+pub async fn follow_session_view_stream(
+    stream: ah_core::task_manager_ipc::BoxedIpcStream,
+    transport: crate::show_execution::PredictionTransport,
+    prediction_mode: crate::show_execution::PredictionMode,
+    prediction_threshold: std::time::Duration,
+    pty_tx: crossbeam_channel::Sender<Vec<u8>>,
+    mut keystroke_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    backlog_floor_tx: crossbeam_channel::Sender<u64>,
+) -> Result<()> {
+    use crate::show_execution::{FollowerOptions, FollowerStdio, run_follower_with_options};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // Two in-memory pipes stand in for process stdio: the follower reads its
     // "stdin" from `follower_stdin` (fed by keystrokes) and writes its "stdout"
@@ -3429,6 +3640,29 @@ fn resolve_session_new_agent(
         .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
+/// Preserve a model override on the selected default agent, in either supported
+/// configuration shape. A CLI --model has already taken precedence.
+fn configured_session_model(agent: AgentSoftware, config: &serde_json::Value) -> Option<String> {
+    config.get("default-agents")?.as_array()?.iter().find_map(|entry| {
+        let software = entry
+            .get("agent")
+            .and_then(|value| value.get("software"))
+            .or_else(|| entry.get("software"))?
+            .as_str()?;
+        let configured = serde_json::from_value::<AgentSoftware>(serde_json::json!(software))
+            .ok()
+            .or_else(|| AgentSoftware::from_str_flexible(software))?;
+        if configured != agent {
+            return None;
+        }
+        entry
+            .get("model")
+            .and_then(|value| value.as_str())
+            .filter(|model| !model.trim().is_empty() && *model != "default")
+            .map(str::to_string)
+    })
+}
+
 fn read_prompt(message: Option<String>, message_file: Option<&PathBuf>) -> Result<String> {
     let prompt = if let Some(message) = message {
         message
@@ -3835,6 +4069,39 @@ fn session_file_content_path(session_id: &str, path: &str, snapshot_id: Option<&
     url
 }
 
+/// One `ah session list` row: id, status, the agent's reported `outcome:`
+/// once its report states one, and whether it awaits input.
+///
+/// The outcome is there so a coordinator can triage twenty sessions from this
+/// list without opening twenty reports (`specs/Sub-Session-Reporting.md` §
+/// "How the result reaches the parent").
+fn format_session_list_row(session: &Session) -> String {
+    format!(
+        "{}\t{:?}{}{}",
+        session.id,
+        session.status,
+        session
+            .activity
+            .reported_outcome
+            .as_deref()
+            .map(|outcome| format!("\toutcome: {}", crate::session_report::inert_text(outcome)))
+            .unwrap_or_default(),
+        if session.activity.awaiting_input
+            && session
+                .activity
+                .awaiting_input_source
+                .as_deref()
+                .is_some_and(|source| source.starts_with("settle-heuristic:"))
+        {
+            "\tawaiting input (estimated)"
+        } else if session.activity.awaiting_input {
+            "\tawaiting input"
+        } else {
+            ""
+        }
+    )
+}
+
 /// Render a session detail block for `ah session show`.
 ///
 /// Returns a multi-line string (terminated by a trailing newline) that surfaces
@@ -3845,6 +4112,24 @@ fn format_session_detail(session: &Session) -> String {
     let mut out = String::new();
     out.push_str(&format!("ID:        {}\n", session.id));
     out.push_str(&format!("Status:    {}\n", session.status));
+    out.push_str(&format!(
+        "Awaiting input: {}\n",
+        session.activity.awaiting_input
+    ));
+    if let Some(source) = &session.activity.awaiting_input_source {
+        out.push_str(&format!("Input signal: {source}\n"));
+    }
+    if let Some(reason) = &session.activity.failure_reason {
+        out.push_str(&format!("Failure:   {reason}\n"));
+    }
+    if let Some(outcome) = &session.activity.reported_outcome {
+        out.push_str(&format!(
+            "Reported:  outcome {} (the agent's claim; ah session report {} has Agent Harbor's \
+             checks)\n",
+            crate::session_report::inert_text(outcome),
+            session.id
+        ));
+    }
     if let Some(tenant) = &session.org_id {
         out.push_str(&format!("Tenant:    {}\n", tenant));
     }
@@ -4026,6 +4311,32 @@ mod tests {
     };
     use chrono::TimeZone;
     use clap::FromArgMatches as _;
+
+    #[test]
+    fn session_model_preserves_configured_override_and_ignores_default_sentinel() {
+        let log =
+            std::env::temp_dir().join(format!("session-model-config-{}.log", uuid::Uuid::new_v4()));
+        std::fs::write(log, "Checking layered session model overrides\n").unwrap();
+        for entry in [
+            serde_json::json!({"software": "claude", "model": "account-quality-model"}),
+            serde_json::json!({"agent": {"software": "claude"}, "model": "account-quality-model"}),
+        ] {
+            assert_eq!(
+                configured_session_model(
+                    AgentSoftware::Claude,
+                    &serde_json::json!({"default-agents": [entry]})
+                ),
+                Some("account-quality-model".into())
+            );
+        }
+        assert_eq!(
+            configured_session_model(
+                AgentSoftware::Claude,
+                &serde_json::json!({"default-agents": [{"software": "claude", "model": "default"}]})
+            ),
+            None
+        );
+    }
 
     /// `ah session new` runs the agent `default-agents` names, `--agent`
     /// overrides it, and nothing is hard-coded.
@@ -4443,12 +4754,33 @@ mod tests {
             starting_point_selection: None,
             starting_point_fallback_reason: None,
             head_snapshot: None,
+            activity: Default::default(),
             links: SessionLinks {
                 self_link: "/api/v1/sessions/demo-repo/feature".to_string(),
                 events: "/api/v1/sessions/demo-repo/feature/events".to_string(),
                 logs: "/api/v1/sessions/demo-repo/feature/logs".to_string(),
             },
         }
+    }
+
+    /// `ah session list` carries the agent's reported `outcome:` so a
+    /// coordinator triages without opening each report
+    /// (`specs/Sub-Session-Reporting.md` § "How the result reaches the
+    /// parent"); a session with none shows no outcome column.
+    #[test]
+    fn session_list_rows_carry_the_reported_outcome() {
+        let mut session = sample_session();
+        assert!(
+            !format_session_list_row(&session).contains("outcome"),
+            "{}",
+            format_session_list_row(&session)
+        );
+        session.activity.reported_outcome = Some("partial".to_string());
+        assert_eq!(
+            format_session_list_row(&session),
+            format!("demo-repo/feature\t{:?}\toutcome: partial", session.status)
+        );
+        assert!(format_session_detail(&session).contains("Reported:  outcome partial"));
     }
 
     #[test]

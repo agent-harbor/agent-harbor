@@ -185,6 +185,22 @@ impl QuarantineStore {
     }
 }
 
+/// The Email API client of `install`: `per_row`'s when a per-row resolver is
+/// wired, otherwise the production client over the system DNS configuration
+/// (tests always wire a per-row resolver, so the fallback is the production
+/// cutover path).
+pub fn resolve_email_client(
+    per_row: Option<&Arc<dyn EmailApiClientResolver>>,
+    install: &ChatOrgInstall,
+) -> Result<Arc<dyn EmailApiClient>, ah_bot_manager::EmailError> {
+    match per_row {
+        Some(resolver) => Ok(resolver.resolve(install)),
+        None => Ok(Arc::new(
+            ah_bot_manager::RealEmailApiClient::with_system_dns_resolver()?,
+        )),
+    }
+}
+
 /// Default per-row resolver returning a single shared client.
 pub struct SingleEmailClientResolver {
     /// The single API client every install resolves to.
@@ -1438,16 +1454,57 @@ pub async fn dispatch_raw_email(
     } else {
         parsed.message_id.clone()
     };
-    let fresh = deliveries
-        .record_if_new(&dedup_key, "email", Some(install.id), None)
+    dispatch_verified_email(
+        VerifiedEmail {
+            install,
+            client,
+            dispatcher,
+            deliveries,
+            raw: &raw_bytes,
+            uid: synthetic_uid,
+            dkim,
+        },
+        &dedup_key,
+    )
+    .await
+}
+
+/// A raw message whose DKIM verdict is already known, bound for one install.
+pub struct VerifiedEmail<'a> {
+    /// The install the message is for.
+    pub install: ChatOrgInstall,
+    /// The install's API client (replies go out through it).
+    pub client: Arc<dyn EmailApiClient>,
+    /// The install's dispatcher.
+    pub dispatcher: Arc<dyn EmailInboundDispatcher>,
+    /// The delivery dedup store.
+    pub deliveries: Arc<ah_bot_manager::ChatWebhookDeliveryStore>,
+    /// The raw RFC 5322 message.
+    pub raw: &'a [u8],
+    /// The UID recorded on the event (a synthetic one off IMAP).
+    pub uid: u32,
+    /// The DKIM verdict.
+    pub dkim: DkimResult,
+}
+
+/// The shared tail of every raw-message path into the Email Channel: claim
+/// `dedup_key` (a delivery seen before is acknowledged without dispatch), then
+/// parse the event and hand it to the install's dispatcher.
+pub async fn dispatch_verified_email(
+    email: VerifiedEmail<'_>,
+    dedup_key: &str,
+) -> anyhow::Result<()> {
+    let fresh = email
+        .deliveries
+        .record_if_new(dedup_key, "email", Some(email.install.id), None)
         .await
         .map_err(|e| anyhow::anyhow!("dedup: {e}"))?;
     if !fresh {
         return Ok(());
     }
-    let event = match parse_email_event(synthetic_uid, &raw_bytes, dkim) {
+    let event = match parse_email_event(email.uid, email.raw, email.dkim) {
         Some(e) => e,
         None => anyhow::bail!("parse_email_event returned None"),
     };
-    dispatcher.dispatch(install, event, client).await
+    email.dispatcher.dispatch(email.install, event, email.client).await
 }

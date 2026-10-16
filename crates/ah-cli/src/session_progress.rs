@@ -53,6 +53,7 @@
 //! (`issues/2026-09-30-a-run-that-is-a-session-cannot-publish-to-itself.md`).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ah_notification_routing::{
@@ -126,6 +127,11 @@ pub struct ProgressChannel {
     progress: AgentSessionProgress,
     org_id: String,
     recipient_session: String,
+    /// The same database, opened as the workspace feed's store, so the
+    /// channel's session kinds also reach the recipient's workspace log
+    /// (EP17, `specs/Coordinator-Agent.md` § "What it is fed"). `None` when
+    /// it could not be opened: the channel still works without the mirror.
+    feed: Option<Arc<ah_local_db::Database>>,
 }
 
 impl ProgressChannel {
@@ -144,6 +150,47 @@ impl ProgressChannel {
             progress: AgentSessionProgress::new(queue, observation_source()),
             org_id: org_id.into(),
             recipient_session: recipient_session.into(),
+            feed: None,
+        }
+    }
+
+    /// Mirror the session kinds this channel publishes into the workspace
+    /// feed of `database` (normally the same file the queue lives in).
+    #[must_use]
+    pub fn with_feed(mut self, database: Arc<ah_local_db::Database>) -> Self {
+        self.feed = Some(database);
+        self
+    }
+
+    /// Mirror one published `session.*` event into the recipient session's
+    /// workspace log. Best-effort like the publication itself: the entry's
+    /// identity is the dedup key, so a republished or coalesced entry is
+    /// mirrored once, and a failure here never fails the work.
+    async fn mirror(&self, event: &NotificationEvent) {
+        let Some(feed) = self.feed.as_ref() else {
+            return;
+        };
+        let ts = event.ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let notification = ah_local_db::SessionNotification {
+            org_id: &self.org_id,
+            recipient_session: &self.recipient_session,
+            event_id: event.id,
+            kind: event.kind.as_str(),
+            summary: &event.summary,
+            subject: event.correlation_id.as_deref(),
+            observed_at: &ts,
+        };
+        if let Err(error) =
+            ah_local_db::workspace_feed::record_session_notification(feed.pool(), &notification)
+                .await
+        {
+            warn!(
+                component = "ah-cli",
+                operation = "session_progress",
+                event_id = event.id,
+                "could not mirror {} into the workspace feed: {error:#}",
+                event.kind.as_str()
+            );
         }
     }
 
@@ -262,20 +309,40 @@ impl ProgressChannel {
         // as intended and is why the end-to-end cell notices.
         register_issue_confirmed_producer(&mut allowlist);
         let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
-        Some(Self::with_queue(queue, org_id, recipient_session))
+        let channel = Self::with_queue(queue, org_id, recipient_session);
+        // The workspace feed lives in the same file. Opening it is best-effort:
+        // a channel without the mirror still delivers to its recipient.
+        match ah_local_db::Database::open_sqlite_path(database, &ah_local_db::PoolConfig::default())
+            .await
+        {
+            Ok(feed) => Some(channel.with_feed(Arc::new(feed))),
+            Err(error) => {
+                warn!(
+                    component = "ah-cli",
+                    operation = "session_progress",
+                    database = %database.display(),
+                    "could not open the workspace feed; session notifications are not \
+                     mirrored into it: {error:#}"
+                );
+                Some(channel)
+            }
+        }
     }
 
     /// Publish the one `session.finished` for `run`, retracting any standing
     /// `session.slow` for the same subject.
     pub async fn publish_finished(&self, run: &FinishedRun) {
         match self.progress.publish_finished(&self.org_id, &self.recipient_session, run).await {
-            Ok(event) => debug!(
-                component = "ah-cli",
-                operation = "session_progress",
-                event_id = event.id,
-                subject = %run.subject_id,
-                "published session.finished"
-            ),
+            Ok(event) => {
+                debug!(
+                    component = "ah-cli",
+                    operation = "session_progress",
+                    event_id = event.id,
+                    subject = %run.subject_id,
+                    "published session.finished"
+                );
+                self.mirror(&event).await;
+            }
             Err(error) => warn!(
                 component = "ah-cli",
                 operation = "session_progress",
@@ -293,7 +360,7 @@ impl ProgressChannel {
         elapsed: Duration,
         threshold: Duration,
     ) {
-        if let Err(error) = self
+        match self
             .progress
             .note_slow(
                 &self.org_id,
@@ -305,12 +372,14 @@ impl ProgressChannel {
             )
             .await
         {
-            warn!(
+            Ok(Some(event)) => self.mirror(&event).await,
+            Ok(None) => {}
+            Err(error) => warn!(
                 component = "ah-cli",
                 operation = "session_progress",
                 subject = %subject_id,
                 "could not publish session.slow: {error:#}"
-            );
+            ),
         }
     }
 
@@ -454,7 +523,8 @@ pub fn supervisor_channel_from_env() -> Option<SupervisorChannel> {
 /// verbatim rather than replaced by the ambient `AH_SESSION_ID`. The reader this
 /// variable exists for is an agent with an `ah agent monitor` attached to its
 /// own queue, and the id a launcher puts in `AH_SESSION_ID` is a **recording
-/// id**: `uuid::Uuid::new_v4()`, with no `sessions` row and no monitor. Pointing
+/// id**. Sub-session launches now record its parentage in a `sessions` row,
+/// but that does not attach a monitor waiting on its children. Pointing
 /// a grandchild at it would address the one reader that cannot be reached
 /// instead of the one that can, so the channel names the outermost session that
 /// is genuinely being supervised and every further launch forwards it.
@@ -1311,5 +1381,56 @@ mod tests {
                 "a blank variable must not shadow a real supervisor: {exported:?}",
             );
         }
+    }
+
+    /// EP17: the channel's session kinds reach the recipient's workspace log
+    /// through the real `open` path, once per queue entry, and a channel whose
+    /// recipient records no workspace mirrors nothing.
+    #[tokio::test]
+    async fn published_session_kinds_reach_the_recipients_workspace_feed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon.sqlite");
+        let db =
+            ah_local_db::Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default())
+                .await
+                .expect("daemon database");
+        let org = ah_local_db::DEFAULT_TENANT_ID;
+        for (session, workspace) in [("parent", Some("ws_FEED")), ("loner", None)] {
+            sqlx::query(
+                "INSERT INTO sessions (id, status, started_at, org_id, workspace_uid) \
+                 VALUES (?, 'running', '2026-10-14T00:00:00.000Z', ?, ?)",
+            )
+            .bind(session)
+            .bind(org)
+            .bind(workspace)
+            .execute(db.pool())
+            .await
+            .expect("session row");
+        }
+
+        let channel = ProgressChannel::open(&path, org, "parent").await.expect("channel");
+        let run = FinishedRun::session(
+            "child",
+            "review",
+            ah_notification_routing::TerminalOutcome::Succeeded,
+            Duration::from_secs(3),
+        );
+        channel.publish_finished(&run).await;
+        channel.publish_finished(&run).await;
+        let loner = ProgressChannel::open(&path, org, "loner").await.expect("channel");
+        loner.publish_finished(&run).await;
+
+        let feed = ah_local_db::WorkspaceFeedStore::new(db.pool());
+        let events = feed.read_after(org, "ws_FEED", 0, 10).await.expect("read");
+        assert_eq!(
+            events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+            vec!["session.finished"],
+            "{events:?}"
+        );
+        assert_eq!(events[0].class, ah_local_db::FeedClass::Session);
+        assert!(
+            events[0].payload.as_ref().is_some_and(|p| p["recipient_session"] == "parent"),
+            "{events:?}"
+        );
     }
 }

@@ -55,7 +55,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -93,6 +93,9 @@ const HEADLESS_AUTH_METHODS: &[(&str, &[&str])] = &[
 /// Type alias for the collection of event sinks.
 /// This simplifies the complex nested type used for push-mode event delivery.
 type SinkList = Arc<Mutex<Vec<Box<dyn AgentActivitySink<SessionEvent>>>>>;
+/// Model selection is a handshake, not a fire-and-forget notification.
+type PendingModelRequests =
+    Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<std::result::Result<(), String>>>>>;
 
 fn resolve_acp_file_path(workspace_dir: &Option<PathBuf>, path_str: &str) -> PathBuf {
     let path = std::path::Path::new(path_str);
@@ -106,6 +109,108 @@ fn resolve_acp_file_path(workspace_dir: &Option<PathBuf>, path_str: &str) -> Pat
     } else {
         path.to_path_buf()
     }
+}
+
+/// ACP's `$/cancel_request` answer: the turn was cancelled, not failed.
+const ACP_REQUEST_CANCELLED: i64 = -32800;
+
+/// Whether a failed prompt only ends the turn of an interactive session.
+///
+/// Decided from structured fields first: ACP's request-cancelled code, or the
+/// categorical `data.errorKind` the Claude bridge forwards from the Claude
+/// Agent SDK (`rate_limit`, `server_error`). Message text is never trusted to
+/// make an error retryable ("205429 tokens" is not an HTTP 429), so unknown
+/// failures stay terminal. A usage limit is terminal even when the SDK files it
+/// under `rate_limit`: its reset is hours or days away, and the session must
+/// end with that message as its failure reason rather than wait unreported.
+/// The SDK carries no structured field that tells the two apart, so a usage
+/// limit is recognised by [`usage_limit_message`].
+fn retryable_prompt_error(value: &Value) -> bool {
+    let Some(error) = value.get("error") else {
+        return false;
+    };
+    if error.get("code").and_then(Value::as_i64) == Some(ACP_REQUEST_CANCELLED) {
+        return true;
+    }
+    let transient = matches!(
+        error.pointer("/data/errorKind").and_then(Value::as_str),
+        Some("rate_limit" | "server_error")
+    );
+    transient && usage_limit_message(value).is_none()
+}
+
+/// How a usage-limit message begins, after the wrappers stripped by
+/// [`usage_limit_message`].
+///
+/// Claude Code recognises its own usage-limit notices by prefix; these are the
+/// rejection entries of that list in the CLI bundled with claude-agent-acp
+/// 0.52.0 (its warning entries — "You're close to", "Now using usage credits"
+/// — never fail a request). "You've hit your" also opens every Codex
+/// `UsageLimitReachedError` (`codex-rs/protocol/src/error.rs`). The transient
+/// throttle, "Server is temporarily limiting requests (not your usage limit)",
+/// begins with none of them.
+const USAGE_LIMIT_PREFIXES: &[&str] = &[
+    "You've hit your",
+    "You've reached your",
+    "You've used",
+    "You're out of usage credits",
+    "You're out of extra usage",
+    "Your org is out of usage",
+    "Your seat type doesn't include usage",
+    "Your seat type doesn't include extra usage",
+    "This service is disabled for your org",
+    "Your usage allocation has been disabled by your admin",
+    "Your group's usage limit is set to $0",
+    "Usage credits required for 1M context",
+];
+
+/// The provider's usage-limit message carried by a failed prompt response, or
+/// `None` when the failure is not a usage limit.
+///
+/// The Claude bridge reports a failed turn as
+/// `RequestError.internalError({errorKind}, result)`, whose message is
+/// `Internal error: <result>`; Claude Code prefixes API failures with
+/// `API Error: `. Both wrappers are stripped and the remainder must begin with
+/// one of [`USAGE_LIMIT_PREFIXES`], or be a "<model> requires usage credits"
+/// notice, whose model name varies by release.
+fn usage_limit_message(value: &Value) -> Option<&str> {
+    usage_limit_text(value.pointer("/error/message")?.as_str()?)
+}
+
+/// The provider's usage-limit notice in `message`, without the wrappers that
+/// carry it, or `None` when `message` is not one.
+///
+/// Strips `Internal error: ` (the Claude bridge) and `API Error: ` (Claude
+/// Code), and — for a line read from an agent's terminal output rather than an
+/// ACP error — `ERROR: ` (`codex exec`'s error line) and `Error: `; what is
+/// left must begin with one of [`USAGE_LIMIT_PREFIXES`] or be a "<model>
+/// requires usage credits" notice. Shared with the detached settlement, which
+/// names a usage limit as the cause of a failed session
+/// (`specs/Sub-Session-Reporting.md` § "How the result reaches the parent").
+#[must_use]
+pub fn usage_limit_text(message: &str) -> Option<&str> {
+    let mut message = message.trim();
+    for wrapper in ["ERROR: ", "Error: ", "Internal error: ", "API Error: "] {
+        message = message.strip_prefix(wrapper).unwrap_or(message);
+    }
+    let first_sentence = message.split(['.', '\u{b7}']).next().unwrap_or_default();
+    (USAGE_LIMIT_PREFIXES.iter().any(|prefix| message.starts_with(prefix))
+        || first_sentence.trim_end().ends_with(" requires usage credits"))
+    .then_some(message)
+}
+
+/// The failure reason a failed prompt settles the session with. A usage limit
+/// is named as one, with the provider's text (which carries the reset time
+/// when the provider gives one); any other failure keeps its JSON-RPC summary.
+fn prompt_failure_reason(value: &Value) -> String {
+    if let Some(limit) = usage_limit_message(value) {
+        return format!("Usage limit reached: {limit}");
+    }
+    value
+        .get("error")
+        .filter(|error| !error.is_null())
+        .and_then(|_| jsonrpc_error_summary(value))
+        .unwrap_or_else(|| "agent reported a failed turn".into())
 }
 
 fn jsonrpc_error_summary(value: &Value) -> Option<String> {
@@ -642,6 +747,12 @@ pub struct AcpAgentSession {
     /// Tracks outstanding session/prompt request IDs so responses can drive
     /// turn-completion status updates even when stopReason is omitted.
     pending_prompt_request_ids: Arc<Mutex<HashSet<String>>>,
+    pending_model_requests: PendingModelRequests,
+    turn_failure: Arc<Mutex<Option<String>>>,
+    initial_model: Option<String>,
+    initial_model_is_policy: bool,
+    selected_model: Option<String>,
+    model_config_id: Option<String>,
 
     /// Whether the session has ended
     ended: Arc<Mutex<bool>>,
@@ -754,6 +865,12 @@ impl AcpAgentSession {
             shared_stdout_receiver: Arc::new(Mutex::new(None)),
             event_notify: Arc::new(Notify::new()),
             pending_prompt_request_ids: Arc::new(Mutex::new(HashSet::new())),
+            pending_model_requests: Arc::new(Mutex::new(HashMap::new())),
+            turn_failure: Arc::new(Mutex::new(None)),
+            initial_model: None,
+            initial_model_is_policy: false,
+            selected_model: None,
+            model_config_id: None,
             ended: Arc::new(Mutex::new(false)),
             shared_process: None,
             terminate_after_turn: Arc::new(AtomicBool::new(false)),
@@ -825,6 +942,12 @@ impl AcpAgentSession {
             }))),
             event_notify: Arc::new(Notify::new()),
             pending_prompt_request_ids: Arc::new(Mutex::new(HashSet::new())),
+            pending_model_requests: Arc::new(Mutex::new(HashMap::new())),
+            turn_failure: Arc::new(Mutex::new(None)),
+            initial_model: None,
+            initial_model_is_policy: false,
+            selected_model: None,
+            model_config_id: None,
             ended: Arc::new(Mutex::new(false)),
             shared_process: Some(shared_process),
             terminate_after_turn: Arc::new(AtomicBool::new(false)),
@@ -859,6 +982,83 @@ impl AcpAgentSession {
         if let Ok(mut guard) = self.command_redirect.lock() {
             *guard = redirect;
         }
+    }
+
+    /// Select a model after the handshake and before the initial prompt.
+    pub fn set_initial_model(&mut self, model: Option<String>) {
+        self.initial_model = model;
+    }
+
+    /// A policy fallback may defer to bridges without model-selection support;
+    /// explicit requests must always be acknowledged or rejected visibly.
+    pub fn set_initial_model_is_policy(&mut self, is_policy: bool) {
+        self.initial_model_is_policy = is_policy;
+    }
+
+    async fn configure_initial_model(&mut self) -> Result<()> {
+        if let Some(model) = self.initial_model.clone() {
+            if let Err(error) = self.set_model(&model).await {
+                let message = format!("{error:#}");
+                if self.initial_model_is_policy && message.contains("-32601") {
+                    warn!(%message, "ACP bridge has no model selection method; retaining native selection");
+                    self.initial_model = None;
+                    self.emit_selected_model().await;
+                    return Ok(());
+                }
+                *self.turn_failure.lock().await = Some(message.clone());
+                Self::emit_event_static(
+                    SessionEvent::Log {
+                        level: ah_domain_types::LogLevel::Error,
+                        message,
+                        tool_execution_id: None,
+                        ts: Utc::now(),
+                    },
+                    &self.event_buffer,
+                    &self.sinks,
+                    &self.event_notify,
+                    self.entry.session_id(),
+                )
+                .await;
+                Self::emit_event_static(
+                    SessionEvent::Status {
+                        status: ah_domain_types::TaskState::Failed,
+                        ts: Utc::now(),
+                    },
+                    &self.event_buffer,
+                    &self.sinks,
+                    &self.event_notify,
+                    self.entry.session_id(),
+                )
+                .await;
+                self.mark_start_failed().await;
+                return Err(error);
+            }
+        } else {
+            self.emit_selected_model().await;
+        }
+        Ok(())
+    }
+
+    async fn emit_selected_model(&self) {
+        let Some(model) = self.selected_model() else {
+            return;
+        };
+        let event = SessionEvent::Orchestration {
+            kind: ah_domain_types::OrchestrationKind::ModelSelected,
+            target_session_id: Some(self.entry.session_id().to_owned()),
+            description: Some("Agent acknowledged its selected model".into()),
+            payload: Some(serde_json::json!({"model": model})),
+            ts: Utc::now(),
+        };
+        self.entry.add_event(event.clone()).await;
+        Self::emit_event_static(
+            event,
+            &self.event_buffer,
+            &self.sinks,
+            &self.event_notify,
+            self.entry.session_id(),
+        )
+        .await;
     }
 
     /// Select one-turn process lifetime semantics for the next turn boundary.
@@ -958,6 +1158,8 @@ impl AcpAgentSession {
 
             // Spawn background task to process routed messages from shared process
             self.spawn_shared_output_processor().await;
+
+            self.configure_initial_model().await?;
 
             // Send initial prompt if provided
             let initial_prompt = self.config.initial_prompt.clone();
@@ -1345,6 +1547,27 @@ impl AcpAgentSession {
             }
 
             if let Some(result) = response_val.get("result") {
+                self.selected_model = result
+                    .get("configOptions")
+                    .and_then(Value::as_array)
+                    .and_then(|options| {
+                        options
+                            .iter()
+                            .find(|option| option["category"] == "model" || option["id"] == "model")
+                    })
+                    .and_then(|option| option["currentValue"].as_str())
+                    .or_else(|| result.pointer("/models/currentModelId").and_then(Value::as_str))
+                    .map(str::to_owned);
+                self.model_config_id = result
+                    .get("configOptions")
+                    .and_then(Value::as_array)
+                    .and_then(|options| {
+                        options
+                            .iter()
+                            .find(|option| option["category"] == "model" || option["id"] == "model")
+                    })
+                    .and_then(|option| option["id"].as_str())
+                    .map(str::to_owned);
                 if let Some(agent_sid) = result.get("sessionId").and_then(|s| s.as_str()) {
                     if agent_sid != self.entry.session_id() {
                         // Agent is using a different session ID
@@ -1395,6 +1618,8 @@ impl AcpAgentSession {
                     &self.sinks,
                     &self.event_notify,
                     &self.pending_prompt_request_ids,
+                    &self.pending_model_requests,
+                    &self.turn_failure,
                     &self.entry,
                     &self.agent_process,
                     &Arc::new(AtomicBool::new(false)),
@@ -1404,6 +1629,8 @@ impl AcpAgentSession {
                 .await;
             }
         }
+
+        self.configure_initial_model().await?;
 
         // Send initial prompt if provided
         let initial_prompt = self.config.initial_prompt.clone();
@@ -1485,26 +1712,57 @@ impl AcpAgentSession {
             .unwrap_or_else(|| self.entry.session_id().to_string());
 
         let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        let request_id_key = format!("{}:model:{request_id}", self.entry.session_id());
+        let (method, params) = match &self.model_config_id {
+            Some(config_id) => (
+                "session/set_config_option",
+                serde_json::json!({
+                    "sessionId": session_id, "configId": config_id, "value": model_id,
+                }),
+            ),
+            None => (
+                "session/set_model",
+                serde_json::json!({
+                    "sessionId": session_id, "modelId": model_id,
+                }),
+            ),
+        };
         let set_model_request = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "method": "session/set_model",
-            "params": {
-                "sessionId": session_id,
-                "modelId": model_id
-            }
+            "jsonrpc": "2.0", "id": request_id_key, "method": method, "params": params,
         });
 
-        self.send_to_agent(&set_model_request.to_string()).await?;
+        let key = request_id_key;
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.pending_model_requests.lock().await.insert(key.clone(), sender);
+        if let Some(shared) = &self.shared_process {
+            shared
+                .register_request_session(key.clone(), self.entry.session_id().to_string())
+                .await;
+        }
+        let result = async {
+            self.send_to_agent(&set_model_request.to_string()).await?;
+            tokio::time::timeout(Duration::from_secs(15), receiver)
+                .await
+                .with_context(|| format!("ACP {method} timed out"))?
+                .with_context(|| format!("ACP {method} response channel closed"))?
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("ACP {method} rejected {model_id}"))
+        }
+        .await;
+        self.pending_model_requests.lock().await.remove(&key);
+        if let Some(shared) = &self.shared_process {
+            let _ = shared.take_request_session(&key).await;
+        }
+        if result.is_ok() {
+            self.selected_model = Some(model_id.to_owned());
+            self.emit_selected_model().await;
+        }
+        result
+    }
 
-        debug!(
-            session_id = %self.entry.session_id(),
-            model_id = model_id,
-            request_id = request_id,
-            "Sent session/set_model request to agent"
-        );
-
-        Ok(())
+    /// Model reported by the bridge or acknowledged by a selection request.
+    pub fn selected_model(&self) -> Option<&str> {
+        self.selected_model.as_deref()
     }
 
     pub async fn send_prompt(&mut self, prompt: &str) -> Result<()> {
@@ -1682,7 +1940,14 @@ impl AcpAgentSession {
         }
 
         *self.ended.lock().await = true;
-        self.entry.set_state(SessionState::Completed).await;
+        let failed = self.turn_failure.lock().await.is_some();
+        self.entry
+            .set_state(if failed {
+                SessionState::Failed
+            } else {
+                SessionState::Completed
+            })
+            .await;
         self.event_notify.notify_waiters();
 
         info!(session_id = %self.entry.session_id(), "ACP agent session stopped");
@@ -1708,6 +1973,9 @@ impl AcpAgentSession {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
+            if let Some(reason) = self.turn_failure.lock().await.clone() {
+                anyhow::bail!("ACP turn failed: {reason}");
+            }
             if *self.ended.lock().await {
                 break;
             }
@@ -1768,6 +2036,8 @@ impl AcpAgentSession {
         let sinks = self.sinks.clone();
         let event_notify = self.event_notify.clone();
         let pending_prompt_request_ids = self.pending_prompt_request_ids.clone();
+        let pending_model_requests = self.pending_model_requests.clone();
+        let turn_failure = self.turn_failure.clone();
         let ended = self.ended.clone();
         let workspace_dir = self.config.workspace_dir.clone();
         let shared_stdout_receiver = self.shared_stdout_receiver.clone();
@@ -1807,6 +2077,8 @@ impl AcpAgentSession {
                     &sinks,
                     &event_notify,
                     &pending_prompt_request_ids,
+                    &pending_model_requests,
+                    &turn_failure,
                     &entry,
                     &agent_process,
                     &Arc::new(AtomicBool::new(false)),
@@ -1888,6 +2160,8 @@ impl AcpAgentSession {
         let sinks = self.sinks.clone();
         let event_notify = self.event_notify.clone();
         let pending_prompt_request_ids = self.pending_prompt_request_ids.clone();
+        let pending_model_requests = self.pending_model_requests.clone();
+        let turn_failure = self.turn_failure.clone();
         let ended = self.ended.clone();
         let agent_process = self.agent_process.clone();
         let workspace_dir = self.config.workspace_dir.clone();
@@ -1922,6 +2196,8 @@ impl AcpAgentSession {
                     &sinks,
                     &event_notify,
                     &pending_prompt_request_ids,
+                    &pending_model_requests,
+                    &turn_failure,
                     &entry,
                     &agent_process,
                     &terminate_after_turn,
@@ -1982,7 +2258,9 @@ impl AcpAgentSession {
             // This is a safety net for agents that don't send an explicit
             // completion signal (PromptResponse / stopReason) before exiting.
             let turn_end_was_terminal = turn_end_terminated.load(Ordering::Acquire);
-            let final_task_state = if exit_code == Some(0) || turn_end_was_terminal {
+            let succeeded = turn_failure.lock().await.is_none()
+                && (exit_code == Some(0) || turn_end_was_terminal);
+            let final_task_state = if succeeded {
                 ah_domain_types::TaskState::Completed
             } else {
                 ah_domain_types::TaskState::Failed
@@ -2000,7 +2278,7 @@ impl AcpAgentSession {
             .await;
 
             // Update state and notify (must agree with final_task_state above)
-            let final_state = if exit_code == Some(0) || turn_end_was_terminal {
+            let final_state = if succeeded {
                 SessionState::Completed
             } else {
                 SessionState::Failed
@@ -2365,6 +2643,8 @@ impl AcpAgentSession {
         sinks: &SinkList,
         event_notify: &Arc<Notify>,
         pending_prompt_request_ids: &Arc<Mutex<HashSet<String>>>,
+        pending_model_requests: &PendingModelRequests,
+        turn_failure: &Arc<Mutex<Option<String>>>,
         entry: &UnifiedSessionEntry,
         agent_process: &Arc<Mutex<Option<AgentProcessHandle>>>,
         terminate_after_turn: &Arc<AtomicBool>,
@@ -2398,9 +2678,37 @@ impl AcpAgentSession {
             "process_agent_line_static: received ACP message"
         );
 
+        let mut val: Value = match serde_json::from_str(line) {
+            Ok(value) => value,
+            Err(_) => {
+                // Preserve diagnostics without parsing them a second time.
+                entry.add_to_backlog(line.to_owned()).await;
+                entry.broadcast(line);
+                let event = SessionEvent::Log {
+                    level: ah_domain_types::LogLevel::Info,
+                    message: format!("[bridge stdout] {line}"),
+                    tool_execution_id: None,
+                    ts: Utc::now(),
+                };
+                entry.add_event(event.clone()).await;
+                Self::emit_event_static(event, event_buffer, sinks, event_notify, session_id).await;
+                return;
+            }
+        };
+        let prompt_status =
+            take_pending_prompt_response_status(&val, pending_prompt_request_ids).await;
+
         // Use the unified helper to add message to backlog and translate to SessionEvents
         // This replaces the inline backlog + translation code that was here
-        let mut translated_events = entry.add_message_with_translation(line).await;
+        let mut translated_events = if prompt_status.is_some() {
+            // Correlated prompt responses have lifecycle policy below. Do not
+            // cache the generic translator's terminal Failed before deciding
+            // whether this is merely a retryable interactive turn failure.
+            entry.add_to_backlog(line.to_owned()).await;
+            Vec::new()
+        } else {
+            entry.add_message_with_translation(line).await
+        };
 
         // A permission request is a transient same-turn gate, not a turn
         // boundary. The generic translation emits `Status: Paused`, which
@@ -2437,18 +2745,56 @@ impl AcpAgentSession {
 
         // Broadcast raw JSON to subscribers (when broadcast enabled)
         entry.broadcast(line);
-        // Parse as JSON-RPC message
-        let mut val: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(_) => {
-                warn!(session_id = %session_id, "Received non-JSON line from agent: {}", line);
-                return;
-            }
-        };
 
-        if let Some(prompt_status) =
-            take_pending_prompt_response_status(&val, pending_prompt_request_ids).await
-        {
+        if val.get("result").is_some() || val.get("error").is_some() {
+            if let Some(key) = val.get("id").and_then(jsonrpc_id_key) {
+                if let Some(sender) = pending_model_requests.lock().await.remove(&key) {
+                    let result = if val.get("error").is_some_and(|error| !error.is_null()) {
+                        Err(format!(
+                            "{} (JSON-RPC code {})",
+                            jsonrpc_error_summary(&val)
+                                .unwrap_or_else(|| "model selection failed".into()),
+                            val.pointer("/error/code").unwrap_or(&Value::Null),
+                        ))
+                    } else {
+                        Ok(())
+                    };
+                    let _ = sender.send(result);
+                }
+            }
+        }
+
+        if let Some(mut prompt_status) = prompt_status {
+            if prompt_status == ah_domain_types::TaskState::Failed {
+                let message = prompt_failure_reason(&val);
+                {
+                    let retryable = retryable_prompt_error(&val);
+                    if retryable && !terminate_after_turn.load(Ordering::SeqCst) {
+                        // Paused ends this turn without ending the interactive session.
+                        prompt_status = ah_domain_types::TaskState::Paused;
+                    } else {
+                        *turn_failure.lock().await = Some(message.clone());
+                    }
+                    let event = SessionEvent::Log {
+                        level: ah_domain_types::LogLevel::Error,
+                        message,
+                        tool_execution_id: None,
+                        ts: Utc::now(),
+                    };
+                    entry.add_event(event.clone()).await;
+                    Self::emit_event_static(event, event_buffer, sinks, event_notify, session_id)
+                        .await;
+                }
+            }
+            if val.get("error").is_none_or(Value::is_null) {
+                *turn_failure.lock().await = None;
+            }
+            entry
+                .add_event(SessionEvent::Status {
+                    status: prompt_status,
+                    ts: Utc::now(),
+                })
+                .await;
             // A prompt response indicates the active turn reached a stable state.
             // Emit an explicit status update so task cards can transition from Interrupt -> Clear
             // even if providers omit stopReason in translated ACP events.
@@ -2470,10 +2816,12 @@ impl AcpAgentSession {
                 ah_domain_types::TaskState::Running => SessionState::Active,
                 ah_domain_types::TaskState::Completed
                 | ah_domain_types::TaskState::Paused
-                | ah_domain_types::TaskState::Cancelled
-                | ah_domain_types::TaskState::Failed => SessionState::WaitingForInput,
+                | ah_domain_types::TaskState::Cancelled => SessionState::WaitingForInput,
+                ah_domain_types::TaskState::Failed => SessionState::Failed,
                 _ => *session_state,
             };
+            drop(session_state);
+            event_notify.notify_waiters();
         }
 
         // Check for terminal/create interception using the shared module
@@ -3876,6 +4224,170 @@ mod tests {
         );
     }
 
+    /// Retryability comes from the bridge's structured fields, not from digits
+    /// or words that happen to appear in a message. A usage limit is permanent
+    /// for the session even when the SDK files it under `rate_limit`.
+    ///
+    /// The usage-limit messages are the real ones: Claude Code's as bundled in
+    /// claude-agent-acp 0.52.0 (its rate-limit message builder and its own
+    /// usage-limit prefix list), wrapped as the bridge sends them —
+    /// `RequestError.internalError({errorKind}, result)`, whose message is
+    /// `Internal error: <result>` — and Codex's
+    /// (`codex-rs/protocol/src/error.rs`, `UsageLimitReachedError`).
+    #[test]
+    fn prompt_error_retryability_uses_structured_codes() {
+        let error = |code: i64, message: &str, data: Option<Value>| {
+            let mut error = json!({"code": code, "message": message});
+            if let Some(data) = data {
+                error["data"] = data;
+            }
+            json!({"jsonrpc": "2.0", "id": 4, "error": error})
+        };
+        let kind = |kind: &str| Some(json!({"errorKind": kind}));
+        let claude = |result: &str| {
+            error(
+                -32603,
+                &format!("Internal error: {result}"),
+                kind("rate_limit"),
+            )
+        };
+        let mut cases = vec![
+            (
+                "server throttle",
+                claude(
+                    "API Error: Server is temporarily limiting requests (not your usage limit) \u{b7} Rate limited",
+                ),
+                true,
+            ),
+            (
+                "API-key 429",
+                claude(
+                    "API Error: Request rejected (429) \u{b7} this may be a temporary capacity issue.",
+                ),
+                true,
+            ),
+            (
+                "model under load",
+                claude("Opus is experiencing high load, please use /model to switch to Sonnet"),
+                true,
+            ),
+            (
+                "server error",
+                error(-32603, "Internal error: Overloaded", kind("server_error")),
+                true,
+            ),
+            (
+                "ACP request cancelled",
+                error(-32800, "Request cancelled", None),
+                true,
+            ),
+            (
+                "billing",
+                error(-32603, "Credit balance is too low", kind("billing_error")),
+                false,
+            ),
+            (
+                "auth",
+                error(-32603, "Invalid API key", kind("authentication_failed")),
+                false,
+            ),
+            (
+                "token count",
+                error(
+                    -32603,
+                    "prompt is 205429 tokens long",
+                    kind("invalid_request"),
+                ),
+                false,
+            ),
+            (
+                "bare 429 text",
+                error(-32000, "429 rate limit", None),
+                false,
+            ),
+            (
+                "network text",
+                error(-32603, "network unreachable", None),
+                false,
+            ),
+            (
+                "Codex usage limit",
+                error(
+                    -32603,
+                    "Internal error: You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at Oct 18th, 2026 3:00 PM.",
+                    None,
+                ),
+                false,
+            ),
+        ];
+        for (limit, result) in USAGE_LIMITS {
+            cases.push((limit, claude(result), false));
+        }
+        for (case, value, retryable) in cases {
+            assert_eq!(retryable_prompt_error(&value), retryable, "{case}: {value}");
+        }
+    }
+
+    /// Usage-limit results Claude Code produces for a rejected request, as
+    /// built by the CLI bundled in claude-agent-acp 0.52.0. Each is reported
+    /// with `errorKind: "rate_limit"` and none can succeed before its reset.
+    const USAGE_LIMITS: [(&str, &str); 8] = [
+        (
+            "session limit",
+            "You've hit your session limit \u{b7} resets 3pm (Europe/Sofia)",
+        ),
+        (
+            "weekly limit",
+            "You've hit your weekly limit \u{b7} resets Oct 18, 9am (Europe/Sofia)",
+        ),
+        (
+            "Opus limit",
+            "You've hit your Opus limit \u{b7} resets Oct 18, 9am (Europe/Sofia)",
+        ),
+        ("limit", "You've hit your limit"),
+        (
+            "out of usage credits",
+            "You're out of usage credits. /model to switch models.",
+        ),
+        (
+            "1M context credits",
+            "API Error: Usage credits required for 1M context \u{b7} run /usage-credits to turn them on, or /model to switch to standard context",
+        ),
+        (
+            "monthly spend limit",
+            "You've hit your monthly spend limit \u{b7} raise it at claude.ai/settings/usage",
+        ),
+        (
+            "model credits",
+            "Fable 5 requires usage credits. /model to switch models.",
+        ),
+    ];
+
+    /// A failed turn's reason names the usage limit, and its reset time when
+    /// the provider gives one, without the JSON-RPC wrapping around it.
+    #[test]
+    fn a_usage_limit_failure_names_the_limit_and_its_reset() {
+        let value = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "error": {
+                "code": -32603,
+                "message": format!("Internal error: {}", USAGE_LIMITS[0].1),
+                "data": {"errorKind": "rate_limit"},
+            },
+        });
+        assert_eq!(
+            prompt_failure_reason(&value),
+            "Usage limit reached: You've hit your session limit \u{b7} resets 3pm (Europe/Sofia)"
+        );
+        let other = json!({"error": {"code": -32603, "message": "Internal error: boom"}});
+        assert_eq!(prompt_failure_reason(&other), "Internal error: boom");
+        assert_eq!(
+            prompt_failure_reason(&json!({"error": null})),
+            "agent reported a failed turn"
+        );
+    }
+
     #[test]
     fn headless_auth_selection_requires_known_method_and_matching_credential() {
         let log_path = unique_acp_test_log("acp-headless-auth-selection");
@@ -4371,6 +4883,8 @@ done
             &Arc::new(Mutex::new(Vec::new())),
             &Arc::new(Notify::new()),
             &Arc::new(Mutex::new(HashSet::new())),
+            &Arc::new(Mutex::new(HashMap::new())),
+            &Arc::new(Mutex::new(None)),
             &entry,
             &agent_process,
             &Arc::new(AtomicBool::new(false)),
@@ -4471,6 +4985,8 @@ done
             &Arc::new(Mutex::new(Vec::new())),
             &Arc::new(Notify::new()),
             &Arc::new(Mutex::new(HashSet::new())),
+            &Arc::new(Mutex::new(HashMap::new())),
+            &Arc::new(Mutex::new(None)),
             &entry,
             &agent_process,
             &Arc::new(AtomicBool::new(false)),
@@ -5020,6 +5536,8 @@ done
             &Arc::new(Mutex::new(Vec::new())),
             &Arc::new(Notify::new()),
             &pending,
+            &Arc::new(Mutex::new(HashMap::new())),
+            &Arc::new(Mutex::new(None)),
             &entry,
             &agent_process,
             &Arc::new(AtomicBool::new(false)),
@@ -5140,6 +5658,208 @@ done
         assert_eq!(second, None);
     }
 
+    /// A deterministic ACP peer replaces only the paid provider; real process
+    /// pipes, initialization, model response correlation and event routing run.
+    #[tokio::test]
+    async fn acp_model_handshake_and_failed_turn_preserve_provider_error() {
+        let log = unique_acp_test_log("acp-model-handshake-provider-error");
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get('method')
+    reply = {'jsonrpc': '2.0', 'id': request.get('id')}
+    if method == 'initialize':
+        reply['result'] = {'protocolVersion': 1, 'agentCapabilities': {}, 'authMethods': []}
+    elif method == 'session/new':
+        reply['result'] = {'sessionId': 'provider-session', 'configOptions': [{'id': 'model', 'category': 'model', 'currentValue': 'native-choice'}]}
+    elif method == 'session/set_config_option' and request['params']['configId'] == 'model' and request['params']['value'] == 'configured-quality':
+        reply['result'] = {}
+    else:
+        reply['error'] = {'code': -32000, 'message': '404 not_found_error', 'data': {'model': 'not available'}}
+    print(json.dumps(reply), flush=True)
+"#;
+        let config = AcpSessionConfig {
+            agent_command: AcpLaunchCommand {
+                binary: "python3".into(),
+                args: vec!["-u".into(), "-c".into(), script.into()],
+            },
+            ..Default::default()
+        };
+        let mut session = AcpAgentSession::new("model-handshake".into(), config).unwrap();
+        session.start().await.unwrap();
+        assert_eq!(session.selected_model(), Some("native-choice"));
+        session.set_model("configured-quality").await.unwrap();
+        assert_eq!(session.selected_model(), Some("configured-quality"));
+        assert!(session.event_buffer.lock().await.iter().any(|event| matches!(
+            event,
+            SessionEvent::Orchestration { kind: ah_domain_types::OrchestrationKind::ModelSelected, payload: Some(payload), .. }
+                if payload["model"] == "configured-quality"
+        )), "acknowledged model must reach the recorder channel; log={}", log.display());
+        let error = session
+            .set_model("unavailable-model")
+            .await
+            .expect_err("must await the provider rejection");
+        append_test_log(&log, format!("model error={error:#}"));
+        assert!(
+            format!("{error:#}").contains("404 not_found_error"),
+            "log={}",
+            log.display()
+        );
+        session.send_prompt("fail this turn").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if session.state() == SessionState::Failed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("failed turn must reach Failed, not WaitingForInput");
+        let events = session.event_buffer.lock().await.clone();
+        append_test_log(&log, format!("events={events:#?}"));
+        assert!(events.iter().any(|event| matches!(event, SessionEvent::Log { level: ah_domain_types::LogLevel::Error, message, .. }
+            if message.contains("404 not_found_error") && message.contains("not available"))), "log={}", log.display());
+        let failed = tokio::time::timeout(Duration::from_secs(2), session.run_until_ended())
+            .await
+            .expect("failed turn must not wait for process exit")
+            .unwrap_err();
+        assert!(format!("{failed:#}").contains("404 not_found_error"));
+        session.stop().await.unwrap();
+    }
+
+    /// The deterministic peer models a bridge without optional model methods;
+    /// real process pipes and the startup request/response handshake run.
+    #[tokio::test]
+    async fn unsupported_policy_model_retains_native_but_explicit_selection_fails() {
+        let log = unique_acp_test_log("unsupported-policy-model");
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    r = json.loads(line)
+    reply = {'jsonrpc': '2.0', 'id': r.get('id')}
+    if r.get('method') == 'initialize':
+        reply['result'] = {'protocolVersion': 1, 'agentCapabilities': {}, 'authMethods': []}
+    elif r.get('method') == 'session/new':
+        reply['result'] = {'sessionId': 'native-session', 'models': {'currentModelId': 'native-choice'}}
+    else:
+        reply['error'] = {'code': -32601, 'message': 'Method not found'}
+    print(json.dumps(reply), flush=True)
+"#;
+        for is_policy in [true, false] {
+            let config = AcpSessionConfig {
+                agent_command: AcpLaunchCommand {
+                    binary: "python3".into(),
+                    args: vec!["-u".into(), "-c".into(), script.into()],
+                },
+                ..Default::default()
+            };
+            let mut session =
+                AcpAgentSession::new(format!("unsupported-{is_policy}"), config).unwrap();
+            session.set_initial_model(Some("requested-choice".into()));
+            session.set_initial_model_is_policy(is_policy);
+            let result = session.start().await;
+            append_test_log(&log, format!("is_policy={is_policy}, result={result:?}"));
+            assert_eq!(result.is_ok(), is_policy, "{}", log.display());
+            if is_policy {
+                assert_eq!(session.selected_model(), Some("native-choice"));
+            }
+            session.stop().await.unwrap();
+        }
+    }
+
+    /// The peer replaces the paid provider only; real ACP pipes and lifecycle run.
+    #[tokio::test]
+    async fn retryable_turn_error_allows_a_successful_reprompt() {
+        let log = unique_acp_test_log("retryable-turn-reprompt");
+        let script = r#"
+import json, sys
+turn = 0
+for line in sys.stdin:
+    r = json.loads(line)
+    method = r.get('method')
+    reply = {'jsonrpc': '2.0', 'id': r.get('id')}
+    if method == 'initialize':
+        reply['result'] = {'protocolVersion': 1, 'agentCapabilities': {}, 'authMethods': []}
+    elif method == 'session/new':
+        reply['result'] = {'sessionId': 'retry-session'}
+        print('bridge diagnostic', flush=True)
+    elif method == 'session/prompt':
+        turn += 1
+        if turn == 1:
+            reply['error'] = {'code': -32603, 'message': 'Rate limited', 'data': {'errorKind': 'rate_limit'}}
+        else:
+            reply['result'] = {'stopReason': 'end_turn'}
+    else:
+        reply['result'] = {}
+    print(json.dumps(reply), flush=True)
+"#;
+        let config = AcpSessionConfig {
+            agent_command: AcpLaunchCommand {
+                binary: "python3".into(),
+                args: vec!["-u".into(), "-c".into(), script.into()],
+            },
+            event_cache_size: 32,
+            backlog_size: 32,
+            ..Default::default()
+        };
+        let mut session = AcpAgentSession::new("retry-turn".into(), config).unwrap();
+        session.start().await.unwrap();
+        session.send_prompt("first").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if session.pending_prompt_request_ids.lock().await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        append_test_log(&log, format!("state={:?}", session.state()));
+        assert_eq!(
+            session.state(),
+            SessionState::WaitingForInput,
+            "{}",
+            log.display()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), session.run_until_ended())
+                .await
+                .is_err()
+        );
+        session.send_prompt("retry").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if session.pending_prompt_request_ids.lock().await.is_empty()
+                    && session.state() == SessionState::WaitingForInput
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(session.turn_failure.lock().await.is_none());
+        assert!(
+            !session.entry.get_events().await.iter().any(|event| matches!(
+                event,
+                SessionEvent::Status {
+                    status: ah_domain_types::TaskState::Failed,
+                    ..
+                }
+            ))
+        );
+        assert!(session.get_backlog().await.iter().any(|line| line == "bridge diagnostic"));
+        assert!(
+            session.event_buffer.lock().await.iter().any(|event| matches!(event,
+            SessionEvent::Log { message, .. } if message.contains("bridge diagnostic")))
+        );
+        session.stop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn shared_prompt_registers_request_session_mapping() {
         let mut child = Command::new("sleep")
@@ -5226,6 +5946,8 @@ done
             &sinks,
             &event_notify,
             &pending_prompt_request_ids,
+            &Arc::new(Mutex::new(HashMap::new())),
+            &Arc::new(Mutex::new(None)),
             &entry,
             &agent_process,
             &Arc::new(AtomicBool::new(false)),
@@ -5319,6 +6041,8 @@ done
             &sinks,
             &event_notify,
             &pending_prompt_request_ids,
+            &Arc::new(Mutex::new(HashMap::new())),
+            &Arc::new(Mutex::new(None)),
             &entry,
             &agent_process,
             &Arc::new(AtomicBool::new(false)),
@@ -5483,6 +6207,8 @@ done
             &sinks,
             &event_notify,
             &pending,
+            &Arc::new(Mutex::new(HashMap::new())),
+            &Arc::new(Mutex::new(None)),
             entry,
             agent_process,
             &Arc::new(AtomicBool::new(false)),

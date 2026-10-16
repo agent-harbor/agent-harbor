@@ -194,6 +194,114 @@ pub enum TaskManagerMessage {
     /// barrier — so producers may send it unconditionally. Appended last to keep
     /// every prior SSZ union selector stable.
     ProducerDrained(u8),
+    /// PTY recorder → task manager: opening handshake of the recorder's
+    /// **control** connection — the one terminal followers are fed from
+    /// (`PtyData` / `PtyResize` / `PtyExit` / `CommandChunk`) and the one
+    /// `InjectInput` / `PtyResize` / `Signal` travel back down
+    /// (`specs/Auto-Daemonization.md` § "The two-process model").
+    ///
+    /// It replaces the raw length-prefixed UTF-8 session id the recorder used
+    /// to open with. Only the REST executor's private socket understood that
+    /// opener; the per-user daemon's `task_manager_sock` — the socket every
+    /// CLI-launched session is told about — only reads framed registrations,
+    /// so it dropped the connection and the recorder's inbound reader died
+    /// with "early eof". A typed opener is the same on both listeners.
+    ///
+    /// This is distinct from [`Self::RegisterSession`] / [`Self::RegisterRunner`]
+    /// (event producers, which must never take over a session's input route)
+    /// and from [`Self::RegisterPromptSubscriber`]. Appended last to keep every
+    /// prior SSZ union selector stable.
+    ///
+    /// Naming a session id is not enough — every agent can reach this socket.
+    /// The task manager answers with [`Self::RecorderControlVerdict`] and
+    /// serves the connection only when the kernel attests that the connecting
+    /// process runs outside every sandbox and the session has no live recorder
+    /// of another identity; the payload's
+    /// [`crate::recorder_control::RecorderControlCapability`] is that identity
+    /// (see [`crate::recorder_control`]).
+    ///
+    /// After an accepted verdict the recorder sends [`Self::BacklogFloor`]
+    /// with the PTY byte offset of the next `PtyData` it forwards, and again
+    /// whenever it skipped bytes (a reconnect, a full queue), so a follower can
+    /// stitch the terminal stream to the session's `recording.ahr` without
+    /// gaps or repeats.
+    RegisterRecorderControl(RegisterRecorderControlPayload),
+    /// Task manager → PTY recorder: the answer to a
+    /// [`Self::RegisterRecorderControl`] opener —
+    /// [`RECORDER_CONTROL_ACCEPTED`] or [`RECORDER_CONTROL_REFUSED`]. It is the
+    /// first frame the task manager sends on the connection, so no input can
+    /// reach the recorder before it. A refused connection is closed after it; a
+    /// recorder may retry later (with backoff), since a live recorder of
+    /// another identity that held the session may since have gone. Appended
+    /// last to keep every prior SSZ union selector stable.
+    RecorderControlVerdict(u8),
+}
+
+/// [`TaskManagerMessage::RecorderControlVerdict`]: the registration was
+/// authorised and the connection is the session's recorder control route.
+pub const RECORDER_CONTROL_ACCEPTED: u8 = 1;
+/// [`TaskManagerMessage::RecorderControlVerdict`]: the registration was
+/// refused — the connecting process is not attested to run outside every
+/// sandbox, or another live recorder holds the session.
+pub const RECORDER_CONTROL_REFUSED: u8 = 0;
+
+/// Payload for [`TaskManagerMessage::RegisterRecorderControl`].
+///
+/// `Debug` never prints the capability.
+#[derive(Clone, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct RegisterRecorderControlPayload {
+    /// UTF-8 session id bytes.
+    pub session_id: Vec<u8>,
+    /// UTF-8 path of the recorder's follower session socket, or empty when
+    /// the recorder serves none. Lets the task manager reach the same PTY the
+    /// way an attached terminal does when the control connection is gone.
+    pub session_socket: Vec<u8>,
+    /// The session's [`crate::recorder_control::RecorderControlCapability`].
+    pub capability: Vec<u8>,
+}
+
+impl std::fmt::Debug for RegisterRecorderControlPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisterRecorderControlPayload")
+            .field("session_id", &String::from_utf8_lossy(&self.session_id))
+            .field(
+                "session_socket",
+                &String::from_utf8_lossy(&self.session_socket),
+            )
+            .field(
+                "capability",
+                &format_args!("<{} bytes redacted>", self.capability.len()),
+            )
+            .finish()
+    }
+}
+
+impl RegisterRecorderControlPayload {
+    /// Build a payload for `session_id`, optionally announcing the
+    /// recorder's follower session socket.
+    pub fn new(
+        session_id: &str,
+        session_socket: Option<&std::path::Path>,
+        capability: &crate::recorder_control::RecorderControlCapability,
+    ) -> Self {
+        Self {
+            session_id: session_id.as_bytes().to_vec(),
+            session_socket: session_socket
+                .map(|path| path.to_string_lossy().into_owned().into_bytes())
+                .unwrap_or_default(),
+            capability: capability.as_bytes().to_vec(),
+        }
+    }
+
+    /// The announced session socket, if any.
+    pub fn session_socket_path(&self) -> Option<std::path::PathBuf> {
+        if self.session_socket.is_empty() {
+            return None;
+        }
+        String::from_utf8(self.session_socket.clone())
+            .ok()
+            .map(std::path::PathBuf::from)
+    }
 }
 
 /// The only [`TaskManagerMessage::ProducerDrained`] version defined today.
@@ -814,7 +922,7 @@ fn validate_scoped_socket_directory(
     }
 
     let owner = metadata.uid();
-    if owner != 0 && owner != effective_uid {
+    if owner != 0 && owner != effective_uid && !owner_is_unmapped_in_this_user_namespace(owner) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
@@ -836,6 +944,78 @@ fn validate_scoped_socket_directory(
     }
 
     Ok(metadata)
+}
+
+/// Whether `owner`, as `stat` reports it in this process's user namespace,
+/// stands for a uid the namespace does not map.
+///
+/// The kernel reports every unmapped owner as the overflow uid
+/// (`/proc/sys/kernel/overflowuid`, normally 65534). Every Agent Harbor
+/// sandbox maps exactly the caller's uid (`ah sandbox`: `uid_map = "<uid>
+/// <uid> 1"`), so inside one `/`, `/run`, `/var/tmp` and every other
+/// host-root-owned ancestor of a socket directory read as owned by the
+/// overflow uid, and refusing them refuses every socket path.
+///
+/// Treating such an owner like root is safe for what the ownership check is
+/// for — that nobody but root and this user can rename or replace a path
+/// component between validation and use: no process in this namespace can
+/// act as an unmapped uid (it can only take uids the map names, and the
+/// sandbox runs with `NO_NEW_PRIVS`, so not through a setuid binary either).
+/// The owner can only act from outside the namespace, where the same check
+/// applies to the host's own processes. The one owner this cannot tell apart
+/// from host root is another *host* user owning an ancestor of this user's
+/// socket directory, which the caller's host-side launch would already have
+/// refused. Outside a user namespace the overflow uid is mapped — the
+/// initial map is `0 0 4294967295` — so a directory really owned by `nobody`
+/// is still refused there. Fails closed when the map cannot be read.
+#[cfg(unix)]
+fn owner_is_unmapped_in_this_user_namespace(owner: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let overflow_uid = std::fs::read_to_string("/proc/sys/kernel/overflowuid")
+            .ok()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .unwrap_or(65534);
+        match std::fs::read_to_string("/proc/self/uid_map") {
+            Ok(uid_map) => owner_is_unmapped(owner, &uid_map, overflow_uid),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = owner;
+        false
+    }
+}
+
+/// [`owner_is_unmapped_in_this_user_namespace`] for a given `uid_map`
+/// (`/proc/self/uid_map`: `<inside> <outside> <count>` per line).
+///
+/// `cfg(unix)` alone made this dead code on macOS -- its only caller is inside
+/// the `target_os = "linux"` arm above -- which `-D warnings` turned into a
+/// clippy failure for the whole `ah-core` lib on every Darwin host. The
+/// function itself is pure string parsing, and its test is worth running
+/// everywhere, so `test` stays in the predicate rather than the test being
+/// narrowed to Linux.
+#[cfg(any(target_os = "linux", test))]
+fn owner_is_unmapped(owner: u32, uid_map: &str, overflow_uid: u32) -> bool {
+    if owner != overflow_uid {
+        return false;
+    }
+    let mut ranges = Vec::new();
+    for line in uid_map.lines().filter(|line| !line.trim().is_empty()) {
+        let fields: Vec<u64> =
+            line.split_whitespace().filter_map(|field| field.parse().ok()).collect();
+        let [inside, _outside, count] = fields[..] else {
+            // A map this process cannot read is not evidence of anything.
+            return false;
+        };
+        ranges.push((inside, count));
+    }
+    !ranges.is_empty()
+        && !ranges
+            .iter()
+            .any(|(inside, count)| (*inside..inside + count).contains(&u64::from(owner)))
 }
 
 #[cfg(unix)]
@@ -1167,6 +1347,99 @@ mod tests {
 
     static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
+    /// The overflow uid stands for an unmapped owner only in a user namespace
+    /// that does not map it.
+    #[cfg(unix)]
+    #[test]
+    fn only_an_unmapped_overflow_owner_counts_as_root() {
+        // An Agent Harbor sandbox: only the caller's uid is mapped.
+        assert!(owner_is_unmapped(
+            65534,
+            "      1003       1003          1\n",
+            65534
+        ));
+        // The initial namespace maps every uid: `nobody` owns its directories.
+        assert!(!owner_is_unmapped(
+            65534,
+            "         0          0 4294967295\n",
+            65534
+        ));
+        // A subordinate map that covers the overflow uid.
+        assert!(!owner_is_unmapped(65534, "0 100000 65536\n", 65534));
+        // Any other owner is what `stat` says it is.
+        assert!(!owner_is_unmapped(1004, "1003 1003 1\n", 65534));
+        // A map that cannot be read proves nothing.
+        assert!(!owner_is_unmapped(65534, "", 65534));
+        assert!(!owner_is_unmapped(65534, "1003 1003\n", 65534));
+    }
+
+    /// Inside a user namespace that maps only this user — the shape of every
+    /// Agent Harbor sandbox — `/` reads as owned by the overflow uid, and a
+    /// socket base below it must still validate (it failed closed to
+    /// `/dev/null` before: the daemon could not bind its task-manager socket
+    /// and a sandboxed recorder could not allocate its endpoint).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_socket_base_validates_in_a_user_namespace_that_maps_only_this_user() {
+        use std::os::unix::process::CommandExt as _;
+        const CHILD: &str = "AH_TEST_SCOPED_SOCKET_BASE_IN_USER_NAMESPACE";
+        if let Some(base) = std::env::var_os(CHILD) {
+            // The re-executed copy, inside the namespace.
+            let root_owner = std::fs::metadata("/").expect("stat /").uid();
+            let own = unsafe { libc::geteuid() };
+            let _ = writeln!(std::io::stdout(), "ROOT-OWNER {root_owner} EUID {own}");
+            assert!(
+                root_owner != 0 && root_owner != own,
+                "`/` must read as owned by an unmapped uid here"
+            );
+            let result = validate_scoped_socket_base_unix(std::path::Path::new(&base));
+            let _ = writeln!(std::io::stdout(), "VALIDATION {result:?}");
+            std::process::exit(if result.is_ok() { 0 } else { 3 });
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().join("sockets");
+        let uid = unsafe { libc::geteuid() };
+        let uid_map = format!("{uid} {uid} 1");
+        let uid_map_path = c"/proc/self/uid_map";
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args([
+                "--exact",
+                "task_manager_wire::tests::a_socket_base_validates_in_a_user_namespace_that_maps_only_this_user",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, &base);
+        // SAFETY: only system calls on data prepared before the fork.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::unshare(libc::CLONE_NEWUSER) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let fd = libc::open(uid_map_path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let written = libc::write(fd, uid_map.as_ptr().cast(), uid_map.len());
+                libc::close(fd);
+                if written != uid_map.len() as isize {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = command.output().expect("re-execute the test in a user namespace");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "the socket base must validate inside the namespace ({:?}):\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.contains("VALIDATION Ok"), "{stdout}");
+    }
+
     struct WireFailureLog {
         file: std::fs::File,
         path: std::path::PathBuf,
@@ -1228,6 +1501,72 @@ mod tests {
             log.record(format!("frame={frame:?} decoded={decoded:?}"));
             assert_eq!(decoded, frame);
         }
+    }
+
+    /// `RegisterRecorderControl` is APPENDED to the SSZ union: every existing
+    /// selector keeps its byte, so an older peer still decodes every frame it
+    /// knew, and the new opener round-trips with and without a session socket.
+    #[tokio::test]
+    async fn recorder_control_registration_is_appended_and_round_trips() {
+        use ssz::Encode;
+        let mut log = WireFailureLog::new("recorder-control-registration");
+        let capability = crate::recorder_control::RecorderControlCapability::mint();
+        let drained = TaskManagerMessage::ProducerDrained(PRODUCER_DRAINED_VERSION_CURRENT);
+        let with_socket =
+            TaskManagerMessage::RegisterRecorderControl(RegisterRecorderControlPayload::new(
+                "ses-1",
+                Some(std::path::Path::new("/run/ah-sess/ses-1/recorder.sock")),
+                &capability,
+            ));
+        let without_socket = TaskManagerMessage::RegisterRecorderControl(
+            RegisterRecorderControlPayload::new("ses-1", None, &capability),
+        );
+        let verdict = TaskManagerMessage::RecorderControlVerdict(RECORDER_CONTROL_ACCEPTED);
+        log.record(format!(
+            "drained selector={} control selector={} verdict selector={}",
+            drained.as_ssz_bytes()[0],
+            with_socket.as_ssz_bytes()[0],
+            verdict.as_ssz_bytes()[0]
+        ));
+        assert_eq!(
+            drained.as_ssz_bytes()[0],
+            22,
+            "existing selectors must not move"
+        );
+        assert_eq!(
+            with_socket.as_ssz_bytes()[0],
+            23,
+            "the new variant must be appended"
+        );
+        assert_eq!(
+            verdict.as_ssz_bytes()[0],
+            24,
+            "the verdict must be appended after the opener"
+        );
+
+        for frame in [with_socket, without_socket, verdict] {
+            let (mut writer, mut reader) = tokio::io::duplex(1024);
+            frame.write_to(&mut writer).await.expect("write recorder control frame");
+            let decoded = TaskManagerMessage::read_from(&mut reader)
+                .await
+                .expect("read recorder control frame");
+            log.record(format!("frame={frame:?} decoded={decoded:?}"));
+            assert_eq!(decoded, frame);
+        }
+        let payload = RegisterRecorderControlPayload::new("ses-1", None, &capability);
+        assert_eq!(payload.session_socket_path(), None);
+        assert_eq!(payload.capability, capability.as_bytes());
+        // Frames are logged with `{:?}`; the capability must never be.
+        let printed = format!(
+            "{:?}",
+            TaskManagerMessage::RegisterRecorderControl(payload.clone())
+        );
+        assert!(
+            !printed.contains(&format!("{:?}", capability.as_bytes()))
+                && !printed.contains(&hex::encode(capability.as_bytes())),
+            "the capability leaked into Debug output: {printed}"
+        );
+        assert!(printed.contains("ses-1"), "{printed}");
     }
 
     /// The publication barrier must be announced *in band* and strictly after

@@ -1678,6 +1678,14 @@ impl AgentExecutor for CodexAgent {
         };
 
         let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
+        // Codex 0.159.x accepts TOML config overrides and carries these in a
+        // developer message (recorded-agent-requests/codex/0.153.4).
+        if let Some(system) = &config.system_prompt {
+            cmd.arg("-c").arg(format!(
+                "developer_instructions={}",
+                toml::Value::String(system.text.clone())
+            ));
+        }
 
         // Configure MCP servers if provided. Written into the finalized
         // CODEX_HOME (above) so Extra-contributed servers surface to Codex.
@@ -1715,6 +1723,17 @@ impl AgentExecutor for CodexAgent {
             // Codex; preserve that environment for Codex tool subprocesses.
             cmd.arg("-c");
             cmd.arg("shell_environment_policy.inherit=all");
+        }
+
+        // EP16: the compaction observer hooks, with the trust state Codex
+        // requires before running them, and the compaction instructions as
+        // `compact_prompt` (read only by a local compaction; see
+        // `agent_compaction::CompactionProvider::for_codex_args`). Passed as
+        // `-c` overrides, so they hold for this process only.
+        if let Some(compaction) = &config.compaction {
+            cmd.args(crate::agent_compaction::launch::codex_config_overrides(
+                compaction,
+            ));
         }
 
         // Add custom API server if specified, including the legacy environment
@@ -1857,12 +1876,6 @@ impl AgentExecutor for CodexAgent {
         // account-compatible model is configured there.
         if let Some(requested_model) = config.model.as_deref() {
             let mut model = requested_model.strip_prefix("openai/").unwrap_or(requested_model);
-            model = match model {
-                // Back-compat: older Agent Harbor versions used this alias. Newer Codex
-                // backends may resolve it to unsupported variants for ChatGPT auth.
-                "gpt-5-codex" => "gpt-5.2-codex",
-                other => other,
-            };
 
             let normalized_model = normalize_model_id_for_launch(model);
             if normalized_model != model {
@@ -2817,6 +2830,7 @@ mod tests {
             task_manager_socket: None,
             skill_files: vec![],
             system_prompt: None,
+            compaction: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2873,6 +2887,7 @@ mod tests {
             task_manager_socket: None,
             skill_files: vec![],
             system_prompt: None,
+            compaction: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2913,6 +2928,46 @@ mod tests {
             !args.iter().any(|arg| arg == "--model"),
             "Codex launch must not pass --model unless the user supplied one: {args:?}"
         );
+    }
+
+    /// The real adapter must put reporting on Codex's developer channel.
+    /// `true` stands in only for the optional CLI help probes; no provider runs.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn sub_session_reporting_uses_codex_developer_channel() {
+        let home = tempfile::tempdir().unwrap();
+        let agent = CodexAgent {
+            binary_path: "true".into(),
+        };
+        let text = "Your final report is your deliverable.\nQuotes: \"report\"; path: C:\\reports";
+        let config = AgentLaunchConfig::new(home.path())
+            .copy_credentials(false)
+            .api_server("http://127.0.0.1:1")
+            .interactive(true)
+            .prompt("task")
+            .system_prompt(text, true);
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<_> =
+            cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let overrides: Vec<_> = args
+            .windows(2)
+            .filter(|p| p[0] == "-c" && p[1].starts_with("developer_instructions="))
+            .collect();
+        assert_eq!(overrides.len(), 1, "{args:?}");
+        let parsed: toml::Value = toml::from_str(&overrides[0][1]).unwrap();
+        assert_eq!(parsed["developer_instructions"].as_str(), Some(text));
+        assert_eq!(
+            args.iter().filter(|a| a.contains("Your final report")).count(),
+            1
+        );
+        let dir =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-report");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(format!("codex-developer-{}.log", uuid::Uuid::new_v4())),
+            format!("{args:?}\nPASS\n"),
+        )
+        .unwrap();
     }
 
     /// Verifies monitored smoke launches can disable Codex WebSocket side
@@ -3038,6 +3093,71 @@ mod tests {
             args.iter().any(|arg| arg == "model_provider=\"agent_harbor_openai_http\""),
             "Codex monitored launch should select the custom HTTP-only API-key provider: {args:?}"
         );
+    }
+
+    /// EP16: a launch with compaction configured passes `compact_prompt` and
+    /// the trusted observer hooks, and the provider the command selects says
+    /// whether Codex will read that prompt. Pointed at an API server, both the
+    /// interactive TUI (`agent_harbor`) and `codex exec` (the HTTP-only
+    /// `agent_harbor_openai_http`) run on custom providers and compact
+    /// locally; with no API server Codex runs on its built-in OpenAI provider
+    /// and compacts remotely.
+    #[tokio::test]
+    async fn test_prepare_launch_carries_compaction_and_its_provider() {
+        use crate::agent_compaction::{CompactionLaunch, CompactionProvider};
+        use tempfile::TempDir;
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+        let log = temp_work.path().join("compaction.log");
+        for (interactive, api_server, provider) in [
+            (
+                true,
+                Some("http://127.0.0.1:52795/v1"),
+                CompactionProvider::ResponsesLocalCompaction,
+            ),
+            (
+                false,
+                Some("http://127.0.0.1:52795/v1"),
+                CompactionProvider::ResponsesLocalCompaction,
+            ),
+            (false, None, CompactionProvider::ResponsesRemoteCompaction),
+        ] {
+            let mut config = AgentLaunchConfig::new(temp_home.path());
+            if let Some(api_server) = api_server {
+                config = config.api_server(api_server);
+            }
+            let config = config
+                .working_dir(temp_work.path())
+                .api_key("test-key")
+                .copy_credentials(false)
+                .interactive(interactive)
+                .compaction(CompactionLaunch::new(&log).with_instructions("keep refs"));
+            let cmd = agent.prepare_launch(config).await.unwrap();
+            let args: Vec<String> =
+                cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+            assert!(
+                args.windows(2).any(|w| w[0] == "-c" && w[1] == "compact_prompt=\"keep refs\""),
+                "{args:?}"
+            );
+            let hooks = args
+                .windows(2)
+                .find(|w| w[0] == "-c" && w[1].starts_with("hooks="))
+                .map(|w| w[1].clone())
+                .expect("the observer hooks override");
+            let parsed: toml::Value = toml::from_str(&hooks).expect("hooks override is TOML");
+            assert!(
+                parsed["hooks"]["PreCompact"].is_array() && parsed["hooks"]["state"].is_table()
+            );
+            assert_eq!(
+                CompactionProvider::for_codex_args(&args),
+                provider,
+                "interactive={interactive} api_server={api_server:?}: {args:?}"
+            );
+        }
     }
 
     /// Verifies custom API endpoints are passed via both legacy environment
@@ -4402,6 +4522,7 @@ exit 17
             task_manager_socket: None,
             skill_files: vec![],
             system_prompt: None,
+            compaction: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();

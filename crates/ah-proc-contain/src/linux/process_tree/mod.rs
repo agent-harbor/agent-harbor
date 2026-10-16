@@ -11,10 +11,9 @@
 //! those processes and stop them. This module is that mechanism, for any
 //! launcher:
 //!
-//! 1. [`become_subreaper`] before the session starts: a process orphaned below
-//!    the launcher is then re-parented to it instead of `init`, so it stays a
+//! 1. A [`Subreaper`] before the session starts: a process orphaned below the
+//!    launcher is then re-parented to it instead of `init`, so it stays a
 //!    descendant — through `setsid`, double forks and nested namespaces.
-//!    See <https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html>.
 //! 2. An [`OrphanReaper`] while the session runs: as the parent of every
 //!    orphan the launcher has to reap them, or they pile up as zombies.
 //! 3. A [`TerminationDeferral`] from before the session until the launcher
@@ -23,7 +22,8 @@
 //! 4. [`ProcessTree::stop`] once the command has exited: `SIGTERM` (with
 //!    `SIGCONT`, so a stopped process can act on it), a grace period, then
 //!    `SIGKILL` — for every descendant the caller's selection takes, including
-//!    ones that appear meanwhile.
+//!    ones orphaned meanwhile. The schedule is a [`Retirement`], the one the
+//!    command supervisor retires its tree with.
 //!
 //! Which descendants belong to the session is the caller's decision, made per
 //! process from a [`Descendant`]; [`outside_mount_namespace`] is the selection
@@ -31,15 +31,15 @@
 //!
 //! # Identity
 //!
-//! The table is read from `/proc`, and every process is signalled through a
-//! pidfd opened after it was listed and checked to still be the listed
-//! process (same start time), so a PID recycled between the listing and the
-//! signal can never reach a stranger
-//! (<https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html>). On a
-//! kernel without pidfds (before 5.3) the start time is checked immediately
-//! before a plain `kill`. This assumes `/proc` is the launcher's own PID
-//! namespace's, as it is for any process that did not enter a PID namespace
-//! without remounting it.
+//! Processes are listed and signalled by [`crate::walk`]: the [`Walker`]
+//! reads the table from `/proc`, and every signal passes the [`Guard`] armed
+//! at this process (its PID and start time), which pins the target with a
+//! pidfd before checking that it is still the listed process (same start
+//! time) and still descends from this one, so a PID recycled between the
+//! listing and the signal can never reach a stranger
+//! (<https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html>). The
+//! guard refuses to arm — and nothing is stopped — unless `/proc` is this
+//! process's own PID namespace's ([`crate::walk::proc_is_own`]).
 //!
 //! # What a scan cannot see
 //!
@@ -50,35 +50,19 @@
 //! For the resources such a process keeps alive, the resource reaper remains
 //! the backstop.
 
-use std::collections::HashSet;
 use std::ffi::OsString;
 use std::time::{Duration, Instant};
 
-use crate::linux::pidfd::{PidFd, PidFdError};
+use crate::retirement::{Retirement, RetirementState};
+use crate::walk::{self, Entry, Guard, Walker};
 
-mod deferral;
-mod proc_table;
 mod reaper;
 #[cfg(test)]
 mod tests;
 
-pub use deferral::{DEFERRED_SIGNALS, DeferralWatch, TerminationDeferral};
+pub use crate::deferral::{DEFERRED_SIGNALS, DeferralWatch, TerminationDeferral};
+pub use crate::retirement::Subreaper;
 pub use reaper::{OrphanReaper, REAP_INTERVAL};
-
-use proc_table::Entry;
-
-/// Make processes orphaned below this one re-parent to it instead of `init`.
-///
-/// Must happen before the session starts: a process is re-parented when its
-/// parent dies, and one re-parented to `init` can no longer be told apart from
-/// anybody else's. It lasts for the life of this process.
-pub fn become_subreaper() -> std::io::Result<()> {
-    // SAFETY: prctl(2) with integer arguments only.
-    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
 
 /// A mount namespace, as `/proc/<pid>/ns/mnt` names it (`mnt:[<inode>]`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -98,22 +82,24 @@ impl MountNamespace {
 pub struct Descendant {
     pid: i32,
     parent: i32,
-    process_group: i32,
     start_time: u64,
-    /// A thread of the process that has not exited (see
-    /// [`proc_table::living_task`]): the process itself, unless its main
-    /// thread has exited while others run.
-    task: i32,
 }
 
 impl Descendant {
-    fn from_entry(entry: &Entry, task: i32) -> Self {
+    fn from_entry(entry: &Entry) -> Self {
         Self {
-            pid: entry.pid,
-            parent: entry.parent,
-            process_group: entry.process_group,
-            start_time: entry.start_time,
-            task,
+            pid: entry.pid(),
+            parent: entry.ppid(),
+            start_time: entry.start(),
+        }
+    }
+
+    /// An exited (zombie) process, as [`OrphanReaper`] selects it.
+    fn exited(pid: i32, stat: &walk::Stat) -> Self {
+        Self {
+            pid,
+            parent: stat.ppid,
+            start_time: stat.start,
         }
     }
 
@@ -127,9 +113,10 @@ impl Descendant {
         self.parent as u32
     }
 
-    /// The process group ID.
+    /// The process group ID now (`0` once the process is gone).
     pub fn process_group(&self) -> u32 {
-        self.process_group as u32
+        // SAFETY: plain syscall.
+        u32::try_from(unsafe { libc::getpgid(self.pid) }).unwrap_or(0)
     }
 
     /// The mount namespace the process is in, or `None` when it cannot be
@@ -137,12 +124,45 @@ impl Descendant {
     /// inspect it (`ptrace` access mode `PTRACE_MODE_READ_FSCREDS`, see
     /// <https://man7.org/linux/man-pages/man7/namespaces.7.html> and
     /// <https://man7.org/linux/man-pages/man2/ptrace.2.html>, "Ptrace access
-    /// mode checking").
+    /// mode checking"). A process whose main thread has exited is read
+    /// through a thread that runs ([`walk::living_task`]).
     pub fn mount_namespace(&self) -> Option<MountNamespace> {
-        std::fs::read_link(format!("/proc/{}/task/{}/ns/mnt", self.pid, self.task))
+        let task = walk::living_task(self.pid)?;
+        std::fs::read_link(format!("/proc/{}/task/{task}/ns/mnt", self.pid))
             .ok()
             .map(|link| MountNamespace(link.into_os_string()))
     }
+
+    /// The user namespace the process is in — readable, unlike its mount
+    /// namespace, after it has exited and until it is reaped: it is part of
+    /// its credentials, which a zombie keeps. `None` when it cannot be read
+    /// (the process is gone, or may not be inspected).
+    pub fn user_namespace(&self) -> Option<UserNamespace> {
+        std::fs::read_link(format!("/proc/{}/ns/user", self.pid))
+            .ok()
+            .map(|link| UserNamespace(link.into_os_string()))
+    }
+}
+
+/// A user namespace, as `/proc/<pid>/ns/user` names it (`user:[<inode>]`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UserNamespace(OsString);
+
+impl UserNamespace {
+    /// This process's user namespace.
+    pub fn of_this_process() -> std::io::Result<Self> {
+        Ok(Self(
+            std::fs::read_link("/proc/self/ns/user")?.into_os_string(),
+        ))
+    }
+}
+
+/// The orphans to reap ([`OrphanReaper`]) of a launcher whose session runs in
+/// a user namespace of its own (a path-preserving view, a sandbox): every
+/// descendant whose user namespace is readable and is not `own` — exited ones
+/// included, unlike [`outside_mount_namespace`].
+pub fn outside_user_namespace(own: UserNamespace) -> impl Fn(&Descendant) -> bool + Send + Sync {
+    move |descendant| descendant.user_namespace().is_some_and(|namespace| namespace != own)
 }
 
 /// The selection of a launcher whose session runs in mount namespaces of its
@@ -169,8 +189,6 @@ pub struct Escalation {
     pub term_grace: Duration,
     /// How long the kernel gets to finish them after `SIGKILL`.
     pub kill_grace: Duration,
-    /// How often the tree is listed again meanwhile.
-    pub poll_interval: Duration,
 }
 
 impl Default for Escalation {
@@ -178,7 +196,6 @@ impl Default for Escalation {
         Self {
             term_grace: Duration::from_secs(5),
             kill_grace: Duration::from_secs(5),
-            poll_interval: Duration::from_millis(50),
         }
     }
 }
@@ -191,7 +208,7 @@ pub struct StopReport {
     /// The processes still running when the `SIGTERM` grace ended, sent
     /// `SIGKILL`.
     pub killed: Vec<u32>,
-    /// The processes still running after the `SIGKILL` grace.
+    /// The processes not known to have exited when the `SIGKILL` grace ended.
     pub remaining: Vec<u32>,
     /// Whether the `SIGTERM` grace was cut short because the caller was asked
     /// to hurry.
@@ -204,6 +221,10 @@ pub struct ProcessTree {
     root: i32,
 }
 
+/// At most this many members are watched for their exit at once (one
+/// pidfd each); the others are seen at the next deadline.
+const MAX_WATCHED: usize = 256;
+
 impl ProcessTree {
     /// The descendants of this process.
     pub fn of_this_process() -> Self {
@@ -212,96 +233,122 @@ impl ProcessTree {
         }
     }
 
-    /// Every descendant that has not exited, parents before their children.
+    /// Every descendant that has not exited, in PID order. One whose main
+    /// thread has exited while another runs has not.
     pub fn living_descendants(&self) -> Vec<Descendant> {
-        proc_table::descendants(self.root, &proc_table::process_table())
+        Walker::with_capacity(256)
+            .descendants(self.root)
             .iter()
-            .filter_map(|entry| {
-                let task = proc_table::living_task(entry)?;
-                Some(Descendant::from_entry(entry, task))
-            })
+            .map(Descendant::from_entry)
             .collect()
     }
 
     /// Stop every living descendant `select` takes: `SIGTERM` and `SIGCONT`,
     /// up to [`Escalation::term_grace`] for them to exit, then `SIGKILL` and
-    /// up to [`Escalation::kill_grace`]. The tree is listed again every
-    /// [`Escalation::poll_interval`], so a process that appears meanwhile is
-    /// signalled too. Once `hurry` answers true — the caller was itself asked
-    /// to terminate — the `SIGTERM` grace ends at once.
+    /// up to [`Escalation::kill_grace`]. A process that appears meanwhile is
+    /// sent `SIGTERM` once orphaned (one whose parent is still running is
+    /// that parent's to stop until the grace ends), and `SIGKILL` with the
+    /// rest. Once `hurry` answers — the caller was itself asked to
+    /// terminate — the `SIGTERM` grace ends at once.
     ///
+    /// Between steps it sleeps until a selected process exits, the deferral
+    /// behind `hurry` records a signal, or the schedule's next deadline.
     /// Blocks for up to both grace periods: call it from a thread that may
-    /// block.
+    /// block. Only this process's descendants are ever signalled, through a
+    /// [`Guard`] anchored at it; one that is not (any more) the process the
+    /// guard was armed for stops nothing.
     pub fn stop(
         &self,
         select: &dyn Fn(&Descendant) -> bool,
         escalation: &Escalation,
-        hurry: &dyn Fn() -> bool,
+        hurry: Option<&DeferralWatch>,
     ) -> StopReport {
         let mut report = StopReport::default();
-        let selected = || -> Vec<Descendant> {
-            self.living_descendants().into_iter().filter(|d| select(d)).collect()
+        let Some(mut guard) =
+            walk::start_time(self.root).and_then(|start| Guard::new(self.root, start))
+        else {
+            tracing::warn!(
+                root = self.root,
+                "cannot anchor a process-tree guard here (is /proc this PID namespace's?); \
+                 nothing is stopped"
+            );
+            return report;
         };
-        for (signal, grace) in [
-            (libc::SIGTERM, escalation.term_grace),
-            (libc::SIGKILL, escalation.kill_grace),
-        ] {
-            let deadline = Instant::now() + grace;
-            let mut signalled: HashSet<(i32, u64)> = HashSet::new();
-            loop {
-                let left = selected();
-                if left.is_empty() {
-                    return report;
-                }
-                for descendant in &left {
-                    if !signalled.insert((descendant.pid, descendant.start_time)) {
-                        continue;
-                    }
-                    if !signal_pinned(descendant, signal) {
-                        continue;
-                    }
-                    if signal == libc::SIGTERM {
-                        // A stopped process (a background job that read the
-                        // terminal, a Ctrl-Z'd one) acts on SIGTERM only once
-                        // continued, as systemd's stop does.
-                        signal_pinned(descendant, libc::SIGCONT);
-                        report.terminated.push(descendant.pid());
-                    } else {
-                        report.killed.push(descendant.pid());
-                    }
-                    tracing::debug!(pid = descendant.pid, signal, "stopping a leftover process");
-                }
-                if signal == libc::SIGTERM && hurry() {
-                    report.hurried = true;
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    break;
-                }
-                std::thread::sleep(escalation.poll_interval);
+        let mut walker = Walker::with_capacity(256);
+        let mut retirement = Retirement::new(escalation.term_grace, escalation.kill_grace, true);
+        let include = |entry: &Entry| select(&Descendant::from_entry(entry));
+        let state = loop {
+            if !retirement.hurried() && hurry.is_some_and(|watch| watch.requested().is_some()) {
+                retirement.hurry();
             }
+            match retirement.step(&mut walker, &mut guard, &include) {
+                RetirementState::Pending => {}
+                done => break done,
+            }
+            let wake = hurry.filter(|_| !retirement.hurried()).and_then(DeferralWatch::wake_fd);
+            wait_for_exit(&guard, wake, retirement.next_deadline());
+        };
+        for pid in retirement.terminated() {
+            tracing::debug!(pid, "asked a leftover process to terminate");
         }
-        report.remaining = selected().iter().map(Descendant::pid).collect();
+        report.terminated = retirement.terminated().iter().map(|pid| *pid as u32).collect();
+        report.killed = retirement.killed().iter().map(|pid| *pid as u32).collect();
+        report.hurried = retirement.hurried();
+        if let RetirementState::TimedOut(survivors) = state {
+            report.remaining = survivors.into_iter().map(|pid| pid as u32).collect();
+        }
         report
     }
 }
 
-/// Send `signal` to `descendant` — the process the scan listed, never one that
-/// has taken over its PID since. Whether it was sent.
-fn signal_pinned(descendant: &Descendant, signal: libc::c_int) -> bool {
-    let is_listed_process = || {
-        proc_table::read_entry(descendant.pid)
-            .is_some_and(|now| now.start_time == descendant.start_time)
-    };
-    match PidFd::open(descendant.pid as u32) {
-        // Checked after the pidfd is open: from then on the PID cannot name
-        // another process while the pidfd's process is unreaped, and if it
-        // has been reaped, the signal through the pidfd goes nowhere.
-        Ok(pidfd) => is_listed_process() && pidfd.send_signal(signal).is_ok(),
-        Err(PidFdError::NotSupported) => {
-            // SAFETY: plain kill(2) on a process re-identified just before.
-            is_listed_process() && unsafe { libc::kill(descendant.pid, signal) } == 0
+/// Sleep until one of the guard's living members exits (its pidfd becomes
+/// readable), `wake` becomes readable, or `deadline`. A member that has
+/// already exited is not watched: it is no news, and its pidfd would wake the
+/// poll at once.
+fn wait_for_exit(guard: &Guard, wake: Option<libc::c_int>, deadline: Instant) {
+    let mut fds: Vec<libc::pollfd> = Vec::with_capacity(MAX_WATCHED + 1);
+    if let Some(fd) = wake {
+        fds.push(libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+    }
+    let mut watched = 0usize;
+    for (pid, start) in guard.members() {
+        if watched >= MAX_WATCHED {
+            break;
         }
-        Err(_) => false,
+        // SAFETY: pidfd_open(2) with integer arguments.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, *pid, 0) };
+        let Ok(fd) = libc::c_int::try_from(fd) else {
+            continue;
+        };
+        if fd < 0 {
+            continue;
+        }
+        // Checked once pinned: the pidfd is then this member's, or the
+        // member has exited and the PID names somebody else.
+        let living = walk::read_stat(*pid).is_some_and(|stat| stat.start == *start && !stat.zombie);
+        if !living {
+            // SAFETY: the descriptor opened above.
+            unsafe { libc::close(fd) };
+            continue;
+        }
+        watched += 1;
+        fds.push(libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+    }
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    let timeout =
+        libc::c_int::try_from(timeout.as_millis().saturating_add(1)).unwrap_or(libc::c_int::MAX);
+    // SAFETY: a valid array of pollfds.
+    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+    for pollfd in fds.iter().skip(usize::from(wake.is_some())) {
+        // SAFETY: the pidfds opened above.
+        unsafe { libc::close(pollfd.fd) };
     }
 }

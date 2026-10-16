@@ -89,13 +89,19 @@
 - Flip the majority of the tree to **read‑only** (recursively) inside the mount namespace.
 
 - Bind **explicit writable areas**:
-  - Project working directory/ies.
+  - The workspace defined by the repository boundary below.
 
   - Language/tool caches (e.g., `$CARGO_HOME`, `$GOCACHE`, `$PIP_CACHE_DIR`, `$HOME/.cache/sandbox/*`).
 
   - Additional team/project‑specific paths as required.
 
 - **Enhanced snapshot provider integration**: Automatically detect and handle filesystem snapshot provider mounts (ZFS, Btrfs, Git, AgentHarborFS) via bind mounts to maintain path consistency. When the snapshot mount differs from the original workspace path, bind mount the snapshot to the original path for seamless developer experience. A ZFS snapshot is bound at its dataset root over the source dataset's mount point, not only at the launch directory. A repository whose git directory lies beside it (`.git -> ../.repo/projects/<repo>.git`) and its sibling repositories are then the snapshot's copies, never the live host's. Under the private `/tmp` they are never simply missing either. Host mounts below the dataset root, Agent Harbor's own state and the sandbox's `--mount-rw` paths are carried across the bind (they persist to the host, §5.4.1; one that contains the repository keeps the bind at the repository), and a mount inside the repository is refused. A sandbox started with a branch context (`AH_BRANCH_PATH`) checks by inode that it is inside that branch's view. If it is not, it binds the branch over its source itself. If it cannot tell, it refuses (see [CLI/snapshot.md](../CLI/snapshot.md) "Stacking").
+
+- **Repository boundary**: use the workspace boundary defined in
+  [Sandbox-Spec.md § Workspace write boundary](Sandbox-Spec.md#workspace-write-boundary).
+  Capture the worktree and Git metadata in the same snapshot. Before any Git
+  mutation, relocate absolute Git pointers into that snapshot; refuse metadata
+  that escapes it. An unusable repository must still be refused by `ah review`.
 
 - **Private `/tmp` without shadowing**: `/tmp` is always a private tmpfs (unless `--tmpfs-size 0` disables it). Mounts the sandbox itself placed under the host `/tmp` — the workspace bind mount, snapshot provider mounts such as `/tmp/ah_zfs_mount_*`, the AgentHarborFS branch view — are cloned (`open_tree(OPEN_TREE_CLONE | AT_RECURSIVE)`) before the tmpfs is mounted and re‑attached (`move_mount`) at the same path inside it. A workspace under `/tmp` therefore never costs the sandbox its private `/tmp`: the rest of the host `/tmp`, including the workspace's parent directories, is invisible.
 
@@ -123,15 +129,15 @@
 
 Static mode is **default‑deny for writes**: every mount in the sandbox's view is read‑only unless it is on the writable list below. The list is closed; nothing else is writable, including `$HOME`, the workspace's parent directories, `/srv`, `/nix/var`, `/var/tmp`, and any other host mount.
 
-| Writable area                        | Persists to the host?                                          | Where it comes from              |
-| ------------------------------------ | -------------------------------------------------------------- | -------------------------------- |
-| The workspace (working directory)    | yes (or into the snapshot, when a snapshot provider is active) | the launch                       |
-| `--mount-rw <PATH>` / `rw-paths`     | **yes**                                                        | explicit operator opt‑in         |
-| `/tmp`                               | no — private tmpfs, `--tmpfs-size`                             | always (unless `--tmpfs-size 0`) |
-| `/dev/shm`                           | no — private tmpfs, `--tmpfs-size`                             | always (unless `--tmpfs-size 0`) |
-| `--overlay <PATH>` / `overlay-paths` | no — copy‑on‑write, upper layer discarded at exit              | explicit opt‑in                  |
-| Default tool‑cache overlays (below)  | no — copy‑on‑write, upper layer discarded at exit              | static‑mode default              |
-| `/proc`                              | n/a — the sandbox's own procfs                                 | always                           |
+| Writable area                                             | Persists to the host?                                          | Where it comes from              |
+| --------------------------------------------------------- | -------------------------------------------------------------- | -------------------------------- |
+| The [workspace](Sandbox-Spec.md#workspace-write-boundary) | yes (or into the snapshot, when a snapshot provider is active) | the launch                       |
+| `--mount-rw <PATH>` / `rw-paths`                          | **yes**                                                        | explicit operator opt‑in         |
+| `/tmp`                                                    | no — private tmpfs, `--tmpfs-size`                             | always (unless `--tmpfs-size 0`) |
+| `/dev/shm`                                                | no — private tmpfs, `--tmpfs-size`                             | always (unless `--tmpfs-size 0`) |
+| `--overlay <PATH>` / `overlay-paths`                      | no — copy‑on‑write, upper layer discarded at exit              | explicit opt‑in                  |
+| Default tool‑cache overlays (below)                       | no — copy‑on‑write, upper layer discarded at exit              | static‑mode default              |
+| `/proc`                                                   | n/a — the sandbox's own procfs                                 | always                           |
 
 `/sys` — including cgroupfs — is read‑only, with or without `--allow-containers`. The sandbox's delegated `sbx-*` cgroup directory is owned by the caller and holds the sandbox's own limits, so a writable cgroupfs would let the workload raise `memory.max`/`pids.max` or migrate itself out of its cgroup. A container runtime nested in a static‑mode sandbox must run without cgroup management (for example `podman --cgroups=disabled`).
 
@@ -145,13 +151,17 @@ Static mode is **default‑deny for writes**: every mount in the sandbox's view 
 
 An overlay that would contain the workspace or a `--mount-rw` path is skipped (it would shadow that mount), as is one nested inside another overlay. Blacklisted and hidden paths are applied **after** the overlays, so an overlay never re‑exposes them. A path that cannot be overlaid (for example, an overlayfs‑incompatible lower filesystem) stays read‑only: failure is in the safe direction.
 
-**Host session IPC is hidden.** A read‑only mount does not stop `connect(2)` on a Unix socket, and the network namespace does not cover filesystem sockets. Static mode therefore mounts an empty private tmpfs over the host user's runtime directory (`/run/user/<uid>`, and `$XDG_RUNTIME_DIR` when it differs) and over `/run/dbus`. Without this, `systemd-run --user` over the user bus starts processes on the host outside the sandbox, and `ssh-agent`, keyring and similar sockets are usable. The sandbox's own endpoint under those directories — the AgentHarborFS interpose runtime directory — is carried across explicitly. The fs‑snapshots daemon socket is deliberately **not** carried: that daemon runs privileged, so in static mode `ah agent fs snapshot` is unavailable from inside the sandbox. The Nix daemon socket stays reachable (see §8/§22).
+**Host session IPC is hidden — in every posture.** A read‑only mount does not stop `connect(2)` on a Unix socket, and the network namespace does not cover filesystem sockets. Static **and dynamic** mode therefore mount an empty private tmpfs over the host user's runtime directory (`/run/user/<uid>`, and `$XDG_RUNTIME_DIR` when it differs) and over `/run/dbus`. Without this, `systemd-run --user` over the user bus starts processes on the host outside the sandbox — outside its PID namespace, which is what Agent Harbor's kernel attestation of an unsandboxed peer rests on — and `ssh-agent`, keyring, rootless Podman (`podman/podman.sock`), a user's `tmux` server and similar sockets are usable. In dynamic mode the tmpfs stays writable, so tools that keep runtime state under `$XDG_RUNTIME_DIR` get a private one. The sandbox's own endpoint under those directories — the AgentHarborFS interpose runtime directory — is carried across explicitly. The Nix daemon socket stays reachable (see §8/§22).
+
+**Root‑run daemons are hidden — in every posture.** The workload keeps the caller's supplementary groups, so a socket the caller may use on the host it may use from inside: the root‑run Podman (`/run/podman/podman.sock`), Docker and containerd sockets, libvirt's (`/run/libvirt/libvirt-sock`), Incus's and LXD's (`/var/lib/incus/unix.socket`, `/var/lib/lxd/unix.socket`), systemd's `io.systemd.Manager` and `private` sockets. Each is a root‑equivalent way to start a process on the host, outside the sandbox. Every posture therefore hides the host's `/run` behind an empty private tmpfs — after the session runtime directory and `/run/dbus` below it, whose empty mounts it carries across — and the Incus and LXD directories outside it. Of the host's `/run` only these stay visible, as the host has them (a symlink stays a symlink), none of them a way to start a process: the NixOS system profile (`current-system`, `booted-system`), the setuid wrappers (`wrappers`, which `NO_NEW_PRIVS` runs unprivileged), the GPU driver libraries (`opengl-driver`, `opengl-driver-32`), the name‑service cache (`nscd`, which only answers lookups and which an isolated network hides), Container Device Interface specifications (`cdi`), and the file `/etc/resolv.conf` resolves to when it points into `/run`. The sandbox's own endpoints below `/run` (the endpoint directories above, the AgentHarborFS interpose runtime directory, the init files such as `/run/ah/sandbox-context`) are carried across too. This holds whatever `--allow-containers` and `--allow-kvm` say: a sandbox that allows containers or VMs gets rootless ones inside it (§9, §23), never the host's root daemon. The fs‑snapshots daemon socket (`/run/agentharborfsd`) is carried read‑only in the dynamic posture only — an agent's snapshot hooks run `ah agent fs snapshot` inside its sandbox, and the daemon authorizes each request itself; in static mode it is **not** carried, so `ah agent fs snapshot` is unavailable from inside the sandbox.
+
+**Agent Harbor endpoint directories are read‑only — in every posture.** The directory of each Agent Harbor socket the workload is handed (the task manager's, the command‑trace server's, the recorder's session and snapshot‑notification sockets, the notification socket, the supervisor‑notification and session‑fork endpoints) is carried across the hidden runtime directory and the private `/tmp`, then sealed read‑only after everything else, so the workload can connect to those sockets but cannot bind, replace or unlink one: a sandboxed process must never be able to put a listener where an unsandboxed Agent Harbor client connects. A requested directory whose carrying would re‑expose something hidden or private (the runtime directory itself, `/tmp`, a blacklisted path) or seal the workspace is not carried, and its sockets are unreachable — the failure is in the safe direction. Inside a carried endpoint directory only this launch's own endpoint directories stay: every other subdirectory present at launch is hidden behind an empty tmpfs, so the task‑manager socket's directory, which holds every session's scoped endpoint directories (`rec-*`, `trace-*`, `fork-*`, `notify-*`, `sup-*`), shows a sandbox only its own. Clients additionally verify the listener ([Auto-Daemonization.md](../Auto-Daemonization.md) § "The two-process model").
 
 **Blacklist.** Each `--blacklist <PATH>` is hidden: a directory gets an empty tmpfs, a file is covered by `/dev/null`.
 
 **Sealing and its guarantees.** Sealing is one `mount_setattr(2)` call on `/` with `AT_RECURSIVE` and `MOUNT_ATTR_RDONLY`, after every other mount is in place. The writable areas are then made read‑write again, each as its own mount (bind‑mounted onto itself first, so clearing the flag never widens to the containing filesystem). The workload runs with an empty capability bounding set and `NO_NEW_PRIVS`, so it cannot remount. A nested user namespace it creates receives the mounts **locked** (`MNT_LOCK_READONLY`, `MNT_LOCKED`), so it cannot remount them read‑write or unmount a hiding tmpfs. Sealing, the private `/tmp` and the IPC hiding **fail closed**: the launch aborts instead of running a partially sealed workload. This requires Linux ≥ 5.12 (`mount_setattr`).
 
-Dynamic mode keeps the host view writable where DAC allows (interactive agent sessions write their own state under `$HOME`), applies `readonly-paths` (by default `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`), and leaves write gating to the supervisor (§5.3).
+Dynamic mode keeps the host view writable where DAC allows (interactive agent sessions write their own state under `$HOME`), applies `readonly-paths` (by default `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`), and leaves write gating to the supervisor (§5.3). It hides host session IPC and the root‑run daemons and seals Agent Harbor's endpoint directories exactly as static mode does (above).
 
 ---
 
@@ -176,6 +186,8 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 - **Opt‑in egress:** provide NAT via **slirp4netns** (no‑sudo) or veth/bridge (privileged setup); still no inbound by default.
 
+- **Egress is not the host's loopback.** slirp4netns forwards its host address (`10.0.2.2`) to the host's `127.0.0.1` unless told otherwise, and local services there — the Agent Harbor REST server among them, which serves every session of the user without authentication — are not the sandbox's to reach. slirp4netns therefore always runs with `--disable-host-loopback`. The one exception is explicit and narrow: a launch may name host loopback TCP ports (`Sandbox::with_host_loopback_ports`); slirp4netns then keeps the host loopback, and an nftables rule in the sandbox's network namespace drops every packet to `10.0.2.2` but those to the named ports (failing the launch closed if it cannot be installed). `ah agent start` names exactly the port of the agent's own LLM endpoint when that endpoint is `10.0.2.2` (a local LLM proxy on the host), resolved as for the egress allowlist; nothing else opens it.
+
 - Policy must allow per‑session enabling/disabling and optional egress filtering (domain/IP allow‑lists).
 
 ---
@@ -190,7 +202,7 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 ## 9) Nested virtualization (optional capability)
 
-- **Containers inside** the sandbox (rootless runtimes): allowed by default and can be disabled per session; must **not** bind the host Docker socket. Provide `/dev/fuse`, delegate a cgroup v2 subtree, and pre‑allow storage directories.
+- **Containers inside** the sandbox (rootless runtimes): allowed by default and can be disabled per session; must **not** reach the host Docker socket or any other root‑run container or VM daemon (§5.4.1, "Root‑run daemons are hidden"). Provide `/dev/fuse`, delegate a cgroup v2 subtree, and pre‑allow storage directories.
 
 - **VMs inside** the sandbox: allowed by default and can be disabled per session; prefer QEMU user‑mode networking. If exposing `/dev/kvm`, call out the increased kernel attack surface; keep other devices blocked.
 
@@ -229,9 +241,9 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 - Place sandbox processes in a **dedicated cgroup v2** subtree with limits:
   - `pids.max` to prevent fork bombs.
 
-  - `memory.max`/`memory.high` to contain runaway builds. When a REST task omits memory limits, resolve `memory.max` at task creation as 80% of the executor host's physical memory and `memory.high` as half of the resolved `memory.max`. If host capacity is unknown, use a conservative bounded fallback rather than leaving memory unlimited.
+  - `memory.max`/`memory.high` to contain runaway builds. Unset limits take the [host-relative resource defaults](../Configuration.md#host-relative-resource-defaults) on every launch path (`memory.max` = 80% of host memory, no `memory.high`; a bounded fallback when host capacity is unknown, never unlimited).
 
-  - `cpu.max` and optional IO throttling for fairness.
+  - Optional `cpu.max` and IO throttling. CPU fairness between sessions comes from the proportional `cpu.weight` of each sandbox's scope, which is work-conserving; there is no default `cpu.max` quota, so an agent's build can use every idle core, as the developer's would (§1, the developer illusion).
 
 - A local unprivileged launch obtains a fresh writable delegation from the
   user's systemd manager (`Delegate=yes`). AH fails closed before starting the
@@ -277,7 +289,7 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 - Network isolation verified: same‑port binds possible without conflict; `ss` shows only sandbox sockets; egress/inbound toggles behave as configured.
 
-- Filesystem policy verified: writes outside approved areas fail; secrets unreadable without approval; dynamic gating blocks/unblocks correctly; static mode honors blacklists/overlays. For static mode this means: `$HOME`, the workspace's parent, host `/tmp` (also with the workspace under `/tmp`) and every other host path reject writes; overlays and the private `/tmp` discard writes at exit; a nested user namespace cannot remount the tree read‑write; host session sockets (user bus, ssh‑agent) are unreachable.
+- Filesystem policy verified: writes outside approved areas fail; secrets unreadable without approval; dynamic gating blocks/unblocks correctly; static mode honors blacklists/overlays. For static mode this means: `$HOME`, the workspace's parent, host `/tmp` (also with the workspace under `/tmp`) and every other host path reject writes; overlays and the private `/tmp` discard writes at exit; a nested user namespace cannot remount the tree read‑write; host session sockets (user bus, ssh‑agent) are unreachable — in dynamic mode too — and Agent Harbor endpoint directories are connectable but not writable in either mode.
 
 - Debugging verified: `ptrace` works **only** in‑sandbox; supervisor non‑attachable.
 
@@ -327,7 +339,7 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 7. **devpts & /dev**: Similarly, mount **devpts** in the child (`newinstance,gid=tty,mode=0620,ptmxmode=0666`); mount a minimal **/dev** (tmpfs) and populate required nodes (`null,zero,urandom,tty,ptmx,pts/*`).
 
-8. **tmpfs** (in child): mount tmpfs for `/tmp` and `/run` (per‑session private state). Use configured `--tmpfs-size` for `/tmp` capacity (default 256MB).
+8. **tmpfs** (in child): mount tmpfs for `/tmp` and `/run` (per‑session private state). Use configured `--tmpfs-size` for `/tmp` capacity (default: half of the resolved `memory.max`, see [host-relative resource defaults](../Configuration.md#host-relative-resource-defaults)).
 
 9. **Filesystem sealing** (executed within user namespace context):
    - Static mode: make the whole mount tree **read‑only** with one `mount_setattr(AT_RECURSIVE, MOUNT_ATTR_RDONLY)` on `/`, after overlays, hidden paths and IPC hiding are in place, then re‑enable exactly the writable areas of §5.4.1. Fails closed (no bind‑remount fallback).
@@ -337,7 +349,7 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 10. **Writable carve‑outs** (executed within user namespace context): bind‑mount project dirs and caches **read‑write**; create optional **overlayfs** upperdirs for paths that need in‑place writes (e.g., `/usr/local`, `~/.local/share`).
 
-11. **Cgroup v2** (prepared by the host supervisor before namespace creation): enter a fresh delegated user-systemd scope, move only the current AH supervisor out of the otherwise-empty unit root, create a distinct `sbx-<id>` child, set and read back `pids.max`, `memory.high/max`, `memory.swap.max`, and `cpu.max`, then attach the supervisor so every forked workload descendant inherits the boundary. Any setup or verification failure aborts the launch.
+11. **Cgroup v2** (prepared by the host supervisor before namespace creation): enter a fresh delegated user-systemd scope, move only the current AH supervisor out of the otherwise-empty unit root, create a distinct `sbx-<id>` child, set and read back `pids.max`, `memory.max`, `memory.swap.max`, and — when configured — `memory.high` and `cpu.max`, then attach the supervisor so every forked workload descendant inherits the boundary. Any setup or verification failure aborts the launch.
 
 12. **Drop privileges**: clear ambient caps; tighten bounding set; set securebits (keep caps off across exec); remain root‑in‑ns only if needed.
 
@@ -443,7 +455,8 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 - Enable the required controllers at the now-empty unit root and create one
   distinct direct `sbx-<uuid>/` child. Set and verify `pids.max`,
-  `memory.max`/`memory.high`, `memory.swap.max`, and `cpu.max` on this child.
+  `memory.max`, `memory.swap.max`, and — when configured — `memory.high` and
+  `cpu.max` on this child.
   Limits or counters from the outer systemd scope are not AH enforcement
   evidence.
 

@@ -201,6 +201,9 @@ fn session_event_key(event: &SessionEvent) -> Option<String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InternalSession {
     pub session: Session,
+    /// Direct REST session output. None retains legacy/task single-turn launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<OutputConfig>,
     pub logs: Vec<LogEntry>,
     pub events: Vec<SessionEvent>,
     /// Observed event timeline for session forking support.
@@ -224,6 +227,10 @@ pub struct InternalSession {
 }
 
 impl InternalSession {
+    pub fn non_interactive(&self) -> bool {
+        self.output.is_none_or(|output| output.non_interactive)
+    }
+
     /// Creation timestamp of the wrapped contract session.
     ///
     /// `created_at`/`updated_at` used to be duplicated on `InternalSession`
@@ -359,6 +366,7 @@ fn retain_persisted_starting_point_build(
 
 #[derive(Debug, Default)]
 struct PersistedSessionRuntimeParts {
+    output: Option<OutputConfig>,
     runtime: Option<RuntimeConfig>,
     workspace: Option<WorkspaceInfo>,
     sandbox: Option<SandboxConfig>,
@@ -375,10 +383,17 @@ fn default_runtime_config() -> RuntimeConfig {
     }
 }
 
-fn persisted_runtime_config_json(session: &Session) -> String {
+fn persisted_runtime_config_json(internal: &InternalSession) -> String {
+    let session = &internal.session;
     let mut value =
         serde_json::to_value(&session.runtime).unwrap_or_else(|_| serde_json::json!({}));
     if let serde_json::Value::Object(map) = &mut value {
+        if let Some(output) = internal.output {
+            map.insert(
+                "output".to_string(),
+                serde_json::to_value(output).expect("typed output"),
+            );
+        }
         map.insert(
             "runtime".to_string(),
             serde_json::to_value(&session.runtime).unwrap_or(serde_json::Value::Null),
@@ -442,7 +457,11 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         serde_json::from_value::<StartingPointSelection>(selection.clone()).ok()
     });
 
+    let output = value
+        .get("output")
+        .and_then(|output| serde_json::from_value::<OutputConfig>(output.clone()).ok());
     PersistedSessionRuntimeParts {
+        output,
         runtime,
         workspace,
         sandbox,
@@ -1060,7 +1079,11 @@ impl SessionStore for InMemorySessionStore {
                         devcontainer_details: None,
                     },
                     vcs: VcsInfo {
-                        repo_url: request.repo.url.as_ref().map(|u| u.to_string()),
+                        repo_url: request
+                            .repo
+                            .url
+                            .as_ref()
+                            .and_then(|url| redact_remote_url(url.as_str())),
                         branch: request.repo.branch.clone(),
                         commit: request.repo.commit.clone(),
                     },
@@ -1079,6 +1102,7 @@ impl SessionStore for InMemorySessionStore {
                     starting_point_selection,
                     starting_point_fallback_reason: None,
                     head_snapshot: None,
+                    activity: Default::default(),
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
                         events: format!("/api/v1/sessions/{}/events", session_id),
@@ -1092,6 +1116,7 @@ impl SessionStore for InMemorySessionStore {
                     logs: vec![],
                     events: vec![status_event.clone()],
                     observed_timeline: None, // Timeline is populated when command tracing is enabled
+                    output: None,
                     fleet_assignment: None,
                 };
 
@@ -1635,6 +1660,12 @@ pub struct DatabaseSessionStore {
     ahr_event_writers: Option<Arc<AhrEventWriterRegistry>>,
     /// Controls whether the REST store mirrors session events into SQLite.
     event_storage_policy: EventStoragePolicy,
+    /// Whether this store records a session's Git inspection by running Git
+    /// in the session's workspace on THIS server ([`crate::session_git`]).
+    /// False in a hosted deployment, where a session's workspace is a
+    /// tenant-chosen path on its organization's executor and the server never
+    /// reads or writes it ([`Self::with_server_workspace_inspection`]).
+    server_workspace_inspection: bool,
 }
 
 impl DatabaseSessionStore {
@@ -1683,6 +1714,7 @@ impl DatabaseSessionStore {
             parent_registry: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             ahr_event_writers: None,
             event_storage_policy: EventStoragePolicy::default(),
+            server_workspace_inspection: true,
         }
     }
 
@@ -1734,6 +1766,7 @@ impl DatabaseSessionStore {
             parent_registry: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             ahr_event_writers: Some(ahr_event_writers),
             event_storage_policy,
+            server_workspace_inspection: true,
         }
     }
 
@@ -1762,6 +1795,25 @@ impl DatabaseSessionStore {
             parent_registry: Arc::clone(&self.parent_registry),
             ahr_event_writers: self.ahr_event_writers.clone(),
             event_storage_policy: self.event_storage_policy,
+            server_workspace_inspection: self.server_workspace_inspection,
+        }
+    }
+
+    /// Allow (`true`) or forbid this store to inspect a session's workspace on
+    /// this server ([`crate::session_git::record_session`]). A hosted
+    /// deployment builds its stores with
+    /// [`crate::hosted_placement::local_execution_allowed`], so it never runs
+    /// Git (or writes refs) at a tenant-chosen path on the server.
+    pub fn with_server_workspace_inspection(mut self, allowed: bool) -> Self {
+        self.server_workspace_inspection = allowed;
+        self
+    }
+
+    /// Record `session`'s Git inspection, unless this store may not inspect a
+    /// workspace on this server.
+    async fn record_session_git(&self, session: &ah_rest_api_contract::Session) {
+        if self.server_workspace_inspection {
+            crate::session_git::record_session(self, session).await;
         }
     }
 
@@ -1827,6 +1879,21 @@ impl DatabaseSessionStore {
         })
     }
 
+    /// The durable row [`SessionStore::insert_session_for_team`] writes for a
+    /// cached session: its derived record, bound to `task_id`, with the
+    /// session's workspace mount as its workspace path. A hosted placement
+    /// writes the same row in its own transaction
+    /// ([`crate::hosted_placement::place_session`]).
+    pub(crate) fn record_for_insert(
+        session: &InternalSession,
+        task_id: Option<String>,
+    ) -> anyhow::Result<SessionRecord> {
+        let mut record = Self::internal_session_to_record(session)?;
+        record.task_id = task_id;
+        record.workspace_path = Some(session.session.workspace.mount_path.clone());
+        Ok(record)
+    }
+
     /// Convert InternalSession to SessionRecord for database storage
     fn internal_session_to_record(session: &InternalSession) -> anyhow::Result<SessionRecord> {
         let starting_point_selection = session.session.starting_point_selection.as_ref();
@@ -1877,7 +1944,7 @@ impl DatabaseSessionStore {
             started_at: session.session.started_at.unwrap_or_else(Utc::now).to_rfc3339(),
             ended_at: session.session.ended_at.map(|dt| dt.to_rfc3339()),
             agent_config: Some(serde_json::to_string(&session.session.agent)?),
-            runtime_config: Some(persisted_runtime_config_json(&session.session)),
+            runtime_config: Some(persisted_runtime_config_json(session)),
             // Encoded by the SHARED helper, so a session the REST server
             // persists and a session `ah review`'s registrar writes carry the
             // same shape in the one ledger that serves `ah session`.
@@ -2035,7 +2102,7 @@ impl DatabaseSessionStore {
                             software: AgentSoftware::Claude,
                             version: "latest".to_string(),
                         },
-                        model: "sonnet".to_string(),
+                        model: ah_domain_types::model_defaults::provider_model("claude"),
                         count: 1,
                         settings: HashMap::new(),
                         display_name: None,
@@ -2072,6 +2139,7 @@ impl DatabaseSessionStore {
                 starting_point_selection,
                 starting_point_fallback_reason: record.starting_point_fallback_reason,
                 head_snapshot,
+                activity: Default::default(),
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{}", session_id),
                     events: format!("/api/v1/sessions/{}/events", session_id),
@@ -2081,7 +2149,8 @@ impl DatabaseSessionStore {
             logs: vec![],            // TODO: Implement log storage
             events: vec![],          // TODO: Implement event storage
             observed_timeline: None, // Timeline is populated when command tracing is enabled
-            fleet_assignment: None,  // Populated by task handler when fleet config is provided
+            output: persisted.output,
+            fleet_assignment: None, // Populated by task handler when fleet config is provided
         }
     }
 
@@ -2089,6 +2158,7 @@ impl DatabaseSessionStore {
         mut cached: InternalSession,
         persisted: InternalSession,
     ) -> InternalSession {
+        cached.output = persisted.output;
         cached.session.status = persisted.session.status;
         cached.session.started_at = persisted.session.started_at.or(cached.session.started_at);
         cached.session.ended_at = persisted.session.ended_at;
@@ -2637,9 +2707,46 @@ impl DatabaseSessionStore {
         }
 
         let (kind, payload) = durable_session_event_kind(event)?;
-        SessionEventStore::new(self.db.pool())
-            .append(session_id, &kind, Some(&payload))
-            .await?;
+        match self.database_access {
+            // Request traffic appends in the session organization's signed
+            // tenant transaction, as every other request-side write does. The
+            // workspace feed's session producer runs inside the append and
+            // reads the session's row, which hosted PostgreSQL's forced
+            // row-level security hides from an unsigned request transaction;
+            // unsigned, a lifecycle event would never reach the feed.
+            SessionDatabaseAccess::Request => {
+                let cached = self.sessions.read().await.get(session_id).cloned();
+                let tenant = self.tenant_context_for_session_record(session_id, cached.as_ref());
+                match tenant.await {
+                    Ok(tenant) => {
+                        SessionEventStore::for_database(&self.db, tenant.org_id().as_str())
+                            .append(session_id, &kind, Some(&payload))
+                            .await?;
+                    }
+                    Err(error) => {
+                        // No organization authority is known for this session,
+                        // so the event cannot be signed. Recording it unsigned
+                        // keeps the session's own stream complete; the feed's
+                        // mirror then reports the session as not visible.
+                        tracing::error!(
+                            session_id,
+                            kind = %kind,
+                            "session event appended outside a signed tenant transaction: {error}"
+                        );
+                        SessionEventStore::new(self.db.pool())
+                            .append(session_id, &kind, Some(&payload))
+                            .await?;
+                    }
+                }
+            }
+            // The background login reaches every organization's sessions
+            // through its named cross-organization policies.
+            SessionDatabaseAccess::BackgroundWorker => {
+                SessionEventStore::new(self.db.pool())
+                    .append(session_id, &kind, Some(&payload))
+                    .await?;
+            }
+        }
         Ok(())
     }
 
@@ -2905,7 +3012,11 @@ impl SessionStore for DatabaseSessionStore {
                             devcontainer_details: None,
                         },
                         vcs: VcsInfo {
-                            repo_url: request.repo.url.as_ref().map(|u| u.to_string()),
+                            repo_url: request
+                                .repo
+                                .url
+                                .as_ref()
+                                .and_then(|url| redact_remote_url(url.as_str())),
                             branch: request.repo.branch.clone(),
                             commit: request.repo.commit.clone(),
                         },
@@ -2924,6 +3035,7 @@ impl SessionStore for DatabaseSessionStore {
                         starting_point_selection,
                         starting_point_fallback_reason: None,
                         head_snapshot: None,
+                        activity: Default::default(),
                         links: SessionLinks {
                             self_link: format!("/api/v1/sessions/{}", session_id),
                             events: format!("/api/v1/sessions/{}/events", session_id),
@@ -2933,6 +3045,7 @@ impl SessionStore for DatabaseSessionStore {
                     logs: vec![],
                     events: vec![status_event.clone()],
                     observed_timeline: None,
+                    output: None,
                     fleet_assignment: None,
                 };
                 tracing::debug!(
@@ -2941,7 +3054,7 @@ impl SessionStore for DatabaseSessionStore {
                     "create_session: caching session with snapshot_provider"
                 );
 
-                let runtime_config_json = persisted_runtime_config_json(&internal_session.session);
+                let runtime_config_json = persisted_runtime_config_json(&internal_session);
                 // Publish the authoritative nullable team scope before the
                 // cache row. A concurrent team-scoped list can therefore never
                 // observe a team-owned session as an unscoped cache-only row.
@@ -3017,13 +3130,17 @@ impl SessionStore for DatabaseSessionStore {
                         starting_point_fallback_reason: None,
                     };
                     session_store.insert(&session_record).await?;
-                    crate::session_git::record_session(self, &internal_session.session).await;
+                    self.record_session_git(&internal_session.session).await;
 
                     let task_launch_params = TaskLaunchParamsRecord {
                         id: 0, // Will be set by database
                         session_id: session_id.clone(),
                         prompt: request.prompt.clone(),
-                        repo_url: request.repo.url.as_ref().map(|u| u.to_string()),
+                        repo_url: request
+                            .repo
+                            .url
+                            .as_ref()
+                            .and_then(|url| redact_remote_url(url.as_str())),
                         branch: request.repo.branch.clone(),
                         commit: request.repo.commit.clone(),
                         delivery: None, // TODO: Map delivery config
@@ -3068,9 +3185,7 @@ impl SessionStore for DatabaseSessionStore {
         team: Option<&ah_local_db::TeamId>,
     ) -> anyhow::Result<()> {
         let session_id = session.session.id.clone();
-        let mut record = Self::internal_session_to_record(&session)?;
-        record.task_id = task_id.clone();
-        record.workspace_path = Some(session.session.workspace.mount_path.clone());
+        let record = Self::record_for_insert(&session, task_id.clone())?;
 
         self.session_team_ids.write().await.insert(
             session_id.clone(),
@@ -3099,7 +3214,7 @@ impl SessionStore for DatabaseSessionStore {
         let session_store = self.db_session_store(&tenant).with_team(team.cloned());
         let task_store = self.db_task_store(&tenant);
         session_store.insert(&record).await?;
-        crate::session_git::record_session(self, &session.session).await;
+        self.record_session_git(&session.session).await;
 
         if let Some(mut launch_params) = launch_params {
             launch_params.session_id = session_id;
@@ -3311,7 +3426,7 @@ impl SessionStore for DatabaseSessionStore {
         let tenant = self.tenant_context_for_session_record(session_id, Some(&snapshot)).await?;
         let mut terminal = snapshot.session;
         terminal.status = status.clone();
-        crate::session_git::record_session(self, &terminal).await;
+        self.record_session_git(&terminal).await;
         let ended_at = Utc::now();
         let changed = self
             .db_session_store(&tenant)
@@ -3342,7 +3457,7 @@ impl SessionStore for DatabaseSessionStore {
         if self.deleted_sessions.read().await.contains(session_id) {
             return Ok(());
         }
-        crate::session_git::record_session(self, &session.session).await;
+        self.record_session_git(&session.session).await;
         let mut stamped = session.clone();
         stamped.touch();
         let session = &stamped;
@@ -4516,6 +4631,73 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    // Real file-backed SQLite and production store/cache/reload. No store,
+    // filesystem, database, configuration or wait result is substituted.
+    #[tokio::test]
+    async fn session_output_survives_durable_reload_cache_and_legacy_absence() -> anyhow::Result<()>
+    {
+        use sqlx::Row;
+        let directory = tempfile::tempdir()?;
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("output.sqlite").display()
+        );
+        let db = Arc::new(Database::open(&url, &Default::default()).await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let id = store.create_session(&test_request(None)).await?.pop().expect("task session");
+        let mut session = store.get_session(&id).await?.expect("task session");
+        assert_eq!(
+            session.output, None,
+            "task creation keeps its legacy one-turn mode"
+        );
+        assert!(session.non_interactive());
+        for output in [
+            Some(OutputConfig::default()),
+            Some(OutputConfig {
+                non_interactive: true,
+                format: OutputFormatConfig::StreamJson,
+                flavor: OutputFlavorConfig::Ah,
+            }),
+            None,
+        ] {
+            session.output = output;
+            // Write through another real store, leaving this store's previous
+            // cache intact until its next read reconciles the durable value.
+            let writer = DatabaseSessionStore::new(Arc::clone(&db));
+            writer.update_session(&id, &session).await?;
+            let row = sqlx::query("SELECT runtime_config FROM sessions WHERE id = ?")
+                .bind(&id)
+                .fetch_one(db.pool())
+                .await?;
+            let raw: String = row.try_get("runtime_config")?;
+            let value: serde_json::Value = serde_json::from_str(&raw)?;
+            assert_eq!(
+                value.get("output").cloned(),
+                output.map(|mode| serde_json::to_value(mode).unwrap())
+            );
+            // A new database connection and empty store cache must restore the
+            // real durable value, including non-default format/flavor and None.
+            let reopened = Arc::new(Database::open(&url, &Default::default()).await?);
+            let cold = DatabaseSessionStore::new(reopened);
+            let restored = cold.get_session(&id).await?.expect("durable session");
+            assert_eq!(restored.output, output);
+            assert_eq!(
+                restored.non_interactive(),
+                output.is_none_or(|mode| mode.non_interactive)
+            );
+            assert_eq!(
+                cold.get_session(&id).await?.expect("cached reload").output,
+                output
+            );
+            // Existing cache must also reconcile an authoritative durable change.
+            assert_eq!(
+                store.get_session(&id).await?.expect("merged cache").output,
+                output
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -5770,6 +5952,7 @@ mod tests {
                 starting_point_selection: None,
                 starting_point_fallback_reason: None,
                 head_snapshot: None,
+                activity: Default::default(),
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{session_id}"),
                     events: format!("/api/v1/sessions/{session_id}/events"),
@@ -5779,6 +5962,7 @@ mod tests {
             logs: Vec::new(),
             events: Vec::new(),
             observed_timeline: None,
+            output: None,
             fleet_assignment: None,
         };
         let launch_params = TaskLaunchParamsRecord {

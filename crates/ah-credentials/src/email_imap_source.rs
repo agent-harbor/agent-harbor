@@ -277,7 +277,7 @@ mod tests {
     }
 
     const CLAUDE_MAGIC_LINK: &[u8] = b"From: Anthropic <no-reply@mail.anthropic.com>\r\n\
-To: login+deadbeef@in.agent-harbor.test\r\n\
+To: alice.login-0123456789abcdefghijklmno0@mail.agent-harbor.test\r\n\
 Subject: Sign in to Claude\r\n\
 Date: Mon, 12 Oct 2026 09:00:00 +0000\r\n\
 Content-Type: text/plain; charset=utf-8\r\n\
@@ -289,7 +289,7 @@ https://claude.ai/magic-link?token=abc123XYZ-one-time\r\n\
 This link expires in 10 minutes. If you did not request it, ignore this email.\r\n";
 
     const CLAUDE_CODE_EMAIL: &[u8] = b"From: Anthropic <no-reply@mail.anthropic.com>\r\n\
-To: login+deadbeef@in.agent-harbor.test\r\n\
+To: alice.login-0123456789abcdefghijklmno0@mail.agent-harbor.test\r\n\
 Subject: Your Claude verification code\r\n\
 Content-Type: text/plain; charset=utf-8\r\n\
 \r\n\

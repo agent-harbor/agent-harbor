@@ -1,0 +1,45 @@
+#+TITLE: Agent Harbor socket directories outside the runtime directory stay writable in a dynamic sandbox, and a nested ah cannot use the carried one
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-14
+  :observed_in: agent-harbor fix/recorder-daemon-channel (W1 host review follow-up of 68cdafdf8), read from the source
+  :area: crates/ah-cli/src/sandbox.rs (ah_endpoint_dirs_from_env), crates/sandbox-fs/src/policy.rs (ipc_endpoint_dirs), crates/ah-ipc/src/lib.rs (connect_trusted callers)
+  :END:
+
+* Observed
+
+  Every posture now hides the host session runtime directory and seals the
+  directory of each Agent Harbor socket the workload is handed
+  (~AH_TASK_MANAGER_SOCKET~, ~AH_CMDTRACE_*~, the supervisor-notification and
+  session-fork endpoints) read-only. Three gaps remain:
+
+  1. A socket directory configured *outside* the runtime directory and not
+     handed to the workload — ~AH_DAEMON_CONTROL_SOCK~ or ~AH_SOCKET_DIR~ under
+     ~$HOME~ or ~/var/tmp~, as test fixtures and custom deployments do — stays
+     writable in the dynamic posture. A sandboxed process can unlink
+     ~daemon.sock~ and bind its own there. The CLI's daemon client, the
+     recorder, attach/view and the prompt subscription refuse such a listener
+     (~ah_ipc::connect_trusted~), so this is a denial of service against them,
+     but clients still using plain ~connect~ — event producers
+     (~RegisterRunner~ / raw openers in ~ah-tui/src/record.rs~,
+     ~ah-tui/src/acp_client.rs~ ~spawn_direct_socket_forwarder~),
+     ~ah show-execution~, ~ah-recorder~'s passthrough client — would talk to it.
+  2. Inside an ~ah agent start~ sandbox the task manager's socket directory —
+     by default ~$XDG_RUNTIME_DIR/ah~, Agent Harbor's whole socket base — is
+     read-only. A nested ~ah~ that leaves ~AH_SOCKET_DIR~ unset (it is scrubbed
+     from the agent's environment) resolves the same directory and cannot
+     allocate a socket there; test suites set ~AH_SOCKET_DIR~ and are not
+     affected.
+  3. A nested ~ah sandbox~ inside a sandbox fails at cgroup delegation, which
+     needs the user bus that every posture now hides (static mode already did).
+
+* Expected
+
+  Not specified. Proposed: (1) seal every directory Agent Harbor resolves for
+  its own listeners (~configured_socket_dir()~, the daemon control socket's
+  directory) in the sandbox unless it contains the workspace, and move the
+  remaining clients to ~connect_trusted~; (2) give the workload a private
+  ~AH_SOCKET_DIR~ inside its sandbox; (3) document that nesting sandboxes needs
+  the privileged daemon's delegation rather than the user bus.

@@ -6,6 +6,6 @@
 //! Unix uses Unix domain sockets, Windows uses named pipes.
 
 pub use ah_ipc::{
-    BoxedIpcStream, IpcListener, IpcStream, connect, is_named_pipe_path, normalize_ipc_path,
-    to_pipe_name,
+    BoxedIpcStream, IpcListener, IpcStream, connect, connect_trusted, is_named_pipe_path,
+    normalize_ipc_path, to_pipe_name,
 };

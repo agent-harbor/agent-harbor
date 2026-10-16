@@ -41,10 +41,12 @@ ethereum_ssz = { workspace = true }
 ethereum_ssz_derive = { workspace = true }
 fst = "0.4"
 futures = { workspace = true }
+hex = { workspace = true }
 interprocess = { version = "2.0", features = ["tokio"] }
 lettre = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
+rand_core = { version = "0.6", features = ["getrandom"] }
 regex = "1.0"
 reqwest = { workspace = true }
 sandbox-proto = { workspace = true }

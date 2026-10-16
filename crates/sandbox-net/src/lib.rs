@@ -147,6 +147,8 @@ impl NetworkManager {
             self.config.mtu.unwrap_or(1500).to_string(),
             "--enable-sandbox".to_string(),
             "--enable-seccomp".to_string(),
+            // 10.0.2.2 would otherwise reach the host's 127.0.0.1.
+            "--disable-host-loopback".to_string(),
             target_pid.to_string(),
             "tap0".to_string(),
         ];

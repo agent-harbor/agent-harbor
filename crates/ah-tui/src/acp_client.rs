@@ -718,16 +718,35 @@ async fn start_session_and_configure_model(
 ) -> anyhow::Result<()> {
     session.start().await?;
 
-    if let Some(model_id) = config.model_id.as_deref() {
-        let normalized = normalize_model_id(model_id);
-        if !normalized.is_empty() {
-            if let Err(err) = session.set_model(normalized).await {
-                tracing::warn!(
-                    requested_model = %model_id,
-                    normalized_model = %normalized,
-                    error = %err,
-                    "ACP agent did not accept session/set_model; continuing without explicit model"
-                );
+    let model = config
+        .model_id
+        .clone()
+        .filter(|model| !model.trim().is_empty() && model != "default")
+        .or_else(|| {
+            let agent = ah_domain_types::model_defaults::acp_agent(&config.acp_command)?;
+            let home = config.session_home.clone().or_else(ah_core::resolve_real_user_home)?;
+            ah_agents::native_policy_model(
+                agent,
+                &ah_agents::AgentLaunchConfig::new(home).copy_credentials(false),
+            )
+        });
+    if let Some(model_id) = model {
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            session.set_model(normalize_model_id(&model_id)),
+        )
+        .await
+        .context("ACP model selection timed out")?;
+        if let Err(error) = result {
+            let implicit = config
+                .model_id
+                .as_deref()
+                .is_none_or(|value| value.trim().is_empty() || value == "default");
+            if implicit && format!("{error:#}").contains("-32601") {
+                tracing::warn!(%error, "ACP bridge has no model selection method; retaining native selection");
+            } else {
+                return Err(error)
+                    .with_context(|| format!("ACP model selection failed for {model_id}"));
             }
         }
     }
@@ -782,6 +801,35 @@ fn new_tui_acp_session_id() -> String {
 /// A terminal viewer and the task-manager's structured prompt socket are the
 /// two supported follow-up sources. Without either source, retaining the ACP
 /// process after `end_turn` only leaves a headless recorder waiting forever.
+/// The error a failed ACP run exits with: the one logged before the session
+/// first reported `Failed`, not shutdown diagnostics logged after it.
+#[derive(Debug, Default)]
+struct CausalError {
+    latest: Option<String>,
+    cause: Option<String>,
+}
+
+impl CausalError {
+    fn observe(&mut self, event: &CoreSessionEvent) {
+        match event {
+            CoreSessionEvent::Log {
+                level: LogLevel::Error,
+                message,
+                ..
+            } => self.latest = Some(message.clone()),
+            CoreSessionEvent::Status {
+                status: TaskState::Failed,
+                ..
+            } if self.cause.is_none() => self.cause = self.latest.clone(),
+            _ => {}
+        }
+    }
+
+    fn into_message(self) -> Option<String> {
+        self.cause.or(self.latest)
+    }
+}
+
 fn terminate_after_first_turn(
     one_turn: bool,
     run_viewer: bool,
@@ -1200,10 +1248,7 @@ fn classify_session_event_for_timing(event: &SessionEvent) -> (&'static str, Opt
     }
 }
 
-fn task_event_to_session_event(
-    _session_id: &str,
-    event: &CoreSessionEvent,
-) -> Option<SessionEvent> {
+fn task_event_to_session_event(session_id: &str, event: &CoreSessionEvent) -> Option<SessionEvent> {
     match event {
         CoreSessionEvent::Thought {
             thought,
@@ -1306,6 +1351,19 @@ fn task_event_to_session_event(
         } => raw_acp_terminal_session_status(raw_json, method.as_deref())
             .map(|status| SessionEvent::status(status, ts.timestamp_millis() as u64)),
         CoreSessionEvent::WorkspacePrepared { .. } => None,
+        CoreSessionEvent::Orchestration {
+            kind: ah_domain_types::OrchestrationKind::ModelSelected,
+            description,
+            payload,
+            ts,
+            ..
+        } => Some(SessionEvent::orchestration(
+            "model_selected".to_owned(),
+            Some(session_id.to_owned()),
+            description.clone(),
+            payload.as_ref().map(serde_json::Value::to_string),
+            ts.timestamp_millis() as u64,
+        )),
         // Harness events are handled by the REST API conversion in executor.rs
         CoreSessionEvent::SubAgent { .. }
         | CoreSessionEvent::Delegation { .. }
@@ -1866,6 +1924,16 @@ fn non_interactive_final_status(event: &CoreSessionEvent) -> Option<TaskState> {
     }
 }
 
+fn client_final_status(event: &CoreSessionEvent, one_turn: bool) -> Option<TaskState> {
+    let status = non_interactive_final_status(event)?;
+    (one_turn
+        || matches!(
+            status,
+            TaskState::Failed | TaskState::Cancelled | TaskState::Stopped
+        ))
+    .then_some(status)
+}
+
 async fn spawn_task_event_forwarder(
     socket_path: String,
     session_id: String,
@@ -2065,14 +2133,17 @@ async fn connect_send_prompt_socket(
     socket_path: &str,
     session_id: &str,
 ) -> anyhow::Result<ah_core::task_manager_ipc::BoxedIpcStream> {
-    use ah_core::task_manager_ipc::connect as ipc_connect;
+    use ah_core::task_manager_ipc::connect_trusted;
     use ah_core::task_manager_wire::TaskManagerMessage;
 
     let socket_pathbuf = std::path::PathBuf::from(socket_path);
-    let mut stream = tokio::time::timeout(PROMPT_SOCKET_IO_TIMEOUT, ipc_connect(&socket_pathbuf))
-        .await
-        .map_err(|_| anyhow::anyhow!("structured-prompt socket connect timed out"))?
-        .context("connect structured-prompt socket")?;
+    // The task manager's prompts become the agent's turns: never take them
+    // from a listener a sandboxed process bound at this path.
+    let mut stream =
+        tokio::time::timeout(PROMPT_SOCKET_IO_TIMEOUT, connect_trusted(&socket_pathbuf))
+            .await
+            .map_err(|_| anyhow::anyhow!("structured-prompt socket connect timed out"))?
+            .context("connect structured-prompt socket")?;
     let registration = TaskManagerMessage::RegisterPromptSubscriber(session_id.as_bytes().to_vec());
     tokio::time::timeout(PROMPT_SOCKET_IO_TIMEOUT, registration.write_to(&mut stream))
         .await
@@ -2812,6 +2883,18 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
 
     tracing::debug!("Starting TuiAcpSession");
     if let Err(error) = start_session_and_configure_model(&mut session, &config).await {
+        if let Some(tx) = &socket_forwarder {
+            let _ = tx.send(CoreSessionEvent::Log {
+                level: LogLevel::Error,
+                message: format!("{error:#}"),
+                tool_execution_id: None,
+                ts: chrono::Utc::now(),
+            });
+            let _ = tx.send(CoreSessionEvent::Status {
+                status: TaskState::Failed,
+                ts: chrono::Utc::now(),
+            });
+        }
         let stop_result = session.stop().await;
         if let Some(bridge) = command_trace_bridge {
             bridge.shutdown().await;
@@ -2921,6 +3004,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     // Writer for basic-text mode that handles streaming output
     let mut basic_text_writer = BasicTextWriter::new();
     let mut final_status = None;
+    let mut provider_error = CausalError::default();
     let mut prompt_dispatch_error = None;
 
     // Event processing loop
@@ -2962,6 +3046,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
 
                 // Poll all available events
                 while let Some(event) = session.poll_event() {
+                    provider_error.observe(&event);
                     // Forward to task manager socket if recording
                     if let Some(tx) = socket_forwarder.as_ref() {
                         let _ = tx.send(event.clone());
@@ -3005,8 +3090,8 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
                         }
                     }
 
-                    if one_turn && final_status.is_none() {
-                        final_status = non_interactive_final_status(&event);
+                    if final_status.is_none() {
+                        final_status = client_final_status(&event, one_turn);
                     }
                 }
 
@@ -3182,6 +3267,14 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
         return Err(error);
     }
     stop_result?;
+    if final_status == Some(TaskState::Failed) {
+        anyhow::bail!(
+            "{}",
+            provider_error
+                .into_message()
+                .unwrap_or_else(|| "ACP agent turn failed".to_string())
+        );
+    }
 
     Ok(())
 }
@@ -3196,6 +3289,35 @@ mod tests {
     use ah_server::recorder::{DaemonSessionClient, RecordingAggregator};
     use chrono::Utc;
     use std::time::Duration;
+
+    /// A failed run exits with the provider error that failed it, not with
+    /// whatever was logged while the bridge shut down afterwards.
+    #[test]
+    fn failed_run_reports_the_error_that_failed_it() {
+        let log = |message: &str| CoreSessionEvent::Log {
+            level: LogLevel::Error,
+            message: message.into(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        };
+        let failed = CoreSessionEvent::Status {
+            status: TaskState::Failed,
+            ts: Utc::now(),
+        };
+        let mut error = CausalError::default();
+        for event in [
+            log("You've hit your usage limit"),
+            failed.clone(),
+            log("bridge exited with status 1"),
+            failed,
+        ] {
+            error.observe(&event);
+        }
+        assert_eq!(
+            error.into_message().as_deref(),
+            Some("You've hit your usage limit")
+        );
+    }
 
     struct FailureLog {
         path: PathBuf,
@@ -4309,6 +4431,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn persistent_acp_model_failure_ends_the_client() {
+        let log_path = std::env::temp_dir().join(format!(
+            "persistent_acp_model_failure_ends_the_client-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &log_path,
+            "Running persistent_acp_model_failure_ends_the_client\n",
+        )
+        .unwrap();
+        let event = CoreSessionEvent::Status {
+            status: TaskState::Failed,
+            ts: chrono::Utc::now(),
+        };
+        assert_eq!(
+            super::client_final_status(&event, false),
+            Some(TaskState::Failed)
+        );
+        let idle = CoreSessionEvent::Status {
+            status: TaskState::Paused,
+            ts: chrono::Utc::now(),
+        };
+        assert_eq!(super::client_final_status(&idle, false), None);
+    }
+
     #[derive(Default)]
     struct RecordingSession {
         calls: Vec<String>,
@@ -4386,6 +4534,58 @@ mod tests {
                 "prompt:hello".to_string()
             ]
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn claude_acp_selects_explicit_default_before_first_prompt() {
+        let log_path = std::env::temp_dir().join(format!(
+            "claude_acp_selects_explicit_default_before_first_prompt-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &log_path,
+            "Running claude_acp_selects_explicit_default_before_first_prompt\n",
+        )
+        .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut session = RecordingSession::default();
+        let config = AcpClientConfig {
+            acp_command: AcpLaunchCommand::from_command_string("claude-code-acp")
+                .expect("mock agent cmd"),
+            model_id: None,
+            prompt: Some("hello".to_string()),
+            non_interactive: false,
+            output_format: ah_domain_types::OutputFormat::Text,
+            session_home: Some(home.path().to_path_buf()),
+            task_manager_socket: None,
+        };
+
+        start_session_and_send_initial_prompt(&mut session, &config, config.non_interactive)
+            .await
+            .expect("runner");
+
+        assert_eq!(
+            session.calls,
+            vec![
+                "start".to_string(),
+                format!(
+                    "set_model:{}",
+                    ah_domain_types::model_defaults::provider_model("claude")
+                ),
+                "prompt:hello".to_string()
+            ]
+        );
+        std::fs::create_dir(home.path().join(".claude")).unwrap();
+        std::fs::write(
+            home.path().join(".claude/settings.json"),
+            r#"{"model":"native-account-choice"}"#,
+        )
+        .unwrap();
+        let mut session = RecordingSession::default();
+        start_session_and_send_initial_prompt(&mut session, &config, config.non_interactive)
+            .await
+            .expect("native model runner");
+        assert_eq!(session.calls, vec!["start", "prompt:hello"], "{log_path:?}");
     }
 
     #[tokio::test(flavor = "current_thread")]

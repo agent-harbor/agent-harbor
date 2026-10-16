@@ -47,12 +47,7 @@ impl Default for ProxyConfig {
                 base_url: "https://api.anthropic.com".to_string(),
                 api_key: std::env::var("ANTHROPIC_API_KEY").ok(),
                 headers: HashMap::new(),
-                models: vec![
-                    "claude-3-haiku-20240307".to_string(),
-                    "claude-3-sonnet-20240229".to_string(),
-                    "claude-3-opus-20240229".to_string(),
-                    "claude-3-5-sonnet-20241022".to_string(),
-                ],
+                models: vec![ah_domain_types::model_defaults::provider_model("anthropic")],
                 weight: 1,
                 rate_limit_rpm: Some(50), // Anthropic rate limit
                 timeout_seconds: Some(300),
@@ -69,12 +64,7 @@ impl Default for ProxyConfig {
                 base_url: "https://api.openai.com/v1".to_string(),
                 api_key: std::env::var("OPENAI_API_KEY").ok(),
                 headers: HashMap::new(),
-                models: vec![
-                    "gpt-4o".to_string(),
-                    "gpt-4o-mini".to_string(),
-                    "gpt-4-turbo".to_string(),
-                    "gpt-3.5-turbo".to_string(),
-                ],
+                models: vec![ah_domain_types::model_defaults::provider_model("openai")],
                 weight: 1,
                 rate_limit_rpm: Some(10000), // OpenAI rate limit
                 timeout_seconds: Some(60),
@@ -91,12 +81,9 @@ impl Default for ProxyConfig {
                 base_url: "https://openrouter.ai/api/v1".to_string(),
                 api_key: std::env::var("OPENROUTER_API_KEY").ok(),
                 headers: HashMap::new(),
-                models: vec![
-                    "anthropic/claude-3-haiku".to_string(),
-                    "anthropic/claude-3-sonnet".to_string(),
-                    "anthropic/claude-3-opus".to_string(),
-                    "anthropic/claude-3.5-sonnet".to_string(),
-                ],
+                models: vec![ah_domain_types::model_defaults::provider_model(
+                    "openrouter",
+                )],
                 weight: 1,
                 rate_limit_rpm: Some(1000), // OpenRouter rate limit
                 timeout_seconds: Some(60),
@@ -113,7 +100,7 @@ impl Default for ProxyConfig {
                 base_url: "http://mock-provider".to_string(),
                 api_key: None,
                 headers: HashMap::new(),
-                models: vec!["gpt-3.5-turbo".to_string()],
+                models: vec![ah_domain_types::model_defaults::provider_model("openai")],
                 weight: 1,
                 rate_limit_rpm: None,
                 timeout_seconds: None,

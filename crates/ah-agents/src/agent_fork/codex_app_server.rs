@@ -23,7 +23,10 @@
 //! - `thread/unsubscribe` releases the fork; the server unloads a thread with
 //!   no subscribers after `thread_unload_delay_secs`, which
 //!   [`CodexAppServerHost::release_thread`] waits for through
-//!   `thread/loaded/list`.
+//!   `thread/loaded/list`;
+//! - `thread/compact/start` (`threadId` only) compacts a thread
+//!   ([`CodexAppServerHost::compact_thread`], EP16); the compaction runs as a
+//!   turn holding one `contextCompaction` item.
 //!
 //! `thread/fork`'s cache-preserving `experimentalPredictionMode` needs a
 //! loaded, persisted parent and no configuration overrides. Codex 0.154.0, the
@@ -93,6 +96,19 @@ pub struct ThreadRelease {
     pub unsubscribed: bool,
     /// The thread left `thread/loaded/list` before the deadline.
     pub unloaded: bool,
+}
+
+/// A completed [`CodexAppServerHost::compact_thread`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadCompaction {
+    /// The `contextCompaction` item's ID.
+    pub item_id: String,
+    /// When the item started.
+    pub started_at: SystemTime,
+    /// When it completed.
+    pub ended_at: SystemTime,
+    /// The compaction turn's final status.
+    pub turn_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -288,6 +304,82 @@ impl CodexAppServerHost {
             turns.entry(fork_id.clone()).or_default();
         });
         Ok(fork_id)
+    }
+
+    /// Compact `thread_id` (EP16): `thread/compact/start`, then wait for the
+    /// `contextCompaction` item it runs as to complete and its turn to end.
+    ///
+    /// Codex runs a requested compaction as a turn of its own holding one
+    /// `contextCompaction` item (`item/started`, `item/completed`); the
+    /// deprecated `thread/compacted` notification is not used. Whether the
+    /// compaction ran locally (reading `compact_prompt`) or at the provider is
+    /// Codex's choice by provider ([`crate::agent_compaction::CompactionProvider`]).
+    pub async fn compact_thread(&self, thread_id: &str) -> Result<ThreadCompaction> {
+        let mut notifications = self.peer.subscribe();
+        self.turns_mut(|turns| turns.entry(thread_id.to_string()).or_default().in_flight = true);
+        let outcome = async {
+            self.peer
+                .request(
+                    "thread/compact/start",
+                    json!({"threadId": thread_id}),
+                    self.request_timeout,
+                )
+                .await
+                .with_context(|| format!("Codex thread/compact/start on {thread_id}"))?;
+            let deadline = Instant::now() + self.request_timeout;
+            let mut item: Option<(String, SystemTime)> = None;
+            let mut ended_at = None;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let message = match tokio::time::timeout(remaining, notifications.recv()).await {
+                    Err(_) => bail!("the compaction of {thread_id} did not complete in time"),
+                    Ok(Err(RecvError::Lagged(skipped))) => {
+                        bail!("lost {skipped} notifications while compacting {thread_id}")
+                    }
+                    Ok(Err(RecvError::Closed)) => bail!("the app-server exited mid-compaction"),
+                    Ok(Ok(message)) => message,
+                };
+                let params = message.get("params").unwrap_or(&Value::Null);
+                if params.get("threadId").and_then(Value::as_str) != Some(thread_id) {
+                    continue;
+                }
+                let is_compaction = params.pointer("/item/type").and_then(Value::as_str)
+                    == Some("contextCompaction");
+                match message.get("method").and_then(Value::as_str) {
+                    Some("item/started") if is_compaction => {
+                        let id = params
+                            .pointer("/item/id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        item = Some((id, SystemTime::now()));
+                    }
+                    Some("item/completed") if is_compaction => ended_at = Some(SystemTime::now()),
+                    Some("turn/completed") => {
+                        let status = params
+                            .pointer("/turn/status")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let (Some((item_id, started_at)), Some(ended_at)) = (item, ended_at) else {
+                            bail!(
+                                "the compaction turn on {thread_id} ended ({status:?}) without a \
+                                 completed contextCompaction item"
+                            );
+                        };
+                        return Ok(ThreadCompaction {
+                            item_id,
+                            started_at,
+                            ended_at,
+                            turn_status: status,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .await;
+        self.turns_mut(|turns| turns.entry(thread_id.to_string()).or_default().in_flight = false);
+        outcome
     }
 
     /// The IDs of the threads the server holds in memory.

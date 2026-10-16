@@ -22,8 +22,8 @@
 
   The model is the bridge's own bundled default, not one Agent Harbor or the
   user chose. `ah session show` kept reporting `running` afterwards (recorded
-  separately in
-  `issues/2026-10-07-a-failed-agent-turn-leaves-the-session-running-and-unreported.org`).
+  separately in the 2026-10-07 failed-turn issue, since fixed: an ACP launch now
+  settles a permanent failed turn as `failed`).
 
   This is what `specs/CLI/direct-launchers.md` § "Starting empty" prescribes:
 
@@ -55,7 +55,7 @@
   - the role prompt cannot use the agent's system-prompt flag and rides the
     first message instead (direct-launchers.md, same section);
   - it is a second launch path whose status projection diverges from the
-    native launchers (the failed turn above stayed `running`).
+    native launchers (the failed turn above stayed `running` when observed).
 
 * Evidence
 
@@ -86,4 +86,5 @@
 * Related
 
   - `issues/2026-10-12-a-cli-launched-interactive-session-cannot-be-prompted.org`
-  - `issues/2026-10-07-a-failed-agent-turn-leaves-the-session-running-and-unreported.org`
+  - `issues/2026-10-12-failed-turns-outside-acp-launches-are-unreported.org`
+    (successor to the closed 2026-10-07 failed-turn issue)

@@ -376,6 +376,15 @@ impl<'a> CommandStore<'a> {
         cmd: &EnqueueCommand,
         now: &str,
     ) -> CommandResult<()> {
+        Self::insert_in_tx(tx, cmd, now).await.map(|_| ())
+    }
+
+    /// [`Self::enqueue_in_tx`], answering whether the row was new.
+    async fn insert_in_tx(
+        tx: &mut Transaction<'_, sqlx::Any>,
+        cmd: &EnqueueCommand,
+        now: &str,
+    ) -> CommandResult<bool> {
         // expires_at is computed relative to `now` so it stays DB-time anchored.
         let expires_at: Option<String> = cmd.expires_in_secs.map(|secs| add_secs_iso(now, secs));
         let sql = portable_conn(
@@ -389,7 +398,7 @@ impl<'a> CommandStore<'a> {
             ON CONFLICT(command_id) DO NOTHING
             "#,
         );
-        sqlx::query(&sql)
+        let inserted = sqlx::query(&sql)
             .bind(&cmd.command_id)
             .bind(&cmd.executor_id)
             .bind(&cmd.cell_id)
@@ -403,8 +412,9 @@ impl<'a> CommandStore<'a> {
             .bind(&expires_at)
             .bind(now)
             .execute(&mut **tx)
-            .await?;
-        Ok(())
+            .await?
+            .rows_affected();
+        Ok(inserted > 0)
     }
 
     /// **Claim the next deliverable command for one of the executors this
@@ -738,6 +748,128 @@ impl<'a> CommandStore<'a> {
             );
         }
         Ok(state)
+    }
+
+    /// Enqueue a credentialed command together with its credential grant, in
+    /// one transaction (`crate::executor_credential_grants`).
+    ///
+    /// `cmd.payload` carries the grant's reference and no credential value.
+    /// The command is inserted (idempotent on `command_id`) and, when it is new
+    /// or still `queued`, its payload and its grant become this dispatch's:
+    /// the payload replaces the stored one and `grant` replaces any earlier
+    /// grant of the command, so a recovered dispatch never leaves a stale
+    /// reference redeemable. A command already claimed, delivered or finished
+    /// keeps both (its executor may hold the earlier reference), and nothing
+    /// is written.
+    ///
+    /// A credentialed command must carry an expiry: its grant expires with it.
+    pub async fn enqueue_with_credential_grant(
+        &self,
+        cmd: &EnqueueCommand,
+        grant: &crate::NewCredentialGrant<'_>,
+    ) -> CommandResult<crate::CredentialGrantInstall> {
+        if self.org_id.as_deref().is_some_and(|org_id| org_id != cmd.org_id) {
+            return Err(CommandError::TenantContext(
+                "enqueue org does not match authenticated tenant".to_string(),
+            ));
+        }
+        if cmd.expires_in_secs.is_none() {
+            return Err(CommandError::TenantContext(
+                "a credentialed command must expire: its credential grant expires with it"
+                    .to_string(),
+            ));
+        }
+        let mut tx = self.begin_operation().await?;
+        let now = db_now_conn(tx.as_mut()).await?;
+        let inserted = Self::insert_in_tx(&mut tx, cmd, &now).await?;
+        let installed = if inserted {
+            true
+        } else {
+            let sql = portable_conn(
+                tx.as_mut(),
+                "UPDATE commands SET payload = ? WHERE command_id = ? AND state = 'queued'",
+            );
+            sqlx::query(&sql)
+                .bind(&cmd.payload)
+                .bind(&cmd.command_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                > 0
+        };
+        if !installed {
+            tx.commit().await?;
+            return Ok(crate::CredentialGrantInstall::Kept);
+        }
+        crate::executor_credential_grants::upsert_grant_in_tx(
+            &mut tx,
+            &cmd.command_id,
+            &cmd.org_id,
+            &cmd.executor_id,
+            grant,
+            &now,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(crate::CredentialGrantInstall::Installed)
+    }
+
+    /// Replace the payload of a command that is still `queued`, i.e. not yet
+    /// claimed for delivery. Returns whether it applied.
+    ///
+    /// A non-idempotent launch keeps one command id across a server restart,
+    /// so the restarted server's enqueue finds the row the stopped one wrote.
+    /// Credentials minted for a dispatch belong to that dispatch: while the
+    /// command still waits for delivery, the current dispatch's payload
+    /// replaces the stale one. A command already claimed or delivered is never
+    /// changed.
+    pub async fn replace_queued_payload(
+        &self,
+        command_id: &str,
+        payload: &str,
+    ) -> CommandResult<bool> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE commands SET payload = ? WHERE command_id = ? AND state = 'queued'",
+        );
+        let affected = sqlx::query(&sql)
+            .bind(payload)
+            .bind(command_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(affected > 0)
+    }
+
+    /// Replace the payload of a FINISHED command (any terminal state) with
+    /// `payload`, which the caller derives from the original with every
+    /// credential value removed. Returns whether it applied.
+    ///
+    /// A finished command delivers nothing again, so it keeps no credential:
+    /// "a durable queue row must never become a standing credential store"
+    /// (Durable-Execution-State-and-HA.md §4, "No long-lived secrets in
+    /// durable payloads"). A command still in flight is never changed.
+    pub async fn redact_finished_payload(
+        &self,
+        command_id: &str,
+        payload: &str,
+    ) -> CommandResult<bool> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE commands SET payload = ? WHERE command_id = ? \
+             AND state IN ('succeeded','failed','outcome_unknown','cancelled','dead_letter')",
+        );
+        let affected = sqlx::query(&sql)
+            .bind(payload)
+            .bind(command_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(affected > 0)
     }
 
     /// **Cancellation vs delivery (§4).** Cancel a `queued`/`claimed` command
@@ -1189,6 +1321,55 @@ mod tests {
         assert_eq!(
             store.result_of("k1").await.unwrap().as_deref(),
             Some(r#"{"ok":true}"#)
+        );
+    }
+
+    /// Batch S1: a dispatch replaces the payload of its command only while the
+    /// command still waits for delivery (a recovered dispatch's credentials
+    /// replace the stopped process's), and a command keeps no credential once
+    /// it is finished. A command in flight is never changed.
+    #[tokio::test]
+    async fn only_a_queued_payload_is_replaced_and_only_a_finished_one_is_redacted() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = CommandStore::new(db.pool());
+        let mut first = cmd("k1", "e1");
+        first.payload = Some("stale".to_string());
+        store.enqueue(&first).await.unwrap();
+        assert!(
+            !store.redact_finished_payload("k1", "redacted").await.unwrap(),
+            "a queued command is not finished"
+        );
+        assert!(store.replace_queued_payload("k1", "fresh").await.unwrap());
+
+        let claimed = store.claim_next_for("g1", &owns("e1"), 60).await.unwrap().expect("claim");
+        assert_eq!(claimed.payload.as_deref(), Some("fresh"));
+        assert!(
+            !store.replace_queued_payload("k1", "late").await.unwrap(),
+            "a claimed command is never changed"
+        );
+        assert!(
+            !store.redact_finished_payload("k1", "redacted").await.unwrap(),
+            "a claimed command is in flight"
+        );
+        assert!(store.mark_sent("k1", "g1").await.unwrap());
+        assert!(!store.replace_queued_payload("k1", "late").await.unwrap());
+        assert!(
+            !store.redact_finished_payload("k1", "redacted").await.unwrap(),
+            "a sent command is in flight"
+        );
+
+        store.mark_succeeded("k1", Some("{}"), "g1").await.unwrap();
+        assert!(store.redact_finished_payload("k1", "redacted").await.unwrap());
+        let payload: Option<String> =
+            sqlx::query_scalar("SELECT payload FROM commands WHERE command_id = 'k1'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(payload.as_deref(), Some("redacted"));
+        assert_eq!(
+            store.result_of("k1").await.unwrap().as_deref(),
+            Some("{}"),
+            "redaction leaves the result alone"
         );
     }
 

@@ -42,7 +42,12 @@ fn exec_of(program: &Path, args: &[&str]) -> Result<(File, Exec), String> {
     let image = File::open(program).map_err(|e| e.to_string())?;
     let identity = FileIdentity::of_fd(image.as_raw_fd()).ok_or("fstat failed")?;
     let head = std::fs::read(program).map_err(|e| e.to_string())?;
-    let env = BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
+    // Resolve fixture tools from the development environment. Nix hosts need
+    // not provide sleep (or other coreutils) under /usr/bin or /bin.
+    let env = BTreeMap::from([(
+        "PATH".to_owned(),
+        std::env::var("PATH").map_err(|error| error.to_string())?,
+    )]);
     let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
     let exec = Exec::new(
         image.as_raw_fd(),
@@ -88,6 +93,27 @@ fn spawn_with(
 /// Spawn a reaper (this unit-test binary) for `exec`.
 fn spawn(exec: &Exec) -> Result<(Reaper, Started, [OwnedFd; 3]), String> {
     spawn_with(exec, &reaper_program()?)
+}
+
+/// Whether this host's `/proc` lets the walk prove a tree dead.
+///
+/// specs/Plugin-Framework.md makes a `hidepid` `/proc` decisive: the listing
+/// is always partial, "and a partial walk proves nothing, so ... behind a
+/// restricted `/proc`, a kill is never confirmed and a retirement is reported
+/// clean only by the subreaper's 'no child left' proof". The Linux CI runners
+/// mount `/proc` with `hidepid=invisible`, so the confirmed answers below are
+/// unreachable there and the degraded ones are the contract. Assert whichever
+/// the host can give, the way the containment tests branch on
+/// `TreeContainment` rather than assuming one platform.
+fn provable() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        !walk::proc_restricted()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
 }
 
 fn same_alive(pid: i32, start: u64) -> bool {
@@ -266,15 +292,28 @@ fn kill_is_acknowledged_kills_the_tree_and_reports_the_root_exit() {
             log.line(format!(
                 "remember {remembered}, kill {ack:?}; tree dead {dead}; reaper alive {reaper_alive}"
             ));
-            ensure!(log, remembered && killed, "commands not confirmed");
+            ensure!(
+                log,
+                remembered && killed == provable(),
+                "commands not confirmed (a provable /proc: {})",
+                provable()
+            );
             // A killed process that is still an unreaped zombie of the reaper
             // (the root) has exited: the acknowledgement does not wait out
             // the reaper's 2 s settle bound for it. (Generous for a loaded
             // machine: `sh` and `sleep` exit within milliseconds.)
+            //
+            // Only where the walk can prove that, though. Behind a `hidepid`
+            // `/proc` no listing is ever complete, so the reaper cannot learn
+            // the tree is dead early and spends the whole settle bound before
+            // answering `Unconfirmed` -- 2.002 s on the CI runners. That is
+            // the documented cost of a restricted `/proc`, not a slow
+            // acknowledgement, so bound the wait only where the answer was
+            // reachable.
             log.line(format!("kill acknowledged after {took:?}"));
             ensure!(
                 log,
-                took < Duration::from_millis(1500),
+                !provable() || took < Duration::from_millis(1500),
                 "the acknowledgement waited {took:?} for already exited processes"
             );
             ensure!(
@@ -317,8 +356,21 @@ fn dropping_the_handle_kills_the_tree_including_an_adopted_escapee() {
         |log| {
             let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
             let marker = scratch.path().join("escapee");
+            // A new session is what makes this escapee an escapee: it leaves
+            // the root's process group as well as losing its parent, which is
+            // the case no macOS containment reaches (the spec's documented
+            // gap) and that a Linux subreaper does. `setsid(1)` would say
+            // this, but it is a util-linux tool with no macOS equivalent, so
+            // it cannot be pinned for both platforms; Python is already a
+            // pinned dev-shell dependency and `os.setsid` is the same call.
+            // It writes its PID after the call and then `exec`s, so the
+            // marker names the process that survives.
+            let python = crate::test_tools::tool("python3")?;
             let script = format!(
-                "(setsid sh -c 'echo $$ > \"{}\"; exec sleep 600' &) ; sleep 600 & wait",
+                "({} -c 'import os; os.setsid(); \
+                 open(\"{}\", \"w\").write(str(os.getpid())); \
+                 os.execvp(\"sleep\", [\"sleep\", \"600\"])' &) ; sleep 600 & wait",
+                python.display(),
                 marker.display()
             );
             let (_image, exec) = exec_of(Path::new("/bin/sh"), &["-c", &script])?;
@@ -1129,18 +1181,20 @@ fn a_reaper_executable_without_the_hook_fails_the_launch_loudly() {
         "a_reaper_executable_without_the_hook_fails_the_launch_loudly",
         |log| {
             let (_image, exec) = exec_of(Path::new("/bin/sh"), &["-c", "exit 0"])?;
-            for program in ["/bin/true", "/bin/sleep"] {
-                let resolved = ReaperProgram::resolve(&ReaperExecutable::Path(program.into()))
+            for name in ["true", "sleep"] {
+                let program = crate::test_tools::tool(name)?;
+                let shown = program.display().to_string();
+                let resolved = ReaperProgram::resolve(&ReaperExecutable::Path(program))
                     .map_err(|e| e.to_string())?;
                 let (reaper, started, _owner) = spawn_with(&exec, &resolved)?;
                 let pid = reaper.pid();
-                log.line(format!("{program}: {started:?}"));
+                log.line(format!("{shown}: {started:?}"));
                 ensure!(
                     log,
                     matches!(started, Started::NotAReaper(_)),
-                    "{program} was taken for a reaper: {started:?}"
+                    "{shown} was taken for a reaper: {started:?}"
                 );
-                ensure!(log, reaped(pid), "{program} was left unreaped");
+                ensure!(log, reaped(pid), "{shown} was left unreaped");
             }
             let missing = ReaperProgram::resolve(&ReaperExecutable::Path(
                 "/nonexistent/ah-plugin-host-reaper".into(),
@@ -1535,8 +1589,9 @@ fn a_kill_is_acknowledged_only_once_a_slowly_exiting_process_is_gone() {
             reap(&reaper, log)?;
             ensure!(
                 log,
-                killed == KillAck::Confirmed,
-                "the kill was not confirmed: {killed:?}"
+                (killed == KillAck::Confirmed) == provable(),
+                "the kill answered {killed:?} on a host whose /proc is provable: {}",
+                provable()
             );
             ensure!(
                 log,
@@ -1557,7 +1612,17 @@ fn a_plan_larger_than_the_socket_buffer_is_streamed() {
     logged("a_plan_larger_than_the_socket_buffer_is_streamed", |log| {
         let image = File::open("/bin/sh").map_err(|e| e.to_string())?;
         let identity = FileIdentity::of_fd(image.as_raw_fd()).ok_or("fstat failed")?;
-        let mut env = BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
+        // Inherit the development environment's `PATH`, as `exec_of` does:
+        // this script ends in `exec sleep 600`, and a Nix host provides no
+        // `sleep` under `/usr/bin` or `/bin`. With the hardcoded pair the
+        // root exited 127 ("command not found") on the Linux runners, which
+        // the test read as a short environment -- though 127 rather than its
+        // own `exit 3` is precisely the proof that both 100 KiB values DID
+        // arrive, and only `sleep` was missing.
+        let mut env = BTreeMap::from([(
+            "PATH".to_owned(),
+            std::env::var("PATH").map_err(|error| error.to_string())?,
+        )]);
         for index in 0..10 {
             env.insert(format!("AHPH_BIG_{index}"), "x".repeat(100 << 10));
         }
@@ -1871,18 +1936,26 @@ fn owner_with_default_sigpipe(log: &UnitLog) -> Result<(), String> {
     });
     let outcome = reaper.handshake_until(&plan, Instant::now() + Duration::from_secs(60));
     let taken = hang_up.join().map_err(|_| "peer panicked")?;
-    let broken = matches!(
-        &outcome,
-        Err(Started::Failed(error))
-            if matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset)
-    );
+    // A peer that hung up mid-send is `EPIPE` or `ECONNRESET` everywhere,
+    // and on Darwin also `ENOTCONN`: it tears the `AF_UNIX` connection down
+    // as the peer closes, so a sender still in the socket reports "not
+    // connected" rather than a broken pipe. The same condition under another
+    // name; what this test is about -- that the owner was not killed by
+    // `SIGPIPE` -- is asserted separately below.
+    fn hung_up(kind: io::ErrorKind) -> bool {
+        matches!(
+            kind,
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+        ) || (cfg!(not(target_os = "linux")) && kind == io::ErrorKind::NotConnected)
+    }
+    let broken = matches!(&outcome, Err(Started::Failed(error)) if hung_up(error.kind()));
     let command = reaper.kill();
     drop(events);
     log.line(format!(
         "peer took {taken} bytes, then hung up: {:?}; a command afterwards: {command:?}",
         outcome.as_ref().err()
     ));
-    ensure!(log, broken, "the plan send did not fail with EPIPE");
+    ensure!(log, broken, "the plan send did not fail with the peer gone");
     ensure!(
         log,
         command == KillAck::NoAnswer,
@@ -2025,6 +2098,24 @@ fn confirming_reaper(log: &UnitLog) -> Result<(), String> {
             .collect()
     };
     let settle = Duration::from_millis(500);
+    // Clean up one of this test's own trees, then reap its root. The answers
+    // asserted below are what this test is about; killing the trees is its
+    // own housekeeping. It cannot be left to the containment under test: the
+    // cut-off and forgetful cases are *meant* not to prove the tree dead,
+    // and on macOS nothing else reaches it -- no subreaper (the documented
+    // gap), and these roots lead no process group of their own, because
+    // `rooted_tree` spawns them with `Command`, which does not `setpgid` as
+    // the real reaper's root does. Waiting for a root that nothing killed
+    // never returns. Where the containment did kill the tree (Linux, and the
+    // proven cases) nothing is alive and this is a no-op.
+    let reap = |child: &mut std::process::Child, tree: &[(i32, u64)]| {
+        for pid in alive(tree) {
+            // SAFETY: plain syscall on a PID this test spawned and still
+            // holds unreaped, so it cannot have been recycled.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let _ = child.wait();
+    };
     // A walk that cannot hold the process table: unconfirmed.
     let (mut first, tree) = rooted_tree(log)?;
     let root = i32::try_from(first.id()).map_err(|e| e.to_string())?;
@@ -2050,7 +2141,7 @@ fn confirming_reaper(log: &UnitLog) -> Result<(), String> {
         reply == Some(KILL_UNCONFIRMED),
         "a kill whose walk could not see every process was confirmed"
     );
-    let _ = first.wait();
+    reap(&mut first, &tree);
     // A guard that cannot remember every member it proves: unconfirmed,
     // although the tree is killed. A fresh, live tree, so the guard admits
     // (and then loses) members as it kills it — independent of the case
@@ -2081,7 +2172,7 @@ fn confirming_reaper(log: &UnitLog) -> Result<(), String> {
             unsafe { libc::kill(*pid, libc::SIGKILL) };
         }
     }
-    let _ = mid.wait();
+    reap(&mut mid, &tree);
     ensure!(
         log,
         reply == Some(KILL_UNCONFIRMED),
@@ -2113,11 +2204,13 @@ fn confirming_reaper(log: &UnitLog) -> Result<(), String> {
         "full walk: {:?}; alive right at the answer {after:?}",
         reply.map(char::from)
     ));
-    let _ = second.wait();
+    reap(&mut second, &tree);
     ensure!(
         log,
-        reply == Some(KILLED),
-        "the kill of a dead tree was not confirmed"
+        (reply == Some(KILLED)) == provable(),
+        "the kill of a dead tree answered {:?} on a host whose /proc is provable: {}",
+        reply.map(char::from),
+        provable()
     );
     ensure!(
         log,
@@ -2186,14 +2279,16 @@ fn a_replaced_owner_executable_is_recognised_and_classified() {
             );
             // Replaced by a program that does not answer: persistent, with a
             // restart diagnostic.
-            install(Path::new("/bin/true"))?;
+            let silent = crate::test_tools::tool("true")?;
+            let shown = silent.display().to_string();
+            install(&silent)?;
             let (gone, started, _owner) = spawn_with(&exec, &program)?;
             let Started::NotAReaper(why) = started else {
-                return Err(format!("/bin/true as the reaper: {started:?}"));
+                return Err(format!("{shown} as the reaper: {started:?}"));
             };
             ensure!(log, reaped(gone.pid()), "the non-reaper was left unreaped");
             let error = imp::not_a_reaper(&program, &why);
-            log.line(format!("replaced by /bin/true: {error:?}"));
+            log.line(format!("replaced by {shown}: {error:?}"));
             let persistent = match &error {
                 LaunchError::Containment(
                     error @ super::super::ContainmentError::OwnerExecutableReplaced(_),
@@ -2337,8 +2432,10 @@ fn retiring_reaper(log: &UnitLog) -> Result<(), String> {
     log.line(format!("full walk: retired {proven:?}; alive {alive:?}"));
     ensure!(
         log,
-        proven.0 && proven.1 >= 1,
-        "a retirement of a dead, reaped tree was not reported clean"
+        proven.0 == provable() && proven.1 >= 1,
+        "a retirement of a dead, reaped tree reported {proven:?} on a host whose /proc is \
+         provable: {}",
+        provable()
     );
     ensure!(
         log,

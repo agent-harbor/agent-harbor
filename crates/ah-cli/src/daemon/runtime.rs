@@ -935,7 +935,12 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             platform_bot_token_source,
             ..ah_rest_server::ServerConfig::default()
         }
-        .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone());
+        .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())
+        // The inbound message API's adapter keys come from the same
+        // runtime-secret environment the standalone `ah-rest-server` reads.
+        .with_inbound_email_process_env()
+        .map_err(anyhow::Error::msg)
+        .context("reading the inbound message API keys")?;
         // Executor enrollment (including Fleet Connect M1's self-enroll mint)
         // is configured through the same `AH_EXECUTOR_*` environment the
         // standalone `ah-rest-server` binary reads, so a host configured once
@@ -2210,17 +2215,19 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             path = %tm_pre.socket_path.display(),
             "daemon recording aggregator listening"
         );
-        handlers.push(ah_server::lifecycle::BoundListenerWithHandler::new(
-            tm_pre,
-            move |stream| {
-                let agg = aggregator.clone();
-                async move {
-                    if let Err(err) = agg.handle_connection(stream).await {
-                        warn!(?err, "task_manager_sock session ended with error");
+        handlers.push(
+            ah_server::lifecycle::BoundListenerWithHandler::new_with_peer(
+                tm_pre,
+                move |stream, peer| {
+                    let agg = aggregator.clone();
+                    async move {
+                        if let Err(err) = agg.handle_connection_from(stream, peer).await {
+                            warn!(?err, "task_manager_sock session ended with error");
+                        }
                     }
-                }
-            },
-        ));
+                },
+            ),
+        );
     }
 
     // Phase 3: spawn the accept loop as a background tokio task BEFORE

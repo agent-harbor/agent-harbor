@@ -537,9 +537,15 @@ async fn e2e_wa2_materialize_result_must_match_authorized_plan() {
     };
     let projects = vec!["web".to_string()];
 
-    // resolve writes only inside the preparer cache.
+    // resolve writes only inside the preparer cache. The preparer records the
+    // snapshot it resolved under its state directory (for pure previews,
+    // WA4); that write is the preparer's, not the materializer's, and is
+    // checked below.
     let watched = [ws.fixture.base.clone(), ws.work.path().to_path_buf()];
-    let excluded = [dirs.cache_dir.clone()];
+    let excluded = [dirs.cache_dir.clone(), dirs.state_dir.join("snapshots")];
+    // The preparer's state directory exists wherever a preparer runs; only
+    // its snapshot record is written by `resolve`.
+    std::fs::create_dir_all(&dirs.state_dir).expect("state directory");
     let fingerprint_all = || {
         let mut all = BTreeMap::new();
         for root in &watched {
@@ -560,6 +566,20 @@ async fn e2e_wa2_materialize_result_must_match_authorized_plan() {
         cached.len() > 3,
         "vacuity: resolve wrote inside the cache ({} entries)",
         cached.len()
+    );
+    // The only other write is the preparer's record of the snapshot, which a
+    // pure preview plans from without fetching.
+    let resolved_source = source(&ws);
+    assert_eq!(
+        ah_project_materializer::snapshots::SnapshotStore::new(&dirs.state_dir)
+            .latest(
+                "plain-git",
+                &resolved_source.repository,
+                &resolved_source.revision,
+            )
+            .expect("read the snapshot record"),
+        Some(snapshot.clone()),
+        "resolve records the snapshot it resolved"
     );
     // Vacuity of the probe: a write in a watched tree is seen.
     std::fs::write(ws.fixture.root.join("probe.txt"), "x").expect("probe");
@@ -794,4 +814,220 @@ async fn e2e_wa2_invocation_keys_serialize_and_reverify() {
             "{name}: the key ends published: {record:?}"
         );
     }
+}
+
+/// Tracked branches (`specs/Workspace-Repositories.md` §"Tracked branches"),
+/// through the real adapter process and the production preparer, against
+/// local bare remotes: a declared `track` is reported as declared (a listed
+/// branch the remote lacks included); without one, a branch `ref` tracks that
+/// branch, an absent `ref` tracks the branch the remote's `HEAD` names (here
+/// `trunk`, not `main`, so the default is read from the remote), a tag or a
+/// commit tracks nothing, and `track = []` tracks nothing. Malformed `track`
+/// entries and an unknown repository key are membership errors of `resolve`.
+/// The golden `plan` response carrying `track` validates against the
+/// published schema; a non-string entry does not.
+/// @tag wa2
+/// @tag materializer
+/// @tag e2e
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_wa2_membership_track_branches() {
+    use ah_project_materializer::protocol::{ErrorCode, Operation};
+    use ah_project_materializer::schema::{Definition, Direction, validate};
+
+    let mut log = TestLog::new("e2e_wa2_membership_track_branches");
+    if !sandbox_available(&mut log) {
+        return;
+    }
+    assert!(ah_repo::test_helpers::git_available(), "git is required");
+    let fixture = WorkspaceFixture::builder()
+        .member("tracked")
+        .member("branchref")
+        .member("headref")
+        .member("tagged")
+        .member("pinned")
+        .member("untracked")
+        .project(
+            "all",
+            &[
+                "tracked",
+                "branchref",
+                "headref",
+                "tagged",
+                "pinned",
+                "untracked",
+            ],
+        )
+        .build()
+        .expect("fixture");
+    let home = fixture.base.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    // SAFETY: nextest runs each test in its own process; set before any thread
+    // that reads the environment is started.
+    unsafe {
+        std::env::set_var("HOME", &home);
+        std::env::set_var("GIT_CONFIG_GLOBAL", fixture.git_config());
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+        std::env::set_var("GIT_TERMINAL_PROMPT", "0");
+    }
+    let url = |name: &str| fixture.remote(name).expect("remote").url.clone();
+    let git_in = |name: &str, args: &[&str]| {
+        fixture.git(&fixture.member(name).expect("member"), args).expect("git")
+    };
+    // `branchref` gets a `develop` branch; `headref`'s remote `HEAD` names
+    // `trunk`; `tagged` gets the tag `v1`; `pinned` is pinned to its commit.
+    git_in(
+        "branchref",
+        &["push", "--quiet", "origin", "HEAD:refs/heads/develop"],
+    );
+    git_in(
+        "headref",
+        &["push", "--quiet", "origin", "HEAD:refs/heads/trunk"],
+    );
+    let headref_remote = fixture.remote("headref").expect("remote").path.clone();
+    fixture
+        .git(
+            &headref_remote,
+            &["symbolic-ref", "HEAD", "refs/heads/trunk"],
+        )
+        .expect("remote HEAD");
+    git_in("tagged", &["tag", "v1"]);
+    git_in("tagged", &["push", "--quiet", "origin", "refs/tags/v1"]);
+    let pinned_commit = git_in("pinned", &["rev-parse", "HEAD"]);
+
+    let membership = format!(
+        "[repositories.tracked]\npath = \"tracked\"\nurl = \"{}\"\nref = \"main\"\n\
+         track = [\"main\", \"release\"]\n\n\
+         [repositories.branchref]\npath = \"branchref\"\nurl = \"{}\"\nref = \"develop\"\n\n\
+         [repositories.headref]\npath = \"headref\"\nurl = \"{}\"\n\n\
+         [repositories.tagged]\npath = \"tagged\"\nurl = \"{}\"\nref = \"v1\"\n\n\
+         [repositories.pinned]\npath = \"pinned\"\nurl = \"{}\"\nref = \"{pinned_commit}\"\n\n\
+         [repositories.untracked]\npath = \"untracked\"\nurl = \"{}\"\nref = \"main\"\n\
+         track = []\n\n\
+         [projects.all]\nrepositories = [\"tracked\", \"branchref\", \"headref\", \"tagged\", \
+         \"pinned\", \"untracked\"]\n",
+        url("tracked"),
+        url("branchref"),
+        url("headref"),
+        url("tagged"),
+        url("pinned"),
+        url("untracked"),
+    );
+    let commit_membership = |text: &str, message: &str| {
+        fixture
+            .commit_files(&fixture.root, &[(MEMBERSHIP, text)], message)
+            .expect("commit membership")
+    };
+    let good = commit_membership(&membership, "membership with tracked branches");
+    log.line(format!("membership at {good}:\n{membership}"));
+
+    let work = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("work dir");
+    let dirs = PreparerDirs {
+        cache_dir: work.path().join("cache"),
+        state_dir: work.path().join("state"),
+    };
+    let preparer = preparer(git_adapter(), &dirs);
+    let source_at = |commit: &str| SourceSpec {
+        repository: fixture.root.display().to_string(),
+        revision: commit.to_string(),
+    };
+    let snapshot = preparer.resolve(&source_at(&good)).await.expect("resolve");
+    let planned = preparer.plan(&snapshot, &["all".to_string()], None).await.expect("plan");
+    assert_eq!(
+        planned.isolation,
+        Isolation::Sandbox,
+        "plan ran in the sandbox"
+    );
+    let track: BTreeMap<String, Vec<String>> = planned
+        .plan
+        .repositories
+        .iter()
+        .map(|repo| (repo.id.clone(), repo.track.clone()))
+        .collect();
+    log.line(format!("planned track: {track:?}"));
+    let expected: BTreeMap<String, Vec<String>> = [
+        ("tracked", vec!["main", "release"]),
+        ("branchref", vec!["develop"]),
+        ("headref", vec!["trunk"]),
+        ("tagged", vec![]),
+        ("pinned", vec![]),
+        ("untracked", vec![]),
+    ]
+    .into_iter()
+    .map(|(id, branches)| {
+        (
+            id.to_string(),
+            branches.into_iter().map(str::to_string).collect(),
+        )
+    })
+    .collect();
+    assert_eq!(
+        track,
+        expected,
+        "each repository's track ({})",
+        log.path.display()
+    );
+    // The plan as the adapter answered it validates against the schema.
+    let response = serde_json::json!({
+        "protocol_version": PROTOCOL_VERSION,
+        "operation": "plan",
+        "result": planned.plan,
+    });
+    validate(
+        Definition::Message(Operation::Plan, Direction::Response),
+        &response,
+    )
+    .unwrap_or_else(|e| panic!("the adapter's plan violates the schema: {e:?}"));
+
+    // Malformed declarations are membership errors, each at its own commit.
+    let tracked_line = "track = [\"main\", \"release\"]";
+    for (case, replacement) in [
+        ("empty entry", "track = [\"\"]"),
+        ("refs/ prefix", "track = [\"refs/heads/main\"]"),
+        ("glob", "track = [\"feature/*\"]"),
+        ("repeated entry", "track = [\"main\", \"main\"]"),
+        ("unknown key", "track = [\"main\"]\nfollow = [\"main\"]"),
+    ] {
+        let broken = membership.replace(tracked_line, replacement);
+        assert_ne!(
+            broken, membership,
+            "{case}: the case changes the membership"
+        );
+        let commit = commit_membership(&broken, case);
+        match preparer.resolve(&source_at(&commit)).await {
+            Err(ProjectMaterializerError::Refused { error, .. }) => {
+                log.line(format!("{case}: refused: {}", error.message));
+                assert_eq!(
+                    error.code,
+                    ErrorCode::InvalidMembership,
+                    "{case}: {}",
+                    error.message
+                );
+            }
+            other => panic!("{case}: not refused as a membership error: {other:?}"),
+        }
+    }
+
+    // Negative control of the schema: the golden plan response with `track`
+    // validates, and the same document with a non-string entry does not.
+    let golden_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../specs/Schemas/project-materializer.v1.golden/plan.response.json");
+    let golden: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&golden_path).expect("golden"))
+            .expect("golden JSON");
+    assert!(
+        golden["result"]["repositories"]
+            .as_array()
+            .expect("repositories")
+            .iter()
+            .any(|repo| repo["track"].as_array().is_some_and(|t| !t.is_empty())),
+        "vacuity: the golden plan response carries a non-empty track"
+    );
+    let plan_response = Definition::Message(Operation::Plan, Direction::Response);
+    validate(plan_response, &golden).expect("the golden plan response validates");
+    let mut wrong = golden.clone();
+    wrong["result"]["repositories"][0]["track"] = serde_json::json!(["main", 7]);
+    assert!(
+        validate(plan_response, &wrong).is_err(),
+        "a non-string track entry validates"
+    );
 }

@@ -1,0 +1,31 @@
+#+TITLE: An agent on the Git provider in static mode cannot commit
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-14
+  :observed_in: agent-harbor @ fix/sandbox-keeps-the-git-dir (418fb6b74, W6 host review); the same on origin/agents
+  :area: crates/ah-cli/src/sandbox.rs (=live_git_binds=), crates/ah-cli/src/agent/start.rs
+  :END:
+
+* Observed
+
+  An agent on the Git snapshot provider runs in a linked worktree under
+  =~/.cache/ah/git-worktrees/<sid>_<bid>=. Its =.git= names the primary
+  repository's =.git/worktrees/<wt>= (worktree mode) or the provider's shadow
+  repository (snapshot mode). None of that metadata is bound: its common
+  ancestor with the worktree is =$HOME= or the whole cache, and binding it
+  would make the primary repository's refs, hooks and config writable. In
+  static mode everything else is read-only, so =git commit= fails taking
+  =index.lock= in =.git/worktrees/<wt>=. The W6 host review measured this;
+  =sandbox_repository_boundary= =git_provider_workspace_is_contained= asserts
+  that the common directory stays sealed.
+
+* Expected
+
+  An agent on the Git provider can commit to its own branch in static mode
+  without being able to write the primary repository's other refs, hooks or
+  config. Options: bind only =.git/worktrees/<wt>= and the object store (the
+  ref namespace is shared, so refs need care), or give each Git-provider
+  workspace its own repository whose objects borrow the primary's through
+  =alternates=.

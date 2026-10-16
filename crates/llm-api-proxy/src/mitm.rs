@@ -2039,6 +2039,12 @@ fn is_known_llm_inference_endpoint(origin_host: &str, method: &str, target: &str
     ) {
         return true;
     }
+    // EP16: Codex's remote compaction endpoint (v1) is inference too — the
+    // provider summarises the conversation — and must reach the scripted
+    // backend and the capture like any turn.
+    if path == crate::compaction::RESPONSES_COMPACT_PATH {
+        return true;
+    }
     // OpenAI-compatible providers that mount the standard routes under a vendor
     // prefix. qwen-code's default provider is Alibaba DashScope, whose
     // OpenAI-compatible endpoint is `/compatible-mode/v1/chat/completions` (host
@@ -3254,6 +3260,14 @@ fn llm_api_call_data_with(
         cache_write_5m_tokens: cache.write_5m,
         cache_write_1h_tokens: cache.write_1h,
         cache_observation_json,
+        // EP16: a remote compaction is recorded as one, so the session's
+        // record shows the provider compacted (and read none of the
+        // substrate's instructions) rather than an ordinary turn.
+        remote_compaction: request_json
+            .as_ref()
+            .and_then(|body| crate::compaction::remote_compaction(Some(&capture.path), body))
+            .map(|kind| kind.label().as_bytes().to_vec())
+            .unwrap_or_default(),
     }
 }
 
@@ -6702,6 +6716,43 @@ mod tests {
             response_body_bytes: 0,
             timing: RequestTiming::default(),
         }
+    }
+
+    /// EP16: the MITM routes Codex's remote compaction endpoint like any
+    /// inference request and records each remote compaction as one; an
+    /// ordinary turn, and the turn that echoes the compacted context back,
+    /// record none.
+    #[test]
+    fn remote_compactions_are_inference_and_are_recorded() {
+        assert!(is_known_llm_inference_endpoint(
+            "api.openai.com",
+            "POST",
+            "/v1/responses/compact"
+        ));
+        assert!(is_known_llm_inference_endpoint(
+            "chatgpt.com",
+            "POST",
+            "/backend-api/codex/responses/compact"
+        ));
+        let response = br#"{"output":[{"type":"compaction","encrypted_content":"x"}]}"#;
+        let mut capture = test_capture();
+        capture.path = "/v1/responses/compact".to_string();
+        let v1 = llm_api_call_data(&capture, br#"{"model":"gpt-5","input":[]}"#, response);
+        assert_eq!(v1.remote_compaction, b"responses_compact");
+
+        capture.path = "/v1/responses".to_string();
+        let v2 = llm_api_call_data(
+            &capture,
+            br#"{"model":"gpt-5","input":[{"type":"compaction_trigger"}]}"#,
+            response,
+        );
+        assert_eq!(v2.remote_compaction, b"compaction_trigger");
+        let echoed = llm_api_call_data(
+            &capture,
+            br#"{"model":"gpt-5","input":[{"type":"compaction","encrypted_content":"x"}]}"#,
+            response,
+        );
+        assert!(echoed.remote_compaction.is_empty());
     }
 
     #[test]

@@ -1,0 +1,356 @@
+#+TITLE: Inbound Email (Agent Mailboxes) Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M3 delivered the dispatch path, but no production login mail is consumed yet: (a) Credential-Automation M23 CM5 must wire the credential broker to AppState.inbound_login_mailboxes (register login addresses, open pending logins, build EmailLinkAuthenticator over LoginMailboxSource) — until then login-<token> mail is dropped as unknown_login_address; (b) the login registry and pending logins are per-process while the hosted deployment runs two access-point replicas behind one Cloudflare Tunnel, so they must move to the shared database (or deliveries be routed to the owning replica) before M7; (c) no production Email Channel dispatcher or agent-mailbox provisioning exists for named purposes. M8 moves the IMAP source and relay webhooks onto the M3 dispatch path and the shared InboundMailAuthenticator; M4-M6 infra milestones can proceed in parallel (M6 implements the signing scheme and test vector of Communication-Channels.md in the Cloudflare Worker)
+  :last_updated: 2026-10-15
+  :current_milestone: M8
+  :executive_summary: Give agents mailboxes Agent Harbor owns — {user-slug}.{purpose}@{mail-domain}, mail.agent-harbor.com on the hosted platform — received through a provider-neutral inbound message API, fed on the hosted platform by a Cloudflare Email Routing catch-all and an adapter Email Worker, with relay-webhook and IMAP backends for self-hosted deployments. Delivers the CM4 inbound bridge that login-link forwarding and credential setup depend on.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: One address model for every inbound purpose; envelope-recipient routing; Agent Harbor verifies DKIM/DMARC itself; credential-bearing purposes carry secret tokens and use the single-use correlation engine; the email ingestion layer is isolated behind InboundEmailSource so the provider can be swapped by an MX change and an adapter; lowest long-term cost (Cloudflare Email Routing is free per message).
+  :related_specs: [[file:../specs/Communication-Channels.md][Communication-Channels.md]] (Inbound email: agent mailboxes), [[file:../specs/Email-Login-Link-Forwarding.md][Email-Login-Link-Forwarding.md]], [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]] (CM4, CM5), [[file:Credential-Automation.milestones.org][Credential-Automation.milestones.org]] (M4, M23)
+  :END:
+
+  Product milestones land on this repository's agents branch. Hosted-platform
+  infrastructure milestones (M4-M6) land as pull requests on the
+  agent-harbor/infra repository's live branch, whose CI plans on the pull
+  request and applies on merge; follow that repository's conventions (Terranix
+  roots under terraform/, Worker sources under services/cloudflare/, runbooks
+  under docs/runbooks/, census tests). Steps that need a Cloudflare dashboard
+  action or a secret value are announced to the operator and not attempted.
+
+* Milestones
+
+** M0: Plan committed
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [x] Address model specified in Communication-Channels.md; this file landed on agents.
+
+*** Verification
+    - test_name: git status
+      description: The milestones file is committed and passes the milestone lint
+      status: passing
+
+** M1: Address model and parsing
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :complexity: small
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [x] Address format {user-slug}.{purpose}@{mail-domain}: slug charset [a-z0-9-], '.' separator, case-insensitive comparison, local part within 64 characters; credential purposes carry a high-entropy token (login-<token>).
+    - [x] email_link::InboundAddress mints and rotates addresses in this format for a configured mail domain (replacing login+<token>@...); doc comments and test domains updated.
+    - [x] Configuration: hosted mail domain, and for self-hosted deployments an address template ("{slug}.{purpose}@ah.example.com", slug-less and plus-addressing variants).
+
+*** Verification
+    - test_name: test_inbound_address_format_roundtrip
+      file: crates/ah-credentials/tests/inbound_address.rs
+      description: Minted addresses parse back to slug, purpose and token; invalid slugs and over-long local parts are rejected; comparison is case-insensitive
+      status: passing
+    - test_name: test_inbound_address_template_variants
+      file: crates/ah-credentials/tests/inbound_address.rs
+      description: The configured template variants (with slug, slug-less, plus-addressing) produce and parse addresses consistently
+      status: passing
+
+*** Implementation Details
+    - ah_credentials::inbound_address owns the format: UserSlug ([a-z0-9-], lowercased on input), Purpose (Named guessable purposes, or Login carrying a LoginToken; the name "login" is reserved), AddressTemplate (render / parse) and ParsedInboundAddress (slug, purpose name, token). Everything is normalised to lowercase, which makes comparison case-insensitive.
+    - Template grammar: [<mailbox>+]["{slug}."]"{purpose}"@<domain>. {purpose} is required and ends the local part; {slug} is optional and followed directly by '.'; the only literal text is a plus-addressing mailbox prefix; the domain is a plain DNS name. Unknown placeholders, a missing or misplaced {purpose}, and other literal text are refused.
+    - The login token is 128 bits from the thread-local CSPRNG (the generator email_link already used), encoded as lowercase base32hex without padding (26 characters of [0-9a-v]). The earlier 256-bit hex token was 64 characters and could not fit the 64-octet local part next to "login-" and a slug. Under the default template, slugs can be up to 31 characters. Minting refuses a longer local part rather than truncating it. LoginToken's Debug output is redacted, and so is InboundAddress's.
+    - Configuration: a new [inbound-email] section (ah_config_types::inbound_email::InboundEmailConfig, registered in config-core's SchemaRoot and the schema mirror, specs/config.schema.expected.json regenerated) with mail-domain or address-template, mutually exclusive, and no default. AddressTemplate::from_config / from_resolved_config build the template.
+    - EnrollmentInputs replaced email_domain (which silently defaulted to a test domain) with inbound_address_template + user_slug. The email_channel factor now fails with a Validation error when the template is unconfigured, or when the template has a slug slot and no slug is given.
+    - Specs updated so code and spec agree: Communication-Channels.md (configuration keys, template grammar, token encoding, 64-octet refusal, reserved login purpose) and Configuration.md (new [inbound-email] section).
+
+*** Key Source Files
+    - crates/ah-credentials/src/inbound_address.rs - Address model: slug, purpose, token, template, parser
+    - crates/ah-credentials/src/email_link.rs - InboundAddress mint / rotate / matches over the address model
+    - crates/ah-credentials/src/enrollment.rs - email_channel enrollment driver uses the configured template and user slug
+    - crates/ah-config-types/src/inbound_email.rs - [inbound-email] configuration section
+    - crates/config-core/src/schema.rs - SchemaRoot registration of inbound-email
+    - crates/ah-credentials/tests/inbound_address.rs - M1 verification and edge-case tests
+
+** M2: Provider-neutral inbound message API
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [x] POST /api/v1/inbound-email/messages as specified in Communication-Channels.md ("The inbound message API"): raw RFC 5322 body (message/rfc822), envelope recipients and sender and receipt time in headers, 202/400/401/413/5xx semantics. No provider-specific types in the product core.
+    - [x] Authentication: per-adapter keys (keyid) from the server's runtime secrets; HMAC-SHA256 over method, path, timestamp, nonce, envelope headers and body hash; unknown/revoked keys, stale timestamps and replayed nonces rejected; retries deduplicated by nonce.
+    - [x] Downstream processing shared with the other relays: Agent Harbor verifies DKIM itself and checks DMARC alignment before dispatch. The shared verifier (InboundMailAuthenticator) is what the inbound message API uses; the Email Channel's relay webhooks and IMAP polling switch onto it in M8.
+
+*** Verification
+    - test_name: test_inbound_message_api_authentication
+      file: crates/ah-rest-server/tests/inbound_email_api.rs
+      description: Correctly signed requests are accepted; bad signature, unknown or revoked key, stale timestamp and replayed nonce are rejected without processing the body
+      status: passing
+    - test_name: test_inbound_message_api_dkim
+      file: crates/ah-rest-server/tests/inbound_email_api.rs
+      description: A fixture message with a valid DKIM signature passes; a tampered body or unsigned message is rejected or marked unauthenticated per policy
+      status: passing
+    - test_name: test_inbound_message_api_signing_string_vector
+      file: crates/ah-rest-server/tests/inbound_email_api.rs
+      description: The published test vector of Communication-Channels.md (fixed key and inputs) yields the documented canonical string, signature and request digest
+      status: passing
+    - test_name: test_inbound_message_api_retry_dedup
+      file: crates/ah-rest-server/tests/inbound_email_api.rs
+      description: Identical and re-signed retries of an accepted delivery are acknowledged as duplicates without reprocessing; a 503 releases the nonce so the retry is accepted
+      status: passing
+    - test_name: test_inbound_message_api_malformed_requests
+      file: crates/ah-rest-server/tests/inbound_email_api.rs
+      description: Missing envelope recipient, wrong Content-Type, malformed or repeated signature header, bad Received-At, recipient lists and empty bodies are 400
+      status: passing
+    - test_name: test_inbound_message_api_size_limit
+      file: crates/ah-rest-server/tests/inbound_email_api.rs
+      description: Bodies over the configured limit are 413, declared by Content-Length or discovered in a chunked upload
+      status: passing
+    - test_name: test_inbound_message_api_multiple_recipients
+      file: crates/ah-rest-server/tests/inbound_email_api.rs
+      description: Several envelope recipients reach the dispatch seam in order, each routed through the address template
+      status: passing
+    - test_name: test_inbound_message_api_dkim_alignment_edges
+      file: crates/ah-rest-server/tests/inbound_email_api.rs
+      description: A subdomain signer never authenticates its parent and is not dropped on p=reject; adkim=s from a parent record is honoured; a failed policy lookup aligns strictly; a revoked DKIM key is permanent, not 503; a message with too many signatures is not evaluated
+      status: passing
+    - test_name: test_inbound_message_api_dkim_tempfail_is_retryable
+      file: crates/ah-rest-server/tests/inbound_email_api.rs
+      description: A transient DNS failure fetching the DKIM key is a retryable 503 and the retry is processed
+      status: passing
+    - test_name: test_inbound_message_api_config_from_env
+      file: crates/ah-rest-server/tests/inbound_email_api.rs
+      description: Production wiring reads adapter keys from the runtime-secret environment and limits from the [inbound-email] section
+      status: passing
+    - test_name: inbound_email_nonce_store_postgres
+      file: crates/ah-local-db/tests/inbound_email_nonces.rs
+      description: The replay store's claim / accept / release / expiry protocol on the shared PostgreSQL; exactly one of concurrent claims wins
+      status: passing
+
+*** Implementation Details
+    - Route: handlers::inbound_email::receive_message, mounted under /api/v1 with axum's default body limit lifted (the handler streams the body against its own limit) and exempt from the tenant middleware (is_tenant_exempt_path): adapters authenticate by request signature. Documented in the OpenAPI contract (ApiDoc) and REST-Service/API.md.
+    - ah_rest_server::inbound_email::InboundEmailApi processes a request in a fixed order so nothing about the message is examined before authentication: form checks (400; missing signature 401), key known and not revoked and ts within the window (401) before the body is read, bounded body read (413, Content-Length or chunked), constant-time HMAC check (401), nonce claim, RFC 5322 parse (400), sender verification, recipient routing, hand-off to the seam (202). Transient failures (store, DKIM key DNS, full queue) are 503 with Retry-After and release the nonce.
+    - Canonical signing string: "AH-INBOUND-EMAIL-V1", method, path, ts, nonce, envelope-from, received-at, recipient count, each recipient in received order, lowercase hex body SHA-256, joined by LF. Specified with a test vector in Communication-Channels.md; the expected values were computed independently with Python hmac/hashlib.
+    - Retry semantics: the replay store keys claims by (keyid, nonce) with the request digest (SHA-256 of the canonical string without ts). Same nonce and digest after acceptance is 202 duplicate (identical retry, re-signed retry, exact replay); same nonce with a different digest is 401; same nonce while in flight is 503. Claims expire signature-window after max(ts, arrival) and are pruned on later claims.
+    - Replay store: new inbound_email_nonces table (SQLite and PostgreSQL migrations 20261015000002, pinned in the migration manifest) behind ah_local_db::InboundEmailNonceStore, used over the serving database like the enrollment JTI store, so replicas sharing the hosted PostgreSQL share replay protection and restarts do not reopen the window. The table has no tenant column (adapters authenticate as the deployment).
+    - Keys: AH_INBOUND_EMAIL_KEYS (keyid=secret, comma-separated) and AH_INBOUND_EMAIL_REVOKED_KEY_IDS from the runtime-secret environment (ah-rest-server main and the ah daemon via ServerConfig::with_inbound_email_env; added to ah-migrate's serving-environment allowlist). Malformed values stop startup; secrets are zeroized and never printed (Debug lists key ids; logs carry key id and reason only).
+    - Configuration: [inbound-email] gains max-message-bytes (default 25 MiB, Cloudflare Email Routing's maximum; 64 KiB to 100 MiB) and signature-window-seconds (default 300; 30 to 3600); the server reads the section from its TOML. Schema snapshot regenerated; Configuration.md updated.
+    - Sender verification: ah_bot_manager::InboundMailAuthenticator (adapters/email/authentication.rs) reuses the Email Channel's cfdkim invocation (dkim::verify_signatures_for_domain, which verify_dkim_with_resolver now also uses) and DMARC parser (extended with sp= and adkim=, lookup_dmarc_record over the same cfdkim::dns::Lookup seam). Authenticated = one From mailbox + a verifying DKIM signature aligned with its domain (strict per adkim=s or when the policy lookup failed transiently; relaxed approximated without a public-suffix list as d= equal to or a parent of the From domain — never a subdomain, which below a public suffix belongs to someone else); SPF unused. DMARC policy found by a bounded tree walk; p=reject drops unauthenticated mail (202) unless DMARC might pass it where the approximation cannot tell (a same-last-two-labels signer, or more than 8 DKIM-Signature fields, which are not evaluated), which is delivered as quarantine; other unauthenticated mail is delivered marked unauthenticated with its disposition; DKIM key DNS temperror is 503, an unusable key record (revoked p=) is a permanent failure. A panic while processing releases the nonce claim (503).
+    - Seam for M3: inbound_email::sink::InboundMessageSink receives AcceptedInboundMessage (raw bytes, envelope recipients with RecipientRoute — Mailbox(ParsedInboundAddress) / Invalid / ForeignDomain / Unconfigured — envelope sender, receipt time, adapter key id, nonce, MailAuthentication with authenticated_domain()). The server's sink is a bounded in-process InboundMessageQueue; M3 takes its receiver once with AppState.inbound_email.take_receiver() and dispatches. Until M3 consumes it, the queue fills and further deliveries are 503 (retried by the adapter).
+    - Not in scope here, by plan: the Email Channel's relay webhooks and IMAP polling still apply their per-install DMARC policy to their own DKIM verdict (cfdkim against the From domain, no alignment, no tree walk) and move onto the shared verifier in M8, when they dispatch through the M3 path.
+    - Hosted runtime secret (for M6/M7): the access point reads AH_INBOUND_EMAIL_KEYS from its serving EnvironmentFile. In the infra repository that means an agenix secret AH_INBOUND_EMAIL_KEYS.age per production host (machines/server/agent-harbor-prod-00N/secrets/agent-harbor-runtime/secrets.nix), the name added to hostedServingSecretVariables in services/agent-harbor/default.nix (and the secrets scaffold tests), and AH_INBOUND_EMAIL_REVOKED_KEY_IDS, when needed, as a plain serving variable. The Worker holds the same <secret> for its key id as a wrangler secret.
+
+*** Key Source Files
+    - crates/ah-rest-server/src/inbound_email/mod.rs - InboundEmailApi: processing order, status mapping, settings
+    - crates/ah-rest-server/src/inbound_email/signature.rs - X-AH-Signature parsing, canonical signing string, request digest, HMAC
+    - crates/ah-rest-server/src/inbound_email/keyring.rs - Adapter keys and revocation from the runtime-secret environment
+    - crates/ah-rest-server/src/inbound_email/envelope.rs - Envelope headers and recipient routing through the address template
+    - crates/ah-rest-server/src/inbound_email/nonce.rs - Replay store trait and database implementation
+    - crates/ah-rest-server/src/inbound_email/sink.rs - Dispatch seam (InboundMessageSink, InboundMessageQueue) for M3
+    - crates/ah-rest-server/src/handlers/inbound_email.rs - The route handler and OpenAPI description
+    - crates/ah-bot-manager/src/adapters/email/authentication.rs - Shared DKIM / DMARC-alignment verifier
+    - crates/ah-local-db/src/inbound_email_nonces.rs - inbound_email_nonces store (claim / accept / release / prune)
+    - crates/ah-rest-server/tests/inbound_email_api.rs - M2 verification and edge tests through the real server
+
+** M3: Purpose dispatch and the CM4 bridge
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [x] Dispatch on the envelope recipient's purpose: login-<token> to the email_link correlation engine (replacing the test-double InboundEmailSource — the CM4 deliverable of Credential-Automation M23), feedback replies and manager purposes to the Email Channel handlers; unknown purposes and slugs are dropped and audited (metadata only).
+    - [x] Credential-bearing messages are discarded after processing.
+    - [x] Consume the queue with AppState.inbound_email.take_receiver() at startup (until then the queue fills and the API answers 503); credential purposes require authenticated_domain() and decide how to treat DKIM signatures with a body-length tag (l=), whose unsigned suffix must not be trusted.
+    - [x] Credential-Automation M4/M23 and Email-Login-Link-Forwarding.md updated to the implemented state.
+
+*** Verification
+    - test_name: test_inbound_login_link_consumed_once
+      file: crates/ah-rest-server/tests/inbound_email_dispatch.rs
+      description: A DKIM-valid forwarded Claude login mail to a pending login-<token> address is consumed exactly once through email_link; a second delivery and an unsolicited one are dropped
+      status: passing
+    - test_name: test_inbound_unknown_purpose_dropped_and_audited
+      file: crates/ah-rest-server/tests/inbound_email_dispatch.rs
+      description: Mail to an unknown purpose or slug produces an audit record without content and no dispatch
+      status: passing
+    - test_name: test_inbound_login_unauthenticated_not_consumed
+      file: crates/ah-rest-server/tests/inbound_email_dispatch.rs
+      description: Unsigned, tampered and wrong-sender login mail never reaches email_link; the pending login stays open and nothing is held
+      status: passing
+    - test_name: test_inbound_body_length_tag_not_trusted
+      file: crates/ah-rest-server/tests/inbound_email_dispatch.rs
+      description: A real DKIM signature with l= over a prefix, with an appended second link, verifies but is dropped for the login and manager purposes as body_length_limited
+      status: passing
+    - test_name: test_inbound_named_purpose_routed_to_email_channel
+      file: crates/ah-rest-server/tests/inbound_email_dispatch.rs
+      description: A manager-purpose mail from a bound sender reaches the Email Channel install for that mailbox (case-insensitive), a repeat of the same message reaches it once, and an unsigned one is dropped
+      status: passing
+    - test_name: test_inbound_foreign_and_invalid_recipients_dropped
+      file: crates/ah-rest-server/tests/inbound_email_dispatch.rs
+      description: Foreign-domain, invalid (login without a token) and unconfigured-deployment recipients are dropped and audited without their address
+      status: passing
+    - test_name: test_inbound_multi_recipient_survives_handler_error
+      file: crates/ah-rest-server/tests/inbound_email_dispatch.rs
+      description: One message to four recipients is dispatched per recipient; a failing Email Channel handler costs only its own recipient and the dispatcher keeps running
+      status: passing
+    - test_name: test_inbound_agent_mailbox_not_claimable_by_imap_install
+      file: crates/ah-rest-server/tests/inbound_email_dispatch.rs
+      description: The IMAP install endpoint refuses a bot address that is an agent mailbox of the deployment's mail domain (any case, padded, login addresses too) before connecting anywhere, so no tenant can claim another user's named mailbox
+      status: passing
+    - test_name: authenticator_never_consumes_another_accounts_pending_login
+      file: crates/ah-credentials/src/email_link.rs
+      description: With one PendingLinkStore shared by two accounts, mail that would correlate to bob's pending login is refused for alice's authenticator (peek, consume and resolve) and bob's login stays open
+      status: passing
+    - test_name: test_inbound_queue_consumed_without_backpressure
+      file: crates/ah-rest-server/tests/inbound_email_dispatch.rs
+      description: With a one-message queue, a run of deliveries is accepted and dispatched instead of building up to 503
+      status: passing
+    - test_name: a_panicking_handler_costs_only_its_recipient
+      file: crates/ah-rest-server/src/inbound_email/dispatch.rs
+      description: A handler panic is caught and recorded as handler_failed; the next recipient is still delivered
+      status: passing
+    - test_name: holds_one_message_per_pending_request_for_its_account_only
+      file: crates/ah-credentials/src/login_mailboxes.rs
+      description: Login mail is held only for a pending request of the address's own account, once per request; unauthenticated and unsolicited mail is refused
+      status: passing
+    - test_name: held_mail_is_discarded_when_its_request_closes
+      file: crates/ah-credentials/src/login_mailboxes.rs
+      description: Held login mail whose pending request was consumed elsewhere or expired is purged, not returned
+      status: passing
+    - test_name: body_length_tag_is_detected_for_the_signing_domain_only
+      file: crates/ah-bot-manager/src/adapters/email/authentication.rs
+      description: The verifier flags l= on signatures of the passing signing domain only
+      status: passing
+
+*** Implementation Details
+    - Dispatcher: ah_rest_server::inbound_email::dispatch::InboundMailDispatcher, behind a small interface — PurposeHandler (handle(&MailboxDelivery) -> Delivered | Dropped(reason) | HandlerError) for the two handler kinds (credential-bearing login-<token>, named purposes) and DispatchAudit for records. The core knows routes, purposes and the authentication result only; it is provider-neutral. Server::with_state (used by ah-rest-server and the ah daemon) takes the receiver with AppState.inbound_email.take_receiver() and spawns the dispatcher as a dependency task. Messages are dispatched one at a time; each recipient independently, with a panic caught per recipient (handler_failed).
+    - Authentication gate: every purpose acts on content, so a recipient reaches a handler only when AcceptedInboundMessage::authenticated_domain() is set — an aligned DKIM signature covering the whole body. Handlers add their own sender checks (login: the pending request's sender allowlist; Email Channel: bound senders).
+    - l= decision: the verifier now exposes it. MailAuthVerdict::Authenticated gains body_length_limited, set when any evaluated DKIM-Signature of the passing signing domain carries l= (conservative: cfdkim does not say which signature of a domain verified, and deciding whether l= covers the whole canonicalized body would need cfdkim's private canonicalization). Such mail still passes DKIM/DMARC (not dropped on p=reject), but MailAuthentication::authenticated_domain() returns None, so dispatch treats it as unauthenticated for every purpose (audit verdict and reason body_length_limited). The test signs a real l= signature by RFC 6376 (relaxed/simple, Ed25519) because cfdkim's signer cannot emit l=.
+    - Login purpose (CM4): ah_credentials::login_mailboxes::LoginMailboxes, shared in AppState.inbound_login_mailboxes, registers InboundAddress values by token and holds correlated mail; LoginMailboxSource (one account's view) is the production InboundEmailSource of EmailLinkAuthenticator. deliver() requires a registered token and matching slug, then PendingLinkStore::peek_matching (new, non-consuming, account-scoped: authenticated domain on the allowlist, subject shape, unexpired) and holds at most one message per pending nonce (a repeat is duplicate). The authenticator now consumes with consume_matching_for_account, so a store shared by several accounts never lets one account's mail consume another's pending login. Correlation time is when Agent Harbor sees the mail, not the provider's receipt time.
+    - Named purposes: EmailChannelHandler finds the single active email install whose install_metadata.bot_email_address equals the recipient (two claiming one mailbox: ambiguous_mailbox), resolves its API client, and runs the Email Channel's own dispatcher through the new shared dispatch_verified_email tail (refactored out of dispatch_raw_email) with DkimResult::Pass, deduplicated per install by Message-ID (or the message hash). Such installs set transport = "inbound-api" so no IMAP poll loop starts. resolve_email_client moved to email_inbound and returns an error instead of panicking when the system DNS configuration is missing (the relay webhook answers 503).
+    - Audit format: one audit_events row per recipient via ah_local_db::AuditEventStore (the store security_audit uses), default tenant, event_type inbound_email_dispatch, path inbound-email:<purpose or route>, operation dispatch, allowed = delivered, reason = outcome code, details = DispatchRecord JSON (adapter_key_id, nonce, recipient_index, route, slug, purpose — login, never the token —, verdict, from_domain, received_at, outcome). No content, no recipient address. A failed audit write is logged and does not fail dispatch. Outcome codes: delivered, handler_failed, unknown_mailbox, ambiguous_mailbox, no_channel_dispatcher, unknown_login_address, uncorrelated, duplicate, sender_not_allowed, expired, no_link, unparseable, unauthenticated, body_length_limited, foreign_domain, invalid_address, no_inbound_mailboxes.
+    - Discard: raw bytes are never persisted by ingestion or dispatch; after the last recipient the dispatcher wipes the buffer when it holds the only reference (Bytes::try_into_mut + zeroize). InboundEmail now zeroizes from/subject/body on drop and its Debug prints sizes only; held login mail is purged as soon as its request is consumed, closed or expired (at the next delivery or poll). Logs and audit rows carry metadata only. Not wiped: transient copies inside the MIME parser and the request-body growth buffers of M2's reader (freed, not wiped).
+    - Production gaps (M3 delivers the dispatch path; these keep it from carrying real mail yet, and are tracked elsewhere):
+      - (a) Nothing in production registers login addresses, opens pending logins in AppState.inbound_login_mailboxes.store() or constructs an EmailLinkAuthenticator over LoginMailboxSource — the credential-broker wiring of Credential-Automation M23 CM5. Until it lands every production login-<token> delivery is dropped as unknown_login_address; only the tests register addresses.
+      - (b) LoginMailboxes (registered addresses, held mail) and its PendingLinkStore are in-process memory of one server. The hosted deployment runs two access-point replicas behind one Cloudflare Tunnel with a cloudflared connector per replica (infra docs/runbooks/Agent-Harbor-Shared-Server-HA.runbook.md, "Deployed Two-Replica HA Shape"), so an inbound POST can land on the replica that did not open the login and is then dropped as unknown_login_address. The inbound nonce store is already in the shared database; the login registry and pending logins are not. Must be resolved (shared store, or routing to the owning replica) before M7's hosted login acceptance — see M7.
+      - (c) Named purposes are not live in production either: DefaultServerDependencies wires no Email Channel dispatcher (AppState.email_dispatcher is None), so mail to a named mailbox with an install is dropped as no_channel_dispatcher, and there is no provisioning path for agent-mailbox installs — the IMAP install endpoint now refuses addresses on the deployment's own mail domain (below), leaving only operator-seeded installs.
+    - Tenant boundary of named purposes: the install lookup spans tenants (the recipient is the only routing key). POST /api/v1/chat/email/install therefore refuses a bot_email_address that is an agent mailbox of the deployment's inbound mail domain, so a tenant admin cannot claim another user's mailbox and receive (or, by making it ambiguous, block) its mail. Tenant-facing provisioning of named mailboxes, when it lands, must bind the slug to its tenant.
+    - Processing is serial: one message at a time, recipients in order. The login handler is in-memory and fast; the Email Channel handler awaits the install's dispatcher, so once a production dispatcher is wired a slow one holds the queue (backpressure surfaces as 503 to the adapter, which retries).
+    - Tests: the M2 fixtures (fixture DNS, DKIM signing, signed deliveries) moved to crates/ah-rest-server/tests/inbound_email_support/ and are shared by both test files; the only fakes are DNS and the agent behind the Email Channel (justified in the test header).
+
+*** Key Source Files
+    - crates/ah-rest-server/src/inbound_email/dispatch.rs - Dispatcher, PurposeHandler / DispatchAudit interfaces, authentication gate, discard
+    - crates/ah-rest-server/src/inbound_email/handlers.rs - Login-link and Email Channel handlers; production_dispatcher(state)
+    - crates/ah-rest-server/src/inbound_email/audit.rs - Dispatch records in audit_events
+    - crates/ah-credentials/src/login_mailboxes.rs - LoginMailboxes registry and LoginMailboxSource (production InboundEmailSource)
+    - crates/ah-credentials/src/email_link.rs - Account-scoped consumption, peek_matching, wiped InboundEmail
+    - crates/ah-bot-manager/src/adapters/email/authentication.rs - body_length_limited, whole-body authenticated_domain()
+    - crates/ah-rest-server/src/email_inbound.rs - dispatch_verified_email shared tail, resolve_email_client
+    - crates/ah-rest-server/src/server.rs - Dispatcher started with the server
+    - crates/ah-rest-server/src/handlers/email_oauth.rs - IMAP install refuses agent mailboxes of the deployment's mail domain
+    - crates/ah-rest-server/tests/inbound_email_dispatch.rs - M3 verification and edge tests
+    - crates/ah-rest-server/tests/inbound_email_support/mod.rs - Shared inbound-email test fixtures, including the l= signer
+
+** M4: Move the SES bounce domain off mail.agent-harbor.com (infra)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: small
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] agent-harbor/infra pull request: SES MAIL FROM domain becomes bounces.agent-harbor.com (terraform/aws/agent-harbor-prod mail_from_domain); its MX (feedback-smtp.us-east-1.amazonses.com) and SPF TXT move to that name in terraform/cloudflare/agent-harbor-prod; the old mail.agent-harbor.com MX/TXT are removed in the same change, ordered so SES never points at a name without records.
+    - [ ] After merge, SES reports the new MAIL FROM domain as verified and outbound mail from noreply@agent-harbor.com still passes SPF/DKIM/DMARC.
+
+*** Verification
+    - test_name: infra_ses_mail_from_moved
+      description: Terraform plan in CI shows only the MAIL FROM change and the record moves; after apply, SES MAIL FROM status is Success for bounces.agent-harbor.com
+      status: pending
+    - test_name: infra_outbound_mail_still_authenticated
+      description: A test mail sent through the platform's sender shows spf=pass, dkim=pass, dmarc=pass at the recipient
+      status: pending
+
+** M5: Adopt the apex mail records into Terraform (infra)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: small
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] agent-harbor/infra pull request: the apex Google Workspace MX records, SPF, google._domainkey DKIM and site-verification TXT of agent-harbor.com are imported into terraform/cloudflare/agent-harbor-prod (no value changes), inventory.md updated, census tests updated.
+
+*** Verification
+    - test_name: infra_apex_mail_records_adopted
+      description: The CI plan for the import shows no changes to record values; the census test covers the apex mail records
+      status: pending
+
+** M6: Email Routing on mail.agent-harbor.com (infra)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2, M4, M5
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] services/cloudflare/inbound-email-worker/: an adapter Email Worker whose email() handler translates the Cloudflare message (message.raw, message.to, message.from) into the M2 inbound message API on the access point's origin hostname, signing with its own adapter key and retrying 5xx with backoff; unit tests in the repository's Worker test setup; runbook in docs/runbooks/.
+    - [ ] terraform/cloudflare/agent-harbor-prod: Email Routing for the subdomain mail.agent-harbor.com (MX and SPF records for Cloudflare Email Routing), a catch-all rule whose action is the Worker, the Worker script resource; census tests updated. The adapter key is not written to Terraform state (wrangler secret put, matching the existing pattern) and reaches the access point as an AH_INBOUND_EMAIL_KEYS entry (<keyid>=<secret>) through its runtime-secrets manifest (agenix secret + hostedServingSecretVariables, see M2 Implementation Details). The Worker treats 5xx and 429 (front-door rate limiting, 60 requests/minute per client IP by default) as retryable.
+    - [ ] Verified against current Cloudflare docs before merge: enabling routing for the subdomain does not change the apex MX that points to Google; the v5 resource names; the API token permissions needed.
+    - [ ] Operator steps announced, not attempted: widening the Cloudflare plan/apply API tokens with Email Routing permissions and re-encrypting them; any dashboard-only enablement; setting the adapter key.
+
+*** Verification
+    - test_name: inbound_email_worker_unit_tests
+      description: The Worker's tests cover signing, envelope recipient pass-through and error handling
+      status: pending
+    - test_name: infra_email_routing_plan
+      description: The CI plan adds only the subdomain routing, its records, the catch-all and the Worker; the apex mail records are unchanged
+      status: pending
+
+** M7: Hosted end-to-end acceptance
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3, M6
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] The deployed access point runs a build containing M1-M3 with the adapter key configured (AH_INBOUND_EMAIL_KEYS in the serving environment).
+    - [ ] A DKIM-signed test mail to a pending <slug>.login-<token>@mail.agent-harbor.com is consumed once through the Cloudflare adapter and the inbound message API; a message forwarded by a Gmail filter is routed by its envelope recipient; mail to agent-harbor.com mailboxes still reaches Google Workspace; platform outbound mail still authenticates.
+    - [ ] Login mail reaches the server holding the pending login on the two-replica hosted deployment: LoginMailboxes and its PendingLinkStore are per-process today (M3 production gap (b)), so they move to the shared database or deliveries are routed to the owning replica.
+    - [ ] The runbook and Communication-Channels.md record the validated setup.
+
+*** Verification
+    - test_name: hosted_inbound_email_acceptance
+      description: The acceptance log shows the four checks above succeeding against the hosted platform
+      status: pending
+
+** M8: Self-hosted backends documented and tested
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :complexity: small
+   :requires: os.linux
+   :END:
+
+*** Deliverables
+    - [ ] IMAP (email_imap_source) and the relay webhooks dispatch through the same M3 path, authenticating senders with the shared InboundMailAuthenticator (DKIM + DMARC alignment) instead of the Email Channel's own DKIM / per-install DMARC check; configuration and setup documented for self-hosted deployments (address template, IMAP mailbox, relay provider, or a Cloudflare Worker on the operator's own domain).
+
+*** Verification
+    - test_name: test_imap_source_dispatches_by_envelope_recipient
+      description: A message fetched over IMAP from a catch-all mailbox is dispatched by its original recipient header to the right purpose
+      status: pending

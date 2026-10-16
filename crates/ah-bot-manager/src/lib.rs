@@ -89,13 +89,15 @@ pub use telegram_api::{
 
 pub use adapters::email::{
     BounceInfo as EmailBounceInfo, BounceKind as EmailBounceKind, DkimResult as EmailDkimResult,
-    DmarcAction, DmarcOverride, DmarcPolicy, DmarcVerdict, EMAIL_CHANNEL_TYPE, EmailApiClient,
-    EmailError, EmailInboxStream, InboundMessageUid, MailgunVerifier, MailpitHttpEmailApiClient,
+    DmarcAction, DmarcAlignment, DmarcOverride, DmarcPolicy, DmarcVerdict, EMAIL_CHANNEL_TYPE,
+    EmailApiClient, EmailError, EmailInboxStream, InboundMailAuthenticator, InboundMessageUid,
+    MailAuthError, MailAuthVerdict, MailAuthentication, MailgunVerifier, MailpitHttpEmailApiClient,
     OutboundEmail, ParsedCommand as EmailParsedCommand, ParsedEmail as ParsedEmailMessage,
     ParsedEmailEvent, PostmarkAuth, RawEmail, RealEmailApiClient, RelayParseError, RelayProvider,
-    SendgridVerifier, SpfRecord, SpfResult, StaticDkimResolver, evaluate_dmarc_verdict,
-    parse_bounce as parse_email_bounce, parse_command as parse_email_command, parse_dmarc_record,
-    parse_mailgun_form, parse_postmark_json, parse_sendgrid_form, resolve_dmarc_policy,
+    SendgridVerifier, SpfRecord, SpfResult, StaticDkimResolver, UnauthenticatedReason,
+    evaluate_dmarc_verdict, parse_bounce as parse_email_bounce,
+    parse_command as parse_email_command, parse_dmarc_record, parse_mailgun_form,
+    parse_postmark_json, parse_sendgrid_form, resolve_dmarc_policy,
 };
 pub use adapters::github::{
     DEFAULT_FORGE_REQUEST_TIMEOUT, DEFAULT_PER_INSTALL_CONCURRENCY, GITHUB_CHANNEL_TYPE,

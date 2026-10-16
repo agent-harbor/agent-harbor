@@ -81,6 +81,8 @@ ah-domain-types = { workspace = true, features = ["clap"] }
 # Egress (domain) broker: the domain-approval endpoints bridge to the reused
 # PendingRegistry<DomainApprovalRequest> seam (EG1).
 ah-egress-broker = { workspace = true }
+# Shared execution profiles (WA4): resolution, pure preview and publication.
+ah-execution-profiles = { workspace = true }
 # Executor pull-RPC protocol (Milestone M15 — Executor-Enrollment).  Used
 # by the REST handlers that route to executor-resident services via the
 # enrollment QUIC channel.
@@ -93,6 +95,8 @@ ah-fs-snapshots-traits = { workspace = true }
 ah-ipc = { workspace = true }
 # EP14: `usd` budgets are priced from the versioned price table.
 ah-llm-cost = { workspace = true }
+# Project materializers: the closure a profile preview plans (WA2/WA4).
+ah-project-materializer = { workspace = true }
 # Configurable Sudo Broker (Sudo-Broker M6 — REST integration). Provides the
 # in-broker PendingRegistry seam (list_pending/resolve) and the Decision /
 # PolicyScope vocabulary the sudo-approval endpoints bridge to.
@@ -219,12 +223,16 @@ ed25519-dalek = { version = "2.2", default-features = false, features = [
   "rand_core",
 ] }
 hex = { workspace = true }
+# Inbound message API request signatures (HMAC-SHA256, constant-time verify).
+hmac = "0.12"
 rand = "0.8"
 rcgen = { workspace = true }
 rustls-pemfile = { workspace = true }
 sha2 = { workspace = true }
 time = "0.3"
 x509-parser = "0.16"
+# Inbound message API adapter keys are wiped from memory on drop.
+zeroize = "1.6"
 
 # Embedded static assets for the WebUI
 mime_guess = "2"

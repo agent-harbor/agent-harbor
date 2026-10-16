@@ -110,6 +110,11 @@
 //!   of a directory move its times, and whether a listing
 //!   through a handle holds what was made after the open. See
 //!   `listing_access`.
+//! * `dots <key> <label>=<path>…` — where each directory's listing holds
+//!   `.` and `..` (every finds and directory-query route, every pattern
+//!   that matches them, one entry per call) and what those entries report;
+//!   `removed:<path>` lists a directory through an open of it after it is
+//!   removed. See `dots`.
 //! * `times <key> <path>` — the four times (creation, access, write,
 //!   change; hexadecimal) `NtQueryInformationByName(FileStatInformation)`
 //!   reports for `<path>`, opening nothing: `<key>=<c>,<a>,<w>,<ch>`.
@@ -8043,42 +8048,45 @@ mod win {
             FILE_LIST_DIRECTORY_ | SYNCHRONIZE_,
             OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS_,
-            |h| {
-                let mut statuses = Vec::new();
-                for _ in 0..2 {
-                    let mut name: Vec<u16> = pattern.encode_utf16().collect();
-                    let mut name_us = UnicodeString {
-                        length: (name.len() * 2) as u16,
-                        maximum_length: (name.len() * 2) as u16,
-                        buffer: name.as_mut_ptr(),
-                    };
-                    let mut buf = vec![0u64; 512];
-                    let mut iosb = IoStatusBlock {
-                        status: 0,
-                        information: 0,
-                    };
-                    // SAFETY: every pointer is live for the call; the
-                    // handle is synchronous.
-                    let status = unsafe {
-                        NtQueryDirectoryFile(
-                            h,
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                            &mut iosb,
-                            buf.as_mut_ptr().cast(),
-                            (buf.len() * 8) as u32,
-                            37, // FileIdBothDirectoryInformation
-                            0,
-                            &mut name_us,
-                            0,
-                        )
-                    };
-                    statuses.push(format!("{:#010x}", status as u32));
-                }
-                Ok(statuses.join(","))
-            },
+            |h| nt_query_twice_handle(h, pattern),
         )
+    }
+
+    /// [`nt_query_twice`] on the open directory handle `h`.
+    fn nt_query_twice_handle(h: HANDLE, pattern: &str) -> Result<String, u32> {
+        let mut statuses = Vec::new();
+        for _ in 0..2 {
+            let mut name: Vec<u16> = pattern.encode_utf16().collect();
+            let mut name_us = UnicodeString {
+                length: (name.len() * 2) as u16,
+                maximum_length: (name.len() * 2) as u16,
+                buffer: name.as_mut_ptr(),
+            };
+            let mut buf = vec![0u64; 512];
+            let mut iosb = IoStatusBlock {
+                status: 0,
+                information: 0,
+            };
+            // SAFETY: every pointer is live for the call; the handle is
+            // synchronous.
+            let status = unsafe {
+                NtQueryDirectoryFile(
+                    h,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut iosb,
+                    buf.as_mut_ptr().cast(),
+                    (buf.len() * 8) as u32,
+                    37, // FileIdBothDirectoryInformation
+                    0,
+                    &mut name_us,
+                    0,
+                )
+            };
+            statuses.push(format!("{:#010x}", status as u32));
+        }
+        Ok(statuses.join(","))
     }
 
     /// How a find of a name `dir` does not hold, and of a directory spelled
@@ -8294,6 +8302,432 @@ mod win {
         }
     }
 
+    /// One entry of a `FileIdBothDirectoryInformation` listing, as `dots`
+    /// reads it
+    /// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_id_both_dir_information>).
+    struct DotListed {
+        name: String,
+        attributes: u32,
+        size: u64,
+        allocation: u64,
+        /// Creation, last-write and change times. The last-access time is
+        /// not compared: every read of a directory may move it, and a
+        /// listing reports it as the directory entry last recorded it.
+        times: [u64; 3],
+        file_id: u64,
+    }
+
+    /// What an open of a directory reports of what a `.` or `..` entry
+    /// reports: its creation, last-write and change times and its file
+    /// index.
+    struct DotOwner {
+        times: [u64; 3],
+        index: u64,
+    }
+
+    /// [`DotOwner`] of the open handle `h`.
+    fn dot_owner_of_handle(h: HANDLE) -> Result<DotOwner, u32> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        // FILE_BASIC_INFO: the four times, then the attributes.
+        let mut basic = [0u64; 5];
+        // SAFETY: `h` is live; `basic` is writable for its 40 bytes.
+        if unsafe { GetFileInformationByHandleEx(h, 0, basic.as_mut_ptr().cast(), 40) } == 0 {
+            return Err(last_error());
+        }
+        // SAFETY: plain-data out structure.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `h` is live and `info` writable.
+        if unsafe { GetFileInformationByHandle(h, &mut info) } == 0 {
+            return Err(last_error());
+        }
+        Ok(DotOwner {
+            times: [basic[0], basic[2], basic[3]],
+            index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        })
+    }
+
+    /// [`DotOwner`] of the directory `path`.
+    fn dot_owner(path: &str) -> Result<DotOwner, u32> {
+        with_handle(
+            path,
+            FILE_READ_ATTRIBUTES_ | SYNCHRONIZE_,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS_,
+            dot_owner_of_handle,
+        )
+    }
+
+    /// The directory `path` is in; a volume root is its own.
+    fn dot_parent(path: &str) -> String {
+        let trimmed = path.trim_end_matches('\\');
+        match trimmed.rsplit_once('\\') {
+            Some((parent, _)) if parent.ends_with(':') => format!(r"{parent}\"),
+            Some((parent, _)) => parent.to_string(),
+            None => format!(r"{trimmed}\"),
+        }
+    }
+
+    /// Every entry one scan of the directory handle `h` returns —
+    /// restarted, with the search pattern `pattern`, one entry per call
+    /// with `single` — in the order it returns them; a scan whose first call
+    /// fails is that call's `NTSTATUS`.
+    fn dot_scan(h: HANDLE, pattern: Option<&str>, single: bool) -> Result<Vec<DotListed>, u32> {
+        const STATUS_NO_MORE_FILES: u32 = 0x8000_0006;
+        // Far more than any directory `dots` is given holds: a listing that
+        // never ends repeats itself, and must fail rather than hang.
+        const MOST: usize = 100_000;
+        let mut name: Vec<u16> = pattern.unwrap_or_default().encode_utf16().collect();
+        let mut name_us = UnicodeString {
+            length: (name.len() * 2) as u16,
+            maximum_length: (name.len() * 2) as u16,
+            buffer: name.as_mut_ptr(),
+        };
+        let mut entries = Vec::new();
+        let mut buf = vec![0u64; 8192];
+        for call in 0usize.. {
+            let mut iosb = IoStatusBlock {
+                status: 0,
+                information: 0,
+            };
+            // SAFETY: every pointer is live for the call; the handle is
+            // synchronous, so the call completes before it returns.
+            let status = unsafe {
+                NtQueryDirectoryFile(
+                    h,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut iosb,
+                    buf.as_mut_ptr().cast(),
+                    (buf.len() * 8) as u32,
+                    37, // FileIdBothDirectoryInformation
+                    u8::from(single),
+                    if pattern.is_some() {
+                        &mut name_us
+                    } else {
+                        std::ptr::null_mut()
+                    },
+                    u8::from(call == 0),
+                )
+            } as u32;
+            if status == STATUS_NO_MORE_FILES && call > 0 {
+                return Ok(entries);
+            }
+            if status >= 0x8000_0000 {
+                return Err(status);
+            }
+            // SAFETY: plain bytes of the `u64` storage.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * 8) };
+            let mut at = 0usize;
+            loop {
+                entries.push(DotListed {
+                    name: utf16_at(bytes, at + 104, u32_at(bytes, at + 60) as usize),
+                    attributes: u32_at(bytes, at + 56),
+                    size: u64_at(bytes, at + 40),
+                    allocation: u64_at(bytes, at + 48),
+                    times: [
+                        u64_at(bytes, at + 8),
+                        u64_at(bytes, at + 24),
+                        u64_at(bytes, at + 32),
+                    ],
+                    file_id: u64_at(bytes, at + 96),
+                });
+                let next = u32_at(bytes, at) as usize;
+                if next == 0 {
+                    break;
+                }
+                at += next;
+            }
+            if entries.len() > MOST {
+                return Err(0xFFFF_FFFE);
+            }
+        }
+        Ok(entries)
+    }
+
+    /// [`print_result`] of a directory query, whose failure is an `NTSTATUS`
+    /// (printed in hexadecimal).
+    fn print_dir_query(key: &str, result: Result<String, u32>) {
+        match result {
+            Err(status) => println!("{key}=ERR:{status:#010x}"),
+            ok => print_result(key, ok),
+        }
+    }
+
+    /// The order of a listing as `dots` reports it: `.` and `..` where they
+    /// are listed, every run of other names as one `*`, joined with `,`.
+    fn dot_sequence<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+        let mut out: Vec<&str> = Vec::new();
+        for name in names {
+            let item = if matches!(name, "." | "..") {
+                name
+            } else {
+                "*"
+            };
+            if !(item == "*" && out.last() == Some(&"*")) {
+                out.push(item);
+            }
+        }
+        out.join(",")
+    }
+
+    /// Which object `value` is the value of: `self` (the directory's own
+    /// open reports it), `parent` (its parent's open does), `self=parent`
+    /// (both do), `zero`, or `other`.
+    fn dot_relation<T: PartialEq + Default>(
+        value: &T,
+        own: Option<&T>,
+        parent: Option<&T>,
+    ) -> &'static str {
+        match (Some(value) == own, Some(value) == parent) {
+            (true, true) => "self=parent",
+            (true, false) => "self",
+            (false, true) => "parent",
+            _ if *value == T::default() => "zero",
+            _ => "other",
+        }
+    }
+
+    /// `.` / `..` entry `name` of a listing, as `dots` reports it: its
+    /// attributes, size and allocation size, and whose file id and times it
+    /// carries ([`dot_relation`]); `none` when the listing has no such entry.
+    fn dot_entry(
+        entries: &[DotListed],
+        name: &str,
+        own: Option<&DotOwner>,
+        parent: Option<&DotOwner>,
+    ) -> String {
+        let Some(e) = entries.iter().find(|e| e.name == name) else {
+            return "none".to_string();
+        };
+        format!(
+            "attrs={:#x},size={}/{},id={},times={}",
+            e.attributes,
+            e.size,
+            e.allocation,
+            dot_relation(&e.file_id, own.map(|o| &o.index), parent.map(|p| &p.index)),
+            dot_relation(&e.times, own.map(|o| &o.times), parent.map(|p| &p.times)),
+        )
+    }
+
+    /// The names `FindFirstFileW` / `FindNextFileW` (or, `narrow`, the `A`
+    /// pair) list for `pattern`, in their order, and the `.` / `..` entries'
+    /// attributes, sizes and (creation, last-write) times.
+    #[allow(clippy::type_complexity)]
+    fn dot_find(pattern: &str, narrow: bool) -> Result<Vec<(String, u32, u64, [u64; 2])>, u32> {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn FindNextFileA(find: HANDLE, data: *mut core::ffi::c_void) -> i32;
+        }
+        // WIN32_FIND_DATA{W,A}: the attributes @0, the creation, access and
+        // write times @4/@12/@20, the size @28 (high) / @32 (low), the name
+        // @44 — 260 UTF-16 units or 260 ANSI bytes.
+        let mut data = [0u64; 75];
+        let wide = to_wide(pattern);
+        let ansi: Vec<u8> = pattern.bytes().chain(std::iter::once(0)).collect();
+        // SAFETY: both names are NUL-terminated; `data` is writable for the
+        // 592 bytes of a WIN32_FIND_DATAW (and the 320 of an A one).
+        let h = unsafe {
+            if narrow {
+                FindFirstFileA(ansi.as_ptr(), data.as_mut_ptr().cast())
+            } else {
+                FindFirstFileW(wide.as_ptr(), data.as_mut_ptr().cast())
+            }
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(last_error());
+        }
+        let mut out = Vec::new();
+        loop {
+            // SAFETY: plain bytes of the `u64` storage.
+            let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), 600) };
+            let name = if narrow {
+                let raw = &bytes[44..44 + 260];
+                let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+                String::from_utf8_lossy(&raw[..len]).into_owned()
+            } else {
+                let len = (0..260)
+                    .position(|i| bytes[44 + 2 * i] == 0 && bytes[45 + 2 * i] == 0)
+                    .unwrap_or(260);
+                utf16_at(bytes, 44, len * 2)
+            };
+            out.push((
+                name,
+                u32_at(bytes, 0),
+                (u64::from(u32_at(bytes, 28)) << 32) | u64::from(u32_at(bytes, 32)),
+                [u64_at(bytes, 4), u64_at(bytes, 20)],
+            ));
+            // SAFETY: `h` is a live find handle; `data` is writable.
+            let more = unsafe {
+                if narrow {
+                    FindNextFileA(h, data.as_mut_ptr().cast())
+                } else {
+                    FindNextFileW(h, data.as_mut_ptr().cast())
+                }
+            };
+            if more == 0 || out.len() > 100_000 {
+                break;
+            }
+        }
+        // SAFETY: closes the find handle opened above.
+        unsafe { FindClose(h) };
+        Ok(out)
+    }
+
+    /// `dots <key> <label>=<path>…` — the `.` and `..` entries of each
+    /// directory's listing, as NTFS and ReFS list them in every directory
+    /// but a volume root (`Local-Sandboxing-on-Windows.md` § 1.2; a wildcard
+    /// find of an empty directory succeeds with them,
+    /// <https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-findfirstfilew>).
+    /// Keys `<key>_<label>_…`:
+    ///
+    /// * `FIND`, `FINDA` — the order `FindFirstFileW` / `FindFirstFileA` of
+    ///   `<path>\*` lists in ([`dot_sequence`]), `FIND_DOT`, `FIND_DOTDOT`
+    ///   — those finds' `.` and `..` entries: attributes, size and whose
+    ///   creation and write times they carry;
+    /// * `NT`, `NT_SINGLE` — the order a `FileIdBothDirectoryInformation`
+    ///   scan lists in, filling the buffer and one entry per call;
+    ///   `DOT`, `DOTDOT` — its `.` and `..` entries ([`dot_entry`]);
+    /// * `NOMATCH` — the statuses of the query that starts a scan for a
+    ///   pattern nothing matches and of the one after it;
+    /// * `PAT_<p>` — what a scan for the pattern `.` (`DOT`), `..`
+    ///   (`DOTDOT`), `?` (`Q`), `.*` (`DOTSTAR`) or `*.*`
+    ///   (`STARDOTSTAR`) lists, or its first status.
+    ///
+    /// `<label>=removed:<path>` opens the directory, removes it
+    /// (`RemoveDirectoryW`, `<…>_RMDIR`) and lists it through the open:
+    /// `NT`, `NT_SINGLE`, `DOT`, `DOTDOT` and `NOMATCH`.
+    fn dots(key: &str, items: &[String]) {
+        for item in items {
+            let Some((label, spec)) = item.split_once('=') else {
+                continue;
+            };
+            let k = |what: &str| format!("{key}_{label}_{what}");
+            let (path, removed) = match spec.strip_prefix("removed:") {
+                Some(path) => (path, true),
+                None => (spec, false),
+            };
+            let parent = dot_owner(&dot_parent(path)).ok();
+            let access = FILE_LIST_DIRECTORY_ | FILE_READ_ATTRIBUTES_ | SYNCHRONIZE_;
+            // Every scan on a handle of its own: a handle's search pattern is
+            // the one its first query gave, and only that query reports that
+            // nothing matched (`STATUS_NO_SUCH_FILE`).
+            let open_dir = || open_with(path, access, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS_);
+            let (scan, single, nomatch) = (open_dir(), open_dir(), open_dir());
+            let own = if removed {
+                let wide = to_wide(path);
+                // SAFETY: `wide` is NUL-terminated.
+                print_result(
+                    &k("RMDIR"),
+                    bool_result(unsafe { RemoveDirectoryW(wide.as_ptr()) }),
+                );
+                // What the open of the removed directory reports.
+                scan.as_ref().ok().and_then(|h| dot_owner_of_handle(*h).ok())
+            } else {
+                dot_owner(path).ok()
+            };
+            let listed = scan.and_then(|h| {
+                let entries = dot_scan(h, None, false);
+                // SAFETY: closes the handle opened above.
+                unsafe { CloseHandle(h) };
+                entries
+            });
+            print_dir_query(
+                &k("NT"),
+                listed
+                    .as_ref()
+                    .map(|e| dot_sequence(e.iter().map(|e| e.name.as_str())))
+                    .map_err(|e| *e),
+            );
+            print_dir_query(
+                &k("NT_SINGLE"),
+                single.and_then(|h| {
+                    let entries = dot_scan(h, None, true);
+                    // SAFETY: closes the handle opened above.
+                    unsafe { CloseHandle(h) };
+                    entries.map(|e| dot_sequence(e.iter().map(|e| e.name.as_str())))
+                }),
+            );
+            let entries = listed.unwrap_or_default();
+            println!(
+                "{}={}",
+                k("DOT"),
+                dot_entry(&entries, ".", own.as_ref(), parent.as_ref())
+            );
+            println!(
+                "{}={}",
+                k("DOTDOT"),
+                dot_entry(&entries, "..", own.as_ref(), parent.as_ref())
+            );
+            print_result(
+                &k("NOMATCH"),
+                nomatch.and_then(|h| {
+                    let statuses = nt_query_twice_handle(h, "zz-none*");
+                    // SAFETY: closes the handle opened above.
+                    unsafe { CloseHandle(h) };
+                    statuses
+                }),
+            );
+            if removed {
+                continue;
+            }
+            let pattern = format!(r"{}\*", path.trim_end_matches('\\'));
+            for (what, narrow) in [("FIND", false), ("FINDA", true)] {
+                let found = dot_find(&pattern, narrow);
+                print_result(
+                    &k(what),
+                    found
+                        .as_ref()
+                        .map(|f| dot_sequence(f.iter().map(|e| e.0.as_str())))
+                        .map_err(|e| *e),
+                );
+                if narrow {
+                    continue;
+                }
+                let found = found.unwrap_or_default();
+                for (entry, name) in [("FIND_DOT", "."), ("FIND_DOTDOT", "..")] {
+                    let value = match found.iter().find(|e| e.0 == name) {
+                        Some((_, attributes, size, times)) => {
+                            let pick = |o: &DotOwner| [o.times[0], o.times[1]];
+                            format!(
+                                "attrs={attributes:#x},size={size},times={}",
+                                dot_relation(
+                                    times,
+                                    own.as_ref().map(pick).as_ref(),
+                                    parent.as_ref().map(pick).as_ref()
+                                )
+                            )
+                        }
+                        None => "none".to_string(),
+                    };
+                    println!("{}={value}", k(entry));
+                }
+            }
+            for (what, pattern) in [
+                ("PAT_DOT", "."),
+                ("PAT_DOTDOT", ".."),
+                ("PAT_Q", "?"),
+                ("PAT_DOTSTAR", ".*"),
+                ("PAT_STARDOTSTAR", "*.*"),
+            ] {
+                print_dir_query(
+                    &k(what),
+                    with_handle(
+                        path,
+                        access,
+                        OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS_,
+                        |h| dot_scan(h, Some(pattern), false),
+                    )
+                    .map(|e| dot_sequence(e.iter().map(|e| e.name.as_str()))),
+                );
+            }
+        }
+    }
+
     fn require_guard() -> bool {
         if alias_guard_version().is_some() {
             true
@@ -8451,6 +8885,10 @@ mod win {
             }
             "surviving-handle" => {
                 surviving_handle(&arg(2), &arg(3));
+                std::process::ExitCode::SUCCESS
+            }
+            "dots" => {
+                dots(&arg(2), args.get(3..).unwrap_or_default());
                 std::process::ExitCode::SUCCESS
             }
             "pending-reads" => {

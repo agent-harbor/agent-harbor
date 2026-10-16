@@ -360,6 +360,7 @@ async fn spawn_access_point_handler_with_router(
         executor_router: router,
         // Feature advertisement, not placement: no assignable host.
         host_registry: None,
+        credential_key: None,
     };
 
     let handle = tokio::spawn(async move {

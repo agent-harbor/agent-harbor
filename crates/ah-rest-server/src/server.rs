@@ -283,6 +283,20 @@ impl Server {
         let sweeper = crate::handlers::operations::spawn_orphan_sweeper(state.clone());
         dependency_tasks.push(sweeper.abort_handle());
 
+        // Enabled-Practices EP17: the workspace feed's commit sweep. A startup
+        // pass, then one per `workspace_feed_sweep_interval`: the tracked
+        // branches of every enrolled workspace's repositories, from the
+        // catalog and each workspace's membership, are fetched and their
+        // updates recorded in the workspace log. It runs on the background
+        // login, whose hosted authority on the catalog and the feed tables
+        // ah-migrate converges and the real-hosted boot verifies
+        // (`validate_real_hosted_workspace_feed_sweep_posture`). A server
+        // without a project materializer directory has nothing it could plan
+        // and does not start it.
+        if let Some(sweep) = crate::workspace_feed_sweep::start_commit_sweep(&state) {
+            dependency_tasks.push(sweep.abort_handle());
+        }
+
         // Session-Sharing M9 (item A11): spawn the auto-approval-after-delay
         // reaper.  It ticks every ~10 s and auto-approves any pending
         // `auto_after_delay` proposal whose delay window has elapsed, through the
@@ -314,6 +328,17 @@ impl Server {
             let expiry_sweeper =
                 crate::handlers::login::spawn_login_request_expiry_sweeper(state.clone());
             dependency_tasks.push(expiry_sweeper.abort_handle());
+        }
+
+        // Inbound Email M3: purpose dispatch consumes the inbound message
+        // API's queue for the lifetime of the server. Without it the queue
+        // fills and every later delivery is answered 503. A state built with
+        // its own sink (tests that hold the receiver) has nothing to take.
+        if let Some(receiver) = state.inbound_email.take_receiver() {
+            let dispatcher = std::sync::Arc::new(
+                crate::inbound_email::handlers::production_dispatcher(&state),
+            );
+            dependency_tasks.push(dispatcher.spawn(receiver).abort_handle());
         }
 
         // Email-Channel M3: when an email dispatcher + per-row
@@ -506,7 +531,10 @@ impl Server {
         let state = state;
 
         let acp_gateway = match AcpGateway::bind(config.acp.clone(), state.clone()).await {
-            Ok(gateway) => gateway,
+            // A real-hosted deployment re-verifies ACP callers' live org
+            // membership on the same request pool the REST middleware uses.
+            Ok(gateway) => gateway
+                .with_hosted_request_pool(hosted_cell.as_ref().map(|cell| cell.state.pool.clone())),
             Err(error) => {
                 drop(dependency_tasks);
                 return Err(shutdown_hosted_cell_after_failure(
@@ -1684,6 +1712,19 @@ impl Server {
                 put(handlers::workspaces::enroll_workspace)
                     .delete(handlers::workspaces::unenroll_workspace),
             )
+            // Execution profiles (WA4): pure preview, publication, revisions
+            .route(
+                "/execution-profiles/preview",
+                post(handlers::execution_profiles::preview_execution_profile),
+            )
+            .route(
+                "/execution-profiles/:name/publish",
+                post(handlers::execution_profiles::publish_execution_profile),
+            )
+            .route(
+                "/execution-profile-revisions/:revision",
+                get(handlers::execution_profiles::get_execution_profile_revision),
+            )
             // Drafts
             .route("/drafts", get(handlers::drafts::list_drafts))
             .route("/drafts", post(handlers::drafts::create_draft))
@@ -2174,6 +2215,15 @@ impl Server {
                 "/chat/email/relay-webhook/:secret",
                 post(handlers::email_relay::relay_webhook),
             )
+            // Inbound Email M2: the provider-neutral inbound message API.
+            // Adapters authenticate with their own request signature (the
+            // route is tenant-exempt) and the handler enforces its own,
+            // configurable size limit while streaming the body, so axum's
+            // default 2 MiB extractor limit is lifted here.
+            .route(
+                "/inbound-email/messages",
+                post(handlers::inbound_email::receive_message).layer(DefaultBodyLimit::disable()),
+            )
             // Email-Channel M3: admin listing of quarantined messages.
             .route(
                 "/chat/email/quarantine",
@@ -2278,6 +2328,29 @@ impl Server {
                     put(handlers::vault_objects::put_object)
                         .get(handlers::vault_objects::get_object),
                 )
+        } else {
+            api_routes
+        };
+
+        // OSS single-user API-key login (Self-Hosted-Fleet.md §3.1): the
+        // `ApiKey` → HS256 session exchange and the `refresh_token` grant for
+        // those sessions. Both authenticate their own caller and are
+        // tenant-exempt (see `is_tenant_exempt_path`).
+        //
+        // Single-user open server only. On the real-hosted branch the merged
+        // platform router owns `/api/v1/auth/token` (the hosted OAuth token
+        // endpoint), so mounting it here too would make axum refuse the
+        // overlapping route; a multi-tenant server has no single deployment
+        // owner to issue a session for.
+        let api_routes = if hosted_cell.is_none()
+            && matches!(config.deployment_mode, crate::DeploymentMode::SingleUser)
+        {
+            api_routes
+                .route(
+                    "/auth/api-key/session",
+                    post(handlers::api_key_session::api_key_session),
+                )
+                .route("/auth/token", post(handlers::api_key_session::token_grant))
         } else {
             api_routes
         };
@@ -2871,6 +2944,13 @@ impl Server {
     pub fn workspace_events(&self) -> std::sync::Arc<crate::workspace_events::WorkspaceEvents> {
         self.pending_state.workspace_events.clone()
     }
+
+    /// The instance's side-effect counters (task creation, clones, process
+    /// starts, credential release, subscriptions); see
+    /// [`crate::side_effects`].
+    pub fn side_effects(&self) -> std::sync::Arc<crate::side_effects::SideEffectCounters> {
+        self.pending_state.side_effects.clone()
+    }
 }
 
 /// Build the front-door policy used by the real unified hosted server.
@@ -3048,6 +3128,7 @@ async fn boot_real_hosted_cell(
         PreparedHostedServingParams, boot_prepared_hosted_serving_cell,
     };
     use ah_platform_api::third_party::flags::ThirdPartyFeatureFlagRequest;
+    use ah_platform_api::third_party::relay::topology::RelayStoreTopology;
 
     // The KEK + JWT trust were validated up front; surface a precise error if a
     // caller somehow reached here without them rather than panicking.
@@ -3128,6 +3209,11 @@ async fn boot_real_hosted_cell(
         // added to the params type cannot silently default this one.
         third_party_flags: ThirdPartyFeatureFlagRequest::none(),
         third_party_harness_dir: None,
+        // M26, closing M12 residual 3: the deployment topology the relay's three
+        // per-process stores are sound under. Spelled out rather than defaulted,
+        // because `RelayStoreTopology` has no `Default` — a deployment has to
+        // answer, and this access point serves one process.
+        relay_store_topology: RelayStoreTopology::SingleReplica,
     };
 
     boot_prepared_hosted_serving_cell(params).await.map_err(|err| {
@@ -3288,6 +3374,24 @@ fn validate_security_config(config: &ServerConfig) -> ServerResult<()> {
                 "hosted multi-tenant deployments require an exactly 32-byte AH_ORG_CONTEXT_HMAC_KEY"
                     .to_string(),
             ));
+        }
+        // Every replica verifies the SDK tokens every other replica mints, and
+        // a token outlives a restart, so the key is the deployment's, never a
+        // process's own (`crate::sdk_auth::SdkTokenKey`).
+        if config.platform.sdk_token_key.is_none() {
+            return Err(ServerError::Internal(format!(
+                "hosted multi-tenant deployments require an exactly 32-byte {}",
+                crate::sdk_auth::SDK_TOKEN_HMAC_KEY_ENV
+            )));
+        }
+        // A durable command never carries a credential value: the server
+        // seals it in a grant the executor redeems through its gateway, which
+        // holds the same key (Durable-Execution-State-and-HA.md §4).
+        if config.platform.executor_credential_key.is_none() {
+            return Err(ServerError::Internal(format!(
+                "hosted multi-tenant deployments require an exactly 32-byte {}",
+                ah_local_db::EXECUTOR_CREDENTIAL_KEY_ENV
+            )));
         }
         if config.jwt_secret.as_deref().is_none_or(str::is_empty) {
             return Err(ServerError::Internal(
@@ -4041,16 +4145,23 @@ mod tests {
 
     #[tokio::test]
     async fn server_new_owns_and_aborts_dependency_tasks_on_drop() {
-        let config = ServerConfig {
+        // A project materializer directory of the test's own, so the
+        // workspace feed's commit sweep starts without reading this user's.
+        let materializer_dir = tempfile::tempdir().expect("materializer dir");
+        let mut config = ServerConfig {
             database_path: ":memory:".to_string(),
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             ..ServerConfig::default()
         };
+        config.execution.project_materializer_dir = Some(materializer_dir.path().to_path_buf());
         let server = Server::new(config).await.expect("construct production dependencies");
+        // The sweep also needs the `ah` executable that serves the built-in
+        // materializer; without it the server does not start the sweep.
+        let sweep = usize::from(crate::handlers::execution_profiles::builtin_plain_git().is_some());
         assert_eq!(
             server.dependency_tasks.handles.len(),
-            9,
-            "local Server::new must own the executor, durable-delivery recovery, five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, and the scheduled runner"
+            10 + sweep,
+            "local Server::new must own the executor, durable-delivery recovery, five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the inbound email dispatcher, the scheduled runner, and the workspace feed's commit sweep"
         );
         let handles = server.dependency_tasks.handles.clone();
         assert!(
@@ -4148,7 +4259,9 @@ mod tests {
 
     #[tokio::test]
     async fn branch_maintenance_worker_is_owned_and_aborted_with_server() {
-        let config = ServerConfig {
+        // See `server_new_owns_and_aborts_dependency_tasks_on_drop`.
+        let materializer_dir = tempfile::tempdir().expect("materializer dir");
+        let mut config = ServerConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             starting_point: Some(ah_config_types::starting_point::StartingPointConfig {
                 tracked_refs: Some(vec![ah_config_types::starting_point::TrackedRefConfig {
@@ -4173,6 +4286,7 @@ mod tests {
             }),
             ..ServerConfig::default()
         };
+        config.execution.project_materializer_dir = Some(materializer_dir.path().to_path_buf());
 
         let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
         let mut state = deps.into_state();
@@ -4188,10 +4302,11 @@ mod tests {
             1
         );
 
+        let sweep = usize::from(crate::handlers::execution_profiles::builtin_plain_git().is_some());
         assert_eq!(
             server.dependency_tasks.handles.len(),
-            8,
-            "injected local state must own five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the scheduled runner, and branch maintenance"
+            8 + sweep,
+            "injected local state must own five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the scheduled runner, branch maintenance, and the workspace feed's commit sweep"
         );
         let handles = server.dependency_tasks.handles.clone();
         let branch_handle = handles.last().expect("branch handle is registered last").clone();
@@ -4234,6 +4349,10 @@ mod tests {
                 maintenance_database_url: Some("postgres://jit:p@localhost/db".to_string()),
                 org_context_signer: Some(
                     ah_platform_api::test_support::org_context_signer_for_tests(),
+                ),
+                sdk_token_key: crate::sdk_auth::SdkTokenKey::from_bytes(&[0x51u8; 32]),
+                executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(
+                    &[0x52u8; 32],
                 ),
                 sso_secrets_kek: Some((vec![0x42u8; 32], "validate-test-kek".to_string())),
                 ..Default::default()
@@ -4415,6 +4534,30 @@ mod tests {
             .expect_err("a real-hosted server without the explicit signer must fail closed");
         log.record(&format!("refused={error}"));
         assert!(error.to_string().contains("AH_ORG_CONTEXT_HMAC_KEY"));
+    }
+
+    /// Batch S2: a real-hosted server signs SDK tokens with the deployment's
+    /// key and seals executor credential grants with another; without either
+    /// it refuses to start, naming the variable, rather than falling back to a
+    /// key of its own.
+    #[test]
+    fn missing_sdk_token_or_executor_credential_key_is_refused_without_fallback() {
+        let mut log = TestLog::new(
+            "missing_sdk_token_or_executor_credential_key_is_refused_without_fallback",
+        );
+        let mut config = valid_real_hosted_config();
+        config.platform.sdk_token_key = None;
+        let error = validate_security_config(&config)
+            .expect_err("a real-hosted server without the SDK token key must fail closed");
+        log.record(&format!("no sdk key refused={error}"));
+        assert!(error.to_string().contains("AH_SDK_TOKEN_HMAC_KEY"));
+
+        let mut config = valid_real_hosted_config();
+        config.platform.executor_credential_key = None;
+        let error = validate_security_config(&config)
+            .expect_err("a real-hosted server without the credential key must fail closed");
+        log.record(&format!("no credential key refused={error}"));
+        assert!(error.to_string().contains("AH_EXECUTOR_CREDENTIAL_KEY"));
     }
 
     #[test]

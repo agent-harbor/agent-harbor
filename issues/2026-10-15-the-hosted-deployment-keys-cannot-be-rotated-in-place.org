@@ -1,0 +1,90 @@
+#+TITLE: The hosted deployment keys cannot be rotated in place
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-15
+  :observed_in: agent-harbor @ f9fdc77f5 with Batch S2 applied
+  :area: crates/ah-rest-server/src/sdk_auth.rs, crates/ah-local-db/src/executor_credential_grants.rs, platform/crates/ah-platform-api/src/security.rs, crates/ah-migrate/src/lib.rs
+  :severity: medium (a suspected key leak can only be answered by a flag-day key change that breaks work in flight)
+  :END:
+
+* Observed
+
+  A real-hosted deployment is configured with three deployment-wide
+  symmetric keys, each exactly 32 bytes, read only from the environment, the
+  same on every process that holds it:
+
+  - =AH_ORG_CONTEXT_HMAC_KEY= signs the organization context every request
+    transaction installs (=OrgContextSigner=; the migrator installs the
+    verifying function into the database);
+  - =AH_SDK_TOKEN_HMAC_KEY= signs and verifies the task-scoped SDK tokens
+    (=SdkTokenKey=, Batch S2);
+  - =AH_EXECUTOR_CREDENTIAL_KEY= seals the executor credential grants the
+    REST replicas write and the executor gateways open
+    (=ExecutorCredentialKey=, Batch S2).
+
+  Each process holds exactly one value per key and accepts nothing signed or
+  sealed under any other. Replacing a key is therefore a flag day: every
+  process must restart onto the new value at once, and
+
+  - outstanding SDK tokens stop verifying, so every running manager harness
+    fails its next SDK call (=specs/Task-Orchestration-SDK.md=, "The key has
+    no in-place rotation");
+  - every credential grant sealed under the old key stops opening, so every
+    credentialed command still in flight fails with =credentials_refused=
+    (=docs/PostgreSQL-Deployment.md=);
+  - a process that restarts before or after the others disagrees with them
+    for that interval (signed requests refused, tokens refused, grants
+    refused as =Unseal=).
+
+  Batch S2 deliberately added the two new keys without rotation, consistent
+  with the organization-context key, which has none either.
+
+* Expected
+
+  A deployment can replace any of the three keys without a flag day and
+  without failing work in flight, which is what a credential-rotation
+  runbook (=docs/PostgreSQL-Deployment.md=, "Rotate credentials regularly")
+  needs, and what answering a suspected leak needs.
+
+* Evidence
+
+  Read from the code at f9fdc77f5 with Batch S2 applied: =SdkTokenKey= and
+  =ExecutorCredentialKey= each wrap one 32-byte key read from one
+  environment variable (=crates/ah-rest-server/src/main.rs=,
+  =crates/ah-cli/src/agent/access_point.rs=), and =OrgContextSigner= holds one
+  key (=platform/crates/ah-platform-api/src/security.rs=). The regressions
+  =hosted_byo_sdk_tokens_verify_on_every_replica_and_after_a_restart= (a
+  server with another key answers 401) and
+  =a_credential_grant_is_redeemed_once_by_its_own_executor_while_its_command_is_in_flight=
+  (a gateway with another key opens nothing) show what a changed key does to
+  what the old one produced.
+
+* Suggested direction
+
+  One mechanism for all three keys: a *current* key and an optional
+  *previous* key per variable (e.g. =AH_SDK_TOKEN_HMAC_KEY= plus
+  =AH_SDK_TOKEN_HMAC_KEY_PREVIOUS=), each with a short key id.
+
+  - Sign / seal only with the current key, and record its key id with what it
+    produces (in the SDK token header, in the sealed grant, in the signed
+    organization context).
+  - Verify / open with the key the id names, accepting the previous key as
+    well as the current one; refuse every other id.
+  - Rotation is then two rolling restarts: install the new key as current
+    and the old one as previous everywhere; once everything signed with the
+    old key has expired (SDK tokens and grants live at most 24 hours, the
+    command TTL), drop the previous key.
+  - The organization-context key also lives in the database's verifying
+    function, so its migrator convergence must accept a key pair, and the
+    boot posture checks must pin both.
+  - Boot and the =ah-migrate= preflight validate the previous key exactly as
+    they validate the current one (32 bytes, hex or base64, env-only, never
+    logged).
+
+* Related
+
+  =specs/Hosted-Tenant-Isolation.md=; =specs/Task-Orchestration-SDK.md=;
+  =specs/Durable-Execution-State-and-HA.md= §4, "No long-lived secrets in
+  durable payloads"; =docs/PostgreSQL-Deployment.md=.

@@ -534,18 +534,21 @@ fn render_terminal_content(
     // Get display structure from view model (includes scrolling logic)
     let display_structure = view_model.get_display_structure();
 
+    // A terminal narrower than the gutter (a just-opened pty can report 0x0)
+    // gets a clipped gutter and an empty terminal area, not an underflow panic.
+    let gutter_width = (gutter_width as u16).min(content_area.width);
     let (gutter_area, terminal_area) = match view_model.gutter_config.position {
         GutterPosition::Left => {
             let gutter_rect = Rect {
                 x: content_area.x,
                 y: content_area.y,
-                width: gutter_width as u16,
+                width: gutter_width,
                 height: content_area.height,
             };
             let terminal_rect = Rect {
-                x: content_area.x + gutter_width as u16,
+                x: content_area.x + gutter_width,
                 y: content_area.y,
-                width: content_area.width - gutter_width as u16,
+                width: content_area.width - gutter_width,
                 height: content_area.height,
             };
             (Some(gutter_rect), terminal_rect)
@@ -554,13 +557,13 @@ fn render_terminal_content(
             let terminal_rect = Rect {
                 x: content_area.x,
                 y: content_area.y,
-                width: content_area.width - gutter_width as u16,
+                width: content_area.width - gutter_width,
                 height: content_area.height,
             };
             let gutter_rect = Rect {
-                x: content_area.x + content_area.width - gutter_width as u16,
+                x: content_area.x + content_area.width - gutter_width,
                 y: content_area.y,
-                width: gutter_width as u16,
+                width: gutter_width,
                 height: content_area.height,
             };
             (Some(gutter_rect), terminal_rect)

@@ -28,7 +28,14 @@ toml = { workspace = true }
 utoipa = { version = "5", optional = true }
 
 [dev-dependencies]
+# Asserts the confinement profile constants match the conformance gate's
+# (`sandbox_profiles` tests); ah-sandbox may not depend on this crate.
+ah-sandbox = { workspace = true }
 config-core = { path = "../config-core" }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# sysctlbyname("hw.memsize") for the host-relative sandbox defaults.
+libc = { workspace = true }

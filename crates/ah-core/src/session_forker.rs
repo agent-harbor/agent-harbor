@@ -1331,7 +1331,7 @@ impl SessionForker {
             "current_model_id": session_metadata
                 .model
                 .clone()
-                .unwrap_or_else(|| "grok-composer-2.5-fast".to_string()),
+                .unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("xai")),
             "chat_format_version": 1,
             "forked_from": {
                 "session_id": session_metadata.session_id,

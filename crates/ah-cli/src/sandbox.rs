@@ -14,6 +14,7 @@
 use crate::SubcommandOverrides;
 use crate::tui::FsSnapshotsType;
 use ah_config_types::sandbox::{SandboxConfig, SandboxMode};
+use ah_config_types::sandbox_defaults::{SandboxHostCapacity, resolve_sandbox_config_for_host};
 use ah_fs_snapshots::{
     FsSnapshotProvider, PreparedWorkspace, SnapshotProviderKind, WorkingCopyMode,
 };
@@ -828,7 +829,7 @@ pub struct SandboxRunArgs {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_high: Option<String>,
 
-    /// CPU quota and period (e.g., "80000 100000" for 80% of one core)
+    /// CPU quota and period (e.g., "400000 100000" for four CPUs' worth; no quota by default)
     #[arg(long = "cpu-max")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_max: Option<String>,
@@ -1213,6 +1214,18 @@ impl SandboxRunArgs {
         effective
     }
 
+    /// The effective configuration ([`Self::build_effective_config`]) with every
+    /// unset resource key resolved against `capacity`, through the same
+    /// function every launch path uses
+    /// ([`ah_config_types::sandbox_defaults::resolve_sandbox_config_for_host`]).
+    fn resolved_config(
+        &self,
+        config: Option<&SandboxConfig>,
+        capacity: &SandboxHostCapacity,
+    ) -> SandboxConfig {
+        resolve_sandbox_config_for_host(self.build_effective_config(config), capacity)
+    }
+
     /// Execute the sandbox run command with merged configuration.
     ///
     /// Configuration is merged with precedence: CLI flags > config file > defaults
@@ -1230,13 +1243,14 @@ impl SandboxRunArgs {
             "Sandbox run starting"
         );
 
-        // Build effective configuration by merging CLI args with config file settings
-        let effective_config = self.build_effective_config(config);
+        // Build effective configuration by merging CLI args with config file
+        // settings, then resolve the resource keys nobody set against this host.
+        let effective_config = self.resolved_config(config, &SandboxHostCapacity::detect());
 
         // Validate the effective configuration
         effective_config.validate().map_err(|e| anyhow::anyhow!("{}", e))?;
 
-        // Every Linux sandbox has default PID/CPU limits, so cgroup
+        // Every Linux sandbox has default PID/memory limits, so cgroup
         // enforcement is mandatory even when the caller supplies no explicit
         // limit flags. Delegation happens before preparing a writable
         // workspace, ensuring failure is closed and side-effect free.
@@ -1345,9 +1359,13 @@ impl SandboxRunArgs {
                     view.provider_path().display()
                 ),
             }
-            std::env::set_current_dir(&branch_path).with_context(|| {
-                format!("Failed to chdir into branch view {}", branch_path.display())
-            })?;
+            // A nested launch keeps its cwd inside the branch. Only a launch
+            // from outside the branch enters at the branch root.
+            if !std::env::current_dir()?.starts_with(&branch_path) {
+                std::env::set_current_dir(&branch_path).with_context(|| {
+                    format!("Failed to chdir into branch view {}", branch_path.display())
+                })?;
+            }
             // The branch view already provides isolation; disabling nested
             // snapshotting makes `prepare_writable_workspace` return the branch
             // path in-place with a no-op cleanup token.
@@ -1386,7 +1404,10 @@ impl SandboxRunArgs {
         let blacklist: Vec<PathBuf> =
             effective_config.blacklist_paths.iter().map(PathBuf::from).collect();
         #[allow(unused_variables)]
-        let tmpfs_size = effective_config.effective_tmpfs_size().to_string();
+        let tmpfs_size = effective_config
+            .tmpfs_size
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("sandbox tmpfs-size was not resolved for this host"))?;
         #[allow(unused_variables)]
         let mmap_exec_policy = effective_config.effective_mmap_exec_policy();
         #[allow(unused_variables)]
@@ -1437,8 +1458,37 @@ impl SandboxRunArgs {
             return Err(anyhow::anyhow!("No command specified to run in sandbox"));
         }
 
-        let workspace_path =
-            std::env::current_dir().context("Failed to get current working directory")?;
+        // `dunce::canonicalize`, not `Path::canonicalize`: on Windows the
+        // latter answers in the verbatim `\\?\D:\…` spelling, and the session's
+        // path policy (§ 5.2, `PathPolicyBuilder::workspace`) is compiled from
+        // this path while every path a sandboxed program names is an ordinary
+        // `D:\…` one — so nothing classified as the workspace and every write
+        // to it was refused `ERROR_ACCESS_DENIED` (from 2026-10-14, db3ad1c98).
+        // `dunce` resolves identically and drops the prefix whenever the
+        // result is still a valid ordinary Win32 path; elsewhere it is
+        // `std::fs::canonicalize`.
+        let launch_path = dunce::canonicalize(
+            std::env::current_dir().context("Failed to get current working directory")?,
+        )
+        .context("Failed to resolve launch directory")?;
+        // Snapshot the workspace; preserve the independent launch cwd.
+        // Git pointers cannot expand the workspace into unrelated host paths.
+        #[cfg(target_os = "linux")]
+        let repository_isolation =
+            ah_core::repository_isolation::RepositoryIsolation::discover(&launch_path);
+        #[cfg(target_os = "linux")]
+        let native_source =
+            repository_isolation.as_ref().ok().map(|isolation| isolation.root.clone());
+        #[cfg(not(target_os = "linux"))]
+        let native_source: Option<PathBuf> = None;
+        // Branch context was validated above. Its creation root is the
+        // workspace even when a member declares a nearer workspace marker.
+        let workspace_path = match crate::branch_context::inherited_branch_view()
+            .filter(|view| launch_path.starts_with(view.visible_path()))
+        {
+            Some(view) => view.visible_path().to_path_buf(),
+            None => ah_core::repository_isolation::workspace_root(&launch_path)?,
+        };
 
         // Compile the spec §5.2 path classes for this session.  The
         // policy is attached to the new branch by the AgentHarborFS provider
@@ -1466,9 +1516,70 @@ impl SandboxRunArgs {
             agentharborfs_socket.as_deref(),
             branch_id.as_deref(),
             Some(session_path_policy),
+            native_source.as_deref(),
         )
         .await
         .context("Failed to prepare writable workspace with any provider")?;
+
+        // Native providers use the same workspace boundary as other providers.
+        let workspace_path = match native_source {
+            Some(root)
+                if matches!(
+                    prepared_workspace.provider,
+                    SnapshotProviderKind::Zfs | SnapshotProviderKind::Btrfs
+                ) =>
+            {
+                root
+            }
+            _ => workspace_path,
+        };
+
+        // A native clone holds the worktree and its Git metadata only when
+        // both live on the snapshotted filesystem. Refuse anything else rather
+        // than letting Git write the live metadata, and make every Git link
+        // resolve inside the clone before the view is exposed.
+        //
+        // A boundary that cannot be resolved (a `.git` Git cannot open, a
+        // launch inside a Git directory) is refused by any snapshot: it would
+        // isolate some other repository, or none. Without a snapshot the bind
+        // is the live tree either way, so that launch binds only its directory,
+        // as before, and Git reports the problem itself.
+        #[cfg(target_os = "linux")]
+        let repository_isolation = match repository_isolation {
+            Ok(isolation) => Some(isolation),
+            Err(error) if prepared_workspace.provider == SnapshotProviderKind::Disable => {
+                tracing::warn!(
+                    launch_path = %launch_path.display(),
+                    "binding only the launch directory: {error:#}"
+                );
+                None
+            }
+            Err(error) => {
+                let cleanup = prepared_workspace.cleanup(&workspace_path).await;
+                return combine_sandbox_execution_and_workspace_cleanup(
+                    Err(error.context("Failed to prepare the sandbox's Git repository")),
+                    cleanup,
+                );
+            }
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(isolation) = repository_isolation.as_ref().filter(|_| {
+            matches!(
+                prepared_workspace.provider,
+                SnapshotProviderKind::Zfs | SnapshotProviderKind::Btrfs
+            )
+        }) {
+            if let Err(error) = isolation
+                .check_same_filesystem()
+                .and_then(|()| isolation.relocate(&prepared_workspace.exec_path))
+            {
+                let cleanup = prepared_workspace.cleanup(&workspace_path).await;
+                return combine_sandbox_execution_and_workspace_cleanup(
+                    Err(error.context("Failed to prepare the sandbox's Git repository")),
+                    cleanup,
+                );
+            }
+        }
 
         tracing::info!(
             target: "ah::sandbox::phases",
@@ -1521,27 +1632,27 @@ impl SandboxRunArgs {
         // `ah agent fs snapshot`).
         if let Ok(exe) = std::env::current_exe() {
             if let Some(exe_dir) = exe.parent() {
-                let exe_dir_str = exe_dir.to_string_lossy().to_string();
-                let existing_path = env_vars
-                    .iter()
-                    .find(|(k, _)| k == "PATH")
-                    .map(|(_, v)| v.clone())
-                    .unwrap_or_default();
-                // Use the platform-native PATH separator (`;` on Windows,
-                // `:` elsewhere).  A hard-coded `:` was corrupting Windows
-                // PATH: the prepended entry got fused with the first real
-                // entry across a `;`, dropping that real entry from the
-                // search.  In our setup this dropped the MinGW gcc dir, so
-                // inside-sandbox `gcc` resolved to a stranded `gcc.exe`
-                // shim that cannot find its companion cc1.
-                let sep = if cfg!(windows) { ';' } else { ':' };
-                let new_path = if existing_path.is_empty() {
-                    exe_dir_str
-                } else {
-                    format!("{exe_dir_str}{sep}{existing_path}")
-                };
-                env_vars.retain(|(k, _)| k != "PATH");
-                env_vars.push(("PATH".to_string(), new_path));
+                prepend_to_path_env_var(&mut env_vars, &exe_dir.to_string_lossy(), cfg!(windows));
+            }
+        }
+        // A `PATH` past cmd.exe's limit breaks every bare-name command a
+        // `cmd /c` script runs ("'ping' is not recognized"), inside the
+        // sandbox exactly as on the host. Name the cause in the log instead
+        // of leaving the child's error to be misread as a sandbox defect.
+        #[cfg(windows)]
+        if let Some((name, value)) =
+            env_vars.iter().find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+        {
+            let chars = value.encode_utf16().count();
+            if chars > CMD_EXE_MAX_SEARCHABLE_PATH_CHARS {
+                tracing::warn!(
+                    variable = %name,
+                    chars,
+                    limit = CMD_EXE_MAX_SEARCHABLE_PATH_CHARS,
+                    "the sandboxed command's PATH is longer than cmd.exe can search; \
+                     bare command names run through cmd.exe will not be found \
+                     (shorten the host PATH: remove duplicate and missing entries)"
+                );
             }
         }
 
@@ -1682,15 +1793,35 @@ impl SandboxRunArgs {
                         SnapshotProviderKind::Zfs | SnapshotProviderKind::Btrfs
                     ) =>
                 {
+                    // `exec_dir` is the snapshot of the repository boundary
+                    // (`workspace_path`); the plan is made for the launch
+                    // directory inside it. A narrow plan (a Btrfs snapshot)
+                    // would leave the boundary's Git metadata the host's, so
+                    // it presents the whole boundary instead.
+                    let live_paths = crate::branch_context::launcher_live_paths();
                     crate::branch_context::read_mount_table()
                         .and_then(|mounts| {
-                            plan_sandbox_view_binding(
+                            let launch_exec =
+                                exec_dir.join(launch_path.strip_prefix(&workspace_path)?);
+                            let binding = plan_sandbox_view_binding(
+                                &launch_exec,
+                                &launch_path,
+                                &mounts,
+                                &live_paths,
+                                &effective_config,
+                            )?;
+                            if workspace_path.starts_with(&binding.bind_target) {
+                                return Ok(binding);
+                            }
+                            let mut boundary = plan_sandbox_view_binding(
                                 &exec_dir,
                                 &workspace_path,
                                 &mounts,
-                                &crate::branch_context::launcher_live_paths(),
+                                &live_paths,
                                 &effective_config,
-                            )
+                            )?;
+                            boundary.working_dir = launch_path.clone();
+                            Ok(boundary)
                         })
                         .map(|binding| Some((binding, Some(cleanup_token.clone()))))
                 }
@@ -1699,8 +1830,12 @@ impl SandboxRunArgs {
             .and_then(|planned| {
                 planned
                     .map(|(binding, id)| {
-                        crate::branch_context::overlay_for_binding(&binding, id)
-                            .map(|overlay| (binding.working_dir.clone(), overlay))
+                        crate::branch_context::overlay_for_binding(&binding, id).map(|overlay| {
+                            // Bind the branch's whole source directory writable;
+                            // the overlay supplies the same snapshot for all members.
+                            let git_binds = vec![workspace_path.clone()];
+                            (git_binds, binding.working_dir.clone(), overlay)
+                        })
                     })
                     .transpose()
             });
@@ -1714,8 +1849,10 @@ impl SandboxRunArgs {
                 }
             };
 
-            let (sandbox_working_dir, agentharborfs_overlay_config) =
-                if let Some((working_dir, overlay)) = snapshot_binding {
+            // The launch directory is the writable workspace and the cwd; the
+            // Git metadata outside it is bound beside it.
+            let (git_binds, sandbox_working_dir, agentharborfs_overlay_config) =
+                if let Some((git_binds, working_dir, overlay)) = snapshot_binding {
                     tracing::info!(
                         target: "ah::sandbox::snapshot",
                         bind_source = %overlay.branch_view_path,
@@ -1725,7 +1862,7 @@ impl SandboxRunArgs {
                         provider = ?provider_kind,
                         "Configuring path-preserving snapshot bind-mount"
                     );
-                    (working_dir, Some(overlay))
+                    (git_binds, working_dir, Some(overlay))
                 } else if workspace_path != exec_dir {
                     if provider_kind == SnapshotProviderKind::AgentHarborFs {
                         tracing::info!(
@@ -1745,12 +1882,11 @@ impl SandboxRunArgs {
                             fuse_mount_path: fuse_mount_root.to_string_lossy().to_string(),
                             branch_view_path: exec_dir.to_string_lossy().to_string(),
                             branch_id: None, // Could extract from cleanup_token if needed
-                            bind_target: None,
+                            bind_target: Some(workspace_path.to_string_lossy().into_owned()),
                             carried_host_paths: Vec::new(),
                         });
 
-                        // Use original workspace path as working directory
-                        (workspace_path.clone(), config)
+                        (vec![workspace_path.clone()], launch_path.clone(), config)
                     } else if provider_kind == SnapshotProviderKind::Git {
                         // Git worktrees are self-contained directories with a .git file
                         // pointing to the parent repo. Use the worktree directly as the
@@ -1762,7 +1898,7 @@ impl SandboxRunArgs {
                             provider = ?provider_kind,
                             "Using git worktree directly as working directory"
                         );
-                        (exec_dir.clone(), None)
+                        (Vec::new(), exec_dir.clone(), None)
                     } else {
                         // ZFS and Btrfs were planned above; any other provider whose
                         // copy sits elsewhere is bound over the launch directory.
@@ -1784,13 +1920,20 @@ impl SandboxRunArgs {
                         });
 
                         // Use original workspace path as working directory
-                        (workspace_path.clone(), config)
+                        (vec![workspace_path.clone()], launch_path.clone(), config)
                     }
                 } else {
-                    // Workspace is already inside the snapshot mount
-                    // (no bind mount needed - access the mount directly)
-                    (exec_dir.clone(), None)
+                    // The workspace is the live tree (`--fs-snapshots disable`
+                    // or an in-place provider): its Git metadata is the host's,
+                    // bound only as `live_git_binds` allows.
+                    let git_binds = live_git_binds(&launch_path, Some(&provider_kind));
+                    (
+                        git_binds,
+                        exec_dir.join(launch_path.strip_prefix(&workspace_path)?),
+                        None,
+                    )
                 };
+            let mount_rw: Vec<PathBuf> = mount_rw.iter().cloned().chain(git_binds).collect();
 
             tracing::info!(
                 workspace_path = %sandbox_working_dir.display(),
@@ -1822,6 +1965,7 @@ impl SandboxRunArgs {
                 cgroup: cgroup_config,
                 static_mode: effective_config.effective_mode() == SandboxMode::Static,
                 blacklist: &blacklist,
+                ipc_endpoint_dirs: &ah_endpoint_dirs_from_env(),
             })?
             .with_process_config({
                 // Build sandbox context file so `ah agent fs snapshot` inside the
@@ -1963,9 +2107,9 @@ impl SandboxRunArgs {
                     FsSnapshotsType::AgentHarborFsInterpose | FsSnapshotsType::AgentHarborFs
                 );
             let process_workdir = if is_agentharborfs_interpose {
-                workspace_path.clone()
+                launch_path.clone()
             } else {
-                exec_dir.clone()
+                exec_dir.join(launch_path.strip_prefix(&workspace_path)?)
             };
             ah_core::child_working_dir::set_child_pwd_env_var(&mut env_vars, &process_workdir);
             std::env::set_var(ah_core::child_working_dir::PWD_ENV, &process_workdir);
@@ -2694,9 +2838,9 @@ impl SandboxRunArgs {
             //      the safety-net drive-letter redirect installed below.
             let use_workspace_cwd = winfsp_overlay_map.is_some() || agentharborfs_windows_mode;
             let sandbox_working_dir = if use_workspace_cwd {
-                workspace_path.clone()
+                launch_path.clone()
             } else {
-                exec_dir.clone()
+                exec_dir.join(launch_path.strip_prefix(&workspace_path)?)
             };
 
             tracing::info!(
@@ -3429,6 +3573,7 @@ pub async fn prepare_workspace_with_fallback(
         agentharborfs_socket,
         branch_id,
         None,
+        None,
     )
     .await?
     .into_workspace())
@@ -3528,7 +3673,10 @@ async fn prepare_workspace_with_fallback_owned(
     agentharborfs_socket: Option<&std::path::Path>,
     branch_id: Option<&str>,
     path_policy: Option<agentharborfs_core::PathPolicyConfig>,
+    native_source: Option<&Path>,
 ) -> Result<SandboxPreparedWorkspace> {
+    // Providers receive the whole workspace, independently of the launch cwd.
+    let native_source = native_source.unwrap_or(workspace_path);
     let fs_provider = convert_fs_snapshots_type(fs_snapshots);
     // Handle explicit provider selection or auto-detection
     match fs_provider {
@@ -4013,6 +4161,7 @@ async fn prepare_workspace_with_fallback_owned(
         FsProviderArg::Zfs => {
             #[cfg(feature = "zfs")]
             {
+                let workspace_path = native_source;
                 tracing::info!("Trying ZFS provider (explicitly requested)");
                 let provider = ah_fs_snapshots::ZfsProvider::new();
                 let capabilities = provider.detect_capabilities(workspace_path);
@@ -4043,6 +4192,7 @@ async fn prepare_workspace_with_fallback_owned(
         FsProviderArg::Btrfs => {
             #[cfg(feature = "btrfs")]
             {
+                let workspace_path = native_source;
                 tracing::info!("Trying Btrfs provider (explicitly requested)");
                 let provider = ah_fs_snapshots::BtrfsProvider::new();
                 let capabilities = provider.detect_capabilities(workspace_path);
@@ -4208,6 +4358,7 @@ async fn prepare_workspace_with_fallback_owned(
 
             #[cfg(feature = "zfs")]
             {
+                let workspace_path = native_source;
                 tracing::debug!("Trying ZFS provider (auto mode)");
                 let provider = ah_fs_snapshots::ZfsProvider::new();
                 let capabilities = provider.detect_capabilities(workspace_path);
@@ -4233,6 +4384,7 @@ async fn prepare_workspace_with_fallback_owned(
 
             #[cfg(feature = "btrfs")]
             {
+                let workspace_path = native_source;
                 tracing::debug!("Trying Btrfs provider (auto mode)");
                 let provider = ah_fs_snapshots::BtrfsProvider::new();
                 let capabilities = provider.detect_capabilities(workspace_path);
@@ -4329,6 +4481,41 @@ pub(crate) fn plan_sandbox_view_binding(
     crate::branch_context::plan_view_binding(exec_path, source_path, mounts, live_paths, &rw_paths)
 }
 
+/// Writable workspace for an in-place launch or a launch already inside a
+/// branch. A verified branch root takes precedence over workspace markers.
+/// Git metadata outside that root is never added as another writable bind.
+#[cfg(target_os = "linux")]
+pub fn live_git_binds(working_dir: &Path, provider: Option<&SnapshotProviderKind>) -> Vec<PathBuf> {
+    let canonical_cwd = working_dir.canonicalize().unwrap_or_else(|_| working_dir.to_path_buf());
+    let working_dir = canonical_cwd.as_path();
+    if let Some(view) = crate::branch_context::inherited_branch_view() {
+        if working_dir.starts_with(view.visible_path())
+            && crate::branch_context::claim_presence(&view)
+                == crate::branch_context::ViewPresence::Inside
+        {
+            return vec![view.visible_path().to_path_buf()];
+        }
+    }
+    // A managed Git snapshot is its worktree, even when its cache happens
+    // to live below a source workspace marker. Its primary/shadow metadata
+    // remains outside that view and must not become writable.
+    if provider == Some(&SnapshotProviderKind::Git)
+        || ah_fs_snapshots::GitProvider::new().owns_path(working_dir)
+    {
+        return ah_core::repository_isolation::usable_worktree(working_dir)
+            .ok()
+            .flatten()
+            .map(|root| vec![root])
+            .unwrap_or_else(|| vec![working_dir.to_path_buf()]);
+    }
+    ah_core::repository_isolation::workspace_root(working_dir)
+        .map(|root| vec![root])
+        .unwrap_or_else(|error| {
+            tracing::warn!(working_dir = %working_dir.display(), "cannot resolve workspace: {error:#}");
+            vec![working_dir.to_path_buf()]
+        })
+}
+
 /// Create a sandbox instance configured from CLI parameters
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
@@ -4340,6 +4527,7 @@ pub struct SandboxArgs<'a> {
     pub seccomp_debug: bool,
     pub mount_rw: &'a [PathBuf],
     pub overlay: &'a [PathBuf],
+    /// The process cwd, bound writable; `mount_rw` also binds the workspace.
     pub working_dir: Option<&'a Path>,
     /// Size limit for isolated /tmp tmpfs mount (e.g., "256m", "1G").
     /// Set to "0" to disable /tmp isolation entirely.
@@ -4355,6 +4543,42 @@ pub struct SandboxArgs<'a> {
     pub static_mode: bool,
     /// Paths hidden inside the sandbox in static mode (`--blacklist`).
     pub blacklist: &'a [PathBuf],
+    /// Directories of the Agent Harbor endpoints the workload connects to
+    /// (see [`ah_endpoint_dirs_from_env`]): carried into the sandbox and
+    /// sealed read-only in every posture.
+    pub ipc_endpoint_dirs: &'a [PathBuf],
+}
+
+/// Environment variables naming an Agent Harbor socket a sandboxed workload
+/// connects to — the task manager's, the command-trace server's and the
+/// recorder's session socket.
+#[cfg(target_os = "linux")]
+pub(crate) const AH_ENDPOINT_ENV_VARS: &[&str] = &[
+    "AH_TASK_MANAGER_SOCKET",
+    "AH_CMDTRACE_SOCKET",
+    "AH_CMDTRACE_SESSION_SOCKET",
+    "AH_CMDTRACE_PARENT_SOCKET",
+    // The session's own scoped endpoints next to the task-manager socket:
+    // only the endpoint directories named here stay visible in its directory.
+    "AH_RECORDER_IPC_SOCKET",
+    "AH_NOTIFICATION_SOCKET",
+];
+
+/// The directories of the endpoints [`AH_ENDPOINT_ENV_VARS`] name in this
+/// process's environment.
+///
+/// `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.1: every posture
+/// hides the host session runtime directory, where these sockets normally
+/// live, and an endpoint's directory is carried across read-only, so the
+/// workload can connect to the socket but never bind one in its place.
+#[cfg(target_os = "linux")]
+pub(crate) fn ah_endpoint_dirs_from_env() -> Vec<PathBuf> {
+    AH_ENDPOINT_ENV_VARS
+        .iter()
+        .filter_map(std::env::var_os)
+        .filter_map(|socket| PathBuf::from(socket).parent().map(Path::to_path_buf))
+        .filter(|dir| dir.is_absolute())
+        .collect()
 }
 
 // New API with single config struct to reduce argument count
@@ -4481,6 +4705,22 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
         fs_config.overlay_paths.push(path.to_string_lossy().to_string());
     }
 
+    fs_config.ipc_endpoint_dirs =
+        args.ipc_endpoint_dirs.iter().map(|p| p.to_string_lossy().to_string()).collect();
+    // Every posture hides the host's `/run`, where the fs-snapshots daemon
+    // listens. An agent's snapshot hooks run `ah agent fs snapshot` inside
+    // its dynamic-posture sandbox, so that posture carries the daemon's
+    // directory across, read-only; static mode does not (spec §5.4.1).
+    if !args.static_mode {
+        if let Some(dir) = ah_domain_types::DaemonPaths::default()
+            .socket_path()
+            .parent()
+            .filter(|dir| dir.is_absolute())
+        {
+            fs_config.ipc_endpoint_dirs.push(dir.to_string_lossy().to_string());
+        }
+    }
+
     // Static mode seals $HOME read-only. Keep toolchains working by giving
     // their well-known cache directories an ephemeral copy-on-write overlay:
     // host contents stay readable, writes are discarded at exit and never
@@ -4528,8 +4768,27 @@ pub fn create_sandbox_from_args(
         mount_rw,
         overlay,
         working_dir,
+        &ah_endpoint_dirs_from_env(),
         acquire_delegated_cgroup_root()?,
     )
+}
+
+/// The cgroup limits and `/tmp` size of an `ah agent start` sandbox: the
+/// `[sandbox]` defaults resolved against `capacity`, through the same function
+/// every launch path uses. `ah agent start` does not read `[sandbox]` limits
+/// from configuration yet (Sandbox Profiles SBP-M3 moves it onto the resolved
+/// `SandboxSpec`), so every resource key takes its host-relative default.
+#[cfg(target_os = "linux")]
+fn host_default_resources(
+    delegated_cgroup_root: PathBuf,
+    capacity: &SandboxHostCapacity,
+) -> Result<(CgroupConfig, String)> {
+    let resolved = resolve_sandbox_config_for_host(SandboxConfig::default(), capacity);
+    let cgroup = cgroup_config_for_limits(delegated_cgroup_root, &resolved.effective_limits())?;
+    let tmpfs_size = resolved
+        .tmpfs_size
+        .ok_or_else(|| anyhow::anyhow!("sandbox tmpfs-size was not resolved for this host"))?;
+    Ok((cgroup, tmpfs_size))
 }
 
 /// Build the local namespace sandbox from an already-acquired delegated cgroup.
@@ -4549,12 +4808,11 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
     mount_rw: &[PathBuf],
     overlay: &[PathBuf],
     working_dir: Option<&Path>,
+    ipc_endpoint_dirs: &[PathBuf],
     delegated_cgroup_root: PathBuf,
 ) -> Result<sandbox_core::Sandbox> {
-    let cgroup = cgroup_config_for_limits(
-        delegated_cgroup_root,
-        &ah_config_types::sandbox::SandboxLimits::default(),
-    )?;
+    let (cgroup, tmpfs_size) =
+        host_default_resources(delegated_cgroup_root, &SandboxHostCapacity::detect())?;
     create_sandbox(SandboxArgs {
         allow_network,
         allow_containers,
@@ -4564,12 +4822,13 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
         mount_rw,
         overlay,
         working_dir,
-        tmpfs_size: None,
+        tmpfs_size: Some(&tmpfs_size),
         cgroup,
         // `ah agent start` runs interactive agents that keep state under
         // $HOME; they use the dynamic posture (spec §5.4.1, last paragraph).
         static_mode: false,
         blacklist: &[],
+        ipc_endpoint_dirs,
     })
 }
 
@@ -5368,6 +5627,7 @@ fn external_pty_relay_recorder_config(
     output_buffer: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
 ) -> ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
     ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
+        before_teardown: None,
         command: String::new(), // Not used for external PTY mode
         args: Vec::new(),
         env_vars: Vec::new(),
@@ -7235,6 +7495,110 @@ fn set_child_pwd_to_working_dir(env_vars: &mut Vec<(String, String)>, working_di
     ah_core::child_working_dir::set_child_pwd_env_var(env_vars, working_dir);
 }
 
+/// The longest `PATH` value `cmd.exe` can still search, in characters.
+///
+/// `cmd.exe` caps a command line and a variable expansion at 8191
+/// characters (<https://learn.microsoft.com/en-us/troubleshoot/windows-client/shell-experience/command-line-string-limitation>),
+/// and its command search gives up *entirely* — every bare name, even
+/// `ping` in System32, reports "is not recognized" — once `PATH` is longer.
+/// Measured 2026-10-13: an 8191-character `PATH` still resolves `ping`, an
+/// 8192-character one does not. Used only for diagnostics: the sandbox
+/// hands its child the host's `PATH` (§ 1.2 of
+/// `specs/Sandboxing/Local-Sandboxing-on-Windows.md`) and never truncates it.
+#[cfg(windows)]
+const CMD_EXE_MAX_SEARCHABLE_PATH_CHARS: usize = 8191;
+
+/// Prepend `dir` to the `PATH` variable in `env_vars`, the environment a
+/// sandboxed child will receive.
+///
+/// `windows` selects the platform's rules (a parameter rather than
+/// `cfg!(windows)` so both sets are unit-tested on every host):
+///
+/// - **Variable names are case-insensitive on Windows**
+///   (<https://learn.microsoft.com/en-us/windows/win32/procthread/environment-variables>).
+///   A parent started from Explorer, `cmd.exe` or PowerShell carries the
+///   variable as `Path`, not `PATH`. Matching only `PATH` used to miss it,
+///   so the child received *two* entries — `Path=<host PATH>` and
+///   `PATH=<dir>` — and which one a program saw depended on how it read its
+///   environment block. The existing variable is updated in place, under the
+///   parent's own spelling, and any other spelling of it is dropped.
+/// - **An entry is never duplicated.** When `dir` is already on `PATH`
+///   (under any spelling the platform's search treats as the same
+///   directory), that occurrence is moved to the front rather than a second
+///   copy added. Lookup order is identical — the first occurrence wins
+///   either way — and the child's `PATH` stays exactly as long as the
+///   host's, so the sandbox cannot be what pushes it past `cmd.exe`'s
+///   search limit (`CMD_EXE_MAX_SEARCHABLE_PATH_CHARS`).
+fn prepend_to_path_env_var(env_vars: &mut Vec<(String, String)>, dir: &str, windows: bool) {
+    let is_path_name = |name: &str| {
+        if windows {
+            name.eq_ignore_ascii_case("PATH")
+        } else {
+            name == "PATH"
+        }
+    };
+    let Some(index) = env_vars.iter().position(|(name, _)| is_path_name(name)) else {
+        env_vars.push(("PATH".to_string(), dir.to_string()));
+        return;
+    };
+    let name = env_vars[index].0.clone();
+    let new_value = prepend_path_list_entry(&env_vars[index].1, dir, windows);
+    // Drop every spelling of the variable, then re-add it once under the
+    // parent's own name at its original position.
+    env_vars.retain(|(key, _)| !is_path_name(key));
+    env_vars.insert(index.min(env_vars.len()), (name, new_value));
+}
+
+/// `dir` followed by the entries of the search-path list `existing` that do
+/// not name the same directory (see [`prepend_to_path_env_var`]). Empty
+/// entries are kept: on Unix an empty entry means the current directory.
+fn prepend_path_list_entry(existing: &str, dir: &str, windows: bool) -> String {
+    // Windows' separator is `;` and Unix's `:` — a hard-coded `:` once fused
+    // the prepended entry with the first real Windows entry and dropped it
+    // from the search.
+    let sep = if windows { ';' } else { ':' };
+    if existing.is_empty() {
+        return dir.to_string();
+    }
+    let key = |entry: &str| path_list_entry_key(entry, windows);
+    let dir_key = key(dir);
+    let mut out = String::with_capacity(dir.len() + 1 + existing.len());
+    out.push_str(dir);
+    for entry in existing.split(sep) {
+        if !entry.is_empty() && key(entry) == dir_key {
+            continue;
+        }
+        out.push(sep);
+        out.push_str(entry);
+    }
+    out
+}
+
+/// The form under which the platform's search treats two `PATH` entries as
+/// the same directory: on Windows, case-insensitive, with `/` and `\`
+/// equivalent and trailing separators ignored; on Unix, byte-exact apart
+/// from trailing `/`.
+fn path_list_entry_key(entry: &str, windows: bool) -> String {
+    if windows {
+        let normalized = entry.replace('/', "\\").to_ascii_lowercase();
+        let trimmed = normalized.trim_end_matches('\\');
+        // `C:\` must not become `C:`, which is drive-relative (the current
+        // directory on C:), i.e. a different entry.
+        if trimmed.is_empty() || trimmed.ends_with(':') {
+            normalized
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        let trimmed = entry.trim_end_matches('/');
+        if trimmed.is_empty() {
+            entry.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
 /// Parse a boolean flag string (yes/no, true/false, 1/0)
 pub fn parse_bool_flag(s: &str) -> Result<bool> {
     match s.to_lowercase().as_str() {
@@ -7800,6 +8164,103 @@ mod tests {
         );
     }
 
+    /// Regression (agent-harbor-pm `issues/2026-10-12-the-backstore-lifecycle-
+    /// tests-sandboxed-cmd-cannot-find-ping-under-nextest.md`): a parent whose
+    /// variable is spelled `Path` — the Windows default outside MSYS — must
+    /// not hand the child a second, `PATH=<ah dir>`-only entry.
+    #[test]
+    fn windows_path_prepend_updates_the_parents_own_spelling_once() {
+        let mut env_vars = vec![
+            (
+                "ComSpec".to_string(),
+                r"C:\WINDOWS\system32\cmd.exe".to_string(),
+            ),
+            (
+                "Path".to_string(),
+                r"C:\WINDOWS\system32;C:\WINDOWS".to_string(),
+            ),
+            ("TEMP".to_string(), r"C:\t".to_string()),
+        ];
+        prepend_to_path_env_var(&mut env_vars, r"C:\ah\bin", true);
+        let path_entries: Vec<&(String, String)> =
+            env_vars.iter().filter(|(name, _)| name.eq_ignore_ascii_case("PATH")).collect();
+        assert_eq!(
+            path_entries,
+            vec![&(
+                "Path".to_string(),
+                r"C:\ah\bin;C:\WINDOWS\system32;C:\WINDOWS".to_string()
+            )],
+            "exactly one PATH variable, under the parent's spelling, carrying the host entries"
+        );
+        assert_eq!(
+            env_vars.len(),
+            3,
+            "unrelated variables are kept: {env_vars:?}"
+        );
+    }
+
+    /// Regression (same issue): when the `ah` directory is already on `PATH`
+    /// (as under nextest, which puts the target dir there, in a different
+    /// spelling), the sandbox must not lengthen `PATH` with a duplicate — it
+    /// moves the entry to the front instead.
+    #[test]
+    fn windows_path_prepend_moves_an_existing_entry_instead_of_duplicating_it() {
+        let host = r"C:/ah-targets/t\debug\deps;C:/ah-targets/t\debug\;C:\WINDOWS\system32";
+        let mut env_vars = vec![("PATH".to_string(), host.to_string())];
+        prepend_to_path_env_var(&mut env_vars, r"C:\AH-TARGETS\t\debug", true);
+        assert_eq!(
+            env_vars,
+            vec![(
+                "PATH".to_string(),
+                r"C:\AH-TARGETS\t\debug;C:/ah-targets/t\debug\deps;C:\WINDOWS\system32".to_string()
+            )]
+        );
+        assert!(
+            env_vars[0].1.len() <= host.len(),
+            "the child's PATH must not be longer than the host's when the entry was present"
+        );
+    }
+
+    #[test]
+    fn path_prepend_keeps_unix_semantics() {
+        // Case matters on Unix, an empty entry (current directory) is kept,
+        // and a `Path` variable is a different variable.
+        let mut env_vars = vec![
+            ("Path".to_string(), "/unrelated".to_string()),
+            (
+                "PATH".to_string(),
+                "/opt/AH/bin:/usr/bin::/opt/ah/bin/".to_string(),
+            ),
+        ];
+        prepend_to_path_env_var(&mut env_vars, "/opt/ah/bin", false);
+        assert_eq!(
+            env_vars,
+            vec![
+                ("Path".to_string(), "/unrelated".to_string()),
+                (
+                    "PATH".to_string(),
+                    "/opt/ah/bin:/opt/AH/bin:/usr/bin:".to_string()
+                ),
+            ]
+        );
+        let mut empty = Vec::new();
+        prepend_to_path_env_var(&mut empty, "/opt/ah/bin", false);
+        assert_eq!(empty, vec![("PATH".to_string(), "/opt/ah/bin".to_string())]);
+    }
+
+    #[test]
+    fn windows_path_entry_identity_keeps_drive_roots_distinct_from_drive_relative() {
+        assert_eq!(path_list_entry_key(r"C:\", true), r"c:\");
+        assert_ne!(
+            path_list_entry_key(r"C:\", true),
+            path_list_entry_key("C:", true)
+        );
+        assert_eq!(
+            path_list_entry_key(r"C:/Windows/System32/", true),
+            path_list_entry_key(r"c:\windows\system32", true)
+        );
+    }
+
     #[test]
     fn child_pwd_tracks_sandbox_working_dir() {
         let mut env_vars = vec![
@@ -8226,6 +8687,77 @@ mod tests {
         assert_eq!(config.memory.max, Some(1024 * 1024 * 1024));
         assert_eq!(config.memory.swap_max, Some(0));
         assert_eq!(config.cpu.max.as_deref(), Some("25000 100000"));
+    }
+
+    /// The incident host (24 CPUs, 128 GiB): what the local CLI launch paths
+    /// hand sandbox-core when nothing sets a limit.
+    #[cfg(target_os = "linux")]
+    fn incident_host() -> SandboxHostCapacity {
+        SandboxHostCapacity {
+            available_cpus: Some(24),
+            physical_memory_bytes: Some(128 << 30),
+        }
+    }
+
+    /// `ah agent start` (and `ah claude` / `ah codex`, which launch through it)
+    /// gives its sandbox host-relative limits: no CPU quota — before the fix
+    /// every agent sandbox got `cpu.max = 80000 100000`, 80% of one core — and
+    /// 80% of host memory, 256 PIDs per CPU, and a `/tmp` of half the memory
+    /// budget instead of 256 MiB.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agent_start_sandbox_gets_host_relative_resource_defaults() {
+        let (cgroup, tmpfs_size) =
+            host_default_resources(PathBuf::from("/delegated"), &incident_host())
+                .expect("resolve agent sandbox resources");
+        let memory_max = (128u64 << 30) * 8 / 10;
+        assert_eq!(cgroup.cpu.max, None, "no cpu.max quota by default");
+        assert_eq!(cgroup.memory.max, Some(memory_max));
+        assert_eq!(cgroup.memory.high, None);
+        assert_eq!(cgroup.memory.swap_max, Some(0));
+        assert_eq!(cgroup.pids.max, Some(24 * 256));
+        assert_eq!(tmpfs_size, (memory_max / 2).to_string());
+    }
+
+    /// `ah sandbox run` resolves the same defaults, and explicit values — from
+    /// the configuration file or from flags — win over them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_run_resolves_host_defaults_and_keeps_explicit_values() {
+        let args = sandbox_run_args_for_test();
+        let resolved = args.resolved_config(None, &incident_host());
+        resolved.validate().expect("resolved defaults validate");
+        let cgroup =
+            cgroup_config_for_limits(PathBuf::from("/delegated"), &resolved.effective_limits())
+                .expect("translate resolved limits");
+        let (agent_cgroup, agent_tmpfs) =
+            host_default_resources(PathBuf::from("/delegated"), &incident_host())
+                .expect("resolve agent sandbox resources");
+        assert_eq!(
+            cgroup, agent_cgroup,
+            "both CLI launch paths share one default policy"
+        );
+        assert_eq!(resolved.tmpfs_size.as_deref(), Some(agent_tmpfs.as_str()));
+
+        let file = SandboxConfig {
+            tmpfs_size: Some("1g".to_string()),
+            limits: Some(ah_config_types::sandbox::SandboxLimits {
+                cpu_max: Some("400000 100000".to_string()),
+                pids_max: Some(4096),
+                ..Default::default()
+            }),
+            ..SandboxConfig::default()
+        };
+        let mut args = sandbox_run_args_for_test();
+        args.memory_max = Some("8g".to_string());
+        let resolved = args.resolved_config(Some(&file), &incident_host());
+        let cgroup =
+            cgroup_config_for_limits(PathBuf::from("/delegated"), &resolved.effective_limits())
+                .expect("translate explicit limits");
+        assert_eq!(cgroup.cpu.max.as_deref(), Some("400000 100000"));
+        assert_eq!(cgroup.pids.max, Some(4096));
+        assert_eq!(cgroup.memory.max, Some(8 << 30));
+        assert_eq!(resolved.tmpfs_size.as_deref(), Some("1g"));
     }
 
     #[cfg(target_os = "linux")]

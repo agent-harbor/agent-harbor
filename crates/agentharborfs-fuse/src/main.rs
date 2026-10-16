@@ -87,8 +87,13 @@ struct Args {
     #[arg(long)]
     workspace_root: Option<PathBuf>,
 
-    /// Backstore mode override (no-`--config` path).  Default: `hostfs`.
-    #[arg(long, value_parser = ["hostfs", "in-memory"])]
+    /// Backstore mode (no-`--config` path).  `persistent` (default): a
+    /// store at `--backstore-root` (default
+    /// `agentharborfs_core::config::default_backstore_root(<workspace>)`)
+    /// whose snapshots and branches the next host on the same root reopens.
+    /// `hostfs`: a scratch HostFs directory there.  `in-memory`: scratch, in
+    /// RAM.
+    #[arg(long, value_parser = ["persistent", "hostfs", "in-memory"])]
     backstore: Option<String>,
 
     /// Backstore root override (default:
@@ -145,9 +150,18 @@ fn load_config(args: &Args) -> Result<FsConfig> {
 
     let mut config = FsConfig::for_workspace(&workspace);
 
-    match args.backstore.as_deref().unwrap_or("hostfs") {
+    match args.backstore.as_deref().unwrap_or("persistent") {
         "in-memory" => {
             config.backstore = agentharborfs_core::BackstoreMode::InMemory;
+        }
+        "persistent" => {
+            // Snapshots and branches survive this host: the next host on the
+            // same root reopens them (AgentHarborFS-Persistence.md).
+            let root = args
+                .backstore_root
+                .clone()
+                .unwrap_or_else(|| agentharborfs_core::config::default_backstore_root(&workspace));
+            config.backstore = agentharborfs_core::BackstoreMode::Persistent { root };
         }
         "hostfs" => {
             let root = args

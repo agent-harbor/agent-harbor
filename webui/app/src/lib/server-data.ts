@@ -168,6 +168,10 @@ function transformApiSession(apiSession: Record<string, unknown>): Session {
     headSnapshot: raw.headSnapshot ?? raw.head_snapshot,
     links,
     recent_events: raw.recent_events,
+    awaiting_input: raw.awaiting_input,
+    awaiting_input_source: raw.awaiting_input_source,
+    failure_reason: raw.failure_reason,
+    reported_outcome: raw.reported_outcome,
   };
 }
 

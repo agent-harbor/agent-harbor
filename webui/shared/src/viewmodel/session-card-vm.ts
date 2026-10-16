@@ -36,6 +36,16 @@
 
 import type { Session, SessionStatus, MilestoneProgressResponse } from '../api.js';
 
+/** The closed vocabulary of a report's `outcome:` line (specs/Sub-Session-Reporting.md). */
+export type ReportedOutcome = 'done' | 'partial' | 'blocked' | 'failed';
+
+const REPORTED_OUTCOMES: readonly ReportedOutcome[] = ['done', 'partial', 'blocked', 'failed'];
+
+/** `value` when it is one of the four outcome words, else undefined. */
+export function reportedOutcome(value: string | undefined): ReportedOutcome | undefined {
+  return REPORTED_OUTCOMES.find(outcome => outcome === value);
+}
+
 // =============================================================================
 // Pure helper functions
 // =============================================================================
@@ -207,6 +217,15 @@ export interface SessionCardViewProps {
 
   /** Current session status (enum). View layer maps this to icons/colors. */
   sessionStatus: string;
+  awaitingInput?: boolean | undefined;
+  awaitingInputSource?: string | undefined;
+  failureReason?: string | undefined;
+  /**
+   * The agent's own `outcome:` word from its report (done | partial | blocked
+   * | failed), for triage without opening the report. Undefined when the
+   * report states none, or states a word outside that vocabulary.
+   */
+  reportedOutcome?: ReportedOutcome | undefined;
 
   // -- Metadata row --
 
@@ -541,6 +560,10 @@ export class SessionCardVM {
       truncatedPrompt: this.truncatedPrompt,
       detailHref: this.detailHref,
       sessionStatus: this.sessionStatus,
+      awaitingInput: this.config.session.awaiting_input,
+      awaitingInputSource: this.config.session.awaiting_input_source,
+      failureReason: this.config.session.failure_reason,
+      reportedOutcome: reportedOutcome(this.config.session.reported_outcome),
       repoName: this.repoName,
       branch: this.branch,
       agentType: this.agentType,

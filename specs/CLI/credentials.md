@@ -11,6 +11,11 @@ Commands for managing agent credentials, encrypted vault accounts, cryptographic
 Under the **CLI Specifications vs. Domain Specifications Principle**, this document defines terminal syntax, subcommands, and output formatting. For encryption schemes, vault key scaling, and secret masking rules, see the domain specifications:
 
 - [Platform-Login-and-Credential-Sync.md](../Platform-Login-and-Credential-Sync.md)
+- [Credential-Automation.md](../Credential-Automation.md)
+- [Credential-Minting-and-Sync.md](../Credential-Minting-and-Sync.md)
+- [Browser-Session-Migration.md](../Browser-Session-Migration.md)
+- [Email-Login-Link-Forwarding.md](../Email-Login-Link-Forwarding.md)
+- [Hard-Credential-Enrollment-and-Transfer.md](../Hard-Credential-Enrollment-and-Transfer.md)
 - [Outbound-Secret-Shielding.md](../Outbound-Secret-Shielding.md)
 
 ```text
@@ -23,6 +28,29 @@ DESCRIPTION
 GLOBAL OPTIONS
   --json                        Emit machine-readable JSON for any subcommand output.
   --compact                     Use dense human output (affects list/encrypt-status).
+```
+
+### ah credentials mint
+
+```text
+ah credentials mint [OPTIONS]
+
+DESCRIPTION
+  Mint a provider soft credential through the provider's own login or an already-minted
+  token file/stdin, store it in the local credential registry, and — when a local vault
+  is initialized — seal it as an `ah-registry-credential/v1` object for `push`/`sync`.
+  `claude` runs `claude setup-token` (`LongLivedIssuedToken`); `codex` runs `codex login`
+  and `gemini` runs the Gemini CLI OAuth flow, each in an isolated temporary HOME.
+
+OPTIONS
+  --provider <PROVIDER>         Provider to mint for: `claude`, `codex`, or `gemini` (default: claude).
+  --account <NAME>              Account name/label to store the credential under (default: default).
+  --vault-passphrase <P>        Vault passphrase (flag -> AH_VAULT_PASSPHRASE -> prompt on a terminal).
+  --claude-bin <PATH>           Path to the Claude Code binary (default: claude).
+  --from-stdin, --token-stdin   Read an already-minted credential from stdin instead of running login.
+  --from-file <PATH>            Read an already-minted credential from a file or agent home directory.
+  --encrypted                   Store the registry key file encrypted at rest with the vault passphrase.
+  --browser-cmd <CMD>           Browser command for the provider login (passed as $BROWSER).
 ```
 
 ### ah credentials add / import
@@ -163,6 +191,13 @@ ah credentials unlock-method rotate <os-keychain|tpm|passkey> [--passphrase <P>]
 DESCRIPTION
   Inspect or change the vault unlock methods. Multiple backends may be co-enrolled so
   any one can unlock the UMK.
+
+  Enrolling or rotating a backend adds a new wrapping of the UMK, so it always
+  requires the passphrase (flag → AH_VAULT_PASSPHRASE → prompt).
+
+  `os-keychain` uses the macOS Keychain or the Windows Credential Manager, which
+  every build links. On Linux it uses the Secret Service and requires a build with
+  the `vault-os-keychain` Cargo feature.
 ```
 
 ### ah credentials unlock / lock
@@ -173,6 +208,30 @@ ah credentials lock
 
 DESCRIPTION
   Unlock or lock the local vault session.
+
+VAULT UNLOCK ORDER
+  Every command that opens the vault for ordinary use (`unlock --method auto`,
+  `sync`/`pull`/`push`, `share`, service credentials, refresh, sealing after
+  `mint`/`add`/`import`, launching agents with vault-backed Extras, and the
+  daemon's background sync) unlocks it the same way:
+
+  1. `--passphrase` / `--vault-passphrase`, else a non-empty AH_VAULT_PASSPHRASE.
+     A wrong passphrase is an error; the keystore is not tried instead.
+  2. The OS keystore, when `os-keychain` is enrolled and the preferred method is
+     not `password` (`unlock-method set password` keeps the enrollment but turns
+     this step off). No prompt.
+  3. An interactive passphrase prompt. Without a passphrase on stdin the command
+     fails with "no vault passphrase provided". Commands that can proceed
+     with a locked vault (push-only sync, sealing after a store) prompt only on
+     a terminal, and the daemon never prompts.
+
+  If the keystore step fails (entry missing, access denied), the command falls
+  back to step 3 and, when that fails too, reports both causes.
+
+  Commands that create a new way to decrypt the vault or re-wrap the UMK (`init`,
+  `unlock-method set|rotate`, `recovery export|rotate|org-escrow-enable`,
+  `device revoke`) and the passphrase-encrypted 2FA factor store (`2fa add-*`)
+  always require the passphrase.
 ```
 
 ### ah credentials recovery
@@ -190,6 +249,16 @@ DESCRIPTION
   and opt-in organizational escrow.
 ```
 
+### ah credentials init
+
+```text
+ah credentials init [--passphrase <P>] [--device-name <NAME>]
+
+DESCRIPTION
+  Create (enroll) a new local vault on this device from a passphrase, wrapping the UMK
+  and identity keys and registering this host as the vault's first enrolled device.
+```
+
 ### ah credentials share / unshare
 
 ```text
@@ -200,22 +269,46 @@ DESCRIPTION
   Share credentials with teams under authorized-refresher provenance.
 ```
 
-### ah credentials sync
+### ah credentials sync / push / pull
 
 ```text
 ah credentials sync [OPTIONS]
+ah credentials push [OPTIONS]
+ah credentials pull [OPTIONS]
 
 DESCRIPTION
-  Synchronize organization-scoped credentials and vault objects with the platform server
-  under the monotonic policy floor.
+  Synchronize sealed vault objects with a platform or self-hosted server through the
+  zero-knowledge blind relay (`/api/v1/vault/objects*`). `push` reconciles local registry
+  accounts into the vault and uploads ciphertext; `pull` downloads, verifies, and
+  materializes personal envelopes into the local credential registry.
+
+  Shareable soft credentials (`LongLivedIssuedToken`, `StaticKey`, `Migratable`
+  `SessionBundle`) and enrolled hard factors sync by default. Rotating OAuth tokens
+  (`RotatingToken`) are sealed only when opted in (`mint`/`add`/`import` on a device
+  with a vault, or `--include-rotating`) and emit a concurrent-use warning.
 
 OPTIONS
-  --server <URL>               Remote server endpoint to sync from
-  --push                       Push local changes to remote
-  --pull                       Pull remote changes to local
-  --status                     Show sync status without transferring
-  --dry-run                    Preview credential changes without updating the local vault
-  --passphrase <P>             Passphrase for vault decryption/encryption
+  --server <NAME|URL>          Server catalog name (`[servers.<name>]`) or raw HTTP(S) URL
+  --push                       Push local changes to remote (`sync` only)
+  --pull                       Pull remote changes to local (`sync` only)
+  --status                     Show local vs remote object versions without transferring (`sync` only)
+  --dry-run                    Preview sync/push/pull actions without mutating state
+  --passphrase <P>             Passphrase for vault unlock (flag -> AH_VAULT_PASSPHRASE -> OS keystore -> prompt)
+  --include-rotating           Also seal rotating OAuth credentials that were never opted into sync (`sync`, `push`)
+```
+
+### ah credentials 2fa
+
+```text
+ah credentials 2fa add-totp <ACCOUNT> [--label <LABEL>] [--secret <BASE32>] [--vault-passphrase <P>]
+ah credentials 2fa add-passkey <ACCOUNT> --rp-id <RP_ID> [--label <LABEL>] [--origin <URL>] [--vault-passphrase <P>]
+ah credentials 2fa list <ACCOUNT>
+ah credentials 2fa remove <ACCOUNT> <LABEL>
+
+DESCRIPTION
+  Enroll and manage per-account unattended-authentication hard factors (TOTP seeds and
+  AH-managed login passkeys), sealed under `SecretTier::TwoFactor` and synced across
+  authorized executors. Never echoes a TOTP seed, generated code, or private key.
 ```
 
 ### Operational Notes
@@ -223,6 +316,69 @@ OPTIONS
 - Passphrases may be supplied via `--passphrase` or will be prompted from stdin.
 - Storage precedence: `credentials.storage-path` > `AH_HOME/credentials` > platform config dir; owner-only permissions enforced where supported.
 - Temp acquisition directories are cleaned automatically; stale temp dirs older than 24h are pruned opportunistically.
+
+## Planned Changes
+
+- ☐ **Multi-profile personal browser discovery (`ah credentials scan --browsers`, M20):**
+  ```text
+  ah credentials scan --browsers [--json]
+  ```
+  Enumerates installed personal browser profiles (`Default`, `Profile 1`, … across Chrome,
+  Chromium, Brave, Edge, Arc, Firefox) with human display names (`Local State` / `Preferences` /
+  `profiles.ini`), signed-in browser emails, detected active AI provider sessions (`claude`,
+  `chatgpt`, `cursor`, `grok`, `gemini`), and co-located web-mail sessions (`gmail`, `outlook`,
+  `fastmail`, `proton`, …)
+  ([Browser-Session-Migration.md § Multi-Profile Personal Browser Discovery](../Browser-Session-Migration.md#multi-profile-personal-browser-discovery)).
+- ☐ **Multi-profile browser import and batch onboarding (`ah credentials import --from-browser`, M20):**
+  ```text
+  ah credentials import --from-browser [<BROWSER:PROFILE> | --all-profiles]
+    [--provider <claude|chatgpt|codex|cursor|grok|gemini>]
+    [--mint-tokens]
+    [--setup-email-forwarding]
+    [--refresh]
+    [--vault-passphrase <P>]
+  ```
+  Maps each selected `(browser_profile, provider)` pair 1:1 to a distinct Agent Harbor account
+  (`<provider>-<profile-slug>`) and isolated Agent Browser Profile (unlocking the OS browser
+  keystore once per browser installation across all profiles), seals each `Migratable`
+  `SessionBundle` into the vault (`browser-session`), optionally drives batch CLI token minting
+  (`--mint-tokens`: `claude setup-token` / `codex login` via `ah browser`), and optionally chains
+  into automated Claude magic-link email forwarding setup (`--setup-email-forwarding`). `--refresh`
+  re-extracts updated cookies/storage from recorded `sourceBrowserProfile` provenance
+  ([Credential-Minting-and-Sync.md § Syncing Existing Browser Profiles and Batch Multi-Account Onboarding](../Credential-Minting-and-Sync.md#syncing-existing-browser-profiles-and-batch-multi-account-onboarding)).
+- ☐ **BYO-profile and direct-sync flags on `ah credentials mint` (M20 / CM3):**
+  `--from-browser <chrome|chromium|brave|edge>`, `--profile-dir <DIR>`, and `--server <NAME|URL>`
+  to drive OAuth consent in an already-authenticated browser profile via CDP and push immediately
+  ([Credential-Minting-and-Sync.md](../Credential-Minting-and-Sync.md)).
+- ☐ **Automated email magic-link forwarding setup (`ah credentials email-forwarding`, M23):**
+  ```text
+  ah credentials email-forwarding setup [<ACCOUNT> | --all-claude]
+    [--mode <auto|playbook|agent-interactive|manual>]
+    [--browser-profile <PROFILE>]
+  ah credentials email-forwarding status [<ACCOUNT>]
+  ah credentials email-forwarding revoke <ACCOUNT>
+  ```
+  Mints an `InboundAddress` (`{slug}.login-<token>@mail.agent-harbor.com`), opens a
+  `ForwardingSetupSession` that auto-consumes the mail provider's forwarding-confirmation email, and
+  configures a sender-scoped (`from:mail.anthropic.com`) forwarding rule via Tier-1 shipped
+  deterministic playbooks (Consumer Gmail browser-UI + `gmail.settings.basic` API, Google
+  Workspace, Outlook/M365, Fastmail, Proton Mail) or Tier-2 interactive agent-driven (`ah browser` +
+  `ah desktop`) automation
+  ([Email-Login-Link-Forwarding.md § Automated Forwarding Setup Across Email Providers](../Email-Login-Link-Forwarding.md#automated-forwarding-setup-across-email-providers)).
+- ☐ **Standalone transfer bundle `export` and `.ahc` `import` (H4):**
+  `ah credentials export --account <ID> [--all] --out <FILE.ahc> [--include-session] [--include-factors] [--include-rotating]`
+  and `ah credentials import <FILE.ahc> [--overwrite]`
+  ([Hard-Credential-Enrollment-and-Transfer.md](../Hard-Credential-Enrollment-and-Transfer.md)).
+- ☐ **Repository-scoped account routing preview, session account affinity, and 5-hour session-limit wait-out (`RAR2`–`RAR6`):**
+
+  ```text
+  ah credentials resolve [--agent <AGENT>] [--repo <NAME_OR_PATH>...] [--profile <EXECUTION_PROFILE>] [--explain] [--json]
+  ```
+
+  - Resolves and explains the effective `allowed-providers`, `allowed-accounts`, matched `[[credentials.routing.rules]]` per layer, and selected account for a repository set or execution profile without starting a session.
+  - Session launch commands (`ah claude`, `ah codex`, `ah gemini`, `ah grok`, `ah task`, `ah session new`) accept `--wait-out-session-limit-up-to <DURATION>` (or integer minutes `N`; env `AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO`) to override `credentials.switching.wait-out-session-limit-up-to` for that session.
+  - `ah session show <ID> [--json]` and `ah execution-profile preview` surface `associated_account`, `associated_provider`, `account_lineage`, `governed_repositories` ($\text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$), `allowed_providers`, `allowed_accounts`, and any active `rate_limit_wait` state (`reset_at`, `remaining_seconds`, `wait_out_up_to_seconds`)
+    ([Credentials-Management.md](../Credentials-Management.md)).
 
 ---
 

@@ -143,6 +143,7 @@ use ah_platform_api::schema::{
 use ah_platform_api::test_support;
 use ah_platform_api::test_support::HostedFixture;
 use ah_platform_api::third_party::flags::ThirdPartyFeatureFlagRequest;
+use ah_platform_api::third_party::relay::topology::RelayStoreTopology;
 use ah_rest_api_contract::SessionEvent as ApiSessionEvent;
 use ah_rest_server::config::PlatformConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
@@ -795,6 +796,8 @@ fn distinct_worker_config(
             worker_database_url: worker_url,
             maintenance_database_url: Some(maintenance_url.to_string()),
             org_context_signer: Some(test_support::org_context_signer_for_tests()),
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
             sso_secrets_kek: Some(test_sso_kek()),
             ..Default::default()
         },
@@ -1621,6 +1624,7 @@ async fn boot_unified_app(url: &str, names: &PgNames) -> (Router, HostedCell) {
         // `t_arming_the_interlock_refuses_on_the_unwritten_planes`.
         third_party_flags: ThirdPartyFeatureFlagRequest::none(),
         third_party_harness_dir: None,
+        relay_store_topology: RelayStoreTopology::SingleReplica,
     };
     let cell = boot_prepared_hosted_serving_cell(params).await.expect(
         "ah-rest-server hosted boot must succeed with a dedicated request-role serving pool",
@@ -1721,6 +1725,7 @@ async fn test_real_hosted_background_worker_is_distinct_fail_closed_and_cross_or
         billing_client_override: None,
         third_party_flags: ThirdPartyFeatureFlagRequest::none(),
         third_party_harness_dir: None,
+        relay_store_topology: RelayStoreTopology::SingleReplica,
     })
     .await
     {
@@ -2465,6 +2470,8 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
             byo_executor_enabled: true,
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -2707,6 +2714,7 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
             fs_snapshots,
             credential_files,
             credential_env,
+            credential_reference,
             output_files,
         } => {
             assert_eq!(delivered_session.as_deref(), Some(session_id.as_str()));
@@ -2719,6 +2727,9 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
             assert_eq!(fs_snapshots.as_deref(), Some("in_place"));
             assert!(credential_files.is_empty());
             assert!(credential_env.is_empty());
+            // A native task carries no credential, so its command references
+            // no grant.
+            assert!(credential_reference.is_none());
             assert!(output_files.is_empty());
         }
         other => panic!("hosted BYO command delivered wrong request: {other:?}"),
@@ -4044,7 +4055,13 @@ async fn real_hosted_project_repository_requests_use_signed_restricted_transacti
         .send()
         .await
         .expect("viewer team-session workspace status");
-    assert_eq!(viewer_team_session.status(), StatusCode::OK);
+    // Batch P1 review: in a hosted deployment a session's workspace path names
+    // a directory on its executor, never one on this server, so it is not an
+    // index a tenant may open here (only a registered repository root is, as
+    // for `POST /api/v1/snapshots`). The session-path ownership rule applies
+    // where sessions run on the server (`tenant_isolation`
+    // `semantic-search-workspace-isolation`).
+    assert_eq!(viewer_team_session.status(), StatusCode::NOT_FOUND);
     let viewer_org_session = client
         .get(format!("{base}/api/v1/semantic-search/status"))
         .header("host", "agent-harbor.com")
@@ -4074,7 +4091,7 @@ async fn real_hosted_project_repository_requests_use_signed_restricted_transacti
         .send()
         .await
         .expect("owner organization-session workspace status");
-    assert_eq!(owner_org_session.status(), StatusCode::OK);
+    assert_eq!(owner_org_session.status(), StatusCode::NOT_FOUND);
     let owner_other_team_session = client
         .get(format!("{base}/api/v1/semantic-search/status"))
         .header("host", "agent-harbor.com")
@@ -4409,6 +4426,8 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
             byo_executor_enabled: true,
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         enable_webui: browser_e2e,
@@ -6495,11 +6514,12 @@ async fn seed_executor_identity(
     org_id: &str,
     executor_id: &str,
     owner_user_id: Option<&str>,
-) {
+) -> String {
     let now = chrono::Utc::now().timestamp();
+    let serial = uuid::Uuid::new_v4().simple().to_string();
     IssuedSvidStore::new(pool)
         .record_issued(&IssuedSvidRow {
-            serial_hex: uuid::Uuid::new_v4().simple().to_string(),
+            serial_hex: serial.clone(),
             tenant: org_id.to_string(),
             team_id: None,
             owner_user_id: owner_user_id.map(str::to_string),
@@ -6512,6 +6532,7 @@ async fn seed_executor_identity(
         })
         .await
         .unwrap_or_else(|error| panic!("seed executor identity {executor_id}: {error}"));
+    serial
 }
 
 /// `POST /api/v1/executors/{id}/share` through the served production hosted
@@ -6642,6 +6663,8 @@ async fn rest_server_executor_share_runs_in_one_signed_org_transaction() {
             byo_executor_enabled: true,
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -7410,10 +7433,47 @@ async fn rest_server_places_work_on_the_orgs_own_executors_in_the_signed_org_con
     let shared_a = format!("exec-1-a-shared-{suffix}");
     let laptop = format!("exec-2-a-laptop-{suffix}");
     let carol_box = format!("exec-3-a-carol-{suffix}");
-    seed_executor_identity(&seed, &org_b, &foreign, None).await;
-    seed_executor_identity(&seed, &org_a, &shared_a, None).await;
-    seed_executor_identity(&seed, &org_a, &laptop, Some(&alice)).await;
-    seed_executor_identity(&seed, &org_a, &carol_box, Some(&carol)).await;
+    let identities = [
+        (
+            &foreign,
+            &org_b,
+            seed_executor_identity(&seed, &org_b, &foreign, None).await,
+        ),
+        (
+            &shared_a,
+            &org_a,
+            seed_executor_identity(&seed, &org_a, &shared_a, None).await,
+        ),
+        (
+            &laptop,
+            &org_a,
+            seed_executor_identity(&seed, &org_a, &laptop, Some(&alice)).await,
+        ),
+        (
+            &carol_box,
+            &org_a,
+            seed_executor_identity(&seed, &org_a, &carol_box, Some(&carol)).await,
+        ),
+    ];
+    // Every executor is connected: a hosted placement (Batch P1) chooses only
+    // among the organization's live executors, through the gateway login's
+    // own lease on each connection.
+    let gateway_node = format!("place-gateway-{suffix}");
+    ServerNodeStore::new(&gateway)
+        .register(
+            &gateway_node,
+            "place-gateway",
+            &format!("internal-{gateway_node}"),
+        )
+        .await
+        .expect("the gateway login registers its node");
+    for (executor, org, serial) in &identities {
+        let claim = ExecutorGatewayStore::new(&gateway)
+            .claim_authorized(DEFAULT_CELL_ID, executor, org, &gateway_node, 3_600, serial)
+            .await
+            .expect("the gateway login claims the executor connection");
+        assert!(claim.claimed, "a fresh gateway claim must win");
+    }
     // Carol widened her box to team alpha (alice is a live member). The other
     // two rows are ones no handler writes: org B's executor granted into org
     // A's team, and org A's laptop granted into org B's team.
@@ -7470,6 +7530,8 @@ async fn rest_server_places_work_on_the_orgs_own_executors_in_the_signed_org_con
             byo_executor_enabled: true,
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -7773,7 +7835,9 @@ async fn rest_server_places_work_on_the_orgs_own_executors_in_the_signed_org_con
             "gateway writes <a-shared>: ok".to_string(),
             "gateway writes <a-laptop>: ok".to_string(),
             "gateway writes <a-carol-box>: ok".to_string(),
-            "alice, nothing required: 201 <launch path>".to_string(),
+            // Batch P1: a hosted sub-session is placed even when it requires
+            // nothing; it never takes the server's own launch path.
+            "alice, nothing required: 201 <a-shared>".to_string(),
             "alice, os.linux: 201 <a-shared>".to_string(),
             format!(
                 "alice, os.windows (only org B's executor): {}",
@@ -7967,6 +8031,8 @@ async fn rest_server_selects_hosted_byo_executors_in_the_signed_org_context() {
             byo_executor_enabled: true,
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -8807,6 +8873,8 @@ async fn hosted_executor_inventory_endpoints_read_in_the_signed_org_context() {
             byo_executor_enabled: true,
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -9447,6 +9515,7 @@ async fn hosted_boot_refuses_drifted_instance_leases_posture() {
             // posture check alone.
             third_party_flags: ThirdPartyFeatureFlagRequest::none(),
             third_party_harness_dir: None,
+            relay_store_topology: RelayStoreTopology::SingleReplica,
         })
         .await
         {
@@ -10177,4 +10246,3485 @@ async fn rest_server_vault_object_writes_are_compare_and_set_under_concurrency()
         "a racing vault write must be a 409 that keeps the concurrent write, never a lost \
          update or a server error"
     );
+}
+
+// ============================================================================
+// P1: every hosted session-creation path places its session on the org's own
+// executors and never runs it on the hosted server.
+// ============================================================================
+
+/// One organization of a [`ByoCell`]: a user who owns it, an active team, and a
+/// live BYO executor the org enrolled.
+struct ByoTenant {
+    /// The user who owns the organization (the bearer's subject).
+    user_id: String,
+    org_id: String,
+    team_id: String,
+    executor_id: String,
+    serial: String,
+    bearer: String,
+}
+
+/// A served hosted server ([`ByoCell::start`]) and what a test needs to drive
+/// it and to stop it the way production does.
+struct RunningByoServer {
+    base: String,
+    acp_url: Option<String>,
+    sdk_tokens: Arc<ah_rest_server::sdk_auth::SdkTokenIssuer>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    handle: Option<tokio::task::JoinHandle<Result<(), ah_rest_server::error::ServerError>>>,
+    background: Vec<tokio::task::AbortHandle>,
+}
+
+/// A real-hosted, BYO-gated deployment for the P1 placement tests.
+///
+/// Production shape throughout: forced-RLS PostgreSQL migrated by `ah-migrate`,
+/// the restricted request / worker / maintenance logins, the dedicated executor
+/// gateway login, and `platform.byo_executor_enabled`. Two organizations each
+/// own one live BYO executor, so every test can also prove the work never
+/// reaches the OTHER organization's executor. The executor itself is played by
+/// the gateway login: it claims the durable command the server enqueued for the
+/// executor and records the executor's result, exactly as
+/// `real_hosted_byo_task_command_roundtrip_uses_restricted_roles` does.
+struct ByoCell {
+    log: std::sync::Mutex<TestLog>,
+    admin: AnyPool,
+    names: PgNames,
+    fixture: HostedFixture,
+    worker: AnyPool,
+    gateway: AnyPool,
+    gateway_id: String,
+    config: ServerConfig,
+    a: ByoTenant,
+    b: ByoTenant,
+    client: reqwest::Client,
+    server: Option<RunningByoServer>,
+    _executor_ca: tempfile::TempDir,
+}
+
+/// Who a [`ByoCell`] request is sent as.
+enum ByoAuth<'a> {
+    /// The tenant's user, through the REST bearer plus `X-AH-Tenant` /
+    /// `X-AH-Team`, as the WebUI and CLI send it.
+    Member(&'a ByoTenant),
+    /// A task-scoped SDK token (`AhSdkToken`), as a Manager sends it.
+    Sdk(&'a str),
+}
+
+impl ByoCell {
+    async fn new(name: &str, acp: bool) -> Self {
+        let mut log = TestLog::new(name);
+        let admin_url = postgres_url().expect(
+            "DATABASE_URL must name the real ephemeral PostgreSQL; refusing a vacuous pass",
+        );
+        let dbname = format!("p1byo_{}", uniq());
+        let url = create_test_database(&admin_url, &dbname).await;
+        let admin = admin_pool(&url).await;
+        let names = shared_public_names();
+        let fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
+        run_migration(MigrationConfig {
+            migration_database_url: url.clone(),
+            org_context_key: test_support::org_context_key_for_tests(),
+            hosted_migrator: test_support::hosted_migrator_for_tests(),
+            phase: MigrationPhase::FullCurrent,
+            platform_names: Some(names.clone()),
+        })
+        .await
+        .expect("prepare the product catalog and platform roles");
+        let request_url = test_support::prepare_request_login(&admin, &url, &names).await;
+        let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
+        let worker_url = prepare_product_worker_login(&admin, &url, &names).await;
+        let gateway_url = prepare_executor_gateway_login(&admin, &url, &names).await;
+        let worker = admin_pool(&worker_url).await;
+        let gateway_db = Database::connect_existing_postgres(&gateway_url, &PoolConfig::default())
+            .await
+            .expect("connect as the executor gateway login");
+        let gateway = gateway_db.pool().clone();
+        let gateway_id = format!("p1-gateway-{}", uniq());
+        ServerNodeStore::new(&gateway)
+            .register(&gateway_id, "p1-gateway", &format!("internal-{gateway_id}"))
+            .await
+            .expect("the gateway login registers its node");
+
+        let seed = schema_pool(&url, &names).await;
+        let a = Self::seed_tenant(&seed, &gateway, &gateway_id, "a").await;
+        let b = Self::seed_tenant(&seed, &gateway, &gateway_id, "b").await;
+        seed.close().await;
+        log.record(format!(
+            "org a={} executor={} | org b={} executor={}",
+            a.org_id, a.executor_id, b.org_id, b.executor_id
+        ));
+
+        let (executor_ca, executor_ca_cert, executor_ca_key) = test_executor_ca();
+        let mut config = ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            database_path: request_url.clone(),
+            deployment_mode: DeploymentMode::MultiTenant,
+            jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+            jwt_issuers: Some(vec!["https://platform.agentharbor.test".to_string()]),
+            jwt_audiences: Some(vec!["agent-harbor-rest".to_string()]),
+            platform: PlatformConfig {
+                enabled: true,
+                local_identity_fixtures_enabled: false,
+                billing_service_url: None,
+                serving_database_url: Some(request_url),
+                worker_database_url: Some(worker_url),
+                maintenance_database_url: Some(maintenance_url),
+                org_context_signer: Some(test_support::org_context_signer_for_tests()),
+                sso_secrets_kek: Some(test_sso_kek()),
+                canonical_origin: None,
+                front_door_origin_hosts: Vec::new(),
+                marketing_root: None,
+                executor_svid_ca_cert_path: Some(executor_ca_cert),
+                executor_svid_ca_key_path: Some(executor_ca_key),
+                executor_trust_domain: Some("executors.agentharbor.test".to_string()),
+                executor_gateway_url: Some("https://gateway.agentharbor.test".to_string()),
+                byo_executor_enabled: true,
+                managed_executor_enabled: false,
+                self_enroll_mints_per_minute: None,
+                sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+                executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(
+                    &[0x6eu8; 32],
+                ),
+            },
+            hosted_pg_names: Some(names.clone()),
+            ..Default::default()
+        };
+        if acp {
+            config.acp = ah_rest_server::config::AcpConfig {
+                enabled: true,
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                ..ah_rest_server::config::AcpConfig::default()
+            };
+        }
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("build HTTP client");
+        let mut cell = Self {
+            log: std::sync::Mutex::new(log),
+            admin,
+            names,
+            fixture,
+            worker,
+            gateway,
+            gateway_id,
+            config,
+            a,
+            b,
+            client,
+            server: None,
+            _executor_ca: executor_ca,
+        };
+        cell.start().await;
+        cell
+    }
+
+    /// Create a user, an org it owns, an active team it belongs to, and a live
+    /// BYO executor enrolled for the team (SVID issued, gateway lease held,
+    /// `os.linux` advertised).
+    async fn seed_tenant(
+        seed: &AnyPool,
+        gateway: &AnyPool,
+        gateway_id: &str,
+        tag: &str,
+    ) -> ByoTenant {
+        let email = format!("p1-{tag}-{}@example.test", uniq());
+        let user_id = create_user(seed, &email).await;
+        let org_id = create_org(seed, &format!("p1-{tag}-{}", uniq()), &user_id).await;
+        let team_id = uuid::Uuid::new_v4().to_string();
+        create_team(
+            seed,
+            &org_id,
+            &user_id,
+            &team_id,
+            &format!("P1 {tag}"),
+            &format!("p1-{tag}-team-{}", uniq()),
+            "active",
+        )
+        .await;
+        let executor_id = format!("p1-{tag}-executor-{}", uniq());
+        let serial = format!("c0ffee{}", uniq());
+        let now = chrono::Utc::now().timestamp();
+        IssuedSvidStore::new(seed)
+            .record_issued(&IssuedSvidRow {
+                serial_hex: serial.clone(),
+                tenant: org_id.clone(),
+                team_id: Some(team_id.clone()),
+                owner_user_id: None,
+                project: None,
+                vm_id: executor_id.clone(),
+                spiffe_id: format!("spiffe://executors.agentharbor.test/ah/executor/{executor_id}"),
+                issued_at: now - 1,
+                expires_at: now + 3_600,
+                revoked_at: None,
+            })
+            .await
+            .expect("record the executor's issued SVID");
+        let claim = ExecutorGatewayStore::new(gateway)
+            .claim_authorized(
+                DEFAULT_CELL_ID,
+                &executor_id,
+                &org_id,
+                gateway_id,
+                3_600,
+                &serial,
+            )
+            .await
+            .expect("the gateway login claims the executor connection");
+        assert!(claim.claimed, "a fresh BYO gateway claim must win");
+        ah_local_db::ExecutorFeaturesStore::new(gateway)
+            .replace_features_for_org(&executor_id, &org_id, &[placement_feature("os.linux")])
+            .await
+            .expect("the gateway login writes the executor's inventory");
+        let bearer = bearer_for_org(&user_id, &email, &org_id);
+        ByoTenant {
+            user_id,
+            org_id,
+            team_id,
+            executor_id,
+            serial,
+            bearer,
+        }
+    }
+
+    /// Boot the production hosted server on this cell's database and serve it.
+    async fn start(&mut self) {
+        assert!(self.server.is_none(), "the cell already serves");
+        // Boxed: a test that restarts the cell awaits several server boots,
+        // and their futures inline would overflow the test thread's stack.
+        let server = Box::pin(self.spawn_server(self.config.clone())).await;
+        self.server = Some(server);
+    }
+
+    /// Boot and serve one replica of the production hosted server with
+    /// `config` on this cell's database. [`Self::start`] runs the cell's own;
+    /// a test runs another replica of the deployment beside it.
+    async fn spawn_server(&self, config: ServerConfig) -> RunningByoServer {
+        let dependencies = Box::pin(DefaultServerDependencies::new(config.clone()))
+            .await
+            .expect("hosted dependencies");
+        let (state, background) = dependencies.into_state_with_abort_handles();
+        let sdk_tokens = Arc::clone(&state.sdk_tokens);
+        let server = Box::pin(Server::with_state(config, state))
+            .await
+            .expect("production hosted server must accept exact restricted principals");
+        let acp_url = server.acp_bind_addr().map(|addr| format!("ws://{addr}/acp/v1/connect"));
+        let bound = server.bind().await.expect("bind production hosted server");
+        let base = format!("http://{}", bound.local_addr());
+        let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            bound
+                .serve_with_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+        });
+        self.record(format!("serving {base} acp={acp_url:?}"));
+        RunningByoServer {
+            base,
+            acp_url,
+            sdk_tokens,
+            shutdown: Some(shutdown),
+            handle: Some(handle),
+            background,
+        }
+    }
+
+    /// Stop the server the way production does, and its background workers
+    /// (the hosted job runners and the local executor loop) with it.
+    async fn stop(&mut self) {
+        let server = self.server.take().expect("the cell serves");
+        Box::pin(Self::stop_server(server)).await;
+    }
+
+    /// Stop one replica the way production does.
+    async fn stop_server(mut server: RunningByoServer) {
+        if let Some(shutdown) = server.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(handle) = server.handle.take() {
+            handle
+                .await
+                .expect("hosted server task joins")
+                .expect("production structured shutdown succeeds");
+        }
+        for background in server.background.drain(..) {
+            background.abort();
+        }
+    }
+
+    fn record(&self, message: impl AsRef<str>) {
+        self.log.lock().unwrap_or_else(|poison| poison.into_inner()).record(message);
+    }
+
+    fn server(&self) -> &RunningByoServer {
+        self.server.as_ref().expect("the cell serves")
+    }
+
+    fn sdk_token(&self, tenant: &ByoTenant, task_id: &str) -> String {
+        self.server()
+            .sdk_tokens
+            .mint_manager_token_for_tenant(task_id, Some(&tenant.org_id))
+            .expect("mint a task-scoped SDK token")
+    }
+
+    /// `POST /api/v1/tasks` for a `manager-harness` task of `tenant`; returns
+    /// the task and its manager session.
+    async fn create_manager_task(&self, tenant: &ByoTenant, prompt: &str) -> (String, String) {
+        let (status, body) = self
+            .post(
+                "/api/v1/tasks",
+                ByoAuth::Member(tenant),
+                serde_json::json!({
+                    "prompt": prompt,
+                    "repo": {"mode": "none"},
+                    "runtime": {"type": "local"},
+                    "workspace_path": executor_workspace("s2-manager"),
+                    "output": {"format": "text", "flavor": "native"},
+                    "agents": [{
+                        "agent": {"software": "Codex", "version": "latest"},
+                        "model": "s2-model",
+                        "count": 1,
+                        "settings": {}
+                    }],
+                    "taskExecutor": {"engine": "manager-harness"}
+                }),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "create the manager-harness task: {body}"
+        );
+        let task_id = body["task_id"].as_str().expect("task id").to_string();
+        let session_id = body["session_ids"][0].as_str().expect("manager session").to_string();
+        (task_id, session_id)
+    }
+
+    /// Redeem `reference` as the executor gateway does for a connection whose
+    /// validated SVID names `executor_id` in `org_id`
+    /// (`ah_cli::agent::access_point::redeem_executor_credentials` over the
+    /// gateway login), and decode the credentials it releases.
+    async fn redeem_as(
+        &self,
+        org_id: &str,
+        executor_id: &str,
+        command_id: &str,
+        reference: &str,
+    ) -> Result<ah_executor_control_proto::CredentialBundle, ah_local_db::CredentialRedemptionError>
+    {
+        let key = self
+            .config
+            .platform
+            .executor_credential_key
+            .clone()
+            .expect("the cell is configured with the deployment's executor credential key");
+        let result = ah_local_db::ExecutorCredentialGrantStore::new(&self.gateway)
+            .redeem(
+                &key,
+                &ah_local_db::GrantBinding {
+                    org_id,
+                    executor_id,
+                    command_id,
+                },
+                reference,
+            )
+            .await
+            .map(|plaintext| {
+                serde_json::from_slice::<ah_executor_control_proto::CredentialBundle>(&plaintext)
+                    .expect("a redeemed bundle decodes")
+            });
+        self.record(format!(
+            "redeem org={org_id} executor={executor_id} command={command_id} -> {}",
+            match &result {
+                Ok(bundle) => format!("released {} variables", bundle.credential_env.len()),
+                Err(error) => format!("refused: {error}"),
+            }
+        ));
+        result
+    }
+
+    /// The tenant's executor redeems the claimed command's credential
+    /// reference over its own connection.
+    async fn redeem(
+        &self,
+        tenant: &ByoTenant,
+        command: &ah_local_db::ClaimedCommand,
+        request: &PullRpcRequest,
+    ) -> ah_executor_control_proto::CredentialBundle {
+        let reference = credential_reference_of(request);
+        self.redeem_as(
+            &tenant.org_id,
+            &tenant.executor_id,
+            &command.command_id,
+            &reference,
+        )
+        .await
+        .expect("the command's own executor redeems its credential reference")
+    }
+
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        auth: ByoAuth<'_>,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let base = self.server().base.clone();
+        self.send_to(&base, method, path, auth, body).await
+    }
+
+    /// [`Self::send`] to the replica serving `base`.
+    async fn send_to(
+        &self,
+        base: &str,
+        method: reqwest::Method,
+        path: &str,
+        auth: ByoAuth<'_>,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let url = format!("{base}{path}");
+        let mut request =
+            self.client.request(method.clone(), url).header("host", "agent-harbor.com");
+        request = match auth {
+            ByoAuth::Member(tenant) => request
+                .header(reqwest::header::AUTHORIZATION, &tenant.bearer)
+                .header("X-AH-Tenant", &tenant.org_id)
+                .header("X-AH-Team", &tenant.team_id),
+            ByoAuth::Sdk(token) => request.header(
+                reqwest::header::AUTHORIZATION,
+                format!("AhSdkToken {token}"),
+            ),
+        };
+        if method == reqwest::Method::PUT {
+            request = request.header("If-Match", "*");
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.expect("send hosted request");
+        let status = StatusCode::from_u16(response.status().as_u16()).expect("HTTP status");
+        let text = response.text().await.expect("read hosted response");
+        self.record(format!("{method} {path} -> {status} {text}"));
+        let value = serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text));
+        (status, value)
+    }
+
+    async fn post(
+        &self,
+        path: &str,
+        auth: ByoAuth<'_>,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        self.send(reqwest::Method::POST, path, auth, Some(body)).await
+    }
+
+    async fn get(&self, path: &str, auth: ByoAuth<'_>) -> (StatusCode, serde_json::Value) {
+        self.send(reqwest::Method::GET, path, auth, None).await
+    }
+
+    /// `POST /api/v1/tasks` for a native task pinned to the tenant's executor.
+    async fn create_task(&self, tenant: &ByoTenant, prompt: &str) -> (String, String) {
+        let (status, body) = self
+            .post(
+                "/api/v1/tasks",
+                ByoAuth::Member(tenant),
+                serde_json::json!({
+                    "prompt": prompt,
+                    "repo": {"mode": "none"},
+                    "runtime": {"type": "local"},
+                    "workspace_path": "/workspace/p1-task",
+                    "working_copy_mode": "in_place",
+                    "output": {"format": "text", "flavor": "native"},
+                    "agents": [{
+                        "agent": {"software": "Codex", "version": "latest"},
+                        "model": "p1-model",
+                        "count": 1,
+                        "settings": {}
+                    }],
+                    "taskExecutor": {"engine": "native"},
+                    "labels": {"agentHarbor.executorId": tenant.executor_id}
+                }),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "create the hosted task: {body}"
+        );
+        let task_id = body["task_id"].as_str().expect("task id").to_string();
+        let session_id = body["session_ids"][0].as_str().expect("root session id").to_string();
+        (task_id, session_id)
+    }
+
+    /// The tenant's executor claims the next durable command the server
+    /// enqueued for it, as its gateway connection does. A step that never
+    /// happens is a hang, which nextest's per-test timeout reports.
+    async fn claim(&self, tenant: &ByoTenant) -> (ah_local_db::ClaimedCommand, PullRpcRequest) {
+        let commands = CommandStore::new(&self.gateway);
+        let connection = [OwnedExecutor::in_org(
+            tenant.executor_id.clone(),
+            tenant.org_id.clone(),
+        )];
+        let claimed = loop {
+            if let Some(command) = commands
+                .claim_next_for(&self.gateway_id, &connection, 60)
+                .await
+                .expect("the gateway login claims a hosted command")
+            {
+                break command;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let envelope: serde_json::Value = serde_json::from_str(
+            claimed.payload.as_deref().expect("the command carries its pull-RPC envelope"),
+        )
+        .expect("decode the durable command envelope");
+        let request: PullRpcRequest = serde_json::from_value(
+            envelope.get("request").cloned().expect("the envelope has a request"),
+        )
+        .expect("decode the executor-delivered request");
+        self.record(format!(
+            "claimed command={} executor={} org={} request={request:?}",
+            claimed.command_id, claimed.executor_id, claimed.org_id
+        ));
+        assert_eq!(claimed.executor_id, tenant.executor_id);
+        assert_eq!(claimed.org_id, tenant.org_id);
+        (claimed, request)
+    }
+
+    /// Whether the tenant's executor has any command waiting for it.
+    async fn has_pending_command(&self, tenant: &ByoTenant) -> bool {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM public.commands WHERE executor_id = $1 \
+             AND CAST(org_id AS TEXT) = $2",
+        )
+        .bind(&tenant.executor_id)
+        .bind(&tenant.org_id)
+        .fetch_one(&self.admin)
+        .await
+        .expect("count the executor's commands");
+        count > 0
+    }
+
+    /// The executor finishes the claimed command with `exit_code`.
+    async fn complete(&self, command: &ah_local_db::ClaimedCommand, exit_code: i32) {
+        let commands = CommandStore::new(&self.gateway);
+        assert!(
+            commands
+                .mark_sent(&command.command_id, &self.gateway_id)
+                .await
+                .expect("the gateway marks the command sent")
+        );
+        let result = PullRpcResponse::AgentExited(AgentExitPayload {
+            exit_code,
+            stdout: format!("p1 executor ran {}", command.command_id),
+            stderr: String::new(),
+            output_files: Vec::new(),
+        });
+        commands
+            .mark_succeeded(
+                &command.command_id,
+                Some(&serde_json::to_string(&result).expect("encode the executor result")),
+                &self.gateway_id,
+            )
+            .await
+            .expect("the gateway records the executor result");
+    }
+
+    async fn session_count(&self) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM public.sessions")
+            .fetch_one(&self.admin)
+            .await
+            .expect("count sessions")
+    }
+
+    async fn session_status(&self, session_id: &str) -> String {
+        sqlx::query_scalar("SELECT status FROM public.sessions WHERE id = $1")
+            .bind(session_id)
+            .fetch_one(&self.admin)
+            .await
+            .expect("read the session's status")
+    }
+
+    async fn task_status(&self, task_id: &str) -> String {
+        sqlx::query_scalar("SELECT status FROM public.tasks WHERE id = $1")
+            .bind(task_id)
+            .fetch_one(&self.admin)
+            .await
+            .expect("read the task's status")
+    }
+
+    async fn assignment(&self, session_id: &str) -> Option<ah_local_db::HostedExecutorAssignment> {
+        HostedExecutorAssignmentStore::new(&self.worker)
+            .get(session_id)
+            .await
+            .expect("read the assignment as the restricted worker")
+    }
+
+    /// Every status the session passed through, read from the durable status
+    /// events (a short `provisioning` a poll could miss is recorded there).
+    async fn status_history(&self, session_id: &str) -> Vec<String> {
+        let payloads: Vec<String> = sqlx::query_scalar(
+            "SELECT CAST(payload AS TEXT) FROM public.session_events \
+             WHERE session_id = $1 ORDER BY seq",
+        )
+        .bind(session_id)
+        .fetch_all(&self.admin)
+        .await
+        .expect("read the session's events");
+        payloads
+            .iter()
+            .filter_map(|payload| serde_json::from_str::<serde_json::Value>(payload).ok())
+            .filter(|event| event["type"] == "status")
+            .filter_map(|event| event["status"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// Watch the session for several local-executor polls (it polls every
+    /// second) and return every status it was observed in.
+    async fn watch(&self, session_id: &str) -> Vec<String> {
+        let until = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut observed: Vec<String> = Vec::new();
+        while tokio::time::Instant::now() < until {
+            let status = self.session_status(session_id).await;
+            if observed.last() != Some(&status) {
+                observed.push(status);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let history = self.status_history(session_id).await;
+        self.record(format!(
+            "session {session_id} observed={observed:?} history={history:?}"
+        ));
+        observed.extend(history);
+        observed
+    }
+
+    /// Wait until `read` returns `want`, failing at once on a status that can
+    /// only mean the wrong outcome.
+    async fn wait_session(&self, session_id: &str, want: &str) {
+        loop {
+            let status = self.session_status(session_id).await;
+            if status == want {
+                return;
+            }
+            assert!(
+                !matches!(status.as_str(), "failed" | "cancelled" | "provisioning")
+                    || status == want,
+                "session {session_id} reached {status} while waiting for {want}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Wait until the session's executor assignment reaches `want`.
+    ///
+    /// A placed session's job persists the session's terminal status first and
+    /// its assignment's outcome second (`hosted_placement::run_job`), so a
+    /// session already `completed` can still show a `running` assignment for a
+    /// moment. Reading the assignment once right after [`Self::wait_session`]
+    /// raced that second write.
+    async fn wait_assignment(&self, session_id: &str, want: &str) {
+        loop {
+            let status = self
+                .assignment(session_id)
+                .await
+                .unwrap_or_else(|| panic!("session {session_id} has no assignment"))
+                .status;
+            if status == want {
+                return;
+            }
+            assert!(
+                matches!(status.as_str(), "assigned" | "running"),
+                "assignment of {session_id} reached {status} while waiting for {want}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn finish(mut self) {
+        if self.server.is_some() {
+            self.stop().await;
+        }
+        self.worker.close().await;
+        self.gateway.close().await;
+        teardown(&self.admin, &self.names).await;
+        self.admin.close().await;
+        self.fixture.release().await;
+    }
+}
+
+/// Run a hosted scenario whose future is too large for a test thread's stack
+/// (several server boots and restarts in one body) on a thread with room for
+/// it, with its own multi-threaded runtime, re-raising its panic.
+fn run_large_scenario<F, Fut>(scenario: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()>,
+{
+    let outcome = std::thread::Builder::new()
+        .name("large-hosted-scenario".to_string())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("build the scenario runtime")
+                .block_on(scenario())
+        })
+        .expect("spawn the scenario thread")
+        .join();
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// The single-use credential reference a delivered `ExecuteAgent` carries,
+/// asserting it carries no credential value beside it.
+fn credential_reference_of(request: &PullRpcRequest) -> String {
+    let PullRpcRequest::ExecuteAgent {
+        credential_env,
+        credential_files,
+        credential_reference,
+        ..
+    } = request
+    else {
+        panic!("expected an agent launch: {request:?}");
+    };
+    assert!(
+        credential_env.is_empty() && credential_files.is_empty(),
+        "a durable command must carry no credential value: {request:?}"
+    );
+    credential_reference
+        .clone()
+        .unwrap_or_else(|| panic!("the command carries no credential reference: {request:?}"))
+}
+
+/// The value of credential variable `name` in a redeemed bundle.
+fn bundle_env(bundle: &ah_executor_control_proto::CredentialBundle, name: &str) -> String {
+    bundle
+        .credential_env
+        .iter()
+        .find(|entry| entry.name == name)
+        .map(|entry| entry.value.clone())
+        .unwrap_or_else(|| panic!("the redeemed credentials carry no {name}"))
+}
+
+/// A workspace path that is absolute on this host. A hosted server never checks
+/// a workspace path (it names a path on the executor), but the server before
+/// Batch P1 checked `POST /api/v1/sessions` paths against its own filesystem
+/// rules, and the regression has to get past that check to reproduce the leak.
+fn executor_workspace(name: &str) -> String {
+    std::env::temp_dir().join("p1-executor").join(name).display().to_string()
+}
+
+/// Assert a session was placed on `tenant`'s executor: a durable assignment
+/// names it, under the tenant's org.
+fn assert_placed_on(
+    assignment: Option<&ah_local_db::HostedExecutorAssignment>,
+    tenant: &ByoTenant,
+    what: &str,
+) {
+    let assignment = assignment.unwrap_or_else(|| {
+        panic!("the {what} has no hosted executor assignment: it was not placed")
+    });
+    assert_eq!(
+        assignment.executor_id, tenant.executor_id,
+        "the {what} landed on the wrong executor"
+    );
+    assert_eq!(
+        assignment.org_id, tenant.org_id,
+        "the {what} was placed under the wrong org"
+    );
+}
+
+/// Assert the hosted server never ran the session itself. The local executor's
+/// claim moves a session through `provisioning`, and its launch failure on the
+/// hosted host ends it `failed`; a placed session only ever goes
+/// `queued -> running -> completed|failed` under its executor's result.
+fn assert_never_claimed_locally(observed: &[String], what: &str) {
+    assert!(
+        !observed.iter().any(|status| status == "provisioning"),
+        "the hosted server's local executor claimed the {what}: {observed:?}"
+    );
+}
+
+/// `POST /api/v1/sessions` (P1, path 1): a task-less session is placed on the
+/// org's own executor, runs there, is finalized by the executor's result, and
+/// never reaches the other org's executor or the hosted server's local
+/// executor.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_post_sessions_runs_on_the_orgs_executor_never_locally() {
+    let cell = ByoCell::new("p1-post-sessions", false).await;
+    let workspace = executor_workspace("p1-session");
+    let (status, body) = cell
+        .post(
+            "/api/v1/sessions",
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({
+                "prompt": "P1: a task-less hosted session",
+                "workspace_path": workspace,
+                "agent": {
+                    "agent": {"software": "Codex", "version": "latest"},
+                    "model": "p1-model",
+                    "count": 1,
+                    "settings": {}
+                }
+            }),
+        )
+        .await;
+    assert!(
+        status.is_success(),
+        "create the hosted session: {status} {body}"
+    );
+    let session_id = body["session_id"].as_str().expect("session id").to_string();
+
+    let observed = cell.watch(&session_id).await;
+    assert_never_claimed_locally(&observed, "POST /api/v1/sessions session");
+    assert_placed_on(
+        cell.assignment(&session_id).await.as_ref(),
+        &cell.a,
+        "POST /api/v1/sessions session",
+    );
+
+    let (command, request) = cell.claim(&cell.a).await;
+    match &request {
+        PullRpcRequest::ExecuteAgent {
+            session_id: delivered,
+            agent,
+            prompt,
+            cwd,
+            ..
+        } => {
+            assert_eq!(delivered.as_deref(), Some(session_id.as_str()));
+            assert_eq!(agent, "codex");
+            assert_eq!(prompt.as_deref(), Some("P1: a task-less hosted session"));
+            assert_eq!(cwd.as_deref(), Some(workspace.as_str()));
+        }
+        other => panic!("the session's executor received the wrong request: {other:?}"),
+    }
+    assert!(
+        !cell.has_pending_command(&cell.b).await,
+        "another org's executor received this org's session"
+    );
+    cell.complete(&command, 0).await;
+    cell.wait_session(&session_id, "completed").await;
+    cell.wait_assignment(&session_id, "succeeded").await;
+
+    // The other org cannot see it at all.
+    let path = format!("/api/v1/sessions/{session_id}");
+    let (status, _) = cell.get(&path, ByoAuth::Member(&cell.b)).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "another org read this org's session"
+    );
+    cell.finish().await;
+}
+
+/// SDK sub-sessions (P1, path 2): placed on the parent task's executor fleet
+/// and run there, and a sub-session's outcome does not finalize the parent
+/// task while the task's own session still runs. Task-graph nodes (path 3)
+/// are refused with the hosted task graph (Batch P1 review).
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_sub_sessions_run_on_the_tasks_fleet_and_the_graph_is_refused() {
+    let cell = ByoCell::new("p1-sub-sessions", false).await;
+    let (task_id, root_id) = cell.create_task(&cell.a, "P1: the parent task").await;
+    let (root_command, _) = cell.claim(&cell.a).await;
+    let token = cell.sdk_token(&cell.a, &task_id);
+
+    // A sub-session: placed on the task's executor, never claimed locally.
+    let (status, body) = cell
+        .post(
+            &format!("/api/v1/tasks/{task_id}/sub-sessions"),
+            ByoAuth::Sdk(&token),
+            serde_json::json!({"role": "implementation", "prompt": "P1: a sub-session"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "spawn the sub-session: {body}");
+    let sub_id = body["id"].as_str().expect("sub-session id").to_string();
+    let observed = cell.watch(&sub_id).await;
+    assert_never_claimed_locally(&observed, "SDK sub-session");
+    assert_placed_on(
+        cell.assignment(&sub_id).await.as_ref(),
+        &cell.a,
+        "SDK sub-session",
+    );
+    let (sub_command, sub_request) = cell.claim(&cell.a).await;
+    assert!(
+        matches!(
+            &sub_request,
+            PullRpcRequest::ExecuteAgent { session_id: Some(id), cwd: Some(cwd), .. }
+                if id == &sub_id && cwd == "/workspace/p1-task"
+        ),
+        "the sub-session must run in its task's workspace on the task's executor: {sub_request:?}"
+    );
+    assert!(
+        !cell.has_pending_command(&cell.b).await,
+        "another org's executor received work"
+    );
+
+    // The sub-session finishes; the task's own session is still running, so
+    // the task is still running.
+    cell.complete(&sub_command, 0).await;
+    cell.wait_session(&sub_id, "completed").await;
+    // The outcome is written before the task is reconciled; give a wrong
+    // finalization every chance to land before reading the task.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        cell.task_status(&task_id).await,
+        "running",
+        "a sub-session's outcome finalized its parent task while the task's own session ran"
+    );
+
+    // A task graph is refused in a hosted deployment, after authorization:
+    // its document is task state the server kept at the task's workspace path
+    // (`.ah/graph/graph.json`), and graph-node admission reads and writes it.
+    // A node would be placed through the same sub-session creation as above;
+    // until the graph is served from the session's executor, no node starts.
+    let sessions_before = cell.session_count().await;
+    let (status, body) = cell
+        .send(
+            reqwest::Method::PUT,
+            &format!("/api/v1/tasks/{task_id}/graph"),
+            ByoAuth::Sdk(&token),
+            Some(serde_json::json!({
+                "nodes": [{"id": "p1-node", "role": "implementation", "prompt": "P1: a graph node"}]
+            })),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_IMPLEMENTED,
+        "a hosted task graph must be refused: {body}"
+    );
+    assert_eq!(
+        cell.session_count().await,
+        sessions_before,
+        "a refused hosted task graph started a node session"
+    );
+    assert_eq!(cell.task_status(&task_id).await, "running");
+
+    // The task's own session finishes: now the task is final.
+    cell.complete(&root_command, 0).await;
+    cell.wait_session(&root_id, "completed").await;
+    loop {
+        let status = cell.task_status(&task_id).await;
+        if status == "completed" {
+            break;
+        }
+        assert_eq!(
+            status, "running",
+            "the task ended {status} instead of completed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cell.finish().await;
+}
+
+/// `409 no_matching_executor` (P1, path 2): a sub-session whose requirements
+/// nothing in the task's fleet satisfies, or that has no executor at all, is
+/// refused before any session exists. (A hosted task graph is refused outright;
+/// see `hosted_byo_sub_sessions_run_on_the_tasks_fleet_and_the_graph_is_refused`.)
+/// Nothing is left to run anywhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_sub_session_without_a_qualifying_executor_is_409() {
+    let cell = ByoCell::new("p1-sub-session-409", false).await;
+    let (task_id, _root_id) = cell.create_task(&cell.a, "P1: a task whose fleet is Linux").await;
+    let token = cell.sdk_token(&cell.a, &task_id);
+    let sessions_before = cell.session_count().await;
+
+    let (status, body) = cell
+        .post(
+            &format!("/api/v1/tasks/{task_id}/sub-sessions"),
+            ByoAuth::Sdk(&token),
+            serde_json::json!({
+                "role": "implementation",
+                "prompt": "P1: needs Windows",
+                "requires": [{"feature": "os.windows"}]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "no_matching_executor", "{body}");
+    assert_eq!(body["unmet"][0]["name"], "os.windows", "{body}");
+
+    // The task's executor goes away (its SVID is revoked): a sub-session with
+    // no requirements has nowhere to run and is refused the same way.
+    sqlx::query("UPDATE public.issued_svids SET revoked_at = $1 WHERE serial_hex = $2")
+        .bind(chrono::Utc::now().timestamp() - 1)
+        .bind(&cell.a.serial)
+        .execute(&cell.admin)
+        .await
+        .expect("revoke the executor's SVID");
+    let (status, body) = cell
+        .post(
+            &format!("/api/v1/tasks/{task_id}/sub-sessions"),
+            ByoAuth::Sdk(&token),
+            serde_json::json!({"role": "implementation", "prompt": "P1: no executor left"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "no_matching_executor", "{body}");
+
+    // The task's own envelope binds its own sessions: a task that requires
+    // what no connected executor advertises is refused the same way.
+    let (status, body) = cell
+        .post(
+            "/api/v1/tasks",
+            ByoAuth::Member(&cell.b),
+            serde_json::json!({
+                "prompt": "P1: a Windows task",
+                "repo": {"mode": "none"},
+                "runtime": {"type": "local"},
+                "output": {"format": "text", "flavor": "native"},
+                "agents": [{
+                    "agent": {"software": "Codex", "version": "latest"},
+                    "model": "p1-model",
+                    "count": 1,
+                    "settings": {}
+                }],
+                "requires": [{"feature": "os.windows"}],
+                "taskExecutor": {"engine": "native"}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "no_matching_executor", "{body}");
+
+    assert_eq!(
+        cell.session_count().await,
+        sessions_before,
+        "a refused placement must not leave a session behind"
+    );
+    cell.finish().await;
+}
+
+/// Read the response to ACP request `id`, skipping notifications.
+async fn acp_response(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    id: i64,
+) -> serde_json::Value {
+    use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+    while let Some(frame) = socket.next().await {
+        if let WsMessage::Text(text) = frame.expect("ACP frame") {
+            let value: serde_json::Value = serde_json::from_str(&text).expect("ACP JSON");
+            if value["id"].as_i64() == Some(id) {
+                return value;
+            }
+        }
+    }
+    panic!("no ACP response {id}");
+}
+
+/// ACP `session/new` (P1, path 5): the session's org is the authenticated
+/// caller's, never the `tenantId` the client sends, and the session is placed
+/// on that org's executor.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_acp_session_new_binds_the_callers_org_and_is_placed() {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
+
+    let cell = ByoCell::new("p1-acp-session-new", true).await;
+    let acp_url = cell.server().acp_url.clone().expect("the ACP gateway is bound");
+    let mut request = acp_url.into_client_request().expect("ACP URL");
+    request.headers_mut().insert(
+        "Authorization",
+        cell.a.bearer.parse().expect("bearer header"),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.expect("connect ACP");
+    socket
+        .send(WsMessage::Text(
+            serde_json::json!({"id": 1, "method": "initialize", "params": {"protocolVersion": "1.0"}})
+                .to_string(),
+        ))
+        .await
+        .expect("initialize");
+    acp_response(&mut socket, 1).await;
+    // A forged `tenantId`: the OTHER org's id.
+    socket
+        .send(WsMessage::Text(
+            serde_json::json!({
+                "id": 2,
+                "method": "session/new",
+                "params": {"prompt": "P1: an ACP session", "agent": "sonnet", "tenantId": cell.b.org_id}
+            })
+            .to_string(),
+        ))
+        .await
+        .expect("session/new");
+    let created = acp_response(&mut socket, 2).await;
+    cell.record(format!("acp session/new -> {created}"));
+    let session_id = created
+        .pointer("/result/sessionId")
+        .and_then(|value| value.as_str())
+        .unwrap_or_else(|| panic!("ACP session/new failed: {created}"))
+        .to_string();
+    assert_eq!(
+        created.pointer("/result/tenantId").and_then(|value| value.as_str()),
+        Some(cell.a.org_id.as_str()),
+        "ACP session/new took its org from the client"
+    );
+    let row_org: String =
+        sqlx::query_scalar("SELECT CAST(org_id AS TEXT) FROM public.sessions WHERE id = $1")
+            .bind(&session_id)
+            .fetch_one(&cell.admin)
+            .await
+            .expect("read the ACP session's org");
+    assert_eq!(
+        row_org, cell.a.org_id,
+        "the ACP session row belongs to the forged org"
+    );
+    let observed = cell.watch(&session_id).await;
+    assert_never_claimed_locally(&observed, "ACP session");
+    assert_placed_on(
+        cell.assignment(&session_id).await.as_ref(),
+        &cell.a,
+        "ACP session",
+    );
+    let (command, _) = cell.claim(&cell.a).await;
+    assert!(
+        !cell.has_pending_command(&cell.b).await,
+        "the forged org's executor received work"
+    );
+    cell.complete(&command, 0).await;
+    cell.wait_session(&session_id, "completed").await;
+
+    // Live membership (Batch P1 review): a member removed from the
+    // organization still holds a valid, unexpired token, but no longer acts in
+    // the organization over ACP, exactly as over REST.
+    sqlx::query(
+        "UPDATE public.org_members SET status = 'removed'          WHERE org_id = $1::uuid AND user_id = $2",
+    )
+    .bind(&cell.a.org_id)
+    .bind(&cell.a.user_id)
+    .execute(&cell.admin)
+    .await
+    .expect("remove the user from its organization");
+    let sessions_before = cell.session_count().await;
+    let mut refusals = Vec::new();
+    for (id, method, params) in [
+        (
+            3,
+            "session/new",
+            serde_json::json!({"prompt": "P1: after removal", "agent": "sonnet"}),
+        ),
+        (4, "session/list", serde_json::json!({})),
+    ] {
+        socket
+            .send(WsMessage::Text(
+                serde_json::json!({"id": id, "method": method, "params": params}).to_string(),
+            ))
+            .await
+            .expect("send after removal");
+        let response = acp_response(&mut socket, id).await;
+        cell.record(format!("removed member {method} -> {response}"));
+        let refused_as_non_member = response
+            .pointer("/error/data")
+            .and_then(|data| data.as_str())
+            .is_some_and(|data| data.contains("not an active member"));
+        if !refused_as_non_member {
+            refusals.push(format!("{method} answered a removed member: {response}"));
+        }
+    }
+    let (rest_status, rest_body) = cell
+        .post(
+            "/api/v1/sessions",
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({"prompt": "P1: after removal over REST"}),
+        )
+        .await;
+    assert!(
+        rest_status == StatusCode::FORBIDDEN || rest_status == StatusCode::UNAUTHORIZED,
+        "the REST middleware is the reference for a removed member: {rest_status} {rest_body}"
+    );
+    assert!(
+        refusals.is_empty(),
+        "{}",
+        refusals.join(
+            "
+"
+        )
+    );
+    assert_eq!(
+        cell.session_count().await,
+        sessions_before,
+        "a removed member created a session over ACP"
+    );
+    drop(socket);
+    cell.finish().await;
+}
+
+/// An ACP WebSocket connection to a [`ByoCell`]'s gateway, authenticated with
+/// `bearer` and initialized.
+async fn acp_connect(
+    cell: &ByoCell,
+    bearer: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
+
+    let acp_url = cell.server().acp_url.clone().expect("the ACP gateway is bound");
+    let mut request = acp_url.into_client_request().expect("ACP URL");
+    request
+        .headers_mut()
+        .insert("Authorization", bearer.parse().expect("bearer header"));
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.expect("connect ACP");
+    socket
+        .send(WsMessage::Text(
+            serde_json::json!({"id": 1, "method": "initialize", "params": {"protocolVersion": "1.0"}})
+                .to_string(),
+        ))
+        .await
+        .expect("initialize");
+    acp_response(&mut socket, 1).await;
+    socket
+}
+
+/// Send ACP request `id` and return its response together with every
+/// notification the connection received before it.
+async fn acp_exchange(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    id: i64,
+    method: &str,
+    params: serde_json::Value,
+) -> (serde_json::Value, Vec<String>) {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    socket
+        .send(WsMessage::Text(
+            serde_json::json!({"id": id, "method": method, "params": params}).to_string(),
+        ))
+        .await
+        .expect("send an ACP request");
+    let mut notifications = Vec::new();
+    while let Some(frame) = socket.next().await {
+        if let WsMessage::Text(text) = frame.expect("ACP frame") {
+            let value: serde_json::Value = serde_json::from_str(&text).expect("ACP JSON");
+            if value["id"].as_i64() == Some(id) {
+                return (value, notifications);
+            }
+            notifications.push(text.to_string());
+        }
+    }
+    panic!("no ACP response to {method} ({id})");
+}
+
+/// What an ACP response says, with the request id dropped and `session_id`
+/// replaced by a placeholder, so the answers for two different session ids can
+/// be compared.
+fn acp_answer(response: &serde_json::Value, session_id: &str) -> String {
+    serde_json::json!({"result": response.get("result"), "error": response.get("error")})
+        .to_string()
+        .replace(session_id, "<session>")
+}
+
+/// ACP session methods are bound to the caller's organization and principal
+/// (Batch S1, item 1;
+/// `specs/Hosted-Tenant-Isolation.md` §ACP tenant binding).
+///
+/// Org B names org A's sessions in every ACP method that takes a session id:
+/// each answer must be exactly the answer a session that does not exist gets,
+/// and nothing about org A's sessions may change or reach org B's connection.
+/// Inside org A, a member who has not selected the owning team gets the same
+/// answer for a team's session that the REST session routes give it. A member
+/// removed from the organization no longer addresses even its own session.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_acp_session_methods_answer_another_orgs_session_as_not_found() {
+    use base64::Engine as _;
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let cell = ByoCell::new("s1-acp-cross-org", true).await;
+
+    // Org A's two kinds of session: one created over ACP (organization-level,
+    // held in this replica's session cache) and its task's session (owned by
+    // the team the task was created in).
+    let mut a_socket = acp_connect(&cell, &cell.a.bearer).await;
+    let (created, _) = acp_exchange(
+        &mut a_socket,
+        2,
+        "session/new",
+        serde_json::json!({"prompt": "S1: org A's ACP session", "agent": "sonnet"}),
+    )
+    .await;
+    cell.record(format!("org A session/new -> {created}"));
+    let a_acp_session = created
+        .pointer("/result/sessionId")
+        .and_then(|value| value.as_str())
+        .unwrap_or_else(|| panic!("org A's ACP session/new failed: {created}"))
+        .to_string();
+    let (_task_id, a_task_session) = cell.create_task(&cell.a, "S1: org A's task").await;
+
+    // The owner addresses its own session: the binding admits the caller's
+    // own organization.
+    let (own, _) = acp_exchange(
+        &mut a_socket,
+        3,
+        "session/load",
+        serde_json::json!({"sessionId": a_acp_session}),
+    )
+    .await;
+    cell.record(format!("org A session/load own -> {own}"));
+    assert_eq!(
+        own.pointer("/result/session/id").and_then(|value| value.as_str()),
+        Some(a_acp_session.as_str()),
+        "the organization's owner must load its own ACP session: {own}"
+    );
+
+    let event_count = |session_id: String| {
+        let admin = cell.admin.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM public.session_events WHERE session_id = $1",
+            )
+            .bind(session_id)
+            .fetch_one(&admin)
+            .await
+            .expect("count the session's events")
+        }
+    };
+    let mut before = Vec::new();
+    for session_id in [&a_acp_session, &a_task_session] {
+        before.push((
+            cell.session_status(session_id).await,
+            event_count(session_id.clone()).await,
+        ));
+    }
+
+    // Org B names org A's sessions in every method that takes a session id,
+    // and an id no session has, and compares the answers.
+    let mut b_socket = acp_connect(&cell, &cell.b.bearer).await;
+    let missing = uuid::Uuid::new_v4().to_string();
+    let terminal_bytes = base64::engine::general_purpose::STANDARD.encode(b"S1: org B types\n");
+    let methods = [
+        ("session/load", serde_json::json!({})),
+        (
+            "session/prompt",
+            serde_json::json!({"message": "S1: org B prompts org A's session"}),
+        ),
+        (
+            "_ah/terminal/write",
+            serde_json::json!({"data": terminal_bytes}),
+        ),
+        (
+            "_ah/terminal/follow",
+            serde_json::json!({"executionId": "s1-exec", "command": "echo s1"}),
+        ),
+        (
+            "_ah/terminal/detach",
+            serde_json::json!({"executionId": "s1-exec"}),
+        ),
+        ("session/pause", serde_json::json!({})),
+        ("session/resume", serde_json::json!({})),
+        ("session/cancel", serde_json::json!({})),
+    ];
+    let mut differences = Vec::new();
+    let mut leaked = Vec::new();
+    let mut id = 10;
+    for target in [&a_acp_session, &a_task_session] {
+        for (method, extra) in &methods {
+            let with = |session_id: &str| {
+                let mut params = extra.clone();
+                params["sessionId"] = serde_json::Value::String(session_id.to_string());
+                params
+            };
+            let (foreign, foreign_notes) =
+                acp_exchange(&mut b_socket, id, method, with(target.as_str())).await;
+            let (absent, absent_notes) =
+                acp_exchange(&mut b_socket, id + 1, method, with(missing.as_str())).await;
+            id += 2;
+            cell.record(format!(
+                "org B {method} org A's {target} -> {foreign} | missing -> {absent}"
+            ));
+            if acp_answer(&foreign, target) != acp_answer(&absent, &missing) {
+                differences.push(format!(
+                    "{method}: org A's session answered {foreign}, a missing one {absent}"
+                ));
+            }
+            for note in foreign_notes.iter().chain(&absent_notes) {
+                if note.contains(target.as_str()) {
+                    leaked.push(format!("{method}: {note}"));
+                }
+            }
+        }
+        // `session/cancel` as a notification has no answer; it must not act.
+        b_socket
+            .send(WsMessage::Text(
+                serde_json::json!({"method": "session/cancel", "params": {"sessionId": target}})
+                    .to_string(),
+            ))
+            .await
+            .expect("send the cancel notification");
+    }
+    // Every notification the cancels could have produced arrives before this.
+    let (_, trailing) =
+        acp_exchange(&mut b_socket, id, "session/list", serde_json::json!({})).await;
+    for note in &trailing {
+        if note.contains(a_acp_session.as_str()) || note.contains(a_task_session.as_str()) {
+            leaked.push(format!("after the cancel notifications: {note}"));
+        }
+    }
+
+    let mut after = Vec::new();
+    for session_id in [&a_acp_session, &a_task_session] {
+        after.push((
+            cell.session_status(session_id).await,
+            event_count(session_id.clone()).await,
+        ));
+    }
+    cell.record(format!("org A sessions before={before:?} after={after:?}"));
+
+    // Inside org A: a member who selected no team is answered for the team's
+    // session exactly as the REST session routes answer it, and that answer is
+    // "not found".
+    let member_email = format!("s1-member-{}@example.test", uniq());
+    let member = create_user(&cell.admin, &member_email).await;
+    add_org_member(&cell.admin, &cell.a.org_id, &member, "member").await;
+    let member_bearer = bearer_for_org(&member, &member_email, &cell.a.org_id);
+    let rest = cell
+        .client
+        .get(format!(
+            "{}/api/v1/sessions/{a_task_session}",
+            cell.server().base
+        ))
+        .header("host", "agent-harbor.com")
+        .header(reqwest::header::AUTHORIZATION, &member_bearer)
+        .header("X-AH-Tenant", &cell.a.org_id)
+        .send()
+        .await
+        .expect("REST reference request");
+    let rest_status = rest.status().as_u16();
+    cell.record(format!(
+        "org A member REST GET team session -> {rest_status} {}",
+        rest.text().await.unwrap_or_default()
+    ));
+    let mut m_socket = acp_connect(&cell, &member_bearer).await;
+    let (member_team, _) = acp_exchange(
+        &mut m_socket,
+        2,
+        "session/load",
+        serde_json::json!({"sessionId": a_task_session}),
+    )
+    .await;
+    let (member_missing, _) = acp_exchange(
+        &mut m_socket,
+        3,
+        "session/load",
+        serde_json::json!({"sessionId": missing}),
+    )
+    .await;
+    cell.record(format!(
+        "org A member session/load team session -> {member_team} | missing -> {member_missing}"
+    ));
+    drop(m_socket);
+
+    // A member removed from the organization still holds an unexpired token,
+    // and no longer addresses even its own session over ACP.
+    sqlx::query(
+        "UPDATE public.org_members SET status = 'removed' WHERE org_id = $1::uuid AND user_id = $2",
+    )
+    .bind(&cell.a.org_id)
+    .bind(&cell.a.user_id)
+    .execute(&cell.admin)
+    .await
+    .expect("remove org A's owner from its organization");
+    let (removed, _) = acp_exchange(
+        &mut a_socket,
+        4,
+        "session/load",
+        serde_json::json!({"sessionId": a_acp_session}),
+    )
+    .await;
+    cell.record(format!("removed owner session/load own -> {removed}"));
+    drop(a_socket);
+    drop(b_socket);
+    cell.finish().await;
+
+    assert!(
+        differences.is_empty(),
+        "org B told org A's sessions apart from missing ones:\n{}",
+        differences.join("\n")
+    );
+    assert!(
+        leaked.is_empty(),
+        "org B's connection received org A's session updates:\n{}",
+        leaked.join("\n")
+    );
+    assert_eq!(
+        after, before,
+        "org B changed org A's sessions (status, event count)"
+    );
+    assert_eq!(
+        rest_status, 404,
+        "the REST reference: a member who selected no team does not address the team's session"
+    );
+    assert_eq!(
+        acp_answer(&member_team, &a_task_session),
+        acp_answer(&member_missing, &missing),
+        "over ACP the member must get what REST gives it for the team's session: not found"
+    );
+    assert!(
+        removed
+            .pointer("/error/data")
+            .and_then(|data| data.as_str())
+            .is_some_and(|data| data.contains("not an active member")),
+        "a removed member loaded its session over ACP: {removed}"
+    );
+}
+
+/// Restart recovery for a task-less session (P1): a `POST /api/v1/sessions`
+/// session whose server stops while its executor still runs it is finished by
+/// the next server from the executor's result.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_task_less_session_is_recovered_after_a_restart() {
+    let mut cell = ByoCell::new("p1-task-less-recovery", false).await;
+    let (status, body) = cell
+        .post(
+            "/api/v1/sessions",
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({
+                "prompt": "P1: survives a restart",
+                "workspace_path": executor_workspace("p1-recovery"),
+                "agent": {
+                    "agent": {"software": "Codex", "version": "latest"},
+                    "model": "p1-model",
+                    "count": 1,
+                    "settings": {}
+                }
+            }),
+        )
+        .await;
+    assert!(
+        status.is_success(),
+        "create the hosted session: {status} {body}"
+    );
+    let session_id = body["session_id"].as_str().expect("session id").to_string();
+    assert_placed_on(
+        cell.assignment(&session_id).await.as_ref(),
+        &cell.a,
+        "task-less session",
+    );
+    let (command, _) = cell.claim(&cell.a).await;
+
+    cell.stop().await;
+    cell.complete(&command, 0).await;
+    cell.start().await;
+    cell.wait_session(&session_id, "completed").await;
+    cell.wait_assignment(&session_id, "succeeded").await;
+    cell.finish().await;
+}
+
+/// Defence in depth (P1): in a BYO-gated hosted deployment the server's local
+/// executor claims nothing at all, even a `queued` session no path placed.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_local_executor_claims_nothing() {
+    let cell = ByoCell::new("p1-local-executor-lockout", false).await;
+    // An unplaced `queued` session, written the way an unplaced creation path
+    // wrote one before Batch P1. The server's executor polls its own cache and
+    // the deployment's default organization (`TenantContext::default()`), so
+    // the row lives in that organization: that is a row the unfixed executor
+    // claimed and launched on the hosted server.
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let default_org = ah_local_db::DEFAULT_TENANT_ID;
+    sqlx::query(
+        "INSERT INTO public.orgs (id, name, slug, status, plan) \
+         VALUES ($1::uuid, 'P1 default org', $2, 'active', 'team') ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(default_org)
+    .bind(format!("p1-default-{}", uniq()))
+    .execute(&cell.admin)
+    .await
+    .expect("ensure the default organization exists");
+    let agent = serde_json::json!({
+        "agent": {"software": "Codex", "version": "latest"},
+        "model": "p1-model",
+        "count": 1,
+        "settings": {}
+    });
+    sqlx::query(
+        "INSERT INTO public.sessions \
+           (id, org_id, status, started_at, workspace_path, agent_config, runtime_config, \
+            parent_session_ids) \
+         VALUES ($1, $2::uuid, 'queued', $3, $4, $5, '{}', '[]')",
+    )
+    .bind(&session_id)
+    .bind(default_org)
+    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(executor_workspace("p1-unplaced"))
+    .bind(agent.to_string())
+    .execute(&cell.admin)
+    .await
+    .expect("seed an unplaced queued session");
+    sqlx::query(
+        "INSERT INTO public.task_launch_params (org_id, session_id, prompt, browser_automation) \
+         VALUES ($1::uuid, $2, 'P1: nobody placed me', 1)",
+    )
+    .bind(default_org)
+    .bind(&session_id)
+    .execute(&cell.admin)
+    .await
+    .expect("seed its launch parameters");
+    let observed = cell.watch(&session_id).await;
+    assert!(
+        observed.iter().all(|status| status == "queued"),
+        "the hosted server's local executor claimed an unplaced session: {observed:?}"
+    );
+    cell.finish().await;
+}
+
+/// The task executor engines (P1): a hosted `manager-harness` task is placed on
+/// the org's executor as the `manager-harness` agent with a working task-scoped
+/// SDK credential, never run in the server process; the superseded in-server
+/// `agent-harbor` loop driver is refused before anything is created.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_task_engines_run_on_the_orgs_executor_or_are_refused() {
+    let cell = ByoCell::new("p1-task-engines", false).await;
+    let tasks_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.tasks")
+        .fetch_one(&cell.admin)
+        .await
+        .expect("count tasks");
+    let (status, body) = cell
+        .post(
+            "/api/v1/tasks",
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({
+                "prompt": "P1: a loop-driver task",
+                "repo": {"mode": "none"},
+                "runtime": {"type": "local"},
+                "workspace_path": executor_workspace("p1-loop"),
+                "output": {"format": "text", "flavor": "native"},
+                "agents": [{
+                    "agent": {"software": "Codex", "version": "latest"},
+                    "model": "p1-model",
+                    "count": 1,
+                    "settings": {}
+                }],
+                "taskExecutor": {"engine": "agent-harbor"}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let rendered = body.to_string();
+    assert!(
+        rendered.contains("ah implement") && rendered.contains("superseded"),
+        "the refusal must name the workflow commands that replace the loop driver: {body}"
+    );
+    let tasks_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.tasks")
+        .fetch_one(&cell.admin)
+        .await
+        .expect("count tasks");
+    assert_eq!(
+        tasks_after, tasks_before,
+        "a refused engine must create no task"
+    );
+
+    let manager_workspace = executor_workspace("p1-manager");
+    let (status, body) = cell
+        .post(
+            "/api/v1/tasks",
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({
+                "prompt": "P1: a manager-harness task",
+                "repo": {"mode": "none"},
+                "runtime": {"type": "local"},
+                "workspace_path": manager_workspace,
+                "output": {"format": "text", "flavor": "native"},
+                "agents": [{
+                    "agent": {"software": "Codex", "version": "latest"},
+                    "model": "p1-model",
+                    "count": 1,
+                    "settings": {}
+                }],
+                "taskExecutor": {"engine": "manager-harness"}
+            }),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create the manager-harness task: {body}"
+    );
+    let task_id = body["task_id"].as_str().expect("task id").to_string();
+    let session_id = body["session_ids"][0].as_str().expect("manager session").to_string();
+    let observed = cell.watch(&session_id).await;
+    assert_never_claimed_locally(&observed, "manager-harness session");
+    assert_placed_on(
+        cell.assignment(&session_id).await.as_ref(),
+        &cell.a,
+        "manager-harness session",
+    );
+    let (command, request) = cell.claim(&cell.a).await;
+    let PullRpcRequest::ExecuteAgent {
+        agent,
+        prompt,
+        cwd,
+        session_id: delivered,
+        ..
+    } = &request
+    else {
+        panic!("the manager harness must be delivered as an agent launch: {request:?}");
+    };
+    assert_eq!(agent, ah_executor_control_proto::MANAGER_HARNESS_AGENT);
+    assert_eq!(delivered.as_deref(), Some(session_id.as_str()));
+    assert_eq!(prompt.as_deref(), Some("P1: a manager-harness task"));
+    assert_eq!(cwd.as_deref(), Some(manager_workspace.as_str()));
+    // The command carries a single-use reference (Batch S2); the executor
+    // redeems it for the harness's credentials over its own connection.
+    let credentials = cell.redeem(&cell.a, &command, &request).await;
+    let env = |name: &str| bundle_env(&credentials, name);
+    assert_eq!(env("AH_TASK_ID"), task_id);
+    assert_eq!(env("AH_PARENT_SESSION_ID"), session_id);
+    assert!(
+        env("AH_SDK_BASE_URL").ends_with("/api/v1")
+            && !env("AH_SDK_BASE_URL").contains("127.0.0.1"),
+        "the executor must reach the hosted API through the front door, not this host's loopback"
+    );
+    // The delivered credential is a working, task-scoped SDK token.
+    let token = env("AH_SDK_TOKEN");
+    let (status, budget) = cell
+        .get(
+            &format!("/api/v1/tasks/{task_id}/budget"),
+            ByoAuth::Sdk(&token),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the delivered SDK token must work: {budget}"
+    );
+    assert!(
+        !cell.has_pending_command(&cell.b).await,
+        "another org's executor received work"
+    );
+
+    cell.complete(&command, 0).await;
+    cell.wait_session(&session_id, "completed").await;
+    loop {
+        let status = cell.task_status(&task_id).await;
+        if status == "completed" {
+            break;
+        }
+        assert_eq!(status, "running", "the manager-harness task ended {status}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cell.finish().await;
+}
+
+/// An executor's credentials reach it only through a single-use reference
+/// (Batch S2, item 1; `specs/Durable-Execution-State-and-HA.md` §4, "No
+/// long-lived secrets in durable payloads"; `specs/Hosted-Tenant-Isolation.md`
+/// design rule 14).
+///
+/// The durable command carries an opaque reference and no credential value or
+/// name. The grant it references is bound to the command, its executor and its
+/// organization, expires with the command, holds the credentials sealed with a
+/// key no database holds, and stores only the reference's hash. A server
+/// restart while the command waits for delivery re-mints the reference, and the
+/// stopped server's no longer redeems. Another executor, another organization,
+/// another command, a tampered reference and a stale one are refused without
+/// spending the grant; the executor's own redemption releases the credentials
+/// (a working SDK token among them) once, and a replay is refused. No table
+/// ever holds the token or the reference in the clear, the finished command
+/// keeps neither, and its grant is deleted. A command that finished, or whose
+/// TTL ran out, before its executor redeemed redeems nothing.
+#[test]
+fn hosted_byo_executor_credentials_reach_the_executor_only_through_a_single_use_reference() {
+    run_large_scenario(hosted_byo_executor_credentials_reach_the_executor_only_through_a_single_use_reference_scenario);
+}
+
+async fn hosted_byo_executor_credentials_reach_the_executor_only_through_a_single_use_reference_scenario()
+ {
+    let mut cell = ByoCell::new("s2-credential-reference", false).await;
+    let (task_id, session_id) =
+        cell.create_manager_task(&cell.a, "S2: a manager-harness task").await;
+    let command_id = cell
+        .assignment(&session_id)
+        .await
+        .expect("the manager session is placed")
+        .command_id;
+
+    let command_payload = |admin: AnyPool, command_id: String| async move {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT payload FROM public.commands WHERE command_id = $1",
+        )
+        .bind(command_id)
+        .fetch_optional(&admin)
+        .await
+        .expect("read the durable command")
+        .flatten()
+    };
+    type GrantRow = (
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+    );
+    let grant_row = |admin: AnyPool, command_id: String| async move {
+        sqlx::query_as::<_, GrantRow>(
+            "SELECT org_id, executor_id, secret_sha256, sealed_bundle, expires_at, redeemed_at \
+             FROM public.executor_credential_grants WHERE command_id = $1",
+        )
+        .bind(command_id)
+        .fetch_optional(&admin)
+        .await
+        .expect("read the credential grant")
+    };
+    let decode_request = |payload: &str| -> PullRpcRequest {
+        let envelope: serde_json::Value =
+            serde_json::from_str(payload).expect("decode the durable command envelope");
+        serde_json::from_value(envelope["request"].clone()).expect("decode the delivered request")
+    };
+
+    // The queued command: a reference and nothing else.
+    let first_payload = loop {
+        if let Some(payload) = command_payload(cell.admin.clone(), command_id.clone()).await {
+            break payload;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let first_reference = credential_reference_of(&decode_request(&first_payload));
+    for name in [
+        "AH_SDK_TOKEN",
+        "AH_TASK_ID",
+        "AH_SDK_BASE_URL",
+        "AH_PARENT_SESSION_ID",
+    ] {
+        assert!(
+            !first_payload.contains(name),
+            "the durable command names a credential ({name}): {first_payload}"
+        );
+    }
+    let (grant_org, grant_executor, grant_hash, grant_sealed, grant_expires, grant_redeemed) =
+        grant_row(cell.admin.clone(), command_id.clone())
+            .await
+            .expect("the command's credentials are granted");
+    let command_expires: Option<String> =
+        sqlx::query_scalar("SELECT expires_at FROM public.commands WHERE command_id = $1")
+            .bind(&command_id)
+            .fetch_one(&cell.admin)
+            .await
+            .expect("read the command's expiry");
+    assert_eq!(
+        grant_org, cell.a.org_id,
+        "the grant is bound to the command's org"
+    );
+    assert_eq!(
+        grant_executor, cell.a.executor_id,
+        "the grant is bound to its executor"
+    );
+    assert_eq!(
+        Some(grant_expires.as_str()),
+        command_expires.as_deref(),
+        "the grant expires with its command"
+    );
+    assert_eq!(grant_redeemed, None);
+    assert_eq!(
+        grant_hash,
+        ah_local_db::reference_sha256(&first_reference),
+        "the grant stores the reference's hash"
+    );
+    let grant_sealed = grant_sealed.expect("the credentials are sealed in the grant");
+    assert!(!grant_sealed.contains(&first_reference));
+    for name in ["AH_SDK_TOKEN", "AH_TASK_ID"] {
+        assert!(
+            !grant_sealed.contains(name),
+            "the grant holds {name} in the clear"
+        );
+    }
+
+    // The assignment row a recovering replica re-dispatches from never holds
+    // the SDK token (Batch S1): the token is minted at each dispatch.
+    let stored_request = |admin: AnyPool, session_id: String| async move {
+        sqlx::query_scalar::<_, String>(
+            "SELECT request_payload FROM public.hosted_executor_assignments WHERE session_id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(&admin)
+        .await
+        .expect("read the assignment's stored request")
+    };
+    let stored_before = stored_request(cell.admin.clone(), session_id.clone()).await;
+    assert!(
+        !stored_before.contains("AH_SDK_TOKEN"),
+        "the assignment's stored request holds the SDK token: {stored_before}"
+    );
+
+    // A restart while the command still waits for delivery re-mints it.
+    cell.stop().await;
+    cell.start().await;
+    let until = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let payload = command_payload(cell.admin.clone(), command_id.clone())
+            .await
+            .expect("the command survives the restart");
+        if payload != first_payload {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < until,
+            "the recovered dispatch left the stopped server's reference in the queued command"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (command, request) = cell.claim(&cell.a).await;
+    let reference = credential_reference_of(&request);
+    assert_ne!(
+        reference, first_reference,
+        "the recovered dispatch re-minted the reference"
+    );
+
+    // Refused, and nothing spent: a stale reference, another executor,
+    // another organization, another command, a tampered reference.
+    let refusals = [
+        (
+            "the stopped server's reference",
+            cell.a.org_id.clone(),
+            cell.a.executor_id.clone(),
+            command_id.clone(),
+            first_reference.clone(),
+        ),
+        (
+            "another executor",
+            cell.a.org_id.clone(),
+            cell.b.executor_id.clone(),
+            command_id.clone(),
+            reference.clone(),
+        ),
+        (
+            "another organization",
+            cell.b.org_id.clone(),
+            cell.a.executor_id.clone(),
+            command_id.clone(),
+            reference.clone(),
+        ),
+        (
+            "another command",
+            cell.a.org_id.clone(),
+            cell.a.executor_id.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            reference.clone(),
+        ),
+        (
+            "a tampered reference",
+            cell.a.org_id.clone(),
+            cell.a.executor_id.clone(),
+            command_id.clone(),
+            format!("{}A", reference),
+        ),
+    ];
+    let mut released = Vec::new();
+    for (what, org, executor, command_for, presented) in &refusals {
+        if cell.redeem_as(org, executor, command_for, presented).await.is_ok() {
+            released.push(*what);
+        }
+    }
+    assert!(
+        released.is_empty(),
+        "credentials were released to: {released:?}"
+    );
+    assert!(
+        ah_local_db::ExecutorCredentialGrantStore::new(&cell.admin)
+            .is_live(&command_id)
+            .await
+            .expect("read the grant"),
+        "a refused redemption spent the grant"
+    );
+
+    // The executor's own redemption: the credentials, once.
+    let credentials = cell
+        .redeem_as(&cell.a.org_id, &cell.a.executor_id, &command_id, &reference)
+        .await
+        .expect("the command's own executor redeems its reference");
+    let token = bundle_env(&credentials, "AH_SDK_TOKEN");
+    assert_eq!(bundle_env(&credentials, "AH_TASK_ID"), task_id);
+    assert_eq!(bundle_env(&credentials, "AH_PARENT_SESSION_ID"), session_id);
+    assert!(bundle_env(&credentials, "AH_SDK_BASE_URL").ends_with("/api/v1"));
+    let replay = cell
+        .redeem_as(&cell.a.org_id, &cell.a.executor_id, &command_id, &reference)
+        .await;
+    assert!(
+        replay.is_err(),
+        "a second redemption released the credentials again"
+    );
+    let (status, budget) = cell
+        .get(
+            &format!("/api/v1/tasks/{task_id}/budget"),
+            ByoAuth::Sdk(&token),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the redeemed SDK token must work: {budget}"
+    );
+    let (_, _, _, burned_sealed, _, burned_at) = grant_row(cell.admin.clone(), command_id.clone())
+        .await
+        .expect("the redeemed grant is kept as a spent record");
+    assert_eq!(
+        burned_sealed, None,
+        "a redeemed grant still holds its sealed credentials"
+    );
+    assert!(
+        burned_at.is_some(),
+        "a redeemed grant records when it was spent"
+    );
+
+    // No table holds the token in the clear, and none but the in-flight
+    // command (whose reference is the point) holds a reference.
+    let scans = [
+        (
+            "SELECT COALESCE(payload, '') || COALESCE(result, '') FROM public.commands",
+            false,
+        ),
+        (
+            "SELECT CAST(t AS TEXT) FROM public.executor_credential_grants t",
+            true,
+        ),
+        (
+            "SELECT request_payload FROM public.hosted_executor_assignments",
+            true,
+        ),
+        (
+            "SELECT CAST(payload AS TEXT) FROM public.session_events",
+            true,
+        ),
+        ("SELECT CAST(t AS TEXT) FROM public.audit_events t", true),
+    ];
+    let mut leaked = Vec::new();
+    for (scan, references_forbidden) in scans {
+        let rows: Vec<Option<String>> = sqlx::query_scalar(scan)
+            .fetch_all(&cell.admin)
+            .await
+            .unwrap_or_else(|error| panic!("scan `{scan}`: {error}"));
+        for row in rows.into_iter().flatten() {
+            if row.contains(token.as_str()) {
+                leaked.push(format!("the SDK token in `{scan}`"));
+            }
+            for presented in [&reference, &first_reference] {
+                if references_forbidden && row.contains(presented.as_str()) {
+                    leaked.push(format!("a reference in `{scan}`"));
+                }
+            }
+        }
+    }
+    assert!(
+        leaked.is_empty(),
+        "a secret is stored in the clear: {leaked:?}"
+    );
+
+    // The run finishes: its grant is deleted, and its command keeps no reference.
+    cell.complete(&command, 0).await;
+    cell.wait_session(&session_id, "completed").await;
+    let until = tokio::time::Instant::now() + Duration::from_secs(60);
+    while grant_row(cell.admin.clone(), command_id.clone()).await.is_some() {
+        assert!(
+            tokio::time::Instant::now() < until,
+            "the finished command's credential grant was never deleted"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let finished = command_payload(cell.admin.clone(), command_id.clone())
+        .await
+        .expect("the finished command is retained");
+    assert!(
+        !finished.contains(&reference) && !finished.contains(&token),
+        "the finished command still holds its reference or token: {finished}"
+    );
+    let stored_after = stored_request(cell.admin.clone(), session_id.clone()).await;
+    assert!(
+        !stored_after.contains("AH_SDK_TOKEN"),
+        "the assignment's stored request holds the SDK token after recovery: {stored_after}"
+    );
+    assert!(
+        finished.contains("manager-harness"),
+        "the finished command keeps what it was"
+    );
+
+    // A run that ends before its executor redeems: nothing to redeem.
+    let (_, ended_session) = cell.create_manager_task(&cell.a, "S2: ends unredeemed").await;
+    let (ended_command, ended_request) = cell.claim(&cell.a).await;
+    let ended_reference = credential_reference_of(&ended_request);
+    cell.complete(&ended_command, 1).await;
+    cell.wait_session(&ended_session, "failed").await;
+    assert!(
+        cell.redeem_as(
+            &cell.a.org_id,
+            &cell.a.executor_id,
+            &ended_command.command_id,
+            &ended_reference
+        )
+        .await
+        .is_err(),
+        "a finished command's reference was redeemed"
+    );
+
+    // A command whose TTL ran out: its grant expired with it.
+    let (_, _expired_session) = cell.create_manager_task(&cell.a, "S2: expires unredeemed").await;
+    let (expired_command, expired_request) = cell.claim(&cell.a).await;
+    let expired_reference = credential_reference_of(&expired_request);
+    let past = (chrono::Utc::now() - chrono::Duration::hours(1))
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    for table in ["commands", "executor_credential_grants"] {
+        sqlx::query(&format!(
+            "UPDATE public.{table} SET expires_at = $1 WHERE command_id = $2"
+        ))
+        .bind(&past)
+        .bind(&expired_command.command_id)
+        .execute(&cell.admin)
+        .await
+        .expect("let the command's TTL run out");
+    }
+    assert!(
+        cell.redeem_as(
+            &cell.a.org_id,
+            &cell.a.executor_id,
+            &expired_command.command_id,
+            &expired_reference
+        )
+        .await
+        .is_err(),
+        "an expired command's reference was redeemed"
+    );
+    cell.finish().await;
+}
+
+/// An SDK token verifies on every replica of its deployment and after a
+/// restart (Batch S2, item 2;
+/// `issues/2026-10-14-an-sdk-token-verifies-only-on-the-server-process-that-minted-it.org`).
+///
+/// A token minted by one replica is accepted by a second replica of the same
+/// deployment and by the first one after it restarts, because every replica
+/// signs with the deployment's `AH_SDK_TOKEN_HMAC_KEY`. A replica configured
+/// with another key refuses it, so the acceptance is the key's doing.
+#[test]
+fn hosted_byo_sdk_tokens_verify_on_every_replica_and_after_a_restart() {
+    run_large_scenario(hosted_byo_sdk_tokens_verify_on_every_replica_and_after_a_restart_scenario);
+}
+
+async fn hosted_byo_sdk_tokens_verify_on_every_replica_and_after_a_restart_scenario() {
+    let mut cell = ByoCell::new("s2-sdk-token-replicas", false).await;
+    let (task_id, _session) = cell.create_task(&cell.a, "S2: a task the SDK reads").await;
+    let token = cell.sdk_token(&cell.a, &task_id);
+    let budget = format!("/api/v1/tasks/{task_id}/budget");
+
+    let minting = cell.server().base.clone();
+    let (on_minting, minting_body) = cell
+        .send_to(
+            &minting,
+            reqwest::Method::GET,
+            &budget,
+            ByoAuth::Sdk(&token),
+            None,
+        )
+        .await;
+    let replica = cell.spawn_server(cell.config.clone()).await;
+    let (on_replica, replica_body) = cell
+        .send_to(
+            &replica.base,
+            reqwest::Method::GET,
+            &budget,
+            ByoAuth::Sdk(&token),
+            None,
+        )
+        .await;
+    cell.stop().await;
+    cell.start().await;
+    let (after_restart, restart_body) = cell.get(&budget, ByoAuth::Sdk(&token)).await;
+
+    let mut foreign_config = cell.config.clone();
+    foreign_config.platform.sdk_token_key =
+        ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x11u8; 32]);
+    let foreign = cell.spawn_server(foreign_config).await;
+    let (on_foreign, foreign_body) = cell
+        .send_to(
+            &foreign.base,
+            reqwest::Method::GET,
+            &budget,
+            ByoAuth::Sdk(&token),
+            None,
+        )
+        .await;
+    ByoCell::stop_server(replica).await;
+    ByoCell::stop_server(foreign).await;
+    cell.finish().await;
+
+    assert_eq!(
+        on_minting,
+        StatusCode::OK,
+        "the minting replica: {minting_body}"
+    );
+    assert_eq!(
+        on_replica,
+        StatusCode::OK,
+        "another replica of the deployment: {replica_body}"
+    );
+    assert_eq!(
+        after_restart,
+        StatusCode::OK,
+        "the minting replica after a restart: {restart_body}"
+    );
+    assert_eq!(
+        on_foreign,
+        StatusCode::UNAUTHORIZED,
+        "a server with another signing key accepted the token: {foreign_body}"
+    );
+}
+
+/// ACP `session/list` lists what `GET /api/v1/sessions` lists for the same
+/// caller: its organization's sessions of the team it selected and the
+/// organization-level ones, never another team's (Batch S2, item 4;
+/// `issues/2026-10-15-acp-session-list-shows-teams-the-caller-has-not-selected.org`).
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_acp_session_list_is_scoped_to_the_callers_active_team() {
+    let cell = ByoCell::new("s2-acp-list-team", true).await;
+    // Org A: a session of the caller's team, an organization-level one, and
+    // one of a team the caller is not in. Org B: one of its own.
+    let own = format!("s2-own-team-{}", uniq());
+    seed_team_session_with_id(&cell.admin, &cell.a.org_id, &cell.a.team_id, &own, "s2-own").await;
+    let other_email = format!("s2-other-{}@example.test", uniq());
+    let other_user = create_user(&cell.admin, &other_email).await;
+    add_org_member(&cell.admin, &cell.a.org_id, &other_user, "member").await;
+    let other_team = uuid::Uuid::new_v4().to_string();
+    create_team(
+        &cell.admin,
+        &cell.a.org_id,
+        &other_user,
+        &other_team,
+        "S2 other team",
+        &format!("s2-other-team-{}", uniq()),
+        "active",
+    )
+    .await;
+    let other = format!("s2-other-team-{}", uniq());
+    seed_team_session_with_id(&cell.admin, &cell.a.org_id, &other_team, &other, "s2-other").await;
+    let org_level = format!("s2-org-level-{}", uniq());
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, team_id, status, started_at) \
+         VALUES ($1, $2::uuid, NULL, 'completed', NOW())",
+    )
+    .bind(&org_level)
+    .bind(&cell.a.org_id)
+    .execute(&cell.admin)
+    .await
+    .expect("seed an organization-level session");
+    let foreign = format!("s2-foreign-{}", uniq());
+    seed_team_session_with_id(
+        &cell.admin,
+        &cell.b.org_id,
+        &cell.b.team_id,
+        &foreign,
+        "s2-b",
+    )
+    .await;
+
+    // The other team's member works with its team's sessions on this
+    // replica, so the replica's session cache holds them too.
+    let other_listing = cell
+        .client
+        .get(format!(
+            "{}/api/v1/sessions?perPage=100",
+            cell.server().base
+        ))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::AUTHORIZATION,
+            bearer_for_org(&other_user, &other_email, &cell.a.org_id),
+        )
+        .header("X-AH-Tenant", &cell.a.org_id)
+        .header("X-AH-Team", &other_team)
+        .send()
+        .await
+        .expect("the other team's member lists its sessions");
+    let other_listing = other_listing.text().await.unwrap_or_default();
+    cell.record(format!("other team's member REST listing: {other_listing}"));
+    assert!(
+        other_listing.contains(&other),
+        "vacuity: the other team's member sees its team's session: {other_listing}"
+    );
+
+    let mut socket = acp_connect(&cell, &cell.a.bearer).await;
+    let (listed, _) = acp_exchange(&mut socket, 2, "session/list", serde_json::json!({})).await;
+    let (forged, _) = acp_exchange(
+        &mut socket,
+        3,
+        "session/list",
+        serde_json::json!({"tenantId": cell.b.org_id}),
+    )
+    .await;
+    drop(socket);
+    let (status, rest) = cell.get("/api/v1/sessions?perPage=100", ByoAuth::Member(&cell.a)).await;
+    assert_eq!(status, StatusCode::OK, "the REST reference listing: {rest}");
+    let ids = |items: Option<&Vec<serde_json::Value>>| -> std::collections::BTreeSet<String> {
+        items
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["id"].as_str().map(str::to_string))
+            .collect()
+    };
+    let rest_ids = ids(rest["items"].as_array());
+    cell.record(format!("rest={rest_ids:?} acp={listed} forged={forged}"));
+    let acp_ids = ids(listed.pointer("/result/items").and_then(|items| items.as_array()));
+    let forged_ids = ids(forged.pointer("/result/items").and_then(|items| items.as_array()));
+    cell.finish().await;
+
+    assert!(
+        rest_ids.contains(&own) && rest_ids.contains(&org_level) && !rest_ids.contains(&other),
+        "the REST reference changed: {rest_ids:?}"
+    );
+    assert!(
+        acp_ids.contains(&own) && acp_ids.contains(&org_level),
+        "ACP session/list lost the caller's own sessions: {acp_ids:?}"
+    );
+    assert!(
+        !acp_ids.contains(&other),
+        "ACP session/list showed a session of a team the caller has not selected: {acp_ids:?}"
+    );
+    assert!(
+        !acp_ids.contains(&foreign),
+        "ACP session/list crossed organizations"
+    );
+    assert_eq!(
+        acp_ids, rest_ids,
+        "ACP and REST list different sessions for one caller"
+    );
+    assert_eq!(
+        forged_ids, acp_ids,
+        "a client-named tenant changed the ACP listing"
+    );
+}
+
+/// The notifications an ACP connection receives within `window`.
+async fn acp_notifications_within(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    window: Duration,
+) -> Vec<String> {
+    use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+    let mut notes = Vec::new();
+    let until = tokio::time::Instant::now() + window;
+    loop {
+        let remaining = until.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return notes;
+        }
+        match tokio::time::timeout(remaining, socket.next()).await {
+            Ok(Some(Ok(WsMessage::Text(text)))) => notes.push(text.to_string()),
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(_)) | None) | Err(_) => return notes,
+        }
+    }
+}
+
+/// An ACP subscription stops when its caller's membership is revoked (Batch
+/// S2, item 5;
+/// `issues/2026-10-15-acp-subscriptions-keep-streaming-after-the-callers-membership-is-revoked.org`).
+///
+/// Org A's owner subscribes to two of its sessions over ACP, and a second
+/// member of the session's team subscribes to the second one. The first
+/// session finishes while the owner is a member: its events reach the owner.
+/// Then the owner is removed from the organization, and the second session
+/// finishes: its events reach the member, so they were published, and never
+/// the removed owner.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_acp_subscription_stops_when_the_callers_membership_is_revoked() {
+    let cell = ByoCell::new("s2-acp-revoked-subscription", true).await;
+    let member_email = format!("s2-member-{}@example.test", uniq());
+    let member = create_user(&cell.admin, &member_email).await;
+    add_org_member(&cell.admin, &cell.a.org_id, &member, "member").await;
+    sqlx::query(
+        "INSERT INTO team_members (id, team_id, org_id, user_id, role, status) \
+         VALUES ($1, $2, $3::uuid, $4, 'member', 'active')",
+    )
+    .bind(format!("membership-{}", uniq()))
+    .bind(&cell.a.team_id)
+    .bind(&cell.a.org_id)
+    .bind(&member)
+    .execute(&cell.admin)
+    .await
+    .expect("add the member to the session's team");
+    let member_bearer = bearer_for_org(&member, &member_email, &cell.a.org_id);
+
+    let mut owner = acp_connect(&cell, &cell.a.bearer).await;
+    let mut sessions = Vec::new();
+    for (id, prompt) in [(2, "S2: finishes before"), (3, "S2: finishes after")] {
+        let (created, _) = acp_exchange(
+            &mut owner,
+            id,
+            "session/new",
+            serde_json::json!({"prompt": prompt, "agent": "sonnet"}),
+        )
+        .await;
+        sessions.push(
+            created
+                .pointer("/result/sessionId")
+                .and_then(|value| value.as_str())
+                .unwrap_or_else(|| panic!("ACP session/new failed: {created}"))
+                .to_string(),
+        );
+    }
+    let (before, after) = (sessions[0].clone(), sessions[1].clone());
+    let mut observer = acp_connect(&cell, &member_bearer).await;
+    let (loaded, _) = acp_exchange(
+        &mut observer,
+        2,
+        "session/load",
+        serde_json::json!({"sessionId": after}),
+    )
+    .await;
+    assert_eq!(
+        loaded.pointer("/result/session/id").and_then(|value| value.as_str()),
+        Some(after.as_str()),
+        "the team member must load the team's session: {loaded}"
+    );
+
+    // Both commands, keyed by their session.
+    let mut commands = std::collections::HashMap::new();
+    for _ in 0..2 {
+        let (command, request) = cell.claim(&cell.a).await;
+        let PullRpcRequest::ExecuteAgent {
+            session_id: Some(id),
+            ..
+        } = &request
+        else {
+            panic!("an ACP session runs as an agent launch: {request:?}");
+        };
+        commands.insert(id.clone(), command);
+    }
+
+    // While a member: the first session's events reach the owner.
+    let before_command = commands.remove(&before).expect("the first session's command");
+    cell.complete(&before_command, 0).await;
+    cell.wait_session(&before, "completed").await;
+    let before_marker = format!("p1 executor ran {}", before_command.command_id);
+    let mut owner_saw_before = false;
+    let until = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !owner_saw_before && tokio::time::Instant::now() < until {
+        owner_saw_before = acp_notifications_within(&mut owner, Duration::from_millis(500))
+            .await
+            .iter()
+            .any(|note| note.contains(&before_marker));
+    }
+
+    // Revoked: the owner leaves the organization.
+    sqlx::query(
+        "UPDATE public.org_members SET status = 'removed' WHERE org_id = $1::uuid AND user_id = $2",
+    )
+    .bind(&cell.a.org_id)
+    .bind(&cell.a.user_id)
+    .execute(&cell.admin)
+    .await
+    .expect("remove the owner from its organization");
+    // Longer than the subscription's re-verification interval.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+    let after_command = commands.remove(&after).expect("the second session's command");
+    cell.complete(&after_command, 0).await;
+    cell.wait_session(&after, "completed").await;
+    let after_marker = format!("p1 executor ran {}", after_command.command_id);
+    let mut observer_saw_after = false;
+    let until = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !observer_saw_after && tokio::time::Instant::now() < until {
+        observer_saw_after = acp_notifications_within(&mut observer, Duration::from_millis(500))
+            .await
+            .iter()
+            .any(|note| note.contains(&after_marker));
+    }
+    let owner_after = acp_notifications_within(&mut owner, Duration::from_secs(3)).await;
+    cell.record(format!(
+        "owner saw before={owner_saw_before} observer saw after={observer_saw_after} \
+         owner after revocation={owner_after:?}"
+    ));
+    drop(owner);
+    drop(observer);
+    cell.finish().await;
+
+    assert!(
+        owner_saw_before,
+        "the owner's subscription delivered nothing while it was a member"
+    );
+    assert!(
+        observer_saw_after,
+        "the second session's events were never published to a subscriber"
+    );
+    let leaked: Vec<&String> =
+        owner_after.iter().filter(|note| note.contains(after.as_str())).collect();
+    assert!(
+        leaked.is_empty(),
+        "a removed member's subscription kept streaming the session: {leaked:?}"
+    );
+}
+
+/// The model's snippet in [`hosted_byo_manager_harness_spawns_a_placed_sub_session_through_the_sdk`]:
+/// one sub-session, written against the manager prompt's `m` global.
+const S2_HARNESS_SNIPPET: &str = "const session = await m.createSession({ \
+     prompt: 'S2: a sub-session the manager harness spawned', role: 'implementation' });\n\
+     console.log('spawned ' + session.id);\n\
+     m.done({ status: 'solved', summary: 'spawned ' + session.id });";
+
+/// Bundle the product's manager harness CLI
+/// (`packages/workspace-manager-harness/src/cli.ts`) into one runnable
+/// script, as an executor install ships it. A missing toolchain fails the
+/// test; it never passes vacuously.
+fn bundle_manager_harness(
+    nodejs: &ah_core::nodejs_interpreter::NodejsCommand,
+    out: &std::path::Path,
+) -> std::path::PathBuf {
+    let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let esbuild = repository.join("node_modules/esbuild/bin/esbuild");
+    assert!(
+        esbuild.is_file(),
+        "the manager harness is bundled with esbuild from the repository's node_modules \
+         ({}); install the JavaScript dependencies (`yarn install`)",
+        esbuild.display()
+    );
+    let script = out.join("manager-harness.mjs");
+    let output = std::process::Command::new(&nodejs.path)
+        .envs(nodejs.env_vars.iter().map(|(key, value)| (key, value)))
+        .arg(&esbuild)
+        .arg("packages/workspace-manager-harness/src/cli.ts")
+        .args(["--bundle", "--platform=node", "--format=esm"])
+        .arg(format!("--outfile={}", script.display()))
+        .current_dir(&repository)
+        .output()
+        .expect("run esbuild");
+    assert!(
+        output.status.success() && script.is_file(),
+        "bundle the manager harness: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    script
+}
+
+/// The manager harness creates its sessions on a hosted server (Batch S2,
+/// item 3; `issues/2026-10-10-the-manager-harness-cannot-create-sessions-on-a-hosted-server.org`).
+///
+/// A hosted `manager-harness` task is placed on org A's executor. The
+/// executor redeems the command's credential reference and runs the product's
+/// harness CLI exactly as it launches it
+/// (`ah_core::task_executor::manager_harness_invocation`, the redeemed
+/// credentials exported to the process), against a scripted model whose one
+/// snippet spawns a sub-session. The harness authenticates with its SDK
+/// token, spawns through the SDK route, and finishes `solved`; the
+/// sub-session belongs to the task, is placed on org A's executor and waits
+/// for it there, and org B's executor receives nothing.
+#[test]
+fn hosted_byo_manager_harness_spawns_a_placed_sub_session_through_the_sdk() {
+    run_large_scenario(
+        hosted_byo_manager_harness_spawns_a_placed_sub_session_through_the_sdk_scenario,
+    );
+}
+
+async fn hosted_byo_manager_harness_spawns_a_placed_sub_session_through_the_sdk_scenario() {
+    let work = tempfile::tempdir().expect("harness work directory");
+    let nodejs = ah_core::nodejs_interpreter::find_nodejs_interpreter(
+        &ah_domain_types::NodejsInterpreter::Auto,
+    )
+    .expect("the manager harness runs on Node.js; none was found");
+    let script = bundle_manager_harness(&nodejs, work.path());
+
+    // The scripted model the harness talks to.
+    let llm_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let model = {
+        let llm_requests = Arc::clone(&llm_requests);
+        Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || {
+                let llm_requests = Arc::clone(&llm_requests);
+                async move {
+                    llm_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::Json(serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": S2_HARNESS_SNIPPET}}]
+                    }))
+                }
+            }),
+        )
+    };
+    let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the scripted model");
+    let llm_endpoint = format!(
+        "http://{}",
+        model_listener.local_addr().expect("model address")
+    );
+    let model_server = tokio::spawn(async move {
+        let _ = axum::serve(model_listener, model).await;
+    });
+
+    let mut cell = ByoCell::new("s2-manager-harness-e2e", false).await;
+    // The executor reaches the hosted API through the front door, which in
+    // this test is the served server itself: its loopback host is an origin
+    // ingress host, as the edge's origin host is in production.
+    cell.stop().await;
+    cell.config.platform.front_door_origin_hosts = vec!["127.0.0.1".to_string()];
+    cell.start().await;
+
+    let task_prompt = "S2: spawn one sub-session";
+    let (task_id, manager_session) = cell.create_manager_task(&cell.a, task_prompt).await;
+    let (manager_command, request) = cell.claim(&cell.a).await;
+    let PullRpcRequest::ExecuteAgent { agent, cwd, .. } = &request else {
+        panic!("the manager harness must be delivered as an agent launch: {request:?}");
+    };
+    assert_eq!(agent, ah_executor_control_proto::MANAGER_HARNESS_AGENT);
+    let workspace = cwd.clone().expect("the harness runs in the task's workspace");
+    let credentials = cell.redeem(&cell.a, &manager_command, &request).await;
+    assert_eq!(
+        bundle_env(&credentials, "AH_SDK_BASE_URL"),
+        ah_rest_server::hosted_placement::executor_api_base_url(&cell.config),
+        "the harness is given the front door's API"
+    );
+    // Where the network routes the front door's API in this test.
+    let api_url = format!("{}/api/v1", cell.server().base);
+    std::fs::create_dir_all(&workspace).expect("the task's workspace exists on the executor");
+
+    let invocation = ah_core::task_executor::manager_harness_invocation(
+        &nodejs,
+        &script,
+        task_prompt,
+        std::path::Path::new(&workspace),
+        &api_url,
+        Some(&llm_endpoint),
+        Some(&bundle_env(&credentials, "AH_PARENT_SESSION_ID")),
+    );
+    let stdout_log = work.path().join("harness.stdout.log");
+    let stderr_log = work.path().join("harness.stderr.log");
+    let mut harness = tokio::process::Command::new(&invocation.program);
+    harness
+        .args(&invocation.args)
+        .envs(invocation.env.iter().map(|(key, value)| (key, value)))
+        .current_dir(&workspace)
+        .stdout(std::fs::File::create(&stdout_log).expect("harness stdout log"))
+        .stderr(std::fs::File::create(&stderr_log).expect("harness stderr log"));
+    // The executor exports the redeemed credentials to the harness, and the
+    // front door's API resolves to this test server.
+    for entry in &credentials.credential_env {
+        harness.env(&entry.name, &entry.value);
+    }
+    harness.env("AH_SDK_BASE_URL", &api_url);
+    let status = tokio::time::timeout(
+        Duration::from_secs(120),
+        harness.spawn().expect("spawn the manager harness").wait(),
+    )
+    .await
+    .expect("the manager harness finishes")
+    .expect("wait for the manager harness");
+    let stdout = std::fs::read_to_string(&stdout_log).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_log).unwrap_or_default();
+    cell.record(format!(
+        "harness exit={status:?} stdout={stdout} stderr={stderr} model requests={}",
+        llm_requests.load(std::sync::atomic::Ordering::SeqCst)
+    ));
+
+    let sub_sessions: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM public.sessions WHERE task_id = $1 AND id <> $2 ORDER BY id",
+    )
+    .bind(&task_id)
+    .bind(&manager_session)
+    .fetch_all(&cell.admin)
+    .await
+    .expect("read the task's sessions");
+    let placed_on = match sub_sessions.first() {
+        Some(sub) => cell.assignment(sub).await,
+        None => None,
+    };
+    let sub_delivery = if sub_sessions.is_empty() {
+        None
+    } else {
+        let (sub_command, sub_request) = cell.claim(&cell.a).await;
+        let PullRpcRequest::ExecuteAgent { session_id, .. } = &sub_request else {
+            panic!("the sub-session must be delivered as an agent launch: {sub_request:?}");
+        };
+        let delivered = session_id.clone();
+        cell.complete(&sub_command, 0).await;
+        delivered
+    };
+    let other_org_received = cell.has_pending_command(&cell.b).await;
+    let org_a = (cell.a.org_id.clone(), cell.a.executor_id.clone());
+    cell.complete(&manager_command, 0).await;
+    cell.wait_session(&manager_session, "completed").await;
+    cell.finish().await;
+    model_server.abort();
+
+    assert!(
+        status.success(),
+        "the manager harness failed: {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("Status: solved"),
+        "the harness did not finish its task: {stdout}"
+    );
+    assert_eq!(
+        sub_sessions.len(),
+        1,
+        "the harness must create exactly one sub-session of its task: {sub_sessions:?}"
+    );
+    let placed_on = placed_on.expect("the sub-session has no hosted executor assignment");
+    assert_eq!(
+        (placed_on.org_id, placed_on.executor_id),
+        org_a,
+        "the sub-session must be placed on org A's executor"
+    );
+    assert_eq!(
+        sub_delivery.as_deref(),
+        sub_sessions.first().map(String::as_str),
+        "org A's executor must be the one that receives the sub-session"
+    );
+    assert!(!other_org_received, "another org's executor received work");
+}
+
+/// Session branches (P1): a hosted branch never materializes its parent's
+/// snapshot on the hosted server and never creates a session the server could
+/// run. Until the executor protocol can fork a workspace on the parent's
+/// executor it is refused, after the parent is authorized (another org still
+/// gets `404`).
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_session_branch_never_runs_or_materializes_on_the_server() {
+    let cell = ByoCell::new("p1-session-branch", false).await;
+    let (_task_id, root_id) = cell.create_task(&cell.a, "P1: a task to branch").await;
+    let sessions_before = cell.session_count().await;
+    for path in ["branch", "session-branch"] {
+        let uri = format!("/api/v1/sessions/{root_id}/{path}");
+        let (status, body) = cell
+            .post(
+                &uri,
+                ByoAuth::Member(&cell.b),
+                serde_json::json!({"momentId": "p1-moment", "snapshotId": "p1-snapshot"}),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "another org branched {path}: {body}"
+        );
+        let (status, body) = cell
+            .post(
+                &uri,
+                ByoAuth::Member(&cell.a),
+                serde_json::json!({"momentId": "p1-moment", "snapshotId": "p1-snapshot"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "hosted {path}: {body}");
+        assert!(body.to_string().contains("executor"), "{body}");
+    }
+    assert_eq!(
+        cell.session_count().await,
+        sessions_before,
+        "a hosted branch must not leave a session behind"
+    );
+    cell.finish().await;
+}
+
+/// Atomic placement (P1): the session row, its launch parameters and its
+/// executor assignment are one transaction. When the assignment cannot be
+/// written, no session is left behind — not even an unplaced `queued` one.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_failed_assignment_leaves_no_session() {
+    let cell = ByoCell::new("p1-atomic-placement", false).await;
+    // Every assignment insert fails, as a lost connection or a constraint
+    // would fail it, after the session row was written in the same request.
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.p1_refuse_assignment() RETURNS trigger LANGUAGE plpgsql AS \
+         $p1$ BEGIN RAISE EXCEPTION 'p1: assignment refused'; END $p1$; \
+         CREATE TRIGGER p1_refuse_assignment BEFORE INSERT ON public.hosted_executor_assignments \
+         FOR EACH ROW EXECUTE FUNCTION public.p1_refuse_assignment()",
+    )
+    .execute(&cell.admin)
+    .await
+    .expect("install the assignment failure");
+    let sessions_before = cell.session_count().await;
+    let launch_params_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM public.task_launch_params")
+            .fetch_one(&cell.admin)
+            .await
+            .expect("count launch parameters");
+    let (status, body) = cell
+        .post(
+            "/api/v1/sessions",
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({
+                "prompt": "P1: the assignment will fail",
+                "workspace_path": executor_workspace("p1-atomic"),
+                "agent": {
+                    "agent": {"software": "Codex", "version": "latest"},
+                    "model": "p1-model",
+                    "count": 1,
+                    "settings": {}
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(
+        cell.session_count().await,
+        sessions_before,
+        "a failed assignment left a session row behind"
+    );
+    let launch_params_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM public.task_launch_params")
+            .fetch_one(&cell.admin)
+            .await
+            .expect("count launch parameters");
+    assert_eq!(
+        launch_params_after, launch_params_before,
+        "a failed assignment left launch parameters behind"
+    );
+    cell.finish().await;
+}
+
+/// A hosted server never reads or writes its own filesystem for a tenant (P1):
+/// a hosted session's workspace path names a directory on its executor, so the
+/// server-side snapshot, moment, checkpoint and seek routes and
+/// `POST /api/v1/snapshots` refuse with `501` after authorizing the caller.
+/// Before this, a member of any organization could name a server directory as
+/// a task's workspace and read it back through the snapshot's manifest and
+/// blobs, and write next to it through a seek.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_session_snapshots_never_touch_the_servers_filesystem() {
+    let cell = ByoCell::new("p1-server-filesystem", false).await;
+    let server_dir = tempfile::tempdir().expect("a directory on the hosted server");
+    std::fs::write(
+        server_dir.path().join("server-secret.txt"),
+        "p1-server-only-secret",
+    )
+    .expect("write a server-only file");
+    let server_path = server_dir.path().display().to_string();
+    let (status, body) = cell
+        .post(
+            "/api/v1/tasks",
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({
+                "prompt": "P1: a task whose workspace names a server directory",
+                "repo": {"mode": "none"},
+                "runtime": {"type": "local"},
+                "workspace_path": server_path,
+                "output": {"format": "text", "flavor": "native"},
+                "agents": [{
+                    "agent": {"software": "Codex", "version": "latest"},
+                    "model": "p1-model",
+                    "count": 1,
+                    "settings": {}
+                }],
+                "taskExecutor": {"engine": "native"}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let session_id = body["session_ids"][0].as_str().expect("session id").to_string();
+    let routes = [
+        (
+            format!("/api/v1/sessions/{session_id}/fs-snapshots"),
+            serde_json::json!({"label": "p1"}),
+        ),
+        (
+            format!("/api/v1/sessions/{session_id}/moments"),
+            serde_json::json!({"label": "p1"}),
+        ),
+        (
+            format!("/api/v1/sessions/{session_id}/checkpoint"),
+            serde_json::json!({"message": "p1"}),
+        ),
+        (
+            format!("/api/v1/sessions/{session_id}/seek"),
+            serde_json::json!({"ts": 0}),
+        ),
+        (
+            "/api/v1/snapshots".to_string(),
+            serde_json::json!({"sessionId": session_id}),
+        ),
+    ];
+    // Naming the session's path directly does not let it be snapshotted either:
+    // a hosted session's workspace is not a server workspace the tenant owns.
+    let (status, body) = cell
+        .post(
+            "/api/v1/snapshots",
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({"workspacePath": server_path, "name": "p1"}),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a hosted session's path became a server workspace a tenant can snapshot: {body}"
+    );
+    for (uri, request) in &routes {
+        let (status, body) = cell.post(uri, ByoAuth::Member(&cell.a), request.clone()).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_IMPLEMENTED,
+            "{uri} must not touch the hosted server's filesystem: {body}"
+        );
+        if uri.starts_with("/api/v1/sessions/") {
+            let (status, body) = cell.post(uri, ByoAuth::Member(&cell.b), request.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "another org reached {uri}: {body}"
+            );
+        }
+    }
+    let (status, timeline) = cell
+        .get(
+            &format!("/api/v1/sessions/{session_id}/timeline"),
+            ByoAuth::Member(&cell.a),
+        )
+        .await;
+    assert!(
+        !timeline.to_string().contains("server-secret.txt"),
+        "a server file reached the tenant's timeline ({status}): {timeline}"
+    );
+    assert!(
+        !server_dir.path().parent().expect("parent").join(".ah-session-seek").exists(),
+        "a seek wrote next to the server directory"
+    );
+    cell.finish().await;
+}
+
+/// A git checkout on the hosted server holding a committed file, a modified
+/// file and an untracked file that only the server may read.
+fn server_git_checkout() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a directory on the hosted server");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args([
+                "-c",
+                "user.name=P1 Review",
+                "-c",
+                "user.email=p1@example.test",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("run git on the server checkout");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(dir.path().join("tracked.txt"), "committed\n").expect("write tracked");
+    git(&["add", "tracked.txt"]);
+    git(&["commit", "-q", "-m", "server checkout"]);
+    std::fs::write(
+        dir.path().join("tracked.txt"),
+        "committed\np1-server-only-diff-secret\n",
+    )
+    .expect("modify tracked");
+    std::fs::write(
+        dir.path().join("server-secret.txt"),
+        "p1-server-only-untracked-secret\n",
+    )
+    .expect("write untracked");
+    std::fs::write(
+        dir.path().join("server.milestones.org"),
+        "* p1-server-only-milestone-secret
+",
+    )
+    .expect("write a server milestone file");
+    dir
+}
+
+/// The index of `dir`'s checkout, which a server-side diff must not touch.
+fn git_index_bytes(dir: &std::path::Path) -> Vec<u8> {
+    std::fs::read(dir.join(".git").join("index")).expect("read the checkout's index")
+}
+
+/// Every ref of `dir`'s checkout, which a server-side session Git inspection
+/// (`session_git`, which pins its endpoints with `git update-ref`) must not
+/// touch.
+fn git_refs(dir: &std::path::Path) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["for-each-ref", "--format=%(refname) %(objectname)"])
+        .output()
+        .expect("list the checkout's refs");
+    assert!(output.status.success(), "git for-each-ref: {output:?}");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Review of Batch P1: the task- and session-workspace routes outside the
+/// snapshot family never read or write the hosted server's own filesystem at a
+/// tenant-chosen path. Each route below did, at a hosted task's or session's
+/// unvalidated workspace path: the task diff ran `git diff` (and `git add -N`)
+/// in it and returned the diff, the milestones route walked it and returned
+/// its milestone files, resolve-path walked it, the git-worktree
+/// fallback of the session file/diff routes read it, the list filters and the
+/// semantic-search ownership rule probed it, a sub-session's named worktree ran
+/// git in it, and the editor stash and feedback content wrote under it.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_workspace_routes_never_touch_the_servers_filesystem() {
+    let cell = ByoCell::new("p1-review-server-filesystem", false).await;
+    let checkout = server_git_checkout();
+    let server_path = checkout.path().display().to_string();
+    let encoded_path = urlencoding::encode(&server_path).into_owned();
+    let index_before = git_index_bytes(checkout.path());
+    let refs_before = git_refs(checkout.path());
+    let leaked = |body: &serde_json::Value| {
+        let text = body.to_string();
+        text.contains("p1-server-only") || text.contains("server-secret.txt")
+    };
+
+    // A hosted task and a task-less session whose workspace names the checkout.
+    let (status, body) = cell
+        .post(
+            "/api/v1/tasks",
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({
+                "prompt": "P1 review: a task whose workspace names a server checkout",
+                "repo": {"mode": "none"},
+                "runtime": {"type": "local"},
+                "workspace_path": server_path,
+                "output": {"format": "text", "flavor": "native"},
+                "agents": [{
+                    "agent": {"software": "Codex", "version": "latest"},
+                    "model": "p1-model",
+                    "count": 1,
+                    "settings": {}
+                }],
+                "taskExecutor": {"engine": "native"}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let task_id = body["task_id"].as_str().expect("task id").to_string();
+    let session_id = body["session_ids"][0].as_str().expect("session id").to_string();
+
+    // A session row no path placed (no assignment, so no executor route):
+    // the file and diff routes then reach their git-worktree fallback.
+    let unrouted = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO public.sessions \
+           (id, org_id, status, started_at, workspace_path, agent_config, runtime_config, \
+            parent_session_ids) \
+         VALUES ($1, $2::uuid, 'completed', $3, $4, $5, '{}', '[]')",
+    )
+    .bind(&unrouted)
+    .bind(&cell.a.org_id)
+    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(&server_path)
+    .bind(
+        serde_json::json!({
+            "agent": {"software": "Codex", "version": "latest"},
+            "model": "p1-model",
+            "count": 1,
+            "settings": {}
+        })
+        .to_string(),
+    )
+    .execute(&cell.admin)
+    .await
+    .expect("seed an unrouted session of org a");
+
+    let refused = [
+        (
+            reqwest::Method::GET,
+            format!("/api/v1/tasks/{task_id}/diff"),
+            None,
+        ),
+        (
+            reqwest::Method::GET,
+            format!("/api/v1/tasks/{task_id}/milestones"),
+            None,
+        ),
+        (
+            reqwest::Method::POST,
+            format!("/api/v1/sessions/{session_id}/resolve-path"),
+            Some(serde_json::json!({"token": "server-secret.txt"})),
+        ),
+        (
+            reqwest::Method::GET,
+            format!("/api/v1/sessions/{unrouted}/diff"),
+            None,
+        ),
+        (
+            reqwest::Method::GET,
+            format!("/api/v1/sessions/{unrouted}/files"),
+            None,
+        ),
+        (
+            reqwest::Method::GET,
+            format!("/api/v1/sessions/{unrouted}/files/content/server-secret.txt"),
+            None,
+        ),
+        (
+            reqwest::Method::GET,
+            format!("/api/v1/snapshots?workspacePath={encoded_path}"),
+            None,
+        ),
+        (
+            reqwest::Method::GET,
+            format!("/api/v1/branches?workspacePath={encoded_path}"),
+            None,
+        ),
+        (
+            reqwest::Method::POST,
+            format!("/api/v1/sessions/{session_id}/stash?path=notes.txt&editor_pid=4242"),
+            Some(serde_json::json!("p1 stash")),
+        ),
+    ];
+    // Every route is exercised before anything is asserted, so a failure names
+    // every route that still reaches the server's filesystem, not the first.
+    let mut violations = Vec::new();
+    for (method, uri, request) in &refused {
+        let (status, body) = cell
+            .send(
+                method.clone(),
+                uri,
+                ByoAuth::Member(&cell.a),
+                request.clone(),
+            )
+            .await;
+        if status != StatusCode::NOT_IMPLEMENTED || leaked(&body) {
+            violations.push(format!("{method} {uri} -> {status} {body}"));
+        }
+    }
+
+    // A session's workspace path is not an index the tenant may open.
+    let (status, body) = cell
+        .get(
+            &format!("/api/v1/semantic-search/status?workspace_path={encoded_path}"),
+            ByoAuth::Member(&cell.a),
+        )
+        .await;
+    if status != StatusCode::NOT_FOUND {
+        violations.push(format!("semantic-search status -> {status} {body}"));
+    }
+
+    // A sub-session's named worktree is not checked with git on the server.
+    let token = cell.sdk_token(&cell.a, &task_id);
+    let (status, body) = cell
+        .post(
+            &format!("/api/v1/tasks/{task_id}/sub-sessions"),
+            ByoAuth::Sdk(&token),
+            serde_json::json!({
+                "role": "implementation",
+                "prompt": "P1 review: a named worktree",
+                "workspace": {"path": server_path}
+            }),
+        )
+        .await;
+    if status != StatusCode::NOT_IMPLEMENTED {
+        violations.push(format!("sub-session workspace path -> {status} {body}"));
+    }
+
+    // Feedback content is never written under the task's workspace path.
+    let feedback_id: i64 = sqlx::query_scalar(
+        "INSERT INTO feedback_requests (task_id, feedback_type, question, status, org_id) \
+         VALUES ($1, 'question', 'P1 review?', 'pending', $2::uuid) RETURNING id::bigint",
+    )
+    .bind(&task_id)
+    .bind(&cell.a.org_id)
+    .fetch_one(&cell.admin)
+    .await
+    .expect("seed a feedback request of the hosted task");
+    let (status, body) = cell
+        .send(
+            reqwest::Method::PUT,
+            &format!("/api/v1/tasks/{task_id}/feedback/{feedback_id}/content/note.txt"),
+            ByoAuth::Member(&cell.a),
+            Some(serde_json::json!("p1 feedback")),
+        )
+        .await;
+    cell.record(format!("feedback content PUT -> {status} {body}"));
+
+    // Hosted task state: org A writes through a hosted task whose workspace
+    // names a server path, org B reads through its own task naming the SAME
+    // path. Both are refused; the server path is never created.
+    let shared_root = tempfile::tempdir().expect("a server directory");
+    let shared_path = shared_root.path().join("p1-shared-task-state");
+    let shared = shared_path.display().to_string();
+    let mut shared_tasks = Vec::new();
+    for tenant in [&cell.a, &cell.b] {
+        let (status, body) = cell
+            .post(
+                "/api/v1/tasks",
+                ByoAuth::Member(tenant),
+                serde_json::json!({
+                    "prompt": "P1 review: hosted task state at a shared path",
+                    "repo": {"mode": "none"},
+                    "runtime": {"type": "local"},
+                    "workspace_path": shared,
+                    "output": {"format": "text", "flavor": "native"},
+                    "agents": [{
+                        "agent": {"software": "Codex", "version": "latest"},
+                        "model": "p1-model",
+                        "count": 1,
+                        "settings": {}
+                    }],
+                    "taskExecutor": {"engine": "native"}
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        shared_tasks.push(body["task_id"].as_str().expect("task id").to_string());
+    }
+    let token_a = cell.sdk_token(&cell.a, &shared_tasks[0]);
+    let token_b = cell.sdk_token(&cell.b, &shared_tasks[1]);
+    let (task_a, task_b) = (&shared_tasks[0], &shared_tasks[1]);
+    let writes = [
+        (
+            reqwest::Method::PUT,
+            format!("/api/v1/tasks/{task_a}/memory/notes.md"),
+            serde_json::json!({"content": "p1-org-a-private-memory"}),
+        ),
+        (
+            reqwest::Method::PUT,
+            format!("/api/v1/tasks/{task_a}/loop-state"),
+            serde_json::json!({"note": "p1-org-a-private-loop-state"}),
+        ),
+        (
+            reqwest::Method::PUT,
+            format!("/api/v1/tasks/{task_a}/graph"),
+            serde_json::json!({"nodes": [{"id": "p1-node", "role": "implementation", "prompt": "p1"}]}),
+        ),
+        (
+            reqwest::Method::POST,
+            format!("/api/v1/tasks/{task_a}/milestones/append"),
+            serde_json::json!({"type": "manager_note", "milestoneId": "M1", "payload": {"text": "p1-org-a-private-milestone"}}),
+        ),
+    ];
+    for (method, uri, body) in &writes {
+        let (status, response) = cell
+            .send(
+                method.clone(),
+                uri,
+                ByoAuth::Sdk(&token_a),
+                Some(body.clone()),
+            )
+            .await;
+        if status != StatusCode::NOT_IMPLEMENTED {
+            violations.push(format!("org a {method} {uri} -> {status} {response}"));
+        }
+    }
+    let reads = [
+        format!("/api/v1/tasks/{task_b}/memory/notes.md"),
+        format!("/api/v1/tasks/{task_b}/loop-state"),
+        format!("/api/v1/tasks/{task_b}/graph"),
+    ];
+    for uri in &reads {
+        let (status, response) = cell.get(uri, ByoAuth::Sdk(&token_b)).await;
+        if status != StatusCode::NOT_IMPLEMENTED || response.to_string().contains("p1-org-a") {
+            violations.push(format!("org b GET {uri} -> {status} {response}"));
+        }
+    }
+    for (tenant, task) in [(&cell.a, task_a), (&cell.b, task_b)] {
+        let (status, response) = cell
+            .get(
+                &format!("/api/v1/tasks/{task}/context-files"),
+                ByoAuth::Member(tenant),
+            )
+            .await;
+        if status != StatusCode::NOT_IMPLEMENTED {
+            violations.push(format!("context files of {task} -> {status} {response}"));
+        }
+    }
+    // A thinking assistant that persists its reports into the task's files.
+    let (status, spawned) = cell
+        .post(
+            "/api/v1/manager/thinking-assistants",
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({
+                "callId": "p1-review-call",
+                "taskId": task_a,
+                "objective": "P1 review: persist a report",
+                "contextFileName": "p1-thinking",
+                "memoryFilename": "p1-thinking.md",
+                "readOnly": false
+            }),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "spawn a thinking assistant: {spawned}"
+    );
+    let assistant = spawned["assistantId"].as_str().expect("assistant id");
+    let (status, response) = cell
+        .post(
+            &format!("/api/v1/manager/thinking-assistants/{assistant}/reports"),
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({
+                "status": "running",
+                "summary": "p1-org-a-private-report",
+                "rankedFindings": [],
+                "blockers": [],
+                "nextActions": []
+            }),
+        )
+        .await;
+    if status != StatusCode::NOT_IMPLEMENTED {
+        violations.push(format!("thinking report -> {status} {response}"));
+    }
+    if shared_path.exists() {
+        violations.push(format!(
+            "hosted task state created the tenant-chosen server path {shared}"
+        ));
+    }
+
+    // Registered context files are refused at task creation.
+    let (status, response) = cell
+        .post(
+            "/api/v1/tasks",
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({
+                "prompt": "P1 review: registered context files",
+                "repo": {"mode": "none"},
+                "runtime": {"type": "local"},
+                "workspace_path": shared,
+                "output": {"format": "text", "flavor": "native"},
+                "agents": [{
+                    "agent": {"software": "Codex", "version": "latest"},
+                    "model": "p1-model",
+                    "count": 1,
+                    "settings": {}
+                }],
+                "taskExecutor": {"engine": "native"},
+                "taskContextFiles": [{"name": "notes", "path": ".ah/notes.md"}]
+            }),
+        )
+        .await;
+    if status != StatusCode::NOT_IMPLEMENTED {
+        violations.push(format!(
+            "taskContextFiles at creation -> {status} {response}"
+        ));
+    }
+
+    // The loop-state projections of the task routes are absent, never read
+    // from whatever this server holds at the task's path.
+    let planted = tempfile::tempdir().expect("a server directory with loop state");
+    let loop_dir = planted.path().join(".ah").join("loop-state");
+    std::fs::create_dir_all(&loop_dir).expect("create planted loop state");
+    std::fs::write(
+        loop_dir.join("loop-state.json"),
+        r#"{"phase":"p1-server-only-phase","sessionIds":["p1-server-only-session"]}"#,
+    )
+    .expect("plant loop state");
+    std::fs::write(
+        loop_dir.join("feature-catalog.json"),
+        r#"[{"id":"p1","name":"p1-server-only-feature","description":"","status":"proposed","priority":"p1","complexity":"low"}]"#,
+    )
+    .expect("plant a feature catalog");
+    let (status, body) = cell
+        .post(
+            "/api/v1/tasks",
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({
+                "prompt": "P1 review: a task over a server directory with loop state",
+                "repo": {"mode": "none"},
+                "runtime": {"type": "local"},
+                "workspace_path": planted.path().display().to_string(),
+                "output": {"format": "text", "flavor": "native"},
+                "agents": [{
+                    "agent": {"software": "Codex", "version": "latest"},
+                    "model": "p1-model",
+                    "count": 1,
+                    "settings": {}
+                }],
+                "taskExecutor": {"engine": "native"}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let planted_task = body["task_id"].as_str().expect("task id").to_string();
+    for uri in [
+        "/api/v1/tasks".to_string(),
+        format!("/api/v1/tasks/{planted_task}"),
+        format!("/api/v1/tasks/{planted_task}/sessions"),
+        format!("/api/v1/tasks/{planted_task}/features"),
+    ] {
+        let (status, response) = cell.get(&uri, ByoAuth::Member(&cell.a)).await;
+        if status != StatusCode::OK || response.to_string().contains("p1-server-only") {
+            violations.push(format!("projection GET {uri} -> {status} {response}"));
+        }
+    }
+
+    if checkout.path().join(".ah").exists() {
+        violations.push("a hosted route wrote under the tenant-chosen server path".to_string());
+    }
+    if git_index_bytes(checkout.path()) != index_before {
+        violations.push("a hosted route rewrote the server checkout's git index".to_string());
+    }
+    // The task's placed session is dispatched and marked `running`, the status
+    // update where the session store records a session's Git inspection. In a
+    // hosted deployment that never runs Git in the tenant-chosen server path.
+    cell.wait_session(&session_id, "running").await;
+    if git_refs(checkout.path()) != refs_before {
+        violations.push(format!(
+            "a hosted session's Git inspection wrote refs into the server checkout: {}",
+            git_refs(checkout.path())
+        ));
+    }
+    if checkout.path().join(".ah").exists() {
+        violations
+            .push("a hosted session's Git inspection wrote under the server path".to_string());
+    }
+    cell.finish().await;
+    assert!(
+        violations.is_empty(),
+        "hosted routes touched the server's own filesystem:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// Owner scoping (P1, Fleet Connect M1 §2.4.5): a hosted placement never lands
+/// on another person's self-enrolled executor, even one the organization has
+/// connected and that advertises everything the work needs.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_byo_placement_never_borrows_another_users_executor() {
+    let cell = ByoCell::new("p1-owner-scope", false).await;
+    let (task_id, _root) =
+        cell.create_task(&cell.a, "P1: a task before the laptop is someone's").await;
+    let token = cell.sdk_token(&cell.a, &task_id);
+    // The org's only executor becomes somebody else's personal machine.
+    let other = create_user(&cell.admin, &format!("p1-owner-{}@example.test", uniq())).await;
+    sqlx::query("UPDATE public.issued_svids SET owner_user_id = $1 WHERE serial_hex = $2")
+        .bind(&other)
+        .bind(&cell.a.serial)
+        .execute(&cell.admin)
+        .await
+        .expect("make the executor owner-scoped to another user");
+    let sessions_before = cell.session_count().await;
+    let (status, body) = cell
+        .post(
+            "/api/v1/sessions",
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({
+                "prompt": "P1: must not borrow a laptop",
+                "agent": {
+                    "agent": {"software": "Codex", "version": "latest"},
+                    "model": "p1-model",
+                    "count": 1,
+                    "settings": {}
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let (status, body) = cell
+        .post(
+            &format!("/api/v1/tasks/{task_id}/sub-sessions"),
+            ByoAuth::Sdk(&token),
+            serde_json::json!({"role": "implementation", "prompt": "P1: nor here"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        cell.session_count().await,
+        sessions_before,
+        "a placement borrowed another user's executor"
+    );
+    cell.finish().await;
 }

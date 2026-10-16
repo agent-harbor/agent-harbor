@@ -143,7 +143,7 @@ fn script_and_native_plugins_run_from_their_real_package() {
                 ],
                 "plugin.sh",
             );
-            let answer = ask(&log, &shell, "shell", "/usr/bin:/bin", "where").await;
+            let answer = ask(&log, &shell, "shell", &dev_path(), "where").await;
             let script = shell.executable_path();
             check!(
                 log,
@@ -167,7 +167,7 @@ fn script_and_native_plugins_run_from_their_real_package() {
             );
 
             let native = package();
-            let answer = ask(&log, &native, "native", "/usr/bin:/bin", "whoami").await;
+            let answer = ask(&log, &native, "native", &dev_path(), "whoami").await;
             let executable = canonical(&native.executable_path().display().to_string());
             check!(
                 log,
@@ -191,6 +191,17 @@ fn script_and_native_plugins_run_from_their_real_package() {
             );
         },
     );
+}
+
+/// This process's `PATH`, which the development environment populates.
+///
+/// A plugin fixture must not be started with a hardcoded `/usr/bin:/bin`: a
+/// Nix host need not provide anything there (`/bin/sh` and no more), so the
+/// shell entry's `dirname` -- or any other coreutil a fixture reaches for --
+/// is simply absent, and the plugin dies on its second line. b2e3d1d02 fixed
+/// the same mistake in the reaper's fixture shell; these are the rest of it.
+fn dev_path() -> String {
+    std::env::var("PATH").unwrap_or_default()
 }
 
 /// The directory of the `node` on this process's `PATH`, if any.
@@ -230,7 +241,7 @@ fn a_javascript_plugin_with_sibling_modules_runs_from_its_real_package() {
                 ],
                 "plugin.js",
             );
-            let path_env = format!("{}:/usr/bin:/bin", node.display());
+            let path_env = format!("{}:{}", node.display(), dev_path());
             let answer = ask(&log, &js, "javascript", &path_env, "where").await;
             let script = js.executable_path();
             check!(

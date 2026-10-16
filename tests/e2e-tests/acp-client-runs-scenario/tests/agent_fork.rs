@@ -238,6 +238,7 @@ async fn await_request(
     }
 }
 
+#[cfg(unix)]
 fn process_is_gone(pid: Option<u32>) -> bool {
     let Some(pid) = pid else { return false };
     // Signal 0 checks for existence; ESRCH means no such process.
@@ -245,6 +246,29 @@ fn process_is_gone(pid: Option<u32>) -> bool {
         nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None),
         Err(nix::errno::Errno::ESRCH)
     )
+}
+
+/// Windows: a process that cannot be opened no longer exists; one that can is
+/// gone once it has an exit code other than `STILL_ACTIVE`
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getexitcodeprocess>).
+#[cfg(windows)]
+fn process_is_gone(pid: Option<u32>) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let Some(pid) = pid else { return false };
+    // SAFETY: plain Win32 calls on a handle this function opens and closes.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return true;
+        }
+        let mut code = 0u32;
+        let queried = GetExitCodeProcess(handle, &mut code) != 0;
+        CloseHandle(handle);
+        queried && code != STILL_ACTIVE as u32
+    }
 }
 
 fn system_time(captured: &Captured) -> Result<SystemTime> {

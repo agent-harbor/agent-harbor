@@ -37,7 +37,7 @@ of kilobytes, so none of these is expensive.
   unusable, explore it in a fork rather than in place.
 - **`ah agent command fork` is the in-session spelling, and from an agent's own
   shell it is the only one that works.** `ah session moment` and
-  `ah session branch` are the *operator* spellings: they address the local
+  `ah session branch` are the _operator_ spellings: they address the local
   daemon by name, and your shell is deliberately not given the coordinates to
   reach it — so from in here they answer "Session Not Found", or cannot reach a
   daemon at all. `fork` goes through the capability your launch bound for you,
@@ -60,3 +60,7 @@ of kilobytes, so none of these is expensive.
   reads the artifact itself, so a confirmation asserted with nothing on disk is
   refused and publishes nothing — the push is admitted against the record, not
   against your word for it.
+- **Read and verify your children's results.** When a launched session's
+  `session.finished` arrives, read `ah session report <id>`. Its `outcome:` line
+  and verification are claims: check its commits and re-run what matters before
+  relying on them. A launched session that raises a blocker is waiting for you.

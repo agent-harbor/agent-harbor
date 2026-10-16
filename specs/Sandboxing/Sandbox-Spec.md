@@ -1,6 +1,6 @@
 # Sandbox Spec: the Resolved Sandbox Domain Type
 
-> **Status:** ☐ Planned — designed by the [Sandbox Profiles](../Sandbox-Profiles.md)
+> **Status:** 🚧 In progress (the type: SBP-M1) — designed by the [Sandbox Profiles](../Sandbox-Profiles.md)
 > initiative, tracked in
 > [2026-09-29-Sandbox-Profiles.milestones.org](../../milestones/2026-09-29-Sandbox-Profiles.milestones.org)
 > (SBP-M1, SBP-M3, SBP-M4).
@@ -32,7 +32,7 @@ pub struct SandboxSpec {
     pub filesystem: FilesystemPolicy,
     pub network: NetworkPolicy,
     pub nesting: NestingPolicy,           // containers, vms, kvm: bools
-    pub process: ProcessPolicy,           // debug (ptrace), seccomp, mmap-exec policy
+    pub process: ProcessPolicy,           // debug (ptrace), mmap-exec policy and allowlist
     pub escape: EscapePolicy,             // Allowed | Denied
     pub limits: ResourceLimits,
     pub confinement: Option<ConfinementProfile>,
@@ -61,7 +61,7 @@ pub enum NetworkPolicy {
     Host,                                  // unrestricted egress
 }
 
-pub struct ResourceLimits {
+pub struct ResourceLimits {               // private fields; ResourceLimits::new enforces memory_high <= memory_max
     pub pids_max: Option<u32>,
     pub memory_max: Option<ByteSize>,
     pub memory_high: Option<ByteSize>,
@@ -76,24 +76,41 @@ pub enum ConfinementProfile {
 
 `HostView` names how much of the host tree is visible besides the workspace:
 
-| Value    | Visible                                                                                                                                                                                                 |
-| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `full`   | The host tree, read-only (`static`) or approval-gated (`dynamic`).                                                                                                                                      |
-| `system` | The system runtime read view only (`sandbox_core::DEFAULT_SESSION_READABLE_PATHS`).                                                                                                                     |
-| `none`   | The workspace and a fresh scratch area only. This realizes the third-party "scratch-only filesystem" and [Delegated-Agent-Layer § Sandbox profile](../Delegated-Agent-Layer.md#sandbox-profile) item 3. |
+| Value    | Visible                                                                                                                                                                                                                              |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `full`   | The host tree, read-only (`static`) or approval-gated (`dynamic`).                                                                                                                                                                   |
+| `system` | The system runtime read view only (`sandbox_core::DEFAULT_SESSION_READABLE_PATHS`).                                                                                                                                                  |
+| `none`   | The [workspace](#workspace-write-boundary) and a fresh scratch area only. This realizes the third-party "scratch-only filesystem" and [Delegated-Agent-Layer § Sandbox profile](../Delegated-Agent-Layer.md#sandbox-profile) item 3. |
 
 Validation rules, each a typed parse error naming the offending key:
 
 - Host patterns are RFC 1123 host names
   (<https://www.rfc-editor.org/rfc/rfc1123#page-13>) with an optional single
   leading `*.` label. CIDRs follow RFC 4632
-  (<https://www.rfc-editor.org/rfc/rfc4632>). Validation reuses sandbox-core's
-  host-name validator, so a host name means the same thing everywhere.
+  (<https://www.rfc-editor.org/rfc/rfc4632>). Validation applies sandbox-core's
+  host-name rules (`validate_hostname`), restated in `ah-domain-types` so that
+  crate needs no sandbox-core dependency, and its tests replay sandbox-core's
+  accept/reject table, so a host name means the same thing everywhere.
 - `ByteSize` accepts the `k`/`m`/`g` suffixes already documented for
   `sandbox.limits`. `CpuQuota` requires `0 < quota_us` and `0 < period_us`.
 - `memory_high <= memory_max` when both are set.
 - Backend-specific fields (`image`, `orchestrator`, `guest_os`) are accepted only
   for the backend that uses them.
+
+Seccomp-based dynamic file access is `filesystem.access = dynamic`; it is not a
+separate `ProcessPolicy` switch. Host patterns are stored lowercase, and an
+allowlist's hosts and CIDRs are sorted and de-duplicated, so equal allowlists
+are equal values and have equal digests. A CIDR's host bits must be zero.
+`limits.io-max` in configuration is one or more cgroup v2 `io.max` lines
+(a device `MAJ:MIN` followed by `key=value` limits, a value of `max` meaning
+unlimited) separated by newlines or `;`.
+
+The JSON form (`schema_version` 1) uses `snake_case` keys and the configuration
+spellings for enumerated values (`deny-with-allowlist`, `devcontainer`). Sizes
+are written as byte counts and capped at 2^53 − 1, so every integer in the
+document has an exact RFC 8785 form. Parsing the JSON form re-validates every
+field and reports every error, each naming its field as a dotted path
+(`limits.memory_high`, `network.hosts.2`).
 
 ## Reduction at the edge
 
@@ -127,9 +144,27 @@ The steps, in order:
    [monotonic policy floor](../Configuration.md#security-critical-keys-and-the-monotonic-policy-floor)
    applies, unchanged.
    Under a third-party grant it pins `sandbox.profile` to
-   `third_party_native_minimal_v1`.
-5. **Parse.** The result is parsed into `SandboxSpec`, or the reduction fails
-   with every validation error, each naming its key and layer.
+   `third_party_native_minimal_v1`. The floor's `sandbox.profile` row is
+   evaluated during step 1, since it decides the selection; every other
+   `sandbox.*` row sees the selected profile's own value attributed to the
+   layer that set it, then the overrides
+   ([catalog § Resolution](Sandbox-Profile-Catalog.md#resolution)).
+5. **Parse.** Resource keys that nothing set (`tmpfs-size`, `limits.*`) are
+   resolved against the request's host by the
+   [host-relative resource defaults](../Configuration.md#host-relative-resource-defaults),
+   the same function the pre-resolver launch paths use. The result is parsed
+   into `SandboxSpec`, or the reduction fails with every validation error,
+   each naming its key and layer. A profile's revision therefore does not
+   depend on the host; the spec, which records what a session ran under, does.
+
+`EffectiveConfig` is the ordered list of layer documents (after pins), each
+tagged with its scope, trust tier and file or database fragment;
+`config-core` builds it from a resolution (`Resolved::sandbox_effective_config`).
+`SandboxRequest` carries the selection flag, the override flags (each a profile
+field key, value and flag spelling), the session policy (whether a
+third-party grant is in force) and the capacity of the host the sandbox runs on
+(`SandboxHostCapacity::detect()` on the launching host; its default is an
+unknown host, which gets the bounded fallbacks).
 
 `SandboxResolutionError` is a structured value (key, layer or flag, reason),
 rendered by the CLI as exit code `2` and by REST as a typed 4xx body. Nothing is
@@ -197,11 +232,21 @@ Serves: SBP-AREQ5.
 - The execution crates (`ah-core`, `ah-delegated-agent-session`,
   `ah-devcontainer`, `ah-vm`) do not **use** configuration types for sandbox
   decisions. Their only sandbox input is `SandboxSpec`.
-- A workspace test enforces both rules from `cargo metadata`.
+- A workspace test enforces the first rule from `cargo metadata`. The second is
+  about use, not linkage (`ah-core` depends on `config-core` for other
+  reasons), so `cargo metadata` cannot show it; it holds once the launch paths
+  consume `SandboxSpec` (SBP-M3, SBP-M7) and is verified there.
 
-Today `ah-sandbox` declares an unused `ah-core` dependency, which reaches
-`config-core` through `browser-credentials-migration` → `ah-credentials`. SBP-M1
-removes it.
+The sandbox crates are the workspace members under `crates/` named `sandbox-*` or
+`ah-sandbox*`; harnesses outside `crates/` (such as `tests/sandbox-integration`)
+are not. The test walks normal and build dependencies for every target platform;
+dev-dependencies are not linked into what a backend ships.
+
+Until SBP-M1, `ah-sandbox` declared an unused `ah-core` dependency, which reaches
+`config-core` directly (and also through `browser-credentials-migration` →
+`ah-credentials`). SBP-M1 removed it, and renamed `ah_sandbox::SandboxConfig`
+(a single exec request) to `SandboxExecRequest`, so the name `SandboxConfig`
+stays with the configuration type.
 
 ## Out of scope
 
@@ -215,8 +260,19 @@ not fields of `SandboxSpec`:
 
 ## Implementation
 
-☐ Not implemented. Today's sandbox inputs are strings and per-command flag
-structs: `sandbox_type: String` in
+🚧 The type is implemented; the reduction and backend admission are not.
+
+- [`crates/ah-domain-types/src/sandbox.rs`](../../crates/ah-domain-types/src/sandbox.rs):
+  `SandboxSpec` and its parts, the parsing constructors (`ByteSize`,
+  `CpuQuota`, `HostPattern`, `Cidr`, `EgressAllowlist`, `IoThrottle`, …), the
+  versioned JSON form and `SandboxSpec::digest` (SBP-M1).
+- [`crates/ah-domain-types/src/canonical_json.rs`](../../crates/ah-domain-types/src/canonical_json.rs):
+  RFC 8785 canonicalization.
+- [`crates/ah-domain-types/tests/dependency_boundary.rs`](../../crates/ah-domain-types/tests/dependency_boundary.rs):
+  the dependency-boundary test.
+
+No launch path consumes `SandboxSpec` yet (SBP-M3). Today's sandbox inputs are
+strings and per-command flag structs: `sandbox_type: String` in
 [`common_agent_flags.rs`](../../crates/ah-cli/src/common_agent_flags.rs) and
 [`agent/start.rs`](../../crates/ah-cli/src/agent/start.rs), `SandboxRunArgs` and
 `SandboxArgs` in [`sandbox.rs`](../../crates/ah-cli/src/sandbox.rs), and the
@@ -225,4 +281,40 @@ structs: `sandbox_type: String` in
 
 ## Key Integration Tests
 
-☐ Planned. See the Verification sections of SBP-M1, SBP-M3 and SBP-M4.
+- `test_sandbox_spec_rejects_each_invalid_field` and
+  `test_sandbox_spec_canonical_digest_is_stable_and_discriminating`
+  ([`sandbox/tests.rs`](../../crates/ah-domain-types/src/sandbox/tests.rs)): one
+  invalid row per validation rule, each naming its field; RFC 8785 vectors and
+  per-field digest discrimination.
+- `test_sandbox_crates_have_no_configuration_dependency`
+  ([`dependency_boundary.rs`](../../crates/ah-domain-types/tests/dependency_boundary.rs)).
+- ☐ Planned: the Verification sections of SBP-M3 and SBP-M4.
+
+## Workspace write boundary
+
+Work items often span multiple repositories in a repro/repo-tool workspace.
+The sandbox therefore makes the **whole workspace writable**, in both static
+and dynamic posture, regardless of the launch directory. The launch directory
+remains the process cwd. This includes sibling and nested repositories, the
+manifest repository, and `.repo/` metadata.
+
+For a ZFS, Btrfs, or AgentHarborFS snapshot branch, the workspace is the branch
+root: the directory the branch was created from. In place (including
+`--fs-snapshots disable`), it is the enclosing workspace root identified by the
+workspace marker or manifest, as repro detects it; only outside a workspace
+is the Git toplevel the fallback (or the launch directory outside Git).
+
+`ah branch create` resolves and records the workspace root once. Every later
+entry, including `exec`, `enter`, `create --exec`, `agent start --branch`, and
+nested sandboxes, uses that recorded boundary. Adding or removing a marker in
+the live source cannot change it, and deleting the source cannot prevent entry
+into the surviving clone. Legacy records without a root derive it when possible;
+if the source no longer resolves, they warn with the source path and run at the
+recorded working-copy path inside the clone. Path-resolution errors name the path.
+
+Git metadata must come from the same snapshot as its worktree. Git pointer files,
+`commondir`, object stores, and alternates outside the workspace must never
+expand the writable boundary: refuse them or leave them unbound. Metadata
+inside the workspace needs no per-repository ownership check. Outside the
+workspace, the existing posture rules and explicit operator carve-outs apply;
+dynamic posture seals nothing in place.

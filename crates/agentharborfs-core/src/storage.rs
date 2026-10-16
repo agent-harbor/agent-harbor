@@ -574,9 +574,9 @@ pub struct HostFsBackend {
     root: std::path::PathBuf,
     /// Blobs written since the last `sync_written`.
     written: Mutex<std::collections::HashSet<ContentId>>,
-    /// Blobs handed out for writing through a passthrough descriptor: the
-    /// kernel writes them without the core seeing it, so every
-    /// `sync_written` flushes them.
+    /// Blobs handed out for writing through a passthrough descriptor since
+    /// the last `sync_written`: the kernel writes them without the core
+    /// seeing it.
     passthrough_written: Mutex<std::collections::HashSet<ContentId>>,
     /// Blob directories that gained an entry since the last `sync_written`.
     new_dirs: Mutex<std::collections::HashSet<std::path::PathBuf>>,
@@ -1002,8 +1002,12 @@ impl StorageBackend for HostFsBackend {
             let mut set = self.written.lock().unwrap();
             set.drain().collect()
         };
+        // Drained like `written`: a passthrough blob is flushed by the first
+        // commit after it was handed out. Later kernel writes through a
+        // descriptor that stays open are flushed by an `fsync` on it; their
+        // size is taken from the blob on recovery either way.
         let passthrough: Vec<ContentId> =
-            self.passthrough_written.lock().unwrap().iter().copied().collect();
+            self.passthrough_written.lock().unwrap().drain().collect();
         for id in written.iter().chain(passthrough.iter()) {
             match File::open(self.content_path(*id)) {
                 Ok(file) => file.sync_data()?,
@@ -1374,6 +1378,11 @@ impl Backstore for HostFsBackstore {
 pub fn create_backstore(config: &BackstoreMode) -> FsResult<Box<dyn Backstore>> {
     match config {
         BackstoreMode::InMemory => Ok(Box::new(InMemoryBackstore::new())),
+        // A persistent store keeps file content in its blobs; the overlay
+        // backstore (path-mirrored copy-ups) lives beside them.
+        BackstoreMode::Persistent { root } => {
+            Ok(Box::new(HostFsBackstore::new(root.join("upper"), false)?))
+        }
         BackstoreMode::HostFs {
             root,
             prefer_native_snapshots,

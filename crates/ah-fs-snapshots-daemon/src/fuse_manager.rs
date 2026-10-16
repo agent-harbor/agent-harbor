@@ -733,10 +733,12 @@ fn backstore_from_request(
             let root = path_from_bytes(&opts.root)
                 .map_err(|e| FuseError::runtime(format!("invalid HostFs root: {e}")))?;
             fs::create_dir_all(&root)?;
-            Ok(BackstoreMode::HostFs {
-                root,
-                prefer_native_snapshots: opts.prefer_native_snapshots,
-            })
+            // A disk backstore is a persistent store: a host the supervisor
+            // restarts (or the next daemon) reopens every snapshot and branch
+            // (AgentHarborFS-Persistence.md). In-memory and tmpfs backstores
+            // stay scratch.
+            let _ = opts.prefer_native_snapshots;
+            Ok(BackstoreMode::Persistent { root })
         }
         AgentHarborFsFuseBackstore::RamDisk(_opts) => {
             // On Linux, the daemon provisions a tmpfs mount and translates RamDisk

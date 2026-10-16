@@ -330,6 +330,12 @@ pub fn goose_data_home_env_var() -> &'static str {
 /// `%USERPROFILE%` from winning when the same command is moved between hosts.
 /// Callers must also remove [`GOOSE_PATH_ROOT_ENV_VAR`], whose precedence is
 /// higher than all of these variables in current Goose.
+///
+/// `XDG_CACHE_HOME` is not among them. Goose's configuration, sessions and logs
+/// live under the config, data and state roots above, and the commands its
+/// developer extension runs must reuse the developer's build caches
+/// (specs/Credentials-Management.md § "Developer Caches In An AH-Managed
+/// Home").
 pub fn goose_isolated_home_env(home: &Path) -> Vec<(&'static str, PathBuf)> {
     vec![
         ("HOME", home.to_path_buf()),
@@ -337,7 +343,6 @@ pub fn goose_isolated_home_env(home: &Path) -> Vec<(&'static str, PathBuf)> {
         ("XDG_CONFIG_HOME", home.join(".config")),
         ("XDG_DATA_HOME", home.join(".local").join("share")),
         ("XDG_STATE_HOME", home.join(".local").join("state")),
-        ("XDG_CACHE_HOME", home.join(".cache")),
         ("APPDATA", home.join("AppData").join("Roaming")),
         ("LOCALAPPDATA", home.join("AppData").join("Local")),
     ]

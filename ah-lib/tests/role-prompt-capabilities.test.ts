@@ -71,9 +71,9 @@ const LITE_PROMPT_MAX_BYTES = 3500;
 function workingRoles(): string[] {
   return fs
     .readdirSync(ROLES_DIR, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => entry.name)
-    .filter((name) => fs.existsSync(path.join(ROLES_DIR, name, 'lite-prompt.md')))
+    .filter(entry => entry.isDirectory())
+    .map(entry => entry.name)
+    .filter(name => fs.existsSync(path.join(ROLES_DIR, name, 'lite-prompt.md')))
     .sort();
 }
 
@@ -172,8 +172,10 @@ describe('the lite variant stays lite', () => {
     // because that is what reaches the agent.
     for (const role of workingRoles()) {
       const prompt = fs.readFileSync(path.join(ROLES_DIR, role, 'lite-prompt.md'), 'utf8');
-      const expanded =
-        prompt.replace(`<!-- ah-lib:include ${FRAGMENT_FOR_TIER.lite} -->`, lite).length;
+      const expanded = prompt.replace(
+        `<!-- ah-lib:include ${FRAGMENT_FOR_TIER.lite} -->`,
+        lite,
+      ).length;
       expect(
         expanded,
         `roles/${role}/lite-prompt.md assembles to ${expanded} bytes; the budget is ${LITE_PROMPT_MAX_BYTES}`,
@@ -181,9 +183,29 @@ describe('the lite variant stays lite', () => {
       // And it stays smaller than its own full sibling, which is the property
       // that makes it the lite tier at all.
       const fullPrompt = fs.readFileSync(path.join(ROLES_DIR, role, 'full-prompt.md'), 'utf8');
-      const expandedFull =
-        fullPrompt.replace(`<!-- ah-lib:include ${FRAGMENT_FOR_TIER.full} -->`, full).length;
+      const expandedFull = fullPrompt.replace(
+        `<!-- ah-lib:include ${FRAGMENT_FOR_TIER.full} -->`,
+        full,
+      ).length;
       expect(expanded, `roles/${role}: lite is not smaller than full`).toBeLessThan(expandedFull);
+    }
+  });
+});
+
+describe('sub-session reporting instructions are actionable', () => {
+  const fragment = fs.readFileSync(path.join(FRAGMENTS_DIR, 'sub-session-reporting.md'), 'utf8');
+  it('names the blocker command, its server dependency and print-mode fallback', () => {
+    expect(fragment).toContain('ah agent command message "$AH_SUPERVISOR_SESSION_ID" --message');
+    expect(fragment).toContain('`--await` does not park for a parent');
+    expect(fragment).toContain('upstream server');
+    expect(fragment).toContain('--print');
+    expect(fragment).toContain('unless the task said not to commit');
+  });
+  it('indents continuation lines in the lite list', () => {
+    const lite = fs.readFileSync(path.join(FRAGMENTS_DIR, 'session-capabilities-lite.md'), 'utf8');
+    for (const line of withoutLeadingComment(lite).split('\n')) {
+      if (!line.trim() || line.startsWith('#') || line.startsWith('- ')) continue;
+      expect(line, 'every list continuation stays indented').toMatch(/^ {2}\S/);
     }
   });
 });

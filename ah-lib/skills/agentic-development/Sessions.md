@@ -135,11 +135,10 @@ a debugger ([Observing Runs](Observing-Runs.md)).
 ([Notifications § What it gives you](Notifications.md#what-it-gives-you)). A
 conversation started empty does not end after a turn; it waits for its next
 prompt, so read each turn's result yourself with `ah session report`, `show` or
-`timeline`. A turn that fails can currently leave the session `running` with
-nothing reported (Agent Harbor issue
-`2026-10-07-a-failed-agent-turn-leaves-the-session-running-and-unreported`); as a
-fallback until that is fixed, `ah session report <id> --artifacts` names the
-detached log that holds the reason.
+`timeline`. Whether a failed turn is reported depends on how the session was
+launched ([Notifications § When a failed turn is
+reported](Notifications.md#when-a-failed-turn-is-reported)); where it is not,
+`ah session report <id> --artifacts` names the detached log that holds the reason.
 
 **Three commands are named `branch`, acting on three objects.** `ah session branch`
 forks a _session_, `ah session branches` lists the forks already taken from a

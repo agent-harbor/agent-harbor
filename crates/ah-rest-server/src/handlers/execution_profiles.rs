@@ -1,0 +1,389 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Execution profile endpoints (`specs/Execution-Profiles.md` § "API and
+//! WebUI"; `specs/REST-Service/API.md` § "Execution Profiles"; campaign
+//! milestone WA4).
+//!
+//! | Endpoint | Needs |
+//! | -------- | ----- |
+//! | `POST /api/v1/execution-profiles/preview` | membership of the caller's team |
+//! | `POST /api/v1/execution-profiles/{name}/publish` | `ManageTeamResources` on the team |
+//! | `GET /api/v1/execution-profile-revisions/{revision}` | membership of the caller's team |
+//!
+//! Profiles are configuration: they resolve from the caller's organization,
+//! team and (when the request names one) workspace layers — the database
+//! configuration fragments (`execution-profiles`) — exactly as a session of that
+//! team and workspace would resolve them.
+//!
+//! **Preview is pure.** It reads configuration, the workspace catalog,
+//! published revisions and the project materializer's recorded resolution
+//! snapshots, and runs the materializer's `plan` in the pure sandbox. It never
+//! resolves (fetches), clones, runs a session's process, releases a credential,
+//! registers a subscription or creates a task; the server's side-effect
+//! counters ([`crate::side_effects`]) count every one of those wherever it
+//! happens, including the materializer preparer this module builds.
+//!
+//! Publication stores an immutable revision for the caller's team
+//! ([`ah_execution_profiles::db::publish`]); the same definition published
+//! twice is the same revision.
+
+use crate::ServerResult;
+use crate::config::{DbLayerSelectors, DeploymentMode, resolve_database_configuration};
+use crate::error::ServerError;
+use crate::handlers::workspaces::CatalogCaller;
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
+use crate::side_effects::{SideEffect, SideEffectCounters};
+use crate::state::AppState;
+use ah_execution_profiles::db::{CatalogWorkspaces, StoredRevisions, publish};
+use ah_execution_profiles::planner::MaterializerClosurePlanner;
+use ah_execution_profiles::preview::{
+    ClosurePlanner, PlannedClosure, PreviewContext, WorkspaceDirectory, WorkspaceRef,
+    resolve_request,
+};
+use ah_execution_profiles::{Tenancy, normalize_revision, preview};
+use ah_local_db::{TeamContext, TeamPermission};
+use ah_project_materializer::protocol::PROTOCOL_VERSION;
+use ah_project_materializer::registry::{
+    DescriptorOrigin, PLAIN_GIT_ID, ProjectMaterializerDescriptor, ProjectMaterializerRegistry,
+};
+use ah_project_materializer::{
+    EffectObserver, PreparerDirs, PreparerEffect, PreparerOptions, capability,
+};
+use ah_rest_api_contract::{
+    ExecutionProfilePreview, ExecutionProfilePreviewRequest, ExecutionProfileRevision,
+    FieldDiagnostic, PublishExecutionProfileRequest,
+};
+use async_trait::async_trait;
+use axum::{
+    Extension, Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use std::sync::Arc;
+
+/// The tenancy launches through this server have.
+fn tenancy(state: &AppState) -> Tenancy {
+    match state.config.deployment_mode {
+        DeploymentMode::MultiTenant => Tenancy::MultiTenant,
+        _ => Tenancy::SingleTenant,
+    }
+}
+
+/// The server's project materializer directory: the configured one, else (on
+/// a single-tenant server) this user's, which `ah workspace materialize`
+/// records into. A multi-tenant server has one only when it is configured.
+pub(crate) fn preparer_base(state: &AppState) -> Option<std::path::PathBuf> {
+    match (
+        &state.config.execution.project_materializer_dir,
+        tenancy(state),
+    ) {
+        (Some(dir), _) => Some(dir.clone()),
+        (None, Tenancy::SingleTenant) => ah_core::project_materializer_dir(),
+        (None, Tenancy::MultiTenant) => None,
+    }
+}
+
+/// The preparer directories under [`preparer_base`]: `cache/` and `state/`.
+/// Previews and the workspace feed's commit sweep plan from the snapshots
+/// recorded in `state/`.
+pub(crate) fn preparer_dirs(state: &AppState) -> Option<PreparerDirs> {
+    let base = preparer_base(state)?;
+    Some(PreparerDirs {
+        cache_dir: base.join("cache"),
+        state_dir: base.join("state"),
+    })
+}
+
+/// The built-in plain Git materializer, which `ah` serves itself
+/// (`ah __project-materializer plain-git`), or `None` when this server cannot
+/// find its `ah` executable.
+pub(crate) fn builtin_plain_git() -> Option<ProjectMaterializerDescriptor> {
+    let ah = ah_core::agent_executor::ah_full_path().ok()?;
+    Some(ProjectMaterializerDescriptor {
+        id: PLAIN_GIT_ID.to_string(),
+        argv: vec![
+            ah,
+            "__project-materializer".to_string(),
+            PLAIN_GIT_ID.to_string(),
+        ],
+        protocol_version: PROTOCOL_VERSION,
+        config: None,
+        required_capabilities: vec![
+            capability::NETWORK_FETCH.to_string(),
+            capability::CREDENTIALS_REPOSITORY.to_string(),
+        ],
+        origin: DescriptorOrigin::Builtin,
+    })
+}
+
+/// The materializers this server may run: the built-in plain Git adapter
+/// (served by `ah`) and descriptors from the trusted database layers.
+fn registry(resolved: &config_core::Resolved) -> ProjectMaterializerRegistry {
+    let mut registry = ProjectMaterializerRegistry::new();
+    if let Some(builtin) = builtin_plain_git() {
+        registry.register_builtin(builtin);
+    }
+    registry.register_from_configuration(&resolved.json, &resolved.provenance);
+    registry
+}
+
+/// The closure planner of one request: the workspace materializer over the
+/// server's preparer directory, its effects counted.
+struct ServerPlanner {
+    inner: Option<MaterializerClosurePlanner>,
+    unavailable: String,
+}
+
+impl ServerPlanner {
+    fn new(state: &AppState, resolved: &config_core::Resolved) -> Self {
+        let Some(dirs) = preparer_dirs(state) else {
+            return Self {
+                inner: None,
+                unavailable: "this server has no project materializer directory".to_string(),
+            };
+        };
+        let registry = registry(resolved);
+        let descriptor = match registry.select(PLAIN_GIT_ID) {
+            Ok(descriptor) => descriptor.clone(),
+            Err(message) => {
+                return Self {
+                    inner: None,
+                    unavailable: message,
+                };
+            }
+        };
+        let counters: Arc<SideEffectCounters> = Arc::clone(&state.side_effects);
+        let options = PreparerOptions {
+            observer: Some(EffectObserver::new(move |effect| match effect {
+                PreparerEffect::Resolve | PreparerEffect::Materialize => {
+                    counters.record(SideEffect::Clone)
+                }
+            })),
+            ..PreparerOptions::default()
+        };
+        Self {
+            inner: Some(MaterializerClosurePlanner::new(descriptor, dirs, options)),
+            unavailable: String::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl ClosurePlanner for ServerPlanner {
+    async fn plan(
+        &self,
+        workspace: &WorkspaceRef,
+        projects: &[String],
+    ) -> Result<PlannedClosure, String> {
+        match &self.inner {
+            Some(planner) => planner.plan(workspace, projects).await,
+            None => Err(self.unavailable.clone()),
+        }
+    }
+}
+
+/// Resolve the caller, the configuration scope and the request's workspace
+/// context. Reads only.
+async fn scope(
+    state: &AppState,
+    team_ctx: &TeamContext,
+    principal: &AuthenticatedTenantPrincipal,
+    workspace: Option<&str>,
+) -> ServerResult<(CatalogCaller, config_core::Resolved)> {
+    let mut tx = state.db.begin_tenant_tx(team_ctx.org_id().as_str()).await?;
+    let caller = CatalogCaller::resolve(tx.as_mut(), team_ctx, principal).await?;
+    tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
+    let workspace_uid = match workspace {
+        Some(name) => Some(
+            CatalogWorkspaces::new(&state.db, &caller.org_id, caller.team.as_deref())
+                .find(name)
+                .await
+                .map_err(ServerError::NotFound)?
+                .id,
+        ),
+        None => None,
+    };
+    let selectors = DbLayerSelectors {
+        org_id: &caller.org_id,
+        team_key: caller.team.as_deref(),
+        workspace_key: workspace_uid.as_deref(),
+        repo_key: None,
+    };
+    let resolved = resolve_database_configuration(&state.db, &selectors)
+        .await
+        .map_err(|error| ServerError::Internal(format!("cannot resolve configuration: {error}")))?;
+    Ok((caller, resolved))
+}
+
+/// Preview a launch's execution contract. Pure.
+#[utoipa::path(
+    post,
+    path = "/api/v1/execution-profiles/preview",
+    request_body = ExecutionProfilePreviewRequest,
+    responses(
+        (status = 200, description = "The resolved contract, closure and diagnostics", body = ExecutionProfilePreview),
+        (status = 400, description = "Malformed request"),
+        (status = 403, description = "Not a member of the selected team"),
+        (status = 404, description = "The named workspace is not one of the caller's team")
+    ),
+    tag = "execution-profiles"
+)]
+pub async fn preview_execution_profile(
+    Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+    Json(request): Json<ExecutionProfilePreviewRequest>,
+) -> ServerResult<Json<ExecutionProfilePreview>> {
+    let (caller, resolved) =
+        scope(&state, &team_ctx, &principal, request.workspace.as_deref()).await?;
+    let config = resolved.sandbox_effective_config();
+    let workspaces = CatalogWorkspaces::new(&state.db, &caller.org_id, caller.team.as_deref());
+    let revisions = StoredRevisions::new(&state.db, &caller.org_id, caller.team.as_deref());
+    let planner = ServerPlanner::new(&state, &resolved);
+    let context = PreviewContext {
+        config: &config,
+        workspaces: &workspaces,
+        planner: &planner,
+        revisions: Some(&revisions),
+        tenancy: tenancy(&state),
+    };
+    Ok(Json(preview(&context, &request).await))
+}
+
+/// The wire form of a stored revision.
+fn revision_of(
+    row: ah_local_db::PublishedRevision,
+    created: bool,
+) -> ServerResult<ExecutionProfileRevision> {
+    let document = ah_execution_profiles::revision::verify_stored(&row.revision, &row.document)
+        .map_err(ServerError::Internal)?;
+    Ok(ExecutionProfileRevision {
+        revision: row.revision,
+        name: row.profile_name,
+        schema_version: u32::try_from(row.schema_version).map_err(|_| {
+            ServerError::Internal("a revision's schema version is out of range".into())
+        })?,
+        document: serde_json::to_value(&document)
+            .map_err(|error| ServerError::Internal(error.to_string()))?,
+        published_by: row.published_by,
+        published_at: row.published_at,
+        created,
+    })
+}
+
+/// Refuse with the diagnostics, as `422`.
+fn unprocessable(diagnostics: &[FieldDiagnostic]) -> ServerError {
+    let lines: Vec<String> = diagnostics.iter().map(ToString::to_string).collect();
+    ServerError::UnprocessableEntity(format!(
+        "the profile cannot be published: {}",
+        lines.join("; ")
+    ))
+}
+
+/// Publish a profile's normalized definition as an immutable revision.
+#[utoipa::path(
+    post,
+    path = "/api/v1/execution-profiles/{name}/publish",
+    params(("name" = String, Path, description = "The profile name")),
+    request_body = PublishExecutionProfileRequest,
+    responses(
+        (status = 201, description = "A new revision was stored", body = ExecutionProfileRevision),
+        (status = 200, description = "An identical revision already existed", body = ExecutionProfileRevision),
+        (status = 403, description = "The caller may not manage the team's resources"),
+        (status = 404, description = "The named workspace is not one of the caller's team"),
+        (status = 422, description = "The profile does not resolve to a launchable contract")
+    ),
+    tag = "execution-profiles"
+)]
+pub async fn publish_execution_profile(
+    Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(request): Json<PublishExecutionProfileRequest>,
+) -> ServerResult<(StatusCode, Json<ExecutionProfileRevision>)> {
+    let (caller, resolved) =
+        scope(&state, &team_ctx, &principal, request.workspace.as_deref()).await?;
+    caller.require(
+        TeamPermission::ManageTeamResources,
+        "publishing an execution profile",
+    )?;
+    let config = resolved.sandbox_effective_config();
+    let workspaces = CatalogWorkspaces::new(&state.db, &caller.org_id, caller.team.as_deref());
+    let planner = ServerPlanner {
+        inner: None,
+        unavailable: String::new(),
+    };
+    let context = PreviewContext {
+        config: &config,
+        workspaces: &workspaces,
+        planner: &planner,
+        revisions: None,
+        tenancy: tenancy(&state),
+    };
+    let resolution = resolve_request(
+        &context,
+        &ExecutionProfilePreviewRequest {
+            profile: Some(name.clone()),
+            ..ExecutionProfilePreviewRequest::default()
+        },
+    )
+    .await;
+    let workspace = resolution.workspace.as_ref().map(|w| ah_rest_api_contract::PreviewWorkspace {
+        id: w.id.clone(),
+        name: w.name.clone(),
+    });
+    let normalized = normalize_revision(
+        &resolution.contract,
+        workspace.as_ref(),
+        resolution.sandbox.as_ref(),
+    )
+    .map_err(|diagnostics| unprocessable(&diagnostics))?;
+    let (row, created) = publish(
+        &state.db,
+        &caller.org_id,
+        caller.team.as_deref(),
+        &name,
+        &normalized,
+        &caller.principal,
+    )
+    .await
+    .map_err(ServerError::Internal)?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(revision_of(row, created)?)))
+}
+
+/// Read a published revision of the caller's team.
+#[utoipa::path(
+    get,
+    path = "/api/v1/execution-profile-revisions/{revision}",
+    params(("revision" = String, Path, description = "The revision (`sha256:…`)")),
+    responses(
+        (status = 200, description = "The revision", body = ExecutionProfileRevision),
+        (status = 404, description = "No such revision in the caller's team")
+    ),
+    tag = "execution-profiles"
+)]
+pub async fn get_execution_profile_revision(
+    Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+    Path(revision): Path<String>,
+) -> ServerResult<Json<ExecutionProfileRevision>> {
+    let mut tx = state.db.begin_tenant_tx(team_ctx.org_id().as_str()).await?;
+    let caller = CatalogCaller::resolve(tx.as_mut(), &team_ctx, &principal).await?;
+    tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
+    let row = StoredRevisions::new(&state.db, &caller.org_id, caller.team.as_deref())
+        .get(&revision)
+        .await
+        .map_err(ServerError::Internal)?
+        .ok_or_else(|| {
+            ServerError::NotFound(format!("execution profile revision {revision} not found"))
+        })?;
+    Ok(Json(revision_of(row, false)?))
+}

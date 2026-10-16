@@ -1,0 +1,53 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# EP16 (Enabled Practices): Codex compacting REMOTELY (on its built-in OpenAI
+# provider, pointed at the mock), driven by
+# `tests/e2e-tests/acp-client-runs-scenario/tests/agent_compaction.rs`.
+#
+# `compactor` declares only `compaction: true`, so it matches remote
+# compactions alone: Codex 0.154.0's v2 request (a Responses request whose
+# input ends with a `compaction_trigger` item, over the Responses WebSocket)
+# or, with `remote_compaction_v2` disabled, its v1 `POST /responses/compact`.
+# Its answer is one `compaction` item whose `encrypted_content` is
+# REMOTE-SUMMARY, which Codex sends back on TURN-3 as the compacted context.
+name: agent_compaction_codex_remote
+server:
+  roles:
+    main_agent:
+      matchApiKey: true
+    compactor:
+      compaction: true
+timeline:
+  - role: main_agent
+    userInputs:
+      - relativeTime: 0
+        input: 'TURN-1'
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'ANSWER-1 history-line-000 history-line-001 history-line-002 history-line-003 history-line-004 history-line-005 history-line-006 history-line-007 history-line-008 history-line-009 history-line-010 history-line-011 history-line-012 history-line-013 history-line-014 history-line-015 history-line-016 history-line-017 history-line-018 history-line-019 history-line-020 history-line-021 history-line-022 history-line-023 history-line-024 history-line-025 history-line-026 history-line-027 history-line-028 history-line-029 history-line-030 history-line-031 history-line-032 history-line-033 history-line-034 history-line-035 history-line-036 history-line-037 history-line-038 history-line-039 history-line-040 history-line-041 history-line-042 history-line-043 history-line-044 history-line-045 history-line-046 history-line-047 history-line-048 history-line-049 history-line-050 history-line-051 history-line-052 history-line-053 history-line-054 history-line-055 history-line-056 history-line-057 history-line-058 history-line-059 history-line-060 history-line-061 history-line-062 history-line-063 history-line-064 history-line-065 history-line-066 history-line-067 history-line-068 history-line-069 history-line-070 history-line-071 history-line-072 history-line-073 history-line-074 history-line-075 history-line-076 history-line-077 history-line-078 history-line-079 history-line-080 history-line-081 history-line-082 history-line-083 history-line-084 history-line-085 history-line-086 history-line-087 history-line-088 history-line-089 history-line-090 history-line-091 history-line-092 history-line-093 history-line-094 history-line-095 history-line-096 history-line-097 history-line-098 history-line-099 history-line-100 history-line-101 history-line-102 history-line-103 history-line-104 history-line-105 history-line-106 history-line-107 history-line-108 history-line-109 history-line-110 history-line-111 history-line-112 history-line-113 history-line-114 history-line-115 history-line-116 history-line-117 history-line-118 history-line-119 history-line-120 history-line-121 history-line-122 history-line-123 history-line-124 history-line-125 history-line-126 history-line-127 history-line-128 history-line-129 history-line-130 history-line-131 history-line-132 history-line-133 history-line-134 history-line-135 history-line-136 history-line-137 history-line-138 history-line-139 history-line-140 history-line-141 history-line-142 history-line-143 history-line-144 history-line-145 history-line-146 history-line-147 history-line-148 history-line-149'
+  - role: main_agent
+    userInputs:
+      - relativeTime: 0
+        input: 'TURN-2'
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'ANSWER-2'
+  - role: compactor
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'REMOTE-SUMMARY'
+  - role: main_agent
+    userInputs:
+      - relativeTime: 0
+        input: 'TURN-3'
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'ANSWER-3'

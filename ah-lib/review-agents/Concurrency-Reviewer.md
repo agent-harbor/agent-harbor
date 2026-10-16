@@ -107,5 +107,5 @@ REPORTING RULES:
 [code_review.concurrency]
 enabled = true
 blocking = false  # Escalates to blocking for deadlocks/races
-model = "sonnet"  # Use stronger model for concurrency analysis
+# Omit model to use the configured quality default (specs/Configuration.md).
 ````

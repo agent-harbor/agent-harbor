@@ -346,13 +346,27 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   gets SELECT (the chain head and the rate-limit count) and INSERT, and
 ///   never UPDATE or DELETE.
 ///
+/// * `execution_profile_revisions`, `execution_profile_bindings`,
+///   `execution_profile_binding_revisions`: published execution profile
+///   revisions and the bindings that pin them (Execution-Profiles.md
+///   "Configuration and revisions"). `ExecutionProfileRevisions` publishes
+///   (insert-if-absent), reads, creates a binding with its first revision and
+///   appends a binding revision, each in the owning org's signed tenant
+///   transaction. Revisions and binding revisions are immutable history (an
+///   UPDATE/DELETE trigger refuses any writer) and nothing deletes a binding,
+///   so the request role gets SELECT and INSERT only. Their text keys have no
+///   sequence.
+///
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 8] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 11] = [
     ("cloud_image_intents", "SELECT"),
     ("drafts", "SELECT, INSERT, UPDATE, DELETE"),
     ("events", "SELECT"),
+    ("execution_profile_binding_revisions", "SELECT, INSERT"),
+    ("execution_profile_bindings", "SELECT, INSERT"),
+    ("execution_profile_revisions", "SELECT, INSERT"),
     ("fs_snapshots", "SELECT, INSERT"),
     ("image_gc_reconciliation_runs", "SELECT"),
     ("login_requests", "SELECT, INSERT, UPDATE"),
@@ -379,6 +393,37 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 8] = [
 /// inherits from gets nothing. The real-hosted boot check
 /// (`validate_real_hosted_task_operations_posture`) asserts the same.
 const TASK_OPERATIONS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
+
+/// `workspace_feed_events`: the workspace event log (Coordinator-Agent.md
+/// "What it is fed"; EP17). Its hosted writer is the session producer,
+/// `ah_local_db::workspace_feed::mirror_session_event`, which runs inside
+/// every `session_events` insert: it reads the session's organization and
+/// workspace, takes the workspace's advisory append lock, reads the log's
+/// head (`MAX(seq)`) and inserts the event with `ON CONFLICT DO NOTHING`.
+/// So each writer needs SELECT and INSERT, and nothing rewrites or deletes
+/// the log, so no principal gets UPDATE or DELETE; the composite text key
+/// has no sequence.
+///
+/// Two logins insert `session_events`:
+///
+/// * the request login, through the durable-delivery journal's history
+///   projections in the owning org's signed tenant transaction
+///   (`SessionDeliveryStore::for_database`), so the tenant floor admits its
+///   own organization's rows only;
+/// * the product background login (`ah_session_delivery_worker`), which
+///   records session events across organizations for the sessions the
+///   platform worker's `sessions` policy shows it. It gets SELECT and
+///   INSERT through the one named policy `ah_session_delivery_worker`,
+///   constant `true` like the delivery journal's sources.
+///
+/// The platform worker it inherits from gets nothing. The request-side
+/// session store appends in the session organization's signed tenant
+/// transaction (`SessionEventStore::for_database`); a session event written
+/// unsigned finds no session row under the `sessions` tenant floor, and its
+/// mirror reports that as a logged error. The real-hosted
+/// boot check (`validate_real_hosted_workspace_feed_events_posture`)
+/// asserts the same posture.
+const WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT";
 
 /// Product genesis tenant relations that no hosted serving path reads or
 /// writes, so no serving principal gets any authority on them. Each takes the
@@ -411,9 +456,23 @@ const TASK_OPERATIONS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
 /// * `org_cell_routes`, `org_cell_route_cache`, `org_cell_route_history`: the
 ///   deferred org-to-cell directory (`OrgCellDirectory`).
 ///
+/// Workspace event feed state (Coordinator-Agent.md "What it is fed"; EP17)
+/// whose store has no hosted accessor yet:
+///
+/// * `workspace_feed_checkpoints`: per-subscriber consumption checkpoints
+///   (`WorkspaceFeedStore::acknowledge`/`checkpoint`), used only by feed
+///   subscribers, none of which runs on a hosted server yet. Whichever login
+///   runs a hosted subscriber must be designed and granted here when that
+///   wiring lands.
+///
+/// The feed log itself, `workspace_feed_events`, has hosted writers and is
+/// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
+/// as are the commit sweep's own tables (see
+/// [`WORKSPACE_FEED_SWEEP_PRIVILEGES`]).
+///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 7] = [
+const UNSERVED_TENANT_TABLES: [&str; 8] = [
     "agents",
     "runtimes",
     "operations",
@@ -421,6 +480,42 @@ const UNSERVED_TENANT_TABLES: [&str; 7] = [
     "org_cell_routes",
     "org_cell_route_cache",
     "org_cell_route_history",
+    "workspace_feed_checkpoints",
+];
+
+/// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";
+/// EP17), which the server starts at boot
+/// (`ah_rest_server::workspace_feed_sweep::start_commit_sweep`). It is
+/// tenant-global background work: it reads every organization's enrolled
+/// workspaces and records into every organization's log, so it runs on the
+/// product background login (`ah_session_delivery_worker`), never on a signed
+/// request. Its statements (`ah_local_db::WorkspaceFeedStore`):
+///
+/// * `workspace_feed_repositories`: the producer's repository baselines. A
+///   first sweep inserts one (`ON CONFLICT DO NOTHING`) and every sweep reads
+///   whether it exists, so SELECT and INSERT;
+/// * `workspace_feed_refs`: the last tip recorded per tracked branch. A
+///   baseline inserts the tips, a ref update reads the tip it expects,
+///   upserts the new one (`ON CONFLICT DO UPDATE`) and deletes the tip of a
+///   deleted branch, so SELECT, INSERT, UPDATE and DELETE;
+/// * `workspace_feed_events`: the appends (SELECT and INSERT, already the
+///   background login's for the session producer, see
+///   [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]);
+/// * `workspaces`: SELECT of the enrolled workspaces that accepted a revision
+///   only, through the one named policy
+///   [`ah_local_db::HOSTED_WORKSPACE_FEED_SWEEP_POLICY`].
+///
+/// The two tables here take the forced tenant floor with exactly these
+/// privileges for the background login, through the one named policy
+/// `ah_session_delivery_worker` (constant `true`, like the feed log's), and
+/// no request, platform-worker or other authority: no request path reads or
+/// writes the producer's state. Every key of both tables leads with `org_id`
+/// (migration `20261015000004_workspace_feed_org_keys`). The real-hosted boot
+/// check (`validate_real_hosted_workspace_feed_sweep_posture`) asserts the
+/// same.
+const WORKSPACE_FEED_SWEEP_PRIVILEGES: [(&str, &str); 2] = [
+    ("workspace_feed_repositories", "SELECT, INSERT"),
+    ("workspace_feed_refs", "SELECT, INSERT, UPDATE, DELETE"),
 ];
 
 /// The [`UNSERVED_TENANT_TABLES`] whose `id` is drawn from an owned serial
@@ -512,11 +607,14 @@ const RESOURCE_BRANCHES_TENANT_COLUMN: &str = "owner_org_id";
 /// which needs workspace-administration permission on the owning team). So
 /// the request role may read, insert and delete its org's rows and use
 /// `workspaces_id_seq` (see the sequence grant in the convergence below); the
-/// tenant policy confines every one of those statements to the signed org. No
-/// tenant-global consumer exists, so neither worker principal gets any
-/// authority, and maintenance keeps its gated SELECT. The real-hosted boot
-/// posture check in `crates/ah-rest-server/src/dependencies.rs` asserts the
-/// same posture.
+/// tenant policy confines every one of those statements to the signed org.
+/// One tenant-global consumer exists: the workspace feed's commit sweep, on
+/// the product background login, which reads the enrolled workspaces that
+/// accepted a revision and nothing else, SELECT only, through the one named
+/// policy [`ah_local_db::HOSTED_WORKSPACE_FEED_SWEEP_POLICY`] (see
+/// [`WORKSPACE_FEED_SWEEP_PRIVILEGES`]). The platform worker gets nothing, and
+/// maintenance keeps its gated SELECT. The real-hosted boot posture check in
+/// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
 const WORKSPACES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, DELETE";
 
 /// Column-level request-role privileges on `workspaces`: the team move writes
@@ -606,6 +704,26 @@ const ISSUED_SVIDS_REQUEST_COLUMN_PRIVILEGES: &str = "UPDATE (revoked_at)";
 /// purges completed rows past retention (DELETE). It never enqueues one: that
 /// is the session workflow's signed write through the delivery worker.
 const COMMANDS_GATEWAY_PRIVILEGES: &str = "SELECT, DELETE";
+
+/// Table-level privileges of the executor-gateway login on
+/// `executor_credential_grants`, the sealed single-use credential grants a
+/// durable `ExecuteAgent` command references instead of carrying credential
+/// values (Durable-Execution-State-and-HA.md §4, "No long-lived secrets in
+/// durable payloads"). The gateway redeems a grant for the executor whose
+/// connection it terminates: it reads the grant together with its command
+/// (SELECT) and burns it, which writes only
+/// [`ah_local_db::HOSTED_CREDENTIAL_GRANTS_GATEWAY_UPDATE_COLUMNS`]. It never
+/// creates, rebinds or deletes one (deleting a command cascades to its grant
+/// as the owner).
+const CREDENTIAL_GRANTS_GATEWAY_PRIVILEGES: &str = "SELECT";
+
+/// Privileges of the product background login (`ah_session_delivery_worker`)
+/// on `executor_credential_grants`. It dispatches hosted commands across
+/// organizations: it installs a command's grant with the command (INSERT, and
+/// the replacing upsert of a recovered dispatch, whose conflict target needs
+/// SELECT and UPDATE) and deletes it when the command finishes (DELETE). The
+/// request role holds nothing: no request path seals or redeems a grant.
+const CREDENTIAL_GRANTS_DELIVERY_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELETE";
 
 /// Revoke the complete direct ACL of `table`: PUBLIC and every non-owner
 /// grantee, including roles left behind by an older or interrupted rollout,
@@ -1357,6 +1475,17 @@ async fn converge_org_resource_ledger_clear(
 ///   [`ah_local_db::HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS`] only), so it can
 ///   neither enqueue a command nor retarget one's executor, organization,
 ///   fencing tuple, verb or payload.
+/// * `executor_credential_grants`, the sealed single-use credential grants
+///   of credentialed commands: the forced tenant floor keyed on `org_id`,
+///   maintenance's gated SELECT, the gateway's
+///   [`ah_local_db::HOSTED_CREDENTIAL_GRANTS_GATEWAY_POLICY`] with
+///   [`CREDENTIAL_GRANTS_GATEWAY_PRIVILEGES`] plus UPDATE of the burn columns
+///   [`ah_local_db::HOSTED_CREDENTIAL_GRANTS_GATEWAY_UPDATE_COLUMNS`] only, and
+///   the product background login's
+///   [`ah_local_db::HOSTED_CREDENTIAL_GRANTS_DELIVERY_POLICY`] with
+///   [`CREDENTIAL_GRANTS_DELIVERY_PRIVILEGES`]. The request role and the
+///   platform worker hold nothing. The gateway's statement names the
+///   organization and executor of the connection's validated SVID.
 /// * the presence resolver
 ///   [`ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION`], through
 ///   which a signed request reads its own organization's gateway rows.
@@ -1373,8 +1502,9 @@ async fn converge_org_resource_ledger_clear(
 /// non-constant gateway policy would leave the call in the plan and fail every
 /// gateway statement with "permission denied for function current_org_id".
 ///
-/// `schema`, `security_schema`, `owner`, `request`, `maintenance` and
-/// `gateway` must already be quoted identifiers.
+/// `schema`, `security_schema`, `owner`, `request`, `maintenance`,
+/// `delivery_worker` and `gateway` must already be quoted identifiers.
+#[allow(clippy::too_many_arguments)]
 async fn converge_executor_gateway_control_plane(
     connection: &mut sqlx::PgConnection,
     schema: &str,
@@ -1382,6 +1512,7 @@ async fn converge_executor_gateway_control_plane(
     owner: &str,
     request: &str,
     maintenance: &str,
+    delivery_worker: &str,
     gateway: &str,
 ) -> Result<(), sqlx::Error> {
     use ah_local_db::{
@@ -1456,6 +1587,33 @@ async fn converge_executor_gateway_control_plane(
            USING (true) WITH CHECK (true); \
          GRANT {COMMANDS_GATEWAY_PRIVILEGES} ON TABLE {commands} TO {gateway}; \
          GRANT UPDATE ({update_columns}) ON TABLE {commands} TO {gateway}"
+    ))
+    .execute(&mut *connection)
+    .await?;
+
+    let credential_grants = format!("{schema}.\"executor_credential_grants\"");
+    converge_forced_tenant_isolation(
+        connection,
+        &credential_grants,
+        "org_id",
+        security_schema,
+        maintenance,
+    )
+    .await?;
+    let burn_columns = ah_local_db::HOSTED_CREDENTIAL_GRANTS_GATEWAY_UPDATE_COLUMNS.join(", ");
+    sqlx::raw_sql(&format!(
+        "CREATE POLICY {gateway_policy} ON {credential_grants} TO {gateway} \
+           USING (true) WITH CHECK (true); \
+         CREATE POLICY {delivery_policy} ON {credential_grants} TO {delivery_worker} \
+           USING (true) WITH CHECK (true); \
+         GRANT {CREDENTIAL_GRANTS_GATEWAY_PRIVILEGES} ON TABLE {credential_grants} \
+           TO {gateway}; \
+         GRANT UPDATE ({burn_columns}) ON TABLE {credential_grants} TO {gateway}; \
+         GRANT {CREDENTIAL_GRANTS_DELIVERY_PRIVILEGES} ON TABLE {credential_grants} \
+           TO {delivery_worker}; \
+         GRANT SELECT ON TABLE {credential_grants} TO {maintenance}",
+        gateway_policy = ah_local_db::HOSTED_CREDENTIAL_GRANTS_GATEWAY_POLICY,
+        delivery_policy = ah_local_db::HOSTED_CREDENTIAL_GRANTS_DELIVERY_POLICY,
     ))
     .execute(&mut *connection)
     .await?;
@@ -1727,6 +1885,54 @@ async fn converge_session_delivery_policy(
                 .execute(transaction.as_mut())
                 .await?;
 
+                // The workspace event log: signed request traffic and the
+                // product background login both append (the session
+                // producer runs inside every `session_events` insert), and
+                // nothing rewrites it. See
+                // `WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`.
+                let feed_events = format!("{schema}.\"workspace_feed_events\"");
+                converge_forced_tenant_isolation(
+                    transaction.as_mut(),
+                    &feed_events,
+                    "org_id",
+                    &security_schema,
+                    &maintenance,
+                )
+                .await?;
+                sqlx::raw_sql(&format!(
+                    "CREATE POLICY ah_session_delivery_worker ON {feed_events} \
+                       TO {delivery_worker} USING (true) WITH CHECK (true); \
+                     GRANT {WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES} ON TABLE {feed_events} \
+                       TO {request}; \
+                     GRANT SELECT, INSERT ON TABLE {feed_events} TO {delivery_worker}; \
+                     GRANT SELECT ON TABLE {feed_events} TO {maintenance}"
+                ))
+                .execute(transaction.as_mut())
+                .await?;
+
+                // The commit sweep's own state: the background login only,
+                // through one constant-`true` policy each. See
+                // `WORKSPACE_FEED_SWEEP_PRIVILEGES`.
+                for (sweep_table, sweep_privileges) in WORKSPACE_FEED_SWEEP_PRIVILEGES {
+                    let sweep_table = format!("{schema}.\"{sweep_table}\"");
+                    converge_forced_tenant_isolation(
+                        transaction.as_mut(),
+                        &sweep_table,
+                        "org_id",
+                        &security_schema,
+                        &maintenance,
+                    )
+                    .await?;
+                    sqlx::raw_sql(&format!(
+                        "CREATE POLICY ah_session_delivery_worker ON {sweep_table} \
+                           TO {delivery_worker} USING (true) WITH CHECK (true); \
+                         GRANT {sweep_privileges} ON TABLE {sweep_table} TO {delivery_worker}; \
+                         GRANT SELECT ON TABLE {sweep_table} TO {maintenance}"
+                    ))
+                    .execute(transaction.as_mut())
+                    .await?;
+                }
+
                 // Suggestion approval audit is part of the acknowledged
                 // operation's atomic finalization. `audit_events` predates the
                 // platform optional-table registry, so product convergence
@@ -1950,7 +2156,12 @@ async fn converge_session_delivery_policy(
                        TO {request}; \
                      GRANT {WORKSPACES_REQUEST_COLUMN_PRIVILEGES} \
                        ON TABLE {workspaces_table} TO {request}; \
-                     GRANT SELECT ON TABLE {workspaces_table} TO {maintenance}"
+                     GRANT SELECT ON TABLE {workspaces_table} TO {maintenance}; \
+                     CREATE POLICY {sweep_policy} ON {workspaces_table} \
+                       FOR SELECT TO {delivery_worker} USING ({sweep_using}); \
+                     GRANT SELECT ON TABLE {workspaces_table} TO {delivery_worker}",
+                    sweep_policy = ah_local_db::HOSTED_WORKSPACE_FEED_SWEEP_POLICY,
+                    sweep_using = ah_local_db::HOSTED_WORKSPACE_FEED_SWEEP_POLICY_USING,
                 ))
                 .execute(transaction.as_mut())
                 .await?;
@@ -2020,6 +2231,7 @@ async fn converge_session_delivery_policy(
                     &owner,
                     &request,
                     &maintenance,
+                    &delivery_worker,
                     &gateway,
                 )
                 .await?;
@@ -2267,11 +2479,16 @@ const SERVING_ALLOWED: &[&str] = &[
     "AH_BILLING_URL",
     "AH_BYO_EXECUTOR_ENABLED",
     "AH_CANONICAL_ORIGIN",
+    "AH_EXECUTOR_CREDENTIAL_KEY",
     "AH_EXECUTOR_GATEWAY_URL",
     "AH_EXECUTOR_SVID_CA_CERT_FILE",
     "AH_EXECUTOR_SVID_CA_KEY_FILE",
     "AH_EXECUTOR_TRUST_DOMAIN",
     "AH_FRONT_DOOR_ORIGIN_HOSTS",
+    // Inbound message API adapter keys (Communication-Channels.md "The
+    // inbound message API").
+    "AH_INBOUND_EMAIL_KEYS",
+    "AH_INBOUND_EMAIL_REVOKED_KEY_IDS",
     "AH_JWT_AUDIENCE",
     "AH_JWT_ISSUER",
     "AH_JWT_SECRET",
@@ -2280,6 +2497,7 @@ const SERVING_ALLOWED: &[&str] = &[
     "AH_MANAGED_EXECUTOR_ENABLED",
     "AH_MARKETING_ROOT",
     "AH_PUBLIC_BASE_URL",
+    "AH_SDK_TOKEN_HMAC_KEY",
     "AH_SERVING_DATABASE_URL",
     "AH_WORKER_DATABASE_URL",
     "AH_SMTP_FROM",
@@ -2297,6 +2515,12 @@ const SERVING_REQUIRED: &[&str] = &[
     "AH_WORKER_DATABASE_URL",
     "AH_MAINTENANCE_DATABASE_URL",
     ORG_CONTEXT_HMAC_KEY_ENV,
+    // Signs SDK tokens, so every replica verifies every other replica's,
+    // before and after a restart (specs/Task-Orchestration-SDK.md).
+    "AH_SDK_TOKEN_HMAC_KEY",
+    // Seals executor credential grants; the executor gateways hold the same
+    // key to open them (Durable-Execution-State-and-HA.md §4).
+    "AH_EXECUTOR_CREDENTIAL_KEY",
 ];
 const SERVING_FORBIDDEN: &[&str] = &[
     "DATABASE_URL",
@@ -2704,9 +2928,33 @@ mod tests {
                  AH_WORKER_DATABASE_URL=postgresql://worker:{secret}@db/app\n\
                  AH_MAINTENANCE_DATABASE_URL=postgresql://jit:{secret}@db/app\n\
                  {ORG_CONTEXT_HMAC_KEY_ENV}={TEST_ORG_CONTEXT_KEY_HEX}\n\
+                 AH_SDK_TOKEN_HMAC_KEY={secret}\n\
+                 AH_EXECUTOR_CREDENTIAL_KEY={secret}\n\
                  AH_JWT_SECRET={secret}\n"
             ),
         );
+        // Batch S2: every replica signs SDK tokens with one key and seals
+        // executor credential grants with another; a serving file without
+        // either is refused before anything starts.
+        for required in ["AH_SDK_TOKEN_HMAC_KEY", "AH_EXECUTOR_CREDENTIAL_KEY"] {
+            let without = env_file(
+                &directory,
+                &format!("serving-without-{required}.env"),
+                &std::fs::read_to_string(&serving)
+                    .expect("read serving fixture")
+                    .lines()
+                    .filter(|line| !line.starts_with(&format!("{required}=")))
+                    .map(|line| format!("{line}\n"))
+                    .collect::<String>(),
+            );
+            assert_eq!(
+                preflight_credential_files(&migration, &without),
+                Err(PreflightError::MissingVariable {
+                    plane: "serving",
+                    variable: required,
+                })
+            );
+        }
 
         let report = preflight_credential_files(&migration, &serving).expect("preflight");
         let rendered = serde_json::to_string(&report).expect("serialize report");

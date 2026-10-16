@@ -942,17 +942,19 @@ async fn test_sandbox_config_effective_values_after_merge() {
         "effective_allow_kvm should return default (false) when not configured"
     );
     assert_eq!(
-        sandbox_config.effective_tmpfs_size(),
-        "256m",
-        "effective_tmpfs_size should return default when not configured"
+        sandbox_config.tmpfs_size, None,
+        "tmpfs-size is left for host-relative resolution when not configured"
     );
 
-    // Test effective_limits with defaults
+    // Unset limits stay unset: `sandbox_defaults` resolves them per host.
     let limits = sandbox_config.effective_limits();
     assert_eq!(
-        limits.pids_max,
-        Some(1024),
-        "effective_limits should return default pids_max"
+        limits.pids_max, None,
+        "effective_limits should leave pids_max for host-relative resolution"
+    );
+    assert_eq!(
+        limits.cpu_max, None,
+        "effective_limits should leave cpu_max unset (no default CPU quota)"
     );
     assert_eq!(
         limits.memory_max, None,

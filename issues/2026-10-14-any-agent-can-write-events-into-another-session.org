@@ -1,0 +1,44 @@
+#+TITLE: Any agent can write events into another session's recording, and set its persisted model
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-14
+  :observed_in: agent-harbor fix/recorder-daemon-channel after rebasing onto origin/agents e1cb37e4f
+  :area: crates/ah-server/src/recorder.rs (RecordingAggregator::dispatch, persist_selected_model), crates/ah-rest-server/src/executor.rs (handle_recorder_connection)
+  :END:
+
+* Observed
+
+  Read, not run. An event producer opens the task-manager socket with a raw
+  session id (or ~RegisterRunner~) and nothing proves the session is its own.
+  Every ~SessionEvent~ / ~SessionEventSeq~ it sends is written into that
+  session's ~recording.ahr~ (~write_event~). Since 710e4d3ca / 2013cea4d the
+  daemon also persists a ~model_selected~ orchestration event to the session
+  row:
+
+  #+begin_src rust
+  let store = ah_local_db::SessionStore::new(&index.pool, &tenant);
+  store.update_selected_model(session_id, model).await
+  #+end_src
+
+  The socket is handed to every agent (~AH_TASK_MANAGER_SOCKET~), so session
+  A's agent can forge B's timeline and change B's recorded model.
+
+* Why it is not fixed with the recorder-control rule
+
+  The legitimate producer of ~model_selected~ is the ACP client
+  (~crates/ah-tui/src/acp_client.rs~), which runs inside the session's own
+  sandbox, as event producers generally do. "Only an unsandboxed process"
+  would refuse it. This is the same shape as
+  ~issues/2026-10-12-any-agent-can-register-as-another-sessions-prompt-subscriber.org~:
+  the producer must be bound to its session, not merely be unsandboxed.
+
+* Expected
+
+  Not specified. Proposed: accept a producer's events for session B only from
+  a peer in the PID namespace B's attested recorder registered (see the
+  suggested direction in the prompt-subscriber issue), and drop or quarantine
+  the rest. Until then, treat a session's recorded events and its persisted
+  model as attacker-influenced by any concurrently running agent of the same
+  user.

@@ -5,6 +5,7 @@
 
 pub mod agentharborfs;
 pub mod analytics;
+pub mod api_key_session;
 pub mod branches;
 pub mod capabilities;
 mod chat_install_access;
@@ -32,6 +33,7 @@ pub mod drafts;
 pub mod editor_support;
 pub mod email_oauth;
 pub mod email_relay;
+pub mod execution_profiles;
 pub mod executor_enrollment;
 pub mod executor_features;
 pub mod executors;
@@ -43,6 +45,7 @@ pub mod github_oauth;
 pub mod gitlab_oauth;
 pub mod health;
 pub mod hosted_platform;
+pub mod inbound_email;
 pub mod irc_oauth;
 pub mod linear_oauth;
 pub mod login;

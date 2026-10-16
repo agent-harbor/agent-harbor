@@ -62,6 +62,21 @@ the other public-repository syncs, and the mirror names come from
 `EDITOR_MIRROR_NVIM_REPO` / `EDITOR_MIRROR_EMACS_REPO` (defaulting to the
 table above).
 
+Both jobs run in the `editor-plugins` dev shell — node, Neovim, Emacs, just,
+rsync, git — rather than `default`. That shell's closure is four times smaller
+(2476 store paths against 9751), which matters because four runs in two days
+failed on `cache.nixos.org` timeouts while realising `default`, the v0.6.10
+release publish among them.
+
+### Publishing an older release than the mirror carries
+
+A re-run of a failed older release job, or a tag applied out of order, would
+otherwise push older plugin code onto the branch every user tracks. The
+publisher reads the version a mirror currently carries out of the file it
+stamps, and when the version being published is older it commits on a detached
+HEAD and pushes only the tag, leaving the branch where it is. A `-dev` or
+`snapshot` stamp is not a release and never blocks one.
+
 ## Versioning
 
 Both plugins are versioned with the `ah` binary: a `v0.6.8` release tag

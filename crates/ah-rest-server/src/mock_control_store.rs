@@ -284,6 +284,7 @@ impl SessionStore for MockControlSessionStore {
                     starting_point_selection: None,
                     starting_point_fallback_reason: None,
                     head_snapshot: None,
+                    activity: Default::default(),
                     links: ah_rest_api_contract::SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
                         events: format!("/api/v1/sessions/{}/events", session_id),
@@ -345,6 +346,7 @@ impl SessionStore for MockControlSessionStore {
                 logs: Vec::new(),
                 events: Vec::new(),
                 observed_timeline: None,
+                output: None,
                 fleet_assignment: None,
             }));
         }
@@ -755,6 +757,7 @@ mod tests {
                 starting_point_selection: None,
                 starting_point_fallback_reason: None,
                 head_snapshot: None,
+                activity: Default::default(),
                 links: ah_rest_api_contract::SessionLinks {
                     self_link: format!("/api/v1/sessions/{session_id}"),
                     events: format!("/api/v1/sessions/{session_id}/events"),
@@ -764,6 +767,7 @@ mod tests {
             logs: Vec::new(),
             events: Vec::new(),
             observed_timeline: None,
+            output: None,
             fleet_assignment: None,
         }
     }
