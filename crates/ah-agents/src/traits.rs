@@ -720,6 +720,22 @@ impl AgentLaunchConfig {
         }
     }
 
+    /// True when [`Self::home_dir`] is an isolated session home Agent Harbor
+    /// owns, false when it is the caller's own home.
+    ///
+    /// Launchers seed onboarding state, hook settings and credential
+    /// projections into the launch home only when this is true, and only then
+    /// point the child's `HOME` at it. A host-home launch (`--home-isolation
+    /// host`) passes the REAL user home, which differs from `$HOME` whenever
+    /// the caller's `$HOME` was redirected (a test, a sandbox wrapper); the
+    /// launchers used to compare with `$HOME` alone and so wrote their seed
+    /// files into the user's real `~/.claude.json` and
+    /// `~/.claude/settings.json`. See [`ah_core::is_callers_own_home`] for the
+    /// homes that count as the caller's.
+    pub fn uses_isolated_home(&self) -> bool {
+        !ah_core::is_callers_own_home(&self.home_dir)
+    }
+
     /// True when the operator has already supplied `agent_name`'s credential in
     /// any form its CLI accepts — this launch's own `env_vars` first, then the
     /// process environment.

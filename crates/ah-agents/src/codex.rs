@@ -1682,9 +1682,9 @@ impl AgentExecutor for CodexAgent {
             prompt_bytes, "Preparing Codex CLI launch"
         );
 
-        let using_custom_home = std::env::var("HOME")
-            .map(|system_home| std::path::Path::new(&system_home) != config.home_dir)
-            .unwrap_or(true);
+        // Whether the launch home is an AH-owned session home rather than the
+        // caller's own (see `AgentLaunchConfig::uses_isolated_home`).
+        let using_custom_home = config.uses_isolated_home();
 
         // Resolve the custom API server up front: it determines whether a
         // host-home launch needs an isolated CODEX_HOME (ApiKey auth), and that

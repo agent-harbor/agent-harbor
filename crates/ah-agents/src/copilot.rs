@@ -385,12 +385,9 @@ impl AgentExecutor for CopilotAgent {
                 .collect::<String>()
         );
 
-        // Determine if we're using a custom HOME directory
-        let using_custom_home = if let Ok(system_home) = std::env::var("HOME") {
-            std::path::Path::new(&system_home) != config.home_dir
-        } else {
-            true // If no system HOME, we're definitely using custom
-        };
+        // Whether the launch home is an AH-owned session home rather than the
+        // caller's own (see `AgentLaunchConfig::uses_isolated_home`).
+        let using_custom_home = config.uses_isolated_home();
 
         // Copy credentials if requested and home_dir differs from system HOME.
         //

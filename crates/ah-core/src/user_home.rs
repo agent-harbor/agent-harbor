@@ -265,6 +265,63 @@ pub fn resolve_real_user_home() -> Option<PathBuf> {
     })
 }
 
+/// Is `home` the caller's own home rather than a home Agent Harbor owns?
+///
+/// Agent launchers seed onboarding state, hook settings and credential
+/// projections into the HOME they launch an agent with, but only when that
+/// HOME is an isolated session home Agent Harbor created. Writing them into
+/// the caller's own home overwrites the user's real agent configuration
+/// (`~/.claude.json`, `~/.claude/settings.json`, ...) and the hooks it
+/// installs outlive the session and fire in every later agent session on the
+/// host.
+///
+/// Comparing `home` against `$HOME` alone is not enough to answer this: a
+/// `--home-isolation host` launch resolves its home through
+/// [`resolve_real_user_home`] (the passwd entry), which differs from `$HOME`
+/// whenever the caller's `$HOME` was redirected — by a test that sets `HOME`
+/// to a scratch directory, or by a sandbox wrapper. The redirected `$HOME`
+/// then made the user's real home look like a foreign, AH-owned one. So
+/// `home` counts as the caller's own when it names any of:
+///
+/// * `$HOME` (and `USERPROFILE` on Windows) — the home the process was given;
+/// * [`resolve_effective_user_home`] — the home the process treats as `~`;
+/// * [`resolve_real_user_home`] — the real user home, or the `_AH_TEST_HOME`
+///   stand-in a test supplies for it;
+/// * the OS account's own home (the passwd entry on unix, the profile folder
+///   on Windows), consulted even when `_AH_TEST_HOME` is set, so no test
+///   override can make the developer's real home look writable.
+///
+/// Paths are compared lexically and, when both exist, after
+/// canonicalization, so a symlinked or differently spelled home still
+/// matches.
+pub fn is_callers_own_home(home: &std::path::Path) -> bool {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    candidates.extend(non_empty_env("HOME"));
+    #[cfg(windows)]
+    candidates.extend(non_empty_env("USERPROFILE"));
+    candidates.extend(resolve_effective_user_home());
+    candidates.extend(resolve_real_user_home());
+    #[cfg(unix)]
+    candidates.extend(resolve_real_user_home_unix());
+    #[cfg(not(unix))]
+    candidates.extend(dirs::home_dir());
+
+    candidates.iter().any(|candidate| same_directory(candidate, home))
+}
+
+/// `a` and `b` name the same directory: equal as written, or equal once both
+/// are canonicalized. A path that cannot be canonicalized (it does not exist)
+/// is compared only as written.
+fn same_directory(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Unix implementation: call `getuid()` + `getpwuid_r()` and extract `pw_dir`.
 #[cfg(unix)]
 fn resolve_real_user_home_unix() -> Option<PathBuf> {
@@ -661,5 +718,64 @@ mod tests {
             resolved.display(),
             isolated.path().display()
         );
+    }
+
+    /// Regression for the real-home settings leak (see the commit that added
+    /// [`is_callers_own_home`]): a `--home-isolation host` launch hands the
+    /// launcher the REAL user home while `$HOME` points at a scratch directory.
+    /// The launchers used to compare the launch home with `$HOME` only, so the
+    /// real home looked like an AH-owned session home and received onboarding
+    /// state and snapshot hooks. `_AH_TEST_HOME` stands in for the real home.
+    #[test]
+    fn the_real_home_is_the_callers_own_even_when_home_is_redirected() {
+        let real = tempfile::TempDir::new().expect("create stand-in real home");
+        let redirected = tempfile::TempDir::new().expect("create redirected HOME");
+        point_ambient_home_env_at(redirected.path());
+        std::env::set_var(AH_TEST_HOME_ENV, real.path());
+
+        assert!(
+            is_callers_own_home(real.path()),
+            "the real home must never look AH-owned"
+        );
+        assert!(
+            is_callers_own_home(redirected.path()),
+            "$HOME is the caller's own home"
+        );
+    }
+
+    /// The OS account's own home is the caller's even when a test override
+    /// names some other directory: no environment setting may make the
+    /// developer's real home writable as a session home.
+    #[test]
+    #[cfg(unix)]
+    fn the_passwd_home_is_the_callers_own_under_any_override() {
+        let scratch = tempfile::TempDir::new().expect("create scratch home");
+        point_ambient_home_env_at(scratch.path());
+        std::env::set_var(AH_TEST_HOME_ENV, scratch.path());
+        let passwd_home = resolve_real_user_home_unix().expect("passwd home");
+
+        assert!(is_callers_own_home(&passwd_home));
+    }
+
+    /// A directory distinct from every home is an AH-owned session home, and a
+    /// symlink to the caller's home is still the caller's home.
+    #[test]
+    fn a_session_home_is_not_the_callers_but_a_link_to_home_is() {
+        let home = tempfile::TempDir::new().expect("create HOME");
+        let session = tempfile::TempDir::new().expect("create session home");
+        point_ambient_home_env_at(home.path());
+        std::env::set_var(AH_TEST_HOME_ENV, home.path());
+
+        assert!(
+            !is_callers_own_home(session.path()),
+            "a distinct directory is AH-owned"
+        );
+        assert!(!is_callers_own_home(&session.path().join("missing")));
+        #[cfg(unix)]
+        {
+            let link = session.path().join("home-link");
+            std::os::unix::fs::symlink(home.path(), &link).expect("symlink HOME");
+            assert!(is_callers_own_home(&link), "a symlink to HOME is HOME");
+        }
     }
 }

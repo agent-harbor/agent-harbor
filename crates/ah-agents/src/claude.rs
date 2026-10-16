@@ -1172,12 +1172,9 @@ impl AgentExecutor for ClaudeAgent {
             prompt_bytes, "Preparing Claude Code launch"
         );
 
-        // Check if we're using a custom HOME directory
-        let using_custom_home = if let Ok(system_home) = std::env::var("HOME") {
-            std::path::Path::new(&system_home) != config.home_dir
-        } else {
-            true // If no system HOME, we're definitely using custom
-        };
+        // Whether the launch home is an AH-owned session home rather than the
+        // caller's own (see `AgentLaunchConfig::uses_isolated_home`).
+        let using_custom_home = config.uses_isolated_home();
 
         // Set up onboarding skip configuration for custom HOME
         if using_custom_home {
@@ -3054,6 +3051,96 @@ mod tests {
         assert!(
             separator.is_none_or(|sep| at < sep),
             "--settings must precede the prompt separator: {args:?}"
+        );
+    }
+
+    /// Every file and directory under `root`, relative and sorted, except the
+    /// contents of the transient prompt directory.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn seeded_entries(root: &Path) -> Vec<String> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let rel = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                if path.is_dir() && rel != ".claude/agent-harbor-prompts" {
+                    walk(root, &path, out);
+                } else {
+                    out.push(rel);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort();
+        out
+    }
+
+    /// Regression: a host-home launch made while `$HOME` is redirected must
+    /// still treat the REAL user home as the user's, not as a session home.
+    ///
+    /// `ah claude --home-isolation host` resolves its home through
+    /// `ah_core::resolve_real_user_home()` (the passwd entry). The launcher
+    /// used to call a home "custom" whenever it differed from `$HOME`, so a
+    /// caller with a redirected `$HOME` — the sandbox-mode matrix test sets
+    /// `HOME` to a temp dir and nothing else — made the user's real home look
+    /// AH-owned. The launch then overwrote the real `~/.claude.json` with
+    /// onboarding seed state and the real `~/.claude/settings.json` with the
+    /// dev build's snapshot hooks, which every later Claude Code session on
+    /// the host ran, migrating the real AH database with unreleased code.
+    ///
+    /// `_AH_TEST_HOME` stands in for the passwd home here, so the stand-in is
+    /// the "real home" and must receive no writes at all.
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_real_home_is_not_seeded_when_home_is_redirected() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let real_home = TempDir::new().unwrap();
+        let redirected_home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let _home_guard = EnvVarGuard::set("HOME", redirected_home.path());
+        let _test_home_guard = EnvVarGuard::set("_AH_TEST_HOME", real_home.path());
+        let _keychain_guard = EnvVarGuard::set("AH_DISABLE_KEYCHAIN_FALLBACK", "1");
+        let _anthropic_guard = EnvVarGuard::set("ANTHROPIC_API_KEY", "test-key");
+        let _recorder_guard = EnvVarGuard::remove("AH_RECORDER_IPC_SOCKET");
+
+        // What `build_agent_config` passes for `--home-isolation host`.
+        let launch_home = ah_core::resolve_real_user_home().expect("real home");
+        assert_eq!(
+            launch_home,
+            real_home.path(),
+            "the stand-in must be in effect"
+        );
+
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let cmd = agent
+            .prepare_launch(snapshot_hook_launch_config(&launch_home, work.path()))
+            .await
+            .unwrap();
+
+        // The one thing a host-home `--print` launch may put in the real home
+        // is its transient stdin prompt file (`write_prompt_stdin_file`).
+        assert_eq!(
+            seeded_entries(real_home.path()),
+            vec![".claude/agent-harbor-prompts".to_string()],
+            "a host-home launch seeded the user's real home"
+        );
+        assert!(
+            std::fs::read_dir(redirected_home.path()).unwrap().next().is_none(),
+            "a host-home launch wrote into the caller's HOME"
+        );
+        let std_cmd = cmd.as_std();
+        assert!(
+            std_cmd.get_args().any(|a| a == "--settings"),
+            "the hook must be process-scoped via --settings"
+        );
+        assert!(
+            !std_cmd.get_envs().any(|(key, _)| key == "HOME"),
+            "a host-home launch must leave the child's HOME as the caller's"
         );
     }
 
