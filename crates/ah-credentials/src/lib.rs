@@ -20,6 +20,7 @@ pub mod error;
 pub mod health;
 pub mod inbound_address;
 pub mod kind;
+pub mod limit_reset;
 pub mod lineage;
 pub mod login_driver;
 pub mod login_mailboxes;
@@ -71,6 +72,9 @@ pub use inbound_address::{
     AddressTemplate, InboundAddressError, LoginToken, ParsedInboundAddress, Purpose, UserSlug,
 };
 pub use kind::{CredentialKind, CredentialScope, ExecutorId};
+pub use limit_reset::{
+    ExhaustedWindow, LimitReset, LimitWindow, ResetSource, UpstreamFault, classify_upstream_fault,
+};
 pub use lineage::{HomeStrategy, LineageKey, managed_agent_home, resolve_agent_home};
 pub use login_driver::{
     CapturedCredential, ChallengeHook, ClaudeSetupTokenAdapter, DeferredChallengeHook,

@@ -29,6 +29,9 @@ pub mod notification_socket;
 pub mod openai_responses_types;
 pub mod pattern_backstop;
 pub mod proxy;
+/// RAR5: the wait-out policy, client hold limits, session binding and the
+/// durable session-account ledger of the automated credential switcher.
+pub mod rate_limit_wait;
 pub mod remote;
 pub mod request_recorder;
 pub mod request_shield;

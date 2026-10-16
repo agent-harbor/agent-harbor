@@ -268,6 +268,7 @@ impl AgentStartArgs {
             llm_api: None,
             llm_api_key: None,
             llm_api_proxy_url: None,
+            wait_out_session_limit_up_to: None,
             working_copy: ah_fs_snapshots::WorkingCopyMode::Isolated,
             fs_snapshots: crate::tui::FsSnapshotsType::Auto,
             home_isolation: super::start::HomeIsolationMode::Isolated,

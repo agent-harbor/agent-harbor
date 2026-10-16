@@ -44,6 +44,7 @@ pub mod pending_drafts;
 pub mod placement;
 pub mod policy_decision_log;
 pub mod quarantine;
+pub mod rate_limit_parking;
 pub mod resource_intents;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
@@ -366,6 +367,15 @@ pub use session_fence::{
     EffectKind, FenceDecision, HealthSignal, LivenessVerdict, RestartCoordinator, RestartError,
     RestartPhase, ResumePlan, ResumeSource, SessionEpoch, SessionEpochFence, SessionEpochStore,
     SessionEpochStoreError, SessionEpochStoreResult, SubstrateController, classify_liveness,
+};
+
+/// Rate-limit wait-out parking and its scheduled wake-up (RAR5): a parked
+/// session is `Dormant` with an active park-mode wait in its durable log.
+pub use rate_limit_parking::{
+    PARKABLE_SESSION_STATUSES, ParkedRateLimitWait, RATE_LIMIT_PARKED_STATUS,
+    RATE_LIMIT_WAIT_WATCHDOG_GRACE_MS, RateLimitParkError, active_rate_limit_wait,
+    active_rate_limit_wait_in_tree, complete_rate_limit_wait, due_rate_limit_wakeups,
+    park_session_for_rate_limit, parked_rate_limit_waits,
 };
 
 /// Non-cooperative server-crash recovery (Task-Resource-Management M9 §9): the

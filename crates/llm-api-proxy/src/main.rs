@@ -6252,6 +6252,39 @@ async fn handle_prepare_session(
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
 
+    // RAR5: the rate/usage-limit wait-out policy and the Agent Harbor session
+    // the proxy session serves (its bound account and repository LLM policy).
+    let rate_limit_wait_out: llm_api_proxy::rate_limit_wait::RateLimitWaitSettings =
+        match body.get("rate_limit_wait_out") {
+            None | Some(serde_json::Value::Null) => Default::default(),
+            Some(value) => match serde_json::from_value(value.clone()) {
+                Ok(settings) => settings,
+                Err(e) => {
+                    return axum::response::Json(serde_json::json!({
+                        "error": {
+                            "message": format!("Invalid rate_limit_wait_out: {}", e),
+                            "type": "validation_error"
+                        }
+                    }));
+                }
+            },
+        };
+    let session_account_binding: Option<llm_api_proxy::rate_limit_wait::SessionAccountBinding> =
+        match body.get("session_account_binding") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => match serde_json::from_value(value.clone()) {
+                Ok(binding) => Some(binding),
+                Err(e) => {
+                    return axum::response::Json(serde_json::json!({
+                        "error": {
+                            "message": format!("Invalid session_account_binding: {}", e),
+                            "type": "validation_error"
+                        }
+                    }));
+                }
+            },
+        };
+
     // Prepare the session
     match proxy_guard
         .prepare_session_extended(
@@ -6264,6 +6297,23 @@ async fn handle_prepare_session(
         .await
     {
         Ok(session_id) => {
+            if let Err(error) = proxy_guard
+                .configure_session_rate_limits(
+                    &api_key,
+                    &rate_limit_wait_out,
+                    session_account_binding,
+                )
+                .await
+            {
+                tracing::error!("Session rate-limit configuration error: {error:#}");
+                let _ = proxy_guard.end_session(&api_key).await;
+                return axum::response::Json(serde_json::json!({
+                    "error": {
+                        "message": format!("Session preparation failed: {error:#}"),
+                        "type": "internal_error"
+                    }
+                }));
+            }
             let expires_at = chrono::Utc::now() + chrono::Duration::days(3);
             // Agent Notification Channel M9: the session's first-response
             // `ah agent monitor` bootstrap, when the launcher resolved one. It

@@ -438,18 +438,22 @@ weights.
 
 ### Empirical Findings (2026-10-16)
 
-**Real provider accounts: not measured.** On the `m3` workstation on 2026-10-16
-there were no provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+**Real provider accounts: two-account rows not measured.** On the `m3` workstation
+on 2026-10-16 there were no provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
 `GEMINI_API_KEY` / `GOOGLE_API_KEY`, `XAI_API_KEY` all unset), the Agent Harbor
 credential registry had no `accounts.toml`, and the only provider logins were one
 Claude Code subscription (`claudeAiOauth`) and one Codex ChatGPT sign-in. With one
-account per provider none of the account-boundary questions (scenarios 2–4) can
-be asked, and subscription OAuth tokens were deliberately not replayed by the
-probe's own client outside the agent that owns them. The provider table's
-"left open" column therefore stands as the measurement backlog (owned by `RAR5`);
-the probe's real mode runs it unchanged once two credential profiles per provider
-exist. (Two files in the macOS Agent Harbor credential store, `keys/api-key/grok.json`
-and `keys/work/codex.json`, are test fixtures, not accounts.)
+account per provider none of the account-boundary questions (scenarios 2–4:
+`cross-account`, `cross-account-authorization-only`, `same-org`, `native`) can be
+asked, for any provider, and subscription OAuth tokens were deliberately not
+replayed by the probe's own client outside the agent that owns them. Those rows
+stay **not measured (2026-10-16, `m3`, one account per provider)**; the provider
+table's "left open" column is the remaining backlog, and the probe's real mode runs
+it unchanged once two credential profiles per provider exist. (Two files in the
+macOS Agent Harbor credential store, `keys/api-key/grok.json` and
+`keys/work/codex.json`, are test fixtures, not accounts.) What one account _can_
+answer — each real agent's client timeout under a held request and same-account
+warm-prefix survival across that hold — was measured by `RAR5` (below).
 
 **Simulator (CI mode), run `20261015T231317Z`** (`just
 probe-account-cache-affinity`, 2026-10-16 local time), `llm-api-proxy` from this
@@ -483,11 +487,76 @@ What these rows establish, and what they do not:
   Codex's wire format (bearer plus `chatgpt-account-id`) whichever way a real
   provider partitions its cache, so `RAR5`'s runtime switcher rewrites the full
   set (`AccountCredentialRewriter`'s default).
-- The TTL, 429 and F8 rows exercise the simulator's 5-minute model; whether a real
-  provider's 429 preserves the entry, and each agent's real
-  $T_{\text{client\_max}}$, are open until the real-mode and per-agent runs, which
-  the `RAR5` deliverable "Real-Provider Cache/Timeout Calibration Carried From
-  `RAR1`" owns, together with the real two-account rows above.
+- The TTL, 429 and F8 rows exercise the simulator's 5-minute model. The real
+  agents' $T_{\text{client\_max}}$ and same-account survival across a held wait
+  were measured by `RAR5` (next section); whether a real provider's 429 preserves
+  the entry, and the real two-account rows, remain not measured on `m3`.
+
+#### Real-agent F8 calibration (`RAR5`, 2026-10-16, host `m3`)
+
+`just probe-account-cache-affinity agent-hold --agent <claude|codex> --confirm-real-spend
+--f8-seconds <dt>` runs the **real agent binary** under `llm-api-proxy
+raw-tls-mitm-launch` (Claude Code through `ANTHROPIC_BASE_URL` = the MITM, as
+`ah agent start`'s transparent capture launches it; Codex through `HTTPS_PROXY`). The
+MITM routes the inference host to a loopback **hold-forward backend** that holds the
+agent's first inference request of a run for $\Delta t$ _before_ forwarding it, then
+forwards it with the agent's own headers to the real provider and streams the answer
+back (so a hold costs no tokens until it is released). Every inference request is
+recorded with its arrival time relative to the held one and the provider-reported
+cache usage of its answer; a request that arrives while the held one is pending is
+the client's retry. Each $\Delta t$ ran a fresh working directory: a warm-up turn
+(no hold), then the held turn with the same prompt (Codex: `codex exec resume` of the
+warm-up session, so the held turn continues its conversation). Prompts were one line
+("Reply with exactly: OK"); Claude Code ran `claude-haiku-4-5`, Codex its configured
+model with `model_reasoning_effort=low`. Raw reports: runs `20261016T-m3-f8` (all
+four $\Delta t$, both agents), `20261016T-m3-f8b` and `20261016T-m3-f8c` (Claude
+600 s / 900 s repeats).
+
+| Agent (version, auth)                              | Hold $\Delta t$ | Client behaviour                                                               | Held / retried turn cache use                                                                                         |
+| -------------------------------------------------- | --------------- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
+| Claude Code `2.1.300`, subscription OAuth          | 60 s            | waited; answered at 62.0 s, turn completed                                     | warm-up wrote 38,910; held read 28,168, wrote 10,745                                                                  |
+|                                                    | 180 s           | waited; answered at 182.1 s, turn completed                                    | warm-up wrote 38,910; held read 28,168, wrote 10,745                                                                  |
+|                                                    | 600 s (×3)      | **abandoned the held request and re-sent it** at 360.3 s, 359.1 s, 359.3 s     | retries read 0 / 38,913 / 38,916 (first: write 36,625); held request released at 600 s (run f8c) read 38,916, wrote 0 |
+|                                                    | 900 s (×3)      | **abandoned and re-sent** at 359.6 s, 358.5 s, 359.7 s; completed on the retry | retries read 28,168 / 38,913 / 38,916; held request released at 900 s (run f8c) read 38,916, wrote 0                  |
+| Codex CLI `0.162.1`, ChatGPT sign-in (HTTPS / SSE) | 60 s            | waited; turn completed, no retry                                               | warm-up read 11,264 of 14,272; held read 14,080 of 14,310                                                             |
+|                                                    | 180 s           | waited; turn completed, no retry                                               | warm-up read 11,264 of 14,272; held read 11,264 of 14,772                                                             |
+|                                                    | 600 s           | waited; turn completed, no retry                                               | warm-up read 13,696 of 14,272; held read 14,080 of 14,310                                                             |
+|                                                    | 900 s           | waited; turn completed, no retry                                               | warm-up read 11,264 of 14,272; held read 11,264 of 14,772                                                             |
+
+What the calibration establishes:
+
+- **$T_{\text{client\_max}}$(Claude Code `2.1.300`) ≈ 360 s.** In all six holds of
+  600 s and 900 s the agent gave up on the held request after 358.5–360.3 s and
+  retried; at 60 s and 180 s it waited. The proxy's in-flight hold limit for Claude
+  is therefore the shortest observed abandonment minus a 30 s margin, **328 s**
+  (`llm_api_proxy::rate_limit_wait::CLIENT_TIMEOUT_CALIBRATION`); a longer wait-out
+  parks the session `Dormant`.
+- **$T_{\text{client\_max}}$(Codex `0.162.1`, HTTPS transport) ≥ 900 s.** Codex waited
+  through every hold, including 900 s, and completed on the held request's answer;
+  the hold limit is the proven **900 s**. Codex prefers a WebSocket transport to
+  `chatgpt.com/backend-api/codex/responses`; the probe's backend has no WebSocket
+  relay and refused the upgrade, so Codex fell back to HTTPS — the WebSocket
+  transport's timeout was **not measured**.
+- **Same-account warm prefix across a held wait.** Claude Code's stable prefix
+  (28,168 tokens: system prompt and tools) was read after 60 s and 180 s holds; the
+  remaining 10,7xx tokens were re-written in run f8 although the prompt was
+  identical, and read whole (38,916) by every later request of run f8c. A request
+  released after a 600 s or 900 s hold read the whole prefix — but the client's
+  own retry at ~359 s had already re-read it, so these rows show survival of an
+  entry last refreshed ~240 s / ~540 s earlier (Claude Code requests the 1-hour TTL
+  on a subscription: `ephemeral_1h_input_tokens`), not an untouched 600/900 s
+  survival. Codex always read its stable 11,264-token prefix and read the
+  conversation-specific remainder at 60 s and 600 s but not at 180 s or 900 s:
+  OpenAI's cache is best-effort routing, and within 900 s there was no monotone
+  expiry to measure.
+- **Not measured on 2026-10-16 (`m3`):** a **real provider 429** and whether it
+  preserves the account's warm entry — inducing one means exhausting the only
+  subscription of each provider on the host, which the calibration does not do to a
+  user's working account; every **two-account row** (above); Gemini CLI, Grok,
+  OpenCode and Cursor Agent, which are installed on `m3` but had no provider login
+  (`cursor-agent status`: "Not logged in"; no `~/.gemini/oauth_creds.json`,
+  `~/.grok/auth.json` or OpenCode `auth.json`), so their proxy hold limit stays zero
+  (always park) until measured.
 
 ## Keeping This Current
 

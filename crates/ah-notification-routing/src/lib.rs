@@ -79,8 +79,8 @@ pub use agent_session_presence::{
 pub use agent_session_producers::{
     AgentSessionProgress, ArtifactName, ArtifactNameError, ConfirmationClaim, ConfirmationRefusal,
     ConfirmationWorkspace, ConfirmedArtifact, DEFAULT_SLOW_THRESHOLD, FinishedRun, ISSUE_CONFIRMED,
-    ISSUES_DIR, MILESTONES_DIR, ReportedOutcome, ResolvedSlowThreshold, RunStep, RunTally,
-    SESSION_FINISHED, SESSION_SLOW, SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY,
+    ISSUES_DIR, MILESTONES_DIR, RateLimitWaitGate, ReportedOutcome, ResolvedSlowThreshold, RunStep,
+    RunTally, SESSION_FINISHED, SESSION_SLOW, SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY,
     SLOW_THRESHOLD_PER_COMMAND_KEY, SlowThresholdInputs, TerminalOutcome, ThresholdError,
     ThresholdSource, VerifiedConfirmation, VerifiedWithdrawal, WithdrawalRefusal, WorkerVerdict,
     artifact_path, confirmation_follow_up, confirmation_summary, executive_summary_of,

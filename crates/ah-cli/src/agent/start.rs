@@ -2070,6 +2070,19 @@ pub struct LaunchAffinityState {
     /// The account a continuation re-bound (its persisted account, or the
     /// permitted fallback), resolved as if passed with `--account`.
     pub rebound_account: Option<String>,
+    /// The daemon session registry row this launch runs (`RAR5`): the LLM API
+    /// proxy re-binds its `associated_account` on a runtime switch, records
+    /// the wait-out events and parks it until a rate-limit reset.
+    pub registry: Option<SessionRegistryRef>,
+}
+
+/// Where a launched session's durable row lives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionRegistryRef {
+    /// The daemon database.
+    pub database: PathBuf,
+    /// The session's id.
+    pub session_id: String,
 }
 
 /// Agent start command arguments
@@ -2166,6 +2179,15 @@ pub struct AgentStartArgs {
     /// LLM API proxy URL to use for routing requests
     #[arg(long, value_name = "URL")]
     pub llm_api_proxy_url: Option<String>,
+
+    /// Wait out a rate/usage limit (5-hour session or weekly) on the session's
+    /// account when its reset is at most this far away, instead of switching
+    /// accounts: integer minutes or a duration (`15m`, `1h30m`, `90s`); `0`
+    /// always switches when a permitted alternate exists. Overrides
+    /// `AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO` and
+    /// `[credentials.switching] wait-out-session-limit-up-to` (default 15m).
+    #[arg(long, value_name = "DURATION")]
+    pub wait_out_session_limit_up_to: Option<String>,
 
     /// Working copy mode
     #[arg(long, value_enum, default_value = "isolated")]
@@ -5932,6 +5954,14 @@ impl AgentStartArgs {
         .await;
         let session_record = launch_affinity.record().await;
         self.prepare_launch_affinity(&launch_affinity, session_record.as_ref()).await?;
+        // RAR5: the proxy session records runtime account switches and
+        // wait-outs on this row.
+        if let (Some(database), Some(record)) = (daemon_db_path.as_ref(), session_record.as_ref()) {
+            self.launch_affinity.registry = Some(SessionRegistryRef {
+                database: database.clone(),
+                session_id: record.id.clone(),
+            });
+        }
 
         // Resolve credentials account if --account specified or defaults available
         let resolved_credentials = self.resolve_credentials(repo_llm_policy.as_ref()).await?;
@@ -7648,6 +7678,20 @@ impl AgentStartArgs {
         let auto_switch_enabled =
             alternate_credential_count > 0 || dynamic_credential_source_enabled;
 
+        // RAR5: the wait-out threshold and the session the proxy session
+        // serves, so a rate/usage limit is waited out or switched within the
+        // session's policy, and the switch re-binds its durable account.
+        let wait_out = self.resolved_wait_out()?;
+        let rate_limit_wait_out = llm_api_proxy::rate_limit_wait::RateLimitWaitSettings {
+            wait_out_session_limit_up_to_secs: Some(wait_out.threshold.as_secs()),
+            agent: Some(agent_software),
+        };
+        let session_account_binding = self.proxy_session_account_binding(
+            &credential_materials,
+            resolved_credentials,
+            repo_llm_policy,
+        );
+
         // Prepare session with proxy using new API format
         let client = Client::new();
         let prepare_url = format!("{}/prepare-session", proxy_url.trim_end_matches('/'));
@@ -7667,6 +7711,8 @@ impl AgentStartArgs {
             "model_mappings": model_mappings,
             "default_provider": provider_name,
             "auto_switch_enabled": auto_switch_enabled,
+            "rate_limit_wait_out": rate_limit_wait_out,
+            "session_account_binding": session_account_binding,
             // Agent Notification Channel M9: the proxy bootstraps `ah agent
             // monitor` on this session's first request (`null`: it does not).
             "monitor_bootstrap": self.monitor_bootstrap
@@ -7704,6 +7750,75 @@ impl AgentStartArgs {
         }
 
         Ok(session_api_key)
+    }
+
+    /// The launch's `wait-out-session-limit-up-to` (flag, then
+    /// `AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO`, then the merged
+    /// configuration, then 15m).
+    fn resolved_wait_out(&self) -> anyhow::Result<crate::agent::wait_out::ResolvedWaitOut> {
+        use crate::agent::wait_out::{
+            WAIT_OUT_ENV, configured_wait_out, resolve_wait_out_threshold,
+        };
+        let env = std::env::var(WAIT_OUT_ENV).ok();
+        // The configuration is only consulted when neither override is set.
+        let config = if self.wait_out_session_limit_up_to.is_none()
+            && env.as_deref().is_none_or(|value| value.trim().is_empty())
+        {
+            let start = match &self.cwd {
+                Some(cwd) => cwd.clone(),
+                None => std::env::current_dir().context("reading the working directory")?,
+            };
+            let root = config_core::paths::discover_repo_root(&start).unwrap_or(start);
+            crate::config::load_config(Some(&root.to_string_lossy()), None, None)
+                .context("loading credentials.switching.wait-out-session-limit-up-to")?
+                .resolved_json
+        } else {
+            serde_json::Value::Null
+        };
+        let resolved = resolve_wait_out_threshold(
+            self.wait_out_session_limit_up_to.as_deref(),
+            env.as_deref(),
+            configured_wait_out(&config),
+        )?;
+        tracing::info!(
+            threshold_secs = resolved.threshold.as_secs(),
+            source = ?resolved.source,
+            "Resolved wait-out-session-limit-up-to for the session's credential switcher"
+        );
+        Ok(resolved)
+    }
+
+    /// The `/prepare-session` `session_account_binding`: the session row the
+    /// proxy session updates and the policy it switches within. `None` for an
+    /// environment-credential launch (no stored account to bind).
+    fn proxy_session_account_binding(
+        &self,
+        credential_materials: &ProxyCredentialSessionMaterials,
+        resolved_credentials: &ResolvedCredentials,
+        repo_llm_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
+    ) -> Option<llm_api_proxy::rate_limit_wait::SessionAccountBinding> {
+        let ResolvedCredentials::Account(account) = resolved_credentials else {
+            return None;
+        };
+        let registry = self.launch_affinity.registry.clone();
+        Some(llm_api_proxy::rate_limit_wait::SessionAccountBinding {
+            session_id: registry.as_ref().map(|registry| registry.session_id.clone()),
+            database: registry.map(|registry| registry.database),
+            org_id: None,
+            associated_account: Some(credential_materials.primary_account_name.clone()),
+            provider: credential_materials
+                .provider_kind
+                .upstream_provider()
+                .map(|provider| provider.id().to_string()),
+            permitted_accounts: Self::proxy_permitted_accounts(
+                account.as_ref(),
+                repo_llm_policy,
+                self.launch_affinity.persisted.as_ref(),
+            ),
+            preferred_accounts: repo_llm_policy
+                .map(|policy| policy.preferred_accounts.clone())
+                .unwrap_or_default(),
+        })
     }
 
     async fn proxy_credential_materials(
@@ -7803,6 +7918,9 @@ impl AgentStartArgs {
                 repo_llm_policy,
                 self.launch_affinity.persisted.as_ref(),
             ),
+            "preferred_accounts": repo_llm_policy
+                .map(|policy| policy.preferred_accounts.clone())
+                .unwrap_or_default(),
         }))
     }
 

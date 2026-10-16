@@ -2133,6 +2133,8 @@ async fn test_session_model_routing_substring_matching() {
         dynamic_credential_sources: Default::default(),
         credential_state: Default::default(),
         auto_switch_enabled: false,
+        rate_limit_wait: Default::default(),
+        account_binding: None,
     };
 
     let router = DynamicRouter::new_from_session(session_config).await.unwrap();
@@ -2245,6 +2247,8 @@ async fn test_session_model_routing_priority() {
         dynamic_credential_sources: Default::default(),
         credential_state: Default::default(),
         auto_switch_enabled: false,
+        rate_limit_wait: Default::default(),
+        account_binding: None,
     };
 
     let router = DynamicRouter::new_from_session(session_config).await.unwrap();
@@ -2346,6 +2350,8 @@ async fn test_session_model_routing_default_fallback() {
         dynamic_credential_sources: Default::default(),
         credential_state: Default::default(),
         auto_switch_enabled: false,
+        rate_limit_wait: Default::default(),
+        account_binding: None,
     };
 
     let router = DynamicRouter::new_from_session(session_config).await.unwrap();

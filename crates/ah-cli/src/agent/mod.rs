@@ -55,4 +55,6 @@ pub mod status;
 pub mod sudo;
 pub mod vm_provisioning;
 pub mod vm_session_launcher;
+/// RAR5: the launch's `wait-out-session-limit-up-to` (flag, env, config).
+pub mod wait_out;
 pub mod workspace;

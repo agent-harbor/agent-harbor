@@ -3042,6 +3042,32 @@ impl TaskExecutor {
         Ok(())
     }
 
+    /// Park a session until its account's rate/usage limit resets (`RAR5`,
+    /// [`crate::dependencies::TaskController::park_task`]): retire the agent
+    /// process this executor owns — unlike [`Self::stop_task`], without
+    /// releasing the provisioned workspace or the session's snapshots, which
+    /// the resume continuation forks from — and leave the session `Paused`
+    /// (`Dormant`). A session launched outside this executor (a CLI launch in
+    /// the user's terminal) is not signalled: its agent already ended the
+    /// parked turn, and the wake-up delivers the continuation to it.
+    pub async fn park_task(&self, session_id: &str) -> anyhow::Result<bool> {
+        let Some(session) = self.session_store.get_session(session_id).await? else {
+            return Ok(false);
+        };
+        if session.session.status.is_terminal() {
+            return Ok(false);
+        }
+        let daemon_owned = self.running_tasks.read().await.contains_key(session_id);
+        if daemon_owned {
+            retire_registered_agent_process(session_id, &self.running_tasks).await?;
+            self.cleanup_session_socket(session_id).await;
+        }
+        if !matches!(session.session.status, SessionStatus::Paused) {
+            self.transition_session_status(session_id, SessionStatus::Paused, None).await?;
+        }
+        Ok(daemon_owned)
+    }
+
     /// Pause a running task through the runtime controller boundary.
     pub async fn pause_task(&self, session_id: &str) -> anyhow::Result<()> {
         pause_session_core(

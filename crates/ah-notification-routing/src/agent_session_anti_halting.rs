@@ -263,6 +263,10 @@ pub enum LadderOutcome {
     Retracted(Retraction),
     /// A command stopped with no conclusion standing for it.
     NothingStanding,
+    /// The subject session is in a planned rate/usage-limit wait-out
+    /// (`RAR5`): the anti-halting watchdog is paused and nothing was
+    /// published.
+    SuppressedDuringRateLimitWait,
 }
 
 /// The class-1 consumer: turns the Anti-Halting Monitor's ladder into the
@@ -305,6 +309,15 @@ impl AntiHaltingChannel {
     pub async fn observe(&self, event: &LadderEvent) -> Result<LadderOutcome, QueueError> {
         match event {
             LadderEvent::Escalating { .. } => Ok(LadderOutcome::Escalation),
+            LadderEvent::Concluded(_)
+                if self
+                    .progress
+                    .rate_limit_wait(&self.org_id, &self.subject_session)
+                    .await
+                    .is_some() =>
+            {
+                Ok(LadderOutcome::SuppressedDuringRateLimitWait)
+            }
             LadderEvent::Concluded(conclusion) => Ok(
                 match self
                     .progress

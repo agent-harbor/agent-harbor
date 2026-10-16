@@ -805,6 +805,14 @@ impl AntiHaltingMonitor {
         self.stall_detector.reset_baseline();
     }
 
+    /// Pauses the stall watchdog for a planned rate/usage-limit wait-out
+    /// ending at `until` (`RAR5`): the agent is waiting on purpose for its
+    /// account's limit to reset, which is not an unannounced hang, and the
+    /// wait does not count toward the stall timeout afterwards.
+    pub fn pause_for_rate_limit_wait(&mut self, until: Instant) {
+        self.stall_detector.pause_until(until);
+    }
+
     /// Returns the elapsed time for the current process, if any.
     #[must_use]
     pub fn elapsed(&self) -> Option<Duration> {

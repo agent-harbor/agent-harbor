@@ -131,6 +131,10 @@ pub struct ResumedAccountBinding {
     pub affinity: SessionAccountAffinity,
     /// `true` when this call moved the session `Dormant` → `Resuming`.
     pub transitioned_from_dormant: bool,
+    /// When the session was parked until a rate-limit reset (`RAR5`), the
+    /// outcome this resume recorded for that wait-out
+    /// (`SessionRateLimitWaitCompleted`).
+    pub completed_rate_limit_wait: Option<ah_domain_types::RateLimitWaitOutcome>,
 }
 
 /// Why a session's account could not be re-bound on resume.
@@ -243,6 +247,26 @@ pub async fn resume_session_account_affinity(
         });
     };
 
+    // A session parked until a rate-limit reset (`RAR5`) ends its wait-out on
+    // this resume, whichever path resumed it.
+    let parked_wait = match events.replay_account_lineage(codec, session_id).await {
+        Ok(replay) => replay
+            .active_wait()
+            .filter(|wait| wait.mode == ah_domain_types::RateLimitWaitMode::ParkDormant)
+            .cloned(),
+        Err(error) => {
+            if transitioned_from_dormant {
+                store
+                    .compare_and_set_status(
+                        session_id,
+                        &[RESUMING_SESSION_STATUS],
+                        &previous_status,
+                    )
+                    .await?;
+            }
+            return Err(error.into());
+        }
+    };
     let outcome = bind_resumed_account(
         store,
         (events, codec),
@@ -256,6 +280,32 @@ pub async fn resume_session_account_affinity(
     match outcome {
         Ok(mut binding) => {
             binding.transitioned_from_dormant = transitioned_from_dormant;
+            if let Some(wait) = parked_wait {
+                let outcome = if binding.account == wait.account {
+                    ah_domain_types::RateLimitWaitOutcome::ResumedSameAccount
+                } else {
+                    ah_domain_types::RateLimitWaitOutcome::Cancelled
+                };
+                // The binding stands either way: a wait-out whose end could
+                // not be recorded is ended by the daemon's wake-up worker.
+                match crate::rate_limit_parking::complete_rate_limit_wait(
+                    events,
+                    codec,
+                    session_id,
+                    &wait.account,
+                    outcome,
+                    at_ms,
+                )
+                .await
+                {
+                    Ok(_) => binding.completed_rate_limit_wait = Some(outcome),
+                    Err(error) => tracing::warn!(
+                        session_id,
+                        %error,
+                        "could not record the end of the session's rate-limit park"
+                    ),
+                }
+            }
             Ok(binding)
         }
         Err(error) => {
@@ -302,6 +352,7 @@ async fn bind_resumed_account(
                 credential_seed: credential_seed(account, &affinity),
                 affinity,
                 transitioned_from_dormant: false,
+                completed_rate_limit_wait: None,
             });
         }
     }
@@ -373,6 +424,7 @@ async fn bind_resumed_account(
         account_switched_event: event,
         affinity,
         transitioned_from_dormant: false,
+        completed_rate_limit_wait: None,
     })
 }
 

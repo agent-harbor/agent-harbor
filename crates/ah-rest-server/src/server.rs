@@ -527,6 +527,17 @@ impl Server {
             dependency_tasks.push(runner_task.abort_handle());
             (handle.wakeup_tx, handle.shutdown_tx)
         };
+        // RAR5: sessions the LLM API proxy parked `Dormant` until their
+        // account's rate/usage limit resets are resumed on the same account
+        // when the reset arrives.
+        {
+            let worker = crate::rate_limit_wake::RateLimitWakeWorker::new(
+                state.background_db.clone(),
+                state.session_store.clone(),
+                state.task_controller.clone(),
+            );
+            dependency_tasks.push(tokio::spawn(worker.run()).abort_handle());
+        }
         let mut state = state;
         state.scheduled_tasks_wakeup_tx = Some(scheduled_tasks_wakeup_tx);
         *state.scheduled_tasks_shutdown_tx.lock().unwrap() = Some(scheduled_tasks_shutdown_tx);

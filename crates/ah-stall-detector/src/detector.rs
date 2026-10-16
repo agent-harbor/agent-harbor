@@ -233,6 +233,12 @@ pub struct StallDetector {
 
     /// Accumulated file reads since baseline.
     file_reads_since_baseline: u64,
+
+    /// A planned wait (`from`, `until`) during which the agent is known to be
+    /// idle on purpose — a rate/usage-limit wait-out the credential switcher
+    /// announced (`RAR5`). No stall is detected inside it, and its span does
+    /// not count toward the stall timeout afterwards.
+    planned_wait: Option<(Instant, Instant)>,
 }
 
 impl StallDetector {
@@ -251,7 +257,22 @@ impl StallDetector {
             file_tracker: FileOperationTracker::new(max_paths),
             api_calls_since_baseline: 0,
             file_reads_since_baseline: 0,
+            planned_wait: None,
         }
+    }
+
+    /// Pause stall detection for a planned wait ending at `until` (a
+    /// rate/usage-limit wait-out, `specs/Credentials-Management.md` § "Decision
+    /// Rule on Rate/Usage-Limit Faults"): the wait is announced, not an
+    /// unannounced hang.
+    pub fn pause_until(&mut self, until: Instant) {
+        self.planned_wait = Some((Instant::now(), until));
+    }
+
+    /// Whether a planned wait is in progress.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.planned_wait.is_some_and(|(_, until)| Instant::now() < until)
     }
 
     /// Updates the detector with a new workspace state snapshot.
@@ -322,6 +343,9 @@ impl StallDetector {
     /// the agent appears to be making progress.
     #[must_use]
     pub fn detect_stall(&self) -> Option<StallType> {
+        if self.is_paused() {
+            return None;
+        }
         let duration = self.time_since_meaningful_change();
 
         // Not stalled if under timeout
@@ -369,7 +393,17 @@ impl StallDetector {
     /// Returns the duration since the last meaningful change.
     #[must_use]
     pub fn time_since_meaningful_change(&self) -> Duration {
-        self.baseline.age()
+        let age = self.baseline.age();
+        let Some((from, until)) = self.planned_wait else {
+            return age;
+        };
+        // The part of the planned wait that falls after the baseline does not
+        // count: the agent was waiting on purpose.
+        let now = Instant::now();
+        let since = now.checked_sub(age).unwrap_or(now);
+        let start = from.max(since);
+        let end = until.min(now);
+        age.saturating_sub(end.saturating_duration_since(start))
     }
 
     /// Returns the current baseline state.
@@ -431,6 +465,35 @@ impl StallDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RAR5: a planned rate-limit wait pauses stall detection, and its span
+    /// does not count toward the stall timeout once it ends.
+    #[test]
+    fn test_planned_wait_pauses_stall_detection() {
+        let config = StallDetectorConfig::default().with_stall_timeout(Duration::from_millis(50));
+        let mut detector = StallDetector::new(config);
+        detector.pause_until(Instant::now() + Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(detector.is_paused());
+        assert!(
+            detector.detect_stall().is_none(),
+            "no stall inside a planned wait"
+        );
+        std::thread::sleep(Duration::from_millis(140));
+        assert!(!detector.is_paused());
+        // ~220 ms since the baseline, ~200 ms of it a planned wait.
+        assert!(
+            detector.time_since_meaningful_change() < Duration::from_millis(50),
+            "the planned wait is excluded: {:?}",
+            detector.time_since_meaningful_change()
+        );
+        assert!(detector.detect_stall().is_none());
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            detector.detect_stall().is_some(),
+            "idle time after the wait counts again"
+        );
+    }
 
     #[test]
     fn test_default_config() {

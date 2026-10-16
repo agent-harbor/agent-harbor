@@ -1336,7 +1336,22 @@ RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
   would make the whole layer fail to load and contribute no narrowing at all.
 - **`wait-out-session-limit-up-to`** accepts integer minutes (`15`) or a duration string
   of `h`/`m`/`s` groups in that order (`"15m"`, `"1h30m"`, `"90s"`, `"0m"`); negative
-  values and malformed strings are schema/deserialization errors.
+  values and malformed strings are schema/deserialization errors. Its default is
+  **15 minutes**. A launch resolves it as `--wait-out-session-limit-up-to <DURATION>`
+  (declared `Option<String>` with no clap `default_value`, on `ah agent start` and the
+  agent launchers / `ah session new` through the shared launch flags), then
+  `AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO` (mapped explicitly: the generic `AH_*`
+  overlay cannot address the nested `credentials.switching` table), then the merged
+  configuration layers, then the default
+  (`ah_cli::agent::wait_out::resolve_wait_out_threshold`); a malformed flag or variable
+  fails the launch naming its origin. The resolved value reaches the LLM API proxy's
+  automated credential switcher in `/prepare-session` (`RAR5`).
+- **Enforcement.** The policy above is enforced at session admission
+  (`resolve_contract`), launch credential selection, `ah review`, ask-expert and the
+  proxy session a launch prepares (provider check, static alternates, dynamic reload
+  confined to the permitted accounts) since `RAR3`, and in the proxy's runtime
+  switching — wait-out versus switch, alternates ranked by `preferred-accounts`, the
+  session's durable `associated_account` re-bound on a switch — since `RAR5`.
 - **Routing-rule `match` keys** (`repo-id`, `remote-glob`, `remote-regex`,
   `organization`, `path-glob`, `classification`, `tags`) are ANDed; a list value matches
   when any element does (for `tags`, when the repository carries any listed tag). An empty
@@ -2833,19 +2848,6 @@ maximum artifact age, artifact directory, generic-profile aliases, fallback
 executors) that feeds the third-party grant router. It is settable only at the
 system and org scopes, where it is pinned. See
 [Sandbox Profiles § Operator inputs to the gate](Sandbox-Profiles.md#operator-inputs-to-the-gate).
-
-## Planned Changes: Repository LLM Policy Enforcement and Wait-Out Wiring
-
-☐ The policy above is enforced at session admission (`resolve_contract`), launch
-credential selection, `ah review`, ask-expert and the proxy session a launch prepares
-(provider check, static alternates, dynamic reload confined to the permitted accounts)
-since `RAR3`. The proxy's runtime switching decision (wait-out versus switch, ranking
-alternates by `preferred-accounts`, updating the session's `associated_account`) is `RAR5`,
-and `credentials.switching.wait-out-session-limit-up-to` is not yet consumed by the proxy.
-`RAR5` adds the precedence mapping `credentials.switching.wait-out-session-limit-up-to` ↔
-`AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO` ↔ `--wait-out-session-limit-up-to` (declared
-as `Option<String>` with no clap `default_value` so it participates in standard layer
-precedence; see [CLI Credentials Spec](CLI/credentials.md#planned-changes)).
 
 ## Quality-first model defaults
 

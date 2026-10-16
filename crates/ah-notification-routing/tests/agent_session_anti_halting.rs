@@ -470,3 +470,57 @@ async fn test_a_conclusion_is_admitted_only_where_class_one_is_armed() {
     );
     assert!(drain(&armed_harness).await.is_empty());
 }
+
+/// A gate that reports the subject session waiting for its account's
+/// rate-limit reset (`RAR5`).
+struct WaitingUntil(Option<u64>);
+
+#[async_trait::async_trait]
+impl ah_notification_routing::RateLimitWaitGate for WaitingUntil {
+    async fn waiting_until(&self, _org_id: &str, _session_id: &str) -> Option<u64> {
+        self.0
+    }
+}
+
+/// RAR5: while the subject session is in a planned rate-limit wait-out, the
+/// anti-halting watchdog is paused — a concluded stall publishes nothing —
+/// and it publishes again once the wait ends.
+///
+/// @tag agent-notification-channel
+#[tokio::test]
+async fn test_stall_is_not_published_during_a_rate_limit_wait_out() {
+    let mut log = TestLog::new("stall-paused-during-rate-limit-wait");
+    let mut allowlist = AdmissionAllowlist::new();
+    register_anti_halting_producer(&mut allowlist);
+    let harness = QueueHarness::with_allowlist(allowlist).await;
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    for (gate, published) in [(Some(1_760_000_600_000), false), (None, true)] {
+        let channel = AntiHaltingChannel::new(
+            AgentSessionProgress::new(harness.queue.clone(), SOURCE)
+                .with_rate_limit_wait_gate(Arc::new(WaitingUntil(gate))),
+            ORG,
+            SESSION,
+            SESSION,
+        );
+        let (mut monitor, mut ladder) = monitor(AntiHaltingConfig::default(), evidence.path());
+        monitor.start_command(4243, "sleep 900").expect("start monitoring");
+        monitor.conclude_stall(hostile_bundle(4243)).expect("conclude the stall");
+        let outcomes = observe_pending(&channel, &mut ladder).await;
+        log.record(format!("gate={gate:?} outcomes={outcomes:?}"));
+        assert_eq!(
+            outcomes.iter().any(|outcome| matches!(outcome, LadderOutcome::Published(_))),
+            published,
+            "gate {gate:?}: {outcomes:?}"
+        );
+        if !published {
+            assert!(
+                outcomes
+                    .iter()
+                    .any(|outcome| matches!(outcome, LadderOutcome::SuppressedDuringRateLimitWait)),
+                "{outcomes:?}"
+            );
+            assert!(drain(&harness).await.is_empty());
+        }
+    }
+    assert_eq!(drain(&harness).await.len(), 1);
+}

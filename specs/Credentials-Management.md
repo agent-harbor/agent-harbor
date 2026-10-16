@@ -826,9 +826,9 @@ recommendation.
 > `RAR1` (prompt-cache research), `RAR2` (configuration schema, policy floor and the
 > governed-repository intersection resolver) and `RAR3` (governed-repository extraction,
 > Manager manifest-only triage, contract admission and policy-constrained launch,
-> review and ask-expert account selection) are implemented; durable session affinity
-> (`RAR4`), the runtime wait-out/switch decision (`RAR5`) and surfacing (`RAR6`) are
-> planned.
+> review and ask-expert account selection), durable session affinity (`RAR4`) and the
+> runtime wait-out/switch decision with policy-filtered switching (`RAR5`) are
+> implemented; surfacing (`RAR6`) is planned.
 
 Users of Agent Harbor commonly hold multiple LLM accounts across several providers while working on
 a mix of **open-source**, **personal private**, and **proprietary company-governed** projects.
@@ -1069,7 +1069,7 @@ $$\text{GovernedRepos}(S) = \text{RemainingRepos}(S) \cup \text{HistoryExposedRe
    $r \in \text{GovernedRepos}(S)$, its allowed set, and the configuration scope/rule that
    introduced the restriction.
 
-### Enforcement at Session Start, Runtime Switching, and Auxiliary Calls ☐
+### Enforcement at Session Start, Runtime Switching, and Auxiliary Calls ✓
 
 _Serves: `RAR-AREQ4`_
 
@@ -1083,8 +1083,15 @@ _Serves: `RAR-AREQ4`_
 > configured default, and refuses the ambient-credential fallback when the governed
 > repositories restrict anything. For item 2 a launch's proxy session is confined to the
 > policy (the routed provider must be allowed, static alternates are permitted accounts
-> only, and `DynamicCredentialSource::permitted_accounts` confines every reload); the
-> wait-out/switch decision and `associated_account` update are `RAR5`. For item 3,
+> only, and `DynamicCredentialSource::permitted_accounts` confines every reload). Since
+> `RAR5` the proxy session also carries the session binding
+> (`llm_api_proxy::rate_limit_wait::SessionAccountBinding`: the session row, its
+> permitted accounts and `preferred-accounts`), and every runtime switch
+> (`SessionManager::switch_to_next_credential`) skips an alternate either layer excludes —
+> including one seeded at launch — ranks the rest by `preferred-accounts`, never reloads
+> an excluded account's credential (not even the primary account's refreshed home
+> credential once the policy excludes it), rewrites every account-bound header and
+> re-binds the session's durable `associated_account`. For item 3,
 > `ah review` (reviewer fan-out and `--account`) and ask-expert (service provider, and the
 > browser profile as the account when accounts are restricted) enforce the policy of the
 > repositories visible where they run; compaction/summarization and title generation run
@@ -1318,9 +1325,56 @@ The production code exposes this contract through
 `AgentSoftware::credential_switching_capability()`. That capability is intentionally
 version-sensitive and must be updated whenever a supported third-party agent version changes.
 
-### Configurable 5-Hour Session Limit Wait-Out Before Switching ☐
+### Configurable 5-Hour Session Limit Wait-Out Before Switching ✓
 
 _Serves: `RAR-AREQ8`_
+
+> **Implementation (`RAR5`).** Reset extraction is
+> `ah_credentials::limit_reset::classify_upstream_fault` (Anthropic unified
+> `<window>-status`/`-reset` for the `rejected` windows only, the aggregate unified pair,
+> Codex primary/secondary windows at ≥100 %, API counters with an exhausted
+> `-remaining`, the `resets_at` / `resets_in_seconds` / `retry_after` body,
+> `Retry-After` on a usage-limit 429, then the account's cached
+> `HealthTelemetry::rate_limits.reset_at`; the latest reset among the exhausted windows
+> wins), which also separates a capacity overload (529, 503, an overload-shaped or bare
+> `Retry-After` 429 — held through by the existing overload path) and a 401/403
+> credential failure. The decision is `llm_api_proxy::proxy::decide_rate_limit_action`
+> over `RateLimitWaitPolicy` ($N$ and the agent's measured hold limit,
+> `llm_api_proxy::rate_limit_wait::client_hold_limit`, from the
+> [F8 calibration](3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md#f8f9-prompt-cache-account-affinity-findings-2026-10-16)).
+> $N$ is resolved by `ah agent start` (`--wait-out-session-limit-up-to`, then
+> `AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO`, then the configuration key, then
+> **15m**) and sent with the session binding in `/prepare-session`; the proxy writes the
+> session's row and durable log through `SessionAccountLedger` (`ah-local-db`). A hold
+> sleeps until the reset and replays on the same account (`SessionWaitingForRateLimitReset`
+> `hold_in_flight`, then `SessionRateLimitWaitCompleted` `resumed_same_account`, or
+> `switched_after_retry_failure` when the retry fails again and the switcher moves on).
+> A park (`ah_local_db::park_session_for_rate_limit`) moves the session `paused`
+> (`Dormant`) with a `park_dormant` wait whose `reset_at_ms` is the scheduled wake-up, and
+> answers the agent's request with a 429 carrying `Retry-After`; the daemon's
+> `RateLimitWakeWorker` (`ah-rest-server`, spawned with every server, 5 s poll) retires
+> any agent process the daemon's executor still runs for the parked session
+> (`TaskController::park_task`, keeping its workspace) and, at the reset, resumes it
+> through `Session::deliver` with a system continuation — the continuation's
+> `ah agent start` re-binds the persisted account (`resume_session_account_affinity`,
+> which also ends the wait-out). An agent process the executor does not own (a launch in
+> the user's terminal, recorded into the daemon) is not retired: the parked turn ended
+> on the 429, and the wake-up goes through the same `Dormant` delivery path. A park
+> needs the session binding, which `ah agent start` sends whenever the launch runs a
+> daemon-registered session (`--session-id` / `AH_SESSION_ID` naming a row in the daemon
+> database); a proxy session prepared without one surfaces the limit to the agent
+> instead. The managed proxy is used only by launches given `--llm-api-proxy-url`;
+> daemon-executed tasks (`ah task`, REST task creation) do not pass it, so their
+> sessions are not proxied and have no wait-out. While a session waits — until its
+> wait-out is recorded as completed, and at most 120 s past its reset — the
+> `session.slow` timer is paused (`ah_notification_routing::RateLimitWaitGate`, read
+> from the durable log by the CLI's progress channel, which `ah review` runs use), and
+> the anti-halting `stall.concluded` publisher (`AntiHaltingChannel::observe`) takes the
+> same gate. The stall detector takes a planned-wait pause
+> (`StallDetector::pause_until`, `AntiHaltingMonitor::pause_for_rate_limit_wait`).
+> Neither `AntiHaltingChannel` nor `AntiHaltingMonitor` has a production caller yet
+> (both are exercised by tests only), so in production the paused watchdog is
+> `session.slow`; the anti-halting pauses take effect once the monitor is wired.
 
 Subscription plans (such as Claude Pro/Max and ChatGPT Plus/Pro) and tiered API accounts enforce
 rolling **5-hour session limits** alongside **7-day weekly limits** (both of which report a specific

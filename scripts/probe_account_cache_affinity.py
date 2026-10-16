@@ -724,6 +724,389 @@ def run(args: argparse.Namespace) -> int:
                 simulator.kill()
 
 
+# --------------------------------------------------------------------------
+# Real-agent F8 hold (RAR5 calibration)
+# --------------------------------------------------------------------------
+#
+# `agent-hold` measures a real agent binary's client HTTP timeout
+# T_client_max(agent) and same-account warm-prefix survival across a held wait
+# (`specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md` F8/F9).
+# The agent runs under `raw-tls-mitm-launch`, whose route sends its inference
+# endpoint to a local hold-forward backend: the backend holds the agent's
+# first inference request of a run for dt BEFORE forwarding it upstream, so
+# the held request costs nothing until it is released, then forwards it to
+# the real provider with the agent's own headers and streams the answer back.
+# Every inference request (the held one, any client retry, the warm-up) is
+# recorded with its arrival time relative to the held request and the
+# provider-reported cache usage of its response.
+#
+# Credentials never leave the agent's own login: the agent reads its normal
+# home (Claude Code's keychain / ~/.codex/auth.json) and the backend relays
+# its headers verbatim; nothing here reads, stores or prints them.
+
+AGENT_HOLD_TARGETS: dict[str, dict[str, Any]] = {
+    # Claude Code reaches the MITM through ANTHROPIC_BASE_URL (the transport
+    # `ah agent start` uses for transparent capture), so the MITM sees the
+    # loopback host; Codex reaches it through HTTPS_PROXY (CONNECT).
+    "claude": {
+        "host": "api.anthropic.com",
+        "route_host": "127.0.0.1",
+        "inference_prefixes": ("/v1/messages",),
+        "inference_exclude": ("/v1/messages/count_tokens",),
+        "ca_args": ["--inject-node-extra-ca", "--inject-curl-ca"],
+        "child_env": ["ANTHROPIC_BASE_URL={mitm_url}"],
+    },
+    "codex": {
+        "host": "chatgpt.com",
+        "route_host": "chatgpt.com",
+        "inference_prefixes": ("/backend-api/codex/responses",),
+        "inference_exclude": (),
+        "ca_args": ["--inject-codex-ca", "--inject-curl-ca", "--inject-node-extra-ca"],
+        "child_env": [
+            "HTTPS_PROXY=http://{mitm_addr}",
+            "https_proxy=http://{mitm_addr}",
+            "NO_PROXY=localhost,127.0.0.1,::1",
+            "no_proxy=localhost,127.0.0.1,::1",
+        ],
+    },
+}
+
+HOP_BY_HOP_HEADERS = {
+    "connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer",
+    "upgrade", "host", "content-length", "accept-encoding",
+}
+
+
+def usage_from_response(body: bytes) -> dict[str, Any]:
+    """Provider-reported token usage of an Anthropic Messages or OpenAI
+    Responses answer (JSON or SSE). Only counters are returned."""
+    usage: dict[str, Any] = {}
+
+    def fold(payload: Any) -> None:
+        if not isinstance(payload, dict):
+            return
+        anthropic = payload.get("usage") or (payload.get("message") or {}).get("usage")
+        if isinstance(anthropic, dict) and "input_tokens" in anthropic:
+            for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+                if anthropic.get(key) is not None:
+                    usage[key] = anthropic[key]
+        response = payload.get("response")
+        if isinstance(response, dict) and isinstance(response.get("usage"), dict):
+            openai = response["usage"]
+            usage["input_tokens"] = openai.get("input_tokens")
+            usage["cached_tokens"] = (openai.get("input_tokens_details") or {}).get("cached_tokens")
+
+    text = body.decode("utf-8", errors="replace")
+    try:
+        fold(json.loads(text))
+    except ValueError:
+        for line in text.splitlines():
+            if line.startswith("data:"):
+                try:
+                    fold(json.loads(line[5:].strip()))
+                except ValueError:
+                    continue
+    return usage
+
+
+class HoldForwardBackend:
+    """A loopback HTTP backend for one upstream host that holds the first
+    inference request for `hold_seconds`, then forwards everything upstream."""
+
+    def __init__(self, agent: str, hold_seconds: int, ledger: Path):
+        import http.server
+        import threading
+
+        target = AGENT_HOLD_TARGETS[agent]
+        self.host = target["host"]
+        self.inference_prefixes = target["inference_prefixes"]
+        self.inference_exclude = target["inference_exclude"]
+        self.hold_seconds = hold_seconds
+        self.ledger = ledger
+        self.lock = threading.Lock()
+        self.held_at: float | None = None
+        self.records: list[dict[str, Any]] = []
+        backend = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args: Any) -> None:  # keep the probe quiet
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                backend.handle(self)
+
+            def do_POST(self) -> None:  # noqa: N802
+                backend.handle(self)
+
+            def do_PUT(self) -> None:  # noqa: N802
+                backend.handle(self)
+
+            def do_DELETE(self) -> None:  # noqa: N802
+                backend.handle(self)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def is_inference(self, method: str, path: str) -> bool:
+        path = path.split("?", 1)[0]
+        return (
+            method == "POST"
+            and path.startswith(self.inference_prefixes)
+            and not path.startswith(self.inference_exclude)
+        )
+
+    def handle(self, request: Any) -> None:
+        arrived = time.monotonic()
+        length = int(request.headers.get("content-length") or 0)
+        body = request.rfile.read(length) if length else b""
+        if request.headers.get("upgrade", "").lower() == "websocket":
+            # No WebSocket relay here: refuse, so the agent uses its HTTP/SSE
+            # transport (the one whose timeout is measured).
+            request.send_response(404)
+            request.send_header("content-length", "0")
+            request.end_headers()
+            self.record({"method": request.command, "path": request.path, "websocket_refused": True,
+                         "arrived_s": self.relative(arrived)})
+            return
+        inference = self.is_inference(request.command, request.path)
+        held = False
+        if inference and self.hold_seconds > 0:
+            with self.lock:
+                if self.held_at is None:
+                    self.held_at = arrived
+                    held = True
+        entry: dict[str, Any] = {
+            "method": request.command,
+            "path": request.path.split("?", 1)[0],
+            "inference": inference,
+            "held": held,
+            "arrived_s": self.relative(arrived),
+        }
+        if held:
+            time.sleep(self.hold_seconds)
+            entry["released_s"] = self.relative(time.monotonic())
+        headers = {
+            name: value for name, value in request.headers.items()
+            if name.lower() not in HOP_BY_HOP_HEADERS
+        }
+        headers["accept-encoding"] = "identity"
+        upstream = http.client.HTTPSConnection(self.host, 443, timeout=600)
+        captured = bytearray()
+        try:
+            upstream.request(request.command, request.path, body=body or None, headers=headers)
+            response = upstream.getresponse()
+            entry["status"] = response.status
+            # Writes to the agent side fail once an agent has abandoned the
+            # request; the upstream answer is still read in full so its cache
+            # usage after the hold is recorded.
+            client_alive = True
+            try:
+                request.send_response(response.status)
+                for name, value in response.getheaders():
+                    if name.lower() not in HOP_BY_HOP_HEADERS:
+                        request.send_header(name, value)
+                request.send_header("connection", "close")
+                request.end_headers()
+            except OSError:
+                client_alive = False
+            while True:
+                chunk = response.read(16384)
+                if not chunk:
+                    break
+                if inference and len(captured) < 4 * 1024 * 1024:
+                    captured.extend(chunk)
+                if client_alive:
+                    try:
+                        request.wfile.write(chunk)
+                        request.wfile.flush()
+                    except OSError:
+                        client_alive = False
+            entry["client_received_response"] = client_alive
+        except OSError as error:
+            entry["upstream_error"] = type(error).__name__
+        finally:
+            upstream.close()
+        if inference:
+            entry["usage"] = usage_from_response(bytes(captured))
+        entry["finished_s"] = self.relative(time.monotonic())
+        self.record(entry)
+
+    def relative(self, instant: float) -> float | None:
+        # Seconds since the held request arrived (negative before it).
+        return None if self.held_at is None else round(instant - self.held_at, 3)
+
+    def record(self, entry: dict[str, Any]) -> None:
+        with self.lock:
+            self.records.append(entry)
+            with self.ledger.open("a") as handle:
+                handle.write(json.dumps(entry) + "\n")
+
+    def wait_for_held(self, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self.lock:
+                if self.held_at is None or any(r.get("held") for r in self.records):
+                    return
+            time.sleep(1)
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def agent_hold_command(agent: str, binary: str, prompt: str, model: str | None,
+                       resume_id: str | None, extra: list[str]) -> list[str]:
+    if agent == "claude":
+        command = [binary, "--print", "--no-session-persistence", "--output-format", "json"]
+        if model:
+            command += ["--model", model]
+        return command + extra + [prompt]
+    options = ["--json", "--skip-git-repo-check"]
+    if model:
+        options += ["--model", model]
+    options += extra
+    if resume_id:
+        return [binary, "exec", "resume", *options, resume_id, prompt]
+    return [binary, "exec", "--sandbox", "read-only", *options, prompt]
+
+
+def run_agent_hold_once(args: argparse.Namespace, *, proxy_bin: str, shim: str, run_dir: Path,
+                        cwd: Path, hold_seconds: int, prompt: str, resume_id: str | None) -> dict[str, Any]:
+    target = AGENT_HOLD_TARGETS[args.agent]
+    run_dir.mkdir(parents=True, exist_ok=True)
+    backend = HoldForwardBackend(args.agent, hold_seconds, run_dir / "backend-ledger.jsonl")
+    command = [
+        proxy_bin, "raw-tls-mitm-launch",
+        "--out-dir", str(run_dir / "mitm"),
+        "--route", f"{target['route_host']}={backend.url},backend={backend.url}",
+        "--origin", PLACEHOLDER_ORIGIN,
+        "--shim", shim,
+        *target["ca_args"],
+    ]
+    for assignment in target["child_env"]:
+        command += ["--child-env-template", assignment]
+    binary = args.agent_binary or shutil.which(args.agent) or args.agent
+    command += ["--", *agent_hold_command(args.agent, binary, prompt, args.model, resume_id, args.agent_arg)]
+    env = os.environ.copy()
+    env.setdefault("AH_CMDTRACE_LOG", "0")
+    env["DISABLE_AUTOUPDATER"] = "1"
+    started = time.monotonic()
+    try:
+        completed = subprocess.run(command, env=env, cwd=cwd, capture_output=True, text=True,
+                                   stdin=subprocess.DEVNULL,
+                                   timeout=hold_seconds + args.agent_grace_seconds, check=False)
+        exit_code: int | None = completed.returncode
+        timed_out = False
+    except subprocess.TimeoutExpired:
+        exit_code, timed_out = None, True
+    elapsed = round(time.monotonic() - started, 3)
+    # An agent that abandoned the held request has exited before it was
+    # released; keep the backend up until the held request has been forwarded,
+    # so its provider-reported cache usage after the full hold is recorded.
+    backend.wait_for_held(timeout=hold_seconds + 120)
+    backend.close()
+    stdout = (run_dir / "mitm" / "child.stdout.log")
+    child_stdout = stdout.read_text(errors="replace") if stdout.is_file() else ""
+    thread_id = None
+    for line in child_stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "thread.started":
+            thread_id = event.get("thread_id")
+    inference = [r for r in backend.records if r.get("inference")]
+    held = next((r for r in inference if r.get("held")), None)
+    # A retry is an inference request that arrives while the held one is still
+    # pending (before its answer finished); requests after that are the
+    # agent's follow-up turns.
+    held_finished = (held or {}).get("finished_s")
+    retries = [
+        r for r in inference
+        if not r.get("held") and r.get("arrived_s") is not None and r["arrived_s"] >= 0
+        and (held_finished is None or r["arrived_s"] < held_finished)
+    ]
+    return {
+        "hold_seconds": hold_seconds,
+        "agent_exit_code": exit_code,
+        "agent_killed_after_grace": timed_out,
+        "agent_elapsed_seconds": elapsed,
+        "held_request": held,
+        "first_retry_arrived_s": retries[0]["arrived_s"] if retries else None,
+        "inference_requests": len(inference),
+        "websocket_refused": any(r.get("websocket_refused") for r in backend.records),
+        "thread_id": thread_id,
+        "run_dir": str(run_dir),
+    }
+
+
+def classify_agent_hold(result: dict[str, Any]) -> str:
+    """`survived` when the held request's answer reached the agent and the
+    agent finished without retrying; `client_timeout` when the agent retried
+    or gave up during the hold."""
+    retry = result["first_retry_arrived_s"]
+    if retry is not None and retry < result["hold_seconds"]:
+        return "client_timeout"
+    held = result["held_request"] or {}
+    if result["agent_exit_code"] == 0 and held.get("status") == 200 and retry is None:
+        return "survived"
+    if result["agent_exit_code"] not in (0, None) or result["agent_killed_after_grace"]:
+        return "client_timeout"
+    return "inconclusive"
+
+
+def run_agent_hold(args: argparse.Namespace) -> int:
+    if not args.confirm_real_spend:
+        raise SystemExit("agent-hold drives a real agent against its real provider; pass --confirm-real-spend")
+    proxy_bin = find_binary("llm-api-proxy", args.llm_api_proxy)
+    shim = find_shim(args.shim)
+    work = Path(args.work_dir) if args.work_dir else Path(tempfile.mkdtemp(prefix="rar5-agent-hold-"))
+    work.mkdir(parents=True, exist_ok=True)
+    results = []
+    for seconds in args.f8_seconds:
+        cwd = work / f"cwd-{seconds}s"
+        cwd.mkdir(parents=True, exist_ok=True)
+        prompt = (f"Calibration probe {args.run_id}-{seconds}. Do not run any commands or tools. "
+                  "Reply with exactly: OK")
+        warm = run_agent_hold_once(args, proxy_bin=proxy_bin, shim=shim, run_dir=work / f"{seconds}s-warm",
+                                   cwd=cwd, hold_seconds=0, prompt=prompt, resume_id=None)
+        warm_usage = [r.get("usage") for r in json_lines(work / f"{seconds}s-warm" / "backend-ledger.jsonl")
+                      if r.get("inference")]
+        held = run_agent_hold_once(args, proxy_bin=proxy_bin, shim=shim, run_dir=work / f"{seconds}s-held",
+                                   cwd=cwd, hold_seconds=seconds, prompt=prompt,
+                                   resume_id=warm["thread_id"] if args.agent == "codex" else None)
+        outcome = classify_agent_hold(held)
+        entry = {"hold_seconds": seconds, "outcome": outcome, "warm": warm, "warm_usage": warm_usage,
+                 "held": held}
+        results.append(entry)
+        print(f"{args.agent} hold {seconds}s: {outcome} exit={held['agent_exit_code']} "
+              f"retry_at={held['first_retry_arrived_s']} held_usage={(held['held_request'] or {}).get('usage')}",
+              file=sys.stderr)
+    report = {
+        "run_id": args.run_id,
+        "date": dt.date.today().isoformat(),
+        "host": socket.gethostname(),
+        "agent": args.agent,
+        "model": args.model,
+        "results": results,
+    }
+    report_path = Path(args.out) if args.out else work / "agent-hold-report.json"
+    report_path.write_text(json.dumps(report, indent=2) + "\n")
+    print(f"report: {report_path}", file=sys.stderr)
+    return 0
+
+
+def json_lines(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
 def parse_seconds(value: str) -> list[int]:
     return [int(part) for part in value.split(",") if part.strip()]
 
@@ -763,7 +1146,26 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     run_parser.add_argument("--work-dir")
     run_parser.add_argument("--out", help="report JSON path (default <work-dir>/report.json)")
     run_parser.add_argument("--run-id", default=dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
-    if not argv or argv[0] not in ("drive", "run", "-h", "--help"):
+    hold_parser = sub.add_parser(
+        "agent-hold",
+        help="RAR5 F8: hold a real agent's first inference request for dt through raw-tls-mitm-launch",
+    )
+    hold_parser.add_argument("--agent", choices=sorted(AGENT_HOLD_TARGETS), required=True)
+    hold_parser.add_argument("--agent-binary")
+    hold_parser.add_argument("--model")
+    hold_parser.add_argument("--agent-arg", action="append", default=[],
+                             help="extra agent argument (repeatable), e.g. -c model_reasoning_effort=low")
+    hold_parser.add_argument("--f8-seconds", type=parse_seconds, default=list(F8_DELTAS),
+                             help="hold durations, comma-separated (default 60,180,600,900)")
+    hold_parser.add_argument("--agent-grace-seconds", type=int, default=420,
+                             help="how long past the hold the agent may run before it is killed")
+    hold_parser.add_argument("--confirm-real-spend", action="store_true")
+    hold_parser.add_argument("--llm-api-proxy")
+    hold_parser.add_argument("--shim")
+    hold_parser.add_argument("--work-dir")
+    hold_parser.add_argument("--out")
+    hold_parser.add_argument("--run-id", default=dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+    if not argv or argv[0] not in ("drive", "run", "agent-hold", "-h", "--help"):
         argv = ["run", *argv]
     return parser.parse_args(argv)
 
@@ -772,6 +1174,8 @@ def main(argv: list[str]) -> int:
     args = parse_args(argv)
     if args.command == "drive":
         return drive(Path(args.plan))
+    if args.command == "agent-hold":
+        return run_agent_hold(args)
     return run(args)
 
 

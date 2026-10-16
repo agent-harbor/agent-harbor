@@ -88,6 +88,8 @@ pub mod plugin_tenancy;
 pub mod plugin_webhook;
 pub mod pty_stream;
 pub mod quic_recording_ingest;
+/// RAR5: wakes sessions parked until their account's rate-limit reset.
+pub mod rate_limit_wake;
 pub mod resume_machinery;
 pub mod safety_fallback;
 pub mod sandbox_defaults;

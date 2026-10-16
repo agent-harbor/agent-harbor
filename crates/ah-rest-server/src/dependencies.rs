@@ -291,6 +291,16 @@ pub trait TaskController: Send + Sync {
         Ok(())
     }
 
+    /// Park a session until its account's rate/usage limit resets (`RAR5`):
+    /// retire its live agent process while keeping its workspace, snapshots
+    /// and history, and leave it `Dormant` (`paused`) so the rate-limit
+    /// wake-up worker resumes it through the ordinary continuation path.
+    /// Returns whether a live process was retired. Controllers that own no
+    /// processes have nothing to retire.
+    async fn park_task(&self, _session_id: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     /// Reserve the complete dormant-resume recipe before it can allocate a
     /// workspace. Implementations without local allocation may use the no-op
     /// default; the production executor rejects duplicate or already-running
@@ -547,6 +557,10 @@ impl TaskController for TaskExecutor {
 
     async fn resume_task(&self, session_id: &str) -> anyhow::Result<()> {
         self.resume_task(session_id).await
+    }
+
+    async fn park_task(&self, session_id: &str) -> anyhow::Result<bool> {
+        self.park_task(session_id).await
     }
 
     async fn reserve_resumed_task(
