@@ -9,15 +9,27 @@
 //! # Session File Location
 //!
 //! `agy` keeps no state under `~/.antigravity` — everything lives under
-//! `~/.gemini`. The transcript mirror this watcher consumes is at:
+//! `~/.gemini`, in a *data root* named by `--app_data_dir`:
 //!
 //! ```text
-//! ~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript.jsonl
+//! ~/.gemini/<root>/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl  (complete)
+//! ~/.gemini/<root>/brain/<conversation-id>/.system_generated/logs/transcript.jsonl       (lossy)
+//! ~/.gemini/<root>/conversations/<conversation-id>.db                                    (authoritative)
 //! ```
 //!
-//! The authoritative store is `~/.gemini/antigravity-cli/conversations/<id>.db`
-//! (SQLite holding undocumented protobuf blobs); we deliberately parse the
-//! plain-text mirror instead. See
+//! Without `--app_data_dir`, `<root>` is `antigravity-cli` and holds real
+//! directories. With `--app_data_dir=antigravity`, `<root>` is `antigravity`
+//! and `~/.gemini/antigravity-cli/brain/<id>` is a symlink into it.
+//!
+//! The two transcripts carry the same steps. `transcript.jsonl` elides long
+//! fields and lists them in `truncated_fields`; `transcript_full.jsonl` keeps
+//! them. This watcher parses whichever file it is given (the line format is
+//! the same). One-shot readers that convert a conversation resolve the
+//! complete one first; see [`crate::agy_session::source`].
+//!
+//! The authoritative store is `conversations/<id>.db` (SQLite holding
+//! undocumented protobuf blobs); we deliberately parse the plain-text
+//! transcripts instead. See
 //! [`docs/research/AntiGravity-Session-File-Format.md`] for the full derivation.
 //!
 //! # Entry Format
@@ -52,8 +64,8 @@ use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
 use super::{
-    DEFAULT_POLL_INTERVAL, IncrementalJsonlParser, SessionEntryType, SessionFileEvent,
-    SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
+    DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, SessionEntryType,
+    SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
 };
 
 /// Build the positional tool id used to correlate a call with its result.
@@ -121,6 +133,8 @@ pub struct AntiGravitySessionWatcher {
     session_path: PathBuf,
     running: Arc<AtomicBool>,
     offset: Arc<AtomicU64>,
+    /// Entries that failed to parse; see [`EntryParseFailures`].
+    parse_failures: Arc<EntryParseFailures>,
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
 
@@ -131,6 +145,7 @@ impl AntiGravitySessionWatcher {
             session_path,
             running: Arc::new(AtomicBool::new(false)),
             offset: Arc::new(AtomicU64::new(0)),
+            parse_failures: EntryParseFailures::new(),
             shutdown_tx: None,
         }
     }
@@ -283,6 +298,7 @@ impl AntiGravitySessionWatcher {
         session_path: PathBuf,
         running: Arc<AtomicBool>,
         offset: Arc<AtomicU64>,
+        parse_failures: Arc<EntryParseFailures>,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
         start_from_end: bool,
@@ -291,6 +307,7 @@ impl AntiGravitySessionWatcher {
             session_path: session_path.clone(),
             running: running.clone(),
             offset: offset.clone(),
+            parse_failures: Arc::clone(&parse_failures),
             shutdown_tx: None,
         };
 
@@ -375,8 +392,10 @@ impl AntiGravitySessionWatcher {
                                 }
                             }
                             Err(e) => {
-                                warn!(
-                                    "AntiGravitySessionWatcher: Error parsing entry at offset {line_offset}: {e}"
+                                parse_failures.record(
+                                    "AntiGravitySessionWatcher",
+                                    Some(line_offset),
+                                    &e,
                                 );
                             }
                         }
@@ -435,12 +454,14 @@ impl SessionFileWatcher for AntiGravitySessionWatcher {
         let session_path = self.session_path.clone();
         let running = self.running.clone();
         let offset = self.offset.clone();
+        let parse_failures = self.parse_failures.clone();
 
         tokio::spawn(async move {
             Self::watch_loop(
                 session_path,
                 running,
                 offset,
+                parse_failures,
                 event_tx,
                 shutdown_rx,
                 start_from_end,
@@ -479,6 +500,10 @@ impl SessionFileWatcher for AntiGravitySessionWatcher {
 
     fn current_offset(&self) -> u64 {
         self.offset.load(Ordering::Relaxed)
+    }
+
+    fn entry_parse_failures(&self) -> Option<Arc<EntryParseFailures>> {
+        Some(Arc::clone(&self.parse_failures))
     }
 }
 

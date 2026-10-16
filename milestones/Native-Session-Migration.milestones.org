@@ -2,10 +2,10 @@
 
 * Document
 :PROPERTIES:
-:next_steps: M1 — source resolution and input sniffing (R1, R2): turn test_t1, test_t2, test_t3 and test_t7 in crates/ah-cli/tests/session_migration_cli.rs green
+:next_steps: M2 — session identity and working directory from the source (R3, R4, R8): turn test_t4 and test_t5 green; ResolvedAgyTranscript already carries conversation_id and database for the ID and cwd rules
 :last_updated: 2026-10-16
-:current_milestone: M1
-:executive_summary: M0 done: synthetic agy fixture + 8 trap tests (T1–T7, T10), red by design until M1–M3 land. Next: M1 source resolution.
+:current_milestone: M2
+:executive_summary: M0–M1 done: agy references resolve to transcript_full.jsonl, inputs are sniffed; T1/T2/T3/T7 green, T4/T5/T6/T10 red until M2–M3.
 :END:
 
 Executor table (old-school tmux fleet campaign, one driver session):
@@ -109,43 +109,206 @@ then.
 
 ** M1: Source resolution and input sniffing (R1, R2)
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M0
 :complexity: medium
 :END:
 
 *** Deliverables
-- [ ] AntiGravity source references (bare ID, =.db=, =brain/<id>= directory or
+- [x] AntiGravity source references (bare ID, =.db=, =brain/<id>= directory or
   symlink, either transcript) all resolve to =transcript_full.jsonl=, falling
   back to =transcript.jsonl= with a lossy warning; add =--require-full=.
-- [ ] Bare-ID search across =~/.gemini/antigravity=, =~/.gemini/antigravity-cli=
+- [x] Bare-ID search across =~/.gemini/antigravity=, =~/.gemini/antigravity-cli=
   and repeatable =--agy-data-dir=; errors that list the roots searched, or the
   ambiguous matches.
-- [ ] Discovery that follows in-root symlinks and reports each conversation
+- [x] Discovery that follows in-root symlinks and reports each conversation
   once; =--from= errors that name the accepted file names.
-- [ ] Sniffing that rejects SQLite or non-JSON input for JSONL parsers before
+- [x] Sniffing that rejects SQLite or non-JSON input for JSONL parsers before
   parsing (OpenCode exempt); a hard error on zero parsed events or more than
   50% bad lines; per-line warnings collapsed into one counted summary.
-- [ ] Watcher and research docs corrected: the =antigravity= vs
+- [x] Watcher and research docs corrected: the =antigravity= vs
   =antigravity-cli= roots, and which transcript is lossy.
 
 *** Verification
 - test_name: test_t1_agy_db_input_is_rejected_with_transcript_named
   file: crates/ah-cli/tests/session_migration_cli.rs
   description: Passing conversations/<id>.db is resolved (convert) or rejected before parsing (inspect --agent with raw parser) with the transcript path in the message; a .db given to another JSONL parser is refused as SQLite; a transcript with more than half of its lines unparseable is a hard error reported once, not per line
-  status: failing 2026-10-16; red by design since M0, turns green with M1
+  status: passing 2026-10-16; inspect of the .db resolves to transcript_full.jsonl and parses events
 - test_name: test_t2_full_transcript_preferred_over_truncated
   file: crates/ah-cli/tests/session_migration_cli.rs
   description: All source reference forms resolve to transcript_full.jsonl; removing it falls back with a lossy warning, and --require-full errors
-  status: failing 2026-10-16; red by design since M0, turns green with M1
+  status: passing 2026-10-16
 - test_name: test_t3_symlinked_cli_brain_dir_discovered_once
   file: crates/ah-cli/tests/session_migration_cli.rs
   description: A directory scan over both roots finds each conversation exactly once
-  status: failing 2026-10-16; red by design since M0, turns green with M1
+  status: passing 2026-10-16
 - test_name: test_t7_from_dir_error_names_expected_files
   file: crates/ah-cli/tests/session_migration_cli.rs
   description: An empty --from anti-gravity directory errors naming transcript_full.jsonl / transcript.jsonl
-  status: failing 2026-10-16; red by design since M0, turns green with M1
+  status: passing 2026-10-16
+- test_name: test_r1_cli_root_only_layout_resolves_and_is_listed_once
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: The layout agy writes without --app_data_dir (real brain/ and conversations/ under antigravity-cli, no symlink) resolves from every reference form, and a scan with both layouts present lists each conversation once
+  status: passing 2026-10-16
+- test_name: test_r1_bare_id_errors_list_roots_or_matches
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: An unknown bare ID errors listing antigravity, antigravity-cli and the --agy-data-dir root; an ID with distinct transcripts in two roots errors listing both
+  status: passing 2026-10-16
+- test_name: test_r1_agy_data_dir_flag_names_a_root
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: A conversation under a non-default root is found by bare ID only with --agy-data-dir, and a symlink into that root is followed by discovery only when the root is known
+  status: passing 2026-10-16
+  negative_control: Without the flag the same ID is not found and the same symlink is not followed
+- test_name: test_r1_running_agy_app_data_dir_names_a_root
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: While an agy process with --app_data_dir=<name> and the caller's HOME runs, a bare ID under ~/.gemini/<name> resolves
+  status: passing 2026-10-16
+  negative_control: Before the process starts, the same ID is not found
+  allowed_mocks: A /bin/sh process with argv[0] agy and agy-shaped arguments; the real agy needs a signed-in account, and R1 reads only the argument vector and environment
+- test_name: test_r1_require_full_applies_to_inspect_and_list
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: inspect and list of a conversation without transcript_full.jsonl warn (lossy, naming the file) and report lossy_fallback in JSON; with --require-full both fail naming it
+  status: passing 2026-10-16
+- test_name: test_r2_per_line_failures_are_counted_once
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: Three bad lines in a valid transcript are skipped, counted (skipped_line_count = 3) and reported once; no per-line parse warning reaches the output
+  status: passing 2026-10-16
+- test_name: test_r2_non_json_input_and_empty_parses_are_refused
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: A file whose first non-empty line is not a JSON object is refused before parsing, naming the line; a transcript that yields zero events is a hard error
+  status: passing 2026-10-16
+- test_name: test_r2_opencode_sqlite_store_is_not_refused_as_sqlite
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: The OpenCode parser does not get the SQLite refusal; the Codex parser does, on the same file
+  status: passing 2026-10-16
+  negative_control: The Codex arm on the same SQLite file must be refused
+- test_name: jsonl_sniff_refuses_sqlite_non_json_and_mostly_bad_input
+  file: crates/ah-cli/src/session_file_cmd.rs
+  description: Unit test of the sniff: SQLite header, non-JSON first line, a JSON array line, 3 of 5 bad lines refused; exactly half bad is accepted and counted
+  status: passing 2026-10-16
+- test_name: agy_discovery_reports_each_conversation_once_preferring_the_full_transcript
+  file: crates/ah-cli/src/session_file_cmd.rs
+  description: A logs dir with both transcripts is listed once under transcript_full.jsonl, one with only transcript.jsonl as a lossy fallback; --require-full refuses it
+  status: passing 2026-10-16
+- test_name: tool_results_complete_their_calls_in_the_timeline
+  file: crates/ah-cli/src/session_file_cmd.rs
+  description: Tool results fill the ToolExecution of their call (so conversions keep tool output, which T2's full-only marker sits in); agy's positional IDs pair the second call of a multi-call step, and an earlier step's unanswered call never takes a later result; real-ID formats never pair across calls
+  status: passing 2026-10-16
+- test_name: every_reference_form_resolves_to_the_full_transcript
+  file: crates/ah-agents/src/agy_session/source.rs
+  description: Library-level R1: bare ID, .db, brain dir, logs dir and both transcripts resolve to transcript_full.jsonl with conversation_id, brain_dir and database filled in
+  status: passing 2026-10-16
+- test_name: symlinked_brain_dir_is_one_match_not_an_ambiguity
+  file: crates/ah-agents/src/agy_session/source.rs
+  description: The antigravity-cli -> antigravity symlink is one match for a bare ID, and the database is found next to the resolved brain dir
+  status: passing 2026-10-16
+- test_name: test_infer_agent_type_antigravity_roots_and_transcripts
+  file: crates/ah-agents/src/session_watchers/mod.rs
+  description: Path inference classifies both transcripts under antigravity-cli, antigravity and a custom root as AntiGravity, and not the .db or other logs files
+  status: passing 2026-10-16
+*** Implementation Details
+Resolution is library code in =crates/ah-agents/src/agy_session/source.rs=
+(=ah_agents::agy_session::source=), so =ah session migrate= (M3) reuses it:
+
+- =AgyDataRoots= is the ordered, de-duplicated root set:
+  =AgyDataRoots::from_parts(gemini_dir, flag_roots, process_roots)= for tests,
+  =AgyDataRoots::for_current_user(flag_roots)= for the CLI. The Gemini home is
+  =$GEMINI_DIR= or =$HOME/.gemini= (=dirs::home_dir=, which honors =HOME=, unlike
+  =resolve_real_user_home=). Each root carries its =AgyDataRootOrigin= (=default=,
+  =--agy-data-dir=, running agy pid) for error messages.
+- =running_agy_data_roots= scans the process table (=sysinfo=) for processes
+  whose executable or =argv[0]= basename is =agy=, reads =--app_data_dir= in all
+  four Go flag spellings, and resolves a relative value under the Gemini home.
+  A process whose environment names a /different/ Gemini home is skipped:
+  it writes to another store (e.g. an AH-isolated launch), and this keeps tests
+  that redirect =HOME= from ever seeing the operator's running =agy=. Only
+  the caller's own processes (same real UID on Unix) are considered, so
+  another user's =agy= (whose environment is unreadable) never adds a root;
+  environments are read only for the =agy= candidates. The scan is best
+  effort and takes about 0.1 s on a 1,000-process macOS host.
+- =resolve_agy_source(reference, roots, AgyResolveOptions { require_full })=
+  returns =ResolvedAgyTranscript { transcript, lossy, conversation_id,
+  brain_dir, database }= (paths with symlinks resolved) or a typed
+  =AgySourceError=: =NotFound= (lists roots), =Ambiguous= (lists matches),
+  =NoTranscript= (names the expected logs dir and both file names),
+  =FullTranscriptRequired=, =NotAReference= (callers fall back to discovery).
+  A bare ID matching the same canonical transcript in two roots (the symlink
+  layout) is one match. =conversation_id= and =database= are filled in now so
+  M2's ID and cwd rules need no second lookup.
+- =transcript_in_logs_dir= is the one place that prefers the full transcript;
+  discovery and resolution both use it, so they always report the same file.
+
+The CLI side (=crates/ah-cli/src/session_file_cmd.rs=):
+=SessionSourceArgs= (=--agy-data-dir=, =--require-full=) is flattened into
+=list=, =inspect= and =convert=, and M3's =migrate= should flatten it too.
+=resolve_session_inputs(input, agent, &source, InputScope)= is the public entry
+point: an AntiGravity reference (explicit =--from/--agent anti-gravity=, or a
+recognizable shape via =looks_like_agy_reference=) resolves through the
+library; files are used as given; directories are discovered.
+=no_session_files_error= names each agent's accepted file names
+(=SessionFileAgent::accepted_session_files=). Discovery follows a symlinked
+directory only when its target is inside a known data root (roots computed
+lazily, only on the first symlink), walks each canonical directory once, and
+keys results by resolved path. =--agent= now restricts discovery to that
+agent's files (before, other agents' files were listed and then parsed with the
+wrong parser); Codex discovery also accepts codex 0.128 =rollout-*.jsonl= names.
+
+Sniffing (R2) runs in =read_native_session= for every JSONL format
+(=reads_jsonl=: OpenCode and Goose =sessions.db= exempt): =scan_jsonl_input=
+refuses the SQLite header, a first non-empty line that is not a JSON object,
+and more than half bad lines, before the watcher starts; for AntiGravity the
+message names the transcript R1 resolves the file's ID to, or the accepted
+forms. Watchers that parse line by line (agy, Claude Code, Codex, Goose, Grok,
+Copilot) now count failures in an =EntryParseFailures= counter exposed through
+=SessionFileWatcher::entry_parse_failures=; a live watcher still warns per line,
+while the one-shot reader sets it quiet and prints one
+=warning: skipped N line(s) of <path>= and =skipped_line_count= in JSON.
+Zero timeline events, or more than half failed lines after parsing, is an
+error.
+
+Found while making T2 pass: =events_to_timeline= dropped every tool result
+(=SessionEntryType::ToolResult= maps to no event and nothing completed the
+call), so conversions lost all tool output, including T2's full-only marker.
+=ToolCallPairing= now fills each =ToolExecution= result by tool ID, with a
+positional fallback for AntiGravity's synthetic IDs only: an unmatched result
+pairs with the oldest pending call of the latest step that made calls, so a
+call left without a result by an earlier step (a still-running command) never
+takes a later step's result.
+
+Fixture: =AgyConversationSpec::with_layout(AgyLayout)= adds
+=AgyLayout::CliRootOnly= (what =agy= 1.3.6 writes without =--app_data_dir=, as
+on the M0 review machine) and =AgyLayout::Root(path)= next to the default
+=AppDataDirWithCliSymlink=; =AgyConversation::data_root= says where it went. The
+test harness also clears =GEMINI_DIR=.
+
+Docs: the research doc gains "Data roots" and "Which transcript is lossy"
+sections and a =<root>=-parameterized layout table; the agy watcher module docs
+and the =session_watchers= location table describe both roots and both
+transcripts; =infer_agent_type_from_path= recognizes the structural
+=brain/<id>/.system_generated/logs/transcript{,_full}.jsonl= tail under any
+root. The live recorder still tails the lossy =transcript.jsonl=; recorded as
+[[file:../issues/2026-10-16-the-agy-recorder-tails-the-lossy-transcript.org][the-agy-recorder-tails-the-lossy-transcript]]
+rather than changed here (its ownership chain is keyed on that path).
+
+Suite state on 2026-10-16 (=just test-rust-package-focused ah-cli --test
+session_migration_cli=): 17 run, 13 passed; T4, T5, T6 and T10 still fail on
+their documented M2/M3 symptoms (stem-named output, process cwd, no =migrate=
+command, the =1.0.0= stamp), with resolution and sniffing succeeding first.
+
+Spec interpretation: R1 says the =--app_data_dir= of "a running =agy=" names a
+root; processes with another Gemini home are excluded (see above). A
+=--require-full= on =list= errors on the first lossy conversation, as on
+=convert=. A =<uuid>.db= outside a =conversations/= directory is still accepted
+for AntiGravity and resolved by its ID.
+
+*** Key Source Files
+- crates/ah-agents/src/agy_session/source.rs - AntiGravity reference resolution, data roots, running-agy root detection
+- crates/ah-cli/src/session_file_cmd.rs - resolve_session_inputs, discovery, JSONL sniffing, parse-failure summary, tool-result pairing
+- crates/ah-agents/src/session_watchers/mod.rs - EntryParseFailures, entry_parse_failures trait method, AntiGravity path inference
+- crates/ah-agents/src/session_watchers/agy.rs - Watcher docs for both roots and both transcripts
+- crates/ah-cli/tests/common/agy_fixture.rs - AgyLayout (CLI-root-only and custom-root layouts)
+- crates/ah-cli/tests/session_migration_cli.rs - R1/R2 integration tests
+- docs/research/AntiGravity-Session-File-Format.md - Data roots and lossy-transcript corrections
 
 ** M2: Session identity and working directory from the source (R3, R4, R8)
 :PROPERTIES:

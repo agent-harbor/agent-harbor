@@ -15,6 +15,13 @@
 //! <home>/.gemini/antigravity-cli/brain/<id> -> <home>/.gemini/antigravity/brain/<id>  (symlink)
 //! ```
 //!
+//! [`AgyLayout`] selects the other layouts: [`AgyLayout::CliRootOnly`] is what
+//! `agy` writes *without* `--app_data_dir` (its default, observed with 1.3.6):
+//! real `brain/<id>` and `conversations/` directories directly under
+//! `<home>/.gemini/antigravity-cli/`, and no symlink. [`AgyLayout::Root`]
+//! places the conversation under an arbitrary data root, for
+//! `--agy-data-dir` and `--app_data_dir=<custom>`.
+//!
 //! Everything is synthetic. Nothing here is copied from a real conversation:
 //! real `~/.gemini` stores hold private history. Only the *structure* was
 //! confirmed against a local `agy` 1.3.6 install:
@@ -160,8 +167,9 @@ pub struct AgyHome {
     /// `<home>/.gemini/antigravity`: the root `agy --app_data_dir=antigravity`
     /// writes to.
     pub data_root: PathBuf,
-    /// `<home>/.gemini/antigravity-cli`: the root the watcher docs name; it
-    /// holds only symlinks into [`AgyHome::data_root`].
+    /// `<home>/.gemini/antigravity-cli`: `agy`'s default root. In the default
+    /// fixture layout it holds only symlinks into [`AgyHome::data_root`];
+    /// [`AgyLayout::CliRootOnly`] conversations live in it directly.
     pub cli_root: PathBuf,
 }
 
@@ -214,11 +222,26 @@ pub enum WorkspaceSpec {
     Paths(Vec<PathBuf>),
 }
 
+/// Which data root the conversation is written to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgyLayout {
+    /// `agy --app_data_dir=antigravity`: everything under
+    /// `<home>/.gemini/antigravity/`, plus the `antigravity-cli/brain/<id>`
+    /// symlink into it (unless `without_cli_symlink`).
+    AppDataDirWithCliSymlink,
+    /// `agy` without `--app_data_dir`: real directories under
+    /// `<home>/.gemini/antigravity-cli/`, no symlink.
+    CliRootOnly,
+    /// Real directories under this data root, no symlink.
+    Root(PathBuf),
+}
+
 /// Describes one synthetic conversation. Defaults: a fresh v4 ID, one created
 /// workspace, both transcripts, the CLI symlink, the conversation database,
 /// and a unique first-user-message marker.
 #[derive(Debug, Clone)]
 pub struct AgyConversationSpec {
+    layout: AgyLayout,
     conversation_id: Uuid,
     workspaces: WorkspaceSpec,
     with_transcript_full: bool,
@@ -233,6 +256,7 @@ impl Default for AgyConversationSpec {
     fn default() -> Self {
         let conversation_id = Uuid::new_v4();
         Self {
+            layout: AgyLayout::AppDataDirWithCliSymlink,
             conversation_id,
             workspaces: WorkspaceSpec::Created { count: 1 },
             with_transcript_full: true,
@@ -248,6 +272,13 @@ impl Default for AgyConversationSpec {
 impl AgyConversationSpec {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Write the conversation in `layout` (the default is
+    /// [`AgyLayout::AppDataDirWithCliSymlink`]).
+    pub fn with_layout(mut self, layout: AgyLayout) -> Self {
+        self.layout = layout;
+        self
     }
 
     /// Use a specific conversation ID (the default is a fresh v4 UUID).
@@ -337,7 +368,16 @@ impl AgyConversationSpec {
             WorkspaceSpec::Paths(paths) => paths.clone(),
         };
 
-        let brain_dir = home.data_root.join("brain").join(&id_str);
+        // The data root the conversation lives in, and whether the CLI root
+        // gets a symlink to its brain directory.
+        let (data_root, with_cli_symlink) = match &self.layout {
+            AgyLayout::AppDataDirWithCliSymlink => (home.data_root.clone(), self.with_cli_symlink),
+            AgyLayout::CliRootOnly => (home.cli_root.clone(), false),
+            AgyLayout::Root(root) => (root.clone(), false),
+        };
+        std::fs::create_dir_all(data_root.join("conversations"))
+            .with_context(|| format!("create {}", data_root.display()))?;
+        let brain_dir = data_root.join("brain").join(&id_str);
         let logs_dir = brain_dir.join(".system_generated").join("logs");
         std::fs::create_dir_all(&logs_dir)
             .with_context(|| format!("create {}", logs_dir.display()))?;
@@ -360,13 +400,15 @@ impl AgyConversationSpec {
                 .with_context(|| format!("write {}", transcript_path.display()))?;
         }
 
-        let db_path = home.data_root.join("conversations").join(format!("{id_str}.db"));
+        let db_path = data_root.join("conversations").join(format!("{id_str}.db"));
         if self.with_database {
             write_conversation_db(&db_path, &id_str, &workspaces, &script)?;
         }
 
+        // Without a symlink the CLI-root path is the brain directory itself in
+        // the CLI-only layout, and simply absent otherwise.
         let cli_brain_link = home.cli_root.join("brain").join(&id_str);
-        if self.with_cli_symlink {
+        if with_cli_symlink {
             symlink_dir(&brain_dir, &cli_brain_link)?;
         }
 
@@ -385,7 +427,8 @@ impl AgyConversationSpec {
             has_transcript_full: self.with_transcript_full,
             has_truncated_transcript: self.with_truncated_transcript,
             has_database: self.with_database,
-            has_cli_symlink: self.with_cli_symlink,
+            has_cli_symlink: with_cli_symlink,
+            data_root,
         })
     }
 }
@@ -443,6 +486,8 @@ pub struct FixtureLiveState {
 #[derive(Debug, Clone)]
 pub struct AgyConversation {
     pub conversation_id: Uuid,
+    /// The data root the conversation was written to.
+    pub data_root: PathBuf,
     /// `<data_root>/brain/<id>`.
     pub brain_dir: PathBuf,
     /// `<brain_dir>/.system_generated/logs`.
@@ -453,7 +498,8 @@ pub struct AgyConversation {
     pub transcript_full_path: PathBuf,
     /// `<data_root>/conversations/<id>.db` (may not exist, see `has_database`).
     pub db_path: PathBuf,
-    /// `<cli_root>/brain/<id>`, a symlink to `brain_dir`.
+    /// `<cli_root>/brain/<id>`: a symlink to `brain_dir` in the default
+    /// layout, `brain_dir` itself in [`AgyLayout::CliRootOnly`].
     pub cli_brain_link: PathBuf,
     /// Workspace directories recorded in the database, in order.
     pub workspaces: Vec<PathBuf>,

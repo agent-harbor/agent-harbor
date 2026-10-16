@@ -2,17 +2,30 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Local path-based inspection and conversion for native agent session files.
+//!
+//! Source references are resolved before anything is parsed
+//! (`specs/Native-Session-Migration.md` R1): an AntiGravity conversation ID,
+//! `conversations/<id>.db`, `brain/<id>/` or either transcript all resolve to
+//! the complete `transcript_full.jsonl` ([`resolve_session_inputs`]). Inputs
+//! are then sniffed (R2): a SQLite file or a file whose first non-empty line
+//! is not a JSON object is refused before a JSONL parser runs, and a parse
+//! that yields no events, or fails on more than half of the lines, is an
+//! error. Per-line failures are counted and reported once.
 
-use std::collections::BTreeMap;
-use std::io::Read;
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, HashSet};
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ah_agents::agy_session::source::{
+    self as agy_source, AgyDataRoots, AgyResolveOptions, AgySourceError, LossyFallback,
+};
 use ah_agents::session_watchers::{
     AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
     CopilotSessionWatcher, GeminiSessionWatcher, GooseSessionWatcher, GrokSessionWatcher,
-    OpenCodeSessionWatcher, QwenSessionWatcher, SessionFileEvent, SessionFileWatcher,
-    create_watcher_for_path, infer_agent_type_from_path,
+    OpenCodeSessionWatcher, QwenSessionWatcher, SessionEntryType, SessionFileEvent,
+    SessionFileWatcher, create_watcher_for_path, infer_agent_type_from_path,
 };
 use ah_agents::{
     AntiGravitySessionWriter, ClaudeCodeSessionWriter, CodexSessionWriter, GeminiSessionWriter,
@@ -34,7 +47,7 @@ use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
 
-use crate::rest_cli::{print_json, write_stdout, write_stdout_line};
+use crate::rest_cli::{print_json, write_stderr_line, write_stdout, write_stdout_line};
 
 const SESSION_FILE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_DISCOVERY_FILES: usize = 20_000;
@@ -58,18 +71,47 @@ pub enum SessionFileCommands {
     InspectAhr(SessionFileInspectAhrArgs),
 }
 
+/// How a source reference is resolved; shared by `list`, `inspect`,
+/// `convert` and `ah session migrate`.
+#[derive(Debug, Clone, Default, Args)]
+pub struct SessionSourceArgs {
+    /// Also search this AntiGravity data root for a bare conversation ID, and
+    /// follow symlinks into it during discovery (repeatable).
+    /// ~/.gemini/antigravity, ~/.gemini/antigravity-cli and the --app_data_dir
+    /// of every running agy are always searched.
+    #[arg(long = "agy-data-dir", value_name = "DIR")]
+    pub agy_data_dirs: Vec<PathBuf>,
+    /// Refuse an AntiGravity conversation whose transcript_full.jsonl is
+    /// missing, instead of falling back to the lossy transcript.jsonl.
+    #[arg(long = "require-full")]
+    pub require_full: bool,
+}
+
+impl SessionSourceArgs {
+    fn agy_options(&self) -> AgyResolveOptions {
+        AgyResolveOptions {
+            require_full: self.require_full,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Args)]
 pub struct SessionFileListArgs {
     /// File or directory to inspect. Directories are searched recursively.
+    /// An AntiGravity conversation ID, conversations/<id>.db or brain/<id>/
+    /// lists the transcript it resolves to.
     pub path: PathBuf,
     /// Restrict discovery to one native agent format.
     #[arg(long = "agent", value_enum)]
     pub agent: Option<SessionFileAgent>,
+    #[command(flatten)]
+    pub source: SessionSourceArgs,
 }
 
 #[derive(Debug, Clone, Args)]
 pub struct SessionFileInspectArgs {
-    /// Native agent session file to inspect.
+    /// Native agent session file to inspect. For AntiGravity this may also be
+    /// a conversation ID, conversations/<id>.db or brain/<id>/.
     pub path: PathBuf,
     /// Source native agent format. Defaults to path-based detection.
     #[arg(long = "agent", value_enum)]
@@ -77,15 +119,21 @@ pub struct SessionFileInspectArgs {
     /// Print parsed events instead of a summary.
     #[arg(long)]
     pub events: bool,
+    #[command(flatten)]
+    pub source: SessionSourceArgs,
 }
 
 #[derive(Debug, Clone, Args)]
 pub struct SessionFileConvertArgs {
-    /// Source native agent session file, or a directory containing session files.
+    /// Source native agent session file, or a directory containing session
+    /// files. For AntiGravity this may also be a conversation ID,
+    /// conversations/<id>.db or brain/<id>/.
     pub input: PathBuf,
     /// Source native agent format. Defaults to path-based detection.
     #[arg(long = "from", value_enum)]
     pub from: Option<SessionFileAgent>,
+    #[command(flatten)]
+    pub source: SessionSourceArgs,
     /// Target native agent format.
     #[arg(long = "to", value_enum)]
     pub to: SessionFileAgent,
@@ -135,10 +183,51 @@ pub enum SessionFileAgent {
     AntiGravity,
 }
 
+/// A native session file found by directory discovery.
 #[derive(Debug, Clone, Serialize)]
-struct DiscoveredSessionFile {
-    path: PathBuf,
-    agent: SessionFileAgent,
+pub struct DiscoveredSessionFile {
+    pub path: PathBuf,
+    pub agent: SessionFileAgent,
+    /// AntiGravity only: the conversation has no `transcript_full.jsonl`, so
+    /// `path` is the lossy `transcript.jsonl`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lossy_fallback: Option<LossyFallback>,
+}
+
+/// One input a source reference resolved to.
+#[derive(Debug, Clone, Serialize)]
+pub struct ResolvedSessionInput {
+    /// The file to parse.
+    pub path: PathBuf,
+    /// The agent format, when the reference or discovery determined it.
+    /// `None` leaves detection to the parser's path-based inference.
+    pub agent: Option<SessionFileAgent>,
+    /// Set when an AntiGravity input fell back to the lossy transcript.
+    pub lossy_fallback: Option<LossyFallback>,
+}
+
+impl From<DiscoveredSessionFile> for ResolvedSessionInput {
+    fn from(file: DiscoveredSessionFile) -> Self {
+        Self {
+            path: file.path,
+            agent: Some(file.agent),
+            lossy_fallback: file.lossy_fallback,
+        }
+    }
+}
+
+impl ResolvedSessionInput {
+    /// Print the lossy-input warning (R1) when this input fell back.
+    fn warn_if_lossy(&self) {
+        if let Some(lossy) = &self.lossy_fallback {
+            // Best effort: a warning that cannot be written must not fail
+            // the command it accompanies.
+            let _ = write_stderr_line(format!(
+                "warning: {}",
+                agy_source::lossy_warning(&lossy.missing_full, &self.path)
+            ));
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -149,6 +238,10 @@ struct NativeSessionSummary {
     cwd: PathBuf,
     event_count: usize,
     parsed_event_count: usize,
+    /// Non-empty lines that failed to parse (R2: counted, not logged per line).
+    skipped_line_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lossy_fallback: Option<LossyFallback>,
     entry_type_counts: BTreeMap<String, usize>,
 }
 
@@ -159,6 +252,11 @@ pub struct NativeSessionConvertResult {
     pub from: SessionFileAgent,
     pub to: SessionFileAgent,
     pub input_events: usize,
+    /// Non-empty input lines that failed to parse.
+    pub skipped_line_count: usize,
+    /// Set when an AntiGravity input fell back to the lossy transcript.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lossy_fallback: Option<LossyFallback>,
     pub output_bytes: usize,
     pub output_mime_type: &'static str,
     pub checksum: String,
@@ -289,6 +387,8 @@ struct NativeSessionRead {
     source_agent: SessionFileAgent,
     events: Vec<SessionFileEvent>,
     timeline: ObservedEventTimeline,
+    /// Non-empty lines that failed to parse.
+    skipped_lines: usize,
 }
 
 struct ConvertNativeSessionOptions<'a> {
@@ -313,7 +413,22 @@ impl SessionFileArgs {
 
 impl SessionFileListArgs {
     async fn run(self, json: bool) -> Result<()> {
-        let discovered = discover_session_files(&self.path, self.agent)?;
+        let discovered = resolve_session_inputs(
+            &self.path,
+            self.agent,
+            &self.source,
+            InputScope::DiscoverDirectories,
+        )?
+        .into_iter()
+        .filter_map(|input| {
+            input.warn_if_lossy();
+            Some(DiscoveredSessionFile {
+                path: input.path,
+                agent: input.agent?,
+                lossy_fallback: input.lossy_fallback,
+            })
+        })
+        .collect::<Vec<_>>();
         if json {
             print_json(&discovered)
         } else {
@@ -327,7 +442,12 @@ impl SessionFileListArgs {
 
 impl SessionFileInspectArgs {
     async fn run(self, json: bool) -> Result<()> {
-        let session = read_native_session(&self.path, self.agent).await?;
+        let mut inputs =
+            resolve_session_inputs(&self.path, self.agent, &self.source, InputScope::OneFile)?;
+        let input = inputs.pop().context("source reference resolved to no input")?;
+        input.warn_if_lossy();
+        let session = read_native_session(&input.path, input.agent.or(self.agent)).await?;
+        warn_skipped_lines(&session);
         if self.events {
             if json {
                 print_json(&session.events)
@@ -338,7 +458,8 @@ impl SessionFileInspectArgs {
                 Ok(())
             }
         } else {
-            let summary = native_session_summary(&session);
+            let mut summary = native_session_summary(&session);
+            summary.lossy_fallback = input.lossy_fallback;
             if json {
                 print_json(&summary)
             } else {
@@ -350,12 +471,14 @@ impl SessionFileInspectArgs {
 
 impl SessionFileConvertArgs {
     async fn run(self, json: bool) -> Result<()> {
-        let inputs = discover_inputs_for_conversion(&self.input, self.from)?;
+        let inputs = resolve_session_inputs(
+            &self.input,
+            self.from,
+            &self.source,
+            InputScope::DiscoverDirectories,
+        )?;
         if inputs.is_empty() {
-            bail!(
-                "no supported native session files found under {}",
-                self.input.display()
-            );
+            return Err(no_session_files_error(&self.input, self.from));
         }
         let output_is_dir = self.output.exists() && self.output.is_dir();
         if inputs.len() > 1 && !output_is_dir {
@@ -367,16 +490,17 @@ impl SessionFileConvertArgs {
 
         let mut results = Vec::with_capacity(inputs.len());
         for input in inputs {
+            input.warn_if_lossy();
             let output = if output_is_dir {
-                self.output.join(default_output_filename(&input, self.to))
+                self.output.join(default_output_filename(&input.path, self.to))
             } else {
                 self.output.clone()
             };
-            let result = convert_native_session_file(
-                &input,
+            let mut result = convert_native_session_file(
+                &input.path,
                 &output,
                 ConvertNativeSessionOptions {
-                    source_agent: self.from,
+                    source_agent: input.agent.or(self.from),
                     target_agent: self.to,
                     up_to_event_index: self.up_to_event_index,
                     message: self.message.as_deref(),
@@ -385,6 +509,7 @@ impl SessionFileConvertArgs {
                 },
             )
             .await?;
+            result.lossy_fallback = input.lossy_fallback;
             results.push(result);
         }
 
@@ -450,6 +575,7 @@ async fn convert_native_session_file(
     options: ConvertNativeSessionOptions<'_>,
 ) -> Result<NativeSessionConvertResult> {
     let session = read_native_session(input, options.source_agent).await?;
+    warn_skipped_lines(&session);
     let mut timeline = session.timeline.clone();
     timeline.agent_type = options.target_agent.to_agent_type();
     let writer = writer_for_agent(options.target_agent, options.target_version)?;
@@ -465,6 +591,8 @@ async fn convert_native_session_file(
         from: session.source_agent,
         to: options.target_agent,
         input_events: session.events.len(),
+        skipped_line_count: session.skipped_lines,
+        lossy_fallback: None,
         output_bytes: content.bytes.len(),
         output_mime_type: content.mime_type,
         checksum: content.checksum,
@@ -504,6 +632,8 @@ pub async fn export_ahr_to_native_session_file(
         from: target_agent,
         to: target_agent,
         input_events: timeline.len(),
+        skipped_line_count: 0,
+        lossy_fallback: None,
         output_bytes: content.bytes.len(),
         output_mime_type: content.mime_type,
         checksum: content.checksum,
@@ -869,6 +999,18 @@ async fn read_native_session(
     }
 
     let (mut watcher, source_agent) = create_watcher(path, source_agent).await?;
+    // R2: refuse input that is not what a JSONL parser expects before it runs.
+    let scan = if reads_jsonl(source_agent, path) {
+        Some(scan_jsonl_input(path, source_agent)?)
+    } else {
+        None
+    };
+    // Count per-line failures instead of logging each one; the total is
+    // reported once below.
+    let failures = watcher.entry_parse_failures();
+    if let Some(failures) = &failures {
+        failures.set_quiet(true);
+    }
     let mut rx = watcher
         .start(false)
         .await
@@ -879,13 +1021,176 @@ async fn read_native_session(
     }
     watcher.stop().await.ok();
 
+    let watcher_failures = failures.map_or(0, |failures| failures.count() as usize);
+    let (non_empty_lines, skipped_lines) = match scan {
+        Some(scan) => (
+            Some(scan.non_empty_lines),
+            scan.bad_lines.max(watcher_failures),
+        ),
+        None => (None, watcher_failures),
+    };
     let timeline = events_to_timeline(path, source_agent, &events)?;
+    if timeline.events.is_empty() {
+        let lines = non_empty_lines
+            .map(|lines| format!("; {lines} non-empty lines, {skipped_lines} failed to parse"))
+            .unwrap_or_default();
+        bail!(
+            "parsed no events from {} as a {} session{lines}; is this the right file and --agent?",
+            path.display(),
+            source_agent.as_str()
+        );
+    }
+    if let Some(lines) = non_empty_lines {
+        if more_than_half(skipped_lines, lines) {
+            bail!(
+                "{skipped_lines} of {lines} non-empty lines in {} failed to parse as {} session \
+                 entries (more than half); refusing to use a mostly unparseable file",
+                path.display(),
+                source_agent.as_str()
+            );
+        }
+    }
     Ok(NativeSessionRead {
         path: path.to_path_buf(),
         source_agent,
         events,
         timeline,
+        skipped_lines,
     })
+}
+
+/// Report skipped lines once (R2), instead of one warning per line.
+fn warn_skipped_lines(session: &NativeSessionRead) {
+    if session.skipped_lines > 0 {
+        let _ = write_stderr_line(format!(
+            "warning: skipped {} line(s) of {} that failed to parse",
+            session.skipped_lines,
+            session.path.display()
+        ));
+    }
+}
+
+fn more_than_half(part: usize, whole: usize) -> bool {
+    part.saturating_mul(2) > whole
+}
+
+/// The first bytes of every SQLite 3 database file
+/// (<https://www.sqlite.org/fileformat.html#the_database_header>).
+const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+/// Does this agent read `path` as JSONL? Formats whose native store really is
+/// SQLite are exempt from sniffing: OpenCode always (its stores are SQLite or
+/// single JSON documents), and Goose's current `sessions.db`.
+fn reads_jsonl(agent: SessionFileAgent, path: &Path) -> bool {
+    match agent {
+        SessionFileAgent::Opencode => false,
+        SessionFileAgent::Goose => path.extension().is_none_or(|extension| extension != "db"),
+        _ => true,
+    }
+}
+
+/// Line counts from [`scan_jsonl_input`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JsonlScan {
+    non_empty_lines: usize,
+    /// Non-empty lines that are not a JSON object.
+    bad_lines: usize,
+}
+
+/// Sniff a JSONL input before parsing it (R2): refuse a SQLite database, a
+/// file whose first non-empty line is not a JSON object, and a file where
+/// more than half of the non-empty lines are not JSON objects.
+fn scan_jsonl_input(path: &Path, agent: SessionFileAgent) -> Result<JsonlScan> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("failed to open session file {}", path.display()))?;
+    let mut reader = std::io::BufReader::new(file);
+    let head = reader
+        .fill_buf()
+        .with_context(|| format!("failed to read session file {}", path.display()))?;
+    if head.starts_with(SQLITE_HEADER) {
+        bail!(
+            "{} is a SQLite database, not a {} JSONL session file; refusing to parse it{}",
+            path.display(),
+            agent.as_str(),
+            wrong_input_hint(path, agent)
+        );
+    }
+
+    let mut scan = JsonlScan {
+        non_empty_lines: 0,
+        bad_lines: 0,
+    };
+    let mut line = Vec::new();
+    let mut line_number = 0usize;
+    loop {
+        line.clear();
+        let read = reader
+            .read_until(b'\n', &mut line)
+            .with_context(|| format!("failed to read session file {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        line_number += 1;
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        scan.non_empty_lines += 1;
+        let is_object =
+            serde_json::from_str::<serde_json::Value>(text).is_ok_and(|value| value.is_object());
+        if !is_object {
+            if scan.non_empty_lines == 1 {
+                bail!(
+                    "{} is not a {} JSONL session file: its first non-empty line (line \
+                     {line_number}) is not a JSON object; refusing to parse it{}",
+                    path.display(),
+                    agent.as_str(),
+                    wrong_input_hint(path, agent)
+                );
+            }
+            scan.bad_lines += 1;
+        }
+    }
+    if more_than_half(scan.bad_lines, scan.non_empty_lines) {
+        bail!(
+            "{} of {} non-empty lines in {} are not JSON objects (more than half); it is not a \
+             {} JSONL session file{}",
+            scan.bad_lines,
+            scan.non_empty_lines,
+            path.display(),
+            agent.as_str(),
+            wrong_input_hint(path, agent)
+        );
+    }
+    Ok(scan)
+}
+
+/// For AntiGravity, name the transcript R1 resolves a misdirected input to.
+fn wrong_input_hint(path: &Path, agent: SessionFileAgent) -> String {
+    if agent != SessionFileAgent::AntiGravity {
+        return String::new();
+    }
+    let id = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| agy_source::is_conversation_id(stem));
+    if let Some(id) = id {
+        let roots = AgyDataRoots::for_current_user(&[]);
+        if let Ok(resolved) =
+            agy_source::resolve_agy_source(Path::new(id), &roots, AgyResolveOptions::default())
+        {
+            return format!(
+                ". Conversation {id} resolves to the transcript {}; pass it, or the bare ID",
+                resolved.transcript.display()
+            );
+        }
+    }
+    format!(
+        ". AntiGravity input is a transcript ({}), or a reference that resolves to one: a \
+         conversation ID, conversations/<id>.db or brain/<id>/",
+        agy_source::ACCEPTED_TRANSCRIPTS_HINT
+    )
 }
 
 async fn create_watcher(
@@ -957,10 +1262,39 @@ fn events_to_timeline(
     }
 
     let mut timeline = ObservedEventTimeline::new(source_agent.to_agent_type(), metadata);
+    // A tool result completes the `ToolExecution` its call produced; it is not
+    // an event of its own (`SessionEntryType::to_observed_event_kind`).
+    // Without this pairing a conversion drops every tool output.
+    let mut pending_calls = ToolCallPairing {
+        positional_fallback: source_agent == SessionFileAgent::AntiGravity,
+        ..ToolCallPairing::default()
+    };
     for event in events {
+        if let SessionEntryType::ToolResult {
+            tool_id,
+            content,
+            is_error,
+        } = &event.entry_type
+        {
+            if let Some(index) = pending_calls.complete(tool_id) {
+                if let Some(ObservedEventKind::ToolExecution { result, .. }) =
+                    timeline.events.get_mut(index).map(|event| &mut event.kind)
+                {
+                    *result = if *is_error {
+                        ToolResult::error(content.clone())
+                    } else {
+                        ToolResult::success(content.clone())
+                    };
+                }
+            }
+            continue;
+        }
         let Some(kind) = event.entry_type.to_observed_event_kind() else {
             continue;
         };
+        if let SessionEntryType::ToolUse { tool_id, .. } = &event.entry_type {
+            pending_calls.call(tool_id.clone(), timeline.events.len());
+        }
         timeline.push_event(ObservedEvent::with_timestamps(
             event.event_id.clone(),
             kind,
@@ -972,39 +1306,218 @@ fn events_to_timeline(
     Ok(timeline)
 }
 
-fn discover_inputs_for_conversion(
-    input: &Path,
-    source_agent: Option<SessionFileAgent>,
-) -> Result<Vec<PathBuf>> {
-    if input.is_file() {
-        return Ok(vec![input.to_path_buf()]);
-    }
-    Ok(discover_session_files(input, source_agent)?
-        .into_iter()
-        .map(|item| item.path)
-        .collect())
+/// Pairs tool results with the timeline index of the call they complete.
+///
+/// A result pairs with the pending call that has its tool ID. AntiGravity has
+/// no native call IDs; its watcher synthesizes positional ones
+/// (`agy:<step_index>:<ordinal>`, where a result points at the step before
+/// it), which do not match for the second call of a multi-call step. With
+/// `positional_fallback` such a result pairs with the oldest pending call of
+/// the latest step that made calls, the order `agy` writes results in.
+#[derive(Debug, Default)]
+struct ToolCallPairing {
+    /// `(tool ID, timeline index)` of calls without a result yet, in order.
+    pending: Vec<(Option<String>, usize)>,
+    positional_fallback: bool,
 }
 
+impl ToolCallPairing {
+    fn call(&mut self, tool_id: Option<String>, index: usize) {
+        self.pending.push((tool_id, index));
+    }
+
+    /// The timeline index of the call `tool_id` completes, if any is pending.
+    fn complete(&mut self, tool_id: &str) -> Option<usize> {
+        let position =
+            self.pending.iter().position(|(id, _)| id.as_deref() == Some(tool_id)).or_else(
+                || self.positional_fallback.then(|| self.oldest_of_latest_step()).flatten(),
+            )?;
+        Some(self.pending.remove(position).1)
+    }
+
+    /// The oldest pending call of the step that made the most recent pending
+    /// call. Results follow their step's calls, so a call left without a
+    /// result by an earlier step (a command still running, say) never takes
+    /// a later step's result.
+    fn oldest_of_latest_step(&self) -> Option<usize> {
+        let step_of = |id: &Option<String>| {
+            id.as_deref()
+                .and_then(|id| id.rsplit_once(':'))
+                .map(|(step, _)| step.to_string())
+        };
+        let latest = step_of(&self.pending.last()?.0);
+        self.pending.iter().position(|(id, _)| step_of(id) == latest)
+    }
+}
+
+/// What a directory reference means to the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputScope {
+    /// The caller needs exactly one file (`inspect`); a directory that is not
+    /// an AntiGravity `brain/<id>` is an error.
+    OneFile,
+    /// The caller accepts many files (`list`, `convert`); a directory is
+    /// searched recursively.
+    DiscoverDirectories,
+}
+
+/// Resolve a source reference to the inputs to parse (R1).
+///
+/// An AntiGravity reference (explicit with `agent`, or recognizable by shape
+/// when `agent` is `None`) resolves to the conversation's
+/// `transcript_full.jsonl`, falling back to the lossy `transcript.jsonl`
+/// ([`ResolvedSessionInput::lossy_fallback`]) unless `--require-full`. A
+/// file is used as given. A directory is searched under
+/// [`InputScope::DiscoverDirectories`]; the result may be empty, and
+/// [`no_session_files_error`] phrases that case.
+pub fn resolve_session_inputs(
+    input: &Path,
+    agent: Option<SessionFileAgent>,
+    source: &SessionSourceArgs,
+    scope: InputScope,
+) -> Result<Vec<ResolvedSessionInput>> {
+    let roots = LazyAgyRoots::new(&source.agy_data_dirs);
+    let agy_reference = match agent {
+        Some(SessionFileAgent::AntiGravity) => true,
+        Some(_) => false,
+        None => agy_source::looks_like_agy_reference(input),
+    };
+    if agy_reference {
+        match agy_source::resolve_agy_source(input, roots.get(), source.agy_options()) {
+            Ok(resolved) => {
+                return Ok(vec![ResolvedSessionInput {
+                    path: resolved.transcript,
+                    agent: Some(SessionFileAgent::AntiGravity),
+                    lossy_fallback: resolved.lossy,
+                }]);
+            }
+            // Not a reference shape: an ordinary file or a directory to
+            // search, handled below like any other agent's input.
+            Err(AgySourceError::NotAReference(_)) if input.exists() => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    if !input.exists() {
+        bail!("session file does not exist: {}", input.display());
+    }
+    if input.is_file() {
+        let agent =
+            agent.or_else(|| SessionFileAgent::from_agent_type(&infer_agent_type_from_path(input)));
+        return Ok(vec![ResolvedSessionInput {
+            path: input.to_path_buf(),
+            agent,
+            lossy_fallback: None,
+        }]);
+    }
+    if scope == InputScope::OneFile {
+        bail!(
+            "expected one native session file, got directory {}; use `ah session-file list` first",
+            input.display()
+        );
+    }
+    Ok(
+        discover_session_files_with(input, agent, &roots, source.agy_options())?
+            .into_iter()
+            .map(ResolvedSessionInput::from)
+            .collect(),
+    )
+}
+
+/// The error for a directory that holds no file the agent's discovery
+/// accepts; it names the accepted file names (R1, trap T7).
+pub fn no_session_files_error(input: &Path, agent: Option<SessionFileAgent>) -> anyhow::Error {
+    match agent {
+        Some(agent) => anyhow::anyhow!(
+            "no {} session files found under {}: {}",
+            agent.as_str(),
+            input.display(),
+            agent.accepted_session_files()
+        ),
+        None => anyhow::anyhow!(
+            "no supported native session files found under {}; pass --from <agent> to see which \
+             file names that agent accepts",
+            input.display()
+        ),
+    }
+}
+
+/// AntiGravity data roots, computed on first use: computing them scans the
+/// process table for running `agy` processes.
+struct LazyAgyRoots<'a> {
+    flag_roots: &'a [PathBuf],
+    roots: OnceCell<AgyDataRoots>,
+}
+
+impl<'a> LazyAgyRoots<'a> {
+    fn new(flag_roots: &'a [PathBuf]) -> Self {
+        Self {
+            flag_roots,
+            roots: OnceCell::new(),
+        }
+    }
+
+    fn get(&self) -> &AgyDataRoots {
+        self.roots.get_or_init(|| AgyDataRoots::for_current_user(self.flag_roots))
+    }
+}
+
+#[cfg(test)]
 fn discover_session_files(
     path: &Path,
     source_agent: Option<SessionFileAgent>,
 ) -> Result<Vec<DiscoveredSessionFile>> {
-    let mut discovered = Vec::new();
+    discover_session_files_with(
+        path,
+        source_agent,
+        &LazyAgyRoots::new(&[]),
+        AgyResolveOptions::default(),
+    )
+}
+
+/// Search `path` recursively for native session files.
+///
+/// Symlinks are skipped, except a symlink to a directory inside a known
+/// AntiGravity data root: `agy --app_data_dir=antigravity` leaves
+/// `antigravity-cli/brain/<id>` as such a link. Each directory is walked once
+/// (by its resolved path), and each conversation is reported once: an
+/// AntiGravity conversation under its preferred transcript
+/// (`transcript_full.jsonl`, else the lossy `transcript.jsonl`), with symlinks
+/// resolved.
+fn discover_session_files_with(
+    path: &Path,
+    source_agent: Option<SessionFileAgent>,
+    roots: &LazyAgyRoots<'_>,
+    agy_options: AgyResolveOptions,
+) -> Result<Vec<DiscoveredSessionFile>> {
+    let classify = |file: &Path| -> Option<SessionFileAgent> {
+        let inferred = SessionFileAgent::from_agent_type(&infer_agent_type_from_path(file));
+        match source_agent {
+            // `--agent` restricts discovery to that agent's files.
+            Some(agent) => (looks_like_session_file_for_agent(file, agent)
+                || inferred == Some(agent))
+            .then_some(agent),
+            None => inferred,
+        }
+    };
+
     if path.is_file() {
-        if let Some(agent) = source_agent
-            .or_else(|| SessionFileAgent::from_agent_type(&infer_agent_type_from_path(path)))
-        {
-            discovered.push(DiscoveredSessionFile {
+        let discovered =
+            source_agent.or_else(|| classify(path)).map(|agent| DiscoveredSessionFile {
                 path: path.to_path_buf(),
                 agent,
+                lossy_fallback: None,
             });
-        }
-        return Ok(discovered);
+        return Ok(discovered.into_iter().collect());
     }
     if !path.is_dir() {
         bail!("path is neither file nor directory: {}", path.display());
     }
 
+    // Keyed by resolved path, so a conversation reached through a followed
+    // symlink is not reported twice.
+    let mut discovered: BTreeMap<PathBuf, DiscoveredSessionFile> = BTreeMap::new();
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::from([canonical_or_self(path)]);
     let mut stack = vec![path.to_path_buf()];
     let mut visited_files = 0usize;
     while let Some(dir) = stack.pop() {
@@ -1014,14 +1527,22 @@ fn discover_session_files(
             let entry = entry?;
             let entry_path = entry.path();
             let file_type = entry.file_type()?;
-            if file_type.is_symlink() {
-                continue;
-            }
-            if file_type.is_dir() {
+            let is_dir = if file_type.is_symlink() {
+                // Follow only directory links into a known data root.
+                if !(entry_path.is_dir() && roots.get().contains(&entry_path)) {
+                    continue;
+                }
+                true
+            } else {
+                file_type.is_dir()
+            };
+            if is_dir {
                 if should_skip_discovery_dir(&entry_path) {
                     continue;
                 }
-                stack.push(entry_path);
+                if visited_dirs.insert(canonical_or_self(&entry_path)) {
+                    stack.push(entry_path);
+                }
                 continue;
             }
             if !file_type.is_file() {
@@ -1035,21 +1556,36 @@ fn discover_session_files(
                     MAX_DISCOVERY_FILES
                 );
             }
-            let agent = source_agent
-                .filter(|agent| looks_like_session_file_for_agent(&entry_path, *agent))
-                .or_else(|| {
-                    SessionFileAgent::from_agent_type(&infer_agent_type_from_path(&entry_path))
-                });
-            if let Some(agent) = agent {
-                discovered.push(DiscoveredSessionFile {
+            let Some(agent) = classify(&entry_path) else {
+                continue;
+            };
+            if agent == SessionFileAgent::AntiGravity {
+                let logs_dir = entry_path.parent().unwrap_or(Path::new("."));
+                if let Some(found) = agy_source::transcript_in_logs_dir(logs_dir, agy_options)? {
+                    discovered.entry(found.transcript.clone()).or_insert(DiscoveredSessionFile {
+                        path: found.transcript,
+                        agent,
+                        lossy_fallback: found.lossy,
+                    });
+                }
+                continue;
+            }
+            discovered
+                .entry(canonical_or_self(&entry_path))
+                .or_insert(DiscoveredSessionFile {
                     path: entry_path,
                     agent,
+                    lossy_fallback: None,
                 });
-            }
         }
     }
+    let mut discovered = discovered.into_values().collect::<Vec<_>>();
     discovered.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(discovered)
+}
+
+fn canonical_or_self(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn should_skip_discovery_dir(path: &Path) -> bool {
@@ -1063,8 +1599,14 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
     let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
     let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or_default();
     match agent {
-        SessionFileAgent::ClaudeCode | SessionFileAgent::Goose => extension == "jsonl",
-        SessionFileAgent::Codex => file_name.ends_with(".rollout.jsonl"),
+        SessionFileAgent::ClaudeCode => extension == "jsonl",
+        SessionFileAgent::Goose => {
+            extension == "jsonl" || file_name == ah_core::agent_paths::GOOSE_SESSIONS_DB_FILE
+        }
+        SessionFileAgent::Codex => {
+            file_name.ends_with(".rollout.jsonl")
+                || (file_name.starts_with("rollout-") && extension == "jsonl")
+        }
         SessionFileAgent::Opencode => {
             file_name == "opencode-stable.db" || extension == "json" || extension == "db"
         }
@@ -1074,7 +1616,7 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
         // `.jsonl` under a qwen chats dir. See QwenSessionWriter STEP-0 notes.
         SessionFileAgent::Qwen => extension == "jsonl",
         SessionFileAgent::Copilot => file_name == "events.jsonl",
-        SessionFileAgent::AntiGravity => file_name == "transcript.jsonl",
+        SessionFileAgent::AntiGravity => agy_source::is_transcript_file_name(file_name),
     }
 }
 
@@ -1141,12 +1683,13 @@ fn native_session_summary(session: &NativeSessionRead) -> NativeSessionSummary {
         cwd: session.timeline.session.cwd.clone(),
         event_count: session.events.len(),
         parsed_event_count: session.timeline.events.len(),
+        skipped_line_count: session.skipped_lines,
+        lossy_fallback: None,
         entry_type_counts,
     }
 }
 
-fn entry_type_name(entry: &ah_agents::session_watchers::SessionEntryType) -> &'static str {
-    use ah_agents::session_watchers::SessionEntryType;
+fn entry_type_name(entry: &SessionEntryType) -> &'static str {
     match entry {
         SessionEntryType::AgentMessage {
             is_thinking: true, ..
@@ -1168,6 +1711,13 @@ fn format_native_session_summary(summary: &NativeSessionSummary) -> String {
     out.push_str(&format!("CWD:           {}\n", summary.cwd.display()));
     out.push_str(&format!("Events:        {}\n", summary.event_count));
     out.push_str(&format!("Parsed events: {}\n", summary.parsed_event_count));
+    out.push_str(&format!("Skipped lines: {}\n", summary.skipped_line_count));
+    if let Some(lossy) = &summary.lossy_fallback {
+        out.push_str(&format!(
+            "Lossy input:   yes ({} is missing)\n",
+            lossy.missing_full.display()
+        ));
+    }
     if !summary.entry_type_counts.is_empty() {
         out.push_str("Entry types:\n");
         for (name, count) in &summary.entry_type_counts {
@@ -1462,6 +2012,27 @@ impl SessionFileAgent {
             SessionFileAgent::Qwen => "qwen",
             SessionFileAgent::Copilot => "copilot",
             SessionFileAgent::AntiGravity => "antigravity",
+        }
+    }
+
+    /// The file names this agent's discovery accepts, phrased for errors.
+    pub fn accepted_session_files(self) -> &'static str {
+        match self {
+            SessionFileAgent::ClaudeCode => {
+                "expected <session-id>.jsonl files (as under ~/.claude/projects/<slug>/)"
+            }
+            SessionFileAgent::Codex => {
+                "expected rollout-<timestamp>-<id>.jsonl or <id>.rollout.jsonl files (as under ~/.codex/sessions/)"
+            }
+            SessionFileAgent::Goose => "expected sessions.db or legacy *.jsonl session files",
+            SessionFileAgent::Opencode => {
+                "expected opencode.db, opencode-stable.db or storage/session/<project>/ses_*.json files"
+            }
+            SessionFileAgent::Grok => "expected chat_history.jsonl files",
+            SessionFileAgent::Gemini => "expected session-*.jsonl files under chats/",
+            SessionFileAgent::Qwen => "expected <session-id>.jsonl files under chats/",
+            SessionFileAgent::Copilot => "expected events.jsonl files under session-state/<id>/",
+            SessionFileAgent::AntiGravity => agy_source::ACCEPTED_TRANSCRIPTS_HINT,
         }
     }
 
@@ -1882,6 +2453,237 @@ mod tests {
         Ok(())
     }
 
+    /// R2: a SQLite file, a non-JSON first line and a mostly unparseable file
+    /// are refused by the sniff; a few bad lines are only counted.
+    #[test]
+    fn jsonl_sniff_refuses_sqlite_non_json_and_mostly_bad_input() {
+        let temp = TempDir::new().expect("temp dir");
+        let write = |name: &str, bytes: &[u8]| {
+            let path = temp.path().join(name);
+            std::fs::write(&path, bytes).expect("write fixture");
+            path
+        };
+        let agent = SessionFileAgent::ClaudeCode;
+
+        let sqlite = write("store.db", b"SQLite format 3\0rest of the header");
+        let err = scan_jsonl_input(&sqlite, agent).expect_err("SQLite is refused");
+        assert!(err.to_string().contains("is a SQLite database"), "{err:#}");
+
+        let prose = write("prose.jsonl", b"\n   \nhello\n{}\n");
+        let err = scan_jsonl_input(&prose, agent).expect_err("non-JSON first line is refused");
+        assert!(
+            err.to_string().contains("(line 3) is not a JSON object"),
+            "{err:#}"
+        );
+
+        let array = write("array.jsonl", b"[1,2]\n{}\n");
+        assert!(
+            scan_jsonl_input(&array, agent).is_err(),
+            "a JSON array is not an entry"
+        );
+
+        let mostly_bad = write("mostly-bad.jsonl", b"{}\nx\ny\n{}\nz\n");
+        let err = scan_jsonl_input(&mostly_bad, agent).expect_err("3 of 5 bad is refused");
+        assert!(
+            err.to_string().contains("3 of 5 non-empty lines"),
+            "{err:#}"
+        );
+
+        let half_bad = write("half-bad.jsonl", b"{}\nx\n{}\ny\n\n");
+        assert_eq!(
+            scan_jsonl_input(&half_bad, agent).expect("exactly half is not more than half"),
+            JsonlScan {
+                non_empty_lines: 4,
+                bad_lines: 2
+            }
+        );
+    }
+
+    /// R2: AntiGravity's sniff refusal points at what R1 accepts.
+    #[test]
+    fn agy_sniff_refusal_names_the_accepted_transcripts() {
+        let temp = TempDir::new().expect("temp dir");
+        let path = temp.path().join("notes.txt");
+        std::fs::write(&path, b"not a transcript\n").expect("write");
+        let err = scan_jsonl_input(&path, SessionFileAgent::AntiGravity).expect_err("refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("transcript_full.jsonl") && message.contains("transcript.jsonl"),
+            "{message}"
+        );
+    }
+
+    /// R2: formats whose native store is SQLite are exempt from sniffing.
+    #[test]
+    fn sqlite_native_stores_are_exempt_from_jsonl_sniffing() {
+        assert!(!reads_jsonl(
+            SessionFileAgent::Opencode,
+            Path::new("/x/.local/share/opencode/opencode.db")
+        ));
+        assert!(!reads_jsonl(
+            SessionFileAgent::Opencode,
+            Path::new("/x/storage/session/p/ses_1.json")
+        ));
+        assert!(!reads_jsonl(
+            SessionFileAgent::Goose,
+            Path::new("/x/goose/sessions/sessions.db")
+        ));
+        assert!(reads_jsonl(
+            SessionFileAgent::Goose,
+            Path::new("/x/goose/sessions/20250101_000000.jsonl")
+        ));
+        for agent in [
+            SessionFileAgent::ClaudeCode,
+            SessionFileAgent::Codex,
+            SessionFileAgent::AntiGravity,
+            SessionFileAgent::Copilot,
+        ] {
+            assert!(
+                reads_jsonl(agent, Path::new("/x/conversations/a.db")),
+                "{agent:?}"
+            );
+        }
+    }
+
+    /// R1: a logs directory with both transcripts is one conversation, listed
+    /// under `transcript_full.jsonl`; one with only `transcript.jsonl` is
+    /// listed as a lossy fallback.
+    #[test]
+    fn agy_discovery_reports_each_conversation_once_preferring_the_full_transcript() {
+        let temp = TempDir::new().expect("temp dir");
+        let brain = temp.path().join(".gemini/antigravity-cli/brain");
+        let both = brain.join("a/.system_generated/logs");
+        let lossy = brain.join("b/.system_generated/logs");
+        std::fs::create_dir_all(&both).expect("mkdir");
+        std::fs::create_dir_all(&lossy).expect("mkdir");
+        for file in ["transcript.jsonl", "transcript_full.jsonl"] {
+            std::fs::write(both.join(file), "{}\n").expect("write");
+        }
+        std::fs::write(lossy.join("transcript.jsonl"), "{}\n").expect("write");
+
+        for agent in [None, Some(SessionFileAgent::AntiGravity)] {
+            let files = discover_session_files(temp.path(), agent).expect("discover");
+            let summary = files
+                .iter()
+                .map(|file| {
+                    (
+                        file.path.file_name().unwrap().to_string_lossy().into_owned(),
+                        file.lossy_fallback.is_some(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                summary,
+                vec![
+                    ("transcript_full.jsonl".to_string(), false),
+                    ("transcript.jsonl".to_string(), true),
+                ],
+                "{agent:?}"
+            );
+        }
+        let strict = discover_session_files_with(
+            temp.path(),
+            Some(SessionFileAgent::AntiGravity),
+            &LazyAgyRoots::new(&[]),
+            AgyResolveOptions { require_full: true },
+        );
+        assert!(
+            strict.is_err(),
+            "--require-full refuses the lossy conversation"
+        );
+    }
+
+    /// `--agent` restricts discovery to that agent's files, so a directory
+    /// with only another agent's files yields nothing, and the convert error
+    /// names what the agent accepts (T7).
+    #[test]
+    fn explicit_agent_discovery_excludes_other_agents_and_names_accepted_files() {
+        let temp = TempDir::new().expect("temp dir");
+        let codex = temp.path().join(".codex/sessions/2026/06/17/rollout-2026-06-17-x.jsonl");
+        std::fs::create_dir_all(codex.parent().unwrap()).expect("mkdir");
+        std::fs::write(&codex, "{}\n").expect("write");
+
+        assert!(
+            discover_session_files(temp.path(), Some(SessionFileAgent::AntiGravity))
+                .expect("discover")
+                .is_empty()
+        );
+        let codex_files =
+            discover_session_files(temp.path(), Some(SessionFileAgent::Codex)).expect("discover");
+        assert_eq!(
+            codex_files.len(),
+            1,
+            "codex 0.128 rollout-*.jsonl names are accepted"
+        );
+
+        let message =
+            no_session_files_error(temp.path(), Some(SessionFileAgent::AntiGravity)).to_string();
+        assert!(
+            message.contains("transcript_full.jsonl or transcript.jsonl under brain/<id>/"),
+            "{message}"
+        );
+    }
+
+    /// Tool results complete the call they belong to, so conversions keep
+    /// tool output; AntiGravity's positional IDs pair the second call of a
+    /// multi-call step with its result too.
+    #[test]
+    fn tool_results_complete_their_calls_in_the_timeline() {
+        let event = |entry_type: SessionEntryType| {
+            SessionFileEvent::new(
+                uuid::Uuid::new_v4().to_string(),
+                entry_type,
+                0,
+                AgentType::AntiGravity,
+            )
+        };
+        let call = |id: &str| {
+            event(SessionEntryType::ToolUse {
+                tool_name: "view_file".to_string(),
+                tool_id: Some(id.to_string()),
+                args: serde_json::json!({}),
+            })
+        };
+        let result = |id: &str, content: &str| {
+            event(SessionEntryType::ToolResult {
+                tool_id: id.to_string(),
+                content: content.to_string(),
+                is_error: false,
+            })
+        };
+        let events = vec![
+            // A call from an earlier step that never gets a result (a
+            // command still running): it must not take a later result.
+            call("agy:0:0"),
+            call("agy:0:1"),
+            result("agy:0:0", "zeroth output"),
+            call("agy:2:0"),
+            call("agy:2:1"),
+            result("agy:2:0", "first output"),
+            result("agy:3:0", "second output"),
+        ];
+        let results = |agent| {
+            events_to_timeline(Path::new("transcript_full.jsonl"), agent, &events)
+                .expect("timeline")
+                .events
+                .into_iter()
+                .map(|event| match event.kind {
+                    ObservedEventKind::ToolExecution { result, .. } => result.content,
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            results(SessionFileAgent::AntiGravity),
+            vec!["zeroth output", "", "first output", "second output"]
+        );
+        // Formats with real call IDs never pair a result with another call.
+        assert_eq!(
+            results(SessionFileAgent::ClaudeCode),
+            vec!["zeroth output", "", "first output", ""]
+        );
+    }
+
     #[test]
     fn explicit_agent_directory_discovery_ignores_unrelated_files() {
         let temp = TempDir::new().expect("temp dir");
@@ -1914,6 +2716,7 @@ mod tests {
         SessionFileConvertArgs {
             input: input.clone(),
             from: Some(SessionFileAgent::ClaudeCode),
+            source: SessionSourceArgs::default(),
             to: SessionFileAgent::Codex,
             output: output.clone(),
             up_to_event_index: None,

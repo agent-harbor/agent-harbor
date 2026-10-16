@@ -48,8 +48,8 @@ use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
 use super::{
-    DEFAULT_POLL_INTERVAL, IncrementalJsonlParser, SessionEntryType, SessionFileEvent,
-    SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
+    DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, SessionEntryType,
+    SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
     reopen_session_file_if_size_changed,
 };
 
@@ -151,6 +151,8 @@ pub struct CodexSessionWatcher {
     running: Arc<AtomicBool>,
     /// Current byte offset in the file
     offset: Arc<AtomicU64>,
+    /// Entries that failed to parse; see [`EntryParseFailures`].
+    parse_failures: Arc<EntryParseFailures>,
     /// Shutdown signal sender
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
@@ -170,6 +172,7 @@ impl CodexSessionWatcher {
             session_path,
             running: Arc::new(AtomicBool::new(false)),
             offset: Arc::new(AtomicU64::new(0)),
+            parse_failures: EntryParseFailures::new(),
             shutdown_tx: None,
         }
     }
@@ -649,6 +652,7 @@ impl CodexSessionWatcher {
         session_path: PathBuf,
         running: Arc<AtomicBool>,
         offset: Arc<AtomicU64>,
+        parse_failures: Arc<EntryParseFailures>,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
         start_from_end: bool,
@@ -757,7 +761,7 @@ impl CodexSessionWatcher {
                                 }
                             }
                             Err(e) => {
-                                warn!("CodexSessionWatcher: Error parsing entry: {}", e);
+                                parse_failures.record("CodexSessionWatcher", None, &e);
                             }
                         }
                     }
@@ -816,12 +820,14 @@ impl SessionFileWatcher for CodexSessionWatcher {
         let session_path = self.session_path.clone();
         let running = self.running.clone();
         let offset = self.offset.clone();
+        let parse_failures = self.parse_failures.clone();
 
         tokio::spawn(async move {
             Self::watch_loop(
                 session_path,
                 running,
                 offset,
+                parse_failures,
                 event_tx,
                 shutdown_rx,
                 start_from_end,
@@ -860,6 +866,10 @@ impl SessionFileWatcher for CodexSessionWatcher {
 
     fn current_offset(&self) -> u64 {
         self.offset.load(Ordering::Relaxed)
+    }
+
+    fn entry_parse_failures(&self) -> Option<Arc<EntryParseFailures>> {
+        Some(Arc::clone(&self.parse_failures))
     }
 }
 

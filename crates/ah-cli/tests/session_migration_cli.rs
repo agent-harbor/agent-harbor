@@ -22,6 +22,12 @@
 //! | `test_t6_*`          | T6   | R5          | M3             |
 //! | `test_t10_*`         | T10  | R5          | M3             |
 //!
+//! The `test_r1_*` and `test_r2_*` tests (M1) cover the parts of R1 and R2
+//! that no trap exercises: bare-ID search and its errors, `--agy-data-dir`,
+//! the `--app_data_dir` of a running `agy`, `--require-full` on `inspect` and
+//! `list`, the CLI-root-only layout `agy` writes by default, the OpenCode
+//! sniffing exemption, and the counted-once parse-failure summary.
+//!
 //! T8 and T9 land with M4. `test_agy_fixture_matches_documented_layout` checks
 //! the fixture itself and passes from M0 on: it is the guard that the trap
 //! tests fail because of the code under test, not because of a broken fixture.
@@ -36,6 +42,10 @@
 //! stamping (R5, T10) has a deterministic installed version to stamp and so
 //! that no test ever runs the real `claude` binary (which would read the
 //! operator's account state). Resuming with the real `claude` is M5's E2E test.
+//! `test_r1_running_agy_app_data_dir_names_a_root` also starts a `/bin/sh`
+//! process whose `argv[0]` is `agy` and whose arguments carry
+//! `--app_data_dir`: launching the real `agy` needs a signed-in account, and
+//! what R1 reads from a running `agy` is only its argument vector.
 //!
 //! The suite is Unix-only: the fixture's `antigravity-cli/brain/<id>` symlink
 //! and the stand-in `claude` script need Unix symlinks and shebang scripts.
@@ -50,7 +60,9 @@ mod failure_log;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use agy_fixture::{AgyConversation, AgyConversationSpec, AgyHome, file_uri, step_status};
+use agy_fixture::{
+    AgyConversation, AgyConversationSpec, AgyHome, AgyLayout, file_uri, step_status,
+};
 use failure_log::FailureLog;
 use serde_json::Value;
 
@@ -133,6 +145,9 @@ impl MigrationEnv {
             .env("PATH", path)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")
+            // `GEMINI_DIR` would point AntiGravity data-root discovery at the
+            // operator's real Gemini home.
+            .env_remove("GEMINI_DIR")
             .output()
             .expect("run ah");
         log.note(&format!("ah {}", args.join(" ")));
@@ -930,4 +945,498 @@ fn test_t10_claude_version_from_installed_claude_not_fixed_default() {
             "T10: --target-version wins"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// R1 — source resolution beyond the traps (M1)
+// ---------------------------------------------------------------------------
+
+/// The paths `ah --json session-file list <args>` reports, resolved.
+fn listed_paths(
+    env: &MigrationEnv,
+    log: &mut FailureLog,
+    label: &str,
+    args: &[&str],
+) -> Vec<PathBuf> {
+    let mut full = vec!["--json", "session-file", "list"];
+    full.extend_from_slice(args);
+    let output = env.ah(log, label, &full);
+    assert!(output.status.success(), "`{label}` must succeed");
+    let mut paths = stdout_json(&output)
+        .as_array()
+        .expect("list --json prints an array")
+        .iter()
+        .map(|item| canonical(Path::new(item["path"].as_str().unwrap_or_default())))
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths
+}
+
+/// `agy` without `--app_data_dir` writes real directories under
+/// `antigravity-cli/` (no symlink). That layout keeps working next to the
+/// symlinked one: every reference form resolves, and each conversation of
+/// both layouts is listed exactly once.
+#[test]
+fn test_r1_cli_root_only_layout_resolves_and_is_listed_once() {
+    let env = MigrationEnv::new();
+    let plain = env.conversation(AgyConversationSpec::new().with_layout(AgyLayout::CliRootOnly));
+    let linked = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r1-cli-root-only");
+    assert!(
+        plain.brain_dir.starts_with(&env.agy.cli_root)
+            && !std::fs::symlink_metadata(&plain.brain_dir)
+                .expect("brain dir")
+                .file_type()
+                .is_symlink(),
+        "fixture: the CLI-only layout has a real brain dir under antigravity-cli"
+    );
+
+    for (form, input) in [
+        ("bare ID", plain.id()),
+        ("brain/<id>/", path_str(&plain.brain_dir).to_string()),
+        (
+            "conversations/<id>.db",
+            path_str(&plain.db_path).to_string(),
+        ),
+        (
+            "transcript.jsonl",
+            path_str(&plain.transcript_path).to_string(),
+        ),
+    ] {
+        let output = env.ah(
+            &mut log,
+            form,
+            &[
+                "--json",
+                "session-file",
+                "inspect",
+                "--agent",
+                "anti-gravity",
+                &input,
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "inspect of the {form} reference must succeed"
+        );
+        assert_eq!(
+            canonical(Path::new(
+                stdout_json(&output)["path"].as_str().unwrap_or_default()
+            )),
+            canonical(&plain.transcript_full_path),
+            "the {form} reference must resolve to transcript_full.jsonl"
+        );
+    }
+
+    let mut both = vec![
+        canonical(&plain.transcript_full_path),
+        canonical(&linked.transcript_full_path),
+    ];
+    both.sort();
+    assert_eq!(
+        listed_paths(&env, &mut log, "list .gemini", &[path_str(&env.agy.gemini)]),
+        both
+    );
+    assert_eq!(
+        listed_paths(
+            &env,
+            &mut log,
+            "list antigravity-cli",
+            &["--agent", "anti-gravity", path_str(&env.agy.cli_root)]
+        ),
+        both
+    );
+}
+
+/// A bare ID that matches nothing fails listing every root it searched,
+/// including `--agy-data-dir` roots; one that matches distinct transcripts in
+/// two roots fails listing both.
+#[test]
+fn test_r1_bare_id_errors_list_roots_or_matches() {
+    let env = MigrationEnv::new();
+    let mut log = FailureLog::new(SUITE, "r1-bare-id-errors");
+    let extra = env.root.join("extra-agy-root");
+    let missing = uuid::Uuid::new_v4().to_string();
+    let output = env.ah(
+        &mut log,
+        "not-found",
+        &[
+            "session-file",
+            "inspect",
+            "--agent",
+            "anti-gravity",
+            "--agy-data-dir",
+            path_str(&extra),
+            &missing,
+        ],
+    );
+    let text = combined(&output);
+    assert!(!output.status.success(), "an unknown ID must fail");
+    for root in [&env.agy.data_root, &env.agy.cli_root, &extra] {
+        assert!(
+            text.contains(path_str(root)),
+            "the not-found error must list the searched root {}",
+            root.display()
+        );
+    }
+    assert!(text.contains(&missing), "the error names the ID");
+
+    let id = uuid::Uuid::new_v4();
+    let first =
+        env.conversation(AgyConversationSpec::new().conversation_id(id).without_cli_symlink());
+    let second = env.conversation(
+        AgyConversationSpec::new()
+            .conversation_id(id)
+            .with_layout(AgyLayout::CliRootOnly),
+    );
+    let output = env.ah(
+        &mut log,
+        "ambiguous",
+        &[
+            "session-file",
+            "list",
+            "--agent",
+            "anti-gravity",
+            &id.to_string(),
+        ],
+    );
+    let text = combined(&output);
+    assert!(!output.status.success(), "an ID in two roots must fail");
+    for conv in [&first, &second] {
+        assert!(
+            text.contains(path_str(&conv.transcript_full_path)),
+            "the ambiguity error must list the match {}",
+            conv.transcript_full_path.display()
+        );
+    }
+}
+
+/// A conversation under a root that is not a default one is found by bare ID
+/// only with `--agy-data-dir`, and a symlink into that root is followed during
+/// discovery only when the root is known.
+#[test]
+fn test_r1_agy_data_dir_flag_names_a_root() {
+    let env = MigrationEnv::new();
+    let mut log = FailureLog::new(SUITE, "r1-agy-data-dir");
+    let extra = env.root.join("extra-agy-root");
+    let conv =
+        env.conversation(AgyConversationSpec::new().with_layout(AgyLayout::Root(extra.clone())));
+    let id = conv.id();
+
+    let output = env.ah(&mut log, "id-without-flag", &["session-file", "list", &id]);
+    assert!(
+        !output.status.success(),
+        "the ID is not under a default root"
+    );
+    assert_eq!(
+        listed_paths(
+            &env,
+            &mut log,
+            "id-with-flag",
+            &["--agy-data-dir", path_str(&extra), &id]
+        ),
+        vec![canonical(&conv.transcript_full_path)]
+    );
+
+    // A symlink from the CLI root into the extra root.
+    std::os::unix::fs::symlink(&conv.brain_dir, env.agy.cli_root.join("brain").join(&id))
+        .expect("link into the extra root");
+    assert!(
+        listed_paths(
+            &env,
+            &mut log,
+            "scan-without-flag",
+            &[path_str(&env.agy.cli_root)]
+        )
+        .is_empty(),
+        "a symlink to a directory outside every known root is not followed"
+    );
+    assert_eq!(
+        listed_paths(
+            &env,
+            &mut log,
+            "scan-with-flag",
+            &[
+                "--agy-data-dir",
+                path_str(&extra),
+                path_str(&env.agy.cli_root)
+            ]
+        ),
+        vec![canonical(&conv.transcript_full_path)]
+    );
+}
+
+/// Kills the stand-in `agy` when the test ends, pass or fail.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The `--app_data_dir` of a running `agy` that shares the caller's home
+/// names a data root to search for a bare ID.
+#[test]
+fn test_r1_running_agy_app_data_dir_names_a_root() {
+    use std::os::unix::process::CommandExt;
+
+    let env = MigrationEnv::new();
+    let mut log = FailureLog::new(SUITE, "r1-running-agy");
+    let root_name = format!("agy-custom-{}", uuid::Uuid::new_v4().simple());
+    let conv = env.conversation(
+        AgyConversationSpec::new().with_layout(AgyLayout::Root(env.agy.gemini.join(&root_name))),
+    );
+
+    let output = env.ah(
+        &mut log,
+        "before-agy",
+        &["session-file", "list", &conv.id()],
+    );
+    assert!(
+        !output.status.success(),
+        "the custom root is unknown while no agy names it"
+    );
+
+    // A stand-in agy: /bin/sh with argv[0] = agy, kept alive by the `read`
+    // builtin on a pipe that is never written (no child process to leak).
+    let app_data_dir = format!("--app_data_dir={root_name}");
+    let agy = KillOnDrop(
+        Command::new("/bin/sh")
+            .arg0("agy")
+            .args(["-c", "read _; exit 0", "agy", "--hub", &app_data_dir])
+            .stdin(std::process::Stdio::piped())
+            .env("HOME", &env.agy.home)
+            .env_remove("GEMINI_DIR")
+            .spawn()
+            .expect("start the stand-in agy"),
+    );
+    // The process table shows the argv as soon as exec returns; poll briefly.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let found = loop {
+        let output = env.ah(
+            &mut log,
+            "with-agy",
+            &["--json", "session-file", "list", &conv.id()],
+        );
+        if output.status.success() || std::time::Instant::now() > deadline {
+            break output;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    assert!(
+        found.status.success(),
+        "with an agy running with {app_data_dir}, the bare ID must resolve"
+    );
+    let listed = stdout_json(&found);
+    assert_eq!(
+        canonical(Path::new(listed[0]["path"].as_str().unwrap_or_default())),
+        canonical(&conv.transcript_full_path)
+    );
+    drop(agy);
+}
+
+/// `--require-full` applies to `inspect` and `list` as it does to `convert`;
+/// without it, both warn and report the fallback in JSON.
+#[test]
+fn test_r1_require_full_applies_to_inspect_and_list() {
+    let env = MigrationEnv::new();
+    let lossy = env.conversation(AgyConversationSpec::new().without_transcript_full());
+    let mut log = FailureLog::new(SUITE, "r1-require-full");
+    let id = lossy.id();
+
+    for (label, args) in [
+        (
+            "inspect",
+            vec![
+                "--json",
+                "session-file",
+                "inspect",
+                "--agent",
+                "anti-gravity",
+                id.as_str(),
+            ],
+        ),
+        (
+            "list",
+            vec![
+                "--json",
+                "session-file",
+                "list",
+                "--agent",
+                "anti-gravity",
+                id.as_str(),
+            ],
+        ),
+    ] {
+        let output = env.ah(&mut log, label, &args);
+        let text = combined(&output);
+        assert!(
+            output.status.success(),
+            "{label} of a lossy conversation succeeds"
+        );
+        assert!(
+            text.contains("lossy") && text.contains("transcript_full.jsonl"),
+            "{label} warns that the input is lossy, naming transcript_full.jsonl"
+        );
+        let json = stdout_json(&output);
+        let item = if json.is_array() {
+            json[0].clone()
+        } else {
+            json
+        };
+        assert!(
+            item["lossy_fallback"]["missing_full"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("transcript_full.jsonl")),
+            "{label} --json reports the lossy fallback"
+        );
+
+        let mut strict = args.clone();
+        strict.insert(3, "--require-full");
+        let output = env.ah(&mut log, &format!("{label}-require-full"), &strict);
+        assert!(
+            !output.status.success() && combined(&output).contains("transcript_full.jsonl"),
+            "{label} --require-full fails naming transcript_full.jsonl"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R2 — input sniffing beyond the traps (M1)
+// ---------------------------------------------------------------------------
+
+/// A few unparseable lines (not more than half) are skipped and counted once
+/// in the summary; no per-line warning reaches the output.
+#[test]
+fn test_r2_per_line_failures_are_counted_once() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r2-counted-once");
+    let mut text = std::fs::read_to_string(&conv.transcript_full_path).expect("read transcript");
+    for n in 0..3 {
+        text.push_str(&format!("not json, corrupt line {n}\n"));
+    }
+    std::fs::write(&conv.transcript_full_path, text).expect("write transcript");
+
+    let output = env.ah(
+        &mut log,
+        "inspect",
+        &[
+            "--json",
+            "session-file",
+            "inspect",
+            "--agent",
+            "anti-gravity",
+            path_str(&conv.transcript_full_path),
+        ],
+    );
+    let all = combined(&output);
+    assert!(output.status.success(), "a mostly valid transcript parses");
+    assert_eq!(
+        stdout_json(&output)["skipped_line_count"],
+        3,
+        "the three bad lines are counted"
+    );
+    assert_eq!(
+        all.matches("skipped 3 line(s)").count(),
+        1,
+        "the count is reported once"
+    );
+    assert!(
+        !all.contains("Error parsing entry") && !all.contains("JSON parse error"),
+        "no per-line parse warning is logged"
+    );
+}
+
+/// A file whose first non-empty line is not a JSON object is refused before
+/// parsing; a transcript that yields no events is a hard error.
+#[test]
+fn test_r2_non_json_input_and_empty_parses_are_refused() {
+    let env = MigrationEnv::new();
+    let mut log = FailureLog::new(SUITE, "r2-non-json");
+    let plain = env.root.join("notes.jsonl");
+    std::fs::write(&plain, "\n\nplain text, not JSONL\n{\"type\":\"user\"}\n").expect("write");
+    let output = env.ah(
+        &mut log,
+        "non-json",
+        &[
+            "session-file",
+            "inspect",
+            "--agent",
+            "claude-code",
+            path_str(&plain),
+        ],
+    );
+    let text = combined(&output);
+    assert!(!output.status.success(), "a non-JSON first line is refused");
+    assert!(
+        text.contains("first non-empty line (line 3) is not a JSON object"),
+        "the refusal says why"
+    );
+
+    let conv = env.conversation(AgyConversationSpec::new());
+    let scaffolding = std::fs::read_to_string(&conv.transcript_full_path)
+        .expect("read")
+        .lines()
+        .filter(|line| line.contains("\"SYSTEM_MESSAGE\""))
+        .map(|line| format!("{line}\n"))
+        .collect::<String>();
+    assert!(!scaffolding.is_empty(), "fixture has scaffolding lines");
+    std::fs::write(&conv.transcript_full_path, scaffolding).expect("write scaffolding-only");
+    let output = env.ah(
+        &mut log,
+        "zero-events",
+        &[
+            "session-file",
+            "inspect",
+            "--agent",
+            "anti-gravity",
+            path_str(&conv.transcript_full_path),
+        ],
+    );
+    assert!(
+        !output.status.success() && combined(&output).contains("parsed no events"),
+        "a transcript that yields no events is a hard error"
+    );
+}
+
+/// OpenCode's native store is SQLite, so its parser is exempt from the SQLite
+/// refusal that every JSONL parser applies.
+#[test]
+fn test_r2_opencode_sqlite_store_is_not_refused_as_sqlite() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r2-opencode-exempt");
+    let output = env.ah(
+        &mut log,
+        "opencode",
+        &[
+            "session-file",
+            "inspect",
+            "--agent",
+            "opencode",
+            path_str(&conv.db_path),
+        ],
+    );
+    assert!(
+        !combined(&output).contains("is a SQLite database"),
+        "the OpenCode parser must not get the JSONL parsers' SQLite refusal"
+    );
+    let output = env.ah(
+        &mut log,
+        "codex",
+        &[
+            "session-file",
+            "inspect",
+            "--agent",
+            "codex",
+            path_str(&conv.db_path),
+        ],
+    );
+    assert!(
+        !output.status.success() && combined(&output).contains("is a SQLite database"),
+        "control: a JSONL parser does refuse the same file"
+    );
 }

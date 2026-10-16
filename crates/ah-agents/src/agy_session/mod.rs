@@ -4,6 +4,7 @@
 //! AntiGravity session module.
 
 pub mod session_writer;
+pub mod source;
 
 pub use session_writer::{
     AntiGravitySessionWriter, AntiGravityToolCall, AntiGravityTranscriptEntry,

@@ -41,6 +41,7 @@
 //! | Goose | `<goose sessions dir>/sessions.db` (current, shared SQLite/WAL) or legacy `YYYYMMDD_HHMMSS.jsonl` (platform-specific directory; see `ah_core::agent_paths`) |
 //! | Grok Build | `~/.grok/sessions/<encoded-cwd>/<session-uuid>/chat_history.jsonl` |
 //! | OpenCode 1.1.x | `~/.local/share/opencode/storage/session/{projectID}/ses_*.json` |
+//! | AntiGravity (`agy`) | `~/.gemini/<root>/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl` (complete) or `transcript.jsonl` (lossy: long fields elided); `<root>` is `antigravity-cli` by default, else the `--app_data_dir` value (`antigravity-cli/brain/<id>` is then a symlink into it) |
 //!
 //! Note: OpenCode 1.1.x uses a multi-file format where session files only contain
 //! metadata. Message content is stored in separate files under `storage/message/`
@@ -366,6 +367,48 @@ pub enum SessionWatcherError {
 /// Result type for session watcher operations.
 pub type SessionWatcherResult<T> = Result<T, SessionWatcherError>;
 
+/// Counts the entries a line-oriented watcher could not parse.
+///
+/// A live watcher logs each failure as it happens (a corrupt line in a session
+/// being recorded is worth a warning). A one-shot reader such as
+/// `ah session-file inspect` sets [`EntryParseFailures::set_quiet`] instead and
+/// reports the count once in its summary: a file that is mostly unparseable
+/// would otherwise flood the terminal with one warning per line
+/// (`specs/Native-Session-Migration.md` R2).
+#[derive(Debug, Default)]
+pub struct EntryParseFailures {
+    count: std::sync::atomic::AtomicU64,
+    quiet: std::sync::atomic::AtomicBool,
+}
+
+impl EntryParseFailures {
+    /// A fresh counter that logs each failure.
+    pub fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::default())
+    }
+
+    /// Stop logging individual failures; they are still counted.
+    pub fn set_quiet(&self, quiet: bool) {
+        self.quiet.store(quiet, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Count one failure, and log it unless quiet.
+    pub fn record(&self, watcher: &str, offset: Option<u64>, error: &dyn std::fmt::Display) {
+        self.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let offset = offset.map(|offset| format!(" at offset {offset}")).unwrap_or_default();
+        if self.quiet.load(std::sync::atomic::Ordering::Relaxed) {
+            tracing::trace!("{watcher}: Error parsing entry{offset}: {error}");
+        } else {
+            warn!("{watcher}: Error parsing entry{offset}: {error}");
+        }
+    }
+
+    /// Failures recorded so far.
+    pub fn count(&self) -> u64 {
+        self.count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// Trait for session file watchers.
 ///
 /// Each agent type has its own implementation that knows how to parse
@@ -404,6 +447,12 @@ pub trait SessionFileWatcher: Send + Sync {
 
     /// Get the current file offset (bytes read so far).
     fn current_offset(&self) -> u64;
+
+    /// The counter of entries this watcher failed to parse, for watchers that
+    /// parse line by line. `None` for watchers that do not count.
+    fn entry_parse_failures(&self) -> Option<std::sync::Arc<EntryParseFailures>> {
+        None
+    }
 
     /// Whether the watcher has consumed everything the watched source
     /// currently holds.
@@ -835,13 +884,19 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::Qwen;
     }
 
-    // AntiGravity CLI: the transcript mirror lives under the CLI's brain dir,
-    // ~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript.jsonl.
-    // Match on the `antigravity-cli/brain/` segment rather than the whole path
-    // so relocated GEMINI homes and test fixtures still resolve. (`agy` stores
-    // nothing under ~/.antigravity — see
+    // AntiGravity CLI: each conversation has two transcripts,
+    //   <data-root>/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl (complete)
+    //   <data-root>/brain/<conversation-id>/.system_generated/logs/transcript.jsonl      (lossy)
+    // where <data-root> is ~/.gemini/antigravity-cli by default and
+    // ~/.gemini/<value> under `--app_data_dir=<value>` (with
+    // antigravity-cli/brain/<id> then a symlink into it). Match on the
+    // structural tail rather than the root name, which is free-form, and keep
+    // accepting the historical `antigravity-cli/brain/…/transcript.jsonl`
+    // shape. (`agy` stores nothing under ~/.antigravity — see
     // docs/research/AntiGravity-Session-File-Format.md.)
-    if path_str.contains("antigravity-cli/brain/") && path_str.ends_with("transcript.jsonl") {
+    if crate::agy_session::source::is_agy_transcript_path(path)
+        || (path_str.contains("antigravity-cli/brain/") && path_str.ends_with("transcript.jsonl"))
+    {
         return AgentType::AntiGravity;
     }
 
@@ -1081,6 +1136,46 @@ mod tests {
             let result = infer_agent_type_from_path(Path::new(path));
             assert_eq!(result, AgentType::Qwen, "Failed for path: {}", path);
         }
+    }
+
+    /// Both transcripts under both data-root layouts classify as AntiGravity:
+    /// the default `antigravity-cli` root, the `--app_data_dir=antigravity`
+    /// root, and any other `--app_data_dir` name.
+    #[test]
+    fn test_infer_agent_type_antigravity_roots_and_transcripts() {
+        for path in [
+            "/home/user/.gemini/antigravity-cli/brain/6a974f5f-ab37-43c9-954a-a7a8c08405f8/.system_generated/logs/transcript.jsonl",
+            "/home/user/.gemini/antigravity-cli/brain/6a974f5f-ab37-43c9-954a-a7a8c08405f8/.system_generated/logs/transcript_full.jsonl",
+            "/home/user/.gemini/antigravity/brain/6a974f5f-ab37-43c9-954a-a7a8c08405f8/.system_generated/logs/transcript_full.jsonl",
+            "/home/user/.gemini/custom-root/brain/6a974f5f-ab37-43c9-954a-a7a8c08405f8/.system_generated/logs/transcript.jsonl",
+        ] {
+            assert_eq!(
+                infer_agent_type_from_path(Path::new(path)),
+                AgentType::AntiGravity,
+                "{path}"
+            );
+        }
+        for path in [
+            "/home/user/.gemini/antigravity/brain/x/.system_generated/logs/chunks.jsonl",
+            "/home/user/.gemini/antigravity/conversations/6a974f5f-ab37-43c9-954a-a7a8c08405f8.db",
+        ] {
+            assert!(
+                matches!(
+                    infer_agent_type_from_path(Path::new(path)),
+                    AgentType::Unknown(_)
+                ),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_entry_parse_failures_count_whether_quiet_or_not() {
+        let failures = EntryParseFailures::new();
+        failures.record("Test", Some(3), &"bad line");
+        failures.set_quiet(true);
+        failures.record("Test", None, &"bad line");
+        assert_eq!(failures.count(), 2);
     }
 
     #[test]
