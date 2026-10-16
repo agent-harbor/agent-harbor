@@ -81,3 +81,7 @@
 
   - issues/2026-10-14-a-full-suite-run-leaves-a-git-worktree-of-the-agent-harbor-checkout-in-the-users-cache.org
   - issues/2026-10-15-sub-session-reporting-tests-leave-aht-directories-in-home.org
+  - milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org (HL5:
+    "Nothing is written under the real HOME" for managed-credential
+    projection; the Grok proxy-config write above is the same rule for
+    `--llm-api`).
