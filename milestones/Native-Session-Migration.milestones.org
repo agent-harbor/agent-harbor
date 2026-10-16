@@ -2,10 +2,10 @@
 
 * Document
 :PROPERTIES:
-:next_steps: M0 — synthetic AntiGravity fixtures and failing tests for traps T1–T10
+:next_steps: M1 — source resolution and input sniffing (R1, R2): turn test_t1, test_t2, test_t3 and test_t7 in crates/ah-cli/tests/session_migration_cli.rs green
 :last_updated: 2026-10-16
-:current_milestone: M0
-:executive_summary: Planned. Make agent-to-agent session migration (agy → Claude Code first) impossible to get wrong silently.
+:current_milestone: M1
+:executive_summary: M0 done: synthetic agy fixture + 8 trap tests (T1–T7, T10), red by design until M1–M3 land. Next: M1 source resolution.
 :END:
 
 Executor table (old-school tmux fleet campaign, one driver session):
@@ -37,29 +37,75 @@ documented layout.
 
 ** M0: Synthetic AntiGravity fixtures and failing trap tests
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on:
 :complexity: medium
 :END:
 
 *** Deliverables
-- [ ] A fixture builder (test helper, not committed binaries) that creates an
+- [x] A fixture builder (test helper, not committed binaries) that creates an
   AntiGravity data root in a temp dir: =antigravity/brain/<uuid>/.system_generated/logs/{transcript.jsonl,transcript_full.jsonl}=
   (the first with =truncated_fields= elisions), =antigravity/conversations/<uuid>.db=
   (a real SQLite file with =trajectory_metadata_blob= encoding a workspace
   =file://= URI in the same protobuf field the real CLI uses, and a =steps= table
   with statuses), and the =antigravity-cli/brain/<uuid>= symlink.
-- [ ] Transcript content covering user, planner and tool steps, plus schedules
+- [x] Transcript content covering user, planner and tool steps, plus schedules
   in each liveness state: running cron, killed cron (=manage_task kill=), a
   finished one-shot, a running one-shot =TimerCondition= wait, and a running
   background =run_command=.
-- [ ] One CLI integration test per trap T1–T7 and T10, each failing against
+- [x] One CLI integration test per trap T1–T7 and T10, each failing against
   the current code for the documented reason. T8 and T9 tests land with M4.
 
 *** Verification
-- test_name: cargo test -p ah-cli --test session_migration_cli
-  description: The trap tests compile and fail on the current behavior, each with the trap ID in its name
-  status: pending
+- test_name: just test-rust-package-focused ah-cli --test session_migration_cli
+  file: Justfile
+  description: The trap tests compile and fail on the current behavior, each with the trap ID in its name. The dev shell refuses plain `cargo test`; this is the nextest equivalent of `cargo test -p ah-cli --test session_migration_cli`
+  status: passing 2026-10-16; 9 run: the fixture self-check passes and all 8 trap tests fail, each on its trap's documented symptom (the command exits non-zero by design until M3)
+  vacuity_guard: test_agy_fixture_matches_documented_layout passes, so the trap tests fail on the code under test, not on a broken fixture
+- test_name: test_agy_fixture_matches_documented_layout
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: The fixture has both transcripts (only transcript.jsonl carries truncated_fields), a real SQLite store whose trajectory_metadata_blob decodes to the workspace file:// URI, RUNNING and DONE steps, the antigravity-cli symlink, and every liveness-state schedule
+  status: passing 2026-10-16
+
+*** Implementation Details
+The fixture builder is =AgyHome::create(dir)= plus =AgyHome::add_conversation(AgyConversationSpec)=
+in =crates/ah-cli/tests/common/agy_fixture.rs=. Tests include it with
+=#[path = "common/agy_fixture.rs"] mod agy_fixture;=. Spec knobs:
+=without_workspace=, =with_workspaces(n)=, =with_workspace_paths= (recorded,
+not created), =without_transcript_full=, =without_truncated_transcript=,
+=without_database=, =without_cli_symlink=, =first_user_marker=,
+=conversation_id=, and =with_stale_transcript_statuses= (the transcript says
+=RUNNING= where =steps.status= says =DONE=, for R7's "prefer the database"
+rule). =AgyConversation= exposes every path, the workspaces,
+=first_user_marker=, =full_only_marker= (text only =transcript_full.jsonl=
+carries) and =live_state= (task ID, cron or duration, =TimerCondition=,
+prompt/command, call step for each of the five liveness states), so M4 and M5
+assert against it instead of hard-coding.
+
+Confirmed against a local =agy= 1.3.6 install, structure only (no content
+copied): the SQLite DDL is the one =agy= creates, verbatim.
+=trajectory_metadata_blob.data= (row =main=) is
+=exa.cortex_pb.CortexTrajectoryMetadata=. Field numbers come from the
+descriptor embedded in the binary: 1 = =repeated CortexWorkspaceMetadata
+workspaces= (its field 1 = =workspace_folder_absolute_uri=, a =file://= URI),
+7 = =repeated string workspace_uris= (same URI), 6 = =root_conversation_id=
+(the conversation ID), 18 = =project_id=. =steps.status= is
+=CortexStepStatus= (2 = RUNNING, 3 = DONE, 6 = CANCELED). =steps.step_type= is
+=CortexStepType= (14 = USER_INPUT, 15 = PLANNER_RESPONSE, 21 = RUN_COMMAND,
+132 = GENERIC). The fixture writes the protobuf with =prost= derive structs
+that mirror those field numbers.
+
+Intentionally failing tests: no pre-commit or pre-push hook runs Rust tests,
+and CI runs only on pull requests to =dev= (=.github/workflows/ci.yml=), not on
+pushes to =agents=. So the red target blocks nothing locally. It does not hide
+either: the tests carry no =#[ignore]= or =should_panic=. The complete suite at the next
+=agents= → =dev= promotion will report these 8 failures unless M1–M3 land
+first. Each trap test's later-milestone verification entry is =failing= until
+then.
+
+*** Key Source Files
+- crates/ah-cli/tests/common/agy_fixture.rs - Synthetic AntiGravity data-root builder (SQLite + protobuf + both transcripts + CLI symlink + liveness-state schedules)
+- crates/ah-cli/tests/session_migration_cli.rs - Fixture self-check and the T1–T7, T10 trap tests
 
 ** M1: Source resolution and input sniffing (R1, R2)
 :PROPERTIES:
@@ -85,17 +131,21 @@ documented layout.
 
 *** Verification
 - test_name: test_t1_agy_db_input_is_rejected_with_transcript_named
-  description: Passing conversations/<id>.db is resolved (convert) or rejected before parsing (inspect --agent with raw parser) with the transcript path in the message
-  status: pending
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: Passing conversations/<id>.db is resolved (convert) or rejected before parsing (inspect --agent with raw parser) with the transcript path in the message; a .db given to another JSONL parser is refused as SQLite; a transcript with more than half of its lines unparseable is a hard error reported once, not per line
+  status: failing 2026-10-16; red by design since M0, turns green with M1
 - test_name: test_t2_full_transcript_preferred_over_truncated
+  file: crates/ah-cli/tests/session_migration_cli.rs
   description: All source reference forms resolve to transcript_full.jsonl; removing it falls back with a lossy warning, and --require-full errors
-  status: pending
+  status: failing 2026-10-16; red by design since M0, turns green with M1
 - test_name: test_t3_symlinked_cli_brain_dir_discovered_once
+  file: crates/ah-cli/tests/session_migration_cli.rs
   description: A directory scan over both roots finds each conversation exactly once
-  status: pending
+  status: failing 2026-10-16; red by design since M0, turns green with M1
 - test_name: test_t7_from_dir_error_names_expected_files
+  file: crates/ah-cli/tests/session_migration_cli.rs
   description: An empty --from anti-gravity directory errors naming transcript_full.jsonl / transcript.jsonl
-  status: pending
+  status: failing 2026-10-16; red by design since M0, turns green with M1
 
 ** M2: Session identity and working directory from the source (R3, R4, R8)
 :PROPERTIES:
@@ -120,11 +170,13 @@ documented layout.
 
 *** Verification
 - test_name: test_t4_session_id_from_conversation_not_file_stem
-  description: Converting transcript_full.jsonl yields sessionId == the conversation UUID, in content and file name
-  status: pending
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: Converting transcript_full.jsonl yields sessionId == the conversation UUID, in content and file name; an explicit Claude Code output file whose stem differs from the session ID is refused
+  status: failing 2026-10-16; red by design since M0, turns green with M2
 - test_name: test_t5_cwd_from_agy_workspace_not_process_cwd
-  description: Running the conversion from an unrelated directory still stamps the fixture's workspace; a fixture without a workspace errors naming --cwd
-  status: pending
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: Running the conversion from an unrelated directory still stamps the fixture's workspace; a fixture without a workspace errors naming --cwd, one with two errors listing both; a recorded workspace that no longer exists errors unless --allow-missing-cwd
+  status: failing 2026-10-16; red by design since M0, turns green with M2
 
 ** M3: =ah session migrate= installs a resumable session (R5)
 :PROPERTIES:
@@ -147,8 +199,14 @@ documented layout.
 
 *** Verification
 - test_name: test_t6_migrate_installs_under_claude_config_dir_slug
+  file: crates/ah-cli/tests/session_migration_cli.rs
   description: The migrated file lands at projects/<slug>/<uuid>.jsonl under a temp CLAUDE_CONFIG_DIR; a second migrate of the same ID refuses
-  status: pending
+  status: failing 2026-10-16; red by design since M0, turns green with M3
+- test_name: test_t10_claude_version_from_installed_claude_not_fixed_default
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: Without --target-version the Claude Code writer stamps the installed claude --version (a stand-in claude on PATH), never 1.0.0; --target-version overrides it
+  status: failing 2026-10-16; red by design since M0 (stamps 1.0.0), turns green with M3
+  allowed_mocks: A stand-in `claude` script that prints a fixed version, so the stamped version is deterministic and the real claude is never run
 - test_name: test_migrate_dry_run_writes_nothing
   description: --dry-run prints the path and resume command and leaves the store untouched
   status: pending
