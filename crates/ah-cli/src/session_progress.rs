@@ -57,10 +57,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ah_notification_routing::{
-    AdmissionAllowlist, AgentEventQueue, AgentSessionProgress, FinishedRun, NotificationEvent,
-    NotificationStore, ResolvedSlowThreshold, Retraction, SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY,
-    SLOW_THRESHOLD_PER_COMMAND_KEY, SlowThresholdInputs, VerifiedConfirmation, VerifiedWithdrawal,
-    register_issue_confirmed_producer, register_m3_producers, resolve_slow_threshold,
+    AdmissionAllowlist, AgentEventQueue, AgentSessionProgress, AntiHaltingChannel, FinishedRun,
+    LandedMilestone, NotificationEvent, NotificationStore, ResolvedSlowThreshold, Retraction,
+    SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY, SLOW_THRESHOLD_PER_COMMAND_KEY, SlowThresholdInputs,
+    VerifiedConfirmation, VerifiedWithdrawal, register_anti_halting_producer,
+    register_issue_confirmed_producer, register_m3_producers, register_workflow_milestone_producer,
+    resolve_slow_threshold,
 };
 use tracing::{debug, warn};
 
@@ -308,6 +310,14 @@ impl ProgressChannel {
         // fail closed at admission, which is the default-deny posture working
         // as intended and is why the end-to-end cell notices.
         register_issue_confirmed_producer(&mut allowlist);
+        // M7: the milestone integrity gate (`ah review milestone`, `ah
+        // milestone complete`) runs in this binary, and the Anti-Halting
+        // Monitor (`ah-command-trace-server`), whose conclusions are class 1,
+        // is linked into it; M10 instantiates the monitor in live command
+        // execution and attaches `Self::anti_halting_channel` to it. Each kind
+        // is armed by its own registrar, because admission follows a detector.
+        register_workflow_milestone_producer(&mut allowlist);
+        register_anti_halting_producer(&mut allowlist);
         let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
         let channel = Self::with_queue(queue, org_id, recipient_session);
         // The workspace feed lives in the same file. Opening it is best-effort:
@@ -381,6 +391,66 @@ impl ProgressChannel {
                 "could not publish session.slow: {error:#}"
             ),
         }
+    }
+
+    /// Publish the one `workflow.milestone_landed` for `landed`.
+    ///
+    /// Best-effort, like [`Self::publish_finished`]: the milestone closed
+    /// whether or not the notification landed, and a gate that reported a
+    /// closed milestone as failed because a line could not be appended would
+    /// be lying about the plan. A failure is logged at `warn`.
+    pub async fn publish_milestone_landed(
+        &self,
+        landed: &LandedMilestone<'_>,
+    ) -> Option<NotificationEvent> {
+        match self
+            .progress
+            .publish_milestone_landed(&self.org_id, &self.recipient_session, landed)
+            .await
+        {
+            Ok(event) => {
+                debug!(
+                    component = "ah-cli",
+                    operation = "session_progress",
+                    event_id = event.id,
+                    recipient_session = %self.recipient_session,
+                    milestone = landed.milestone_id,
+                    "published workflow.milestone_landed"
+                );
+                Some(event)
+            }
+            Err(error) => {
+                warn!(
+                    component = "ah-cli",
+                    operation = "session_progress",
+                    recipient_session = %self.recipient_session,
+                    milestone = landed.milestone_id,
+                    "could not publish workflow.milestone_landed: {error:#}"
+                );
+                None
+            }
+        }
+    }
+
+    /// The class-1 consumer for commands running in `subject_session`,
+    /// publishing into this channel's recipient queue.
+    ///
+    /// Install the Anti-Halting Monitor's `LadderEventForwarder` beside the
+    /// monitor and hand its receiver to [`AntiHaltingChannel::run`]: every
+    /// stall the monitor concludes then reaches this recipient as one
+    /// `stall.concluded` line, and nothing the ladder does on the way does.
+    /// For a command in the agent's **own** session, open the channel with
+    /// [`Self::open`] for that session — [`Self::attach`] resolves the
+    /// *supervising* session, which is the recipient for progress of spawned
+    /// work, not for the agent's own commands.
+    #[must_use]
+    pub fn anti_halting_channel(&self, subject_session: &str) -> AntiHaltingChannel {
+        AntiHaltingChannel::new(
+            self.progress.clone(),
+            self.org_id.clone(),
+            self.recipient_session.clone(),
+            subject_session,
+        )
     }
 
     /// The session whose queue this channel publishes to.

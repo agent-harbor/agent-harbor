@@ -1210,6 +1210,7 @@ dependencies = [
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
  "ah-git-materializer",
+ "ah-hang-diag",
  "ah-identity-provider",
  "ah-ipc",
  "ah-lib-loader",
@@ -2724,6 +2725,8 @@ dependencies = [
 name = "ah-notification-routing"
 version = "0.6.12"
 dependencies = [
+ "ah-command-trace-server",
+ "ah-hang-diag",
  "ah-rest-api-contract",
  "anyhow",
  "async-trait",
@@ -2738,6 +2741,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "shell-words",
  "sqlx",
  "tempfile",
  "thiserror 1.0.69",

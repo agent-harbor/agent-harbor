@@ -66,6 +66,57 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
+
+/**
+ * Announce a milestone the supervisor just accepted on the agent notification
+ * channel, as `workflow.milestone_landed`
+ * (`specs/Agent-Notification-Channel.md` § "2. Progress from sessions this
+ * agent spawned").
+ *
+ * Every engine loop mode closes a milestone through `ah review milestone`,
+ * which announces it itself. This native strategy records an accepted
+ * milestone as completed on its supervisor's decision instead, so it hands
+ * the boundary to `ah milestone announce`, which publishes only for a
+ * milestone the file records as completed and resolves the recipient from the
+ * environment this process inherited from `ah implement` — the agent that
+ * launched the workflow. `AH_BIN` is set by `ah implement` to its own binary;
+ * a driver started any other way announces nothing.
+ *
+ * Best-effort: the milestone is accepted whether or not the announcement
+ * lands, and a failure is logged rather than thrown, because failing a
+ * campaign over a notification would be worse than the silence it replaces.
+ *
+ * @returns whether the announcement command succeeded.
+ */
+export async function announceLandedMilestone(
+  statusFilePath: string,
+  milestoneId: string,
+  log: (message: string) => void,
+  run: (file: string, args: string[]) => Promise<unknown> = (file, args) =>
+    execFileAsync(file, args),
+  ahBinary: string | undefined = process.env['AH_BIN'],
+): Promise<boolean> {
+  // `ah implement` exports its own binary as `AH_BIN` when it launches this
+  // driver. Without it the driver was not launched by a workflow that has a
+  // supervisor to tell — a bare `node dist/cli.js` run, or a test — and an
+  // `ah` found on PATH could be any installation.
+  if (!ahBinary) {
+    log(
+      `Milestone ${milestoneId} accepted; not announced (AH_BIN is unset: not launched by ah implement)`,
+    );
+    return false;
+  }
+  try {
+    await run(ahBinary, ['milestone', 'announce', milestoneId, statusFilePath]);
+    return true;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    log(
+      `Announcing milestone ${milestoneId} on the notification channel failed (non-fatal): ${message}`,
+    );
+    return false;
+  }
+}
 const INTERNAL_SCENARIO_ROLE_KEY = 'scenarioRole';
 const AGENT_OUTPUTS_RELATIVE_DIR = '.ah/loop-state/agent-outputs';
 
@@ -1118,6 +1169,7 @@ export class PlanningStrategy implements ExecutionStrategy {
               currentStatusFile,
               completedMilestoneId,
               nextMilestone.id,
+              log,
             );
             await context.setCurrentMilestone(nextMilestone.id);
             log(`Advanced to milestone ${nextMilestone.id}`);
@@ -1151,6 +1203,7 @@ export class PlanningStrategy implements ExecutionStrategy {
               currentStatusFile,
               completedMilestoneId,
               completedMilestoneId,
+              log,
             );
             await transitionTo('completed', 'All milestones completed', supOutput.decision);
             return {
@@ -1177,6 +1230,7 @@ export class PlanningStrategy implements ExecutionStrategy {
             currentStatusFile,
             currentMilestone.id,
             currentMilestone.id,
+            log,
           );
           await transitionTo('completed', 'Development complete', supOutput.decision);
           return {
@@ -1690,23 +1744,30 @@ export class PlanningStrategy implements ExecutionStrategy {
     await setCurrentMilestoneInFile(statusFilePath, milestoneId);
   }
 
-  /** Persists an accepted milestone status and optional next pointer surgically. */
+  /**
+   * Persists an accepted milestone status and optional next pointer surgically,
+   * then announces the landed milestone (see {@link announceLandedMilestone}).
+   */
   private async persistAcceptedMilestone(
     statusFilePath: string,
     statusFile: StatusFile,
     acceptedMilestoneId: string,
-    nextMilestoneId?: string,
+    nextMilestoneId: string | undefined,
+    log: (message: string) => void,
   ): Promise<void> {
     if (statusFile.wiki) {
       await writeStatusFileToPath(statusFilePath, statusFile);
-      return;
+    } else {
+      await setMilestoneStatusInFile(
+        statusFilePath,
+        acceptedMilestoneId,
+        'completed',
+        nextMilestoneId,
+      );
     }
-    await setMilestoneStatusInFile(
-      statusFilePath,
-      acceptedMilestoneId,
-      'completed',
-      nextMilestoneId,
-    );
+    // Announced only after the file records the milestone as completed:
+    // `ah milestone announce` refuses anything else.
+    await announceLandedMilestone(statusFilePath, acceptedMilestoneId, log);
   }
 
   private async readCoordinatorOutput(

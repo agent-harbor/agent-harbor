@@ -220,6 +220,7 @@ fn record_to_response(record: &FeedbackRequestRecord) -> FeedbackResponse {
         delivery_operation_state: record.delivery_operation_state.clone(),
         response: record.response.clone(),
         comment: record.response_comment.clone(),
+        responded_by: record.responder_user_id.clone(),
         timeout: record.timeout.clone(),
         created_at: record.created_at.clone(),
         updated_at: record.updated_at.clone(),

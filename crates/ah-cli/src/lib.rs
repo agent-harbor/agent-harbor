@@ -609,6 +609,16 @@ pub enum AgentCommands {
         #[command(subcommand)]
         subcommand: agent::issue::IssueCommands,
     },
+    /// Read the evidence behind a concluded stall.
+    ///
+    /// A `stall.concluded` notification carries a reference to the
+    /// Anti-Halting Monitor's evidence bundle, never the bundle itself, so the
+    /// reader decides whether to spend context on it; `show` is the command
+    /// its `follow_up` names.
+    Evidence {
+        #[command(subcommand)]
+        subcommand: agent::evidence::EvidenceCommands,
+    },
     Record(ah_tui::record::RecordArgs),
     Replay(ah_tui::replay::ReplayArgs),
     BranchPoints(ah_tui::record::BranchPointsArgs),

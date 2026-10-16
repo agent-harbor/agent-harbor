@@ -114,6 +114,36 @@ EXAMPLES
   ah milestone complete M2 specs/MVP.milestones.org --run-tests
 ```
 
+When the gate flips the status it also announces the milestone boundary on the agent
+notification channel: one `workflow.milestone_landed` into the queue of the session that
+launched the workflow (resolved like every producer's recipient — `AH_SUPERVISOR_SESSION_ID`,
+then `AH_SESSION_ID`, then a detached run's own session), naming the milestone id, the
+plan file's name and `ah milestone status <plan>` as its `follow_up`. A refused gate, a
+milestone that was already completed, and a run with no session to tell publish nothing.
+`ah review milestone` is the same gate and announces the same way
+([Agent-Notification-Channel.md](../Agent-Notification-Channel.md) § "2. Progress from
+sessions this agent spawned").
+
+### ah milestone announce
+
+```text
+ah milestone announce <ID> [FILE]
+
+DESCRIPTION
+  Announce a milestone the file records as completed on the agent notification
+  channel (`workflow.milestone_landed`). `ah milestone complete` and
+  `ah review milestone` announce the milestone they close by themselves; this is
+  for a workflow that records a milestone's completion without that gate — the
+  native loop driver's planning strategy runs it for every milestone its
+  supervisor accepts. Refused, naming the recorded status, for a milestone the
+  file does not record as completed: nothing landed. A completed milestone with
+  no session to tell is not an error, and says so.
+
+EXIT CODES
+  0   Announced, or completed with nobody to tell
+  1   The milestone is not recorded as completed, or not found
+```
+
 ### ah milestone list
 
 ```text

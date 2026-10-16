@@ -105,6 +105,48 @@ reading it.
 Delivered at the point the monitor concludes a stall, not while it escalates: the
 ladder's intermediate levels are diagnostic detail, not decisions.
 
+| Kind              | Detected by                                                                                                                                         | Why it beats silence                                                                                        |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `stall.concluded` | the Anti-Halting Monitor concluding a stall and persisting its evidence bundle (`conclude_stall`, or its ladder exhausting its deadline extensions) | A stalled command keeps every cheap signal green; only the monitor can tell, and only once it has concluded |
+
+#### How a conclusion becomes one line, and nothing else does (M7)
+
+The vocabulary the monitor and the channel share is `ah_hang_diag::LadderEvent`: every
+monitor event is classified, by one exhaustive match
+(`AntiHaltingEvent::ladder_event`), as an **escalation step** (a deadline extension, a
+diagnostic level starting or completing), the **conclusion**, a **resolution** (the
+command stopped being monitored) or not a ladder event at all. The monitor's
+`LadderEventForwarder` emitter forwards only ladder events, and the channel's consumer
+(`ah_notification_routing::AntiHaltingChannel`) publishes for exactly one of them:
+
+- an escalation step publishes **nothing**;
+- the conclusion publishes **one** `stall.concluded` — `trust: substrate`, summary
+  composed only of substrate-computed fields (the pid, the session, the
+  closed-vocabulary blocked-on category, the diagnostic level reached, whether the
+  evidence was degraded, the elapsed time and the bundle's diagnosis id), and
+  `follow_up: ah agent evidence show <bundle path>`. The bundle itself — command line,
+  output sample, evidence strings, remediation examples — is persisted (redacted) under
+  `[anti_halting] evidence_dir` and stays behind that command, which frames it as
+  external input. If the bundle could not be persisted the stall is still reported,
+  saying so, rather than suppressed (`Agent-Anti-Halting.md` § Safety Invariants 3);
+- a resolution retracts the standing conclusion through the queue's ordinary
+  mechanism, so a reader that already drained it is told by an event carrying
+  `supersedes`.
+
+`correlation_id` is the monitored command **instance** (a monitor-assigned id, never the
+pid, which the OS recycles), so re-concluding one stuck command is one line and a later
+command that inherits the pid is a fresh one.
+
+**Delivery mode.** Every conclusion records how it reaches the agent
+(`ah_hang_diag::StallDelivery`): `monitor` publishes as above; `in_band` publishes
+nothing, because the auto-backgrounding takeover already returned the `[AH-ANTI-HALT]`
+block in the command's tool result and a second copy on the queue would be a duplicate.
+Resolving `[anti_halting.process_timeouts] mode` against the agent's capability record,
+the in-band takeover itself and the periodic backoff reminders are M11 of
+[`milestones/2026-09-26-Agent-Notification-Channel.milestones.org`](../milestones/2026-09-26-Agent-Notification-Channel.milestones.org);
+they plug in by setting that field and by registering their own kind, and change
+nothing here.
+
 **Choosing between `ah agent monitor` and auto-backgrounding for process timeouts:**
 While `ah agent monitor` is always bootstrapped at session start as the general
 notification channel (see § [Lifecycle](#lifecycle)), how a non-terminating or
@@ -151,11 +193,21 @@ can decide, across arbitrary sessions, that a resource is "at risk". A category
 that cannot be implemented leaves each publisher to interpret it, which is exactly
 how this channel would fill up.
 
-| Kind                        | Detected by                                                              | Why it beats silence                                                                          |
-| --------------------------- | ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------- |
-| `session.finished`          | the session reaching a terminal state (succeeded/failed/cancelled)       | The parent is otherwise polling, or worse acting on the assumption that work is still running |
-| `session.slow`              | elapsed wall time passing a per-command soft threshold                   | A nudge to go and check; the parent cannot tell slow from stuck from outside                  |
-| `workflow.milestone_landed` | a multi-session workflow declaring a milestone boundary (`ah implement`) | The parent's next decision depends on it, and the workflow already knows the boundary         |
+| Kind                        | Detected by                                                                                                                                                          | Why it beats silence                                                                          |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `session.finished`          | the session reaching a terminal state (succeeded/failed/cancelled)                                                                                                   | The parent is otherwise polling, or worse acting on the assumption that work is still running |
+| `session.slow`              | elapsed wall time passing a per-command soft threshold                                                                                                               | A nudge to go and check; the parent cannot tell slow from stuck from outside                  |
+| `workflow.milestone_landed` | a multi-session workflow declaring a milestone boundary (`ah implement`) — the milestone integrity gate (`ah review milestone` / `ah milestone complete`) closing it | The parent's next decision depends on it, and the workflow already knows the boundary         |
+
+`workflow.milestone_landed` is published by the gate every `ah implement` loop mode
+closes a milestone through — the fixed loops run `ah review milestone`, the agentic
+supervisor is instructed to, and an authored program runs `ah milestone complete`, the
+same function — at the moment it flips `:status:` to `completed`, and never for a gate
+that refused. Its recipient is resolved like every producer's (§ "Whose queue a producer
+publishes to"); it names the milestone id, the plan file's name and the workflow run's
+session when there is one, never the milestone's title or deliverable text (plan prose),
+and its `follow_up` is `ah milestone status <plan>`. `correlation_id` is the milestone in
+its plan, so a re-run gate refreshes the one line.
 
 `session.slow` is a **soft timeout**, not a diagnosis: it says "this has run longer
 than expected, look at it", and deliberately does not try to decide why. That
@@ -510,10 +562,26 @@ responded, which request they responded to, and the command that retrieves it:
 {
   "kind": "feedback.responded",
   "summary": "alice has responded to feedback request fb_01JD8Z",
-  "follow_up": "ah feedback show fb_01JD8Z",
+  "follow_up": "ah feedback show fb_01JD8Z --task task_01JD8Y",
   "trust": "substrate"
 }
 ```
+
+The three kinds, each with a detector and a retrieval command (M7):
+
+| Kind                     | Published when                                                                                                                                    | `follow_up`                                 |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| `feedback.responded`     | the durable inbox finalizes an answer to a feedback request the session parked (a human's or the Manager's)                                       | `ah feedback show <id> --task <task>`       |
+| `manager.corrected`      | the durable inbox finalizes a delivery the Manager Agent sent the session (a correction or redirection)                                           | `ah session delivery <session> <operation>` |
+| `notification.responded` | `/respond` records a human's response to a notification the session raised (`ah agent command message` to a person), and no `--await` consumed it | `ah agent command reply <notification>`     |
+
+The two delivery kinds are published from the one projection step every finalization path
+of the durable inbox converges on, at finalization rather than acceptance — so the pointer
+exists exactly when the content it points at does — and keyed by the request, so a replay
+refreshes one entry. The responder is an authenticated identity or a substrate-chosen role
+("the Manager Agent", "a human (no authenticated identity)"), never a display name the
+responder typed, and every id is validated as a plain identifier: a pointer whose id would
+carry a framing hazard is refused, not composed.
 
 The human's words are **not** in the event. That single property removes the
 injection surface from this class rather than mitigating it: untrusted content
@@ -1088,12 +1156,9 @@ organization was read from the request instead of the authenticated context.
 - The proxy first-response monitor bootstrap (§ [Proxy first-response monitor bootstrap](#proxy-first-response-monitor-bootstrap)) that intercepts the session's initial LLM request to synthesize the background `ah agent monitor` tool call for agents whose capability record declares a background stream watcher.
 - Active Proxy (`proxy-inject`) and TUI (`inject-next-turn`) queue readers for agents that cannot tail a background stream (M5–M6). Until M5 ships, nothing pushes events into a session whose hook tier degrades to `proxy-inject`: they stay in the queue for an agent that reads `ah agent monitor` itself. The hook-mediated (`native-hook`) reader shipped in M4 (§ "Hook-mediated delivery").
 - The hook drains the queue by writing the daemon database from inside the agent's sandbox. In the static Linux sandbox posture that write is default-denied, so a statically sandboxed Codex or Gemini CLI session gets no hook delivery: every run answers `{}` and logs the failure. Its events wait for an `ah agent monitor` reader. A drain endpoint bound outside the sandbox, shaped like the supervisor channel's append-only endpoint, would close this gap.
-- Class 1 anti-halting stall/timeout producer integration and configurable/capability-gated delivery between `ah agent monitor` and `[AH-ANTI-HALT]` auto-backgrounding (M7, M9).
+- Class 1 runtime wiring: the Anti-Halting Monitor is not yet instantiated in live command execution (`CommandTraceBridge`, the REST executor — M10), so no production process emits a conclusion yet; and the configurable/capability-gated choice between `ah agent monitor` delivery with backoff reminders and `[AH-ANTI-HALT]` auto-backgrounding (`[anti_halting.process_timeouts]`, M11). The class-1 producer, the conclusion signal and its evidence reference are shipped (M7) and are what those milestones attach.
 
-`SinkKind::AgentSession`, `ah agent monitor`, the `native-hook` reader (`ah agent notification-hook`), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, and `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`) are shipped. `workflow.milestone_landed`
-remains unimplemented — its detector is `ah implement`'s milestone boundary — and
-is deliberately **not** registered, because an admitted kind with no detector
-behind it is the shape of accumulation the allowlist exists to make visible.
+`SinkKind::AgentSession`, `ah agent monitor`, the `native-hook` reader (`ah agent notification-hook`), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
 
 ## Cross-links
 

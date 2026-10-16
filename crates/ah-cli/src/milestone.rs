@@ -81,6 +81,23 @@ pub enum MilestoneCommands {
         run_tests: bool,
     },
 
+    /// Announce a milestone the file records as completed, on the agent
+    /// notification channel (`workflow.milestone_landed`).
+    ///
+    /// `complete` (and `ah review milestone`) announce the milestone they
+    /// close by themselves. This is for a workflow that records a milestone's
+    /// completion without that gate — the native loop driver's planning
+    /// strategy accepts a milestone on its supervisor's decision — so its
+    /// boundary reaches the agent that launched it all the same. It refuses a
+    /// milestone the file does not record as completed: nothing landed.
+    Announce {
+        /// Milestone ID to announce (e.g. `M2`).
+        id: String,
+
+        /// Milestone file (auto-discovers if omitted).
+        file: Option<PathBuf>,
+    },
+
     /// List milestones and their status
     List {
         /// Milestone file to list (auto-discovers if omitted)
@@ -116,6 +133,9 @@ pub async fn run(args: &MilestoneArgs, repo_root: &Path) -> anyhow::Result<()> {
             file,
             run_tests,
         } => complete_milestone(id, file.as_deref(), repo_root, *run_tests).await,
+        MilestoneCommands::Announce { id, file } => {
+            announce_milestone(id, file.as_deref(), repo_root).await
+        }
         MilestoneCommands::List { file } => list_milestones(file.as_deref(), repo_root),
         MilestoneCommands::Status { file } => show_status(file.as_deref(), repo_root),
     }
@@ -499,6 +519,97 @@ pub async fn complete_milestone(
     // All gates passed — flip :status: to completed via the surgical writer.
     set_milestone_status_on_disk(&path, id, "completed")?;
     println!("\nAll gates passed. Milestone {id} status set to `completed`.");
+
+    // The milestone boundary is news for whoever launched the workflow.
+    publish_milestone_landed(&path, id).await;
+    Ok(())
+}
+
+/// Publish `workflow.milestone_landed` for milestone `id` of `plan`, which
+/// the gate just closed (`specs/Agent-Notification-Channel.md` § "2. Progress
+/// from sessions this agent spawned").
+///
+/// ## Why here
+///
+/// This gate is the one milestone boundary every `ah implement` loop mode
+/// closes through: the fixed loops run `ah review milestone`, the agentic
+/// supervisor is instructed to, and an authored program calls
+/// `ah milestone complete` — both of which are this function. Publishing at
+/// the flip, and only after it, means the event exists exactly when the plan
+/// says the milestone is completed, never for a gate that refused.
+///
+/// ## Whose queue
+///
+/// Resolved the way every producer resolves it
+/// ([`crate::session_progress::resolve_recipient_session`]): the supervising
+/// session a launcher displaced, else the enclosing `AH_SESSION_ID` — the
+/// agent that launched `ah implement`, whose environment the loop and its
+/// gate inherit — else the workflow run's own registered session when it is a
+/// detached run. Nothing names one when a person closes a milestone from a
+/// plain shell, and then nothing is published.
+///
+/// Best-effort: the milestone is closed whether or not a line was appended.
+/// Returns the session the event was published to, if it was.
+async fn publish_milestone_landed(plan: &Path, id: &str) -> Option<String> {
+    let run_session = crate::detach::detached_child_session_id();
+    let channel = crate::session_progress::ProgressChannel::attach(run_session.as_deref()).await?;
+    let plan = std::path::absolute(plan).unwrap_or_else(|_| plan.to_path_buf());
+    if let Some(event) = channel
+        .publish_milestone_landed(&ah_notification_routing::LandedMilestone {
+            milestone_id: id,
+            plan: &plan,
+            run_session: run_session.as_deref(),
+        })
+        .await
+    {
+        tracing::info!(
+            component = "ah-cli",
+            operation = "milestone_complete",
+            milestone = id,
+            recipient_session = channel.recipient_session(),
+            event_id = event.id,
+            "announced the landed milestone on the notification channel"
+        );
+        return Some(channel.recipient_session().to_string());
+    }
+    None
+}
+
+/// `ah milestone announce <ID> [FILE]`: publish `workflow.milestone_landed`
+/// for a milestone the file records as completed.
+///
+/// The substrate check is the file: an announcement of a milestone that is
+/// not recorded as completed is refused, naming its recorded status, so a
+/// caller cannot announce a boundary that did not happen. A milestone that is
+/// completed but has no session to tell is not an error — it is the ordinary
+/// case of a workflow run from a plain shell — and says so.
+pub async fn announce_milestone(
+    id: &str,
+    file: Option<&Path>,
+    repo_root: &Path,
+) -> anyhow::Result<()> {
+    let path = resolve_milestone_file(file, repo_root)?;
+    let milestones = parse_milestones_from_file(&path)?;
+    let target = milestones
+        .iter()
+        .find(|m| m.id == id)
+        .ok_or_else(|| anyhow::anyhow!("Milestone {id} not found in {}", path.display()))?;
+    if target.status != "completed" && target.status != "done" {
+        anyhow::bail!(
+            "milestone {id} is recorded as `{}` in {}, not completed: there is no landed \
+             milestone to announce",
+            target.status,
+            path.display()
+        );
+    }
+    match publish_milestone_landed(&path, id).await {
+        Some(recipient) => println!("Announced milestone {id} to session {recipient}."),
+        None => println!(
+            "Milestone {id} is completed; no session to notify (neither \
+             AH_SUPERVISOR_SESSION_ID nor AH_SESSION_ID names one, or its database is \
+             unavailable)."
+        ),
+    }
     Ok(())
 }
 

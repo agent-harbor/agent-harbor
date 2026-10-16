@@ -29,9 +29,13 @@
 
 pub mod agent_admission;
 pub mod agent_event;
+pub mod agent_event_pointer;
 pub mod agent_event_queue;
+pub mod agent_session_anti_halting;
+pub mod agent_session_inbound;
 pub mod agent_session_producers;
 pub mod agent_session_records;
+pub mod agent_session_workflow;
 pub mod builtin;
 pub mod fan_out_parent;
 pub mod handlers;
@@ -50,7 +54,24 @@ pub use agent_admission::{AdmissionAllowlist, AdmissionClass, AdmissionError};
 pub use agent_event::{
     EventId, EventKind, EventKindError, EventSeverity, NO_EVENT_SEEN, NewEvent, NotificationEvent,
 };
+pub use agent_event_pointer::{
+    MAX_POINTER_ID_CHARS, PointerId, PointerIdError, Responder, shell_quoted_path,
+};
 pub use agent_event_queue::{AgentEventQueue, Drained, QueueError, RETRACTION_SOURCE, Retraction};
+pub use agent_session_anti_halting::{
+    AntiHaltingChannel, EVIDENCE_SHOW_COMMAND, LadderOutcome, STALL_CONCLUDED, evidence_follow_up,
+    register_anti_halting_producer, stall_concluded_event, stall_concluded_kind,
+    stall_concluded_summary, stall_correlation_id,
+};
+pub use agent_session_inbound::{
+    AnsweredFeedback, AnsweredNotification, FEEDBACK_RESPONDED, INBOUND_MESSAGE_SOURCE,
+    InboundPublishError, MANAGER_CORRECTED, ManagerCorrection, NOTIFICATION_RESPONDED,
+    feedback_responded_event, feedback_responded_kind, feedback_show_command,
+    inbound_message_publisher, manager_corrected_event, manager_corrected_kind,
+    notification_reply_command, notification_responded_event, notification_responded_kind,
+    publish_response_to_raising_session, raising_session, register_inbound_message_producers,
+    session_delivery_command,
+};
 pub use agent_session_producers::{
     AgentSessionProgress, ArtifactName, ArtifactNameError, ConfirmationClaim, ConfirmationRefusal,
     ConfirmationWorkspace, ConfirmedArtifact, DEFAULT_SLOW_THRESHOLD, FinishedRun, ISSUE_CONFIRMED,
@@ -67,6 +88,10 @@ pub use agent_session_producers::{
 pub use agent_session_records::{
     AgentSessionRecords, ResolvedAgentSession, STATUS_FINISHED, STATUS_RECLAIMED, SessionLifecycle,
     SessionRecordError, SqliteAgentSessionRecords, lifecycle_of_status,
+};
+pub use agent_session_workflow::{
+    LandedMilestone, WORKFLOW_MILESTONE_LANDED, milestone_landed_event, milestone_status_command,
+    register_workflow_milestone_producer, workflow_milestone_landed_kind,
 };
 pub use builtin::{BUILTIN_OWNER_ID, BUILTIN_TENANT_ID, builtin_routes};
 pub use fan_out_parent::{

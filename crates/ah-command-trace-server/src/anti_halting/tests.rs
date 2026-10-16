@@ -14,11 +14,15 @@ use tokio::sync::mpsc;
 /// Test that anti-halt triggers diagnosis on timeout.
 #[test]
 fn test_anti_halt_triggers() {
+    // An exhausted ladder concludes the stall and persists its evidence
+    // bundle; keep that out of the source tree.
+    let evidence = tempfile::tempdir().expect("evidence dir");
     // Create a monitor with a very short timeout for testing
     let config = AntiHaltingConfig::default()
         .with_initial_timeout(Duration::from_millis(10))
         .with_progress_aware(false) // Disable progress extension for deterministic test
-        .with_max_timeout_extensions(0); // No extensions
+        .with_max_timeout_extensions(0) // No extensions
+        .with_evidence_dir(evidence.path());
 
     let mut monitor = AntiHaltingMonitor::new(config);
 
@@ -306,4 +310,279 @@ fn test_config_conversions() {
     // Test stall detector config conversion
     let stall_config = config.to_stall_detector_config();
     assert_eq!(stall_config.stall_timeout, Duration::from_secs(120));
+}
+
+// ---------------------------------------------------------------------------
+// The escalation ladder's conclusion (Agent Notification Channel M7)
+// ---------------------------------------------------------------------------
+
+/// A monitor wired the way the notification channel wires it: every event
+/// goes through the production [`LadderEventForwarder`], so what arrives on
+/// the receiver is exactly what the class-1 consumer would see.
+fn monitor_with_ladder(
+    config: AntiHaltingConfig,
+) -> (
+    AntiHaltingMonitor,
+    tokio::sync::mpsc::UnboundedReceiver<ah_hang_diag::LadderEvent>,
+) {
+    let (forwarder, ladder) = LadderEventForwarder::channel();
+    let mut monitor = AntiHaltingMonitor::new(config);
+    monitor.set_event_emitter(Arc::new(forwarder));
+    (monitor, ladder)
+}
+
+fn drain_ladder(
+    ladder: &mut tokio::sync::mpsc::UnboundedReceiver<ah_hang_diag::LadderEvent>,
+) -> Vec<ah_hang_diag::LadderEvent> {
+    let mut events = Vec::new();
+    while let Ok(event) = ladder.try_recv() {
+        events.push(event);
+    }
+    events
+}
+
+/// Every regular file under `root`, recursively.
+fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read evidence dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+/// Concluding a stall persists the **redacted** bundle at an absolute path
+/// and emits exactly one conclusion that references it — and a second
+/// conclusion for the same command writes and emits nothing.
+#[test]
+fn test_conclude_stall_persists_a_redacted_bundle_and_concludes_once() {
+    use ah_hang_diag::{
+        BlockedCategory, Classification, DiagnosticLevel, HangEvidenceBundle, LadderEvent,
+    };
+
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    let (mut monitor, mut ladder) =
+        monitor_with_ladder(AntiHaltingConfig::default().with_evidence_dir(evidence.path()));
+    monitor.start_command(4242, "npm init").expect("start");
+    let command_id = monitor.active_command_id().expect("command id").to_string();
+    drain_ladder(&mut ladder);
+
+    let bundle = HangEvidenceBundle::new(
+        4242,
+        Classification::new(BlockedCategory::Interactive, 0.95)
+            .with_evidence("prompt printed: API_KEY=sk-live-0123456789abcdef0123"),
+    )
+    .with_diagnostic_level(DiagnosticLevel::L1);
+    let diagnosis_id = bundle.diagnosis_id.clone();
+
+    let conclusion = monitor.conclude_stall(bundle).expect("conclude");
+    assert_eq!(conclusion.diagnosis_id, diagnosis_id);
+    assert_eq!(conclusion.subject.command_id, command_id);
+    assert_eq!(conclusion.category, BlockedCategory::Interactive);
+    let path = conclusion.bundle_path.clone().expect("the bundle was persisted");
+    assert!(
+        path.is_absolute(),
+        "the reference must resolve from any cwd: {path:?}"
+    );
+    let stored = std::fs::read_to_string(&path).expect("read the persisted bundle");
+    assert!(stored.contains(&diagnosis_id));
+    assert!(
+        !stored.contains("sk-live-0123456789abcdef0123"),
+        "the bundle is redacted before it is persisted: {stored}"
+    );
+
+    assert_eq!(
+        drain_ladder(&mut ladder),
+        vec![LadderEvent::Concluded(conclusion.clone())],
+        "exactly one ladder event, and it is the conclusion",
+    );
+
+    // A second conclusion for the same command is not a second report: it
+    // answers the first conclusion, writes no second bundle and emits nothing.
+    let again = monitor
+        .conclude_stall(HangEvidenceBundle::new(4242, Classification::unknown()))
+        .expect("conclude again");
+    assert_eq!(again, conclusion, "the first conclusion stands");
+    let bundles: Vec<_> = walk_files(evidence.path());
+    assert_eq!(bundles.len(), 1, "one bundle on disk: {bundles:?}");
+    assert!(
+        drain_ladder(&mut ladder).is_empty(),
+        "and nothing is emitted the second time"
+    );
+
+    // Stopping the command resolves the conclusion it had.
+    monitor.stop_command(None).expect("stop");
+    assert_eq!(
+        drain_ladder(&mut ladder),
+        vec![LadderEvent::Resolved {
+            subject: conclusion.subject.clone()
+        }],
+    );
+}
+
+/// A bundle that cannot be persisted does not suppress the conclusion: the
+/// stall is reported with no reference rather than not at all.
+#[test]
+fn test_an_unpersistable_bundle_still_concludes_without_a_reference() {
+    use ah_hang_diag::{Classification, HangEvidenceBundle, LadderEvent};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    // A regular file where the evidence directory should be.
+    let blocked = dir.path().join("not-a-directory");
+    std::fs::write(&blocked, b"occupied").expect("write blocker");
+    let (mut monitor, mut ladder) =
+        monitor_with_ladder(AntiHaltingConfig::default().with_evidence_dir(&blocked));
+    monitor.start_command(7, "sleep 1000").expect("start");
+    drain_ladder(&mut ladder);
+
+    let conclusion = monitor
+        .conclude_stall(HangEvidenceBundle::new(7, Classification::unknown()))
+        .expect("the conclusion survives the persistence failure");
+    assert!(conclusion.bundle_path.is_none());
+    assert_eq!(
+        drain_ladder(&mut ladder),
+        vec![LadderEvent::Concluded(conclusion)]
+    );
+}
+
+/// The ladder exhausting its extensions is the monitor's conclusion: the
+/// `Kill` check concludes — once — while every earlier check only escalates.
+#[test]
+fn test_an_exhausted_ladder_concludes_once() {
+    use ah_hang_diag::LadderEvent;
+
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    let (mut monitor, mut ladder) = monitor_with_ladder(
+        AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_millis(5))
+            .with_progress_aware(false)
+            .with_max_timeout_extensions(0)
+            .with_evidence_dir(evidence.path()),
+    );
+    monitor.start_command(99, "sleep 1000").expect("start");
+    drain_ladder(&mut ladder);
+    std::thread::sleep(Duration::from_millis(20));
+
+    let first = monitor.check_hang_conditions().expect("check").expect("past deadline");
+    assert_eq!(first.action, HangAction::Kill);
+    let conclusion = first.conclusion.expect("the exhausted ladder concluded");
+    assert!(conclusion.degraded, "no engine ran, and the bundle says so");
+    assert!(conclusion.bundle_path.as_ref().is_some_and(|path| path.exists()));
+
+    let second = monitor.check_hang_conditions().expect("check").expect("still stuck");
+    assert_eq!(second.action, HangAction::Kill);
+    assert!(second.conclusion.is_none(), "a stall is concluded once");
+
+    let events = drain_ladder(&mut ladder);
+    assert_eq!(
+        events.iter().filter(|event| event.is_conclusion()).count(),
+        1,
+        "{events:?}"
+    );
+    assert!(matches!(events.last(), Some(LadderEvent::Concluded(_))));
+}
+
+/// Every monitor event is classified for the ladder, and only the
+/// conclusion is a conclusion. Pins the exhaustive mapping a new variant must
+/// pass through.
+#[test]
+fn test_every_monitor_event_is_classified_for_the_ladder() {
+    use ah_hang_diag::{
+        Classification, EscalationStep, HangEvidenceBundle, LadderEvent, StallConclusion,
+        StallDelivery, StallSubject,
+    };
+
+    let escalating = [
+        AntiHaltingEvent::diagnostic_started(1, 2),
+        AntiHaltingEvent::diagnostic_complete(1, "INTR", 0.4, true),
+        AntiHaltingEvent::timeout_extended(1, "output activity", 10, 3),
+    ];
+    for event in &escalating {
+        assert!(
+            matches!(
+                event.ladder_event(),
+                Some(LadderEvent::Escalating { pid: 1, .. })
+            ),
+            "{event:?} is an escalation step"
+        );
+    }
+    assert_eq!(
+        AntiHaltingEvent::diagnostic_started(1, 2).ladder_event(),
+        Some(LadderEvent::Escalating {
+            pid: 1,
+            step: EscalationStep::DiagnosisStarted {
+                level: ah_hang_diag::DiagnosticLevel::L2
+            },
+        })
+    );
+
+    let not_ladder = [
+        AntiHaltingEvent::output_truncated(1, 5, 50, None),
+        AntiHaltingEvent::feedback_generated("stuck", "Process stuck", true),
+        AntiHaltingEvent::process_terminated(1, "timeout", Some(9)),
+        AntiHaltingEvent::loop_detected("command_loop", 5, "git status"),
+        AntiHaltingEvent::stall_detected("analysis_paralysis", 300),
+        StallIncident::open("ses", "interactive").resume_confirmed(),
+        AntiHaltingEvent::ProgressMonitoringStarted {
+            pid: 1,
+            command_id: "cmd-1".into(),
+            timeout_secs: 30,
+            timestamp_secs: 0,
+        },
+        // A stop serialized before command ids existed resolves nothing.
+        AntiHaltingEvent::ProgressMonitoringStopped {
+            pid: 1,
+            command_id: String::new(),
+            reason: "stopped".into(),
+            timestamp_secs: 0,
+        },
+    ];
+    for event in &not_ladder {
+        assert_eq!(
+            event.ladder_event(),
+            None,
+            "{event:?} is not a ladder event"
+        );
+    }
+
+    let subject = StallSubject::new("cmd-1", 1);
+    assert_eq!(
+        AntiHaltingEvent::ProgressMonitoringStopped {
+            pid: 1,
+            command_id: "cmd-1".into(),
+            reason: "stopped".into(),
+            timestamp_secs: 0,
+        }
+        .ladder_event(),
+        Some(LadderEvent::Resolved {
+            subject: subject.clone()
+        })
+    );
+    let conclusion = StallConclusion::from_bundle(
+        subject,
+        &HangEvidenceBundle::new(1, Classification::unknown()),
+        None,
+        Duration::ZERO,
+        StallDelivery::Monitor,
+    );
+    let concluded = AntiHaltingEvent::StallConcluded {
+        conclusion: conclusion.clone(),
+        timestamp_secs: 0,
+    };
+    assert_eq!(concluded.event_type(), "stall_concluded");
+    assert_eq!(
+        concluded.ladder_event(),
+        Some(LadderEvent::Concluded(conclusion))
+    );
+    // And the conclusion round-trips through the SSE serialization.
+    let json = serde_json::to_string(&concluded).expect("serialize");
+    let back: AntiHaltingEvent = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(back.ladder_event(), concluded.ladder_event());
 }

@@ -1069,6 +1069,13 @@ async fn project_finalized_operation_locked(
             .await
             .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
     }
+    // Agent Notification Channel M7, class 3: every finalization path
+    // converges here, so this is the one place a delivered feedback answer or
+    // Manager correction becomes a pointer on the recipient's notification
+    // queue. Before the checkpoint, so a crash in between re-publishes on the
+    // recovery replay — which refreshes the same entry in place — instead of
+    // losing the pointer.
+    session_store.publish_delivered_inbound_message(&operation).await;
     store
         .mark_projection_completed(&operation.operation_id)
         .await

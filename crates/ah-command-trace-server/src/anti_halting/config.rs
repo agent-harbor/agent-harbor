@@ -23,6 +23,7 @@
 //! commands.
 
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// Default initial timeout before diagnostic escalation begins.
@@ -39,6 +40,16 @@ pub const DEFAULT_HEAD_LINES: usize = 30;
 
 /// Default tail lines to preserve when truncating output.
 pub const DEFAULT_TAIL_LINES: usize = 20;
+
+/// Default directory evidence bundles are persisted under, relative to the
+/// monitored command's working directory — the `.ah/diagnostics/` location
+/// `specs/Agent-Anti-Halting.md` § "Mitigation Actions" prints in its
+/// `FULL EVIDENCE:` line.
+pub const DEFAULT_EVIDENCE_DIR: &str = ".ah/diagnostics";
+
+fn default_evidence_dir() -> PathBuf {
+    PathBuf::from(DEFAULT_EVIDENCE_DIR)
+}
 
 /// Configuration for the anti-halting system.
 ///
@@ -174,6 +185,19 @@ pub struct AntiHaltingConfig {
     /// Default: 1 second
     #[serde(with = "humantime_serde")]
     pub sampling_interval: Duration,
+
+    /// Where a concluded stall's evidence bundle is persisted.
+    ///
+    /// The bundle is what a class-1 notification points at, so the monitor
+    /// writes it here (redacted, in the dated layout
+    /// `ah_hang_diag::ArtifactStore` uses) before it reports the conclusion,
+    /// and reports the bundle's **absolute** path so the reference resolves
+    /// from any working directory. A relative value is resolved against the
+    /// process's working directory at the time of the conclusion.
+    ///
+    /// Default: `.ah/diagnostics`
+    #[serde(default = "default_evidence_dir")]
+    pub evidence_dir: PathBuf,
 }
 
 impl Default for AntiHaltingConfig {
@@ -192,6 +216,7 @@ impl Default for AntiHaltingConfig {
             stall_timeout: Duration::from_secs(300), // 5 minutes
             max_timeout_extensions: 10,
             sampling_interval: Duration::from_secs(1),
+            evidence_dir: default_evidence_dir(),
         }
     }
 }
@@ -225,6 +250,7 @@ impl AntiHaltingConfig {
             stall_timeout: Duration::from_secs(180), // 3 minutes
             max_timeout_extensions: 5,
             sampling_interval: Duration::from_secs(1),
+            evidence_dir: default_evidence_dir(),
         }
     }
 
@@ -250,6 +276,7 @@ impl AntiHaltingConfig {
             stall_timeout: Duration::from_secs(600), // 10 minutes
             max_timeout_extensions: 20,
             sampling_interval: Duration::from_secs(2),
+            evidence_dir: default_evidence_dir(),
         }
     }
 
@@ -341,6 +368,13 @@ impl AntiHaltingConfig {
     #[must_use]
     pub fn with_sampling_interval(mut self, interval: Duration) -> Self {
         self.sampling_interval = interval;
+        self
+    }
+
+    /// Sets where concluded stalls' evidence bundles are persisted.
+    #[must_use]
+    pub fn with_evidence_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.evidence_dir = dir.into();
         self
     }
 

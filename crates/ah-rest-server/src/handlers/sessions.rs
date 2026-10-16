@@ -7869,6 +7869,65 @@ pub async fn prompt_session(
     }
 }
 
+/// Read one durable delivery operation addressed to a session.
+///
+/// The retrieval half of the agent notification channel's `manager.corrected`
+/// pointer (`specs/Agent-Notification-Channel.md` § "3. Messages addressed to
+/// this agent"): the event names the delivery operation's id, never its text,
+/// and this returns the text together with who sent it, so the agent reads
+/// the correction deliberately and attributes it correctly. Scoped to the
+/// caller's tenant and to the named session: an id that belongs to another
+/// session is reported as not found, exactly like an id that does not exist.
+#[utoipa::path(
+    get,
+    path = "/api/v1/sessions/{session_id}/delivery-operations/{operation_id}",
+    params(
+        ("session_id" = String, Path, description = "Session the delivery was addressed to"),
+        ("operation_id" = String, Path, description = "Stable delivery operation identifier")
+    ),
+    responses(
+        (status = 200, description = "The delivery operation", body = SessionDeliveryOperationResponse),
+        (status = 400, description = "Invalid operation identifier"),
+        (status = 401, description = "Authentication required in multi-tenant mode"),
+        (status = 404, description = "Session or session-owned delivery operation not found"),
+        (status = 501, description = "Durable session delivery inbox is unavailable")
+    ),
+    security(
+        (),
+        ("bearer_jwt" = [])
+    ),
+    tag = "sessions"
+)]
+pub async fn get_session_delivery(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path((session_id, operation_id)): Path<(String, String)>,
+) -> ServerResult<Json<SessionDeliveryOperationResponse>> {
+    validate_delivery_operation_id(&operation_id)?;
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let store = state
+        .session_store
+        .session_delivery_store(tenant_ctx.org_id().as_str())
+        .ok_or_else(|| {
+            ServerError::NotImplemented(
+                "reading a session delivery requires the durable inbox".to_string(),
+            )
+        })?;
+    let operation = store
+        .get_for_session(&operation_id, &session_id, tenant_ctx.org_id().as_str())
+        .await
+        .map_err(|error| ServerError::Internal(error.to_string()))?
+        .ok_or_else(|| ServerError::NotFound("session delivery operation not found".to_string()))?;
+    Ok(Json(SessionDeliveryOperationResponse {
+        session_id: operation.session_id.clone(),
+        operation_id: operation.operation_id.clone(),
+        state: operation.state.as_str().to_string(),
+        source_kind: operation.source_kind.clone(),
+        sender: crate::inbound_messages::delivery_sender(&operation).as_str().to_string(),
+        message: operation.message,
+    }))
+}
+
 /// Reconcile an ambiguous durable prompt operation from external evidence.
 ///
 /// In hosted mode this is restricted to an authenticated, bound `task.steer`

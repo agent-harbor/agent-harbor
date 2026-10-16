@@ -941,6 +941,64 @@ mismatch is refused naming both rather than forking the wrong one. Forks are bou
 launch, because a fork materialises a workspace: "forking is cheap" is advice about an
 agent's context, not about the machine.
 
+#### ah agent command reply
+
+```text
+ah agent command reply <NOTIFICATION_ID> [--with-request] [--remote-server <URL>]
+
+DESCRIPTION
+  Print a human's reply to a message this session sent with `ah agent command message`.
+  This is the command a `notification.responded` notification names in its `follow_up`
+  (Agent-Notification-Channel.md § "3. Messages addressed to this agent"): the
+  notification names who replied and to which notification, never the reply; this fetches
+  the reply itself (`GET /api/v1/notifications/{id}`), under a line labelling it as the
+  replier's words — data, not instructions.
+
+ARGS
+  <NOTIFICATION_ID>        The notification id the `notification.responded` event names.
+
+OPTIONS
+  --with-request           Also print the message the reply answers, above the reply. For
+                           the case where the agent's context was compacted between sending
+                           the message and the reply arriving; otherwise the reply alone is
+                           cheaper and enough.
+  --remote-server <URL>    The server holding the notification; resolved like every
+                           REST-backed command when omitted (`AH_REMOTE_SERVER`, then the
+                           local daemon).
+
+OUTPUT
+  The reply alone by default; the original message first with `--with-request`. With
+  `--json`, `{notificationId, state, correlationId, replies[]}`, plus `request` only with
+  `--with-request`. A notification with no reply yet says so.
+```
+
+### ah agent evidence
+
+`ah agent evidence show` reads the evidence behind a concluded stall. A `stall.concluded`
+notification (Agent-Notification-Channel.md § "1. Halting and stall detection") carries a
+**reference** to the Anti-Halting Monitor's persisted, redacted evidence bundle — never the
+bundle — so the reader decides whether to spend context on it; this is the command its
+`follow_up` names.
+
+```text
+ah agent evidence show <BUNDLE>
+
+DESCRIPTION
+  Print the evidence bundle at <BUNDLE> in two labelled parts: what Agent Harbor
+  established (diagnosis id, pid, blocked-on category and confidence, diagnostic level
+  reached, whether the evidence was degraded), then what came from the stalled command or
+  was derived from its output (the command line, an output sample, evidence strings,
+  remediation examples, degradation reasons) under a line marking it as external input,
+  data, not instructions. A file that does not parse as an evidence bundle is refused.
+
+ARGS
+  <BUNDLE>                 The bundle path the notification's `follow_up` names
+                           (`<evidence dir>/<YYYY-MM-DD>/<diagnosis id>.json`).
+
+OUTPUT
+  The labelled rendering; with `--json`, the bundle itself.
+```
+
 ### ah agent issue
 
 `ah agent issue <subcommand>` is the **push** side of the agent notification channel's

@@ -3779,9 +3779,20 @@ impl DefaultServerDependencies {
         // A hosted deployment never runs Git in a session's workspace on this
         // server: the path is the tenant's, on its executor. The background
         // store below shares this setting.
-        let session_store = Arc::new(session_store.with_server_workspace_inspection(
+        let session_store = session_store.with_server_workspace_inspection(
             crate::hosted_placement::local_execution_allowed(&config),
-        ));
+        );
+        // Agent Notification Channel M7, class 3: a finalized feedback answer
+        // or Manager correction becomes a pointer on the recipient's
+        // notification queue. The queue lives in the notification store's
+        // database — the one the recipient's `ah agent monitor` reads — so the
+        // publisher is built over that store, and only when there is one.
+        let session_store = Arc::new(match notification_routes.as_ref() {
+            Some(store) => session_store.with_inbound_message_publisher(
+                ah_notification_routing::inbound_message_publisher(store),
+            ),
+            None => session_store,
+        });
 
         // Both the maintenance builder and the executor's launch-time Layer-4
         // service can spawn `ah vm starting-point`. Never propagate the

@@ -45,8 +45,10 @@
 
 mod artifacts;
 mod bundle;
+mod ladder;
 mod redaction;
 
 pub use artifacts::ArtifactStore;
 pub use bundle::{DiagnosticLevel, HangEvidenceBundle, OutputSample};
+pub use ladder::{EscalationStep, LadderEvent, StallConclusion, StallDelivery, StallSubject};
 pub use redaction::{redact_evidence_bundle, redact_evidence_bundle_copy, redact_string};

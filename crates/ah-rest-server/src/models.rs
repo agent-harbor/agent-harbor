@@ -598,6 +598,22 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         None
     }
 
+    /// Agent Notification Channel M7, class 3: publish the pointer event a
+    /// **finalized** delivery addressed to an agent amounts to — an answered
+    /// feedback request (`feedback.responded`) or a Manager Agent correction
+    /// (`manager.corrected`) — into the recipient session's notification
+    /// queue. See [`crate::inbound_messages`].
+    ///
+    /// Called once per projection of a delivered operation, so it must be,
+    /// and is, idempotent. Best-effort: the delivery already happened and a
+    /// failed pointer must not undo or fail it. The default publishes nothing,
+    /// for stores with no notification queue.
+    async fn publish_delivered_inbound_message(
+        &self,
+        _operation: &ah_local_db::SessionDeliveryOperation,
+    ) {
+    }
+
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>>;
     /// Create sessions with an authoritative owning-team sub-scope.
     ///
@@ -1666,6 +1682,11 @@ pub struct DatabaseSessionStore {
     /// tenant-chosen path on its organization's executor and the server never
     /// reads or writes it ([`Self::with_server_workspace_inspection`]).
     server_workspace_inspection: bool,
+    /// The agent notification channel's class-3 publisher, over the queue the
+    /// recipient's `ah agent monitor` reads, when this server has one
+    /// ([`Self::with_inbound_message_publisher`]). `None` disables the pointer
+    /// events a finalized delivery would publish; nothing else changes.
+    inbound_messages: Option<ah_notification_routing::AgentSessionProgress>,
 }
 
 impl DatabaseSessionStore {
@@ -1715,6 +1736,7 @@ impl DatabaseSessionStore {
             ahr_event_writers: None,
             event_storage_policy: EventStoragePolicy::default(),
             server_workspace_inspection: true,
+            inbound_messages: None,
         }
     }
 
@@ -1767,6 +1789,7 @@ impl DatabaseSessionStore {
             ahr_event_writers: Some(ahr_event_writers),
             event_storage_policy,
             server_workspace_inspection: true,
+            inbound_messages: None,
         }
     }
 
@@ -1796,6 +1819,7 @@ impl DatabaseSessionStore {
             ahr_event_writers: self.ahr_event_writers.clone(),
             event_storage_policy: self.event_storage_policy,
             server_workspace_inspection: self.server_workspace_inspection,
+            inbound_messages: self.inbound_messages.clone(),
         }
     }
 
@@ -1807,6 +1831,51 @@ impl DatabaseSessionStore {
     pub fn with_server_workspace_inspection(mut self, allowed: bool) -> Self {
         self.server_workspace_inspection = allowed;
         self
+    }
+
+    /// Publish the agent notification channel's class-3 pointer events
+    /// (`feedback.responded`, `manager.corrected`) through `publisher` when a
+    /// delivery addressed to an agent is finalized
+    /// ([`SessionStore::publish_delivered_inbound_message`]).
+    ///
+    /// The publisher's queue must live in the database the recipients'
+    /// `ah agent monitor` reads — the server's own — which is what
+    /// `ah_notification_routing::inbound_message_publisher` over the server's
+    /// notification store gives.
+    pub fn with_inbound_message_publisher(
+        mut self,
+        publisher: ah_notification_routing::AgentSessionProgress,
+    ) -> Self {
+        self.inbound_messages = Some(publisher);
+        self
+    }
+
+    /// The answered feedback request's task, read through this store's
+    /// tenant-scoped access to `org_id`. `None` when the request is gone or
+    /// the organization id is not one.
+    async fn feedback_task_id(&self, org_id: &str, feedback_id: i64) -> Option<String> {
+        let tenant = TenantContext::new(ah_local_db::TenantId::new(org_id).ok()?);
+        let id = ah_local_db::FeedbackRequestId(feedback_id);
+        let record = match self.database_access {
+            SessionDatabaseAccess::Request => {
+                ah_local_db::FeedbackRequestStore::for_database(&self.db, &tenant).get(id).await
+            }
+            SessionDatabaseAccess::BackgroundWorker => {
+                ah_local_db::FeedbackRequestStore::new(self.db.pool(), &tenant).get(id).await
+            }
+        };
+        match record {
+            Ok(record) => record.map(|record| record.task_id),
+            Err(error) => {
+                tracing::warn!(
+                    component = "ah-rest-server",
+                    operation = "inbound_messages",
+                    feedback_id,
+                    "could not read the answered feedback request: {error}"
+                );
+                None
+            }
+        }
     }
 
     /// Record `session`'s Git inspection, unless this store may not inspect a
@@ -2929,6 +2998,41 @@ impl SessionStore for DatabaseSessionStore {
             SessionDatabaseAccess::BackgroundWorker
         )
         .then(|| DbSessionDeliveryStore::new(self.db.pool()))
+    }
+
+    async fn publish_delivered_inbound_message(
+        &self,
+        operation: &ah_local_db::SessionDeliveryOperation,
+    ) {
+        let Some(publisher) = self.inbound_messages.as_ref() else {
+            return;
+        };
+        let org_id = operation.org_id.clone();
+        let outcome = crate::inbound_messages::publish_for_finalized_delivery(
+            publisher,
+            operation,
+            |feedback_id| async move { self.feedback_task_id(&org_id, feedback_id).await },
+        )
+        .await;
+        match outcome {
+            Ok(Some(event)) => debug!(
+                component = "ah-rest-server",
+                operation = "inbound_messages",
+                delivery_operation_id = %operation.operation_id,
+                recipient_session = %operation.session_id,
+                event_id = event.id,
+                kind = %event.kind,
+                "published a class-3 pointer for a finalized delivery"
+            ),
+            Ok(None) => {}
+            Err(error) => warn!(
+                component = "ah-rest-server",
+                operation = "inbound_messages",
+                delivery_operation_id = %operation.operation_id,
+                recipient_session = %operation.session_id,
+                "could not publish the class-3 pointer for a finalized delivery: {error}"
+            ),
+        }
     }
 
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {

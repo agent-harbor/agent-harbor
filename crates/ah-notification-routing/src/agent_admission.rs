@@ -257,26 +257,17 @@ mod tests {
         // M1 registers nothing, so the ground state is empty.
         assert_eq!(AdmissionAllowlist::new().len(), 0);
 
-        // A deployment that registers the spec's enumerated kinds ends up
-        // with exactly those, partitioned exactly.
+        // A deployment that arms every producer the spec enumerates ends up
+        // with exactly these kinds, partitioned exactly. The set is built
+        // from the production registrars themselves — not re-typed here — so
+        // a registrar that starts admitting a second kind, or moves one
+        // between classes, fails this assertion instead of passing it.
         let mut allowlist = AdmissionAllowlist::new();
-        allowlist.register(
-            kind("issue.confirmed"),
-            AdmissionClass::SpawnedSessionProgress,
-        );
-        allowlist.register(
-            kind("session.finished"),
-            AdmissionClass::SpawnedSessionProgress,
-        );
-        allowlist.register(kind("session.slow"), AdmissionClass::SpawnedSessionProgress);
-        allowlist.register(
-            kind("workflow.milestone_landed"),
-            AdmissionClass::SpawnedSessionProgress,
-        );
-        allowlist.register(
-            kind("feedback.responded"),
-            AdmissionClass::MessagesAddressedToThisAgent,
-        );
+        crate::agent_session_anti_halting::register_anti_halting_producer(&mut allowlist);
+        crate::agent_session_producers::register_m3_producers(&mut allowlist);
+        crate::agent_session_producers::register_issue_confirmed_producer(&mut allowlist);
+        crate::agent_session_workflow::register_workflow_milestone_producer(&mut allowlist);
+        crate::agent_session_inbound::register_inbound_message_producers(&mut allowlist);
 
         let registered: Vec<(String, AdmissionClass)> = AdmissionClass::ALL
             .into_iter()
@@ -287,6 +278,12 @@ mod tests {
         assert_eq!(
             registered,
             vec![
+                // Class 1 — halting and stall detection (M7).
+                (
+                    "stall.concluded".to_string(),
+                    AdmissionClass::HaltingAndStalls
+                ),
+                // Class 2 — progress from sessions this agent spawned.
                 (
                     "issue.confirmed".to_string(),
                     AdmissionClass::SpawnedSessionProgress
@@ -303,16 +300,24 @@ mod tests {
                     "workflow.milestone_landed".to_string(),
                     AdmissionClass::SpawnedSessionProgress
                 ),
+                // Class 3 — messages addressed to this agent (M7).
                 (
                     "feedback.responded".to_string(),
+                    AdmissionClass::MessagesAddressedToThisAgent
+                ),
+                (
+                    "manager.corrected".to_string(),
+                    AdmissionClass::MessagesAddressedToThisAgent
+                ),
+                (
+                    "notification.responded".to_string(),
                     AdmissionClass::MessagesAddressedToThisAgent
                 ),
             ],
             "the registered set changed: update the spec's enumerated kinds and this \
              assertion together, deliberately",
         );
-        assert_eq!(allowlist.len(), 5);
-        assert!(allowlist.kinds_in(AdmissionClass::HaltingAndStalls).is_empty());
+        assert_eq!(allowlist.len(), 8);
 
         // Everything the spec explicitly refuses stays refused — `register`
         // admits a kind, never a neighbourhood of it.

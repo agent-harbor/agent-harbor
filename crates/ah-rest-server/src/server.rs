@@ -1411,6 +1411,10 @@ impl Server {
                 post(handlers::sessions::prompt_session),
             )
             .route(
+                "/sessions/:id/delivery-operations/:operation_id",
+                get(handlers::sessions::get_session_delivery),
+            )
+            .route(
                 "/sessions/:id/delivery-operations/:operation_id/reconcile",
                 post(handlers::sessions::reconcile_session_delivery),
             )

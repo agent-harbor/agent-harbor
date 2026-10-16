@@ -6108,6 +6108,13 @@
             "type": "string",
             "description": "The question or message presented to the user"
           },
+          "respondedBy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The authenticated user that answered, when a human answered and an\nauthentication layer identified them (`specs/Agent-Feedback.md`\n§ \"Read the response\"). Absent while pending, for a Manager answer, and\non a single-user daemon that authenticates nobody."
+          },
           "response": {
             "description": "User's response (if answered)"
           },
@@ -11312,6 +11319,44 @@
           "system",
           "unknown"
         ]
+      },
+      "SessionDeliveryOperationResponse": {
+        "type": "object",
+        "description": "One durable session delivery operation, read back by its id.\n\nGET /api/v1/sessions/{id}/delivery-operations/{operation_id}\n\nThe retrieval half of the agent notification channel's `manager.corrected`\npointer (`specs/Agent-Notification-Channel.md` § \"3. Messages addressed to\nthis agent\"): the event names the delivery's id, and this returns what was\ndelivered. `message` is **not** Agent Harbor's text — it is whatever the\nsender wrote — so a client presenting it to an agent labels it as such.",
+        "required": [
+          "sessionId",
+          "operationId",
+          "state",
+          "sourceKind",
+          "sender",
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "The delivered text, as the sender wrote it."
+          },
+          "operationId": {
+            "type": "string",
+            "description": "The stable operation id."
+          },
+          "sender": {
+            "type": "string",
+            "description": "Who delivered it, from the operation's recorded identity: `manager`,\n`human`, `system` or `unknown`."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The session the operation was addressed to."
+          },
+          "sourceKind": {
+            "type": "string",
+            "description": "What the operation completes: `direct`, `feedback` or `suggestion`."
+          },
+          "state": {
+            "type": "string",
+            "description": "Durable state: `pending`, `in_flight`, `delivered`, `uncertain`, …"
+          }
+        }
       },
       "SessionDeliveryReconciliationOutcome": {
         "type": "string",

@@ -13,6 +13,7 @@ pub mod crash_recovery;
 pub mod credential_selection;
 pub mod devcontainer_session_launcher;
 pub mod enroll;
+pub mod evidence;
 pub mod extras_entitlement;
 pub mod extras_launch;
 pub mod extras_remote;
