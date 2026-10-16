@@ -384,7 +384,10 @@ with a read-only view of the cache), bounded network/build capabilities
 (network only with `network.fetch`), and logged outputs. It is planned with the
 admission path that releases credential references (WA5); until then a registered
 materializer's `resolve` and `materialize` run with the full rights of whoever runs
-the preparer. Build
+the preparer. A multi-tenant server's workspace feed sweep, which fetches the
+URLs a membership declares, uses no credential at all until then: it never
+fetches with the server account's own
+([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#the-servers-own-credentials)). Build
 hooks require the same explicit authorization as other executable workspace
 assets.
 

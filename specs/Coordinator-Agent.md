@@ -154,8 +154,31 @@ with the server, runs at once and then every `workspace_feed_sweep_interval` (on
 minute by default); a server without a project materializer directory (a
 multi-tenant one that is not configured with one) does not start it. It is
 tenant-global and runs on the background login. A multi-tenant server fetches
-network URLs only (`https`, `http`, `ssh`, `git` and the scp-like form), never a
-local path or `file://`, and runs Git with only those transports allowed. Every
+anonymous network URLs only (`https`, `http` and `git`), never a local path or
+`file://`, and runs Git with only those transports allowed.
+
+A multi-tenant server never fetches a tenant's URL with its own credentials
+(Hosted-Tenant-Isolation, "The server's own credentials"): a tenant naming a
+private repository the server's account can read would otherwise receive its
+history in their log. Every Git process of its sweep starts from an empty
+environment that keeps only `PATH`, the locale, the TLS trust anchors and the
+egress proxy, with `HOME` and `XDG_CONFIG_HOME` in a fresh, empty, private
+directory removed after the sweep, `GIT_CONFIG_NOSYSTEM=1` and
+`GIT_CONFIG_GLOBAL=/dev/null` (the transport allow-list still applied with
+`-c` and `GIT_ALLOW_PROTOCOL`), `credential.helper` and `http.extraHeader`
+reset, no netrc, no Kerberos ticket cache, no askpass program, no prompt
+(`GIT_TERMINAL_PROMPT=0`) and no SSH agent. SSH URLs (`ssh://` and the
+scp-like form) are refused: SSH always authenticates, so an anonymous SSH
+fetch reaches nothing, and the server has no trusted host key to check a
+tenant's host against; its SSH command is still pinned to offer no identity
+and trust no host key, as a second wall. Such a server therefore sweeps
+public repositories only. A repository that needs a credential fails
+visibly: the sweep logs it and reports it unreachable with Git's reason, and
+records nothing for it. Scoped repository credentials, released for one
+tenant's repository by the admission path planned with
+Workspace-and-Execution-Profiles WA5, will make private repositories,
+SSH ones included, reachable. A single-tenant server's repositories are its
+operator's, and it fetches them with the operator's credentials. Every
 key of the feed's tables leads with the organization, so rows that another
 organization writes under the same workspace identity neither collide with nor
 reveal this workspace's positions, dedup keys, checkpoints or branch tips.

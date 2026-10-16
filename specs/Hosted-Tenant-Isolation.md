@@ -831,6 +831,38 @@ absent in a hosted deployment, never read from the server's disk, so the
 listings keep working. The forward plan is
 `issues/2026-10-12-hosted-task-state-is-not-served-from-the-sessions-executor.org`.
 
+### The server's own credentials
+
+A hosted server never lends a tenant its own credentials. Wherever it acts on
+a location a tenant supplies, it acts with no credential the server's account
+holds, so a tenant cannot name a resource only the server can read and
+receive it. The rule is the credential counterpart of
+[the server's own filesystem](#the-servers-own-filesystem): a tenant's
+declaration must not make the server read what only the server may read.
+
+The workspace feed's commit sweep is the one such fetcher today
+([Coordinator-Agent.md](Coordinator-Agent.md#what-it-is-fed)). On a
+multi-tenant server it fetches the repository URLs tenants' workspace
+memberships declare, and every Git process it runs starts from an empty
+environment: only `PATH`, the locale, the TLS trust anchors and the egress
+proxy are kept; `HOME` and `XDG_CONFIG_HOME` are a fresh, empty, private
+directory; no system or global Git configuration is read, so no credential
+helper, `~/.git-credentials`, `~/.netrc` or `http.extraHeader` applies; no
+Kerberos ticket cache, askpass program, prompt or SSH agent is reachable. SSH
+URLs are refused, because an SSH fetch always authenticates. The sweep
+therefore reaches public repositories only, and a private one is reported
+unreachable with Git's reason, and nothing is recorded for it
+(`ah_rest_server::workspace_feed`, "Whose credentials"; tested by
+`a_multi_tenant_sweep_does_not_lend_the_servers_credentials` and
+`a_multi_tenant_sweeps_git_processes_carry_no_ambient_credentials`).
+
+Private repositories become reachable with scoped repository credentials:
+the credential a tenant's workspace references, released for that
+repository alone by the admission path planned with
+Workspace-and-Execution-Profiles WA5. Until then nothing releases one to the
+sweep. A single-tenant server's repositories are its operator's, and it
+fetches them with the operator's credentials.
+
 ### ACP tenant binding
 
 ACP `session/new` takes its organization from the authenticated identity only

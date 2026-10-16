@@ -48,9 +48,19 @@
 //! catalog through the SELECT-only
 //! [`ah_local_db::HOSTED_WORKSPACE_FEED_SWEEP_POLICY`] and writes the
 //! producer's tables through its own policies (`crates/ah-migrate/src/lib.rs`,
-//! `WORKSPACE_FEED_SWEEP_PRIVILEGES`). A multi-tenant server fetches network
-//! URLs only ([`RepositoryUrlPolicy::NetworkOnly`]), so a tenant's membership
-//! cannot point the sweep at the server's own filesystem.
+//! `WORKSPACE_FEED_SWEEP_PRIVILEGES`). A multi-tenant server sweeps with
+//! [`RepositoryUrlPolicy::NetworkOnly`], so a tenant's membership can point the
+//! sweep neither at the server's own filesystem nor at what the server's own
+//! credentials can read: it fetches anonymous https, http and git URLs only,
+//! and every Git process it runs starts from an empty environment with an
+//! isolated empty home, no Git configuration, credential helper, netrc,
+//! askpass program or SSH agent (`crate::workspace_feed`, "Whose
+//! credentials"). It reaches public repositories only; a private one is logged
+//! and reported unreachable with Git's reason, and nothing is recorded for it.
+//! Scoped repository credentials, released for one tenant's repository
+//! (Workspace-and-Execution-Profiles WA5), will make private repositories
+//! reachable. A single-tenant server sweeps as its operator, with the
+//! operator's credentials.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -209,8 +219,9 @@ impl TrackedRepositorySource for CatalogTrackedRepositories {
     }
 }
 
-/// The URL policy of the server's sweep: network URLs only on a multi-tenant
-/// server ([`RepositoryUrlPolicy`]).
+/// The URL policy of the server's sweep: anonymous network URLs only, fetched
+/// without the server's credentials, on a multi-tenant server; any URL, with
+/// the operator's credentials, otherwise ([`RepositoryUrlPolicy`]).
 pub fn url_policy(mode: &DeploymentMode) -> RepositoryUrlPolicy {
     match mode {
         DeploymentMode::MultiTenant => RepositoryUrlPolicy::NetworkOnly,
