@@ -106,7 +106,12 @@ new lines whenever you check on anything.
 ah agent monitor                      # inside a session: your own queue (AH_SESSION_ID)
 ah agent monitor --session <id>       # outside: the session you launched
 ah agent monitor --since <event-id>   # resume after an id you already processed
+ah agent monitor --database <path>    # the session's daemon database, when not the default
 ```
+
+`ah agent start` removes `AH_HOME` and `AH_DAEMON_DB_PATH` from the agent it
+launches. In a session launched under a custom `AH_HOME`, the default database
+`ah agent monitor` opens is not the session's. Pass `--database` to name it.
 
 Inside a session, omit `--session`: it defaults to `AH_SESSION_ID`, which your
 launch exported. With neither, it refuses rather than guessing:

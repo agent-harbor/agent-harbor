@@ -17,6 +17,44 @@
 //! instant an event is produced: the agent runs the hook only at those points,
 //! so an event produced while the model is generating waits for the next one.
 //!
+//! ## Binding the hook to its session
+//!
+//! The hook runs as a grandchild of the agent, and the environment it would
+//! otherwise find its session in does not reliably reach it: `ah agent start`
+//! scrubs `AH_SESSION_ID`, `AH_HOME` and `AH_DAEMON_DB_PATH` from the agent's
+//! environment (re-adding only the session id, and only on its sandbox and
+//! recorder paths), Codex replays a session snapshot through a login shell,
+//! and Gemini CLI redacts every variable in strict sanitization mode. So the
+//! launcher **binds** the hook to its session at install time
+//! ([`HookBinding`]: the session id and the absolute path of the daemon
+//! database holding its queue), in a form that depends on where the hook is
+//! installed:
+//!
+//! - **Codex** (`-c` on the agent's own command line) and **Cline** (a script
+//!   in a hooks directory the caller chooses per session) carry the binding in
+//!   the command itself, as `--session=<id> --database=<path>`
+//!   ([`NotificationHookLaunch::command`]).
+//! - **Gemini CLI** reads hooks from `settings.json` in Agent Harbor's managed
+//!   Gemini home, which **every Gemini session shares**. A session id written
+//!   there would make every concurrent and later Gemini session drain that one
+//!   session's queue — delivering one session's events into another agent's
+//!   context. So its command stays session-independent
+//!   ([`NotificationHookLaunch::session_independent_command`]) and the binding
+//!   travels in the Gemini process's own environment
+//!   ([`NotificationHookLaunch::binding_environment`]), under names starting
+//!   `GEMINI_CLI_` — the one prefix Gemini CLI's hook environment sanitization
+//!   never redacts (`packages/core/src/services/environmentSanitization.ts`,
+//!   `shouldRedactEnvironmentVariable`).
+//!
+//! The organization never goes on a command line: as for `ah agent monitor`,
+//! a caller's claim about its own tenancy is never a flag. Codex and Cline
+//! hooks inherit the agent's full environment, so they read it from
+//! `AH_TENANT_ID`, which `ah agent start` does not scrub. Gemini CLI's strict
+//! sanitization mode redacts `AH_TENANT_ID` along with every other unlisted
+//! variable, so for Gemini the launcher's organization travels in the same
+//! environment binding ([`BOUND_TENANT_ENV`]) — an environment variable set by
+//! the launcher, the same kind of carrier `AH_TENANT_ID` is, never a flag.
+//!
 //! ## The three contracts
 //!
 //! Each was read in the agent's source at the version pinned in
@@ -167,9 +205,137 @@ impl std::str::FromStr for HookFormat {
     }
 }
 
+/// The environment variable carrying a bound hook's session id, set on the
+/// agent process when the hook command itself cannot carry it (Gemini CLI;
+/// see the module docs). `ah agent notification-hook` honours it before
+/// `AH_SESSION_ID`, and `ah agent start` scrubs an inherited one so a nested
+/// launch never drains its parent's queue.
+pub const BOUND_SESSION_ENV: &str = "GEMINI_CLI_AH_NOTIFICATION_SESSION_ID";
+
+/// The environment variable carrying a bound hook's daemon database, paired
+/// with [`BOUND_SESSION_ENV`]: the hook honours it only when that variable is
+/// what named the session, so the two always travel together.
+pub const BOUND_DATABASE_ENV: &str = "GEMINI_CLI_AH_NOTIFICATION_DATABASE";
+
+/// The environment variable carrying a bound hook's organization, paired with
+/// [`BOUND_SESSION_ENV`] like [`BOUND_DATABASE_ENV`]: honoured only when that
+/// variable is what named the session, in place of `AH_TENANT_ID` — which
+/// Gemini CLI's strict hook-environment sanitization redacts. Like
+/// `AH_TENANT_ID` it is set by the launcher in the agent's environment and is
+/// never a command-line flag (module docs, "Binding the hook to its session").
+pub const BOUND_TENANT_ENV: &str = "GEMINI_CLI_AH_NOTIFICATION_TENANT";
+
+/// The longest session id a hook is bound to. Agent Harbor's own ids are a few
+/// dozen characters; the bound keeps a hostile `--session-id` from bloating
+/// every agent configuration it is written into.
+const MAX_BOUND_SESSION_ID_CHARS: usize = 256;
+
+/// A session binding that cannot be written into an agent's hook
+/// configuration. The launcher degrades to the unbound hook (the environment
+/// fallback) rather than failing the launch.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidHookBinding {
+    /// The session id is empty, too long, has surrounding whitespace, or
+    /// contains a control character.
+    #[error("session id {0:?} cannot be bound into a hook command")]
+    SessionId(String),
+    /// The organization id fails the same checks as a session id.
+    #[error("organization id {0:?} cannot be bound into a hook environment")]
+    Tenant(String),
+    /// The database path is relative (the hook's working directory is the
+    /// agent's, not the launcher's), not UTF-8 (it must round-trip through
+    /// TOML, JSON and shell text unchanged), or contains a NUL byte.
+    #[error("database path {0:?} cannot be bound into a hook command")]
+    Database(PathBuf),
+}
+
+/// The session a notification hook drains, fixed at install time
+/// (module docs, "Binding the hook to its session").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookBinding {
+    session_id: String,
+    database: PathBuf,
+    /// The organization the session was launched in. Carried only in the
+    /// environment binding ([`NotificationHookLaunch::binding_environment`]),
+    /// never in a command.
+    tenant: Option<String>,
+}
+
+/// Whether `id` can be written into a hook configuration as an identifier:
+/// non-empty, unpadded, bounded, free of control characters.
+fn is_bindable_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.trim() == id
+        && id.chars().count() <= MAX_BOUND_SESSION_ID_CHARS
+        && !id.chars().any(char::is_control)
+}
+
+impl HookBinding {
+    /// Bind to `session_id`, whose queue lives in the daemon database at
+    /// `database`. Both are validated here, once, so every format can quote
+    /// them without re-checking.
+    ///
+    /// Any byte that survives validation is safe to embed: each format quotes
+    /// it for its own syntax (shell single quotes for the command, a TOML basic
+    /// string for Codex's `-c`, JSON for Gemini's settings, an environment
+    /// value for Gemini's binding). Validation exists for what quoting cannot
+    /// fix — a relative path that would resolve against the agent's working
+    /// directory, a path that is not text, an id that is not one.
+    pub fn new(
+        session_id: impl Into<String>,
+        database: impl Into<PathBuf>,
+    ) -> Result<Self, InvalidHookBinding> {
+        let session_id = session_id.into();
+        let database = database.into();
+        if !is_bindable_id(&session_id) {
+            return Err(InvalidHookBinding::SessionId(session_id));
+        }
+        if !database.is_absolute() || database.to_str().is_none_or(|text| text.contains('\0')) {
+            return Err(InvalidHookBinding::Database(database));
+        }
+        Ok(Self {
+            session_id,
+            database,
+            tenant: None,
+        })
+    }
+
+    /// Also bind the organization the session was launched in, for the
+    /// environment binding only (see [`BOUND_TENANT_ENV`]).
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Result<Self, InvalidHookBinding> {
+        let tenant = tenant.into();
+        if !is_bindable_id(&tenant) {
+            return Err(InvalidHookBinding::Tenant(tenant));
+        }
+        self.tenant = Some(tenant);
+        Ok(self)
+    }
+
+    /// The bound organization, if any.
+    pub fn tenant(&self) -> Option<&str> {
+        self.tenant.as_deref()
+    }
+
+    /// The bound session id.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// The bound daemon database.
+    pub fn database(&self) -> &Path {
+        &self.database
+    }
+
+    /// The database path as text; [`Self::new`] guarantees it is UTF-8.
+    fn database_text(&self) -> &str {
+        self.database.to_str().unwrap_or_default()
+    }
+}
+
 /// What a launch needs to install the notification hook: the `ah` binary the
-/// hook runs, and the agent version the caller detected, which decides
-/// whether the hook is installed at all ([`super::notification_capability`]).
+/// hook runs, the agent version the caller detected, which decides whether
+/// the hook is installed at all ([`super::notification_capability`]), and the
+/// session the hook is bound to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationHookLaunch {
     /// The `ah` executable the hook command invokes.
@@ -177,27 +343,80 @@ pub struct NotificationHookLaunch {
     /// The agent's reported version, verbatim; `None` when it could not be
     /// detected, which degrades the tier rather than assuming it.
     pub agent_version: Option<String>,
+    /// The session the hook drains. `None` leaves the hook to find its
+    /// session in the environment it inherits (`AH_SESSION_ID`, `AH_HOME`),
+    /// which `ah agent start` does not preserve on every launch path.
+    pub binding: Option<HookBinding>,
 }
 
 impl NotificationHookLaunch {
     /// A launch whose hook runs `ah_binary`, for an agent that reported
-    /// `agent_version`.
+    /// `agent_version`, not yet bound to a session.
     pub fn new(ah_binary: impl Into<PathBuf>, agent_version: Option<String>) -> Self {
         Self {
             ah_binary: ah_binary.into(),
             agent_version,
+            binding: None,
         }
     }
 
-    /// The shell command the agent runs as its hook. The binary path is
-    /// shell-quoted; every surveyed agent runs a command hook through a POSIX
-    /// shell.
+    /// Bind the hook to `binding`'s session.
+    pub fn bound_to(mut self, binding: HookBinding) -> Self {
+        self.binding = Some(binding);
+        self
+    }
+
+    /// The shell command the agent runs as its hook, carrying the session
+    /// binding as `--session=<id> --database=<path>` when there is one. For a
+    /// configuration that belongs to **this** launch only (Codex's `-c`, a
+    /// per-session Cline hooks directory).
+    ///
+    /// Every word is shell-quoted; every surveyed agent runs a command hook
+    /// through a POSIX shell. The `--flag=value` form keeps a value that
+    /// starts with `-` from being parsed as a flag of its own.
     pub fn command(&self, format: HookFormat) -> String {
+        let mut command = self.session_independent_command(format);
+        if let Some(binding) = &self.binding {
+            for word in [
+                format!("--session={}", binding.session_id),
+                format!("--database={}", binding.database_text()),
+            ] {
+                command.push(' ');
+                command.push_str(&shell_words::quote(&word));
+            }
+        }
+        command
+    }
+
+    /// The hook command without the session binding, for a configuration file
+    /// that several sessions share (Gemini CLI's `settings.json` in the
+    /// managed home). The binding then travels in
+    /// [`Self::binding_environment`].
+    pub fn session_independent_command(&self, format: HookFormat) -> String {
         format!(
             "{} agent notification-hook --format {}",
             shell_words::quote(&self.ah_binary.to_string_lossy()),
             format.as_str()
         )
+    }
+
+    /// The variables to set on the agent process so a
+    /// [`Self::session_independent_command`] hook finds its session: the
+    /// [`BOUND_SESSION_ENV`]/[`BOUND_DATABASE_ENV`] pair, plus
+    /// [`BOUND_TENANT_ENV`] when the binding names an organization, or nothing
+    /// for an unbound launch.
+    pub fn binding_environment(&self) -> Vec<(&'static str, String)> {
+        let Some(binding) = &self.binding else {
+            return Vec::new();
+        };
+        let mut environment = vec![
+            (BOUND_SESSION_ENV, binding.session_id.clone()),
+            (BOUND_DATABASE_ENV, binding.database_text().to_string()),
+        ];
+        if let Some(tenant) = &binding.tenant {
+            environment.push((BOUND_TENANT_ENV, tenant.clone()));
+        }
+        environment
     }
 }
 
@@ -428,21 +647,29 @@ pub fn codex_hook_entries(launch: &NotificationHookLaunch) -> Vec<CodexHookEntry
 
 /// Gemini CLI settings running the notification hook on `AfterTool` for every
 /// tool (an absent matcher matches all, `packages/core/src/hooks/
-/// hookPlanner.ts`). Merged into the session's `settings.json` with
+/// hookPlanner.ts`). Merged into the home's `settings.json` with
 /// [`crate::agent_compaction::launch::merge_settings`], which keeps the hooks
 /// already there.
+///
+/// The command is [`NotificationHookLaunch::session_independent_command`]:
+/// the managed Gemini home is shared by every Gemini session, so the session
+/// binding reaches the hook through the Gemini process's environment
+/// ([`NotificationHookLaunch::binding_environment`]) instead — and because the
+/// command is the same for every session, a launch into a home an earlier
+/// launch configured installs it once, not once per session.
 pub fn gemini_hook_settings(launch: &NotificationHookLaunch) -> Value {
     json!({
         "hooks": {
             "AfterTool": crate::agent_compaction::launch::command_hook_group(
-                &launch.command(HookFormat::Gemini)
+                &launch.session_independent_command(HookFormat::Gemini)
             ),
         }
     })
 }
 
 /// The `PostToolUse` script Cline runs: a POSIX `sh` script that hands its
-/// stdin to the notification hook. Cline picks the interpreter from the
+/// stdin to the notification hook, carrying the launch's session binding
+/// ([`NotificationHookLaunch::command`]). Cline picks the interpreter from the
 /// shebang (`sdk/packages/core/src/hooks/hook-file-hooks.ts`).
 pub fn cline_hook_script(launch: &NotificationHookLaunch) -> String {
     format!(
@@ -462,6 +689,12 @@ pub const CLINE_POST_TOOL_USE_FILE: &str = "PostToolUse";
 /// Returns the installed script's path, or `None` when the tier degraded and
 /// nothing was written. An existing `PostToolUse` file that Agent Harbor did
 /// not write is refused rather than overwritten: it is the user's own hook.
+///
+/// A bound `launch` writes its session into the script, so `hooks_dir` must
+/// belong to that one session (`$CLINE_DIR/hooks` with a per-session
+/// `CLINE_DIR`, or the session's own workspace). Installed into a directory
+/// that several concurrent sessions scan, it would hand every one of them the
+/// last installer's queue.
 pub fn install_cline_hook(
     hooks_dir: &Path,
     capability: &super::NotificationCapability,
@@ -745,5 +978,258 @@ mod tests {
         let script = cline_hook_script(&launch);
         assert!(script.starts_with("#!/bin/sh\n"));
         assert!(script.ends_with("exec '/opt/a b/ah' agent notification-hook --format cline\n"));
+    }
+
+    /// Session ids and database paths an attacker (or an unlucky operator)
+    /// could hand the launcher: shell metacharacters, both quote kinds, a
+    /// command substitution, a newline, TOML's forbidden DEL, a leading dash.
+    const HOSTILE_SESSION_IDS: [&str; 4] = [
+        "ses_01JD8Z",
+        "-ses'; touch /tmp/pwned; echo '",
+        "ses $(id) `id` \"q\" \\",
+        "ses=a&b|c>d<e",
+    ];
+    const HOSTILE_DATABASES: [&str; 4] = [
+        "/var/lib/ah home/daemon.sqlite",
+        "/tmp/it's \"quoted\"/$HOME/daemon.sqlite",
+        "/tmp/line\nbreak/$(touch pwned)/daemon.sqlite",
+        "/tmp/del\u{7f}tab\tpath/-x/daemon.sqlite",
+    ];
+
+    fn bound_launch(ah: &Path, session: &str, database: &str) -> NotificationHookLaunch {
+        NotificationHookLaunch::new(ah, Some("1".into()))
+            .bound_to(HookBinding::new(session, database).expect("valid binding"))
+    }
+
+    /// The arguments `ah` receives when the hook command runs.
+    fn expected_argv(format: HookFormat, session: &str, database: &str) -> Vec<String> {
+        vec![
+            "agent".to_string(),
+            "notification-hook".to_string(),
+            "--format".to_string(),
+            format.as_str().to_string(),
+            format!("--session={session}"),
+            format!("--database={database}"),
+        ]
+    }
+
+    /// A stand-in `ah` that records the argv it was run with, NUL-separated,
+    /// under a directory whose own name needs quoting.
+    #[cfg(unix)]
+    fn argv_recorder(dir: &Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin_dir = dir.join("bin dir 'with' $quotes");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let record = dir.join("argv");
+        let ah = bin_dir.join("ah");
+        std::fs::write(
+            &ah,
+            format!(
+                "#!/bin/sh\n: > {record}\nfor arg in \"$@\"; do printf '%s\\0' \"$arg\" >> {record}; done\n",
+                record = shell_words::quote(&record.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ah, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (ah, record)
+    }
+
+    #[cfg(unix)]
+    fn recorded_argv(record: &Path) -> Vec<String> {
+        let bytes = std::fs::read(record).expect("the stand-in ah ran");
+        String::from_utf8(bytes)
+            .unwrap()
+            .split_terminator('\0')
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Every hostile session id and path survives each format's encoding
+    /// **and** the shell the agent runs the hook through, arriving at `ah` as
+    /// exactly the argv the launcher meant, with nothing executed on the way:
+    /// Codex's command read back out of its TOML `-c` override, Cline's script
+    /// executed directly, and Gemini's binding read back out of the agent
+    /// environment its session-independent command inherits.
+    #[cfg(unix)]
+    #[test]
+    fn hostile_bindings_reach_ah_verbatim_through_every_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ah, record) = argv_recorder(dir.path());
+        let pwned = dir.path().join("pwned");
+        for session in HOSTILE_SESSION_IDS {
+            for database in HOSTILE_DATABASES {
+                let launch = bound_launch(&ah, session, database);
+
+                // Codex: the command as Codex parses it out of the override.
+                let overrides = crate::agent_compaction::launch::codex_launch_overrides(
+                    None,
+                    &codex_hook_entries(&launch),
+                );
+                let parsed: toml::Value = toml::from_str(&overrides[1])
+                    .unwrap_or_else(|error| panic!("invalid TOML ({error}): {:?}", overrides[1]));
+                let command = parsed["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+                    .as_str()
+                    .expect("command")
+                    .to_string();
+                assert_eq!(command, launch.command(HookFormat::Codex));
+                let status = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(&command)
+                    .current_dir(dir.path())
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "{command:?}");
+                assert_eq!(
+                    recorded_argv(&record),
+                    expected_argv(HookFormat::Codex, session, database),
+                    "{command:?}"
+                );
+
+                // Cline: the script, executed by path as Cline does.
+                let hooks = dir.path().join("cline-hooks");
+                let capability = crate::notification_capability::notification_capability_for_key(
+                    super::super::CLINE_AGENT_KEY,
+                    Some("3.0.71"),
+                );
+                let cline = NotificationHookLaunch {
+                    agent_version: Some("3.0.71".into()),
+                    ..launch.clone()
+                };
+                let script =
+                    install_cline_hook(&hooks, &capability, &cline).unwrap().expect("installed");
+                let status =
+                    std::process::Command::new(&script).current_dir(dir.path()).status().unwrap();
+                assert!(status.success(), "{}", cline_hook_script(&cline));
+                assert_eq!(
+                    recorded_argv(&record),
+                    expected_argv(HookFormat::Cline, session, database),
+                    "{}",
+                    cline_hook_script(&cline)
+                );
+
+                // Gemini: the shared settings carry no binding at all; the
+                // binding is the agent environment, verbatim.
+                let settings = gemini_hook_settings(&launch).to_string();
+                assert!(
+                    !settings.contains("--session") && !settings.contains("--database"),
+                    "{settings}"
+                );
+                assert_eq!(
+                    launch.binding_environment(),
+                    vec![
+                        (BOUND_SESSION_ENV, session.to_string()),
+                        (BOUND_DATABASE_ENV, database.to_string()),
+                    ]
+                );
+                assert!(!pwned.exists(), "a quoted value was executed");
+            }
+        }
+    }
+
+    /// Gemini's settings are the same for every session, so two sessions
+    /// launched into the shared managed home install one hook between them —
+    /// never one that names the other session.
+    #[test]
+    fn the_gemini_settings_do_not_depend_on_the_session() {
+        let ah = Path::new("/opt/ah/bin/ah");
+        assert_eq!(
+            gemini_hook_settings(&bound_launch(ah, "ses_a", "/db/a.sqlite")),
+            gemini_hook_settings(&bound_launch(ah, "ses_b", "/db/b.sqlite")),
+        );
+        assert_eq!(
+            gemini_hook_settings(&bound_launch(ah, "ses_a", "/db/a.sqlite")),
+            gemini_hook_settings(&NotificationHookLaunch::new(ah, Some("1".into()))),
+        );
+        assert!(NotificationHookLaunch::new(ah, None).binding_environment().is_empty());
+    }
+
+    /// What quoting cannot fix is refused, so the launcher falls back to the
+    /// unbound hook instead of binding to the wrong place.
+    #[test]
+    fn unbindable_sessions_and_paths_are_refused() {
+        for session in [
+            "",
+            " ses",
+            "ses ",
+            "ses\nnext",
+            "ses\u{1b}[2J",
+            &"s".repeat(257),
+        ] {
+            assert!(
+                matches!(
+                    HookBinding::new(session, "/db.sqlite"),
+                    Err(InvalidHookBinding::SessionId(_))
+                ),
+                "{session:?}"
+            );
+        }
+        for database in ["daemon.sqlite", "./daemon.sqlite", "", "/tmp/nul\0byte"] {
+            assert!(
+                matches!(
+                    HookBinding::new("ses", database),
+                    Err(InvalidHookBinding::Database(_))
+                ),
+                "{database:?}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let not_utf8 = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/\xff/db"));
+            assert!(matches!(
+                HookBinding::new("ses", not_utf8),
+                Err(InvalidHookBinding::Database(_))
+            ));
+        }
+        let binding = HookBinding::new("ses_01", "/db.sqlite").unwrap();
+        assert_eq!(binding.session_id(), "ses_01");
+        assert_eq!(binding.database(), Path::new("/db.sqlite"));
+        assert_eq!(binding.tenant(), None);
+        for tenant in ["", " org", "org\n", &"o".repeat(257)] {
+            assert!(
+                matches!(
+                    binding.clone().with_tenant(tenant),
+                    Err(InvalidHookBinding::Tenant(_))
+                ),
+                "{tenant:?}"
+            );
+        }
+    }
+
+    /// The organization travels only in the environment binding (Gemini CLI's
+    /// strict sanitization redacts `AH_TENANT_ID`, never a `GEMINI_CLI_`
+    /// name) and never in a command: a tenancy claim is not a flag.
+    #[test]
+    fn the_tenant_is_bound_in_the_environment_and_never_on_a_command_line() {
+        let ah = Path::new("/opt/ah/bin/ah");
+        let launch = NotificationHookLaunch::new(ah, Some("1".into())).bound_to(
+            HookBinding::new("ses_a", "/db/a.sqlite")
+                .unwrap()
+                .with_tenant("44444444-4444-4444-4444-444444444444")
+                .expect("valid tenant"),
+        );
+        assert_eq!(
+            launch.binding_environment(),
+            vec![
+                (BOUND_SESSION_ENV, "ses_a".to_string()),
+                (BOUND_DATABASE_ENV, "/db/a.sqlite".to_string()),
+                (
+                    BOUND_TENANT_ENV,
+                    "44444444-4444-4444-4444-444444444444".to_string()
+                ),
+            ]
+        );
+        for format in [HookFormat::Codex, HookFormat::Gemini, HookFormat::Cline] {
+            let command = launch.command(format);
+            assert!(!command.contains("4444"), "{command}");
+        }
+        assert!(!gemini_hook_settings(&launch).to_string().contains("4444"));
+        assert!(!cline_hook_script(&launch).contains("4444"));
+        assert!(
+            BOUND_TENANT_ENV.starts_with("GEMINI_CLI_")
+                && BOUND_SESSION_ENV.starts_with("GEMINI_CLI_")
+                && BOUND_DATABASE_ENV.starts_with("GEMINI_CLI_"),
+            "Gemini CLI's hook sanitization keeps only GEMINI_CLI_ names in strict mode"
+        );
     }
 }

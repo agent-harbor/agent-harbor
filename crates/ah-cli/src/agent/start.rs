@@ -178,17 +178,75 @@ pub(crate) fn local_agent_executor(agent: AgentSoftware) -> Option<Box<dyn Agent
 /// contract holds. The probed version travels in the launch config
 /// ([`AgentLaunchConfig::notification_hook`]), and the request-capture path
 /// reuses it instead of probing a second time.
+///
+/// `binding` ([`notification_hook_binding`]) fixes the session the installed
+/// hook drains; `None` leaves the hook to its environment fallback.
 pub(crate) async fn notification_hook_launch(
     agent: AgentSoftware,
     executor: &dyn AgentExecutor,
     ah_binary: Option<PathBuf>,
+    binding: Option<ah_agents::notification_capability::HookBinding>,
 ) -> Option<ah_agents::notification_capability::NotificationHookLaunch> {
     if !matches!(agent, AgentSoftware::Codex | AgentSoftware::Gemini) {
         return None;
     }
     let ah_binary = ah_binary?;
     let version = probe_agent_version(executor, AGENT_VERSION_PROBE_TIMEOUT).await;
-    Some(ah_agents::notification_capability::NotificationHookLaunch::new(ah_binary, version))
+    let launch =
+        ah_agents::notification_capability::NotificationHookLaunch::new(ah_binary, version);
+    Some(match binding {
+        Some(binding) => launch.bound_to(binding),
+        None => launch,
+    })
+}
+
+/// The session binding for this launch's notification hook: `session_id` and
+/// the daemon database holding its queue (`database`, as
+/// `agent::monitor::session_database_path` resolved it), made absolute, and
+/// the organization `tenant` the launch runs in. The organization reaches only
+/// the environment form of the binding (Gemini CLI, whose strict hook-env
+/// sanitization redacts `AH_TENANT_ID`), never a hook command line.
+///
+/// It must be computed **before** [`scrub_internal_env_vars`]: the database is
+/// named by `AH_DAEMON_DB_PATH` / `AH_HOME`, which the scrub removes — and
+/// whose removal from the agent is exactly why the hook cannot find its queue
+/// on its own (`ah_agents::notification_capability::hook`, "Binding the hook
+/// to its session").
+///
+/// `None` — no session, no database path, or a value that cannot be bound
+/// (logged) — installs the unbound hook, which falls back to the environment.
+pub(crate) fn notification_hook_binding(
+    session_id: Option<&str>,
+    database: anyhow::Result<PathBuf>,
+    tenant: &str,
+) -> Option<ah_agents::notification_capability::HookBinding> {
+    let session_id = session_id?;
+    let database = match database.and_then(|path| Ok(std::path::absolute(path)?)) {
+        Ok(database) => database,
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "notification_hook_install",
+                session_id,
+                "no daemon database to bind the notification hook to; it falls back to its \
+                 environment: {error:#}"
+            );
+            return None;
+        }
+    };
+    match ah_agents::notification_capability::HookBinding::new(session_id, database)
+        .and_then(|binding| binding.with_tenant(tenant))
+    {
+        Ok(binding) => Some(binding),
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "notification_hook_install",
+                "not binding the notification hook; it falls back to its environment: {error}"
+            );
+            None
+        }
+    }
 }
 
 /// The longest `ah agent start` waits for an agent's `--version` probe. A
@@ -2316,6 +2374,14 @@ const INTERNAL_ENV_VARS: &[&str] = &[
     // test code calling `best_effort_kill_all_ah_tmux_sessions()` or
     // `take_exit_request()` would kill live agent panes on the production socket.
     "AH_TMUX_SOCKET",
+    // A notification hook's session binding, carried in an agent process's
+    // environment (Gemini CLI): an inherited one names the ENCLOSING
+    // session, and the hook honours it before `AH_SESSION_ID`, so a nested
+    // agent would drain its parent's queue. The adapter sets this launch's
+    // own binding on the agent command.
+    ah_agents::notification_capability::BOUND_SESSION_ENV,
+    ah_agents::notification_capability::BOUND_DATABASE_ENV,
+    ah_agents::notification_capability::BOUND_TENANT_ENV,
 ];
 
 /// Scrub AH-internal env vars so they don't leak to agent-spawned child processes.
@@ -2398,6 +2464,12 @@ const SANDBOX_RUNTIME_PARENT_ENV_VARS: &[&str] = &[
     "AH_MONITORING",
     "AH_MONITORING_CAPABILITIES",
     "AH_NOTIFICATION_SOCKET",
+    // The organization the session was bootstrapped for. Not a control-plane
+    // secret — it names the session's own tenant — and the in-session readers
+    // of the notification queue (`ah agent monitor`, the notification hook)
+    // and its producers resolve the session within it, so dropping it would
+    // make a non-default-tenant session invisible to its own agent.
+    "AH_TENANT_ID",
     "AH_STATIC_INTERCEPT",
     "AH_STATIC_SYSCALL_INTERCEPTION_METHOD",
 ];
@@ -5790,9 +5862,23 @@ impl AgentStartArgs {
         // hook contract, ask its adapter to install the notification hook.
         // The adapter installs it only for an agent version the contract was
         // verified against, so the version is detected here and handed over.
-        if let Some(hook) =
-            notification_hook_launch(agent_software, agent.as_ref(), std::env::current_exe().ok())
-                .await
+        //
+        // The hook is bound to this session here, while `AH_HOME` and
+        // `AH_DAEMON_DB_PATH` still name its database: the scrub below removes
+        // them from the agent, so a hook that looked for them would find
+        // nothing on most launch paths.
+        let hook_binding = notification_hook_binding(
+            self.session_id.as_deref(),
+            super::monitor::session_database_path(),
+            &super::monitor::authenticated_org(),
+        );
+        if let Some(hook) = notification_hook_launch(
+            agent_software,
+            agent.as_ref(),
+            std::env::current_exe().ok(),
+            hook_binding,
+        )
+        .await
         {
             config = config.notification_hook(hook);
         }

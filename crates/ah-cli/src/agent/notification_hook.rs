@@ -6,7 +6,7 @@
 //! § "Tiers", `native-hook`; milestone M4).
 //!
 //! ```text
-//! ah agent notification-hook --format codex|gemini|cline [--session <id>]
+//! ah agent notification-hook --format codex|gemini|cline [--session=<id>] [--database=<path>]
 //! ```
 //!
 //! Agent Harbor installs this command into the coding agent's own hook
@@ -39,10 +39,37 @@
 //! An invocation for an event the hook does not answer drains nothing, so an
 //! event is never consumed by an invocation that cannot deliver it.
 //!
+//! ## Which session, which database
+//!
+//! The launcher **binds** the hook to its session when it installs it
+//! (`ah_agents::notification_capability::hook`, "Binding the hook to its
+//! session"), because the hook cannot rely on its environment: `ah agent start`
+//! scrubs `AH_SESSION_ID`, `AH_HOME` and `AH_DAEMON_DB_PATH` from the agent.
+//! The session and its database are resolved as a **pair**, from the first
+//! source that names a session (`agent::monitor::locate_session`, shared with
+//! `ah agent monitor`):
+//!
+//!   1. `--session` (Codex, Cline): the database is `--database`, else the
+//!      default daemon database;
+//!   2. `GEMINI_CLI_AH_NOTIFICATION_SESSION_ID` on the agent process (Gemini
+//!      CLI, whose hook configuration is shared between sessions): the
+//!      database is `--database`, else `GEMINI_CLI_AH_NOTIFICATION_DATABASE`,
+//!      else the default, and the organization is
+//!      `GEMINI_CLI_AH_NOTIFICATION_TENANT`, else `AH_TENANT_ID` (Gemini's
+//!      strict hook-environment sanitization redacts the latter);
+//!   3. `AH_SESSION_ID`, the session the process runs inside: the database is
+//!      `--database`, else the default (`AH_DAEMON_DB_PATH`,
+//!      `$AH_HOME/daemon.sqlite`, the platform default).
+//!
+//! A bound database or organization is never paired with a session from
+//! another source, so a stray one cannot redirect an `AH_SESSION_ID` lookup.
+//!
 //! ## Tenancy
 //!
 //! As for `ah agent monitor`: the session is resolved within the organization
-//! the session environment names (`AH_TENANT_ID`, default tenant otherwise),
+//! the session environment names (the Gemini-bound
+//! `GEMINI_CLI_AH_NOTIFICATION_TENANT` when the session came from that binding,
+//! else `AH_TENANT_ID`, default tenant otherwise; never a flag),
 //! and the queue is drained under the organization on the *session record*. A
 //! session id belonging to another organization resolves to nothing, and the
 //! hook delivers nothing.
@@ -100,11 +127,20 @@ pub struct AgentNotificationHookArgs {
     #[arg(long, value_enum)]
     pub format: NotificationHookFormat,
 
-    /// Session whose notification queue to drain. Defaults to the session
-    /// this process runs inside (`AH_SESSION_ID`), which the agent's hooks
-    /// inherit from the agent.
+    /// Session whose notification queue to drain. Agent Harbor writes it into
+    /// the installed hook. Without it the session is the one bound in the
+    /// agent's environment (`GEMINI_CLI_AH_NOTIFICATION_SESSION_ID`), else
+    /// the one this process runs inside (`AH_SESSION_ID`).
     #[arg(long, value_name = "ID")]
     pub session: Option<String>,
+
+    /// The daemon database holding the session's queue. Agent Harbor writes it
+    /// into the installed hook next to `--session`. Without it: the database
+    /// bound in the agent's environment when that is where the session came
+    /// from, else `AH_DAEMON_DB_PATH`, `$AH_HOME/daemon.sqlite` or the platform
+    /// default.
+    #[arg(long, value_name = "PATH")]
+    pub database: Option<PathBuf>,
 }
 
 /// Where the hook finds its session, its organization and its queue —
@@ -118,6 +154,31 @@ pub struct HookEnvironment {
     pub org_id: String,
     /// The daemon database holding the session records and the queue.
     pub database: Option<PathBuf>,
+}
+
+impl HookEnvironment {
+    /// Resolve the session and its database as a pair (module docs, "Which
+    /// session, which database"), reading variables through `variable` and
+    /// falling back to `default_database`, and `org_id` unless the launch
+    /// bound an organization with the session — split from the process
+    /// environment so the precedence is testable without mutating it.
+    pub fn resolve(
+        args: &AgentNotificationHookArgs,
+        variable: impl Fn(&str) -> Option<String>,
+        default_database: Option<PathBuf>,
+        org_id: String,
+    ) -> Self {
+        let location = super::monitor::locate_session(
+            args.session.as_deref(),
+            args.database.as_deref(),
+            variable,
+        );
+        Self {
+            session_id: location.session_id,
+            org_id: location.tenant.unwrap_or(org_id),
+            database: location.database.or(default_database),
+        }
+    }
 }
 
 /// What one hook run did.
@@ -152,16 +213,12 @@ impl AgentNotificationHookArgs {
             );
             payload.clear();
         }
-        let environment = HookEnvironment {
-            session_id: self
-                .session
-                .clone()
-                .or_else(|| std::env::var(super::monitor::ENV_SESSION_ID).ok())
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty()),
-            org_id: super::monitor::authenticated_org(),
-            database: super::monitor::session_database_path().ok(),
-        };
+        let environment = HookEnvironment::resolve(
+            &self,
+            |name| std::env::var(name).ok(),
+            super::monitor::session_database_path().ok(),
+            super::monitor::authenticated_org(),
+        );
         let outcome = deliver(self.format.into(), &payload, &environment).await;
         let mut stdout = std::io::stdout().lock();
         // The batch is already marked delivered: a write failure here loses it
@@ -311,6 +368,9 @@ fn notice_of(event: &NotificationEvent) -> HookNotice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_agents::notification_capability::{
+        BOUND_DATABASE_ENV, BOUND_SESSION_ENV, BOUND_TENANT_ENV,
+    };
 
     /// No session, no database, or an event the hook does not answer: the
     /// agent gets its no-op output and nothing is drained.
@@ -338,6 +398,143 @@ mod tests {
         assert_eq!(
             deliver(HookFormat::Gemini, "garbage", &with_session).await,
             HookOutcome::noop()
+        );
+    }
+
+    fn args(session: Option<&str>, database: Option<&str>) -> AgentNotificationHookArgs {
+        AgentNotificationHookArgs {
+            format: NotificationHookFormat::Gemini,
+            session: session.map(str::to_string),
+            database: database.map(PathBuf::from),
+        }
+    }
+
+    fn resolve(
+        args: &AgentNotificationHookArgs,
+        variables: &[(&str, &str)],
+    ) -> (Option<String>, Option<PathBuf>) {
+        let environment = HookEnvironment::resolve(
+            args,
+            |name| {
+                variables
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.to_string())
+            },
+            Some(PathBuf::from("/default/daemon.sqlite")),
+            "org".to_string(),
+        );
+        assert_eq!(environment.org_id, "org");
+        (environment.session_id, environment.database)
+    }
+
+    /// The installed binding wins over the environment, and a session and its
+    /// database always come from the same source: a bound database never
+    /// redirects a session named by `AH_SESSION_ID`.
+    #[test]
+    fn the_session_and_database_resolve_as_a_pair() {
+        let bound = [
+            (BOUND_SESSION_ENV, "ses_bound"),
+            (BOUND_DATABASE_ENV, "/bound/daemon.sqlite"),
+            (super::super::monitor::ENV_SESSION_ID, "ses_ambient"),
+        ];
+        let some = |session: &str, database: &str| {
+            (Some(session.to_string()), Some(PathBuf::from(database)))
+        };
+
+        // 1. Flags (Codex, Cline) beat everything in the environment.
+        assert_eq!(
+            resolve(&args(Some("ses_flag"), Some("/flag/db")), &bound),
+            some("ses_flag", "/flag/db")
+        );
+        assert_eq!(
+            resolve(&args(Some("ses_flag"), None), &bound),
+            some("ses_flag", "/default/daemon.sqlite"),
+            "a flag-named session never takes the bound database"
+        );
+        // 2. The agent-environment binding (Gemini CLI), as a pair.
+        assert_eq!(
+            resolve(&args(None, None), &bound),
+            some("ses_bound", "/bound/daemon.sqlite")
+        );
+        assert_eq!(
+            resolve(&args(None, Some("/flag/db")), &bound),
+            some("ses_bound", "/flag/db")
+        );
+        // 3. The ambient session, with the default database even when a
+        // stray bound database is present.
+        assert_eq!(
+            resolve(
+                &args(None, None),
+                &[
+                    (BOUND_DATABASE_ENV, "/bound/daemon.sqlite"),
+                    (super::super::monitor::ENV_SESSION_ID, " ses_ambient "),
+                ]
+            ),
+            some("ses_ambient", "/default/daemon.sqlite")
+        );
+        // Blank values name nothing.
+        assert_eq!(
+            resolve(
+                &args(Some("  "), None),
+                &[
+                    (BOUND_SESSION_ENV, ""),
+                    (super::super::monitor::ENV_SESSION_ID, "")
+                ]
+            ),
+            (None, Some(PathBuf::from("/default/daemon.sqlite")))
+        );
+    }
+
+    /// The organization a Gemini launch bound travels with its session: it
+    /// replaces the ambient `AH_TENANT_ID` (which Gemini CLI's strict
+    /// sanitization redacts) only when the bound session is what named the
+    /// session, and is never paired with a session from another source.
+    #[test]
+    fn a_bound_tenant_travels_only_with_its_bound_session() {
+        let org = |args: &AgentNotificationHookArgs, variables: &[(&str, &str)]| {
+            HookEnvironment::resolve(
+                args,
+                |name| {
+                    variables
+                        .iter()
+                        .find(|(key, _)| *key == name)
+                        .map(|(_, value)| value.to_string())
+                },
+                None,
+                "org_ambient".to_string(),
+            )
+            .org_id
+        };
+        let bound = [
+            (BOUND_SESSION_ENV, "ses_bound"),
+            (BOUND_TENANT_ENV, "org_bound"),
+            (super::super::monitor::ENV_SESSION_ID, "ses_ambient"),
+        ];
+        assert_eq!(org(&args(None, None), &bound), "org_bound");
+        assert_eq!(
+            org(&args(Some("ses_flag"), None), &bound),
+            "org_ambient",
+            "a flag-named session never takes the bound organization"
+        );
+        assert_eq!(
+            org(
+                &args(None, None),
+                &[
+                    (BOUND_TENANT_ENV, "org_bound"),
+                    (super::super::monitor::ENV_SESSION_ID, "ses_ambient"),
+                ]
+            ),
+            "org_ambient",
+            "a stray bound organization redirects nothing"
+        );
+        assert_eq!(
+            org(
+                &args(None, None),
+                &[(BOUND_SESSION_ENV, "ses_bound"), (BOUND_TENANT_ENV, "  ")]
+            ),
+            "org_ambient",
+            "a blank bound organization names nothing"
         );
     }
 }

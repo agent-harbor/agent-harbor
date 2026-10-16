@@ -884,12 +884,17 @@ pub fn interactive_custom_api_config_overrides(api_server: &str) -> [String; 3] 
 ///
 /// JSON string escaping is also valid TOML basic-string escaping for the
 /// characters emitted by `serde_json`, and prevents endpoint/path data from
-/// becoming additional configuration syntax.
+/// becoming additional configuration syntax. JSON permits one character raw
+/// that TOML does not: DEL (U+007F) must be escaped in a TOML basic string
+/// (<https://toml.io/en/v1.0.0#string>), and a raw one makes Codex reject the
+/// whole override — so it is escaped here too.
 pub fn codex_toml_string_literal(value: &str) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| {
-        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("\"{}\"", escaped)
-    })
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| {
+            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("\"{}\"", escaped)
+        })
+        .replace('\u{7f}', "\\u007f")
 }
 
 /// The notification hook entries a Codex launch installs: none unless the
