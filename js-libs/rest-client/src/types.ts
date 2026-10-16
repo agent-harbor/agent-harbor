@@ -2887,7 +2887,8 @@ export type DiagnosticCode =
   | 'untrusted-layer'
   | 'credential-not-released'
   | 'grant-revoked'
-  | 'not-authorized';
+  | 'not-authorized'
+  | 'disjoint-repository-llm-policy';
 
 /** One field-level diagnostic of an execution profile resolution. */
 export interface FieldDiagnostic {
@@ -3032,6 +3033,17 @@ export interface ContractRepository {
   reasons: string[];
 }
 
+/** The repository LLM governance an admitted contract was resolved under. */
+export interface ContractLlmPolicy {
+  /** GovernedRepos(S): remaining plus inherited history-exposed repositories, sorted */
+  governedRepositories: string[];
+  allowedProviders: string[];
+  /** Permitted account labels, preferred first */
+  allowedAccounts: string[];
+  /** The account the session is bound to */
+  associatedAccount?: string;
+}
+
 /** An admitted execution contract (`sha256:` content-addressed). */
 export interface ExecutionContract {
   schemaVersion: number;
@@ -3055,6 +3067,8 @@ export interface ExecutionContract {
     materializationCredentials?: string[];
   };
   launchSlot?: { name: string; settings: Record<string, unknown> };
+  /** The repository LLM policy it was resolved under (RAR3), when resolved */
+  llmPolicy?: ContractLlmPolicy;
   policyRevision: string;
 }
 

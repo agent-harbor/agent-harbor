@@ -267,14 +267,36 @@ pub(crate) fn write_owner_only_file(path: &Path, contents: impl AsRef<[u8]>) -> 
 /// the function returns all `None`s and per-launcher resolution takes
 /// over. This keeps the registry from becoming a hard dependency of
 /// every review run.
+///
+/// Under a repository LLM policy (`repo_policy`, the policy of the reviewed
+/// repository's governed set, `RAR-AREQ4`) an explicit `--account` outside the
+/// permitted accounts is refused before any reviewer is spawned, and the fan-out
+/// only ever assigns permitted accounts (preferred ones first). Each reviewer's
+/// launcher enforces the same policy again for the accounts it resolves itself.
 pub(crate) async fn resolve_per_reviewer_accounts(
     mode: ReviewSubjectKind,
     common: &ReviewCommonArgs,
     reviewers: &[String],
     now: chrono::DateTime<chrono::Utc>,
+    repo_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
 ) -> anyhow::Result<Vec<Option<String>>> {
-    // Rule 1: explicit --account pins every reviewer.
+    // Rule 1: explicit --account pins every reviewer — if the reviewed
+    // repositories permit it.
     if let Some(account) = common.account.as_ref() {
+        if let Some(policy) = repo_policy.filter(|policy| !policy.permits_token(account)) {
+            anyhow::bail!(
+                "{}: --account {account} is not permitted by the reviewed repositories [{}]; \
+                 permitted accounts: [{}]",
+                ah_credentials::config::DISJOINT_REPOSITORY_LLM_POLICY_CODE,
+                policy.governed_repositories.join(", "),
+                policy
+                    .permitted_accounts
+                    .iter()
+                    .map(|account| account.qualified())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
         return Ok(vec![Some(account.clone()); reviewers.len()]);
     }
 
@@ -343,7 +365,8 @@ pub(crate) async fn resolve_per_reviewer_accounts(
         &rotation,
         &weights,
         now,
-    );
+        repo_policy,
+    )?;
     tracing::info!(
         reviewers = reviewers.len(),
         active_accounts = active_accounts.len(),
@@ -375,6 +398,11 @@ pub(crate) fn effective_review_account_strategy(
 /// fan reviewers out across accounts via the scored selection policy and
 /// return a per-reviewer assignment vector. Extracted so the policy
 /// branch is unit-testable without setting up an AccountRegistry on disk.
+///
+/// With a repository policy the accounts it excludes are removed before the
+/// fan-out (so a reviewer is never assigned one), `preferred-accounts` rank
+/// first, and an account list the policy filters to nothing is the
+/// fail-closed [`ah_credentials::NoPermittedAccountError`].
 pub(crate) fn fan_out_accounts_via_policy(
     agent: &ah_credentials::AgentSoftware,
     reviewers: &[String],
@@ -382,13 +410,8 @@ pub(crate) fn fan_out_accounts_via_policy(
     rotation: &ah_credentials::RotationState,
     weights: &ah_credentials::PolicyWeights,
     now: chrono::DateTime<chrono::Utc>,
-) -> Vec<Option<String>> {
-    // With 0 or 1 active accounts there's nothing to fan out; single-
-    // account semantics are simpler to reason about via the per-launcher
-    // resolver.
-    if active_accounts.len() < 2 {
-        return vec![None; reviewers.len()];
-    }
+    repo_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
+) -> Result<Vec<Option<String>>, ah_credentials::NoPermittedAccountError> {
     let candidates: Vec<ah_credentials::AccountCandidate> = active_accounts
         .iter()
         .map(|account| ah_credentials::AccountCandidate {
@@ -396,21 +419,59 @@ pub(crate) fn fan_out_accounts_via_policy(
             concurrent_sessions: 0,
         })
         .collect();
-    let assignments = ah_credentials::select_assignments(
-        &candidates,
-        reviewers.len(),
-        weights,
-        rotation,
-        agent,
-        now,
-    );
+    let permitted = match repo_policy {
+        Some(policy) => {
+            ah_credentials::filter_candidates_by_repo_policy(&candidates, policy, agent)?.candidates
+        }
+        None => candidates,
+    };
+    // With 0 or 1 (permitted) active accounts there's nothing to fan out;
+    // single-account semantics are simpler to reason about via the
+    // per-launcher resolver, which applies the same policy.
+    if permitted.len() < 2 {
+        return Ok(vec![None; reviewers.len()]);
+    }
+    let assignments = match repo_policy {
+        Some(policy) => ah_credentials::select_assignments_with_repo_policy(
+            &permitted,
+            reviewers.len(),
+            weights,
+            rotation,
+            agent,
+            now,
+            policy,
+        )?,
+        None => ah_credentials::select_assignments(
+            &permitted,
+            reviewers.len(),
+            weights,
+            rotation,
+            agent,
+            now,
+        ),
+    };
     let mut result = vec![None; reviewers.len()];
     for assignment in assignments {
         if assignment.slot < result.len() {
             result[assignment.slot] = Some(assignment.account_name);
         }
     }
-    result
+    Ok(result)
+}
+
+/// The repository LLM policy of the repositories a review reads: the governed
+/// set of the workspace `repo_root` belongs to (`RAR-AREQ4`, auxiliary calls).
+/// `None` when no policy applies.
+pub(crate) async fn review_repo_policy(
+    repo_root: &std::path::Path,
+) -> anyhow::Result<Option<ah_credentials::config::EffectiveRepoLlmPolicy>> {
+    let credentials_config = load_credentials_config()?;
+    Ok(
+        crate::agent::repo_llm_policy::resolve_launch_repo_policy(repo_root, &credentials_config)
+            .await
+            .context("resolving the reviewed repositories' LLM policy")?
+            .map(|resolved| resolved.session.policy),
+    )
 }
 
 /// Load `CredentialsConfig` for the running process.
@@ -1287,7 +1348,9 @@ mod tests {
             &rotation,
             &weights,
             fan_out_now(),
-        );
+            None,
+        )
+        .expect("no policy, nothing refused");
         assert_eq!(result, vec![None, None, None]);
 
         // Single account → still all None (the per-launcher OnlyAccount
@@ -1300,7 +1363,9 @@ mod tests {
             &rotation,
             &weights,
             fan_out_now(),
-        );
+            None,
+        )
+        .expect("no policy, nothing refused");
         assert_eq!(result, vec![None, None, None]);
     }
 
@@ -1321,7 +1386,9 @@ mod tests {
             &rotation,
             &weights,
             fan_out_now(),
-        );
+            None,
+        )
+        .expect("no policy, nothing refused");
         assert_eq!(result.len(), 6);
         // Each named account should receive exactly two slots (cap=2 by
         // default, three accounts, six slots → 2-2-2).
@@ -1351,11 +1418,104 @@ mod tests {
             &rotation,
             &weights,
             fan_out_now(),
-        );
+            None,
+        )
+        .expect("no policy, nothing refused");
         assert_eq!(result.len(), 8);
         let assigned = result.iter().filter(|x| x.is_some()).count();
         assert_eq!(assigned, 4, "max 2 accounts * cap 2 = 4 assignments");
         let unassigned = result.iter().filter(|x| x.is_none()).count();
         assert_eq!(unassigned, 4);
+    }
+
+    /// RAR3 (`RAR-AREQ4`, `ah review`): reviewers are only ever assigned
+    /// accounts the reviewed repositories permit, and an explicit `--account`
+    /// outside them is refused before any reviewer is spawned.
+    #[tokio::test]
+    async fn review_accounts_stay_inside_the_repository_policy() {
+        use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef};
+        use ah_credentials::config::{
+            ConfiguredAccount, GovernedRepo, RepoLlmPolicyConfig, resolve_effective_repo_llm_policy,
+        };
+        let accounts = vec![
+            make_active_account("personal-claude"),
+            make_active_account("corp-claude"),
+            make_active_account("corp-claude-2"),
+        ];
+        let configured: Vec<ConfiguredAccount> =
+            accounts.iter().map(ConfiguredAccount::from_account).collect();
+        let policy = resolve_effective_repo_llm_policy(
+            &[GovernedRepo::new("company-a-api").with_layer(
+                ScopeRef::new("workspace-file", ConfigScopeTier::Configured),
+                RepoLlmPolicyConfig {
+                    allowed_accounts: Some(vec!["corp-claude".into(), "corp-claude-2".into()]),
+                    ..RepoLlmPolicyConfig::default()
+                },
+            )],
+            &[],
+            &configured,
+        )
+        .expect("permits the corporate accounts");
+        let reviewers: Vec<String> = (0..4).map(|i| format!("reviewer-{i}")).collect();
+        let result = fan_out_accounts_via_policy(
+            &ah_credentials::AgentSoftware::Claude,
+            &reviewers,
+            &accounts,
+            &ah_credentials::RotationState::new(),
+            &ah_credentials::PolicyWeights::default(),
+            fan_out_now(),
+            Some(&policy),
+        )
+        .expect("two permitted accounts");
+        let assigned: Vec<&str> = result.iter().map(|a| a.as_deref().expect("assigned")).collect();
+        assert!(!assigned.contains(&"personal-claude"), "{assigned:?}");
+        assert_eq!(assigned.iter().filter(|a| **a == "corp-claude").count(), 2);
+        assert_eq!(
+            assigned.iter().filter(|a| **a == "corp-claude-2").count(),
+            2
+        );
+
+        // Only the excluded account is active: refused, not deferred.
+        let refused = fan_out_accounts_via_policy(
+            &ah_credentials::AgentSoftware::Claude,
+            &reviewers,
+            &accounts[..1],
+            &ah_credentials::RotationState::new(),
+            &ah_credentials::PolicyWeights::default(),
+            fan_out_now(),
+            Some(&policy),
+        )
+        .expect_err("no permitted account");
+        assert_eq!(refused.candidates, vec!["personal-claude"]);
+
+        // An explicit --account outside the policy is refused up front.
+        let mut common = common_args();
+        common.account = Some("personal-claude".to_string());
+        let error = resolve_per_reviewer_accounts(
+            ReviewSubjectKind::Codebase,
+            &common,
+            &reviewers,
+            fan_out_now(),
+            Some(&policy),
+        )
+        .await
+        .expect_err("excluded explicit account");
+        assert!(
+            error.to_string().contains("disjoint-repository-llm-policy"),
+            "{error}"
+        );
+        common.account = Some("corp-claude".to_string());
+        assert_eq!(
+            resolve_per_reviewer_accounts(
+                ReviewSubjectKind::Codebase,
+                &common,
+                &reviewers,
+                fan_out_now(),
+                Some(&policy),
+            )
+            .await
+            .expect("permitted explicit account"),
+            vec![Some("corp-claude".to_string()); 4]
+        );
     }
 }

@@ -253,6 +253,13 @@ path (`ah_rest_server::admission`, with its pure half in
    paths that own them, on the request rebuilt from the contract, before
    anything exists. A refusal is `422` with `{ error: "admission_refused",
 detail, diagnostics }`.
+   The repository LLM policy (`RAR3`) is part of the same resolution, not a
+   second check: when the launch carries `LaunchSettings::repo_llm_policy`,
+   `resolve_contract` adds a `disjoint-repository-llm-policy` error
+   diagnostic and `seal` refuses it with the other diagnostics. The server
+   passes no policy inputs (it does not see the requester's checkout), as in
+   its preview; the launching client enforces the policy at credential
+   selection, and the server-side inputs are `RAR4`/`RAR6`'s.
 3. **Persist before dispatch.** The sealed contract is stored
    (`execution_contracts`, immutable) before the task row exists and before a
    session is published to the executor, which may claim a session from its
@@ -264,8 +271,11 @@ workspace as its `ws_` identity, grant and requirement lists sorted), the
 workspace, the pinned sandbox profile, the closure with each repository's
 commit and reasons, the grant references (repositories, capabilities,
 credential references, the credentials released to materialization), a
-child's launch slot, and the policy revision (`sha256:` of the admission rules
-and the configuration pins in force) — content-addressed by `digest`
+child's launch slot, the repository LLM policy when the resolution made one
+(`llmPolicy`: `governedRepositories`, `allowedProviders`, `allowedAccounts`,
+`associatedAccount`; a child carries its parent's forward), and the policy
+revision (`sha256:` of the admission rules and the configuration pins in
+force) — content-addressed by `digest`
 (`sha256:` of its RFC 8785 canonical JSON). Caller-owned facts are outside the
 contract: who launched (`caller.kind`: `manual`, `schedule`,
 `delegated-agent`, `sub-session`, `operation`, and its `reference`), the
@@ -393,7 +403,7 @@ writable. Compute the dependency closure before admission and show added repos
 with their reason. A dependency outside the grant is a refusal requiring an
 explicit configuration change, not a silently widened grant.
 
-☐ From the resolved repository closure (`GovernedRepos(S)`, the union of the
+✓ (`RAR3`) From the resolved repository closure (`GovernedRepos(S)`, the union of the
 remaining list of repositories visible to the run after project selection,
 parent-session narrowing, or Manager workspace reduction and any
 `HistoryExposedRepos(S)` inherited from a parent transcript; _Serves: `RAR-AREQ1`,
@@ -409,6 +419,27 @@ profile's selected agent (and the run is not a Manager entering manifest-only
 triage mode per `RAR-AREQ5`), admission and `execution-profile preview` refuse
 with a `disjoint-repository-llm-policy` (`DisjointRepositoryLlmPolicy`)
 diagnostic that lists the conflicting repositories and their rule origins.
+
+Implementation (`RAR3`): `LaunchSettings::repo_llm_policy`
+(`ah_execution_profiles::session_policy::RepoLlmPolicyInputs`: the workspace members with
+their `[repo.llm-policy]` layers, the members parked in `<session-root>/.ah-parked/`, the
+inherited history, the session role, the routing and `[manager_agent.llm-policy]` layers and
+the configured accounts) makes `resolve_contract` derive `RemainingRepos(S)` (members not
+parked and inside the `repositories` grant) and record `remaining_repositories`,
+`history_exposed_repositories` (the inherited set plus the remaining repositories, i.e.
+`GovernedRepos(S)`, which a fork or resume inherits), `parked_repositories`,
+`manifest_only_triage`, `allowed_providers`, `allowed_accounts` and `associated_account`
+(the requested account when permitted, else the profile agent's highest-ranked permitted
+account) on `ResolvedExecutionContract`. A refusal is `ContractError` (on
+`llm_policy_error`) plus a `disjoint-repository-llm-policy` error diagnostic on
+`repositories`, so `launch_request` (admission) and the local
+`ah execution-profile preview` refuse it; the server preview passes no policy inputs (the server holds no
+credential account registry and no view of the executor's session root), which `RAR6`
+closes.
+`restore_parked_repository_in_place` always refuses a parked repository
+(`parked-repository-restore-rejected`): expansion is a new preparation, and the refusal
+also reports when the expanded governed set would be disjoint from the session's bound
+account.
 
 Resolve profile + permitted binding overrides once through the normal configuration
 engine, then authorize the resulting contract. Collection fields have schema-defined

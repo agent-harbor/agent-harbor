@@ -12998,6 +12998,7 @@ mod tests {
                 closure: None,
                 grants: Default::default(),
                 launch_slot: None,
+                llm_policy: None,
                 policy_revision: ah_execution_profiles::admission::policy_revision([]),
             },
         )

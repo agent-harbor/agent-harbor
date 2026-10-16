@@ -546,6 +546,15 @@ pub async fn admit(
                 binding: None,
                 overrides: spec.selection.as_ref().and_then(|s| s.overrides.clone()),
                 inline: spec.inline.clone(),
+                // The repository LLM policy (RAR3) is resolved inside this
+                // same contract resolution when its inputs are known, and a
+                // disjoint policy is an error diagnostic that `seal` refuses.
+                // The server does not see the requester's checkout (which
+                // members are parked in its session root, which accounts it
+                // holds), so, as in the server preview, it passes none; the
+                // launching client enforces the policy at credential
+                // selection, and the server-side inputs are RAR4/RAR6's.
+                repo_llm_policy: None,
             });
             if let Some(revision) = pinned {
                 contract = contract.pinned_to(revision);

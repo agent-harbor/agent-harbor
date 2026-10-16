@@ -224,6 +224,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             ContractClosure,
             ContractGrants,
             ContractLaunchSlot,
+            ContractLlmPolicy,
             ExecutionContract,
             ExecutionContractRecord,
             FleetInfo,

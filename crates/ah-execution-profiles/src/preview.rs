@@ -115,6 +115,12 @@ pub struct PreviewContext<'a> {
     pub revisions: Option<&'a dyn RevisionSource>,
     /// The caller's tenancy.
     pub tenancy: Tenancy,
+    /// The session's workspace repositories, parking, history and accounts,
+    /// when the previewing side knows them (a local preview inside a
+    /// workspace). With them the preview resolves the repository LLM policy as
+    /// admission will, and a disjoint policy is a
+    /// `disjoint-repository-llm-policy` error diagnostic.
+    pub repo_llm_policy: Option<&'a crate::session_policy::RepoLlmPolicyInputs>,
 }
 
 /// A resolved launch and what the preview learned about it.
@@ -206,6 +212,7 @@ pub async fn resolve_request(
         binding: None,
         overrides: request.overrides.clone(),
         inline,
+        repo_llm_policy: context.repo_llm_policy.cloned(),
     });
     if let Some(revision) = pinned_revision {
         contract = contract.pinned_to(revision);

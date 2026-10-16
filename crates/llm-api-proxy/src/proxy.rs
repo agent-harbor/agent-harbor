@@ -273,9 +273,25 @@ pub struct DynamicCredentialSource {
     /// from the primary account.
     #[serde(default)]
     pub primary_credential_path: Option<PathBuf>,
+    /// The account labels the session's repository LLM policy permits
+    /// (`RAR-AREQ4`), set by the launcher from the session's
+    /// `EffectiveRepoLlmPolicy`. `None` is unrestricted; `Some` confines every
+    /// reload to these accounts, so an account added to `accounts.toml`
+    /// mid-session, or an existing one the governed repositories exclude, is
+    /// never loaded as an alternate.
+    #[serde(default)]
+    pub permitted_accounts: Option<Vec<String>>,
 }
 
 impl DynamicCredentialSource {
+    /// Whether the session's repository policy lets `account_name` receive its
+    /// requests.
+    fn permits_account(&self, account_name: &str) -> bool {
+        self.permitted_accounts
+            .as_ref()
+            .is_none_or(|permitted| permitted.iter().any(|name| name == account_name))
+    }
+
     async fn load_primary_home_credential(
         &self,
         credentials_config: &ah_credentials::CredentialsConfig,
@@ -450,6 +466,14 @@ impl DynamicCredentialSource {
 
         for account in registry.active_accounts_for_agent(&self.agent).await {
             if account.name == self.primary_account_name && account.agent == self.agent {
+                continue;
+            }
+            if !self.permits_account(&account.name) {
+                info!(
+                    account = %account.name,
+                    agent = ?account.agent,
+                    "Skipping dynamic credential candidate because the session's repository LLM policy does not permit it"
+                );
                 continue;
             }
 
@@ -3994,6 +4018,7 @@ mod tests {
             auth_mode: AuthMode::ApiKey,
             credentials_storage_path: storage_path,
             primary_credential_path: None,
+            permitted_accounts: None,
         }
     }
 
@@ -4338,6 +4363,61 @@ mod tests {
                 "Bearer primary-token".to_string(),
                 "Bearer alt-token".to_string()
             ]
+        );
+    }
+
+    /// Test (RAR3, `RAR-AREQ4`): a dynamic credential reload stays inside the
+    /// session's repository LLM policy. An account the governed repositories
+    /// exclude is never loaded as an alternate, even though it is active,
+    /// compatible and listed first in the registry.
+    #[tokio::test]
+    async fn test_dynamic_credentials_skip_accounts_outside_repo_policy() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let credentials_storage_path = temp_dir.path().join("credentials");
+        let credentials_config = ah_credentials::CredentialsConfig {
+            storage_path: Some(credentials_storage_path.clone()),
+            ..Default::default()
+        };
+        write_codex_account(&credentials_config, "personal-codex", "personal-token").await;
+        write_codex_account(&credentials_config, "corp-codex", "alt-token").await;
+
+        let mut dynamic_source = codex_dynamic_source(credentials_storage_path.clone());
+        dynamic_source.permitted_accounts = Some(vec!["corp-codex".to_string()]);
+        let names: Vec<String> = dynamic_source
+            .load_alternate_credentials()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|set| set.account_name)
+            .collect();
+        assert_eq!(names, vec!["corp-codex".to_string()]);
+
+        let (base_url, seen_authorizations) = spawn_switching_provider(false).await;
+        let (proxy, session_api_key) =
+            proxy_with_dynamic_source(base_url, dynamic_source, vec![]).await;
+        let response = proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap();
+        assert_eq!(response.status, 200);
+        let seen = seen_authorizations.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                "Bearer primary-token".to_string(),
+                "Bearer alt-token".to_string()
+            ]
+        );
+
+        // Negative control: without a policy the excluded account is a
+        // candidate again.
+        let unrestricted: Vec<String> = codex_dynamic_source(credentials_storage_path)
+            .load_alternate_credentials()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|set| set.account_name)
+            .collect();
+        assert!(
+            unrestricted.contains(&"personal-codex".to_string()),
+            "{unrestricted:?}"
         );
     }
 

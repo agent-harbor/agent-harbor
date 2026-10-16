@@ -299,7 +299,7 @@ pub fn select_assignments(
         rotation,
         agent,
         now,
-        None,
+        SelectionBias::default(),
     )
 }
 
@@ -329,8 +329,20 @@ pub fn select_assignments_with_plan(
         rotation,
         agent,
         now,
-        plan.target.as_deref(),
+        SelectionBias {
+            concentrate_target: plan.target.as_deref(),
+            preference_tiers: None,
+        },
     )
+}
+
+/// How [`select_assignments_biased`] departs from the plain scored policy.
+#[derive(Clone, Copy, Debug, Default)]
+struct SelectionBias<'a> {
+    /// M11 concentrate-to-unlock: route to this account regardless of score.
+    concentrate_target: Option<&'a str>,
+    /// RAR3 `preferred-accounts` tiers, index-aligned with the candidates.
+    preference_tiers: Option<&'a [usize]>,
 }
 
 fn select_assignments_biased(
@@ -340,8 +352,12 @@ fn select_assignments_biased(
     rotation: &RotationState,
     agent: &AgentSoftware,
     now: DateTime<Utc>,
-    concentrate_target: Option<&str>,
+    bias: SelectionBias<'_>,
 ) -> Vec<AccountAssignment> {
+    let SelectionBias {
+        concentrate_target,
+        preference_tiers,
+    } = bias;
     if slots_needed == 0 || candidates.is_empty() {
         return Vec::new();
     }
@@ -383,8 +399,16 @@ fn select_assignments_biased(
         // round-robin spread instead of greedy doubling-up on the
         // highest-scoring account); within the same assignment count,
         // pick by descending score.
+        //
+        // With repository-policy preference tiers (`preferred-accounts`), a
+        // lower tier beats any score within the same assignment count: the
+        // scored strategy only ranks accounts *within* the best preferred tier
+        // that still has room (`Credentials-Management.md` §"Declarative
+        // routing rules").
+        let tier_of = |idx: usize| preference_tiers.and_then(|t| t.get(idx).copied()).unwrap_or(0);
         let mut best_idx: Option<usize> = None;
         let mut best_assigned: u32 = u32::MAX;
+        let mut best_tier: usize = usize::MAX;
         let mut best_score: f64 = f64::NEG_INFINITY;
         for (idx, score) in &scored {
             let cand = &candidates[*idx];
@@ -394,11 +418,14 @@ fn select_assignments_biased(
             if live >= weights.max_concurrent_per_account {
                 continue;
             }
-            let better =
-                already < best_assigned || (already == best_assigned && *score > best_score);
+            let tier = tier_of(*idx);
+            let better = already < best_assigned
+                || (already == best_assigned
+                    && (tier < best_tier || (tier == best_tier && *score > best_score)));
             if best_idx.is_none() || better {
                 best_idx = Some(*idx);
                 best_assigned = already;
+                best_tier = tier;
                 best_score = *score;
             }
         }
@@ -416,6 +443,134 @@ fn select_assignments_biased(
         });
     }
     assignments
+}
+
+// ============================================================================
+// RAR3 — repository-policy-constrained selection (`RAR-AREQ4`)
+// ============================================================================
+
+/// No candidate account may receive the governed repositories' content.
+///
+/// Selection fails **closed**: it never falls back to an excluded account,
+/// to the most-recently-used account outside the policy, or to ambient
+/// environment credentials (`Credentials-Management.md` §"Enforcement at Session
+/// Start, Runtime Switching, and Auxiliary Calls").
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "{code}: none of the {agent} accounts [{candidates}] is permitted by the session's governed \
+     repositories [{repositories}]; permitted accounts: [{permitted}]",
+    code = crate::config::DISJOINT_REPOSITORY_LLM_POLICY_CODE,
+    candidates = .candidates.join(", "),
+    repositories = .governed_repositories.join(", "),
+    permitted = .permitted.join(", ")
+)]
+pub struct NoPermittedAccountError {
+    /// The agent the candidates belong to.
+    pub agent: String,
+    /// The candidate account labels that were refused.
+    pub candidates: Vec<String>,
+    /// The permitted accounts (`agent:label`), preferred first.
+    pub permitted: Vec<String>,
+    /// The governed repositories the policy was resolved over.
+    pub governed_repositories: Vec<String>,
+}
+
+impl NoPermittedAccountError {
+    /// The error for `candidates` (account labels) refused by `policy`.
+    pub fn new(
+        agent: &AgentSoftware,
+        candidates: impl IntoIterator<Item = String>,
+        policy: &crate::config::EffectiveRepoLlmPolicy,
+    ) -> Self {
+        Self {
+            agent: agent.cli_arg().to_string(),
+            candidates: candidates.into_iter().collect(),
+            permitted: policy.permitted_accounts.iter().map(|a| a.qualified()).collect(),
+            governed_repositories: policy.governed_repositories.clone(),
+        }
+    }
+}
+
+/// The candidates a repository policy permits, with each one's
+/// `preferred-accounts` tier (index-aligned with `candidates`).
+#[derive(Debug, Clone)]
+pub struct PolicyFilteredCandidates {
+    /// The permitted candidates, in their original order.
+    pub candidates: Vec<AccountCandidate>,
+    /// `tiers[i]` is the [`crate::config::EffectiveRepoLlmPolicy::preference_tier`]
+    /// of `candidates[i]`.
+    pub tiers: Vec<usize>,
+}
+
+/// Keep only the candidates `policy` permits — by provider **and** by account
+/// ($\text{AllowedProviders}(S) \cap \text{AllowedAccounts}(S)$) — before any
+/// strategy runs, and tag each with its `preferred-accounts` tier.
+///
+/// An empty candidate list stays empty (the caller decides what "no account"
+/// means); a non-empty list that the policy filters to nothing is the
+/// fail-closed [`NoPermittedAccountError`].
+pub fn filter_candidates_by_repo_policy(
+    candidates: &[AccountCandidate],
+    policy: &crate::config::EffectiveRepoLlmPolicy,
+    agent: &AgentSoftware,
+) -> Result<PolicyFilteredCandidates, NoPermittedAccountError> {
+    let mut kept = Vec::with_capacity(candidates.len());
+    let mut tiers = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let view = crate::routing::ConfiguredAccount::from_account(&candidate.account);
+        if policy.permits(&view) {
+            tiers.push(policy.preference_tier(&view));
+            kept.push(candidate.clone());
+        }
+    }
+    if kept.is_empty() && !candidates.is_empty() {
+        return Err(NoPermittedAccountError::new(
+            agent,
+            candidates.iter().map(|c| c.account.name.clone()),
+            policy,
+        ));
+    }
+    Ok(PolicyFilteredCandidates {
+        candidates: kept,
+        tiers,
+    })
+}
+
+/// [`select_assignments`] constrained by the session's repository policy
+/// (`RAR-AREQ4`).
+///
+/// 1. Candidates the policy does not permit are removed **before** scoring,
+///    so no strategy, rotation hint or fallback can reach them.
+/// 2. Among the permitted candidates, a lower `preferred-accounts` tier wins;
+///    the score decides only within a tier (and the round-robin spread across
+///    slots still comes first).
+/// 3. When every candidate is refused the result is
+///    [`NoPermittedAccountError`]. When permitted candidates exist but are all
+///    hard-excluded (back-off, cap) the result is `Ok` with fewer assignments,
+///    exactly as for [`select_assignments`]; a caller that falls back must fall
+///    back within [`PolicyFilteredCandidates`].
+pub fn select_assignments_with_repo_policy(
+    candidates: &[AccountCandidate],
+    slots_needed: usize,
+    weights: &PolicyWeights,
+    rotation: &RotationState,
+    agent: &AgentSoftware,
+    now: DateTime<Utc>,
+    policy: &crate::config::EffectiveRepoLlmPolicy,
+) -> Result<Vec<AccountAssignment>, NoPermittedAccountError> {
+    let filtered = filter_candidates_by_repo_policy(candidates, policy, agent)?;
+    Ok(select_assignments_biased(
+        &filtered.candidates,
+        slots_needed,
+        weights,
+        rotation,
+        agent,
+        now,
+        SelectionBias {
+            concentrate_target: None,
+            preference_tiers: Some(&filtered.tiers),
+        },
+    ))
 }
 
 // ============================================================================
@@ -1224,5 +1379,98 @@ mod tests {
             still_undistorted, baseline,
             "unreachable concentrate must leave routing identical to the baseline"
         );
+    }
+
+    // ----- RAR3: repository-policy-constrained selection -----
+
+    fn repo_policy(
+        allowed: &[&str],
+        preferred: Option<&str>,
+    ) -> crate::config::EffectiveRepoLlmPolicy {
+        use crate::config::{
+            CredentialRoutingConfig, CredentialRoutingRule, GovernedRepo, RepoLlmPolicyConfig,
+            RoutingLayer, RoutingRuleMatch, resolve_effective_repo_llm_policy,
+        };
+        use crate::routing::ConfiguredAccount;
+        use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef};
+        let configured: Vec<ConfiguredAccount> = ["a", "b", "c"]
+            .iter()
+            .map(|name| ConfiguredAccount::from_account(&active_account(name)))
+            .collect();
+        let repo = GovernedRepo::new("corp").with_layer(
+            ScopeRef::new("user", ConfigScopeTier::Configured),
+            RepoLlmPolicyConfig {
+                allowed_accounts: Some(allowed.iter().map(|a| a.to_string()).collect()),
+                ..RepoLlmPolicyConfig::default()
+            },
+        );
+        let routing: Vec<RoutingLayer> = preferred
+            .map(|token| {
+                RoutingLayer::new(
+                    ScopeRef::new("user", ConfigScopeTier::Configured),
+                    CredentialRoutingConfig {
+                        default_unmatched_policy: None,
+                        rules: vec![CredentialRoutingRule {
+                            name: "corp".to_string(),
+                            matcher: RoutingRuleMatch::default(),
+                            allowed_providers: None,
+                            allowed_accounts: None,
+                            preferred_accounts: Some(vec![token.to_string()]),
+                        }],
+                    },
+                )
+            })
+            .into_iter()
+            .collect();
+        resolve_effective_repo_llm_policy(&[repo], &routing, &configured).expect("permits")
+    }
+
+    #[test]
+    fn repo_policy_filters_before_scoring_and_ranks_preferred_tiers() {
+        let weights = PolicyWeights::default();
+        let rotation = RotationState::new();
+        let agent = AgentSoftware::Claude;
+        let all = vec![cand("a", 0), cand("b", 0), cand("c", 0)];
+        let pick = |cands: &[AccountCandidate], slots, policy| {
+            select_assignments_with_repo_policy(
+                cands,
+                slots,
+                &weights,
+                &rotation,
+                &agent,
+                now(),
+                policy,
+            )
+            .map(|assignments| assignments.into_iter().map(|a| a.account_name).collect::<Vec<_>>())
+        };
+
+        // "a" is never assigned, however many slots are asked for.
+        let policy = repo_policy(&["b", "c"], None);
+        let four = pick(&all, 4, &policy).expect("permitted");
+        assert_eq!(four.len(), 4);
+        assert!(!four.contains(&"a".to_string()), "{four:?}");
+
+        // The preferred account wins its slot; the spread still comes first.
+        let preferring = repo_policy(&["b", "c"], Some("c"));
+        assert_eq!(pick(&all, 1, &preferring).expect("permitted"), vec!["c"]);
+        assert_eq!(
+            pick(&all, 2, &preferring).expect("permitted"),
+            vec!["c", "b"]
+        );
+        // A backed-off preferred account yields to the next tier.
+        let mut backed_off = all.clone();
+        backed_off[2].account.telemetry.next_verify_after = Some(now() + Duration::hours(1));
+        assert_eq!(
+            pick(&backed_off, 1, &preferring).expect("permitted"),
+            vec!["b"]
+        );
+
+        // Every candidate excluded: fail closed, naming what was refused.
+        let error = pick(&all[..1], 1, &policy).expect_err("refused");
+        assert_eq!(error.candidates, vec!["a"]);
+        assert_eq!(error.permitted, vec!["claude:b", "claude:c"]);
+        assert!(error.to_string().starts_with("disjoint-repository-llm-policy"));
+        // No candidates at all is not a refusal: there is nothing to refuse.
+        assert_eq!(pick(&[], 1, &policy).expect("empty"), Vec::<String>::new());
     }
 }

@@ -2811,6 +2811,46 @@
           }
         }
       },
+      "ContractLlmPolicy": {
+        "type": "object",
+        "description": "The repository LLM governance an admitted contract was resolved under\n(`specs/Execution-Profiles.md` § \"Admission\", RAR3): the session's\ngoverned repositories and the providers and accounts they permit. A fork,\nresume or migration recovers it with the contract, so the session keeps its\n`associatedAccount` and a runtime credential switch stays inside\n`allowedAccounts`.",
+        "required": [
+          "governedRepositories",
+          "allowedProviders",
+          "allowedAccounts"
+        ],
+        "properties": {
+          "allowedAccounts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The permitted account labels, preferred first."
+          },
+          "allowedProviders": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The effective providers over the governed repositories."
+          },
+          "associatedAccount": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account the session is bound to."
+          },
+          "governedRepositories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "GovernedRepos(S): the remaining repositories plus the\ninherited history-exposed ones, sorted."
+          }
+        },
+        "additionalProperties": false
+      },
       "ContractRepository": {
         "type": "object",
         "description": "One repository of an admitted contract's dependency closure, pinned.",
@@ -4017,7 +4057,8 @@
           "untrusted-layer",
           "credential-not-released",
           "grant-revoked",
-          "not-authorized"
+          "not-authorized",
+          "disjoint-repository-llm-policy"
         ]
       },
       "DiagnosticSeverity": {
@@ -4699,6 +4740,17 @@
               {
                 "$ref": "#/components/schemas/ContractLaunchSlot",
                 "description": "The launch slot a sub-session took."
+              }
+            ]
+          },
+          "llmPolicy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ContractLlmPolicy",
+                "description": "The repository LLM policy it was resolved under, when admission\nresolved one (absent: the launch made no repository LLM policy\ndecision, as the server does not see the requester's checkout)."
               }
             ]
           },

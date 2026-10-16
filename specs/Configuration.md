@@ -2805,9 +2805,12 @@ system and org scopes, where it is pinned. See
 
 ## Planned Changes: Repository LLM Policy Enforcement and Wait-Out Wiring
 
-☐ The policy above is resolved but not yet enforced at session admission, credential
-selection, runtime switching or auxiliary LLM calls (`RAR3`, `RAR5`), and
-`credentials.switching.wait-out-session-limit-up-to` is not yet consumed by the proxy.
+☐ The policy above is enforced at session admission (`resolve_contract`), launch
+credential selection, `ah review`, ask-expert and the proxy session a launch prepares
+(provider check, static alternates, dynamic reload confined to the permitted accounts)
+since `RAR3`. The proxy's runtime switching decision (wait-out versus switch, ranking
+alternates by `preferred-accounts`, updating the session's `associated_account`) is `RAR5`,
+and `credentials.switching.wait-out-session-limit-up-to` is not yet consumed by the proxy.
 `RAR5` adds the precedence mapping `credentials.switching.wait-out-session-limit-up-to` ↔
 `AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO` ↔ `--wait-out-session-limit-up-to` (declared
 as `Option<String>` with no clap `default_value` so it participates in standard layer

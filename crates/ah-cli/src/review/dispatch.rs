@@ -81,8 +81,9 @@ use super::conflict::validate_review_loop_mode;
 use super::invocation::{
     home_isolation_arg, launcher_for_agent, resolve_per_reviewer_accounts, resolve_reviewers,
     review_ah_lib_for_repo, review_artifact_coordinate_paths, review_artifact_coordinates,
-    review_launcher_sandbox_type, review_run_dir, review_uses_multiplexer, starting_point_arg,
-    uses_remote_review_sandbox, validate_review_configuration, validate_reviewers,
+    review_launcher_sandbox_type, review_repo_policy, review_run_dir, review_uses_multiplexer,
+    starting_point_arg, uses_remote_review_sandbox, validate_review_configuration,
+    validate_reviewers,
 };
 use super::run::{ReviewRun, RunChannel};
 use super::subject::{ReviewSubject, git_repo_root, review_subject};
@@ -267,7 +268,14 @@ pub(crate) async fn run(
     std::fs::create_dir_all(&run_dir)
         .with_context(|| format!("failed to create review output dir {}", run_dir.display()))?;
     let run_id = super::invocation::review_run_id(&run_dir).to_string();
-    let envelope = launch_envelope(request.mode, common, &resolved.reviewers, &run_id).await?;
+    let envelope = launch_envelope(
+        request.mode,
+        common,
+        &resolved.reviewers,
+        &run_id,
+        &resolved.repo_root,
+    )
+    .await?;
     let channel = RunChannel::new()?;
 
     let args = engine_args(
@@ -410,14 +418,25 @@ fn loop_exit(outcome: anyhow::Result<()>) -> anyhow::Result<()> {
 /// across accounts) and, for a VM or devcontainer reviewer, the files its
 /// launcher hands back. The loop names a reviewer's slot when it spawns it; it
 /// can name no other flag.
+///
+/// The reviewers read `repo_root`, so their accounts are confined to the
+/// repository LLM policy of its governed repositories (`RAR-AREQ4`).
 pub(crate) async fn launch_envelope(
     mode: ReviewSubjectKind,
     common: &ReviewCommonArgs,
     reviewers: &[String],
     run_id: &str,
+    repo_root: &std::path::Path,
 ) -> anyhow::Result<SubSessionLaunchEnvelope> {
-    let accounts =
-        resolve_per_reviewer_accounts(mode, common, reviewers, chrono::Utc::now()).await?;
+    let repo_policy = review_repo_policy(repo_root).await?;
+    let accounts = resolve_per_reviewer_accounts(
+        mode,
+        common,
+        reviewers,
+        chrono::Utc::now(),
+        repo_policy.as_ref(),
+    )
+    .await?;
     launch_envelope_with_accounts(common, reviewers, &accounts, run_id)
 }
 
@@ -1332,9 +1351,17 @@ mod tests {
         ]))
         .expect("the invocation parses");
         let reviewers = strings(&["security"]);
-        let envelope = launch_envelope(ReviewSubjectKind::Codebase, &common, &reviewers, "run-1")
-            .await
-            .expect("the envelope builds");
+        // A directory in no workspace: no repository LLM policy applies.
+        let outside = tempfile::tempdir().expect("tempdir");
+        let envelope = launch_envelope(
+            ReviewSubjectKind::Codebase,
+            &common,
+            &reviewers,
+            "run-1",
+            outside.path(),
+        )
+        .await
+        .expect("the envelope builds");
         assert_eq!(
             rendered(&envelope, "security"),
             strings(&[

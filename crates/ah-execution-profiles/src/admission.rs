@@ -384,6 +384,7 @@ pub fn seal(
         closure,
         grants,
         launch_slot: inputs.launch_slot.clone(),
+        llm_policy: contract.sealed_llm_policy(),
         policy_revision: inputs.policy_revision.clone(),
     };
     canonicalize(sealed).map_err(|diagnostic| vec![diagnostic])
@@ -573,7 +574,8 @@ pub fn child_contract(
         parent.profile_revision.clone(),
         merged,
         Vec::new(),
-    ))
+    )
+    .with_inherited_llm_policy(parent.llm_policy.as_ref()))
 }
 
 #[cfg(test)]
@@ -692,6 +694,7 @@ mod tests {
                 materialization_credentials: Vec::new(),
             },
             launch_slot: None,
+            llm_policy: None,
             policy_revision: policy_revision([]),
         };
         let same: ExecutionProfileBody = serde_json::from_value(json!({

@@ -1935,6 +1935,7 @@ name = "ah-execution-profiles"
 version = "0.6.11"
 dependencies = [
  "ah-config-types",
+ "ah-credentials",
  "ah-domain-types",
  "ah-local-db",
  "ah-project-materializer",
@@ -1948,6 +1949,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tempfile",
+ "thiserror 1.0.69",
  "tokio",
 ]
 

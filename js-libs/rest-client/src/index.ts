@@ -272,6 +272,7 @@ export type {
   ExecutionProfileRevision,
   LaunchExecutionProfile,
   LaunchCallerKind,
+  ContractLlmPolicy,
   ContractRepository,
   ExecutionContract,
   ExecutionContractRecord,

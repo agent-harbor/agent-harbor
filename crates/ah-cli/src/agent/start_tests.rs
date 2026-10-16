@@ -4879,7 +4879,7 @@ async fn proxied_vm_selected_claude_refreshes_before_proxy_capture_and_starting_
         move || async move {
             capture_events.lock().unwrap().push("proxy-capture");
             capture_args
-                .proxy_credential_materials(&claude, AgentSoftware::Claude, &capture_resolved)
+                .proxy_credential_materials(&claude, AgentSoftware::Claude, &capture_resolved, None)
                 .await
         },
     )
@@ -10188,7 +10188,7 @@ async fn projected_credential_storage_resolves_across_private_ah_home() {
         log.display()
     );
 
-    let resolved = args.resolve_credentials().await.unwrap_or_else(|error| {
+    let resolved = args.resolve_credentials(None).await.unwrap_or_else(|error| {
         panic!(
             "resolve projected account failed: {error:#}; test log: {} ({} bytes)",
             log.display(),

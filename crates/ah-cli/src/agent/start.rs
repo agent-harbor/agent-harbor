@@ -1290,6 +1290,22 @@ impl ProxyProviderKind {
         }
     }
 
+    /// The upstream provider repository policy names this proxy provider by
+    /// (`allowed-providers`). OpenRouter is an aggregator whose upstream is a
+    /// per-model fact, so it is `Openrouter`, permitted only where the policy
+    /// names it.
+    fn upstream_provider(self) -> Option<ah_credentials::config::UpstreamLlmProvider> {
+        use ah_credentials::config::UpstreamLlmProvider as P;
+        Some(match self {
+            Self::OpenAi => P::Openai,
+            Self::Anthropic => P::Anthropic,
+            Self::Google => P::Google,
+            Self::GitHub => P::Github,
+            Self::Cursor => P::Cursor,
+            Self::OpenRouter => P::Openrouter,
+        })
+    }
+
     fn base_url(self) -> &'static str {
         match self {
             Self::OpenAi => "https://api.openai.com/v1",
@@ -5487,8 +5503,13 @@ impl AgentStartArgs {
         let (prepared_workspace, handed_over_workspace) =
             self.settle_launch_workspace(attached_branch, delegated_scope).await?;
 
+        // The repository LLM policy of the session's governed repositories
+        // (RAR3): every credential choice below — the launch account, the
+        // proxy's provider and its switching alternates — stays inside it.
+        let repo_llm_policy = self.resolve_repo_llm_policy().await?;
+
         // Resolve credentials account if --account specified or defaults available
-        let resolved_credentials = self.resolve_credentials().await?;
+        let resolved_credentials = self.resolve_credentials(repo_llm_policy.as_ref()).await?;
 
         // Determine effective agent: account's agent type takes precedence if specified
         let agent_software = effective_agent_for_account(self.agent, &resolved_credentials);
@@ -5702,6 +5723,7 @@ impl AgentStartArgs {
                         agent.as_ref(),
                         agent_software,
                         &resolved_credentials,
+                        repo_llm_policy.as_ref(),
                     )
                 },
             )
@@ -6990,13 +7012,20 @@ impl AgentStartArgs {
         }
     }
 
-    /// Prepare a session with the LLM API proxy
+    /// Prepare a session with the LLM API proxy.
+    ///
+    /// Under a repository LLM policy (RAR3) the proxy session is confined to
+    /// it: the provider the proxy routes the session's models to must be an
+    /// allowed provider, static switching alternates are only permitted
+    /// accounts, and the dynamic credential source carries the permitted
+    /// account list so a mid-session reload cannot pick up an excluded one.
     async fn prepare_proxy_session(
         &self,
         proxy_url: &str,
         agent: &dyn AgentExecutor,
         agent_software: AgentSoftware,
         resolved_credentials: &ResolvedCredentials,
+        repo_llm_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
     ) -> anyhow::Result<String> {
         // Generate or use provided API key for session
         let session_api_key = self.llm_api_key.clone().unwrap_or_else(|| {
@@ -7005,8 +7034,29 @@ impl AgentStartArgs {
         });
 
         let credential_materials = self
-            .proxy_credential_materials(agent, agent_software, resolved_credentials)
+            .proxy_credential_materials(
+                agent,
+                agent_software,
+                resolved_credentials,
+                repo_llm_policy,
+            )
             .await?;
+
+        // Proxy model routing: every model mapping below routes to this one
+        // provider, so it must be one the governed repositories allow.
+        if let Some(policy) = repo_llm_policy {
+            let provider = credential_materials.provider_kind.upstream_provider();
+            if !policy.permits_provider(provider) {
+                anyhow::bail!(
+                    "{}: the LLM API proxy would route this session to {}, which the session's \
+                     governed repositories [{}] do not allow (allowed providers: {})",
+                    ah_credentials::config::DISJOINT_REPOSITORY_LLM_POLICY_CODE,
+                    credential_materials.provider_kind.name(),
+                    policy.governed_repositories.join(", "),
+                    policy.allowed_providers.join(", ")
+                );
+            }
+        }
 
         let provider_name = credential_materials.provider_kind.name();
         let base_url = credential_materials.provider_kind.base_url();
@@ -7099,6 +7149,7 @@ impl AgentStartArgs {
         agent: &dyn AgentExecutor,
         agent_software: AgentSoftware,
         resolved_credentials: &ResolvedCredentials,
+        repo_llm_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
     ) -> anyhow::Result<ProxyCredentialSessionMaterials> {
         match resolved_credentials {
             ResolvedCredentials::Account(account) => {
@@ -7119,6 +7170,7 @@ impl AgentStartArgs {
                         account.as_ref(),
                         provider_kind,
                         primary.auth_mode,
+                        repo_llm_policy,
                     )
                     .await?;
                 let dynamic_credential_source = Some(self.proxy_dynamic_credential_source(
@@ -7126,6 +7178,7 @@ impl AgentStartArgs {
                     account.as_ref(),
                     provider_kind,
                     primary.auth_mode,
+                    repo_llm_policy,
                 )?);
                 Ok(ProxyCredentialSessionMaterials {
                     primary_account_name: account.name.clone(),
@@ -7160,6 +7213,7 @@ impl AgentStartArgs {
         primary_account: &ah_credentials::Account,
         provider_kind: ProxyProviderKind,
         auth_mode: AgentAuthMode,
+        repo_llm_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
     ) -> anyhow::Result<serde_json::Value> {
         let credentials_storage_path = credentials_config
             .storage_dir()
@@ -7182,7 +7236,23 @@ impl AgentStartArgs {
             "auth_mode": Self::proxy_auth_mode_str(auth_mode),
             "credentials_storage_path": credentials_storage_path,
             "primary_credential_path": primary_credential_path,
+            "permitted_accounts": Self::proxy_permitted_accounts(primary_account, repo_llm_policy),
         }))
+    }
+
+    /// The account labels of `primary_account`'s agent that the repository
+    /// policy permits, for the proxy's dynamic credential reload; `None`
+    /// (unrestricted) without a policy.
+    fn proxy_permitted_accounts(
+        primary_account: &ah_credentials::Account,
+        repo_llm_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
+    ) -> Option<Vec<String>> {
+        repo_llm_policy.map(|policy| {
+            policy
+                .permitted_for_agent(primary_account.agent.cli_arg())
+                .map(|account| account.name.clone())
+                .collect()
+        })
     }
 
     async fn proxy_alternate_credentials(
@@ -7191,6 +7261,7 @@ impl AgentStartArgs {
         primary_account: &ah_credentials::Account,
         primary_provider_kind: ProxyProviderKind,
         primary_auth_mode: AgentAuthMode,
+        repo_llm_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
     ) -> anyhow::Result<Vec<ProxyCredentialMaterial>> {
         let registry = ah_credentials::AccountRegistry::new(credentials_config.clone());
         registry
@@ -7201,6 +7272,16 @@ impl AgentStartArgs {
         let mut alternates = Vec::new();
         for account in registry.active_accounts_for_agent(&primary_account.agent).await {
             if account.name == primary_account.name && account.agent == primary_account.agent {
+                continue;
+            }
+            // A switching alternate receives the same repository content as the
+            // primary, so it must be permitted by the governed repositories.
+            if repo_llm_policy.is_some_and(|policy| !policy.permits_account(&account)) {
+                tracing::info!(
+                    account = %account.name,
+                    agent = ?account.agent,
+                    "Skipping stored account as a proxy alternate because the session's governed repositories do not permit it"
+                );
                 continue;
             }
 
@@ -9177,8 +9258,24 @@ impl AgentStartArgs {
     /// 3. Most-recent active account for agent type
     /// 4. Interactive prompt (if multiple accounts, no default)
     /// 5. Fallback to environment variables (existing behavior)
-    async fn resolve_credentials(&self) -> anyhow::Result<ResolvedCredentials> {
+    async fn resolve_credentials(
+        &self,
+        repo_llm_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
+    ) -> anyhow::Result<ResolvedCredentials> {
         if self.should_skip_stored_credentials_for_custom_llm_api() {
+            // A custom `--llm-api` endpoint is neither a configured account nor
+            // a known provider, so it cannot carry the content of repositories
+            // that restrict providers or accounts.
+            if let Some(policy) = repo_llm_policy.filter(|policy| policy.restricts()) {
+                anyhow::bail!(
+                    "{}: --llm-api sends the session to a custom endpoint, but the session's \
+                     governed repositories [{}] restrict LLM providers or accounts; pass \
+                     --account with a permitted account (permitted: {})",
+                    ah_credentials::config::DISJOINT_REPOSITORY_LLM_POLICY_CODE,
+                    policy.governed_repositories.join(", "),
+                    policy.allowed_accounts.join(", ")
+                );
+            }
             tracing::debug!(
                 llm_api = ?self.llm_api,
                 "Skipping stored credential resolution for explicit custom LLM API"
@@ -9207,11 +9304,39 @@ impl AgentStartArgs {
             // Allow interactive prompts in interactive (non-batch) mode
             allow_interactive: !self.non_interactive,
             task_account_hint: None, // Task metadata would be passed here if available
+            repo_policy: repo_llm_policy.cloned(),
         };
 
         resolve_account(&credentials_config, &resolution_config)
             .await
             .context("Failed to resolve credential account")
+    }
+
+    /// The repository LLM policy of this launch's governed repositories: the
+    /// workspace members visible from `--cwd` (else the working directory),
+    /// minus those parked in the session root. `None` outside a workspace or
+    /// when no repository LLM policy is configured.
+    async fn resolve_repo_llm_policy(
+        &self,
+    ) -> anyhow::Result<Option<ah_credentials::config::EffectiveRepoLlmPolicy>> {
+        let start = match &self.cwd {
+            Some(cwd) => cwd.clone(),
+            None => std::env::current_dir().context("reading the working directory")?,
+        };
+        let credentials_config = self.load_credentials_config()?;
+        let resolved =
+            crate::agent::repo_llm_policy::resolve_launch_repo_policy(&start, &credentials_config)
+                .await?;
+        if let Some(resolved) = &resolved {
+            tracing::info!(
+                session_root = %resolved.session_root.display(),
+                remaining = ?resolved.session.remaining_repositories,
+                allowed_providers = ?resolved.policy().allowed_providers,
+                allowed_accounts = ?resolved.policy().allowed_accounts,
+                "Resolved the repository LLM policy of the launch's governed repositories"
+            );
+        }
+        Ok(resolved.map(|resolved| resolved.session.policy))
     }
 
     fn should_skip_stored_credentials_for_custom_llm_api(&self) -> bool {

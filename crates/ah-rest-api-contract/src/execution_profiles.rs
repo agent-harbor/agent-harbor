@@ -164,6 +164,11 @@ pub enum DiagnosticCode {
     /// The caller may not launch in this scope (not an active member of the
     /// team the launch runs for).
     NotAuthorized,
+    /// The session's governed repositories permit no common LLM provider or
+    /// configured account, or the requested account is outside the permitted
+    /// set (`specs/Credentials-Management.md` §"Fail-closed on empty
+    /// intersection").
+    DisjointRepositoryLlmPolicy,
 }
 
 impl DiagnosticCode {
@@ -192,6 +197,7 @@ impl DiagnosticCode {
             Self::CredentialNotReleased => "credential-not-released",
             Self::GrantRevoked => "grant-revoked",
             Self::NotAuthorized => "not-authorized",
+            Self::DisjointRepositoryLlmPolicy => "disjoint-repository-llm-policy",
         }
     }
 }
@@ -645,6 +651,28 @@ pub struct ContractLaunchSlot {
     pub settings: Value,
 }
 
+/// The repository LLM governance an admitted contract was resolved under
+/// (`specs/Execution-Profiles.md` § "Admission", RAR3): the session's
+/// governed repositories and the providers and accounts they permit. A fork,
+/// resume or migration recovers it with the contract, so the session keeps its
+/// `associatedAccount` and a runtime credential switch stays inside
+/// `allowedAccounts`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContractLlmPolicy {
+    /// GovernedRepos(S): the remaining repositories plus the
+    /// inherited history-exposed ones, sorted.
+    pub governed_repositories: Vec<String>,
+    /// The effective providers over the governed repositories.
+    pub allowed_providers: Vec<String>,
+    /// The permitted account labels, preferred first.
+    pub allowed_accounts: Vec<String>,
+    /// The account the session is bound to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub associated_account: Option<String>,
+}
+
 /// An admitted execution contract: what the run executes under. Caller-owned
 /// facts (who launched, the idempotency key, the parent) are outside it, so
 /// equivalent settings from any caller admit the same contract, with the same
@@ -680,6 +708,11 @@ pub struct ExecutionContract {
     /// The launch slot a sub-session took.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_slot: Option<ContractLaunchSlot>,
+    /// The repository LLM policy it was resolved under, when admission
+    /// resolved one (absent: the launch made no repository LLM policy
+    /// decision, as the server does not see the requester's checkout).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_policy: Option<ContractLlmPolicy>,
     /// `sha256:` of the admission rules and the configuration pins applied.
     pub policy_revision: String,
 }
