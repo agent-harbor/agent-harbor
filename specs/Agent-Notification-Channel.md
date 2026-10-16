@@ -90,18 +90,50 @@ information or wait indefinitely — not because a category sounds relevant.
 
 From the Anti-Halting Monitor
 ([Agent-Anti-Halting.md](Agent-Anti-Halting.md)): a spawned session, or a command
-inside one, has stopped making progress — "Progress Stall Detection: identify
-processes producing no output over extended periods" — or has been diagnosed
-through the escalation ladder.
+inside the current or a spawned session, has stopped making progress — "Progress
+Stall Detection: identify processes producing no output over extended periods" —
+or has been diagnosed through the escalation ladder.
 
 This class exists because it is the one thing an agent provably cannot detect for
-itself from outside. A stalled session keeps its pane, its process tree and its
-workspace, so every cheap external signal stays green. The event carries a
-reference to the standardized evidence bundle rather than the bundle itself, so
-the agent decides whether to spend context reading it.
+itself from outside. A stalled session or an asynchronously spawned process keeps
+its pane, its process tree and its workspace, so every cheap external signal
+stays green. The event carries a reference to the standardized evidence bundle
+(and `follow_up` commands such as `ah agent pty-snapshot <id>` / `ah agent kill <id>`)
+rather than the bundle itself, so the agent decides whether to spend context
+reading it.
 
 Delivered at the point the monitor concludes a stall, not while it escalates: the
 ladder's intermediate levels are diagnostic detail, not decisions.
+
+**Choosing between `ah agent monitor` and auto-backgrounding for process timeouts:**
+While `ah agent monitor` is always bootstrapped at session start as the general
+notification channel (see § [Lifecycle](#lifecycle)), how a non-terminating or
+stalled **process** inside the current session is surfaced to the agent is
+governed by `[anti_halting.process_timeouts]` configuration and the third-party
+agent's version-pinned capability model (see
+[Agent-Anti-Halting.md § Process Timeout Delivery and Periodic Backoff](Agent-Anti-Halting.md#process-timeout-delivery-and-periodic-backoff)):
+
+- **`monitor` delivery (with exponential backoff)**: The process timeout/stall is
+  published as a Class 1 event onto the session's notification queue and
+  streamed by `ah agent monitor`. Because a live `ah agent monitor` reader
+  advances its cursor past each delivered event—and an agent may initially choose
+  to wait or be busy with other steps while a background process stays stuck—a
+  process that continues not to terminate emits **periodic notifications with
+  exponential backoff** (`initial_timeout`, multiplied by `backoff_multiplier`
+  on each subsequent interval up to `max_notification_interval`). Each new
+  backoff emission appends a fresh event (superseding the previous timeout event
+  for that process so a late-attaching reader sees only the latest one, while a
+  live stream reader receives bounded $O(\log T)$ reminders until the process
+  either finishes or is killed, at which point the standing timeout entry is
+  retracted).
+- **`auto_background` delivery**: The command shim moves the hung foreground
+  process into `BackgroundProcessManager`, detaches the foreground stdout/stderr
+  pipe with synthetic exit code `130`, and returns the `[AH-ANTI-HALT]`
+  diagnostic block directly in the tool's output. This is used when a foreground
+  tool call would otherwise block the agent harness from taking a turn to read
+  `ah agent monitor`; once the process is in the background, subsequent periodic
+  timeout reminders for it follow the same exponential-backoff `monitor` schedule
+  above.
 
 ### 2. Progress from sessions this agent spawned
 
@@ -571,27 +603,50 @@ event into detail, so a reader does not have to know the observation surface.
 ## Lifecycle
 
 One monitor per agent session, started when the session starts so no early event
-is missed. The session bootstrap owns this — the same component that projects
-credentials and injects `IN_AGENT_SHELL` into the agent's environment (see
-[Auto-Daemonization.md](Auto-Daemonization.md) §_Detached agent launches for agent
-callers_). The monitor's presence is advertised to the agent through the
-environment, so the guide can tell an agent how to attach without the agent having
-to discover a path.
+is missed. Because `ah agent monitor` must run **inside** the third-party coding
+agent's own background-command/stream-watching facility for the agent harness to
+route stdout lines back into the conversation, an external wrapper spawning
+`ah agent monitor` as a sibling process cannot attach it to the agent's internal
+tool watcher.
+
+### Proxy first-response monitor bootstrap
+
+To guarantee that `ah agent monitor` is always started under the agent harness's
+own stream watcher without relying on the model remembering to follow a
+system-prompt instruction, the LLM API proxy performs a **first-response monitor
+bootstrap** on the session's initial LLM request whenever the agent's
+version-pinned capability record declares a background stream-watching tool:
+
+1. **Intercept Request #1**: When the third-party agent sends its first LLM
+   request for the session through `llm-api-proxy` (and no monitor is yet
+   attached to `AH_SESSION_ID`), the proxy inspects the request's declared
+   `tools` against the agent's capability record (e.g., Claude Code `Bash` with
+   `run_in_background: true`).
+2. **Return synthetic monitor-launch turn**: Instead of forwarding Request #1 to
+   the upstream LLM provider, the proxy immediately returns a synthetic
+   assistant response in the provider's wire format (SSE or JSON):
+   - Assistant text: `"I'm working in Agent Harbor, so I must launch the event notification monitor."`
+   - Tool use: the agent harness's native background-command tool invoking
+     `ah agent monitor`.
+3. **Agent harness starts `ah agent monitor` and sends Request #2**: The agent
+   harness executes the tool call—registering `ah agent monitor` under its native
+   background watcher—and sends its next LLM request containing the
+   `tool_result`.
+4. **Forward to upstream provider**: The proxy now forwards the request to the
+   upstream LLM provider (and records the synthetic turn in the audit ledger per
+   [Active-Proxy.md](Active-Proxy.md)). From this point on, `ah agent monitor`
+   is live inside the harness for the remainder of the session.
 
 > [!IMPORTANT]
-> **That hook is not shipped**, and this paragraph describes the intended design
-> rather than current behaviour — see § "Implementation gap", which lists "the
-> session-bootstrap hook that starts one monitor per session and advertises it in
-> the agent environment". Nothing in the tree starts a monitor: the command is
-> wired into dispatch and invoked only by tests. Until the hook exists, **an agent
-> must start its own monitor**, which is why every producer's advertisement is
-> phrased conditionally ("if `ah agent monitor` is running, you will be notified
-> when this finishes") rather than as a promise.
+> **That proxy bootstrap is not shipped yet** — see § "Implementation gap" and
+> M9 of [`milestones/2026-09-26-Agent-Notification-Channel.milestones.org`](../milestones/2026-09-26-Agent-Notification-Channel.milestones.org).
+> Nothing in the tree currently starts a monitor automatically: the command is
+> wired into dispatch and invoked by tests or manually by the agent. Until M9
+> ships, **an agent must start its own monitor**, which is why every producer's
+> advertisement is phrased conditionally ("if `ah agent monitor` is running, you
+> will be notified when this finishes") rather than as a promise.
 > [`ah-lib/skills/agentic-development/Notifications.md`](../ah-lib/skills/agentic-development/Notifications.md)
-> carries the instruction. An earlier revision of the agent-facing guide read the present tense
-> here as a statement of fact and told agents the bootstrap had already attached
-> one, so every agent that read it believed it was being notified when nothing was
-> listening.
+> carries the manual instruction in the meantime.
 
 A session whose monitor dies is not an error: the sink becomes unavailable, the
 router fails over, and a replacement monitor may attach later with `--since`.
@@ -891,18 +946,11 @@ organization was read from the request instead of the authenticated context.
 
 ## Implementation gap
 
-- `SinkKind::AgentSession`, its capabilities, and registration in the
-  `SinkRegistry`.
-- The `ah agent monitor` command and its event framing.
-- Per-session monotonic event ids and `--since` replay.
-- The session-bootstrap hook that starts one monitor per session and advertises
-  it in the agent environment.
-- The `trust` field on `Notification`, and labelling at every existing source
-  that quotes external content.
+- The proxy first-response monitor bootstrap (§ [Proxy first-response monitor bootstrap](#proxy-first-response-monitor-bootstrap)) that intercepts the session's initial LLM request to synthesize the background `ah agent monitor` tool call for agents whose capability record declares a background stream watcher.
+- Hook-mediated (`native-hook`), Active Proxy (`proxy-inject`), and TUI (`inject-next-turn`) queue readers for agents that cannot tail a background stream (M4–M6).
+- Class 1 anti-halting stall/timeout producer integration and configurable/capability-gated delivery between `ah agent monitor` and `[AH-ANTI-HALT]` auto-backgrounding (M7, M9).
 
-`issue.confirmed` is no longer in this list: it ships with `ah agent issue
-confirmed|withdrawn|show`, its own allowlist registrar, and the substrate
-verification described in § "An issue was confirmed". `workflow.milestone_landed`
+`SinkKind::AgentSession`, `ah agent monitor`, per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, and `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`) are shipped. `workflow.milestone_landed`
 remains unimplemented — its detector is `ah implement`'s milestone boundary — and
 is deliberately **not** registered, because an admitted kind with no detector
 behind it is the shape of accumulation the allowlist exists to make visible.
