@@ -161,6 +161,8 @@ import {
   resolveTaskScopedRouteId,
 } from '../../../viewmodel/task-details-task-scope-vm';
 import { getRepoName, promptDisplayTitle } from '../../../viewmodel/session-card-vm';
+import { Markdown } from '../../../components/markdown/Markdown';
+import { CitationChips } from '../../../components/markdown/CitationChips';
 import {
   buildTaskDetailsRouteBreadcrumbLabels,
   buildTaskDetailsSessionOptionLabel,
@@ -482,6 +484,11 @@ export interface ChatHistoryTurnDto {
   content: string;
   timestamp?: string | null;
   model?: string | null;
+  /**
+   * Structured sources the turn cites (url, title, cited span / marker).
+   * Untrusted and loosely typed on purpose: `CitationChips` validates it.
+   */
+  citations?: unknown;
 }
 
 export interface ChatHistorySessionDetailDto {
@@ -656,9 +663,8 @@ function ChatConversationHistoryView(props: {
                   </Show>
                 </div>
               </div>
-              <div class="whitespace-pre-wrap break-words text-xs leading-relaxed text-primary">
-                {turn.content}
-              </div>
+              <Markdown source={turn.content} testId="chat-conversation-turn-content" />
+              <CitationChips citations={turn.citations} />
             </div>
           )}
         </For>
