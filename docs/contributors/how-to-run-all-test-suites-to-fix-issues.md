@@ -618,11 +618,15 @@ In short:
   guide). Commit each confirmed fix there and push it. Pushes to it run no CI.
   Never rebase or force-push it.
 - **A fix outside a promotion** lands on `agents` by a fast-forward push, after
-  the local gates pass. A push to `agents` runs the lint and Rust gates of
-  `ci.yml` (and `nix-ci.yml`, `durable-ha-ci.yml`); the expensive non-gate jobs
-  (WebUI, Windows, Linux packages, benchmarks) run only on the promotion PR
-  and in the merge queue. A red run on `agents` belongs to the commit that
-  caused it, so fix it there rather than leaving it for promotion day.
+  the local gates pass. A push to `agents` runs the always-on set of `ci.yml`:
+  `lint`, the Rust test shard with the Linux integration step,
+  `sandbox-isolation` and the `Rust tests` gate over them. Everything else
+  (the platform Postgres leg, the TypeScript suites, WebUI, Windows, Linux
+  packages, benchmarks, and all of `nix-ci.yml` and `durable-ha-ci.yml`) runs
+  on the promotion PR, on a pull request into `agents` and in the merge
+  queue. Each push run is keyed by its commit and never cancelled, so a red
+  run on `agents` names the commit that caused it; fix it there rather than
+  leaving it for promotion day.
 - **Never push to `dev`, `stable` or `main`.** They are pull-request-only. `dev`
   receives the single promotion pull request from the stabilization branch,
   opened once the whole [Definition of Done](#definition-of-done) holds, and

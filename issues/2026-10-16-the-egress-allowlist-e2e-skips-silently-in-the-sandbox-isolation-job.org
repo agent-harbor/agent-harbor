@@ -38,6 +38,32 @@
   tracked skip inside a job whose stated contract is "fail, never skip", and the job is
   green with the egress uplink untested.
 
+  The same test has two further =skip_void!= sites that no prerequisite check can
+  reach (=crates/sandbox-core/tests/egress_allowlist_e2e.rs:160= and =:177=):
+
+  #+begin_src rust
+  let host_ips = host_ipv4_addrs();
+  if host_ips.len() < 2 {
+      skip_void!(&format!("need >=2 distinct non-loopback host IPv4 addresses ..."));
+  }
+  // ...
+  if backends.len() < 2 {
+      skip_void!("could not bind two backend listeners on distinct host IPs");
+  }
+  #+end_src
+
+  The two-directional proof binds its allowed and denied backends on two distinct
+  non-loopback IPv4 addresses of the host, because the allowlist is an =ip daddr=
+  rule and slirp4netns does not forward guest connections to host loopback. The
+  ephemeral Incus guests the job runs on have one NIC with one address, so this
+  condition most likely holds on every run of the job, and the egress allowlist has
+  been a recorded skip there even with =slirp4netns=, =nft= and =curl= all present.
+  Creating a second non-loopback address needs =CAP_NET_ADMIN=: either the
+  prerequisite script adds one under the guest's passwordless =sudo= (the way it
+  enables lingering) and reports =MISSING= when it cannot, or the runner image
+  carries a second address. Either way the test should then fail, not skip, when
+  it finds fewer than two.
+
   =fork_safety_e2e= has the same shape (=record_skipped_test= without user namespaces),
   but there the prerequisite check already verifies user namespaces before the suite
   runs, so the skip cannot occur on that runner.
@@ -49,4 +75,7 @@
   tool -- or the prerequisite script declares =nft= and =curl= alongside
   =slirp4netns= so the job fails one readable line earlier. Not done here because
   =nft= and =curl= are not dev-shell inputs, so declaring them could turn the job red
-  on a guest that lacks them without a run to confirm either way.
+  on a guest that lacks them without a run to confirm either way. The host-IP skip
+  needs the test rewritten as described above; until then the job's
+  =skipped-tests-sandbox-isolation= artifact (uploaded since this issue was filed)
+  is where the skip shows up, in the pull request's skipped-tests comment.

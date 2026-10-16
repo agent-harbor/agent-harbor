@@ -1074,8 +1074,9 @@ test-sandboxed-session-suites-linux *args: clean-ci-skipped-tests
 # The ZFS-only `sandbox_repository_boundary` tests, for a host with a ZFS pool
 # and the ah-fs-snapshots daemon (`just create-test-filesystems`,
 # `just start-ah-fs-snapshots-daemon`). CI lists these instead of running them.
+# The same suite, so the same delegated cgroup (`in-delegated-cgroup.sh`).
 test-sandbox-repository-boundary-zfs *args: clean-ci-skipped-tests
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test sandbox_repository_boundary -E "test(/^({{SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS}})$/)" {{args}}'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test sandbox_repository_boundary -E "test(/^({{SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS}})$/)" {{args}}'
 
 # One `zfs-only-test: <name>` line per test the sandbox-isolation job does not
 # run. The prefix is what ci.yml selects: the recipe shell prints the dev-shell

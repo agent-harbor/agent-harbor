@@ -8,12 +8,15 @@
 name: Nix CI
 
 on:
-  # `agents` is where work lands before its periodic promotion PR to `dev`;
-  # without it here a broken package build on `agents` was first seen on
-  # promotion day. Pinned by tests/agents_branch_ci_contract.py and
+  # `agents` is where work lands before its periodic promotion PR to `dev`, so
+  # a pull request into it runs this workflow like one into `dev`. NOT on
+  # pushes to `agents`: `build-install-script` deploys to Cloudflare Pages
+  # under the branch name, an external side effect the always-on push set in
+  # ci.yml deliberately excludes (along with the package builds). Pinned by
+  # tests/agents_branch_ci_contract.py and
   # tests/ah_migrate_reproducibility_contract.py.
   push:
-    branches: [dev, agents]
+    branches: [dev]
   pull_request:
     branches: [dev, agents]
   # `dev` merges through a GitHub merge queue. Build devshell / Build package

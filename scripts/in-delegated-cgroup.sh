@@ -13,7 +13,12 @@
 # -p Delegate=yes` scope, which scripts/check-sandbox-isolation-prereqs.sh
 # verifies. Fail rather than degrade: outside a delegated cgroup every test of
 # the suite fails on "create child cgroup", which reads as a product
-# regression. Used by `just test-sandboxed-session-suites-linux`.
+# regression. Used by `just test-sandboxed-session-suites-linux` and
+# `just test-sandbox-repository-boundary-zfs`.
+#
+# AH_CGROUP_FS: where the cgroup2 hierarchy is mounted (default
+# /sys/fs/cgroup). tests/agents_branch_ci_contract.py points it at a scratch
+# tree to drive each branch below with a stub systemd-run.
 set -euo pipefail
 
 if [[ $# -eq 0 ]]; then
@@ -25,8 +30,9 @@ if [[ "$(uname -s)" != Linux ]]; then
   exec "$@"
 fi
 
+cgroup_fs="${AH_CGROUP_FS:-/sys/fs/cgroup}"
 own="$(sed -n 's/^0:://p' /proc/self/cgroup)"
-if [[ -n "$own" && -w "/sys/fs/cgroup${own}" ]]; then
+if [[ -n "$own" && -w "${cgroup_fs}${own}" ]]; then
   exec "$@"
 fi
 
@@ -36,7 +42,7 @@ if command -v systemd-run >/dev/null 2>&1 &&
 fi
 
 cat >&2 <<MSG
-in-delegated-cgroup.sh: the current cgroup (/sys/fs/cgroup${own}) is not
+in-delegated-cgroup.sh: the current cgroup (${cgroup_fs}${own}) is not
 writable and no systemd user manager can delegate a scope. The sandboxed
 session suites need a delegated cgroup; see docs/Sandbox-Isolation-Testing.md
 (scripts/check-sandbox-isolation-prereqs.sh --provision on a runner with sudo).

@@ -72,7 +72,9 @@ ZFS pool plus the ah-fs-snapshots daemon, which no hosted or ephemeral runner
 has. The Justfile variable `SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS` names them;
 the CI recipe excludes exactly that list, the job prints it as run annotations
 ("Not run here"), and `just test-sandbox-repository-boundary-zfs` runs it on a
-ZFS host (`just create-test-filesystems`, `just start-ah-fs-snapshots-daemon`):
+ZFS host (`just create-test-filesystems`, `just start-ah-fs-snapshots-daemon`),
+through the same `in-delegated-cgroup.sh` wrapper. The list below is checked
+against the variable by `tests/agents_branch_ci_contract.py`:
 
 - `w6f_zfs_whole_workspace_is_writable`
 - `w6f_inherited_branch_cli_preserves_launch_cwd`

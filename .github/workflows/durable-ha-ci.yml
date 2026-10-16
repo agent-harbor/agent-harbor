@@ -32,11 +32,11 @@ name: Durable-HA CI (OSS)
 
 on:
   workflow_dispatch:
-  # `agents` is where work lands before its periodic promotion PR to `dev`;
-  # see ci.yml's `push` trigger. Pinned by tests/agents_branch_ci_contract.py.
-  push:
-    branches:
-      - agents
+  # `agents` is where work lands before its periodic promotion PR to `dev`, so
+  # a pull request into it runs this workflow like one into `dev`. Not on
+  # pushes to `agents`: the `kvm` job below is not part of the always-on set
+  # ci.yml keeps on push (see its `push` trigger). Pinned by
+  # tests/agents_branch_ci_contract.py.
   pull_request:
     branches:
       - dev

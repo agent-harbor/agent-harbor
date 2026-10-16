@@ -25,11 +25,17 @@ on:
   workflow_dispatch:
 
   # Work lands on `agents` directly and reaches `dev` through a promotion PR.
-  # A push to `agents` runs the lint and Rust gates, so a regression is
-  # attributed to the commit that introduced it while its author still has the
-  # context; the expensive non-gate jobs below carry
-  # `if: github.event_name != 'push'` and run on the promotion PR and in the
-  # merge queue. Pinned by tests/agents_branch_ci_contract.py.
+  # A push to `agents` runs the always-on set -- `lint`, the Rust test shard
+  # (with the Linux integration step), `sandbox-isolation` and the `Rust
+  # tests` gate over them -- so a regression is attributed to the commit that
+  # introduced it while its author still has the context. Every other job
+  # carries `if: github.event_name != 'push'` (or depends on one that does)
+  # and runs on the promotion PR and in the merge queue: at ~45 pushes a day
+  # the full fan-out would starve a runner fleet that already queues. The
+  # other workflows do not run on push to `agents` at all: nix-ci.yml deploys
+  # the install script to Cloudflare Pages under the branch name, and
+  # durable-ha-ci.yml runs a KVM job. Pinned by
+  # tests/agents_branch_ci_contract.py.
   push:
     branches:
       - agents
@@ -43,9 +49,15 @@ on:
   # Run the pipeline for each PR part of merge queues as well
   merge_group:
 
+# One run per pull request, the newest cancelling the one it supersedes. A
+# push to `agents` is keyed by its commit and never cancelled: a shard runs up
+# to 180 minutes and the branch sees tens of pushes a day, so a group keyed by
+# the branch ref would cancel most push runs and pin a failure to a range of
+# commits -- the opposite of what the `push` trigger is for. The cost is one
+# run of the always-on set per push. Pinned by tests/agents_branch_ci_contract.py.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.repository }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.sha) || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
   CHECK_MERMAID: ${{ vars.CHECK_MERMAID }}
@@ -560,6 +572,10 @@ jobs:
   # Postgres path FAILS here instead of skipping green.
   # --------------------------------------------------------------------------
   commercial-platform-pg:
+    # Not on pushes to `agents` (see the `push` trigger above): this leg
+    # compiles the platform workspace; the `Rust tests` gate accepts it as
+    # skipped on push and requires it everywhere else.
+    if: github.event_name != 'push'
     name: Commercial platform Postgres tests
     # Ephemeral Postgres from the dev shell; no microvm/KVM class needed.
     # Pinned to bare-metal: this job compiles the Rust workspace with cargo, not
@@ -765,12 +781,15 @@ jobs:
       # test-sandbox-repository-boundary-zfs` runs them on a ZFS host.
       - name: List the ZFS-only tests this runner does not run
         run: |
+          set -o pipefail
           just list-sandbox-repository-boundary-zfs-tests | sed -n 's/^zfs-only-test: /::notice title=Not run here (needs ZFS and ah-fs-snapshots-daemon)::ah-cli sandbox_repository_boundary::/p'
 
       - name: Restore host loader environment for Actions runtime
         if: ${{ always() && runner.os == 'Linux' }}
         run: echo 'LD_LIBRARY_PATH=' >> "$GITHUB_ENV"
 
+      # `test-sandbox-isolation` writes the default nextest profile's junit;
+      # the sandboxed session suites run with `--profile single`.
       - name: Upload isolation test logs
         if: failure()
         uses: actions/upload-artifact@v4
@@ -779,7 +798,21 @@ jobs:
           path: |
             target/test-logs/
             target/nextest/default/junit.xml
+            target/nextest/single/junit.xml
           if-no-files-found: ignore
+
+      # AH_RUN_CI_SKIPPED_TESTS turns `skip_in_ci!` into a failure here, but
+      # `skip_void!` still records a skip (issues/2026-10-16-the-egress-
+      # allowlist-e2e-skips-silently-in-the-sandbox-isolation-job.org), so this
+      # job's records feed `report-skipped-tests` like the shards' do.
+      - name: Upload skipped tests report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: skipped-tests-sandbox-isolation
+          path: .ci-skipped-tests/
+          if-no-files-found: ignore
+          include-hidden-files: true
 
   # Gate job: single stable check name for branch protection.
   # Adding or removing test shards only requires changing LINUX_SHARDS above;
@@ -795,18 +828,29 @@ jobs:
     timeout-minutes: 5
     if: always()
     steps:
+      # tests/agents_branch_ci_contract.py runs this script over every
+      # combination of results and events; keep it free of other expressions.
       - name: Check shard results
         run: |
           if [ "${{ needs.test.result }}" != "success" ]; then
             echo "::error::One or more test shards failed (result: ${{ needs.test.result }})"
             exit 1
           fi
-          if [ "${{ needs.commercial-platform-pg.result }}" != "success" ]; then
-            echo "::error::commercial-platform-pg failed (result: ${{ needs.commercial-platform-pg.result }})"
-            exit 1
-          fi
           if [ "${{ needs.sandbox-isolation.result }}" != "success" ]; then
             echo "::error::sandbox-isolation failed (result: ${{ needs.sandbox-isolation.result }})"
+            exit 1
+          fi
+          # commercial-platform-pg is off pushes to `agents` (its `if`), so on
+          # a push it reports `skipped`; a failed or cancelled leg is red on
+          # every event, and on every other event it must have run.
+          platform="${{ needs.commercial-platform-pg.result }}"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            if [ "$platform" != "success" ] && [ "$platform" != "skipped" ]; then
+              echo "::error::commercial-platform-pg failed (result: $platform)"
+              exit 1
+            fi
+          elif [ "$platform" != "success" ]; then
+            echo "::error::commercial-platform-pg failed (result: $platform)"
             exit 1
           fi
 
@@ -837,6 +881,8 @@ jobs:
   # suite, and no two steps in a job overlap.
   # --------------------------------------------------------------------------
   typescript:
+    # Not on pushes to `agents`; see the `push` trigger above.
+    if: github.event_name != 'push'
     name: TypeScript tests | ${{ matrix.name }}
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
@@ -900,7 +946,8 @@ jobs:
     needs: [typescript]
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 5
-    if: always()
+    # always(): inspect a failed suite; not on push, where the suites are off.
+    if: always() && github.event_name != 'push'
     steps:
       - name: Check suite results
         run: |
@@ -909,10 +956,11 @@ jobs:
             exit 1
           fi
 
-  # Collect and report all skipped tests as a PR comment
+  # Collect and report all skipped tests as a PR comment. The isolation job
+  # uploads its own records (see its `Upload skipped tests report` step).
   report-skipped-tests:
     name: Report skipped tests
-    needs: [test]
+    needs: [test, sandbox-isolation]
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 10
     if: always() && github.event.pull_request.number
