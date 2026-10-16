@@ -1,0 +1,100 @@
+#+TITLE: The darwin workspace shard fails 23 tests across eight crates, newly visible once ah-plugin-host passes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-16
+  :observed_in: promotion PR #658, run 38822104550, Rust tests | aarch64-darwin
+  :area: whole-workspace --lib shard on macOS (eight crates)
+  :END:
+
+* Observed
+
+  =Rust tests | aarch64-darwin= now gets past =just test-plugin-host= -- =138 tests run: 138
+  passed= -- and fails in the whole-workspace shard behind it:
+
+  #+begin_example
+  Summary [ 760.903s] 15812 tests run: 15789 passed (4 slow), 23 failed, 63 skipped
+  #+end_example
+
+  Twenty-three failures across eight crates, none of them =ah-plugin-host=:
+
+  | crate                | failures |
+  |----------------------+----------|
+  | llm-api-proxy        |        7 |
+  | ah-native-root       |        4 |
+  | ah-cli               |        3 |
+  | agentharborfs-core   |        3 |
+  | ah-server            |        2 |
+  | ah-credential-broker |        2 |
+  | ah-domain-types      |        1 |
+  | agentharborfs-daemon |        1 |
+
+  The full list:
+
+  #+begin_example
+  agentharborfs-core tests::windows_links::a_junction_is_a_link_node_and_never_a_reparse_point_in_the_backstore
+  agentharborfs-core tests::windows_links::a_link_out_of_the_workspace_is_classified_by_its_target
+  agentharborfs-core tests::windows_links::absolute_windows_targets_are_accepted_and_followed
+  agentharborfs-daemon shared_opens::tests::a_deferred_delete_reads_as_delete_pending_until_the_kernel_deletes_the_object
+  ah-cli agent::models::tests::test_list_models_for_grok
+  ah-cli agent::start::tests::test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_precedence
+  ah-cli run_sessions::tests::test_the_review_registrar_delegates_to_the_shared_spawn_path
+  ah-credential-broker isolation::tests::a_process_can_read_its_own_proc_environ
+  ah-credential-broker isolation::tests::current_uid_agrees_with_proc_self_status
+  ah-domain-types model_defaults::tests::default_model_ids_have_one_source_of_truth
+  ah-native-root measurement::tests::a_writable_store_root_is_not_a_measurement_source
+  ah-native-root policy::tests::an_externally_owned_policy_path_passes_the_location_check
+  ah-native-root policy::tests::the_resistance_predicate_classifies_all_three_real_cases
+  ah-native-root tests::the_uid_reader_agrees_with_an_independent_source
+  ah-server client::tests::live_pid_with_mismatched_version_is_replaced_before_reuse
+  ah-server client::tests::live_pid_with_missing_control_socket_is_terminated_before_respawn
+  llm-api-proxy converters::tests::request_translation::unit_request_openai_to_anthropic_simple
+  llm-api-proxy credential_broker::tests::t_every_gate_refusal_renders_its_own_id
+  llm-api-proxy credential_broker::tests::t_the_broker_core_dump_reader_is_about_the_named_pid
+  llm-api-proxy credential_broker::tests::t_the_broker_dumpable_reader_is_about_the_named_pid
+  llm-api-proxy credential_broker::tests::t_the_broker_gate_decision_table_is_swept
+  llm-api-proxy credential_broker::tests::t_the_pid_and_uid_reader_reads_the_kernel
+  llm-api-proxy scenario::tests::openai_responses_streaming_text_before_tool_call_is_commentary
+  #+end_example
+
+* Why it appears only now
+
+  Not a regression. Every earlier darwin run failed in =test-plugin-host= first and exited 100
+  before this shard ran: ten failures at 6cf3f1eb3, two at d2bdfe353, and zero now. The same
+  pattern has held throughout this promotion -- each fixed layer uncovers the next -- and it is
+  a direct consequence of =agents= never having been exercised by CI (see
+  =issues/2026-10-15-no-workflow-runs-on-the-agents-branch-so-it-accumulates-breakage-invisibly.org=).
+
+* One mechanism confirmed, as a sample
+
+  =ah-credential-broker isolation::tests::current_uid_agrees_with_proc_self_status= reads
+  Linux's =/proc= on macOS:
+
+  #+begin_src rust
+  #[test]
+  fn current_uid_agrees_with_proc_self_status() {
+      let from_syscall = current_uid();
+      let from_proc = proc_real_uid(Pid(std::process::id())).expect("read /proc/self/status");
+      assert_eq!(from_syscall, from_proc);
+  }
+  #+end_src
+
+  A plain =#[test]= with no =cfg=, and =proc_real_uid= is an ungated =pub fn= that reads
+  =/proc/self/status=, which macOS does not have -- so the =expect= panics. The three
+  =ah-native-root= uid/policy failures and the =llm-api-proxy credential_broker= pid/uid and
+  dumpable/core-dump readers look like the same shape (=t_the_pid_and_uid_reader_reads_the_
+  kernel=, =t_the_broker_dumpable_reader_is_about_the_named_pid=), which would make one
+  portability fix cover most of the list. That is a reading of their names, not a measurement:
+  only the =ah-credential-broker= one above was opened and confirmed.
+
+  The remainder -- =llm-api-proxy converters/scenario=, =ah-server client=,
+  =agentharborfs-*=, =ah-domain-types= -- are not obviously of that family and need their own
+  look.
+
+* Expected
+
+  Either the Linux-only readers are =cfg=-gated (or given a macOS implementation) so the
+  darwin shard passes, or the tests that cannot hold on macOS say so instead of panicking on a
+  missing =/proc=. The same judgement the =hidepid= work needed: assert the platform you are
+  on, not the one the code was written for.
