@@ -14,6 +14,7 @@
  * - Task ID format: ^[A-Za-z0-9_-]{6,128}$
  * - URL forms: agent-harbor://task/<id> and agent-harbor://task/<id>?tui=1
  * - Shared-session deep link: agent-harbor://shared/<session_id>?st=<token>
+ * - Chat-history session ids on task links: agent-harbor://task/<provider>:<profile>:<thread>
  *
  * Milestone test-name anchor (Session-Sharing M10). The `ah lint --check-tests`
  * verifier matches a Rust-style `fn <name>(` signature; this Playwright suite
@@ -27,6 +28,8 @@ import {
   getWebuiRoute,
   getRouteFromUrl,
   isValidTaskId,
+  isValidChatSessionId,
+  isValidTaskRouteId,
   PROTOCOL_SCHEME,
   TASK_ID_PATTERN,
   type ParsedUrl,
@@ -735,6 +738,118 @@ test.describe('shared-session deep-link end-to-end', () => {
       const routeUrl = new URL(`https://app.agent-harbor.com${route}`);
       expect(routeUrl.pathname).toBe(`/shared/${sessionId}`);
       expect(routeUrl.searchParams.get('st')).toBe(permalinkUrl.searchParams.get('st'));
+    }
+  });
+});
+
+// ============================================================================
+// Chat-history session ids on task deep links
+// ============================================================================
+
+const CHAT_ID = 'gemini:alice@example.com:e169e6cebfe8b395';
+const ENCODED_CHAT_ID = 'gemini%3Aalice%40example.com%3Ae169e6cebfe8b395';
+
+test.describe('isValidChatSessionId', () => {
+  test('accepts provider:profile:thread ids', () => {
+    expect(isValidChatSessionId(CHAT_ID)).toBe(true);
+    expect(isValidChatSessionId('chatgpt:default:6720c1a4-7b1e-8000-a9d5-0c2f6c8e1b2a')).toBe(true);
+    expect(isValidChatSessionId('claude:work-profile:abc_123')).toBe(true);
+  });
+
+  test('rejects traversal, separators and garbage', () => {
+    for (const bad of [
+      'gemini:..:abc123',
+      'gemini:a..b:abc123',
+      'gemini:a/b:abc123',
+      'gemini:a\\b:abc123',
+      'gemini:alice@example.com:e169/../x',
+      'gemini:alice@example.com',
+      'gemini::abc123',
+      ':alice:abc123',
+      'gemini:alice:',
+      'gemini:alice:abc:def',
+      'Gemini:alice:abc123',
+      'gemini:alice:abc 123',
+      'gemini:alice:abc%2F123',
+      'gemini:alice:abc?x=1',
+      'gemini:alice:abc#frag',
+      'gemini:alice\u0000:abc123',
+      'gemini:alïce:abc123',
+      `gemini:${'a'.repeat(64)}:abc123`,
+      `gemini:alice:${'a'.repeat(129)}`,
+    ]) {
+      expect(isValidChatSessionId(bad), bad).toBe(false);
+    }
+  });
+
+  test('isValidTaskRouteId accepts both id families', () => {
+    expect(isValidTaskRouteId('abc123')).toBe(true);
+    expect(isValidTaskRouteId(CHAT_ID)).toBe(true);
+    expect(isValidTaskRouteId('abc.123')).toBe(false);
+  });
+});
+
+test.describe('parseAgentHarborUrl - chat-history session ids', () => {
+  test('accepts a percent-encoded chat session id and decodes it', () => {
+    const result = parseAgentHarborUrl(`agent-harbor://task/${ENCODED_CHAT_ID}`);
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect((result.action as TaskUrlAction).taskId).toBe(CHAT_ID);
+    }
+  });
+
+  test('accepts an unencoded chat session id', () => {
+    const result = parseAgentHarborUrl(`agent-harbor://task/${CHAT_ID}`);
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect((result.action as TaskUrlAction).taskId).toBe(CHAT_ID);
+    }
+  });
+
+  test('re-encodes the chat session id in the WebUI route', () => {
+    expect(getRouteFromUrl(`agent-harbor://task/${ENCODED_CHAT_ID}`)).toBe(
+      `/tasks/${ENCODED_CHAT_ID}`,
+    );
+    expect(getRouteFromUrl(`agent-harbor://task/${ENCODED_CHAT_ID}?feedback=fb-1`)).toBe(
+      `/tasks/${ENCODED_CHAT_ID}?feedback=fb-1`,
+    );
+  });
+
+  test('keeps plain task routes unchanged', () => {
+    expect(getRouteFromUrl('agent-harbor://task/01J9V5ABCD1234567890ABCD')).toBe(
+      '/tasks/01J9V5ABCD1234567890ABCD',
+    );
+  });
+
+  test('rejects encoded traversal and separators', () => {
+    for (const url of [
+      'agent-harbor://task/..%2F..%2Fetc%2Fpasswd',
+      'agent-harbor://task/gemini%3A..%3Aabc123',
+      'agent-harbor://task/gemini%3Aalice%2Fbob%3Aabc123',
+      'agent-harbor://task/gemini%3Aalice%5Cbob%3Aabc123',
+      'agent-harbor://task/abc123%2Fextra',
+      'agent-harbor://task/gemini%3Aalice%3Aabc%3Fx%3D1',
+      'agent-harbor://task/gemini%3Aalice%3Aabc%2523',
+      'agent-harbor://task/gemini%3Aalice%00%3Aabc123',
+    ]) {
+      const result = parseAgentHarborUrl(url);
+      expect(result.success, url).toBe(false);
+    }
+  });
+
+  test('rejects malformed percent-encoding', () => {
+    const result = parseAgentHarborUrl('agent-harbor://task/gemini%3Aalice%E0%A4%A');
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error).toContain('malformed percent-encoding');
+    }
+  });
+
+  test('still rejects extra path segments around a chat session id', () => {
+    const result = parseAgentHarborUrl(`agent-harbor://task/${ENCODED_CHAT_ID}/extra`);
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error).toContain('extra path segments');
     }
   });
 });
