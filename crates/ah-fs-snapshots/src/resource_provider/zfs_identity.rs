@@ -43,7 +43,7 @@ use non_posix_daemon_stub::DaemonClient;
 use super::{
     CommandRunner, DestroyOutcome, DiscoveredResource, OwnerTags, ProviderHealth,
     ReestablishTarget, ResourceHandle, ResourcePlan, ResourceProvider, ResourceProviderKind,
-    SystemCommandRunner, validate_embeddable_branch_id,
+    SystemCommandRunner, run_read_only_query, validate_embeddable_branch_id,
 };
 
 /// Stand-in for the privileged snapshot daemon's client on non-POSIX hosts.
@@ -125,6 +125,24 @@ pub const ZFS_LEASE_EXPIRES_PROPERTY: &str = "ah:lease-expires";
 /// `zfs get` round-trip.
 const ZFS_INVENTORY_COLUMNS: &str =
     "name,ah:branch,ah:owner,ah:lease-id,ah:lease-expires,ah:lifecycle,creation";
+
+/// Arguments of the inventory `zfs list`: the whole pool when `targets` is
+/// empty, otherwise exactly the named datasets and snapshots.
+fn zfs_inventory_list_args<'a>(targets: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    [
+        "list",
+        "-H",
+        "-p",
+        "-t",
+        "filesystem,snapshot",
+        "-o",
+        ZFS_INVENTORY_COLUMNS,
+    ]
+    .into_iter()
+    .chain(targets)
+    .map(str::to_string)
+    .collect()
+}
 
 /// Exact-target absence diagnostics emitted by OpenZFS. This deliberately does
 /// not accept generic `not found` / `no such` text because an absent executable
@@ -1152,25 +1170,16 @@ impl ResourceProvider for ZfsResourceProvider {
         // per-type, by splitting the single output on the snapshot `@`
         // separator. That keeps both the ordering and the error precedence the
         // two-scan version had.
-        let out = {
-            let runner = self.runner.clone();
-            tokio::task::spawn_blocking(move || {
-                runner.run(
-                    "zfs",
-                    &[
-                        "list",
-                        "-H",
-                        "-p",
-                        "-t",
-                        "filesystem,snapshot",
-                        "-o",
-                        ZFS_INVENTORY_COLUMNS,
-                    ],
-                )
-            })
-            .await
-            .map_err(|error| Error::provider(format!("ZFS inventory worker failed: {error}")))?
-        };
+        //
+        // On a large or busy pool this scan takes minutes, so it runs as a
+        // killable query (`run_read_only_query`): a daemon that is shutting
+        // down must not wait for it.
+        let out = run_read_only_query(
+            self.runner.clone(),
+            "zfs",
+            zfs_inventory_list_args(std::iter::empty()),
+        )
+        .await;
         if !out.success {
             return Err(Error::provider(format!(
                 "zfs list -t filesystem,snapshot failed: {}",
@@ -1218,25 +1227,12 @@ impl ResourceProvider for ZfsResourceProvider {
         }
         let mut stdout = String::new();
         for chunk in unique.chunks(ZFS_INVENTORY_TARGET_CHUNK) {
-            let runner = self.runner.clone();
-            let chunk: Vec<String> = chunk.to_vec();
-            let out = tokio::task::spawn_blocking(move || {
-                let mut args: Vec<&str> = vec![
-                    "list",
-                    "-H",
-                    "-p",
-                    "-t",
-                    "filesystem,snapshot",
-                    "-o",
-                    ZFS_INVENTORY_COLUMNS,
-                ];
-                args.extend(chunk.iter().map(String::as_str));
-                runner.run("zfs", &args)
-            })
-            .await
-            .map_err(|error| {
-                Error::provider(format!("ZFS targeted inventory worker failed: {error}"))
-            })?;
+            let out = run_read_only_query(
+                self.runner.clone(),
+                "zfs",
+                zfs_inventory_list_args(chunk.iter().map(String::as_str)),
+            )
+            .await;
             if !out.success && !zfs_list_stderr_is_only_absences(&out.stderr) {
                 return Err(Error::provider(format!(
                     "zfs list -t filesystem,snapshot <targets> failed: {}",
