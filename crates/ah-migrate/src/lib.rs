@@ -456,24 +456,23 @@ const WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT";
 /// * `org_cell_routes`, `org_cell_route_cache`, `org_cell_route_history`: the
 ///   deferred org-to-cell directory (`OrgCellDirectory`).
 ///
-/// Workspace event feed state (Coordinator-Agent.md "What it is fed"; EP17),
-/// whose stores have no hosted accessor yet:
+/// Workspace event feed state (Coordinator-Agent.md "What it is fed"; EP17)
+/// whose store has no hosted accessor yet:
 ///
 /// * `workspace_feed_checkpoints`: per-subscriber consumption checkpoints
 ///   (`WorkspaceFeedStore::acknowledge`/`checkpoint`), used only by feed
-///   subscribers, none of which runs on a hosted server yet;
-/// * `workspace_feed_repositories`, `workspace_feed_refs`: the commit
-///   producer's baselines and recorded branch tips (`CommitProducer`), whose
-///   sweep the server does not start yet.
+///   subscribers, none of which runs on a hosted server yet. Whichever login
+///   runs a hosted subscriber must be designed and granted here when that
+///   wiring lands.
 ///
-/// Whichever login runs the hosted sweep or a hosted subscriber must be
-/// designed and granted here when that wiring lands. The feed log itself,
-/// `workspace_feed_events`, has hosted writers and is converged separately
-/// (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]).
+/// The feed log itself, `workspace_feed_events`, has hosted writers and is
+/// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
+/// as are the commit sweep's own tables (see
+/// [`WORKSPACE_FEED_SWEEP_PRIVILEGES`]).
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 10] = [
+const UNSERVED_TENANT_TABLES: [&str; 8] = [
     "agents",
     "runtimes",
     "operations",
@@ -482,8 +481,41 @@ const UNSERVED_TENANT_TABLES: [&str; 10] = [
     "org_cell_route_cache",
     "org_cell_route_history",
     "workspace_feed_checkpoints",
-    "workspace_feed_repositories",
-    "workspace_feed_refs",
+];
+
+/// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";
+/// EP17), which the server starts at boot
+/// (`ah_rest_server::workspace_feed_sweep::start_commit_sweep`). It is
+/// tenant-global background work: it reads every organization's enrolled
+/// workspaces and records into every organization's log, so it runs on the
+/// product background login (`ah_session_delivery_worker`), never on a signed
+/// request. Its statements (`ah_local_db::WorkspaceFeedStore`):
+///
+/// * `workspace_feed_repositories`: the producer's repository baselines. A
+///   first sweep inserts one (`ON CONFLICT DO NOTHING`) and every sweep reads
+///   whether it exists, so SELECT and INSERT;
+/// * `workspace_feed_refs`: the last tip recorded per tracked branch. A
+///   baseline inserts the tips, a ref update reads the tip it expects,
+///   upserts the new one (`ON CONFLICT DO UPDATE`) and deletes the tip of a
+///   deleted branch, so SELECT, INSERT, UPDATE and DELETE;
+/// * `workspace_feed_events`: the appends (SELECT and INSERT, already the
+///   background login's for the session producer, see
+///   [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]);
+/// * `workspaces`: SELECT of the enrolled workspaces that accepted a revision
+///   only, through the one named policy
+///   [`ah_local_db::HOSTED_WORKSPACE_FEED_SWEEP_POLICY`].
+///
+/// The two tables here take the forced tenant floor with exactly these
+/// privileges for the background login, through the one named policy
+/// `ah_session_delivery_worker` (constant `true`, like the feed log's), and
+/// no request, platform-worker or other authority: no request path reads or
+/// writes the producer's state. Every key of both tables leads with `org_id`
+/// (migration `20261015000004_workspace_feed_org_keys`). The real-hosted boot
+/// check (`validate_real_hosted_workspace_feed_sweep_posture`) asserts the
+/// same.
+const WORKSPACE_FEED_SWEEP_PRIVILEGES: [(&str, &str); 2] = [
+    ("workspace_feed_repositories", "SELECT, INSERT"),
+    ("workspace_feed_refs", "SELECT, INSERT, UPDATE, DELETE"),
 ];
 
 /// The [`UNSERVED_TENANT_TABLES`] whose `id` is drawn from an owned serial
@@ -575,11 +607,14 @@ const RESOURCE_BRANCHES_TENANT_COLUMN: &str = "owner_org_id";
 /// which needs workspace-administration permission on the owning team). So
 /// the request role may read, insert and delete its org's rows and use
 /// `workspaces_id_seq` (see the sequence grant in the convergence below); the
-/// tenant policy confines every one of those statements to the signed org. No
-/// tenant-global consumer exists, so neither worker principal gets any
-/// authority, and maintenance keeps its gated SELECT. The real-hosted boot
-/// posture check in `crates/ah-rest-server/src/dependencies.rs` asserts the
-/// same posture.
+/// tenant policy confines every one of those statements to the signed org.
+/// One tenant-global consumer exists: the workspace feed's commit sweep, on
+/// the product background login, which reads the enrolled workspaces that
+/// accepted a revision and nothing else, SELECT only, through the one named
+/// policy [`ah_local_db::HOSTED_WORKSPACE_FEED_SWEEP_POLICY`] (see
+/// [`WORKSPACE_FEED_SWEEP_PRIVILEGES`]). The platform worker gets nothing, and
+/// maintenance keeps its gated SELECT. The real-hosted boot posture check in
+/// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
 const WORKSPACES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, DELETE";
 
 /// Column-level request-role privileges on `workspaces`: the team move writes
@@ -1875,6 +1910,29 @@ async fn converge_session_delivery_policy(
                 .execute(transaction.as_mut())
                 .await?;
 
+                // The commit sweep's own state: the background login only,
+                // through one constant-`true` policy each. See
+                // `WORKSPACE_FEED_SWEEP_PRIVILEGES`.
+                for (sweep_table, sweep_privileges) in WORKSPACE_FEED_SWEEP_PRIVILEGES {
+                    let sweep_table = format!("{schema}.\"{sweep_table}\"");
+                    converge_forced_tenant_isolation(
+                        transaction.as_mut(),
+                        &sweep_table,
+                        "org_id",
+                        &security_schema,
+                        &maintenance,
+                    )
+                    .await?;
+                    sqlx::raw_sql(&format!(
+                        "CREATE POLICY ah_session_delivery_worker ON {sweep_table} \
+                           TO {delivery_worker} USING (true) WITH CHECK (true); \
+                         GRANT {sweep_privileges} ON TABLE {sweep_table} TO {delivery_worker}; \
+                         GRANT SELECT ON TABLE {sweep_table} TO {maintenance}"
+                    ))
+                    .execute(transaction.as_mut())
+                    .await?;
+                }
+
                 // Suggestion approval audit is part of the acknowledged
                 // operation's atomic finalization. `audit_events` predates the
                 // platform optional-table registry, so product convergence
@@ -2098,7 +2156,12 @@ async fn converge_session_delivery_policy(
                        TO {request}; \
                      GRANT {WORKSPACES_REQUEST_COLUMN_PRIVILEGES} \
                        ON TABLE {workspaces_table} TO {request}; \
-                     GRANT SELECT ON TABLE {workspaces_table} TO {maintenance}"
+                     GRANT SELECT ON TABLE {workspaces_table} TO {maintenance}; \
+                     CREATE POLICY {sweep_policy} ON {workspaces_table} \
+                       FOR SELECT TO {delivery_worker} USING ({sweep_using}); \
+                     GRANT SELECT ON TABLE {workspaces_table} TO {delivery_worker}",
+                    sweep_policy = ah_local_db::HOSTED_WORKSPACE_FEED_SWEEP_POLICY,
+                    sweep_using = ah_local_db::HOSTED_WORKSPACE_FEED_SWEEP_POLICY_USING,
                 ))
                 .execute(transaction.as_mut())
                 .await?;

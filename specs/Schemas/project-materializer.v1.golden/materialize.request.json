@@ -3,7 +3,7 @@
   "operation": "materialize",
   "params": {
     "plan": {
-      "snapshot_id": "sha256:5c9910d8aacfc2bd84b1ef5130766eaf255fca8ede059ab723da0b259b1da443",
+      "snapshot_id": "sha256:77b5951fd51371c0b5c80082f3e2478cd6f5d46eba557c42c4d0b9c07c5da655",
       "projects": [
         "web"
       ],
@@ -32,7 +32,11 @@
               "project": "web"
             }
           ],
-          "credential": "acme-git"
+          "credential": "acme-git",
+          "track": [
+            "main",
+            "release"
+          ]
         },
         {
           "id": "lib",
@@ -46,7 +50,8 @@
               "kind": "dependency",
               "of": "app"
             }
-          ]
+          ],
+          "track": []
         }
       ],
       "build_inputs": [],

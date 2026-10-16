@@ -12,6 +12,7 @@
 //! path = "libs/shared"
 //! url = "https://example.invalid/shared.git"
 //! ref = "main"                 # branch, tag or commit; default HEAD
+//! track = ["main", "release"]  # branches the workspace event feed follows
 //!
 //! [repositories.frontend]
 //! path = "frontend"
@@ -27,6 +28,7 @@
 //! There are no build hooks: an unknown key anywhere is an error, so a file
 //! that tries to declare one is refused rather than half-honoured.
 
+use ah_project_materializer::track::check_tracked_branches;
 use ah_project_materializer::validate::classify_path;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -63,6 +65,12 @@ pub struct RepositoryEntry {
     /// Credential reference for fetching it.
     #[serde(default)]
     pub credential: Option<String>,
+    /// The branches the workspace event feed follows
+    /// (`specs/Workspace-Repositories.md` §"Tracked branches"). `None` (the
+    /// key is absent) follows the default that `resolve` derives from `ref`
+    /// ([`crate::default_track`]); `Some([])` follows nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<Vec<String>>,
 }
 
 fn default_ref() -> String {
@@ -110,6 +118,9 @@ impl Membership {
                     "repository {id} has an invalid ref {:?}",
                     repo.git_ref
                 ));
+            }
+            if let Some(track) = &repo.track {
+                check_tracked_branches(track).map_err(|e| format!("repository {id}: {e}"))?;
             }
             for dependency in &repo.depends_on {
                 if !self.repositories.contains_key(dependency) {

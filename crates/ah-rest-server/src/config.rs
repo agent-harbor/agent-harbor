@@ -803,6 +803,14 @@ pub struct ServerConfig {
     /// orphan of an operation nobody reads can run.
     pub operation_orphan_sweep_interval: std::time::Duration,
 
+    /// How often the workspace feed's commit sweep runs
+    /// (`specs/Coordinator-Agent.md` §"What it is fed";
+    /// [`crate::workspace_feed_sweep::start_commit_sweep`]): it fetches the
+    /// tracked branches of every enrolled workspace's repositories and records
+    /// what changed. The first sweep runs when the server starts, so this
+    /// bounds how late a push reaches the workspace log.
+    pub workspace_feed_sweep_interval: std::time::Duration,
+
     /// Test-support seam into the operation dispatch's in-doubt windows
     /// ([`crate::task_operations::OperationDispatchProbe`]). `None` outside
     /// the tests of those races.
@@ -1021,6 +1029,7 @@ impl Default for ServerConfig {
             hosted_pg_names: None,
             operation_dispatch_lease: DEFAULT_OPERATION_DISPATCH_LEASE,
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
+            workspace_feed_sweep_interval: DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL,
             #[cfg(feature = "test-support")]
             operation_dispatch_probe: None,
         }
@@ -1036,6 +1045,12 @@ pub const DEFAULT_OPERATION_DISPATCH_LEASE: std::time::Duration =
 /// stopped long before a human would wonder why two sessions ran.
 pub const DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(15);
+
+/// Default value for [`ServerConfig::workspace_feed_sweep_interval`]: a push
+/// reaches the workspace log within a minute, and an idle repository costs
+/// one `git ls-remote` a minute.
+pub const DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(60);
 
 /// Default value for [`ServerConfig::max_branded_bots_per_tenant`].
 pub const DEFAULT_MAX_BRANDED_BOTS_PER_TENANT: u32 = 5;

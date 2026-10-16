@@ -236,7 +236,8 @@ pub use task_operations::{
 };
 pub use workspace_catalog::{
     AcceptedSource, CatalogConflict, CatalogWorkspace, CreateOutcome, EnrollOutcome, Enrollment,
-    EnrollmentRecord, EnrollmentState, SourceKind, UnenrollOutcome, WorkspaceCatalog,
+    EnrollmentRecord, EnrollmentState, HOSTED_WORKSPACE_FEED_SWEEP_POLICY,
+    HOSTED_WORKSPACE_FEED_SWEEP_POLICY_USING, SourceKind, UnenrollOutcome, WorkspaceCatalog,
 };
 pub use workspace_feed::{
     FeedAppendOutcome, FeedArtifact, FeedClass, FeedEvent, NewFeedEvent, RefMove, RefUpdateOutcome,

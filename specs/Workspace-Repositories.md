@@ -294,10 +294,13 @@ JSON (keys sorted, no insignificant whitespace) of its other fields, and the
 preparer recomputes it before `plan` sees the snapshot. A plan lists the requested
 projects, the catalog, the closure (each repository's ID, path, URL, ref, pinned
 commit, `depends_on`, credential reference and reasons — `project`, `selected`, or
-`dependency` of another; planned in WA2: the branches the workspace event feed
+`dependency` of another; and the branches the workspace event feed
 tracks, `track`), build inputs, required credentials and required
 capabilities. `materialize` returns each repository's path and commit, the
 dependency links, and `git-head` evidence (`HEAD` and its tree) per repository.
+A `plan` that selects no project answers the catalog alone, with an empty
+closure: that is how a server learns a workspace's projects before it plans
+them all (the workspace event feed's sweep, below).
 
 ✓ The preparer records every snapshot it resolves under its state directory
 (`snapshots/`, indexed by materializer and source repository and revision, and
@@ -438,7 +441,7 @@ cache and pins each to a commit; `plan` computes the closure under `depends-on`;
 `materialize` makes self-contained clones (no alternates, no hard links) checked
 out, detached, at the pinned commits.
 
-**Tracked branches.** Planned (WA2): `track` declares the branches of the
+**Tracked branches.** ✓ Implemented by WA2. `track` declares the branches of the
 repository that the workspace event feed follows
 ([Coordinator → What it is fed](Coordinator-Agent.md#what-it-is-fed)). It
 affects neither the closure nor what is materialized. Each entry is a branch
@@ -453,12 +456,25 @@ remote's `HEAD` names. A `ref` that is a tag or a commit follows nothing. A
 listed branch that the remote lacks is not an error: the feed records it when it
 appears. `resolve` records the tracked branches of every repository in the
 snapshot, and `plan` reports them as each repository's `track` (an array of
-branch names, possibly empty) for each repository of the closure. A server
-builds the feed's sweep list from the enrolled workspace's
-membership: it resolves the enrolled source revision through the workspace's
-materializer and plans every project of the catalog, and each repository's URL
-and `track` become one tracked repository; a repository that no project reaches
-is not followed.
+branch names, possibly empty) for each repository of the closure; the schema
+makes the field optional, so a materializer that predates it reports nothing
+tracked. Consumers check the entries with the same rules
+(`ah_project_materializer::track`). A server builds the feed's sweep list from
+the enrolled workspace's membership: it plans every project of the catalog at
+the accepted source revision through the workspace's materializer, and each
+repository's URL and non-empty `track` become one tracked repository; a
+repository that no project reaches is not followed. The catalog records the
+accepted revision as a commit and not the source's location, so the server
+plans from the resolution snapshot its preparer recorded for that commit (as a
+[pure preview](Execution-Profiles.md#pure-preview) does) rather than resolving
+it; a workspace whose accepted commit was never resolved into the server's
+project materializer directory has nothing to sweep yet. Nothing records which
+materializer a workspace uses yet, so the server plans with the built-in plain
+Git materializer, the one previews select too: a workspace whose accepted
+commit only another materializer resolved has no plain Git snapshot and is not
+swept. Planned (WA2b): the workspace names its materializer, and the sweep and
+previews plan through that one, reporting a workspace whose materializer the
+server cannot run instead of skipping it.
 
 **Reprobuild adapter.** Consumes Reprobuild's projects/repo-sets/repo fragments and
 lock records through Reprobuild commands, without duplicating its metadata parser

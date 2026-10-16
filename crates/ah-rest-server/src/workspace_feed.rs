@@ -131,10 +131,91 @@ pub struct RepositorySweepReport {
     pub outcome: anyhow::Result<RepositorySweep>,
 }
 
+/// Which repository URLs the producer may fetch.
+///
+/// A multi-tenant server fetches what its tenants' workspaces declare, so a
+/// declaration must not be able to make it read its own filesystem: a local
+/// path or a `file://` URL would fetch whatever repository the server's
+/// account can read, and record its history in a tenant's log. Such a server
+/// takes network URLs only ([`check_network_url`]), and runs every Git
+/// command that talks to the remote with the transport allow-list of
+/// [`NETWORK_PROTOCOL_ALLOW_LIST`], so Git itself refuses any other
+/// transport too. A single-tenant server's repositories are its operator's,
+/// and local remotes are ordinary there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RepositoryUrlPolicy {
+    /// Any URL Git accepts, local paths and `file://` included.
+    #[default]
+    AnyUrl,
+    /// Network URLs only: `https://`, `http://`, `ssh://`, `git://` and the
+    /// scp-like `[user@]host:path`.
+    NetworkOnly,
+}
+
+/// The URL schemes [`RepositoryUrlPolicy::NetworkOnly`] accepts, as Git
+/// spells them (<https://git-scm.com/docs/git-clone#_git_urls>).
+pub const NETWORK_URL_SCHEMES: [&str; 4] = ["https", "http", "ssh", "git"];
+
+/// Git configuration that allows exactly the network transports and refuses
+/// every other one (`file`, `ext`, remote helpers), passed as `-c` options
+/// under [`RepositoryUrlPolicy::NetworkOnly`]
+/// (<https://git-scm.com/docs/git-config#Documentation/git-config.txt-protocolallow>).
+pub const NETWORK_PROTOCOL_ALLOW_LIST: [&str; 5] = [
+    "protocol.allow=never",
+    "protocol.https.allow=always",
+    "protocol.http.allow=always",
+    "protocol.ssh.allow=always",
+    "protocol.git.allow=always",
+];
+
+/// The transports of [`NETWORK_PROTOCOL_ALLOW_LIST`] as `GIT_ALLOW_PROTOCOL`
+/// spells them (colon-separated), which Git lets override `protocol.allow`.
+pub const NETWORK_GIT_ALLOW_PROTOCOL: &str = "https:http:ssh:git";
+
+/// Whether `url` is a network URL a multi-tenant server may fetch: one of
+/// [`NETWORK_URL_SCHEMES`] with a host, or the scp-like `[user@]host:path`
+/// (Git reads a colon before any slash as that form). A local path, a
+/// `file://` URL, a Windows drive path, another scheme and Git's remote-helper
+/// syntax `<transport>::<address>` (which can run a program) are refused.
+pub fn check_network_url(url: &str) -> Result<(), String> {
+    let refuse = |why: &str| Err(format!("repository URL {url:?} {why}"));
+    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return refuse("is empty or contains whitespace or control characters");
+    }
+    if url.contains("::") {
+        return refuse("names a Git remote helper (`<transport>::<address>`)");
+    }
+    if let Some((scheme, rest)) = url.split_once("://") {
+        if !NETWORK_URL_SCHEMES.contains(&scheme.to_ascii_lowercase().as_str()) {
+            return refuse("is not an https, http, ssh or git URL");
+        }
+        let authority = rest.split('/').next().unwrap_or_default();
+        if authority.rsplit('@').next().unwrap_or_default().is_empty() {
+            return refuse("names no host");
+        }
+        return Ok(());
+    }
+    match url.split_once(':') {
+        // `C:\repo` or `C:/repo`: Git reads a one-letter "host" as a drive.
+        Some((host, _)) if host.len() == 1 && host.chars().all(|c| c.is_ascii_alphabetic()) => {
+            refuse("is a local path")
+        }
+        Some((host, path))
+            if !host.contains('/')
+                && !path.is_empty()
+                && !host.rsplit('@').next().unwrap_or_default().is_empty() =>
+        {
+            Ok(())
+        }
+        _ => refuse("is a local path"),
+    }
+}
+
 /// The commit producer.
 pub struct CommitProducer {
     db: Arc<Database>,
     cache_root: PathBuf,
+    url_policy: RepositoryUrlPolicy,
 }
 
 impl CommitProducer {
@@ -144,7 +225,14 @@ impl CommitProducer {
         Self {
             db,
             cache_root: cache_root.into(),
+            url_policy: RepositoryUrlPolicy::default(),
         }
+    }
+
+    /// The same producer, fetching only what `policy` allows.
+    pub fn with_url_policy(mut self, policy: RepositoryUrlPolicy) -> Self {
+        self.url_policy = policy;
+        self
     }
 
     /// Sweep every repository once. A repository that fails (unreachable,
@@ -171,7 +259,10 @@ impl CommitProducer {
 
     fn cache_path(&self, repository: &TrackedRepository) -> PathBuf {
         let mut digest = Sha256::new();
+        // The organization is part of the key, as it is of every feed table's
+        // key: two organizations never share a fetch cache.
         for part in [
+            &repository.org_id,
             &repository.workspace_uid,
             &repository.repository,
             &repository.url,
@@ -190,18 +281,19 @@ impl CommitProducer {
         let cache = self.cache_path(repository);
         let fetch_target = repository.clone();
         let fetch_cache = cache.clone();
+        let policy = self.url_policy;
         // Validation runs `git check-ref-format`, so it belongs off the runtime
         // threads with the fetch.
         let current = blocking(move || {
-            validate_declaration(&fetch_target)?;
-            fetch_tracked_branches(&fetch_cache, &fetch_target)
+            validate_declaration(&fetch_target, policy)?;
+            fetch_tracked_branches(&fetch_cache, &fetch_target, policy)
         })
         .await?;
 
         let store = WorkspaceFeedStore::new(self.db.pool());
         let uid = &repository.workspace_uid;
         let name = &repository.repository;
-        if !store.is_baselined(uid, name).await? {
+        if !store.is_baselined(&repository.org_id, uid, name).await? {
             let baselined = store
                 .record_baseline(&repository.org_id, uid, name, &repository.url, &current)
                 .await?;
@@ -212,7 +304,7 @@ impl CommitProducer {
             });
         }
 
-        let recorded = store.ref_tips(uid, name).await?;
+        let recorded = store.ref_tips(&repository.org_id, uid, name).await?;
         // Only branches the declaration still matches are compared: a branch
         // dropped from the declaration stops being tracked, it is not deleted.
         let mut names: BTreeSet<&String> = current.keys().collect();
@@ -231,7 +323,8 @@ impl CommitProducer {
             // Every recorded tip is a boundary: what any tracked branch already
             // reached is not newly reachable. Re-read per update, because the
             // previous update of this sweep moved one.
-            let boundaries: Vec<String> = store.ref_tips(uid, name).await?.into_values().collect();
+            let boundaries: Vec<String> =
+                store.ref_tips(&repository.org_id, uid, name).await?.into_values().collect();
             let plan_cache = cache.clone();
             let (old_tip, new_tip) = (old.clone(), new.clone());
             let candidates = blocking(move || {
@@ -248,7 +341,7 @@ impl CommitProducer {
             // already has its events).
             let commit_keys: Vec<String> =
                 candidates.commits.iter().map(|c| commit_dedup_key(name, &c.sha)).collect();
-            let already = store.recorded_keys(uid, &commit_keys).await?;
+            let already = store.recorded_keys(&repository.org_id, uid, &commit_keys).await?;
             let fresh: Vec<CommitInfo> = candidates
                 .commits
                 .into_iter()
@@ -342,12 +435,23 @@ async fn blocking<T: Send + 'static>(
 // Declarations and patterns
 // ---------------------------------------------------------------------------
 
-fn validate_declaration(repository: &TrackedRepository) -> anyhow::Result<()> {
+fn validate_declaration(
+    repository: &TrackedRepository,
+    policy: RepositoryUrlPolicy,
+) -> anyhow::Result<()> {
     if repository.workspace_uid.is_empty() || repository.repository.is_empty() {
         anyhow::bail!("a tracked repository needs a workspace and an identifier");
     }
     if repository.url.is_empty() || repository.url.starts_with('-') {
         anyhow::bail!("repository {} has an invalid URL", repository.repository);
+    }
+    if policy == RepositoryUrlPolicy::NetworkOnly {
+        check_network_url(&repository.url).map_err(|why| {
+            anyhow::anyhow!(
+                "repository {} is not fetched by this server: {why}",
+                repository.repository
+            )
+        })?;
     }
     if repository.branches.is_empty() {
         anyhow::bail!("repository {} declares no branches", repository.repository);
@@ -419,9 +523,13 @@ fn git_command(dir: Option<&Path>, args: &[&str]) -> Command {
 }
 
 fn git_bytes(dir: Option<&Path>, args: &[&str]) -> anyhow::Result<Vec<u8>> {
-    let output = git_command(dir, args)
-        .output()
-        .map_err(|error| anyhow::anyhow!("cannot run git: {error}"))?;
+    run_git(git_command(dir, args), args)
+}
+
+/// Run a prepared Git command (`args` names it in the error): its stdout, or
+/// its stderr as the error.
+fn run_git(mut command: Command, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+    let output = command.output().map_err(|error| anyhow::anyhow!("cannot run git: {error}"))?;
     if !output.status.success() {
         anyhow::bail!(
             "git {} failed: {}",
@@ -436,6 +544,36 @@ fn git(dir: Option<&Path>, args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&git_bytes(dir, args)?).trim().to_string())
 }
 
+/// Run a Git command that talks to the remote, under `policy`. Under
+/// [`RepositoryUrlPolicy::NetworkOnly`] the transport allow-list is passed
+/// both as `-c` options and as `GIT_ALLOW_PROTOCOL`: when that variable is in
+/// the server's environment Git lets it override `protocol.allow`, so it is
+/// set here rather than inherited
+/// (<https://git-scm.com/docs/git#Documentation/git.txt-GITALLOWPROTOCOL>).
+fn git_remote(cache: &Path, args: &[&str], policy: RepositoryUrlPolicy) -> anyhow::Result<String> {
+    let (command, full) = remote_command(cache, args, policy);
+    let stdout = run_git(command, &full)?;
+    Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+}
+
+/// The command [`git_remote`] runs, with its full arguments.
+fn remote_command<'a>(
+    cache: &Path,
+    args: &[&'a str],
+    policy: RepositoryUrlPolicy,
+) -> (Command, Vec<&'a str>) {
+    let mut full: Vec<&'a str> = Vec::new();
+    if policy == RepositoryUrlPolicy::NetworkOnly {
+        full.extend(NETWORK_PROTOCOL_ALLOW_LIST.iter().flat_map(|option| ["-c", *option]));
+    }
+    full.extend(args);
+    let mut command = git_command(Some(cache), &full);
+    if policy == RepositoryUrlPolicy::NetworkOnly {
+        command.env("GIT_ALLOW_PROTOCOL", NETWORK_GIT_ALLOW_PROTOCOL);
+    }
+    (command, full)
+}
+
 fn git_ok(dir: Option<&Path>, args: &[&str]) -> bool {
     git_command(dir, args)
         .stdout(Stdio::null())
@@ -448,6 +586,7 @@ fn git_ok(dir: Option<&Path>, args: &[&str]) -> bool {
 fn fetch_tracked_branches(
     cache: &Path,
     repository: &TrackedRepository,
+    policy: RepositoryUrlPolicy,
 ) -> anyhow::Result<BTreeMap<String, String>> {
     if !cache.join("HEAD").is_file() {
         let parent = cache.parent().ok_or_else(|| anyhow::anyhow!("cache has no parent"))?;
@@ -458,10 +597,13 @@ fn fetch_tracked_branches(
         )?;
     }
     // `ls-remote` lists what exists, so a declared branch that does not exist
-    // (yet, or any more) is simply absent rather than a fetch error.
-    let advertised = git(
-        Some(cache),
-        &["ls-remote", "--heads", "--", &repository.url],
+    // (yet, or any more) is simply absent rather than a fetch error. It and
+    // the fetch are the two commands that talk to the remote, so both run
+    // under the URL policy.
+    let advertised = git_remote(
+        cache,
+        &["ls-remote", "--heads", "--", repository.url.as_str()],
+        policy,
     )?;
     let mut matched = Vec::new();
     for line in advertised.lines() {
@@ -487,10 +629,10 @@ fn fetch_tracked_branches(
         "--no-tags",
         "--no-write-fetch-head",
         "--",
-        &repository.url,
+        repository.url.as_str(),
     ];
     args.extend(refspecs.iter().map(String::as_str));
-    git(Some(cache), &args)?;
+    git_remote(cache, &args, policy)?;
     // The tips are what was fetched, not what `ls-remote` advertised a moment
     // earlier: the objects of a fetched tip are certainly in the cache.
     for branch in matched {
@@ -895,6 +1037,125 @@ fn ref_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A multi-tenant server fetches network URLs only: local paths,
+    /// `file://`, Windows drives, other schemes and remote helpers are
+    /// refused; the network forms Git accepts pass.
+    #[test]
+    fn network_only_refuses_local_and_helper_urls() {
+        for url in [
+            "https://git.example.invalid/acme/app.git",
+            "HTTPS://git.example.invalid/app.git",
+            "http://git.example.invalid/app.git",
+            "ssh://git@git.example.invalid/acme/app.git",
+            "git://git.example.invalid/app.git",
+            "git@git.example.invalid:acme/app.git",
+            "git.example.invalid:acme/app.git",
+        ] {
+            assert!(check_network_url(url).is_ok(), "{url} refused");
+        }
+        for url in [
+            "",
+            "/srv/git/app.git",
+            "./app.git",
+            "../app.git",
+            "app.git",
+            "file:///srv/git/app.git",
+            "FILE:///srv/git/app.git",
+            "file://localhost/srv/git/app.git",
+            "C:\\repos\\app.git",
+            "c:/repos/app.git",
+            "ext::sh -c touch% /tmp/pwned",
+            "fd::17",
+            "ftp://git.example.invalid/app.git",
+            "https:///app.git",
+            "ssh://git@/app.git",
+            "/srv/git/a:b.git",
+            "host:",
+            "https://git.example.invalid/a b.git",
+        ] {
+            assert!(check_network_url(url).is_err(), "{url} accepted");
+        }
+    }
+
+    /// The declaration check applies the policy: a local URL is refused under
+    /// `NetworkOnly` and accepted under `AnyUrl`.
+    #[test]
+    fn declarations_follow_the_url_policy() {
+        let repository = TrackedRepository {
+            org_id: "org".into(),
+            workspace_uid: "ws_A".into(),
+            repository: "app".into(),
+            url: "/srv/git/app.git".into(),
+            branches: vec!["main".into()],
+        };
+        assert!(validate_declaration(&repository, RepositoryUrlPolicy::AnyUrl).is_ok());
+        let error = validate_declaration(&repository, RepositoryUrlPolicy::NetworkOnly)
+            .expect_err("a local URL is refused");
+        assert!(error.to_string().contains("is a local path"), "{error}");
+    }
+
+    /// The commands that talk to the remote carry the transport allow-list
+    /// under `NetworkOnly`, both as `-c` options and as `GIT_ALLOW_PROTOCOL`
+    /// (which, inherited from the server's environment, would otherwise
+    /// override `protocol.allow`); under `AnyUrl` they carry neither, so an
+    /// operator's own setting stays in force.
+    #[test]
+    fn remote_commands_pin_the_transport_allow_list() {
+        let cache = Path::new("/nonexistent-cache");
+        let (command, full) = remote_command(
+            cache,
+            &["ls-remote", "--", "u"],
+            RepositoryUrlPolicy::NetworkOnly,
+        );
+        assert!(full.contains(&"protocol.allow=never"), "{full:?}");
+        assert_eq!(full[full.len() - 3..], ["ls-remote", "--", "u"]);
+        let allowed: Vec<_> = command
+            .get_envs()
+            .filter(|(key, _)| *key == "GIT_ALLOW_PROTOCOL")
+            .map(|(_, value)| value.map(|v| v.to_os_string()))
+            .collect();
+        assert_eq!(allowed, vec![Some(NETWORK_GIT_ALLOW_PROTOCOL.into())]);
+
+        let (command, full) = remote_command(
+            cache,
+            &["ls-remote", "--", "u"],
+            RepositoryUrlPolicy::AnyUrl,
+        );
+        assert_eq!(full, ["ls-remote", "--", "u"]);
+        assert!(command.get_envs().all(|(key, _)| key != "GIT_ALLOW_PROTOCOL"));
+    }
+
+    /// Git itself refuses a `file://` remote under `NetworkOnly`, past the
+    /// textual URL check (which a declaration normally meets first), and
+    /// fetches it under `AnyUrl`.
+    #[test]
+    fn network_only_git_refuses_the_file_transport() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let remote = dir.path().join("remote.git");
+        git(
+            None,
+            &["init", "--quiet", "--bare", &remote.display().to_string()],
+        )
+        .expect("init");
+        let url = format!("file://{}", remote.display());
+        let refused = remote_command(
+            dir.path(),
+            &["ls-remote", "--heads", "--", &url],
+            RepositoryUrlPolicy::NetworkOnly,
+        );
+        let error = run_git(refused.0, &refused.1).expect_err("file transport refused");
+        assert!(
+            error.to_string().contains("transport 'file' not allowed"),
+            "{error}"
+        );
+        let allowed = remote_command(
+            dir.path(),
+            &["ls-remote", "--heads", "--", &url],
+            RepositoryUrlPolicy::AnyUrl,
+        );
+        run_git(allowed.0, &allowed.1).expect("negative control: AnyUrl lists the remote");
+    }
 
     fn commit() -> CommitInfo {
         CommitInfo {

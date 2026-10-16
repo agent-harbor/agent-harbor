@@ -13,7 +13,9 @@
 //! - `resolve` fetches the source revision into a bare repository in the
 //!   preparer-owned cache, reads the membership file at that commit, fetches
 //!   every member repository's ref into its own bare cache repository and
-//!   pins it to a commit. Nothing outside the cache is written.
+//!   pins it to a commit. It also records the branches each repository
+//!   tracks for the workspace event feed (its `track`, else
+//!   [`default_track`]). Nothing outside the cache is written.
 //! - `plan` is a pure function of the snapshot: the closure of the selected
 //!   projects (or repository subset) under `depends-on`, with the reason for
 //!   each repository.
@@ -36,6 +38,7 @@ use ah_project_materializer::protocol::{
     MaterializedRepository, Plan, PlanParams, PlannedRepository, ProtocolError, RequiredCredential,
     ResolutionSnapshot, ResolveParams, ResolveResult, ResolvedSource, SUPPORTED_PROTOCOL_VERSIONS,
 };
+use ah_project_materializer::track::check_tracked_branch;
 use membership::{DEFAULT_MEMBERSHIP_PATH, Membership};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -92,6 +95,12 @@ pub struct SnapshotData {
     pub membership: Membership,
     /// Every repository's pinned commit.
     pub pins: BTreeMap<String, String>,
+    /// Every repository's tracked branches, as `resolve` found them: the
+    /// declared `track`, else the default [`default_track`] derived from the
+    /// remote. Absent from snapshots recorded before tracked branches existed;
+    /// `plan` then reports the declared `track`, or nothing.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub track: BTreeMap<String, Vec<String>>,
 }
 
 /// The plain Git adapter.
@@ -178,16 +187,24 @@ impl ProjectMaterializerAdapter for GitMaterializer {
         let membership = Membership::parse(&text)
             .map_err(|e| ProtocolError::new(ErrorCode::InvalidMembership, e))?;
         let mut pins = BTreeMap::new();
+        let mut track = BTreeMap::new();
         for (id, repo) in &membership.repositories {
             let bare = cache_repo(&cache_dir, "repositories", &repo.url);
             let pinned = git::fetch_pin(&bare, &repo.url, &repo.git_ref)
                 .map_err(|e| failed(format!("repository {id}: {e}")))?;
             pins.insert(id.clone(), pinned);
+            let tracked = match &repo.track {
+                Some(declared) => declared.clone(),
+                None => default_track(&bare, &repo.url, &repo.git_ref)
+                    .map_err(|e| failed(format!("repository {id}: {e}")))?,
+            };
+            track.insert(id.clone(), tracked);
         }
         let data = SnapshotData {
             membership_path: config.membership_path,
             membership,
             pins,
+            track,
         };
         let data = serde_json::to_value(&data).expect("snapshot data serializes");
         let source = ResolvedSource {
@@ -273,6 +290,30 @@ impl ProjectMaterializerAdapter for GitMaterializer {
             evidence,
         })
     }
+}
+
+/// The branches a repository without a declared `track` follows
+/// (`specs/Workspace-Repositories.md` §"Tracked branches"): its `ref` when the
+/// remote has it as a branch (`refs/heads/<ref>`), the branch the remote's
+/// `HEAD` names when `ref` is absent (`HEAD`), and nothing for a tag or a
+/// commit. `bare` is the repository's cache, where `git ls-remote` runs.
+pub fn default_track(bare: &Path, url: &str, git_ref: &str) -> Result<Vec<String>, String> {
+    let branch = if git_ref == "HEAD" {
+        git::remote_head_branch(bare, url)?
+    } else {
+        let name = git_ref.strip_prefix("refs/heads/").unwrap_or(git_ref);
+        // A full ref of another namespace (`refs/tags/…`) or a commit ID is
+        // not a branch; neither passes the branch-name check below.
+        let candidate = check_tracked_branch(name).is_ok() && !git::is_full_object_id(name);
+        if candidate && git::remote_has_branch(bare, url, name)? {
+            Some(name.to_string())
+        } else {
+            None
+        }
+    };
+    // A remote `HEAD` naming a branch the feed could not follow (it would
+    // fail the same check a declared entry does) is not followed.
+    Ok(branch.into_iter().filter(|b| check_tracked_branch(b).is_ok()).collect())
 }
 
 /// The plan of `projects` (narrowed to `subset`) over a snapshot's data: a
@@ -364,6 +405,9 @@ pub fn plan_from(
             depends_on: entry.depends_on.clone(),
             reasons: why.into_iter().collect(),
             credential: entry.credential.clone(),
+            // What `resolve` recorded; a snapshot that predates tracked
+            // branches reports the declared `track`, or nothing.
+            track: data.track.get(&id).or(entry.track.as_ref()).cloned().unwrap_or_default(),
         });
     }
     let mut required_capabilities = vec![capability::NETWORK_FETCH.to_string()];

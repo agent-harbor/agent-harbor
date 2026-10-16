@@ -283,6 +283,20 @@ impl Server {
         let sweeper = crate::handlers::operations::spawn_orphan_sweeper(state.clone());
         dependency_tasks.push(sweeper.abort_handle());
 
+        // Enabled-Practices EP17: the workspace feed's commit sweep. A startup
+        // pass, then one per `workspace_feed_sweep_interval`: the tracked
+        // branches of every enrolled workspace's repositories, from the
+        // catalog and each workspace's membership, are fetched and their
+        // updates recorded in the workspace log. It runs on the background
+        // login, whose hosted authority on the catalog and the feed tables
+        // ah-migrate converges and the real-hosted boot verifies
+        // (`validate_real_hosted_workspace_feed_sweep_posture`). A server
+        // without a project materializer directory has nothing it could plan
+        // and does not start it.
+        if let Some(sweep) = crate::workspace_feed_sweep::start_commit_sweep(&state) {
+            dependency_tasks.push(sweep.abort_handle());
+        }
+
         // Session-Sharing M9 (item A11): spawn the auto-approval-after-delay
         // reaper.  It ticks every ~10 s and auto-approves any pending
         // `auto_after_delay` proposal whose delay window has elapsed, through the
@@ -4131,16 +4145,23 @@ mod tests {
 
     #[tokio::test]
     async fn server_new_owns_and_aborts_dependency_tasks_on_drop() {
-        let config = ServerConfig {
+        // A project materializer directory of the test's own, so the
+        // workspace feed's commit sweep starts without reading this user's.
+        let materializer_dir = tempfile::tempdir().expect("materializer dir");
+        let mut config = ServerConfig {
             database_path: ":memory:".to_string(),
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             ..ServerConfig::default()
         };
+        config.execution.project_materializer_dir = Some(materializer_dir.path().to_path_buf());
         let server = Server::new(config).await.expect("construct production dependencies");
+        // The sweep also needs the `ah` executable that serves the built-in
+        // materializer; without it the server does not start the sweep.
+        let sweep = usize::from(crate::handlers::execution_profiles::builtin_plain_git().is_some());
         assert_eq!(
             server.dependency_tasks.handles.len(),
-            10,
-            "local Server::new must own the executor, durable-delivery recovery, five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the inbound email dispatcher, and the scheduled runner"
+            10 + sweep,
+            "local Server::new must own the executor, durable-delivery recovery, five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the inbound email dispatcher, the scheduled runner, and the workspace feed's commit sweep"
         );
         let handles = server.dependency_tasks.handles.clone();
         assert!(
@@ -4238,7 +4259,9 @@ mod tests {
 
     #[tokio::test]
     async fn branch_maintenance_worker_is_owned_and_aborted_with_server() {
-        let config = ServerConfig {
+        // See `server_new_owns_and_aborts_dependency_tasks_on_drop`.
+        let materializer_dir = tempfile::tempdir().expect("materializer dir");
+        let mut config = ServerConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             starting_point: Some(ah_config_types::starting_point::StartingPointConfig {
                 tracked_refs: Some(vec![ah_config_types::starting_point::TrackedRefConfig {
@@ -4263,6 +4286,7 @@ mod tests {
             }),
             ..ServerConfig::default()
         };
+        config.execution.project_materializer_dir = Some(materializer_dir.path().to_path_buf());
 
         let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
         let mut state = deps.into_state();
@@ -4278,10 +4302,11 @@ mod tests {
             1
         );
 
+        let sweep = usize::from(crate::handlers::execution_profiles::builtin_plain_git().is_some());
         assert_eq!(
             server.dependency_tasks.handles.len(),
-            8,
-            "injected local state must own five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the scheduled runner, and branch maintenance"
+            8 + sweep,
+            "injected local state must own five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the scheduled runner, branch maintenance, and the workspace feed's commit sweep"
         );
         let handles = server.dependency_tasks.handles.clone();
         let branch_handle = handles.last().expect("branch handle is registered last").clone();

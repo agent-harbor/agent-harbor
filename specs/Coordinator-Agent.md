@@ -131,13 +131,34 @@ its repositories and branches from a `TrackedRepositorySource`.
 The branches a workspace tracks are part of its repository membership
 ([Workspace Repositories → Tracked branches](Workspace-Repositories.md#project-materializer-protocol)).
 The plain Git membership file declares them per repository with `track`; without
-it the repository's `ref` is tracked when it is a branch, and nothing when it is a
-tag or a commit. The Reprobuild adapter tracks each repo fragment's `branch`. The
-materializer's `plan` reports them as each repository's `track`. Planned (WA2,
-then EP17): the server builds its `TrackedRepositorySource` from the enrolled
-workspace's catalog record and that membership, planned at the accepted source
-revision, and starts the sweep when it starts. Until then it does not run the
-sweep.
+it the repository's `ref` is tracked when it is a branch of the remote, the
+remote's `HEAD` branch when `ref` is absent, and nothing when it is a tag or a
+commit. The Reprobuild adapter will track each repo fragment's `branch` (planned,
+Workspace-and-Execution-Profiles WA2b). The materializer's `plan` reports them as
+each repository's `track`.
+
+**Implemented (EP17, 2026-10-15).** The server builds its
+`TrackedRepositorySource` from the catalog and that membership
+(`ah_rest_server::workspace_feed_sweep::CatalogTrackedRepositories`): for each
+workspace whose enrollment is in force and accepted a revision, it plans every
+project of the workspace's catalog from the resolution snapshot recorded for the
+accepted commit in its project materializer directory (the catalog records the
+commit, not the source's location, so the server plans what `ah workspace
+materialize` or a launch resolved, as an execution profile preview does), and
+each repository of the closure with a non-empty `track` is swept. A workspace
+whose accepted commit nobody resolved yet has nothing to sweep. The server plans
+with its built-in plain Git materializer, as previews do; planning through the
+materializer a workspace names is planned with the Reprobuild adapter
+(Workspace-and-Execution-Profiles WA2b). The sweep starts
+with the server, runs at once and then every `workspace_feed_sweep_interval` (one
+minute by default); a server without a project materializer directory (a
+multi-tenant one that is not configured with one) does not start it. It is
+tenant-global and runs on the background login. A multi-tenant server fetches
+network URLs only (`https`, `http`, `ssh`, `git` and the scp-like form), never a
+local path or `file://`, and runs Git with only those transports allowed. Every
+key of the feed's tables leads with the organization, so rows that another
+organization writes under the same workspace identity neither collide with nor
+reveal this workspace's positions, dedup keys, checkpoints or branch tips.
 
 ## What it is allowed to assert
 

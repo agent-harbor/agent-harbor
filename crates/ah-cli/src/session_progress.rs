@@ -1421,7 +1421,7 @@ mod tests {
         loner.publish_finished(&run).await;
 
         let feed = ah_local_db::WorkspaceFeedStore::new(db.pool());
-        let events = feed.read_after("ws_FEED", 0, 10).await.expect("read");
+        let events = feed.read_after(org, "ws_FEED", 0, 10).await.expect("read");
         assert_eq!(
             events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
             vec!["session.finished"],
