@@ -73,6 +73,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'path';
 import vm from 'node:vm';
 import { chromium, type Browser, type BrowserContext, type Frame, type Page } from 'playwright';
 import { type AutomationShell } from './browser-automation/automation-shell';
+import { AutomationStdioLink, armShutdownDeadline } from './automation-stdio';
 import {
   ChatServiceAdapter,
   ChatError,
@@ -678,6 +679,32 @@ type RpcMethodHandler = (params: unknown) => Promise<unknown>;
 // ============================================================================
 
 /**
+ * Upper bound on a graceful automation shutdown before the process is forced
+ * to exit (see {@link AutomationRpcServer.shutdown}).
+ */
+const DEFAULT_SHUTDOWN_DEADLINE_MS = 10_000;
+
+/** Exit code when the shutdown deadline forces the process down. */
+const SHUTDOWN_DEADLINE_EXIT_CODE = 75; // EX_TEMPFAIL
+
+/** Construction options for {@link AutomationRpcServer}. */
+export interface AutomationRpcServerOptions {
+  /** The stdio protocol link; defaults to one over `process.stdout`/`stderr`. */
+  stdio?: AutomationStdioLink;
+  /** Hard process exit used by the shutdown deadline; defaults to `app.exit`. */
+  exit?: (code: number) => void;
+  /** Graceful-shutdown deadline in milliseconds. */
+  shutdownDeadlineMs?: number;
+}
+
+function defaultAutomationExit(code: number): void {
+  // `app.exit` skips `before-quit`/window-close handlers, which is the point of
+  // the fallback. Unit tests bundle a minimal Electron mock without it.
+  const exit = (app as Partial<Pick<typeof app, 'exit'>>).exit;
+  exit?.call(app, code);
+}
+
+/**
  * JSON-RPC 2.0 server for controlling Electron automation sessions.
  *
  * The server communicates over stdio using newline-delimited JSON (NDJSON).
@@ -697,8 +724,15 @@ export class AutomationRpcServer {
   private readline: Interface | null = null;
   private isShuttingDown = false;
   private methods: Map<string, RpcMethodHandler>;
+  private readonly stdio: AutomationStdioLink;
+  private readonly exitProcess: (code: number) => void;
+  private readonly shutdownDeadlineMs: number;
 
-  constructor() {
+  constructor(options: AutomationRpcServerOptions = {}) {
+    this.stdio = options.stdio ?? new AutomationStdioLink();
+    this.exitProcess = options.exit ?? defaultAutomationExit;
+    this.shutdownDeadlineMs = options.shutdownDeadlineMs ?? DEFAULT_SHUTDOWN_DEADLINE_MS;
+
     // Register all RPC methods
     this.methods = new Map<string, RpcMethodHandler>([
       ['ping', this.handlePing.bind(this)],
@@ -746,15 +780,25 @@ export class AutomationRpcServer {
       });
     });
 
-    // Handle stdin close (parent process died or pipe closed)
+    // Handle stdin close (parent process died or pipe closed). The parent can
+    // no longer send requests, so nothing can read our output either: mark it
+    // gone before shutting down so the shutdown path never writes into a pipe
+    // without a reader (an asynchronous EPIPE).
     this.readline.on('close', () => {
       if (!this.isShuttingDown) {
-        console.error('[AutomationRpcServer] stdin closed, initiating shutdown');
-        this.shutdown().catch((err: unknown) => {
-          console.error('[AutomationRpcServer] Error during shutdown:', err);
-        });
+        this.stdio.writeDiagnostic('[AutomationRpcServer] stdin closed, initiating shutdown');
+        this.stdio.markParentGone('stdin closed');
       }
     });
+
+    // Every parent-loss signal (stdin EOF, EPIPE on stdout/stderr, the parent
+    // pid watchdog) converges on one time-bounded shutdown.
+    this.stdio.onParentGone(() => {
+      this.shutdown().catch((err: unknown) => {
+        this.stdio.writeDiagnostic(`[AutomationRpcServer] Error during shutdown: ${String(err)}`);
+      });
+    });
+    this.stdio.attach();
 
     // Signal that the server is ready
     this.sendNotification('ready', { pid: process.pid });
@@ -896,14 +940,14 @@ export class AutomationRpcServer {
       method,
       params,
     };
-    process.stdout.write(JSON.stringify(notification) + '\n');
+    this.stdio.writeLine(JSON.stringify(notification));
   }
 
   /**
-   * Write a response to stdout.
+   * Write a response to stdout. Dropped once the parent is gone.
    */
   private sendResponse(response: JsonRpcResponse): void {
-    process.stdout.write(JSON.stringify(response) + '\n');
+    this.stdio.writeLine(JSON.stringify(response));
   }
 
   // ==========================================================================
@@ -4666,6 +4710,16 @@ export class AutomationRpcServer {
 
     this.isShuttingDown = true;
 
+    // Closing browser sessions can stall (a wedged renderer, a CDP call that
+    // never settles). Bound the whole shutdown so a lost parent can never leave
+    // this process behind; `app.quit()` below normally wins the race.
+    armShutdownDeadline(this.shutdownDeadlineMs, () => {
+      this.stdio.writeDiagnostic(
+        `[AutomationRpcServer] graceful shutdown exceeded ${this.shutdownDeadlineMs}ms; forcing exit`,
+      );
+      this.exitProcess(SHUTDOWN_DEADLINE_EXIT_CODE);
+    });
+
     // Close readline interface
     if (this.readline) {
       this.readline.close();
@@ -4691,7 +4745,10 @@ export class AutomationRpcServer {
       }
     }
 
-    // Notify about shutdown
+    // Notify about shutdown (sendNotification drops it when the parent is
+    // gone). The stream error listeners stay attached until exit: this write
+    // may still fail asynchronously if the parent exits right after
+    // requesting shutdown.
     this.sendNotification('shutdown', {});
 
     // Quit the app
@@ -6165,8 +6222,10 @@ export class RpcError extends Error {
  *
  * This is the main entry point for automation mode.
  */
-export async function startAutomationRpcServer(): Promise<AutomationRpcServer> {
-  const server = new AutomationRpcServer();
+export async function startAutomationRpcServer(
+  options: AutomationRpcServerOptions = {},
+): Promise<AutomationRpcServer> {
+  const server = new AutomationRpcServer(options);
   await server.start();
   return server;
 }

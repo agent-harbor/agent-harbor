@@ -23,6 +23,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { pathToFileURL } from 'url';
+import { EventEmitter } from 'events';
+import { AutomationStdioLink } from '../automation-stdio';
 
 // ============================================================================
 // JSON-RPC 2.0 Error Codes (mirrored from automation-rpc.ts for testing)
@@ -191,7 +193,7 @@ declare global {
 }
 
 interface AutomationRpcModule {
-  AutomationRpcServer: new () => Record<string, unknown>;
+  AutomationRpcServer: new (options?: Record<string, unknown>) => Record<string, unknown>;
   JsonRpcErrorCode: typeof JsonRpcErrorCode;
   readFreshDevToolsActivePort: (activePortPath: string, minWrittenAtMs: number) => number | null;
   readFreshDevToolsActivePortWithFs: (
@@ -5384,6 +5386,70 @@ test.describe('automation runtime version enforcement', () => {
           process.env.AH_AUTOMATION_ELECTRON_VERSION_OVERRIDE = priorElectron;
         }
       }
+    });
+  });
+});
+
+// ============================================================================
+// Parent link loss (orphan prevention)
+// ============================================================================
+
+/** Fake stdout for an injected stdio link: records writes instead of piping. */
+class RecordingStream extends EventEmitter {
+  readonly chunks: string[] = [];
+  write(chunk: string): boolean {
+    this.chunks.push(chunk);
+    return true;
+  }
+}
+
+function recordingLink(): { link: AutomationStdioLink; stdout: RecordingStream } {
+  const stdout = new RecordingStream();
+  const link = new AutomationStdioLink({
+    stdout: () => stdout,
+    stderr: () => new RecordingStream(),
+    watchdogIntervalMs: 0,
+  });
+  return { link, stdout };
+}
+
+test.describe('automation server parent-link loss', () => {
+  test('shutdown after the parent is gone writes nothing to the dead stdout', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }) => {
+      const { link, stdout } = recordingLink();
+      const server = new AutomationRpcServer({ stdio: link, exit: () => undefined });
+      link.markParentGone('stdin closed');
+      await (server as { shutdown(): Promise<void> }).shutdown();
+      expect(stdout.chunks).toEqual([]);
+    });
+  });
+
+  test('shutdown still notifies a live parent', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }) => {
+      const { link, stdout } = recordingLink();
+      const server = new AutomationRpcServer({ stdio: link, exit: () => undefined });
+      await (server as { shutdown(): Promise<void> }).shutdown();
+      expect(stdout.chunks.map(chunk => JSON.parse(chunk))).toEqual([
+        { jsonrpc: '2.0', method: 'shutdown', params: {} },
+      ]);
+    });
+  });
+
+  test('a shutdown that does not terminate the process is forced out by the deadline', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }) => {
+      const { link } = recordingLink();
+      const exits: number[] = [];
+      // The Electron mock's app.quit() is a no-op, which is exactly a quit that
+      // never completes; the deadline must fire.
+      const server = new AutomationRpcServer({
+        stdio: link,
+        exit: (code: number) => exits.push(code),
+        shutdownDeadlineMs: 20,
+      });
+      link.markParentGone('stdin closed');
+      await (server as { shutdown(): Promise<void> }).shutdown();
+      await new Promise(resolve => setTimeout(resolve, 100));
+      expect(exits).toEqual([75]);
     });
   });
 });

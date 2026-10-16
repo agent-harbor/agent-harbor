@@ -10,6 +10,7 @@ import { fileURLToPath } from 'url';
 import Store from 'electron-store';
 import { automationShell } from './browser-automation/automation-shell';
 import { resolveManagedAutomationUserDataDir, startAutomationRpcServer } from './automation-rpc';
+import { AutomationStdioLink, installAutomationCrashHandlers } from './automation-stdio';
 import {
   startAhWebui,
   stopAhWebui,
@@ -188,6 +189,28 @@ function clearStaleDevToolsActivePort(userDataDir: string): void {
   }
 }
 
+// Automation mode is a headless child of `ah`, speaking JSON-RPC over stdio.
+// Install the parent-link supervision first: an uncaught exception would
+// otherwise raise Electron's modal error dialog, which nobody can dismiss and
+// which keeps the process alive after its parent is gone. The crash log lands
+// in the automation profile's userData once that path is resolved below.
+let automationStdio: AutomationStdioLink | null = null;
+let automationCrashLogPath: string | null = null;
+let automationEarlyExitUnsubscribe: (() => void) | null = null;
+if (isAutomationMode) {
+  const stdio = new AutomationStdioLink();
+  automationStdio = stdio;
+  installAutomationCrashHandlers({
+    link: stdio,
+    exit: code => app.exit(code),
+    logFilePath: () => automationCrashLogPath,
+  });
+  // Until the RPC server subscribes (after app.whenReady), losing the parent
+  // simply ends the process.
+  automationEarlyExitUnsubscribe = stdio.onParentGone(() => app.exit(0));
+  stdio.attach();
+}
+
 // In automation mode, set userData from --profile-path early (before app.whenReady)
 // so that Chromium's DevToolsActivePort file is created in the profile directory.
 // This is needed for CDP self-connection via --remote-debugging-port=0.
@@ -237,6 +260,7 @@ if (isAutomationMode) {
   if (profilePath) {
     const userDataDir = resolveManagedAutomationUserDataDir(profilePath);
     app.setPath('userData', userDataDir);
+    automationCrashLogPath = join(userDataDir, 'automation-main-errors.log');
     clearStaleDevToolsActivePort(userDataDir);
   }
 }
@@ -884,7 +908,11 @@ app.whenReady().then(async () => {
 
     // Start the JSON-RPC server over stdio
     try {
-      await startAutomationRpcServer();
+      // The server takes over the parent-gone handling (graceful, bounded
+      // shutdown of its browser sessions) from the early-exit fallback.
+      automationEarlyExitUnsubscribe?.();
+      automationEarlyExitUnsubscribe = null;
+      await startAutomationRpcServer({ stdio: automationStdio ?? undefined });
       // Server is now running and listening on stdin
     } catch (error) {
       console.error('[Automation Mode] Failed to start RPC server:', error);
