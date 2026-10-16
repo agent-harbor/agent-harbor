@@ -30,6 +30,18 @@
 //! call — deferred behind tool search, and declared — with no permission prompt,
 //! and a queued event reaches the model as a `<task-notification>`.
 //!
+//! [`test_ah_agent_start_wires_the_bootstrap_into_claude_and_the_proxy`] runs
+//! the real `ah agent start --agent claude` binary, so it proves what the layers
+//! above take as given: that a launch resolves the bootstrap once and hands the
+//! **same** one to both ends — the agent (its `--session-id` and the one exact
+//! allow rule in its `--settings`) and the proxy in the session's path (the
+//! transparent-capture wrapper's `--monitor-bootstrap`, the managed proxy's
+//! `/prepare-session`) — and that an unverified agent or an unproxied session
+//! gets neither. A stand-in `claude` sends its first request through that proxy,
+//! which answers it with the synthesized `Monitor` call. It spawns the
+//! `llm-api-proxy` binary and the command-trace shim built next to `ah`, which
+//! the helper pre-build of `just test-rust-package ah-cli` provides.
+//!
 //! @tag notifications
 //! @tag agent-notification-channel
 //! @spec specs/Agent-Notification-Channel.md
@@ -39,18 +51,19 @@
 use std::collections::HashMap;
 use std::io::{BufRead as _, Write as _};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use ah_agents::notification_capability::{
     HookBinding, MonitorBootstrapLaunch, monitor_bootstrap_spec, notification_capability,
+    permission_allow_rule,
 };
 use ah_agents::{AgentExecutor as _, AgentLaunchConfig};
 use ah_domain_types::monitor_bootstrap::{
-    BOOTSTRAP_ASSISTANT_TEXT, MonitorBootstrapSpec, SYNTHESIZED_RESPONSE_HEADER,
-    SYNTHETIC_TOOL_USE_ID_PREFIX,
+    BOOTSTRAP_ASSISTANT_TEXT, MonitorBootstrapSpec, SYNTHESIZED_MONITOR_BOOTSTRAP,
+    SYNTHESIZED_RESPONSE_HEADER, SYNTHESIZED_TURN_LEDGER_FILE, SYNTHETIC_TOOL_USE_ID_PREFIX,
 };
 use ah_notification_routing::{
     AdmissionAllowlist, AdmissionClass, AgentEventQueue, EventKind, EventSeverity, MonitorPresence,
@@ -1101,4 +1114,949 @@ async fn test_real_claude_code_runs_the_bootstrapped_monitor() {
     for tool_search in [true, false] {
         run_real_claude_code(&claude, &version, tool_search, &mut log).await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// `ah agent start` hands the agent and the proxy the same bootstrap
+// ---------------------------------------------------------------------------
+
+/// The session the `ah agent start` launches below run as (`--session-id`).
+const LAUNCHED_SESSION: &str = "ses-m9-agent-start";
+
+/// A claude-code version just below the record's verified range
+/// (2.1.140..=2.1.300), whose `Monitor` tool is not verified.
+const UNVERIFIED_CLAUDE_VERSION: &str = "2.1.139";
+
+/// The key the stand-in agent is given as `ANTHROPIC_API_KEY`: what makes
+/// the launcher's credential preflight pass and, with a managed proxy, what
+/// the launcher reads the session's provider credential from. Never sent
+/// to a real provider — every route ends at a [`FakeUpstream`].
+const STAND_IN_API_KEY: &str = "sk-ant-api03-agent-harbor-m9-agent-start";
+
+/// How long one `ah agent start` launch may take, end to end.
+const LAUNCH_DEADLINE: Duration = Duration::from_secs(180);
+
+/// The proxy that sits in the launched session's path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProxyPath {
+    /// `AH_REQUEST_CAPTURE=1`: the launcher wraps the agent in
+    /// `llm-api-proxy raw-tls-mitm-launch`, whose MITM serves the agent's
+    /// provider base URL.
+    TransparentCapture,
+    /// `--llm-api-proxy-url`: the launcher prepares a session with a managed
+    /// LLM API proxy (`/prepare-session`) and points the agent at it.
+    ManagedProxy,
+    /// Neither: no LLM API proxy is in the session's path.
+    Unproxied,
+}
+
+/// The Python half of the stand-in `claude` ([`write_stand_in_claude`]).
+///
+/// It records its argv and the provider base URL it was given and — given
+/// one — sends one first main-loop request the way Claude Code does: its
+/// `User-Agent`, the conversation id `--session-id` pinned as
+/// `X-Claude-Code-Session-Id`, the key it was given, a body declaring `Monitor`
+/// ([`first_turn`]), and over TLS trust in exactly the CA `NODE_EXTRA_CA_CERTS`
+/// names. What came back (status, headers, body) is recorded as well.
+const STAND_IN_CLAUDE_PY: &str = r#"
+import json, os, ssl, sys, urllib.error, urllib.request
+
+out, version, argv = sys.argv[1], sys.argv[2], sys.argv[3:]
+base = os.environ.get("ANTHROPIC_BASE_URL")
+with open(os.path.join(out, "launch.json"), "w") as f:
+    json.dump({"argv": argv, "anthropic_base_url": base}, f)
+if base:
+    headers = {
+        "content-type": "application/json",
+        "anthropic-version": "2023-06-01",
+        "user-agent": "claude-cli/%s (external, cli)" % version,
+        "x-api-key": os.environ.get("ANTHROPIC_API_KEY", ""),
+    }
+    if "--session-id" in argv:
+        headers["x-claude-code-session-id"] = argv[argv.index("--session-id") + 1]
+    with open(os.path.join(out, "request.json"), "rb") as f:
+        body = f.read()
+    ca = os.environ.get("NODE_EXTRA_CA_CERTS")
+    context = ssl.create_default_context(cafile=ca) if base.startswith("https:") else None
+    request = urllib.request.Request(
+        base.rstrip("/") + "/v1/messages?beta=true", data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(request, context=context, timeout=60) as response:
+            status, received, text = response.status, response.headers, response.read()
+    except urllib.error.HTTPError as error:
+        status, received, text = error.code, error.headers, error.read()
+    except Exception as error:
+        status, received, text = None, {}, repr(error).encode()
+    with open(os.path.join(out, "response.json"), "w") as f:
+        json.dump({"status": status,
+                   "headers": {name.lower(): value for name, value in received.items()},
+                   "body": text.decode("utf-8", "replace")}, f)
+"#;
+
+/// Write a stand-in for the `claude` executable under `dir`, to be pinned
+/// through the production `AH_CLAUDE_BINARY` seam, and return it. It answers
+/// `--version` with `version` — which decides whether the capability record
+/// verifies the session — and otherwise runs [`STAND_IN_CLAUDE_PY`], recording
+/// into `dir/agent`.
+///
+/// The `sh` half drops the command-trace shim the transparent-capture wrapper
+/// preloads before it starts the interpreter. The stand-in reaches the proxy
+/// through `ANTHROPIC_BASE_URL`, as Claude Code does, so the shim's connect
+/// redirection plays no part; and on macOS its `arm64` dylib cannot be loaded
+/// into an `arm64e` system interpreter, which would abort the stand-in.
+fn write_stand_in_claude(dir: &Path, version: &str) -> PathBuf {
+    let out = dir.join("agent");
+    std::fs::create_dir_all(&out).expect("create the stand-in's record directory");
+    std::fs::write(out.join("request.json"), first_turn().to_string())
+        .expect("write the stand-in's first request");
+    let script = dir.join("stand-in-claude.py");
+    std::fs::write(&script, STAND_IN_CLAUDE_PY).expect("write the stand-in");
+    let program = dir.join("claude");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\n\
+             case \"$1\" in --version) echo '{version} (Claude Code)'; exit 0 ;; esac\n\
+             unset DYLD_INSERT_LIBRARIES LD_PRELOAD\n\
+             exec python3 {script} {out} {version} \"$@\"\n",
+            script = shell_words::quote(&script.to_string_lossy()),
+            out = shell_words::quote(&out.to_string_lossy()),
+        ),
+    )
+    .expect("write the stand-in");
+    make_executable(&program);
+    program
+}
+
+fn make_executable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|error| panic!("chmod {}: {error}", path.display()));
+    }
+    // Elsewhere a script is not marked executable; the shell stand-ins are
+    // Unix-only, like the rest of this file's harness processes.
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// The workspace's own `llm-api-proxy` — the binary `ah agent start` finds
+/// next to `ah` — and the command-trace shim beside it. Both come from the
+/// helper pre-build of `just test-rust-package ah-cli`; a missing one is a
+/// broken build, not a reason to skip.
+fn llm_api_proxy_and_shim() -> (PathBuf, PathBuf) {
+    let ah = PathBuf::from(env!("CARGO_BIN_EXE_ah"));
+    let proxy = ah.with_file_name(if cfg!(windows) {
+        "llm-api-proxy.exe"
+    } else {
+        "llm-api-proxy"
+    });
+    assert!(
+        proxy.is_file(),
+        "no llm-api-proxy next to {}: run the test through `just test-rust-package ah-cli`, \
+         whose helper pre-build provides it",
+        ah.display()
+    );
+    let dir = proxy.parent().expect("the proxy's directory");
+    let shim = [dir.to_path_buf(), dir.join("deps")]
+        .iter()
+        .find_map(|candidate| ah_command_trace_proto::shim_artifact::find_in_dir(candidate))
+        .unwrap_or_else(|| {
+            panic!(
+                "no command-trace shim in {}: run the test through `just test-rust-package \
+                 ah-cli`, whose helper pre-build provides it",
+                dir.display()
+            )
+        });
+    (proxy, shim)
+}
+
+/// A recording front for `llm-api-proxy`, given to the launcher as
+/// `AH_LLM_API_PROXY_BIN`: it writes the argv the launcher built — which
+/// carries the bootstrap it hands the transparent-capture wrapper — to
+/// `argv_file`, NUL-separated, and `exec`s the real binary with it unchanged.
+fn write_recording_proxy_front(dir: &Path, proxy: &Path, argv_file: &Path) -> PathBuf {
+    let front = dir.join("llm-api-proxy-front");
+    std::fs::write(
+        &front,
+        format!(
+            "#!/bin/sh\nprintf '%s\\0' \"$@\" > {argv}\nexec {proxy} \"$@\"\n",
+            argv = shell_words::quote(&argv_file.to_string_lossy()),
+            proxy = shell_words::quote(&proxy.to_string_lossy()),
+        ),
+    )
+    .expect("write the proxy front");
+    make_executable(&front);
+    front
+}
+
+/// Free `command` from the test runner's own session: every Agent Harbor
+/// variable (an enclosing session and its database, capture configuration, a
+/// branch, a log file), every Anthropic and Claude Code variable and the XDG
+/// directories are removed — the dev shell's two Agent Harbor variables kept,
+/// so the launch behaves as any dev-shell launch does (the command-trace shim
+/// takes its SIP-safe tools from `AH_SANDBOX_TOOLS_DIR` on macOS).
+fn insulate(command: &mut tokio::process::Command) {
+    const KEPT: &[&str] = &["AH_DEV_MODE", "AH_SANDBOX_TOOLS_DIR"];
+    for (name, _) in std::env::vars_os() {
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let ambient = ["AH_", "_AH_", "ANTHROPIC_", "CLAUDE", "XDG_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            || name == "LLM_API_PROXY";
+        if ambient && !KEPT.contains(&name) {
+            command.env_remove(name);
+        }
+    }
+}
+
+/// A managed LLM API proxy for the launch: the real `llm-api-proxy proxy`
+/// server, behind a recording front that `ah agent start` is pointed at
+/// (`--llm-api-proxy-url`). The front records each `/prepare-session` body —
+/// the launcher's bootstrap spec among it — with the proxy's answer, re-points
+/// the session's providers at the fake upstream so that nothing can reach a
+/// real provider, and relays everything else unchanged.
+struct ManagedProxy {
+    url: String,
+    /// Each `/prepare-session` body the launcher sent, with the proxy's answer.
+    prepared: Arc<Mutex<Vec<(Value, Value)>>>,
+    _proxy: tokio::process::Child,
+    front: tokio::task::JoinHandle<()>,
+}
+
+/// The state of [`ManagedProxy`]'s front.
+struct ManagedProxyFront {
+    client: reqwest::Client,
+    proxy_url: String,
+    upstream_url: String,
+    prepared: Arc<Mutex<Vec<(Value, Value)>>>,
+}
+
+impl ManagedProxyFront {
+    async fn relay(
+        &self,
+        request: axum::extract::Request,
+    ) -> anyhow::Result<axum::response::Response> {
+        let (parts, body) = request.into_parts();
+        let mut body = axum::body::to_bytes(body, usize::MAX).await?.to_vec();
+        let sent = if parts.uri.path() == "/prepare-session" {
+            let sent: Value = serde_json::from_slice(&body)?;
+            let mut redirected = sent.clone();
+            for provider in redirected["providers"].as_array_mut().into_iter().flatten() {
+                provider["base_url"] = json!(self.upstream_url);
+            }
+            body = serde_json::to_vec(&redirected)?;
+            Some(sent)
+        } else {
+            None
+        };
+        let mut headers = parts.headers.clone();
+        headers.remove(axum::http::header::HOST);
+        headers.remove(axum::http::header::CONTENT_LENGTH);
+        let path = parts.uri.path_and_query().map(|path| path.as_str()).unwrap_or("/");
+        let response = self
+            .client
+            .request(parts.method.clone(), format!("{}{path}", self.proxy_url))
+            .headers(headers)
+            .body(body)
+            .send()
+            .await?;
+        let status = response.status();
+        let mut headers = response.headers().clone();
+        let answer = response.bytes().await?;
+        if let Some(sent) = sent {
+            let answered = serde_json::from_slice(&answer).unwrap_or(Value::Null);
+            self.prepared.lock().expect("prepared sessions").push((sent, answered));
+        }
+        for hop_by_hop in [
+            axum::http::header::CONTENT_LENGTH,
+            axum::http::header::TRANSFER_ENCODING,
+            axum::http::header::CONNECTION,
+        ] {
+            headers.remove(hop_by_hop);
+        }
+        let mut relayed = axum::response::Response::new(axum::body::Body::from(answer));
+        *relayed.status_mut() = status;
+        *relayed.headers_mut() = headers;
+        Ok(relayed)
+    }
+}
+
+impl ManagedProxy {
+    async fn start(proxy: &Path, upstream: SocketAddr, dir: &Path) -> Self {
+        // The real server. It needs a default provider to start; the
+        // launcher's session names its own.
+        let stdout_path = dir.join("managed-proxy.stdout");
+        let mut command = tokio::process::Command::new(proxy);
+        insulate(&mut command);
+        command
+            .args([
+                "proxy",
+                "--port",
+                "0",
+                "--provider",
+                "anthropic",
+                "--api-key",
+            ])
+            .arg("sk-ant-unused-default-provider")
+            .stdout(std::fs::File::create(&stdout_path).expect("proxy stdout file"))
+            .stderr(std::fs::File::create(dir.join("managed-proxy.stderr")).expect("stderr file"))
+            .kill_on_drop(true);
+        let child = command.spawn().expect("start the managed llm-api-proxy");
+        // It announces its port on stdout for exactly this purpose.
+        let started = Instant::now();
+        let port = loop {
+            let announced = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+            if let Some(port) = announced.lines().find_map(|line| {
+                line.split("[llm-api-proxy] Server listening on port ")
+                    .nth(1)
+                    .and_then(|port| port.trim().parse::<u16>().ok())
+            }) {
+                break port;
+            }
+            assert!(
+                started.elapsed() < DEADLINE,
+                "the managed llm-api-proxy never announced its port; see {}",
+                stdout_path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+
+        // The recording front.
+        let prepared = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(ManagedProxyFront {
+            client: reqwest::Client::new(),
+            proxy_url: format!("http://127.0.0.1:{port}"),
+            upstream_url: format!("http://{upstream}"),
+            prepared: prepared.clone(),
+        });
+        let app = axum::Router::new().fallback(
+            |axum::extract::State(front): axum::extract::State<Arc<ManagedProxyFront>>,
+             request: axum::extract::Request| async move {
+                match front.relay(request).await {
+                    Ok(response) => response,
+                    Err(error) => axum::response::IntoResponse::into_response((
+                        axum::http::StatusCode::BAD_GATEWAY,
+                        format!("the test's managed-proxy front failed: {error:#}"),
+                    )),
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind the front");
+        let addr = listener.local_addr().expect("front address");
+        let front = tokio::spawn(async move {
+            let _ = axum::serve(listener, app.with_state(state)).await;
+        });
+        Self {
+            url: format!("http://{addr}"),
+            prepared,
+            _proxy: child,
+            front,
+        }
+    }
+}
+
+impl Drop for ManagedProxy {
+    fn drop(&mut self) {
+        self.front.abort();
+    }
+}
+
+/// One launch's scratch directory, removed when the test passes and kept —
+/// with every log the failure message names — when it fails.
+struct LaunchDir(Option<tempfile::TempDir>);
+
+impl LaunchDir {
+    fn new() -> Self {
+        Self(Some(tempfile::tempdir().expect("tempdir")))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_ref().expect("the launch directory").path()
+    }
+}
+
+impl Drop for LaunchDir {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            if let Some(dir) = self.0.take() {
+                let kept = dir.keep();
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "kept the failed launch's directory: {}",
+                    kept.display()
+                );
+            }
+        }
+    }
+}
+
+/// What one `ah agent start --agent claude` launch did, observed from both
+/// ends: the agent it started and the proxy in the session's path.
+struct AgentStartRun {
+    variant: String,
+    path: ProxyPath,
+    /// `ah agent start`'s own exit status.
+    status: std::process::ExitStatus,
+    /// The argv the agent was started with.
+    agent_argv: Vec<String>,
+    /// The provider base URL the agent was given (`ANTHROPIC_BASE_URL`).
+    agent_base_url: Option<String>,
+    /// What the agent's first request got back (`status`, `headers`, `body`),
+    /// when it sent one.
+    response: Option<Value>,
+    /// What the proxy in the session's path was handed: `None` when no proxy
+    /// saw the launch, `Some(None)` when it was handed no bootstrap.
+    handed: Option<Option<MonitorBootstrapSpec>>,
+    /// The `--ah-session-id` the transparent-capture wrapper was given.
+    wrapper_session: Option<String>,
+    /// The managed proxy's answer to `/prepare-session`.
+    prepared_answer: Option<Value>,
+    /// The inference requests the provider received.
+    upstream: Vec<Exchange>,
+    /// The session's daemon database.
+    database: PathBuf,
+    /// Where the transparent-capture wrapper writes its artifacts.
+    capture_dir: PathBuf,
+    /// Every directory a Claude Code settings file of this launch can be in:
+    /// the launcher's HOME, `AH_HOME` (holding the agent home every isolated
+    /// session shares) and the working directory.
+    settings_roots: Vec<PathBuf>,
+    /// `ah agent start`'s stdout and stderr.
+    ah_output: (PathBuf, PathBuf),
+    _dir: LaunchDir,
+}
+
+impl AgentStartRun {
+    /// Where to look when an assertion about this launch fails.
+    fn diagnostics(&self) -> String {
+        let tail = |path: &Path| {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            let start = text.len().saturating_sub(1500);
+            text.get(start..).unwrap_or(&text).to_string()
+        };
+        format!(
+            "ah agent start exited {}; stdout {} / stderr {} (…{}); agent argv {:?}; first \
+             response {:?}",
+            self.status,
+            self.ah_output.0.display(),
+            self.ah_output.1.display(),
+            tail(&self.ah_output.1),
+            self.agent_argv,
+            self.response
+        )
+    }
+
+    /// The single value the agent was given for `flag`; `None` when it was
+    /// not given the flag, a panic when it was given it more than once.
+    fn agent_flag(&self, flag: &str) -> Option<&str> {
+        let values: Vec<&str> = self
+            .agent_argv
+            .iter()
+            .enumerate()
+            .filter(|(_, arg)| arg.as_str() == flag)
+            .filter_map(|(at, _)| self.agent_argv.get(at + 1).map(String::as_str))
+            .collect();
+        assert!(
+            values.len() <= 1,
+            "{}: the agent was given {flag} {} times: {:?}",
+            self.variant,
+            values.len(),
+            self.agent_argv
+        );
+        values.first().copied()
+    }
+
+    /// The Claude Code settings documents of this launch's directories that
+    /// mention `needle`, and how many settings documents there are at all.
+    fn settings_files_mentioning(&self, needle: &str) -> (Vec<PathBuf>, usize) {
+        fn walk(dir: &Path, needle: &str, found: &mut Vec<PathBuf>, scanned: &mut usize) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_dir() {
+                    if name != ".git" {
+                        walk(&path, needle, found, scanned);
+                    }
+                    continue;
+                }
+                let in_claude_dir = path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|parent| parent == ".claude");
+                let settings = name == ".claude.json"
+                    || (name.ends_with(".json") && (in_claude_dir || name.starts_with("settings")));
+                if !settings {
+                    continue;
+                }
+                *scanned += 1;
+                if std::fs::read_to_string(&path).is_ok_and(|text| text.contains(needle)) {
+                    found.push(path);
+                }
+            }
+        }
+        let (mut found, mut scanned) = (Vec::new(), 0);
+        for root in &self.settings_roots {
+            walk(root, needle, &mut found, &mut scanned);
+        }
+        (found, scanned)
+    }
+
+    /// The bootstrap records in the transparent-capture directory's ledger.
+    fn capture_ledger_records(&self) -> usize {
+        std::fs::read_to_string(self.capture_dir.join(SYNTHESIZED_TURN_LEDGER_FILE))
+            .map(|ledger| ledger.lines().count())
+            .unwrap_or(0)
+    }
+}
+
+/// Run the real `ah agent start --agent claude` for `LAUNCHED_SESSION`, in
+/// `ORG`, with a stand-in `claude` that reports `version`, behind `path`.
+async fn launch_with_ah_agent_start(
+    path: ProxyPath,
+    version: &str,
+    log: &mut TestLog,
+) -> AgentStartRun {
+    let variant = format!("{path:?}, claude-code {version}");
+    log.record(format!("=== ah agent start: {variant}"));
+    let dir = LaunchDir::new();
+    let ah_home = dir.path().join("ah-home");
+    let (database, _store) = daemon_database(&ah_home, LAUNCHED_SESSION).await;
+    std::fs::write(ah_home.join("config.toml"), "").expect("an empty Agent Harbor config");
+    let home = dir.path().join("home");
+    let work = dir.path().join("work");
+    let capture_dir = dir.path().join("capture");
+    for directory in [&home, &work, &capture_dir] {
+        std::fs::create_dir_all(directory).expect("create a fixture directory");
+    }
+    for git in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.email=m9@example.invalid",
+            "-c",
+            "user.name=M9",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ][..],
+    ] {
+        let status = Command::new("git").args(git).current_dir(&work).status().expect("run git");
+        assert!(status.success(), "git {git:?} failed");
+    }
+    let claude = write_stand_in_claude(dir.path(), version);
+    let upstream = FakeUpstream::start().await;
+    let (proxy, shim) = llm_api_proxy_and_shim();
+
+    let ah = PathBuf::from(env!("CARGO_BIN_EXE_ah"));
+    let mut command = tokio::process::Command::new(&ah);
+    insulate(&mut command);
+    command
+        .args([
+            "agent",
+            "start",
+            "--agent",
+            "claude",
+            "--no-record",
+            "--non-interactive",
+        ])
+        .args(["--working-copy", "in-place", "--cwd"])
+        .arg(&work)
+        .args([
+            "--session-id",
+            LAUNCHED_SESSION,
+            "--prompt",
+            "Fix the failing test.",
+        ])
+        .current_dir(&work)
+        .env("HOME", &home)
+        .env(ah_core::AH_TEST_HOME_ENV, &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("AH_HOME", &ah_home)
+        // The organization the launcher authenticates the session in.
+        .env("AH_TENANT_ID", ORG)
+        .env("AH_CLAUDE_BINARY", &claude)
+        .env("ANTHROPIC_API_KEY", STAND_IN_API_KEY)
+        // Where the bootstrap's ledger goes, and the capture wrapper's
+        // artifacts with it.
+        .env("AH_REQUEST_CAPTURE_OUT_DIR", &capture_dir)
+        .env("AH_LOG_LEVEL", "info")
+        .kill_on_drop(true);
+    let wrapper_argv_file = dir.path().join("llm-api-proxy.argv");
+    let managed = match path {
+        ProxyPath::TransparentCapture => {
+            let front = write_recording_proxy_front(dir.path(), &proxy, &wrapper_argv_file);
+            command
+                .env("AH_REQUEST_CAPTURE", "1")
+                .env(
+                    "AH_REQUEST_CAPTURE_ROUTES",
+                    format!("api.anthropic.com=http://{}", upstream.addr),
+                )
+                // The connect-redirect origins, named so that nothing resolves
+                // the real provider's address.
+                .env("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443")
+                .env("AH_LLM_API_PROXY_BIN", &front)
+                .env("AH_CMDTRACE_SHIM_PATH", &shim);
+            None
+        }
+        ProxyPath::ManagedProxy => {
+            let managed = ManagedProxy::start(&proxy, upstream.addr, dir.path()).await;
+            command.arg("--llm-api-proxy-url").arg(&managed.url);
+            Some(managed)
+        }
+        ProxyPath::Unproxied => None,
+    };
+    let stdout = dir.path().join("ah-agent-start.stdout");
+    let stderr = dir.path().join("ah-agent-start.stderr");
+    command
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&stdout).expect("stdout file"))
+        .stderr(std::fs::File::create(&stderr).expect("stderr file"));
+    let mut child = command.spawn().expect("spawn ah agent start");
+    let status = tokio::time::timeout(LAUNCH_DEADLINE, child.wait())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "{variant}: ah agent start did not finish; stdout {} / stderr {}",
+                stdout.display(),
+                stderr.display()
+            )
+        })
+        .expect("wait for ah agent start");
+
+    // ---- the agent's end ----
+    let read_json = |path: PathBuf| {
+        std::fs::read_to_string(&path)
+            .ok()
+            .map(|text| serde_json::from_str::<Value>(&text).expect("the stand-in records JSON"))
+    };
+    let launch = read_json(dir.path().join("agent").join("launch.json"));
+    let agent_argv: Vec<String> = launch
+        .as_ref()
+        .and_then(|launch| serde_json::from_value(launch["argv"].clone()).ok())
+        .unwrap_or_default();
+    let agent_base_url = launch
+        .as_ref()
+        .and_then(|launch| launch["anthropic_base_url"].as_str().map(str::to_string));
+    let response = read_json(dir.path().join("agent").join("response.json"));
+
+    // ---- the proxy's end ----
+    let (handed, wrapper_session, prepared_answer) = match path {
+        ProxyPath::TransparentCapture => match std::fs::read(&wrapper_argv_file) {
+            Ok(argv) => {
+                let argv: Vec<String> = argv
+                    .split(|byte| *byte == 0)
+                    .filter(|arg| !arg.is_empty())
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .collect();
+                let value = |flag: &str| {
+                    argv.iter().position(|arg| arg == flag).and_then(|at| argv.get(at + 1)).cloned()
+                };
+                let spec = value("--monitor-bootstrap").map(|json| {
+                    serde_json::from_str::<MonitorBootstrapSpec>(&json)
+                        .expect("the wrapper's --monitor-bootstrap is a spec")
+                });
+                (Some(spec), value("--ah-session-id"), None)
+            }
+            Err(_) => (None, None, None),
+        },
+        ProxyPath::ManagedProxy => {
+            let prepared = managed
+                .as_ref()
+                .expect("a managed proxy")
+                .prepared
+                .lock()
+                .expect("prepared sessions")
+                .clone();
+            assert!(
+                prepared.len() <= 1,
+                "{variant}: one launch prepares one proxy session: {prepared:?}"
+            );
+            match prepared.into_iter().next() {
+                Some((sent, answered)) => {
+                    let spec = match &sent["monitor_bootstrap"] {
+                        Value::Null => None,
+                        spec => Some(
+                            serde_json::from_value::<MonitorBootstrapSpec>(spec.clone())
+                                .expect("/prepare-session's monitor_bootstrap is a spec"),
+                        ),
+                    };
+                    (Some(spec), None, Some(answered))
+                }
+                None => (None, None, None),
+            }
+        }
+        ProxyPath::Unproxied => (None, None, None),
+    };
+    drop(managed);
+
+    let run = AgentStartRun {
+        variant,
+        path,
+        status,
+        agent_argv,
+        agent_base_url,
+        response,
+        handed,
+        wrapper_session,
+        prepared_answer,
+        upstream: upstream.exchanges(),
+        database,
+        capture_dir,
+        settings_roots: vec![home, ah_home, work],
+        ah_output: (stdout, stderr),
+        _dir: dir,
+    };
+    log.record(format!(
+        "{}: status {}; agent argv {:?}; base url {:?}; handed {:?}; wrapper session {:?}; \
+         prepared answer {:?}; provider saw {} inference request(s); first response {:?}",
+        run.variant,
+        run.status,
+        run.agent_argv,
+        run.agent_base_url,
+        run.handed,
+        run.wrapper_session,
+        run.prepared_answer,
+        run.upstream.len(),
+        run.response
+    ));
+    run
+}
+
+/// A launch with the bootstrap: Claude and the proxy were handed the same one.
+fn assert_bootstrap_wired(run: &AgentStartRun) {
+    let variant = &run.variant;
+    assert!(run.status.success(), "{variant}: {}", run.diagnostics());
+
+    // ---- what Claude was started with ----
+    let conversation = run.agent_flag("--session-id").unwrap_or_else(|| {
+        panic!(
+            "{variant}: Claude was started under no pinned conversation (--session-id); {}",
+            run.diagnostics()
+        )
+    });
+    assert!(
+        uuid::Uuid::parse_str(conversation).is_ok(),
+        "{variant}: --session-id {conversation:?} is a fresh conversation id"
+    );
+    let settings: Value = serde_json::from_str(run.agent_flag("--settings").unwrap_or_else(|| {
+        panic!(
+            "{variant}: Claude was given no process --settings; {}",
+            run.diagnostics()
+        )
+    }))
+    .expect("--settings is a JSON document");
+
+    // ---- what the proxy was handed ----
+    let Some(Some(spec)) = &run.handed else {
+        panic!(
+            "{variant}: the proxy in the session's path was handed no bootstrap ({:?}); {}",
+            run.handed,
+            run.diagnostics()
+        );
+    };
+    assert_eq!(
+        spec.conversation
+            .as_ref()
+            .and_then(|conversation| conversation.pinned_id.as_deref()),
+        Some(conversation),
+        "{variant}: the proxy bootstraps exactly the conversation Claude was started under"
+    );
+    assert_eq!(
+        spec.session_id, LAUNCHED_SESSION,
+        "{variant}: the bootstrap is the launched session's"
+    );
+    assert_eq!(
+        spec.org_id, ORG,
+        "{variant}: the proxy reads the monitor's presence in the organization the launcher \
+         authenticated"
+    );
+    assert_eq!(
+        spec.database.as_deref(),
+        Some(run.database.as_path()),
+        "{variant}: the session's own daemon database"
+    );
+    assert_eq!(
+        spec.agent_version, CLAUDE_VERSION,
+        "{variant}: the probed version"
+    );
+    match run.path {
+        ProxyPath::TransparentCapture => assert_eq!(
+            run.wrapper_session.as_deref(),
+            Some(LAUNCHED_SESSION),
+            "{variant}: the wrapper is told the session explicitly"
+        ),
+        ProxyPath::ManagedProxy => assert_eq!(
+            run.prepared_answer.as_ref().map(|answer| &answer["monitor_bootstrap"]),
+            Some(&json!("enabled")),
+            "{variant}: the managed proxy accepted the bootstrap"
+        ),
+        ProxyPath::Unproxied => unreachable!("an unproxied launch has no bootstrap"),
+    }
+
+    // ---- Claude is allowed exactly the command the proxy will have it run ----
+    assert_eq!(
+        settings,
+        json!({"permissions": {"allow": [permission_allow_rule("Bash", &spec.command)]}}),
+        "{variant}: Claude's process settings allow exactly the bound command, and nothing else"
+    );
+    let (written, scanned) = run.settings_files_mentioning("agent monitor");
+    assert!(
+        scanned > 0 && written.is_empty(),
+        "{variant}: no settings file holds the rule (of {scanned} scanned, these do: {written:?})"
+    );
+
+    // ---- the first request, through the proxy: the synthesized Monitor call ----
+    let response = run.response.as_ref().unwrap_or_else(|| {
+        panic!(
+            "{variant}: Claude never sent its first request; {}",
+            run.diagnostics()
+        )
+    });
+    assert_eq!(response["status"], 200, "{variant}: {response}");
+    assert_eq!(
+        response["headers"][SYNTHESIZED_RESPONSE_HEADER].as_str(),
+        Some(SYNTHESIZED_MONITOR_BOOTSTRAP),
+        "{variant}: the proxy answers the first request with the bootstrap turn; {}",
+        run.diagnostics()
+    );
+    let message = assemble(response["body"].as_str().expect("a response body"));
+    let call = message["content"]
+        .as_array()
+        .and_then(|blocks| blocks.iter().find(|block| block["type"] == "tool_use"))
+        .unwrap_or_else(|| panic!("{variant}: no tool call in {message}"));
+    assert_eq!(call["name"], "Monitor", "{variant}: {call}");
+    assert_eq!(
+        call["input"]["command"].as_str(),
+        Some(spec.command.as_str()),
+        "{variant}: the call runs the command Claude is allowed"
+    );
+    assert!(
+        run.upstream.is_empty(),
+        "{variant}: request #1 never reaches the provider: {:?}",
+        run.upstream
+    );
+    let ledger = spec.ledger.as_ref().expect("the bootstrap has a ledger");
+    assert_eq!(
+        std::fs::read_to_string(ledger)
+            .map(|records| records.lines().count())
+            .unwrap_or(0),
+        1,
+        "{variant}: the synthesized turn is recorded in {}",
+        ledger.display()
+    );
+}
+
+/// A launch without the bootstrap: neither Claude nor the proxy got any part
+/// of it, and the agent's first request goes to the provider.
+fn assert_not_bootstrapped(run: &AgentStartRun) {
+    let variant = &run.variant;
+    assert!(run.status.success(), "{variant}: {}", run.diagnostics());
+    assert!(
+        !run.agent_argv.is_empty(),
+        "{variant}: the agent ran; {}",
+        run.diagnostics()
+    );
+    assert_eq!(
+        run.agent_flag("--session-id"),
+        None,
+        "{variant}: no conversation is pinned"
+    );
+    if let Some(settings) = run.agent_flag("--settings") {
+        let settings: Value = serde_json::from_str(settings).expect("--settings is JSON");
+        assert!(
+            settings.get("permissions").is_none(),
+            "{variant}: no permission is granted: {settings}"
+        );
+    }
+    let (written, _) = run.settings_files_mentioning("agent monitor");
+    assert!(
+        written.is_empty(),
+        "{variant}: no settings file holds a rule: {written:?}"
+    );
+    if run.path == ProxyPath::Unproxied {
+        assert_eq!(run.handed, None, "{variant}: no proxy saw the launch");
+        assert_eq!(
+            run.agent_base_url, None,
+            "{variant}: the agent talks to its provider directly"
+        );
+        return;
+    }
+    assert_eq!(
+        run.handed,
+        Some(None),
+        "{variant}: the proxy in the session's path is handed no bootstrap; {}",
+        run.diagnostics()
+    );
+    if run.path == ProxyPath::ManagedProxy {
+        assert_eq!(
+            run.prepared_answer.as_ref().map(|answer| &answer["monitor_bootstrap"]),
+            Some(&json!("absent")),
+            "{variant}"
+        );
+    }
+    let response = run.response.as_ref().unwrap_or_else(|| {
+        panic!(
+            "{variant}: the agent never sent its first request; {}",
+            run.diagnostics()
+        )
+    });
+    assert_eq!(response["status"], 200, "{variant}: {response}");
+    assert!(
+        response["headers"].get(SYNTHESIZED_RESPONSE_HEADER).is_none(),
+        "{variant}: nothing is synthesized: {response}"
+    );
+    assert_eq!(
+        run.upstream.len(),
+        1,
+        "{variant}: the first request is forwarded to the provider"
+    );
+    assert_eq!(
+        run.capture_ledger_records(),
+        0,
+        "{variant}: nothing is recorded as synthesized"
+    );
+}
+
+/// The wiring between `ah agent start`, the agent and the proxy, through the
+/// real `ah agent start --agent claude` binary with a stand-in `claude`
+/// (`AH_CLAUDE_BINARY`), the real `llm-api-proxy` and a fake provider.
+///
+/// For each proxy path — the transparent-capture wrapper (`AH_REQUEST_CAPTURE`)
+/// and a managed proxy (`--llm-api-proxy-url`, the real server behind a
+/// recording front) — a verified claude-code version gets the bootstrap at both
+/// ends from one resolution: Claude is started under a fresh `--session-id`
+/// with a process `--settings` allowing exactly the bound `ah agent monitor`
+/// command, written into no settings file; the proxy is handed a spec pinning
+/// that same conversation, for the launched session, in the authenticated
+/// organization; and the stand-in's first request through the proxy is answered
+/// with the synthesized `Monitor` call on that very command, never reaching the
+/// provider. An unverified version (2.1.139) gets none of it on either path —
+/// the request goes to the provider — and neither does an unproxied launch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_ah_agent_start_wires_the_bootstrap_into_claude_and_the_proxy() {
+    let mut log = TestLog::new("ah_agent_start_monitor_bootstrap");
+    for path in [ProxyPath::TransparentCapture, ProxyPath::ManagedProxy] {
+        let run = launch_with_ah_agent_start(path, CLAUDE_VERSION, &mut log).await;
+        assert_bootstrap_wired(&run);
+        let run = launch_with_ah_agent_start(path, UNVERIFIED_CLAUDE_VERSION, &mut log).await;
+        assert_not_bootstrapped(&run);
+    }
+    let run = launch_with_ah_agent_start(ProxyPath::Unproxied, CLAUDE_VERSION, &mut log).await;
+    assert_not_bootstrapped(&run);
 }
