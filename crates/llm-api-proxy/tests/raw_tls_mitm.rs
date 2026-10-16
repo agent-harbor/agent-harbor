@@ -88,6 +88,7 @@ async fn raw_tls_mitm_forwards_http11_request_and_emits_metadata() {
         credential_broker: None,
         request_record_tee: None,
         capture_attribution: Default::default(),
+        account_cache: Default::default(),
         task_tracker: None,
     })
     .await
@@ -223,6 +224,7 @@ async fn raw_tls_mitm_emits_live_request_timing() {
         credential_broker: None,
         request_record_tee: None,
         capture_attribution: Default::default(),
+        account_cache: Default::default(),
         task_tracker: None,
     })
     .await
@@ -372,6 +374,7 @@ async fn raw_tls_mitm_routes_only_known_inference_requests_to_custom_backend() {
         credential_broker: None,
         request_record_tee: None,
         capture_attribution: Default::default(),
+        account_cache: Default::default(),
         task_tracker: None,
     })
     .await
@@ -506,6 +509,7 @@ async fn raw_tls_mitm_accepts_h2_client_and_forwards_to_local_upstream() {
         credential_broker: None,
         request_record_tee: None,
         capture_attribution: Default::default(),
+        account_cache: Default::default(),
         task_tracker: None,
     })
     .await
@@ -604,6 +608,7 @@ async fn raw_tls_mitm_streams_sse_chunks_to_h2_client() {
         credential_broker: None,
         request_record_tee: None,
         capture_attribution: Default::default(),
+        account_cache: Default::default(),
         task_tracker: None,
     })
     .await
@@ -954,6 +959,7 @@ async fn e2e_secret_shield_round_trip() {
         credential_broker: None,
         request_record_tee: None,
         capture_attribution: Default::default(),
+        account_cache: Default::default(),
         task_tracker: None,
     })
     .await
@@ -1096,6 +1102,7 @@ async fn test_ahr_persists_shielded_form_only() {
         credential_broker: None,
         request_record_tee: None,
         capture_attribution: Default::default(),
+        account_cache: Default::default(),
         task_tracker: None,
     })
     .await
@@ -1298,6 +1305,7 @@ async fn transparent_mitm_tee_round_trips_to_committed_fixture_byte_identical() 
             version: VERSION.to_string(),
         }),
         capture_attribution: Default::default(),
+        account_cache: Default::default(),
         task_tracker: None,
     })
     .await

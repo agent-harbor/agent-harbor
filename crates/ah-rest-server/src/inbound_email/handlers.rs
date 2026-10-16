@@ -20,7 +20,8 @@ use ah_bot_manager::adapters::email::DkimResult;
 use ah_bot_manager::adapters::email::mime::ParsedEmail;
 use ah_bot_manager::{ChatOrgInstallStore, ChatWebhookDeliveryStore, EMAIL_CHANNEL_TYPE};
 use ah_credentials::email_imap_source::parse_inbound_email;
-use ah_credentials::login_mailboxes::LoginMailboxes;
+use ah_credentials::login_mailboxes::{LoginDeliveryError, LoginMailboxes};
+use ah_local_db::{Database, DatabaseBackend, LoginMailKey};
 
 use super::audit::DbDispatchAudit;
 use super::dispatch::{
@@ -50,6 +51,47 @@ pub fn production_dispatcher(state: &AppState) -> InboundMailDispatcher {
     )
 }
 
+/// The login mailboxes a server runs, over its serving database `db` (shared
+/// by every replica of a hosted deployment): sealed under
+/// `configured_key` (`AH_INBOUND_LOGIN_MAIL_KEY`) when one is configured.
+/// Without one, a server on PostgreSQL that has inbound mailboxes
+/// (`has_inbound_mailboxes`) is refused — its replicas could not open each
+/// other's held mail — and any other server seals under a key of its own
+/// process, which serves one process (held mail does not outlive a restart;
+/// its login expires). See Communication-Channels.md, "Held mail is
+/// encrypted".
+pub fn build_login_mailboxes(
+    db: Arc<Database>,
+    configured_key: Option<LoginMailKey>,
+    has_inbound_mailboxes: bool,
+) -> Result<LoginMailboxes, String> {
+    let key = match configured_key {
+        Some(key) => key,
+        None if db.backend() == DatabaseBackend::Postgres && has_inbound_mailboxes => {
+            return Err(format!(
+                "a server on PostgreSQL with inbound mailboxes requires {} (exactly 32 bytes, \
+                 hex or base64, shared by every replica) to seal held login mail",
+                ah_local_db::INBOUND_LOGIN_MAIL_KEY_ENV
+            ));
+        }
+        None => {
+            if has_inbound_mailboxes {
+                // Only worth an operator's attention when login mail can
+                // actually arrive: held mail is then lost on restart and
+                // unreadable to any other process sharing the database.
+                tracing::warn!(
+                    "{} is not set: held login mail is sealed under a key of this process only; \
+                     it does not survive a restart and no other server sharing this database \
+                     can consume it",
+                    ah_local_db::INBOUND_LOGIN_MAIL_KEY_ENV
+                );
+            }
+            LoginMailKey::generate_for_process()
+        }
+    };
+    Ok(LoginMailboxes::new(db, key))
+}
+
 /// Hands `login-<token>` mail to the login mailboxes, which accept it only
 /// for a registered address with a pending login expecting this sender
 /// ([`LoginMailboxes::deliver`]).
@@ -69,7 +111,9 @@ impl LoginLinkHandler {
 impl PurposeHandler for LoginLinkHandler {
     async fn handle(&self, delivery: &MailboxDelivery<'_>) -> Result<HandlerOutcome, HandlerError> {
         // The extracted text (the one-time link) is the only copy kept, and
-        // only when a pending login takes it; it is wiped when dropped.
+        // only when a pending login takes it: sealed in the shared database
+        // until consumed, closed or expired; in memory it is wiped when
+        // dropped.
         let Some(email) = parse_inbound_email(
             delivery.raw,
             Some(delivery.authenticated_domain.to_string()),
@@ -79,12 +123,13 @@ impl PurposeHandler for LoginLinkHandler {
         };
         // Correlation windows are measured against when Agent Harbor sees the
         // mail, so a delivery retried late cannot reopen an expired login.
-        Ok(
-            match self.mailboxes.deliver(delivery.mailbox, email, Utc::now()) {
-                Ok(_) => HandlerOutcome::Delivered,
-                Err(refusal) => HandlerOutcome::Dropped(refusal.as_str()),
-            },
-        )
+        match self.mailboxes.deliver(delivery.mailbox, email, Utc::now()).await {
+            Ok(_) => Ok(HandlerOutcome::Delivered),
+            // The store failed: the mail could not be evaluated, which is the
+            // handler failing (audited as handler_failed), not a drop reason.
+            Err(LoginDeliveryError::Store(error)) => Err(HandlerError(error.to_string())),
+            Err(refusal) => Ok(HandlerOutcome::Dropped(refusal.as_str())),
+        }
     }
 }
 

@@ -5265,6 +5265,19 @@ probe-agent-credential-reload-all timeout="90" *args:
 probe-agent-fault-matrix timeout="90" *args:
     ./scripts/probe_agent_fault_matrix.py --timeout "{{timeout}}" {{args}}
 
+# RAR1 prompt-cache account-affinity probe through `llm-api-proxy
+# raw-tls-mitm-launch` (A->A control, A->B cross-account header rewrite incl.
+# the Authorization-only negative, same-org keys, wait-out and post-429 TTL
+# survival, F8 client hold survival). Defaults to the deterministic multi-tenant
+# simulator (CI mode, no network, no cost); real providers need
+# `--mode real --provider anthropic|openai --model M --account ID=PROFILE.json
+# --account-a ID [--account-b ID] [--same-org-account ID] --confirm-real-spend`.
+# Usage: just probe-account-cache-affinity
+#        just probe-account-cache-affinity --scenario control --scenario f8
+probe-account-cache-affinity *args:
+    {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_JOBS}} -p llm-api-proxy -p ah-command-trace-shim
+    ./scripts/probe_account_cache_affinity.py {{args}}
+
 # Check for outdated dependencies
 outdated:
     cargo outdated

@@ -555,14 +555,74 @@ that fails or panics costs only its own recipient:
   endpoint (`POST /api/v1/chat/email/install`) refuses such a
   `bot_email_address`. Provisioning named mailboxes for tenants is not
   implemented; when it is, it must bind the slug to its tenant.
-- **One server.** The login registry and pending logins live in the memory of
-  the server that opened the login; on a deployment with several replicas the
-  mail must reach that replica (planned before the hosted acceptance, Inbound
-  Email M7).
-- **Single use.** At most one message is held per pending login; a second
-  delivery is dropped while the first waits, and as uncorrelated once the
-  login consumed it. An unsolicited login mail (no pending login) is never
-  held.
+- **Shared login state.** The login registry, the pending logins and the
+  login mail held for them live in the server database, not in a process, so
+  any replica sharing it can receive a login mail for a login another replica
+  opened, and a restart loses nothing. The hosted deployment runs several
+  access-point replicas behind one tunnel and an adapter request lands on any
+  of them. Two tables:
+  - `inbound_login_addresses` — one row per registered login address, keyed by
+    `token_sha256`, the lowercase hex SHA-256 of the canonical (lowercase)
+    login token; the token is 128 random bits, so an unsalted hash is not
+    invertible. The row carries the account, the slug (or none under a
+    slug-less template) and when it was registered. Neither the token nor the
+    address is stored. A registration lasts until it is unregistered (the
+    address rotated or the account opted out): the address sits in the user's
+    forwarding filter, so it has no expiry of its own.
+  - `inbound_login_requests` — one row per pending login, keyed by its nonce:
+    account, sender-domain allowlist, subject shape, issue and expiry times
+    (milliseconds of the server clock), and the held mail, if any
+    (`sealed_mail`, `held_at`). A login is consumed, closed or pruned by
+    deleting its row, which deletes its held mail with it.
+
+  Neither table has a tenant column: the receiving path runs before any
+  organization is known (adapters authenticate as the deployment), exactly
+  like the replay store. The token hash is the only key from mail to account,
+  and correlation and consumption are scoped to that account, so account
+  identifiers must be unique across the deployment.
+
+- **Single use.** At most one message is held per pending login: holding is
+  one conditional update of the login's row (`sealed_mail IS NULL`, unexpired),
+  so of two deliveries racing on two replicas one is held and the other is a
+  duplicate; a delivery after the login consumed it is uncorrelated. An
+  unsolicited login mail (no pending login) is never held. The authenticator
+  of the account — on whichever replica runs the login — takes the oldest held
+  mail of that account and consumes its login in one transaction whose
+  conditional delete only one taker can satisfy, so two replicas can never both
+  consume it.
+- **Held mail is encrypted.** The extracted text of a held mail (sender,
+  subject, body, receipt time) is sealed with the key-committing AEAD of
+  `ah-vault-crypto` (XChaCha20-Poly1305), the construction that seals executor
+  credential grants, under the deployment's login mail key, with the login's
+  nonce and account as associated data, so a sealed mail opens only for the row
+  it was sealed for. The key is a runtime secret, `AH_INBOUND_LOGIN_MAIL_KEY`
+  (exactly 32 bytes, hex or base64), shared by every replica and held by no
+  database; it is used for nothing else, so no other component holding a
+  deployment key can open held login mail. On the hosted platform it is a
+  variable of the serving environment file (allowed by `ah-migrate preflight`).
+  A malformed value stops the server.
+  When it is unset, a server whose database is PostgreSQL and that has inbound
+  mailboxes configured refuses to start (replicas could not open each other's
+  mail); any other server seals with a key of its own process, which suffices
+  for one process on SQLite (held mail then does not outlive a restart, and its
+  login expires); when inbound mailboxes are configured it logs a warning
+  naming the variable at startup. A held mail that does not open with the
+  server's key is left in place and expires with its login; until then the
+  account's authenticator reports the key mismatch instead of taking a later
+  held mail of the same account.
+- **Bounded growth.** Every delivery to a registered login address, every
+  login opened and every take deletes the logins whose window has passed,
+  with their held mail, so `inbound_login_requests` is bounded by the logins
+  opened per window. A held mail therefore lives at most until its
+  login is consumed or closed, or until the first login-mailbox operation on
+  any replica after its window ends. `inbound_login_addresses` has no window:
+  it holds one small row (a token hash, an account id, a slug, a time; no
+  content) per address currently registered, and is bounded by the addresses
+  the credential broker keeps registered. The broker therefore unregisters an
+  address when it rotates it, when the account opts out, and when the account
+  is deleted (Credential-Automation CM5); a registration it forgets is never
+  removed by the server, though it carries nothing but routing metadata and
+  accepts mail only while a pending login of that account is open.
 - **Audit.** Every recipient, delivered or dropped, writes one row to the
   server's audit log (`audit_events`, `event_type` `inbound_email_dispatch`,
   default tenant): adapter key id, nonce, recipient position, route, slug and
@@ -577,8 +637,10 @@ Implementation: `ah_rest_server::inbound_email::dispatch` (the dispatcher, the
 `PurposeHandler` interface, the gate and the audit record),
 `inbound_email::handlers` (login and Email Channel handlers),
 `inbound_email::audit` (the audit-log sink), `ah_credentials::login_mailboxes`
-(the registry of login addresses and held login mail — the production
-`InboundEmailSource` of the login-link authenticator).
+(the registry of login addresses, pending logins and held login mail — the
+production `LoginLinkInbox` of the login-link authenticator), over
+`ah_local_db::inbound_login_mailboxes` (the two tables, sealing, the atomic
+hold and take).
 
 **Adapters and sources** (downstream processing — DKIM verification by Agent
 Harbor itself, DMARC alignment, parsing, purpose dispatch — is shared, behind
@@ -591,14 +653,18 @@ the `InboundEmailSource` seam):
 | Relay webhooks (Mailgun, SendGrid, Postmark) | existing provider-specific endpoints with the providers' signature schemes; may later move to adapters of the inbound message API                                  | self-hosted deployments already on those providers                                      |
 | IMAP                                         | a dedicated or catch-all mailbox polled over IMAP (`email_imap_source`), inside Agent Harbor                                                                       | simplest self-hosted setup; Google Workspace / Gmail catch-all mailboxes                |
 
-**Retention.** Credential-bearing messages are processed and discarded;
+**Retention.** Credential-bearing messages are never kept beyond their use;
 everything else follows the channel's normal retention. The raw message is
 never written to disk by ingestion or dispatch; once every recipient is
 dispatched its buffer is wiped (when the dispatcher holds the only reference).
-For a login mailbox only the parsed text is kept, in memory, while its pending
-login waits; it is wiped when the login consumes it, when the login closes or
-expires (held mail is purged at the next delivery or poll), and on drop. Copies
-the MIME parser makes while extracting the text are freed, not wiped.
+For a login mailbox only the parsed text is kept, and only while a pending
+login waits for it: held encrypted in the server database (`sealed_mail`,
+see "Held mail is encrypted" above) until the login's authenticator consumes
+it, then deleted in the same transaction; deleted with its login when the login
+is closed; and deleted when its login's window has passed, at the first
+login-mailbox operation after that on any replica. In memory the text is wiped
+when dropped. Copies the MIME parser makes while extracting the text are freed,
+not wiped.
 
 ### Voice Channel
 

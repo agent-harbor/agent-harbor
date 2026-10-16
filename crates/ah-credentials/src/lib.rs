@@ -29,6 +29,7 @@ pub mod refresh;
 pub mod registry;
 pub mod reset;
 pub mod rotation;
+pub mod routing;
 pub mod selection;
 pub mod storage;
 pub mod two_factor;
@@ -47,8 +48,9 @@ pub use email_imap_source::{
 };
 pub use email_link::{
     EmailLinkAuditEvent, EmailLinkAuditSink, EmailLinkAuthenticator, EmailLinkError,
-    InboundAddress, InboundEmail, InboundEmailSource, PendingLinkRequest, PendingLinkStore,
-    RecordingEmailLinkAudit, RecordingInboundSource, ResolvedLink,
+    InboundAddress, InboundEmail, InboundEmailSource, InboxError, LoginLinkInbox,
+    PendingLinkRequest, PendingLinkStore, PolledLinkInbox, RecordingEmailLinkAudit,
+    RecordingInboundSource, ResolvedLink,
 };
 pub use enrollment::{
     EnrollFactor, EnrollPurpose, EnrolledFactor, EnrollmentInputs, EnrollmentIntent,
@@ -73,7 +75,7 @@ pub use login_driver::{
     setup_token_credential_json, setup_token_projection, shared_setup_token_path,
     store_shared_setup_token,
 };
-pub use login_mailboxes::{HeldLogin, LoginDeliveryError, LoginMailboxSource, LoginMailboxes};
+pub use login_mailboxes::{HeldLogin, LoginDeliveryError, LoginMailboxError, LoginMailboxes};
 pub use profile_safe::{ProfileIssue, ProfileSafetyReport, inspect_home, repair_home};
 pub use references::{AccountCredentialReference, CredentialReferenceError};
 pub use refresh::{

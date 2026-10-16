@@ -24,6 +24,10 @@ ah-domain-types = { path = "../ah-domain-types" }
 # policy-driven provider selection) rather than reimplementing crypto; the
 # vault-backed factor store seals seeds/passkeys under SecretTier::TwoFactor.
 ah-authenticator = { workspace = true }
+# Inbound Email M3 gap (b): the login mailboxes (registry, pending logins,
+# sealed held login mail) live in the server database so every replica shares
+# them; the storage and sealing are ah-local-db's `inbound_login_mailboxes`.
+ah-local-db = { workspace = true }
 ah-vault-crypto = { workspace = true }
 async-trait = { workspace = true }
 data-encoding = "2"

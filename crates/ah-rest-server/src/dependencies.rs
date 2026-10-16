@@ -4055,6 +4055,19 @@ impl DefaultServerDependencies {
             .map_err(anyhow::Error::msg)
             .context("configuring the inbound message API")?,
         );
+        // Inbound Email M3: the login mailboxes keep their registry, pending
+        // logins and (sealed) held login mail in the serving database, so
+        // every replica sharing it receives mail for logins any replica
+        // opened, and a restart loses none.
+        let inbound_login_mailboxes = Arc::new(
+            crate::inbound_email::handlers::build_login_mailboxes(
+                Arc::clone(&db),
+                config.inbound_login_mail_key.clone(),
+                inbound_email.settings().address_template.is_some(),
+            )
+            .map_err(anyhow::Error::msg)
+            .context("configuring the inbound login mailboxes")?,
+        );
         let executor_session_router: Option<
             Arc<dyn crate::executor_routing::ExecutorSessionRouter>,
         > = config.platform.byo_executor_enabled.then(|| {
@@ -4220,7 +4233,7 @@ impl DefaultServerDependencies {
             // from it.
             email_quarantine: std::sync::Arc::new(crate::email_inbound::QuarantineStore::new()),
             inbound_email,
-            inbound_login_mailboxes: std::sync::Arc::default(),
+            inbound_login_mailboxes,
             email_supervisor: None,
             // WhatsApp-Channel M1: dispatcher + per-row resolver
             // default to `None` so the webhook handler 200-accepts

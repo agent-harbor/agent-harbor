@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: WA5 is the main line: one admission path that resolves every existing caller with =ah_execution_profiles::resolve_contract= (inline fields through =normalize_create_task_request=), authorizes the resulting =ResolvedExecutionContract= against current grants, persists it before dispatch, and hands the profile's repository grant to =PlanAuthorization::granted_repositories= when it resolves and materializes the closure (the WA4 preview already reports =closure-outside-grant=). Callers bind profiles with =ExecutionProfileRevisions::create_binding= / =activate=. Callers that create tasks (=ah task= and the other launch paths) do not yet name the enrolled workspace in =CreateTaskRequest.workspace.id=; WA5 adapts them. WA3 can proceed in parallel; WA2b waits for the upstream reprobuild-pm commands and must pass the WA2 conformance suite unchanged (=ah-materializer-conformance=); it also reports each repository's =track= as its repo fragment's =branch=, and makes the server plan through the materializer a workspace names (the workspace feed sweep of Enabled-Practices EP17 and previews select plain Git today), so the sweep follows those branches.
-  :last_updated: 2026-10-15
+  :last_updated: 2026-10-16
   :current_milestone: WA5
   :executive_summary: Enrolled workspace identity and sources, project materializers with tracked branches (fetches unconfined until WA5), execution profiles with intersected grants, immutable revisions and a pure preview; admission next.
   :END:
@@ -59,6 +59,36 @@
     needs a backend whose path-class cell is measured.
   - *Tests added* for deliverables that had none.
 
+  Revised 2026-10-16 after an audit of the whole file against the code, the
+  specs and the cross-referenced campaigns. The audit found no error in the
+  dependency graph, the cross-campaign references (all reciprocal and
+  acyclic), the WA2b external prereqs (all five reprobuild-pm issues still
+  open) or any claim about a named symbol. Both corrections below are to prose
+  describing work that had already shipped correctly; neither is a code
+  defect. Text corrected:
+  - *The catalog migration.* =workspaces= carried *two* name-uniqueness
+    constraints, not one: the global =UNIQUE(name)= and a per-organization
+    =idx_workspaces_tenant_unique_name=. WA1's deliverable named only the
+    first, which would have left two teams of one organization unable to share
+    a name and failed =e2e_wa1_catalog_api_create_read_list=. The shipped
+    =20261011000001_workspace_catalog= replaces both, keyed on
+    =COALESCE(team_id, '')=; only the deliverable text was wrong.
+  - *WA4's field lists.* The schema headline omitted working-copy mode, which
+    =Execution-Profiles.md= carries in the shared launch contract and which
+    the shipped =ExecutionProfileBody= has as =working_copy_mode=; the
+    normalization headline named only sandbox, starting point and the
+    network/VM flags out of =SubSessionLaunchEnvelope='s sixteen fields, as if
+    the envelope were normalized field by field, and omitted
+    =CreateTaskRequest.working_copy_mode= entirely. Both headlines now match
+    what shipped: =ExecutionProfileBody= is the full schema field list, and
+    =normalize.rs= destructures =CreateTaskRequest= exhaustively (no =..= rest
+    pattern) while carrying the envelope whole.
+  Two earlier concerns were closed by the implementation rather than here: the
+  =find_top_most_vcs_parent= departure recorded in the detection issue is
+  fixed in code and in =Workspaces.md= §"Auto-Detection Algorithm" (the issue
+  file is retired), and =ah config --explain= without a key is a real flag
+  (=crates/ah-cli/src/lib.rs=), so the spelling used throughout is correct.
+
   Cross-campaign ordering: GW1 session operations admit through
   =create_sub_session= and are adapted in WA5; GW2 graph operations and GW8
   trigger bindings adopt the contract in WA5b. PA5 (platform) needs WA4, WA5
@@ -82,8 +112,8 @@
 
 *** Deliverables
     - [X] =ws_<ULID>= identity in =.ah-workspace=; =ah workspace enroll= (including =--new=) by a principal with workspace-administration permission, offline provisional IDs and their registration, =ah workspace unenroll= revoking the enrolled authority without deleting history.
-    - [X] Workspace catalog API (create/read/list/enroll/delete) replacing the placeholder handlers; one team per workspace. Deletion, which =ah workspace delete= calls for a registered workspace, removes the catalog row and emits a workspace-deleted event, so server state keyed by the workspace (EP5's owned schedules) can be retired. A migration adds the =uid= column and replaces the global =UNIQUE(name)= on =workspaces= with uniqueness per owning team.
-    - [X] Reconcile the existing =ah workspace create=/=list=/=show= commands, and the =repos=, =delete= and =register= commands =Workspaces.md= specifies but the CLI lacks, with enroll/unenroll.
+    - [X] Workspace catalog API (create/read/list/enroll/delete) replacing the placeholder handlers; one team per workspace. Deletion, which =ah workspace delete= calls for a registered workspace, removes the catalog row and emits a workspace-deleted event, so server state keyed by the workspace (EP5's owned schedules) can be retired. A migration adds the =uid= column and replaces both name-uniqueness constraints on =workspaces= — the global =UNIQUE(name)= (=workspaces_name_key= on PostgreSQL) and the per-organization =idx_workspaces_tenant_unique_name= — with uniqueness per owning team, keyed on =COALESCE(team_id, '')= so the organization-level rows, whose =team_id= is NULL, are unique among themselves instead of being exempt.
+    - [X] Reconcile the existing =ah workspace create=/=list=/=show= commands, and the =repos=, =delete= and =register= commands =Workspaces.md= specifies but the CLI lacks, with enroll/unenroll. =ah workspace delta=, which serializes a working tree for cross-environment starting points, is untouched: it names a workspace by path and has no catalog or enrollment role.
     - [X] =ah workspace migrate [--dry-run]= reconciling =tasks.workspace_path=, =sessions.workspace_path=, the integer =workspaces.id= and the free-form string references, with a conflict report and no guessed mappings.
     - [X] Root, dedicated (pinned repo/rev/path) and DB-only sources; exactly one selected, with no discovery of siblings' workspace files; =.agents/config.toml= (repo scope) and =.agents/workspace.toml= (workspace scope) kept distinct; source and origin reported by =ah config --explain= and =ah workspace show=.
     - [X] A =.ah/config.toml= found on disk is reported as unread and offered for import, never loaded implicitly.
@@ -238,7 +268,7 @@
     - =crates/ah-cli/src/workspace_cmd.rs= (writes =.ah-workspace=; =enroll=, =register=, =unenroll=, =list=, =repos=); =crates/ah-cli/src/workspace_enrollment.rs= (this machine's enrollment record, the input of =enrollment_record()=); =crates/ah-rest-server/src/handlers/workspaces.rs= (catalog API); =crates/ah-local-db/src/workspace_catalog.rs= (=WorkspaceCatalog=) and migration =20261011000001_workspace_catalog=.
     - =crates/config-core/src/provenance.rs=: =Scope=, =Scope::trust_tier()= (returns =ah_config_types::policy_floor::ConfigScopeTier=); =crates/ah-cli/src/config.rs=: =load_config()= / =load_config_with_injected()=.
     - =crates/ah-rest-server/src/config.rs= (DB workspace merge, =workspace_key=); =crates/ah-rest-server/src/handlers/extras_defaults.rs= (the one production selector of the DB workspace scope).
-    - =crates/ah-local-db/migrations/20260921000001_genesis.up.sql= and its PostgreSQL twin (=workspaces= with =UNIQUE(name)=, =tasks.workspace_path=, =sessions.workspace_path=, =sessions.workspace_id=).
+    - =crates/ah-local-db/migrations/20260921000001_genesis.up.sql= and its PostgreSQL twin (=workspaces= with both =UNIQUE(name)= and the per-organization =idx_workspaces_tenant_unique_name=, =tasks.workspace_path=, =sessions.workspace_path=, =sessions.workspace_id=); =20261011000001_workspace_catalog= replaces both with =idx_workspaces_team_unique_name=.
     - =crates/ah-local-db/src/workspace_references.rs= (=WorkspaceReferences=: the reference sites and their =workspace_uid=, session configuration scope) and migration =20261012000001_workspace_references=; =crates/ah-cli/src/workspace_migrate.rs= (=ah workspace migrate=: the pure =plan()= and the report).
     - =crates/ah-cli/src/workspace_db_layer.rs= (client-side DB workspace layer: local database, user-named server, refusal of a checkout-named server, enrollment-record refresh) with =crates/ah-cli/src/workspace_db_layer_cache.rs= (the kept answer and backoff that bound an unreachable server to one wait), and migration =20261012000003_workspace_config_keys= (legacy integer DB-workspace keys moved on every database, hosted included) and =crates/ah-rest-server/src/workspace_events.rs= (workspace-deleted events); =DbLayerSelectors::for_session= and =resolve_database_configuration= in =crates/ah-rest-server/src/config.rs=.
     - The 2026-10-09 detection issue (a member repository's =.ah/= became the workspace root) is fixed; its issue file was removed with the fix.
@@ -459,13 +489,13 @@
    :END:
 
 *** Deliverables
-    - [X] =[execution-profiles.<name>]= schema: workspace/projects/repositories, sandbox profile, starting point, agent/model, capabilities, credential references, network, executor requirements, =budget= (=TaskBudget= shape), =max-runtime=, delivery. No concurrency field.
+    - [X] =[execution-profiles.<name>]= schema: workspace/projects/repositories, sandbox profile, starting point, working-copy mode, agent/model, capabilities, credential references, network, executor requirements, =budget= (=TaskBudget= shape), =max-runtime=, delivery. No concurrency field. =ExecutionProfileBody= below is the full field list; this line names the groups.
       [[file:../crates/ah-config-types/src/execution_profiles.rs][ExecutionProfileBody]] in the configuration schema (=SchemaRoot=, the =config-core= build mirror and =specs/config.schema.expected.json=); the binding's execution keys (=execution-profile=, =execution-profile-revision=, =execution-overrides=, =credential=, =concurrency=) are =ExecutionBindingBody=, which the GW8 trigger table embeds.
     - [X] Capability vocabulary and its validation.
       Closed, product-owned vocabulary (=issues.*=, =pulls.*=, =branches.*=, =discussions.*=, =messages.*=, =attention.request=) scoped to the operations the forge, chat, email and notification clients expose; an unknown name is an =unknown-capability= field diagnostic ([[file:../crates/ah-execution-profiles/src/validate.rs][validate.rs]]).
     - [X] Override and narrowing rules (replace/narrow per field, grants intersected, child budgets carved from the parent) and immutable published revisions; a workspace given by name is stored as its ID.
       Per-field rule table ([[file:../crates/ah-execution-profiles/src/rules.rs][rules.rs]], every schema key covered by a test), layer/binding/override merge ([[file:../crates/ah-execution-profiles/src/merge.rs][merge.rs]], [[file:../crates/ah-execution-profiles/src/contract.rs][contract.rs]]), child narrowing ([[file:../crates/ah-execution-profiles/src/narrow.rs][narrow.rs]]), publication normalization (workspace stored as its =ws_= identity, sandbox profile pinned to the SBP catalog's =NormalizedProfile.revision=, RFC 8785 digest; [[file:../crates/ah-execution-profiles/src/revision.rs][revision.rs]]); revisions, bindings and binding revisions in SQLite and PostgreSQL (migration =20261013000001_execution_profiles=, immutability triggers, [[file:../crates/ah-local-db/src/execution_profiles.rs][ah-local-db store]]), converged by =ah-migrate= to the forced tenant floor with request SELECT/INSERT only and checked at hosted boot.
-    - [X] Inline-field normalization into an anonymous profile, covering =CreateTaskRequest.sub_session_launch= (sandbox, starting point, network and VM flags; still refused from multi-tenant tenants), =fleet.required_hosts= from =ah task --executor=, and metadata-commit delivery (=AdvancedDelivery::MetadataCommits=, the default since task files were retired); ambiguous duplicates rejected.
+    - [X] Inline-field normalization into an anonymous profile, covering all sixteen fields of =CreateTaskRequest.sub_session_launch= — the envelope is serialized whole into the profile's =sub-sessions=, with =supervisor= lifted out, so a field added to it travels without an edit here; still refused from multi-tenant tenants — =CreateTaskRequest.working_copy_mode=, =fleet.required_hosts= from =ah task --executor=, and metadata-commit delivery (=AdvancedDelivery::MetadataCommits=, the default since task files were retired); ambiguous duplicates rejected.
       [[file:../crates/ah-execution-profiles/src/normalize.rs][normalize.rs]] matches every =CreateTaskRequest= field by name, without a =..= rest pattern (a new field does not compile until classified), splits scheduled-task targets (=timeout_secs= becomes =max-runtime=) and delegated agents; =ProfileDeliveryMode= maps the local launcher's metadata-commit/notify-only switches; inline/profile duplicates without an explicit override are =ambiguous-field= errors naming both origins.
     - [X] Pure preview endpoint and CLI, returning the dependency closure from WA2's =plan=.
       =POST /api/v1/execution-profiles/preview= ([[file:../crates/ah-rest-server/src/handlers/execution_profiles.rs][handler]]), =ah execution-profile preview= ([[file:../crates/ah-cli/src/execution_profile_cmd.rs][CLI]]), publication (=POST /api/v1/execution-profiles/{name}/publish=, =ah execution-profile publish=) and read-back (=GET /api/v1/execution-profile-revisions/{revision}=); REST contract, OpenAPI golden, Rust client and TS REST client updated. The closure comes from the materializer's sandboxed =plan= over the snapshot the WA2 preparer now records on every =resolve= ([[file:../crates/ah-project-materializer/src/snapshots.rs][snapshots.rs]]); the server counts its launch side effects where they happen ([[file:../crates/ah-rest-server/src/side_effects.rs][side_effects.rs]]).
@@ -543,7 +573,7 @@
       negative_control: The same commit, or a caller that cannot read the commit, plans from the recorded snapshot.
 
 *** Modules to Study & Entry Points
-    - =crates/ah-rest-api-contract/src/types.rs=: =CreateTaskRequest= (=sub_session_launch=, =fleet=, =workspace_path=), =SubSessionLaunchEnvelope=, =TaskBudget=, =BudgetUnit=, =CreateSessionRequest=; =crates/ah-rest-api-contract/src/validation.rs=: =validate_sub_session_launch_envelope()=; =crates/ah-rest-server/src/handlers/tasks.rs=: =validate_sub_session_launch()= (multi-tenant refusal).
+    - =crates/ah-rest-api-contract/src/types.rs=: =CreateTaskRequest= (=sub_session_launch=, =fleet=, =working_copy_mode=, =workspace_path=, and the =workspace= identity WA1 added), =SubSessionLaunchEnvelope=, =TaskBudget=, =BudgetUnit=, =CreateSessionRequest=; =crates/ah-rest-api-contract/src/validation.rs=: =validate_sub_session_launch_envelope()=; =crates/ah-rest-server/src/handlers/tasks.rs=: =validate_sub_session_launch()= (multi-tenant refusal).
     - =crates/ah-cli/src/task.rs=: =TaskCreateArgs= (mixes in =schedule_*= flags; =--executor=); =crates/ah-local-db/src/models.rs=: =CreateTaskParams=.
     - =crates/config-core/src/lib.rs= (=with_fragment_and_pins=) and =crates/ah-config-types/src/policy_floor.rs=.
     - =specs/Sandbox-Profiles.md= and =specs/Sandboxing/Sandbox-Profile-Catalog.md= (catalog the =sandbox-profile= field references). Shipped by SBP-M2 in =crates/ah-config-types/src/sandbox_profiles.rs=: =config_core::Resolved::sandbox_effective_config()= gives the layers of one scope, =SandboxProfileCatalog::from_config= builds that scope's catalog, and =normalize(name)= validates the name (unknown names list the resolvable ones) and returns =NormalizedProfile= with =canonical_json= (RFC 8785) and =revision= (=sha256:…=), which publication stores and bindings pin. Not shipped: resolving a =SandboxSpec= from a stored revision rather than from live configuration; the normalized JSON is not a profile body (=limits.cpu-max= and =io-max= are structured), so a pinned launch needs a constructor from it, added by whichever milestone first launches from a pinned revision.

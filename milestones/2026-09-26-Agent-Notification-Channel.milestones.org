@@ -5,11 +5,18 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start at M1. M1-M3 are the slice a supervising agent can use immediately: the session-scoped queue, `ah agent monitor` as its stream reader, and the two producers (`session.finished`, `session.slow`) that a review run needs. They are deliberately ordered first so the next security-review session can be run under them and supply real-world validation rather than a synthetic test alone. M4 onward widen delivery to agents that cannot tail a stream.
-  :last_updated: 2026-09-26
-  :current_milestone: M1
-  :executive_summary: Gives agents a default-deny push channel for substrate events, starting with the session-finished and session-slow signals a supervising agent cannot obtain by polling.
+  :next_steps: M1, M2, M3, and M8 are completed. Execute M7 -> M9 -> M10 -> M11 -> M12 on primary macOS host `m4`, and execute M4 -> M5 -> M6 -> M13 in parallel on Linux host `gpu-server-001` for full multi-platform coverage.
+  :last_updated: 2026-10-16
+  :current_milestone: M7
+  :executive_summary: Gives agents a default-deny push channel for substrate events, starting with the session-finished and session-slow signals a supervising agent cannot obtain by polling, and wiring the Anti-Halting Monitor, proxy first-response `ah agent monitor` bootstrap, `[anti_halting.process_timeouts]`, and crash-resilient process reaping across macOS and Linux.
   :END:
+
+* Execution Plan
+
+| Host | OS | Queue (in order) | Scope |
+| --- | --- | --- | --- |
+| ~m4~ (primary) | macOS (Apple Silicon) | ~M7~ → ~M9~ → ~M10~ → ~M11~ → ~M12~ | Anti-halting & inbound notification classes (~M7~), proxy first-response ~ah agent monitor~ bootstrap & capability model (~M9~), wiring ~ah-hang-diag~ / ~ah-proc-inspect~ / ~ah-output-guard~ / ~StallIncident~ (~M10~), ~[anti_halting.process_timeouts]~ delivery + ~ah-proc-contain~ session-end & ~KERN_PROCARGS2~ crash-recovery reaping + ~ah agent~ CLI (~M11~), and ~ah-loop-detector~ / ~ah-stall-detector~ / ~non_interactive~ runtime wiring (~M12~) |
+| ~gpu-server-001~ | Linux (NixOS x86_64) | ~M4~ → ~M5~ → ~M6~ → ~M13~ | Hook-mediated delivery (~M4~), active-proxy response-note injection (~M5~, after ~M9~), next-turn TUI injection (~M6~), and Linux multi-platform verification of ~M9~–~M12~ + ~Agent-Anti-Halting.status.md~ M32 (cgroup v2 containment, ~/proc/<pid>/environ~ + ~cgroup.kill~ crash-recovery reaping, Linux Netlink ~sock_diag~ / ~/proc/<pid>/wchan~ hang diagnostics) (~M13~) |
 
 * Introduction
   :PROPERTIES:
@@ -50,7 +57,7 @@
 
 ** M1: Session-scoped notification queue
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
@@ -78,33 +85,33 @@
     `SinkKind::AgentSession` sink over it, and the admission allowlist.
 
 *** Deliverables
-    - [ ] `NotificationEvent` with `id` (monotonic per session), `ts`, `kind`,
+    - [X] `NotificationEvent` with `id` (monotonic per session), `ts`, `kind`,
       `severity`, `source`, `summary`, `follow_up`, `trust`
-    - [ ] `trust: Substrate | External` on the event, and on `Notification` in
+    - [X] `trust: Substrate | External` on the event, and on `Notification` in
       the router, so a kind quoting content from outside Agent Harbor is
       machine-visibly distinguishable from one Agent Harbor generated
-    - [ ] Per-session queue with append and read-from-id, persisted so a reader
+    - [X] Per-session queue with append and read-from-id, persisted so a reader
       attaching after an event was produced still sees it
-    - [ ] Coalescing by `correlation_id`, reusing the existing field and its
+    - [X] Coalescing by `correlation_id`, reusing the existing field and its
       level-triggered semantics rather than introducing a second mechanism:
       appending a kind already present for the same correlation updates it in
       place rather than adding a second entry
-    - [ ] `SinkKind::AgentSession` with an `AgentSessionDispatch` trait and test
+    - [X] `SinkKind::AgentSession` with an `AgentSessionDispatch` trait and test
       double, mirroring `ChatSessionSink`, returning `Unavailable` when no
       monitor is attached so the router falls through to human sinks
-    - [ ] Retraction: an entry can be marked retracted, and a reader is told,
+    - [X] Retraction: an entry can be marked retracted, and a reader is told,
       so a level-triggered condition that resolved does not stay actionable
-    - [ ] Retraction is **itself an event**, carrying the superseded event's
+    - [X] Retraction is **itself an event**, carrying the superseded event's
       id (spec § "The sink"), appended in the same transaction as the flag so
       a reader that already drained the entry and advanced its cursor is told
       too. It is composed only from the superseded id and kind — never its
       prose — so its ~trust: substrate~ label is honest
-    - [ ] The queue's rows are keyed by ~(org_id, session_id, id)~ and ids are
+    - [X] The queue's rows are keyed by ~(org_id, session_id, id)~ and ids are
       assigned per ~(org_id, session_id)~, so a session id is only ever
       interpreted within its own organization. A shared id space let one
       organization squat a session id belonging to another and deny that
       session's queue
-    - [ ] Admission allowlist keyed by notification kind, default-deny, with
+    - [X] Admission allowlist keyed by notification kind, default-deny, with
       the three classes from the spec as the only registered groups, and the
       registered set pinned by a test so a fourth class or an extra kind
       cannot land unnoticed
@@ -112,57 +119,57 @@
 *** Verification
     - test_name: test_queue_ids_are_monotonic_and_resume_from_id_is_exact
       description: Appending N events yields strictly increasing ids; reading from id K returns exactly the events after K, with no duplicates and no gaps, including when the reader attaches after all N were appended
-      status: pending
+      status: passing
       file: crates/ah-notification-routing/tests/agent_session_queue.rs
 
     - test_name: test_unregistered_kind_is_refused_by_default
       description: A kind that is not in the allowlist is refused admission, and the refusal names the kind; registering it in one of the three classes admits it. Proves default-deny rather than default-allow
-      status: pending
+      status: passing
       file: crates/ah-notification-routing/tests/agent_session_queue.rs
 
     - test_name: test_coalescing_keeps_one_entry_per_correlation
       description: Appending the same kind twice for one correlation_id leaves a single entry whose payload is the later one; a different correlation_id adds a second entry
-      status: pending
+      status: passing
       file: crates/ah-notification-routing/tests/agent_session_queue.rs
 
     - test_name: test_retracted_entry_is_reported_as_retracted
       description: A retracted entry is still returned to a reader that had not seen it, marked retracted, so the reader can skip acting on it rather than discovering the condition is gone by acting
-      status: pending
+      status: passing
       file: crates/ah-notification-routing/tests/agent_session_queue.rs
 
     - test_name: test_retraction_reaches_a_reader_that_already_drained_the_entry
       description: A reader that consumed an event and advanced its cursor past it is still told when it is retracted — the retraction is appended as its own event at the tail, carrying the superseded id, labelled trust substrate, and carrying none of the superseded event's prose
-      status: pending
+      status: passing
       file: crates/ah-notification-routing/tests/agent_session_queue.rs
 
     - test_name: test_queue_is_scoped_to_the_sessions_own_tenant
       description: A session id is only ever interpreted within its own organization — two organizations may hold the same session id with the same event ids, and neither can read, advance or disturb the other's queue
-      status: pending
+      status: passing
       file: crates/ah-notification-routing/tests/agent_session_queue.rs
 
     - test_name: test_retraction_cannot_cross_tenants
       description: Retracting an id in one organization leaves the identically-numbered event of another organization's same-named session unmarked, un-superseded and at its own id; a third organization cannot retract either
-      status: pending
+      status: passing
       file: crates/ah-notification-routing/tests/agent_session_queue.rs
 
     - test_name: registration_admits_exactly_the_spec_classes_and_kinds
       description: The admission registry is pinned exactly — the spec's three classes and no fourth, and exactly the registered kinds in exactly their classes — so adding either requires updating the test deliberately
-      status: pending
+      status: passing
       file: crates/ah-notification-routing/src/agent_admission.rs
 
     - test_name: m1_attaches_no_monitor_so_nothing_is_dispatched_to_an_agent
       description: The production dispatch resolves no monitor for any (organization, recipient) pair, so M1 fails closed to the human sinks and no session id is addressable before the resolver that scopes it to its own organization exists
-      status: pending
+      status: passing
       file: crates/ah-notification-routing/src/sinks/agent_session_dispatch.rs
 
     - test_name: proptest_queue_read_from_any_id_is_a_suffix
       description: Property test over arbitrary append/read/coalesce/retract sequences — for every id K ever observed, read-from-K returns a contiguous suffix of the appended order, and no admitted event is ever lost
-      status: pending
+      status: passing
       file: crates/ah-notification-routing/tests/agent_session_queue_properties.rs
 
 ** M2: `ah agent monitor`
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :complexity: small
    :END:
@@ -173,14 +180,14 @@
     Claude Code session uses, so it is what makes M3 immediately useful.
 
 *** Deliverables
-    - [ ] `ah agent monitor [--session <id>] [--since <event-id>] [--format json]`
-    - [ ] Session resolved from the environment when `--session` is absent
-    - [ ] `--since` replays from a known id, so a restarted reader misses nothing
-    - [ ] Exits when the session ends, so end-of-stream means termination rather
+    - [X] `ah agent monitor [--session <id>] [--since <event-id>] [--format json]`
+    - [X] Session resolved from the environment when `--session` is absent
+    - [X] `--since` replays from a known id, so a restarted reader misses nothing
+    - [X] Exits when the session ends, so end-of-stream means termination rather
       than silence
-    - [ ] Only events on stdout; diagnostics go to the log file per
+    - [X] Only events on stdout; diagnostics go to the log file per
       Logging-Guidelines.md, because a stray log line would be parsed as an event
-    - [ ] **Acceptance criterion (tenancy, carried over from M1).** The
+    - [X] **Acceptance criterion (tenancy, carried over from M1).** The
       resolver behind ~AgentSessionDispatch::attached_monitor~ resolves the
       session **within the authenticated organization** and reports the
       ~org_id~ of the *session record*, never the requested one. M1 fails
@@ -222,7 +229,7 @@
 
 ** M3: The two producers a review run needs
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :complexity: medium
    :END:
@@ -377,7 +384,7 @@
 ** M5: Active-proxy delivery
    :PROPERTIES:
    :status: planned
-   :depends_on: M3
+   :depends_on: M3, M9
    :complexity: large
    :END:
 
@@ -463,7 +470,9 @@
 *** Deliverables
     - [ ] Class 1: published when the Anti-Halting Monitor concludes a stall,
       referencing its standardized evidence bundle rather than carrying it, and
-      not while the escalation ladder is still working
+      not while the escalation ladder is still working; routed either to the
+      `ah agent monitor` stream (`monitor` mode) or via auto-backgrounding
+      synthetic completion (`auto_background` mode) per M9
     - [ ] Class 3: parked feedback answered, a Manager Agent correction, a
       human's response to a notification this agent raised
     - [ ] Class 3 events carry a pointer, never the human's words: responder,
@@ -588,3 +597,231 @@
       description: `--no-detach` blocks even inside an agent shell, and a caller outside one is unaffected — the foreground path keeps today's behaviour and today's exit-code contract
       status: passing
       file: crates/ah-cli/tests/review_detached_launch.rs
+
+** M9: Proxy first-response `ah agent monitor` bootstrap and notification capability model
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: medium
+   :END:
+
+*** Goal
+    Close the session-bootstrap implementation gap in `Agent-Notification-Channel.md` § "Lifecycle"
+    by always bootstrapping `ah agent monitor` on the session's first LLM request
+    through `llm-api-proxy` for agents whose version-pinned capability record
+    declares a background stream-watching tool.
+
+*** Deliverables
+    - [ ] Per-agent version-pinned capability record (`NotificationCapability` in
+      `crates/ah-agents/`, following `agent_compaction::capability`) declaring:
+      (a) the agent harness's background stream-watching tool schema (e.g. Claude
+      Code `Bash` with `run_in_background: true`), and (b) whether the agent can
+      receive and act on `ah agent monitor` output while a foreground command is
+      in flight
+    - [ ] Proxy first-response monitor bootstrap in `crates/llm-api-proxy/`:
+      intercepts the initial LLM request of a session when no monitor is
+      attached, synthesizes the assistant response (`"I'm working in Agent Harbor, so I must launch the event notification monitor."`
+      plus the background tool call for `ah agent monitor`), lets the agent
+      harness start the monitor and return `tool_result`, and forwards the next
+      request to the upstream provider
+    - [ ] Audit ledger recording of the synthetic bootstrap turn per
+      `Active-Proxy.md`
+
+*** Verification
+    - test_name: test_proxy_first_response_bootstraps_ah_agent_monitor
+      description: On a session's first LLM request for a capable agent, the proxy short-circuits the upstream call, returns the synthetic assistant tool call to launch `ah agent monitor` in the background, and forwards the second request (carrying the tool_result) to the upstream provider
+      status: pending
+      file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+
+    - test_name: test_unverified_or_non_streaming_agent_skips_bootstrap_cleanly
+      description: When the agent version is outside VERIFIED_VERSIONS or lacks a background stream-watching tool in its capability record, Request #1 is forwarded directly to the upstream provider without synthesizing a tool call
+      status: pending
+      file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+
+** M10: Wire `ah-hang-diag`, `ah-proc-inspect`, `ah-output-guard`, and `StallIncident` into `AntiHaltingMonitor` and `CommandTraceBridge`
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7, M9
+   :complexity: large
+   :END:
+
+*** Goal
+    Replace the output-activity stub in `AntiHaltingMonitor::check_command_hang`
+    with the real `ah-hang-diag` / `ah-proc-inspect` analyzer pipeline, and wire
+    `AntiHaltingMonitor` + `StallIncident` into live command execution via
+    `CommandTraceBridge` and `ah-rest-server/src/executor.rs`.
+
+*** Deliverables
+    - [ ] Replace the stub in `crates/ah-command-trace-server/src/anti_halting/monitor.rs`
+      (`check_command_hang`) with `ah_hang_diag::HangDiagnosticEngine` L0-L3
+      escalation (`ah-proc-inspect` process tree, thread syscall/wchan, open FDs,
+      `sock_diag` network state, stack similarity, runtime probes, EWMA progress
+      scoring, and redacted `HangEvidenceBundle` persistence to `.ah/diagnostics/`)
+    - [ ] Instantiate `AntiHaltingMonitor` inside `CommandTraceBridge`
+      (`crates/ah-agents/src/command_trace_bridge.rs`) and `ah-rest-server` task
+      execution (`crates/ah-rest-server/src/executor.rs`), feeding live
+      `CommandStart`, `CommandChunk` (through `ah-output-guard`), `CommandEnd`,
+      and `FileWrite` events into the monitor
+    - [ ] Wire `StallIncident::open` and `StallIncident::try_confirm`
+      (`crates/ah-command-trace-server/src/anti_halting/events.rs`) into the live
+      `CommandTraceBridge` event loop so a qualifying recovery action (`CommandEnd`
+      with exit code 0 or `FileWrite`) emits `SessionEvent::AntiHaltingResumeConfirmed`
+      into `ah-analytics`'s `PreventedHaltsDerivation`
+
+*** Verification
+    - test_name: test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process
+      description: Spawning a real `ah-hang-diag-fixtures` binary (`hang_stdin_block`, `hang_deadlock`, `hang_busyloop_cpu`) under `AntiHaltingMonitor` invokes `HangDiagnosticEngine`, classifies the hang category with >= required confidence, and writes a redacted `HangEvidenceBundle`
+      status: pending
+      file: crates/ah-command-trace-server/src/anti_halting/tests.rs
+
+    - test_name: test_command_trace_bridge_drives_monitor_and_emits_resume_confirmed
+      description: Streaming `CommandStart` -> stall intervention -> qualifying `CommandEnd { exit_code: 0 }` through `CommandTraceBridge` opens a `StallIncident` and emits `SessionEvent::AntiHaltingResumeConfirmed`, incrementing the `anti_halting` counter in `PreventedHaltsDerivation`
+      status: pending
+      file: crates/ah-agents/src/command_trace_bridge.rs
+
+** M11: Wire `[anti_halting.process_timeouts]` delivery (`monitor` exponential backoff vs `auto_background`) and `ah-background-proc` CLI
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M10
+   :complexity: large
+   :END:
+
+*** Goal
+    Connect `AntiHaltingMonitor`'s process timeout/stall detections to the two
+    configured/capability-selected delivery mechanisms (`monitor` with
+    exponential backoff vs `auto_background` with `ah-background-proc`), and
+    expose the background-process interaction subcommands in `ah-cli`.
+
+*** Deliverables
+    - [ ] `[anti_halting.process_timeouts]` configuration (`mode = "auto" | "monitor" | "auto_background"`,
+      `initial_timeout`, `backoff_multiplier`, `max_notification_interval`)
+      resolved with the third-party agent's `NotificationCapability`
+    - [ ] `monitor` delivery mode: publishes Class 1 process-timeout events onto
+      the session notification queue on the exponential backoff schedule
+      (`min(initial_timeout * backoff_multiplier^k, max_notification_interval)`),
+      each carrying `supersedes` for the prior timeout event of that process and
+      retracting the standing entry when the process exits or is killed
+    - [ ] `auto_background` delivery mode: wires `ah-background-proc`
+      (`BackgroundProcessManager`, `PtyScreenBuffer`, `KeySequence`) into
+      `ah-recorder` / command execution so hung foreground commands detach with
+      synthetic exit code `130` and `[AH-ANTI-HALT]` tool output, then transition
+      subsequent reminders while backgrounded to the exponential-backoff
+      `monitor` schedule
+    - [ ] Attach an `ah-proc-contain` containment handle to each
+      `BackgroundProcess` in `ah-background-proc` so `cleanup_expired()` and
+      session teardown (`BackgroundProcessManager::terminate_all()` / `Drop`)
+      terminate the entire OS process tree of every taken-over command when it
+      expires or when the session ends
+    - [ ] Persist crash-recovery process leases (`~/.agent-harbor/run/leases/<session_id>.json`
+      storing the owning Agent Harbor `(pid, start_time)`, Linux `cgroup_paths`,
+      and `tracked_members: Vec<(pid, start_time)>`) combined with OS-level
+      `AH_SESSION_ID` environment inspection (`KERN_PROCARGS2` on macOS,
+      `/proc/<pid>/environ` on Linux) so a restarted Agent Harbor recognizes and
+      reaps orphaned taken-over processes (`reap_orphaned_leases()`) even if the
+      previous Agent Harbor instance crashed with `SIGKILL`
+    - [ ] Expose `ah agent pty-snapshot <id>`, `ah agent send-keys <id>`,
+      `ah agent kill <id>`, and `ah agent list-background` in
+      `crates/ah-cli/src/agent/`
+
+*** Verification
+    - test_name: test_process_timeouts_mode_selects_monitor_vs_auto_background
+      description: With process_timeouts.mode configured or resolved from the agent capability model, a non-terminating command either publishes Class 1 process-timeout events to `ah agent monitor` (`monitor` mode) or detaches into BackgroundProcessManager with synthetic exit code 130 and `[AH-ANTI-HALT]` tool output (`auto_background` mode)
+      status: pending
+      file: crates/ah-command-trace-server/src/anti_halting/tests.rs
+
+    - test_name: test_process_timeout_monitor_emits_exponential_backoff_notifications
+      description: While a non-terminating process remains alive in `monitor` mode, notifications are emitted at exponentially increasing intervals (`initial_timeout * backoff_multiplier^k` capped at `max_notification_interval`), each superseding the prior event for that process, and the standing entry is retracted when the process terminates
+      status: pending
+      file: crates/ah-command-trace-server/src/anti_halting/tests.rs
+
+    - test_name: test_session_end_terminates_all_taken_over_background_processes
+      description: A process tree taken over by `auto_background` (which returned synthetic exit code 130 to the agent) is automatically terminated via `ah-proc-contain` — including `setsid()` grandchildren — when `cleanup_expired()` fires or when the session ends (`terminate_all` / `Drop`)
+      status: pending
+      file: crates/ah-background-proc/src/manager.rs
+
+    - test_name: test_crash_recovery_reaps_orphaned_taken_over_processes
+      description: When the owning Agent Harbor process crashes (simulated dead owner `(pid, start_time)` in lease file) leaving behind a taken-over process tree and a reparented `setsid()` child tagged with `AH_SESSION_ID`, `reap_orphaned_leases()` on restart discovers and terminates both via `(pid, start_time)` lease seeds and OS-level environment/cgroup inspection without touching recycled PIDs
+      status: pending
+      file: crates/ah-background-proc/src/manager.rs
+
+    - test_name: test_ah_agent_background_cli_commands_interact_with_backgrounded_process
+      description: After a command is backgrounded, `ah agent list-background`, `ah agent pty-snapshot <id>`, `ah agent send-keys <id> "y" --enter`, and `ah agent kill <id>` inspect, unblock, and terminate the managed background process
+      status: pending
+      file: crates/ah-cli/tests/background_proc_cli.rs
+
+** M12: Wire `ah-loop-detector`, `ah-stall-detector`, and `ah_recorder::non_interactive` into runtime execution
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M10
+   :complexity: medium
+   :END:
+
+*** Goal
+    Wire the remaining standalone anti-halting analyzers (`ah-loop-detector`,
+    `ah-stall-detector`, and `ah_recorder::non_interactive`) into live session
+    and command execution.
+
+*** Deliverables
+    - [ ] Feed tool-call, file-read, file-edit, and test-execution events from
+      `CommandTraceBridge` / `AcpSession` into `AntiHaltingMonitor`'s
+      `LoopDetector` (`ah-loop-detector`) and `StallDetector`
+      (`ah-stall-detector`), publishing concluded loop/stall interventions to the
+      session notification queue (`ah agent monitor`)
+    - [ ] Wire `ah_recorder::non_interactive` (`is_non_interactive`,
+      `get_command_auto_flags`, and non-interactive environment defaults such as
+      `GIT_TERMINAL_PROMPT=0`, `DEBIAN_FRONTEND=noninteractive`,
+      `PIP_NO_INPUT=1`, `NPM_CONFIG_YES=true`) into `ah-recorder` when launching
+      commands in non-interactive sessions
+    - [ ] Upgrade `tests/agent-matrix/stuck-commands` and
+      `tests/e2e-tests/acp-client-runs-scenario/tests/stuck_command_scenarios.rs`
+      from structural YAML validation to live execution against the wired shim
+      and monitor
+
+*** Verification
+    - test_name: test_loop_and_stall_detectors_publish_interventions_in_live_session
+      description: Repeated failing commands, file-read loops, or thinking stalls in a live session trigger `LoopDetector` / `StallDetector` via `AntiHaltingMonitor` and surface on the session's `ah agent monitor` stream
+      status: pending
+      file: crates/ah-command-trace-server/src/anti_halting/tests.rs
+
+    - test_name: test_recorder_applies_non_interactive_env_and_auto_flags
+      description: Launching commands through `ah-recorder` with non-interactive mode enabled injects the non-interactive environment variables and auto-flags from `ah_recorder::non_interactive`
+      status: pending
+      file: crates/ah-recorder/src/non_interactive.rs
+
+** M13: Linux multi-platform verification of anti-halting runtime integration and cgroup/procfs crash-recovery reaping
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M11, M12
+   :requires: linux
+   :complexity: medium
+   :END:
+
+*** Goal
+    Verify on Linux (`gpu-server-001`) all platform-specific paths of `M9`–`M12`
+    and close `M32` of `milestones/Agent-Anti-Halting.status.md`: Linux cgroup v2
+    containment (`CgroupContainer` / `cgroup.kill`), `/proc/<pid>/environ` +
+    cgroup crash-recovery reaping (`reap_orphaned_leases`), Linux `/proc/<pid>/wchan`
+    and Netlink `sock_diag` inspection in `HangDiagnosticEngine` through
+    `AntiHaltingMonitor`, and the full anti-halting + notification routing test
+    suites on Linux.
+
+*** Deliverables
+    - [ ] Verify and fix any Linux-specific paths in `BackgroundProcessManager`
+      crash-recovery reaping (`cgroup_paths` cleanup + `/proc/<pid>/environ`
+      `AH_SESSION_ID` orphan sweep + `walk::Guard` pidfd-pinned termination)
+    - [ ] Verify and fix any Linux-specific paths in `AntiHaltingMonitor`'s
+      `HangDiagnosticEngine` integration (`/proc/<pid>/wchan`, `/proc/<pid>/syscall`,
+      Netlink `sock_diag`, and `ah-hang-diag-fixtures` on Linux)
+    - [ ] Update `milestones/Agent-Anti-Halting.status.md` M32 to Completed once
+      both macOS (`m4`) and Linux (`gpu-server-001`) verification suites pass
+
+*** Verification
+    - test_name: test_crash_recovery_reaps_orphaned_taken_over_processes
+      description: On Linux (`gpu-server-001`), `reap_orphaned_leases()` reaps both cgroup-contained processes and `setsid()` reparented orphans identified via `/proc/<pid>/environ` `AH_SESSION_ID` and `(pid, start_time)` lease seeds
+      status: pending
+      file: crates/ah-background-proc/src/manager.rs
+
+    - test_name: test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process
+      description: On Linux (`gpu-server-001`), `AntiHaltingMonitor` runs `HangDiagnosticEngine` L0-L3 (`/proc/<pid>/wchan`, `syscall`, `sock_diag`) against `ah-hang-diag-fixtures` and persists a redacted `HangEvidenceBundle`
+      status: pending
+      file: crates/ah-command-trace-server/src/anti_halting/tests.rs

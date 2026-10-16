@@ -225,7 +225,11 @@ impl PassthroughRecorderTestHarness {
             inbound_email: std::sync::Arc::new(
                 ah_rest_server::inbound_email::InboundEmailApi::unconfigured(),
             ),
-            inbound_login_mailboxes: std::sync::Arc::default(),
+            inbound_login_mailboxes: std::sync::Arc::new(
+                ah_credentials::login_mailboxes::LoginMailboxes::with_process_key(
+                    std::sync::Arc::clone(&db),
+                ),
+            ),
             email_supervisor: None,
             whatsapp_dispatcher: None,
             whatsapp_api_per_row: None,

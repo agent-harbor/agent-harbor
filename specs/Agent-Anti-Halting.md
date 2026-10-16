@@ -1265,14 +1265,54 @@ max_concurrent = 10
 show_alternatives = true
 ```
 
+### Process Timeout Delivery and Periodic Backoff
+
+Agent Harbor always bootstraps `ah agent monitor` at session start via the proxy's first-response synthetic tool call (see [Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)) whenever the third-party agent's capability record supports a background stream-watching tool. Because `ah agent monitor` is the general-purpose session notification bus, it is always present.
+
+What is configurable under `[anti_halting.process_timeouts]`—and gated by the third-party agent's version-pinned capability model—is **how a non-terminating or stalled process timeout notification is delivered** to the agent:
+
+1. **`monitor` mode (Notification Channel Delivery with Exponential Backoff)**:
+   - The Anti-Halting Monitor publishes a Class 1 process timeout/stall event to the session's notification queue ([Agent-Notification-Channel.md § 1. Halting and stall detection](Agent-Notification-Channel.md#1-halting-and-stall-detection)), referencing the `HangEvidenceBundle` and `follow_up` commands (`ah agent pty-snapshot <id>`, `ah agent send-keys <id>`, `ah agent kill <id>`).
+   - **Periodic notifications with exponential backoff**: Because a live `ah agent monitor` stream advances its cursor as events are read, a single timeout notification would leave the session silent if the process remains stuck while the agent waits or works on other steps. While the non-terminating process remains alive without completing, the monitor emits periodic follow-up notifications on an exponential backoff schedule:
+     $$\Delta t_k = \min\left(\text{initial\_timeout} \times \text{backoff\_multiplier}^k,\; \text{max\_notification\_interval}\right)$$
+     Each emission appends a new event carrying `supersedes` for the prior timeout event of that process (so a late-attaching reader sees only the latest standing entry, while a live stream reader receives bounded $O(\log T)$ reminders with updated elapsed duration and diagnostics). When the process finally terminates or is killed, the standing timeout event is retracted.
+   - **When used**: Selected when `process_timeouts.mode = "monitor"`, when the process was launched asynchronously or in the background (so no foreground tool call is blocked waiting on stdout EOF), or under `mode = "auto"` when the third-party agent's capability record establishes that it can receive and act on `ah agent monitor` events while a command is in flight.
+
+2. **`auto_background` mode (Auto-Backgrounding + Synthetic Tool Completion)**:
+   - The command shim / passthrough recorder moves the non-terminating foreground command into `BackgroundProcessManager`, detaches the foreground stdout/stderr pipe, returns a synthetic exit code (`130`), and writes the `[AH-ANTI-HALT]` diagnostic block directly into the command's `tool_result` output.
+   - **When used**: Selected when `process_timeouts.mode = "auto_background"`, or under `mode = "auto"` for foreground commands in agent harnesses whose capability record indicates that a running foreground tool call blocks the agent from taking a turn or reading `ah agent monitor` output until the foreground command exits. Once backgrounded, subsequent periodic reminders while that background process remains alive follow the exponential-backoff `monitor` schedule above.
+
+```toml
+[anti_halting.process_timeouts]
+# How process timeout / stall notifications are delivered:
+# - "auto": decided by the third-party agent's version-pinned capability record
+#           and whether the command is blocking a foreground tool call
+# - "monitor": publish Class 1 process timeout events to `ah agent monitor`
+# - "auto_background": detach hung foreground command into BackgroundProcessManager
+#                      and return [AH-ANTI-HALT] in the tool result
+mode = "auto"
+
+# Initial timeout before the first process timeout intervention / notification
+initial_timeout = "60s"
+
+# Exponential backoff multiplier for periodic `ah agent monitor` notifications
+# while a non-terminating process remains alive (e.g., 60s -> 2m -> 4m -> 8m...)
+backoff_multiplier = 2.0
+
+# Cap on the interval between periodic process timeout notifications
+max_notification_interval = "30m"
+```
+
 ### Mitigation Actions
 
-Once a halt is diagnosed, the system takes action based on the classification:
+Once a halt is diagnosed, the system takes action based on the classification and resolved `[anti_halting.process_timeouts]` delivery mode:
 
 1. **Freeze the process group** (if supported) for consistent state capture.
 2. **Complete diagnostic capture** to the configured level.
-3. **For interactive processes**: Use [Interactive Process Background Management](#interactive-process-background-management) if enabled, otherwise terminate.
-4. **For non-interactive halts**: **Terminate the stuck process tree** using the process group mechanism (cgroup.kill / Job Object close / SIGTERM+SIGKILL).
+3. **Deliver intervention via the resolved process timeout delivery mode (`monitor` vs `auto_background`)**:
+   - In `monitor` mode (or for already-backgrounded/async processes), keep the process managed and publish periodic Class 1 process-timeout events with exponential backoff to the session notification queue for `ah agent monitor`.
+   - In `auto_background` mode (for interactive or non-terminating foreground processes), use [Interactive Process Background Management](#interactive-process-background-management) to detach the foreground wait and return the `[AH-ANTI-HALT]` block in the tool result (then transition subsequent reminders for the backgrounded process to the exponential-backoff `monitor` schedule).
+4. **For non-recoverable halts when termination is configured**: **Terminate the stuck process tree** using the process containment mechanism (`cgroup.kill` / Job Object close / macOS PPID-tree snapshot `SIGSTOP`+`SIGTERM`+`SIGKILL`).
 5. **Generate synthetic error output** with the evidence bundle:
 
 ```
@@ -2288,6 +2328,14 @@ interactive_patterns = [
   "Continue\\?",
 ]
 
+[anti_halting.process_timeouts]
+# Delivery mechanism for process timeout / stall notifications:
+# "auto" (capability-driven), "monitor" (via `ah agent monitor`), or "auto_background"
+mode = "auto"
+initial_timeout = "60s"
+backoff_multiplier = 2.0
+max_notification_interval = "30m"
+
 [anti_halting.timeouts]
 # Base timeout when no progress signals detected
 base_timeout = "5m"
@@ -2599,19 +2647,38 @@ A backgrounded process:
 4. **Has an auto-termination timer** that resets on interaction
 5. **Is registered in the BackgroundProcessManager** for tracking
 
+<!-- cspell:words PROCARGS -->
+
 #### Cleanup Safety Guarantees
 
-1. **Process group scoping**: All backgrounded processes are spawned in session-scoped cgroups (Linux) or Job Objects (Windows). Cleanup kills the entire group, not just the leader.
+1. **Process containment scoping (`ah-proc-contain`)**: Every backgrounded process entry in `BackgroundProcessManager` holds an `ah-proc-contain` containment handle (Linux cgroup v2, Windows Job Object, or macOS `ProcessTreeContainer` rooted at the command's initial PID), never just a bare PID. Cleanup terminates the entire descendant tree, including children that called `setsid()`.
 
-2. **Orphan prevention**: If the recorder crashes, the cgroup/Job Object is cleaned up by the kernel, killing orphaned processes.
+2. **Session-end teardown of taken-over processes**: Because `auto_background` returns a synthetic exit code (`130`) to the third-party agent, from the third-party agent harness's perspective the command has already finished and the harness has no obligation (or handle) to clean it up when the session ends. Agent Harbor becomes the sole owner of the taken-over process tree: when the session ends (or on `BackgroundProcessManager` teardown / `Drop`), `BackgroundProcessManager::terminate_all()` MUST terminate and reap every remaining backgrounded process tree before the session reaches a terminal state.
 
-3. **Timeout enforcement**: Auto-termination timers use wall-clock deadlines with a watchdog thread, ensuring cleanup even if the main event loop is stalled.
+3. **Crash-resilient orphan reaping (persistent lease journal + OS-level process association)**:
+   Even if Agent Harbor (the recorder, supervisor, or daemon) crashes or is killed with `SIGKILL`, taken-over and session-spawned processes MUST still be recognized and reaped — either immediately by the kernel or by a restarted Agent Harbor instance:
+   - **Immediate kernel backstop (Windows & Linux cgroup)**: On Windows, Job Objects configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` terminate all contained processes immediately when the crashed owner's handle closes. On Linux with cgroup v2, all descendants remain trapped inside `/sys/fs/cgroup/.../agent-harbor/session-<session_id>/` even after the owner dies.
+   - **Persistent lease record (`~/.agent-harbor/run/leases/<session_id>.json`)**: Whenever a session starts or `BackgroundProcessManager` takes over a process (and whenever `ProcessTreeContainedProcess` / `walk::Walker` observes new descendant members), Agent Harbor atomically persists a lease record containing:
+     - `session_id: Uuid`
+     - `owner: ProcessIdentity` — `(pid, start_time)` of the owning Agent Harbor process
+     - `cgroup_paths: Vec<PathBuf>` — Linux cgroup v2 directories created for the session/processes
+     - `tracked_members: Vec<ProcessIdentity>` — `(pid, start_time)` of every taken-over root and remembered descendant member
+       The lease file is deleted only after `BackgroundProcessManager::terminate_all()` confirms the tree is dead.
+   - **OS-level process association (`AH_SESSION_ID` / `AH_PROCESS_COOKIE`)**: Every process spawned in an Agent Harbor session inherits `AH_SESSION_ID=<session_id>` (and, for taken-over or supervised commands, `AH_PROCESS_COOKIE=<uuid>`) in its kernel environment block. Even if a descendant on macOS or Linux (`ProcessGroupOnly`) double-forks between snapshots and is reparented to PID 1 (`launchd` / `init`), its initial kernel environment remains inspectable by same-UID processes via `sysctl([CTL_KERN, KERN_PROCARGS2, pid])` on macOS and `/proc/<pid>/environ` on Linux.
+   - **Restart / periodic recovery sweep (`reap_orphaned_leases`)**: On daemon startup, `ah` CLI invocation, or new session initialization, Agent Harbor scans `~/.agent-harbor/run/leases/*.json`. For any lease whose `owner: (pid, start_time)` is no longer alive:
+     1. **Linux cgroup reap**: Freeze/kill any surviving processes in `cgroup_paths` (`cgroup.kill`) and remove the cgroup directories.
+     2. **Identity-pinned `(pid, start_time)` tree walk**: Seed `ProcessTable::descendants_of_all` / `walk::Guard` with `tracked_members`. Every surviving seed whose `(pid, start_time)` still matches (preventing PID-reuse mis-targeting) — plus any new children it spawned after the crash — is terminated via the two-pass `SIGSTOP` $\to$ `SIGTERM` $\to$ `SIGKILL` sequence.
+     3. **OS environment tag sweep**: Scan same-UID processes reparented to PID 1 (`launchd` / `init`) whose kernel environment (`KERN_PROCARGS2` / `/proc/<pid>/environ`) matches `AH_SESSION_ID=<session_id>`, and terminate them and their PPID descendants via the identity-checked walker.
+     4. Remove `<session_id>.json` once termination is verified.
 
-4. **Safe kill sequence**:
+4. **Timeout enforcement**: Auto-termination timers (`cleanup_expired`) use wall-clock deadlines with a watchdog task and invoke the `ah-proc-contain` termination sequence (not merely removing the entry from the in-memory map).
+
+5. **Safe kill sequence**:
 
    ```rust
    fn safe_terminate(process_group: &ProcessGroup) -> Result<()> {
-       // 1. Send SIGTERM to group
+       // 1. Send SIGTERM to group (on macOS, ProcessTreeContainer freezes
+       //    descendants with SIGSTOP first so forks cannot race the snapshot)
        process_group.signal(SIGTERM)?;
 
        // 2. Wait up to 5s for graceful exit

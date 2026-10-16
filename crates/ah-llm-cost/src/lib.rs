@@ -13,7 +13,8 @@
 //! - [`prompt`]: request-side cache directives and the prefix fingerprint
 //!   chain;
 //! - [`observation`]: the per-request [`CacheObservation`] capture paths
-//!   record, delta-encoded;
+//!   record, delta-encoded, and the account-attributed warm-prefix state
+//!   ([`AccountCacheTracker`]) that tells an account switch from a cold reset;
 //! - [`classify`]: hit / partial / miss classification with the reason for
 //!   each miss, per-prefix last write/read and predicted expiry;
 //! - [`prices`]: the versioned price table and per-request cost;
@@ -27,7 +28,10 @@ pub mod quota;
 pub mod usage;
 
 pub use classify::{CacheClassifier, CacheOutcome, MissReason, PrefixState, RequestCacheClass};
-pub use observation::{CacheObservation, ObservationDecoder, ObservationEncoder};
+pub use observation::{
+    AccountCacheAttribution, AccountCacheKey, AccountCacheTracker, AccountCacheTurn,
+    CacheObservation, ObservationDecoder, ObservationEncoder, account_switch_cost_delta,
+};
 pub use prices::{CostBreakdown, PriceTable, ResolvedRates};
 pub use prompt::{CacheDirectives, CachePoint};
 pub use quota::{PlanQuota, QuotaStatus};

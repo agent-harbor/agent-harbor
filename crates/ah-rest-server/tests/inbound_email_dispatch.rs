@@ -274,23 +274,36 @@ async fn seed_email_install(state: &ah_rest_server::state::AppState, mailbox: &s
 
 impl DispatchFixture {
     /// Mint and register a login address for `account`.
-    fn login_address(&self, account: &str, slug: &str) -> InboundAddress {
+    async fn login_address(&self, account: &str, slug: &str) -> InboundAddress {
         let template = self.template.as_ref().expect("template");
         let address =
             InboundAddress::mint(account, UserSlug::new(slug).ok(), template).expect("mint");
-        self.mailboxes.register(address.clone());
+        self.mailboxes.register(&address).await.expect("register");
         address
     }
 
     /// Open a pending Claude login for `account` (5-minute window).
-    fn open_login(&self, account: &str) -> uuid::Uuid {
-        self.mailboxes.store().open(
-            account,
-            vec![CLAUDE_SENDER.to_string()],
-            Some("Sign in".to_string()),
-            chrono::Duration::minutes(5),
-            Utc::now(),
-        )
+    async fn open_login(&self, account: &str) -> uuid::Uuid {
+        self.mailboxes
+            .open(
+                account,
+                vec![CLAUDE_SENDER.to_string()],
+                Some("Sign in".to_string()),
+                chrono::Duration::minutes(5),
+                Utc::now(),
+            )
+            .await
+            .expect("open a pending login")
+    }
+
+    /// How many login mails are held.
+    async fn held(&self) -> u64 {
+        self.mailboxes.held_count().await.expect("held count")
+    }
+
+    /// Whether a pending login is still open.
+    async fn login_open(&self, nonce: uuid::Uuid) -> bool {
+        self.mailboxes.is_open(nonce).await.expect("pending login state")
     }
 
     /// Deliver `body` to `recipients` and wait until every recipient has a
@@ -395,9 +408,9 @@ fn authenticator_policy() -> AutonomyPolicy {
 async fn test_inbound_login_link_consumed_once() {
     let mut log = TestLog::new("login-link-consumed-once");
     let fx = start(Options::default()).await;
-    let address = fx.login_address(ACCOUNT, "alice");
-    let bob = fx.login_address("claude-bob", "bob");
-    let nonce = fx.open_login(ACCOUNT);
+    let address = fx.login_address(ACCOUNT, "alice").await;
+    let bob = fx.login_address("claude-bob", "bob").await;
+    let nonce = fx.open_login(ACCOUNT).await;
     let mail = claude_login_mail();
     let secrets = [
         address.token().as_str(),
@@ -414,44 +427,42 @@ async fn test_inbound_login_link_consumed_once() {
     assert_eq!(details(&records[0])["slug"], "alice");
     assert_eq!(details(&records[0])["verdict"], "authenticated");
     assert_metadata_only(&records[0], &secrets);
-    assert_eq!(fx.mailboxes.held_count(), 1);
+    assert_eq!(fx.held().await, 1);
 
     // The forwarder delivers the same mail again before the login driver
     // took it: one message per pending login is held.
     let records = fx.deliver(&mail, &[address.address()]).await;
     assert_eq!(outcome(&records[0]), "duplicate");
     assert!(!records[0].allowed);
-    assert_eq!(fx.mailboxes.held_count(), 1);
+    assert_eq!(fx.held().await, 1);
 
     // The login driver's authenticator consumes it through email_link.
-    let source = fx.mailboxes.source(ACCOUNT);
     let policy = authenticator_policy();
     let requests = RecordingLoginRequestSink::new();
     let link_audit = RecordingEmailLinkAudit::new();
     let authenticator = EmailLinkAuthenticator::new(
         ACCOUNT,
-        &source,
-        fx.mailboxes.store().as_ref(),
+        fx.mailboxes.as_ref(),
         &policy,
         &requests,
         &link_audit,
     );
-    let resolved = authenticator.resolve(Utc::now()).expect("the forwarded link resolves");
+    let resolved = authenticator.resolve(Utc::now()).await.expect("the forwarded link resolves");
     assert_eq!(resolved.url.as_deref(), Some(CLAUDE_LINK));
     assert_eq!(resolved.nonce, nonce);
     assert_eq!(resolved.sender_domain, CLAUDE_SENDER);
     assert_eq!(link_audit.len(), 1);
-    assert!(!fx.mailboxes.store().is_open(nonce), "single use");
-    assert_eq!(fx.mailboxes.held_count(), 0, "nothing of the mail is kept");
+    assert!(!fx.login_open(nonce).await, "single use");
+    assert_eq!(fx.held().await, 0, "nothing of the mail is kept");
     assert!(
-        authenticator.resolve(Utc::now()).is_err(),
+        authenticator.resolve(Utc::now()).await.is_err(),
         "nothing left to consume"
     );
 
     // A later delivery of the same mail no longer correlates.
     let records = fx.deliver(&mail, &[address.address()]).await;
     assert_eq!(outcome(&records[0]), "uncorrelated");
-    assert_eq!(fx.mailboxes.held_count(), 0);
+    assert_eq!(fx.held().await, 0);
 
     // Unsolicited: a registered address with no pending login, and a token
     // nobody registered.
@@ -466,7 +477,7 @@ async fn test_inbound_login_link_consumed_once() {
     assert_eq!(outcome(&records[1]), "unknown_login_address");
     assert_metadata_only(&records[0], &[bob.token().as_str()]);
     assert_metadata_only(&records[1], &[unregistered.token().as_str()]);
-    assert_eq!(fx.mailboxes.held_count(), 0);
+    assert_eq!(fx.held().await, 0);
     assert_eq!(link_audit.len(), 1, "consumed exactly once");
     assert!(fx.agent.calls().is_empty());
 }
@@ -505,7 +516,7 @@ async fn test_inbound_unknown_purpose_dropped_and_audited() {
     assert_eq!(details(&records[1])["slug"], "mallory");
     assert_eq!(details(&records[1])["recipient_index"], 2);
     assert!(fx.agent.calls().is_empty(), "no dispatch");
-    assert_eq!(fx.mailboxes.held_count(), 0);
+    assert_eq!(fx.held().await, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -518,8 +529,8 @@ async fn test_inbound_unknown_purpose_dropped_and_audited() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_inbound_login_unauthenticated_not_consumed() {
     let fx = start(Options::default()).await;
-    let address = fx.login_address(ACCOUNT, "alice");
-    let nonce = fx.open_login(ACCOUNT);
+    let address = fx.login_address(ACCOUNT, "alice").await;
+    let nonce = fx.open_login(ACCOUNT).await;
 
     let unsigned = unsigned_message(
         &format!("no-reply@{CLAUDE_SENDER}"),
@@ -541,11 +552,8 @@ async fn test_inbound_login_unauthenticated_not_consumed() {
     let records = fx.deliver(&other_sender, &[address.address()]).await;
     assert_eq!(outcome(&records[0]), "sender_not_allowed");
 
-    assert!(
-        fx.mailboxes.store().is_open(nonce),
-        "the pending login is untouched"
-    );
-    assert_eq!(fx.mailboxes.held_count(), 0);
+    assert!(fx.login_open(nonce).await, "the pending login is untouched");
+    assert_eq!(fx.held().await, 0);
 }
 
 /// A signature with a body-length tag (`l=`) authenticates only a prefix of
@@ -555,8 +563,8 @@ async fn test_inbound_login_unauthenticated_not_consumed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_inbound_body_length_tag_not_trusted() {
     let fx = start(Options::default()).await;
-    let address = fx.login_address(ACCOUNT, "alice");
-    let nonce = fx.open_login(ACCOUNT);
+    let address = fx.login_address(ACCOUNT, "alice").await;
+    let nonce = fx.open_login(ACCOUNT).await;
 
     let genuine_body = format!("Click {CLAUDE_LINK} to sign in to Claude.\r\n");
     let unsigned = unsigned_message(
@@ -574,8 +582,8 @@ async fn test_inbound_body_length_tag_not_trusted() {
         assert_eq!(outcome(record), "body_length_limited");
         assert_eq!(details(record)["verdict"], "body_length_limited");
     }
-    assert!(fx.mailboxes.store().is_open(nonce));
-    assert_eq!(fx.mailboxes.held_count(), 0);
+    assert!(fx.login_open(nonce).await);
+    assert_eq!(fx.held().await, 0);
     assert!(fx.agent.calls().is_empty());
 
     // The length tag is what decides: the same prefix signature over an
@@ -667,8 +675,8 @@ async fn test_inbound_multi_recipient_survives_handler_error() {
         ..Options::default()
     })
     .await;
-    let address = fx.login_address(ACCOUNT, "alice");
-    let nonce = fx.open_login(ACCOUNT);
+    let address = fx.login_address(ACCOUNT, "alice").await;
+    let nonce = fx.open_login(ACCOUNT).await;
 
     let records = fx
         .deliver(
@@ -687,12 +695,8 @@ async fn test_inbound_multi_recipient_survives_handler_error() {
     assert_eq!(outcome(&records[1]), "delivered");
     assert_eq!(outcome(&records[2]), "delivered");
     assert_eq!(outcome(&records[3]), "unknown_mailbox");
-    assert!(fx.mailboxes.store().is_open(nonce));
-    assert_eq!(
-        fx.mailboxes.held_count(),
-        1,
-        "the login recipient got its mail"
-    );
+    assert!(fx.login_open(nonce).await);
+    assert_eq!(fx.held().await, 1, "the login recipient got its mail");
     assert_eq!(
         fx.agent.calls().iter().map(|c| c.mailbox.as_str()).collect::<Vec<_>>(),
         vec![MANAGER_RCPT]

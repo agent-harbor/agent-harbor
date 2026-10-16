@@ -756,9 +756,52 @@ enum Commands {
         )]
         credential_account: Option<String>,
 
+        /// Account credential profile for account-bound header rewriting
+        /// (RAR1), as `ID=PATH`. `PATH` is a JSON file
+        /// `{"upstream_account_fingerprint": "...", "headers": {"authorization":
+        /// "Bearer ...", "chatgpt-account-id": "..."}, "rewrite_only": [...]}`.
+        /// While a profile is active, every forwarded request's account-bound
+        /// headers (`Authorization`, `x-api-key`, `chatgpt-account-id`,
+        /// `OpenAI-Organization`) are replaced with the profile's. Repeatable.
+        #[arg(long = "account-credential", value_name = "ID=PATH", action = clap::ArgAction::Append)]
+        account_credentials: Vec<String>,
+
+        /// Profile (an `--account-credential` ID) active from the first request.
+        #[arg(long = "active-account", value_name = "ID")]
+        active_account: Option<String>,
+
+        /// File naming the active profile, re-read on every request, so a driver
+        /// can switch accounts between turns. A non-empty file overrides
+        /// `--active-account`; an unknown ID fails the request closed.
+        #[arg(long = "active-account-file", value_name = "PATH")]
+        active_account_file: Option<PathBuf>,
+
+        /// Record every inference exchange, attributed to its credential, in
+        /// `<out-dir>/cache-affinity-ledger.jsonl`, and write the per-turn /
+        /// per-credential summary to `<out-dir>/cache-affinity-summary.json` when
+        /// the child exits (RAR1 prompt-cache account-affinity probe).
+        #[arg(long = "cache-affinity-ledger")]
+        cache_affinity_ledger: bool,
+
         /// Child command and arguments. Use `--` before the child command.
         #[arg(last = true, required = true)]
         command: Vec<String>,
+    },
+    /// Serve the deterministic multi-tenant prompt-cache provider simulator
+    /// (RAR1): per-credential cache partitions, `403 AccountMismatch` on
+    /// inconsistent account headers, TTL expiry on a virtual clock.
+    AccountCacheSimulator {
+        /// Simulator configuration JSON (`SimulatorConfig`).
+        #[arg(long = "config", value_name = "PATH")]
+        config: PathBuf,
+
+        /// Address to bind; port 0 asks the kernel for one.
+        #[arg(long, default_value = "127.0.0.1:0")]
+        listen: SocketAddr,
+
+        /// File the bound `http://IP:PORT` base URL is written to once serving.
+        #[arg(long = "ready-file", value_name = "PATH")]
+        ready_file: Option<PathBuf>,
     },
     /// Run the **credential broker process** (TPWI **M20** / M19 residual 1).
     ///
@@ -967,6 +1010,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ah_session_id,
             ah_task_id,
             credential_account,
+            account_credentials,
+            active_account,
+            active_account_file,
+            cache_affinity_ledger,
             command,
         } => {
             let exit_code = run_raw_tls_mitm_launch(
@@ -1008,10 +1055,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     task_id: ah_task_id.filter(|v| !v.trim().is_empty()),
                     credential_account: credential_account.filter(|v| !v.trim().is_empty()),
                 },
+                AccountCacheCliArgs {
+                    account_credentials,
+                    active_account,
+                    active_account_file,
+                    cache_affinity_ledger,
+                },
                 command,
             )
             .await?;
             std::process::exit(exit_code);
+        }
+        Commands::AccountCacheSimulator {
+            config,
+            listen,
+            ready_file,
+        } => {
+            let config =
+                llm_api_proxy::account_cache_simulator::SimulatorConfig::from_json_file(&config)?;
+            let simulator = llm_api_proxy::account_cache_simulator::spawn(config, listen).await?;
+            if let Some(path) = ready_file {
+                std::fs::write(&path, simulator.base_url())?;
+            }
+            tracing::info!(addr = %simulator.addr(), "account cache simulator serving");
+            simulator.wait().await?;
         }
         #[cfg(unix)]
         Commands::CredentialBrokerServe {
@@ -1096,6 +1163,71 @@ struct DataHandlingCliArgs {
     /// `--credential-broker-dir DIR` — the form that reads the endpoint and the
     /// pid out of the broker's own handshake files.
     credential_broker_dir: Option<PathBuf>,
+}
+
+/// The RAR1 account cache-affinity inputs of `raw-tls-mitm-launch`.
+#[derive(Debug, Default, Clone)]
+struct AccountCacheCliArgs {
+    /// `--account-credential ID=PATH`, repeatable.
+    account_credentials: Vec<String>,
+    /// `--active-account ID`.
+    active_account: Option<String>,
+    /// `--active-account-file PATH`.
+    active_account_file: Option<PathBuf>,
+    /// `--cache-affinity-ledger`.
+    cache_affinity_ledger: bool,
+}
+
+/// Where the ledger and its summary live under `--out-dir`.
+const CACHE_AFFINITY_LEDGER_FILE: &str = "cache-affinity-ledger.jsonl";
+const CACHE_AFFINITY_SUMMARY_FILE: &str = "cache-affinity-summary.json";
+
+/// Build the MITM's account cache capture from the launcher flags.
+fn build_account_cache_capture(
+    args: &AccountCacheCliArgs,
+    out_dir: &std::path::Path,
+) -> Result<llm_api_proxy::mitm::AccountCacheCapture, Box<dyn std::error::Error>> {
+    use llm_api_proxy::account_cache::{
+        AccountCacheLedger, AccountCredentialProfile, AccountCredentialRewriter,
+    };
+    let mut profiles = Vec::new();
+    for spec in &args.account_credentials {
+        let (id, path) = spec.split_once('=').ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid --account-credential '{spec}', expected ID=PATH"),
+            )
+        })?;
+        profiles.push(AccountCredentialProfile::from_json_file(
+            id.trim(),
+            std::path::Path::new(path.trim()),
+        )?);
+    }
+    if profiles.is_empty() && (args.active_account.is_some() || args.active_account_file.is_some())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--active-account / --active-account-file require at least one --account-credential",
+        )
+        .into());
+    }
+    let rewriter = if profiles.is_empty() {
+        None
+    } else {
+        Some(std::sync::Arc::new(AccountCredentialRewriter::new(
+            profiles,
+            args.active_account.clone(),
+            args.active_account_file.clone(),
+        )?))
+    };
+    let ledger = if args.cache_affinity_ledger {
+        Some(std::sync::Arc::new(AccountCacheLedger::create(
+            &out_dir.join(CACHE_AFFINITY_LEDGER_FILE),
+        )?))
+    } else {
+        None
+    };
+    Ok(llm_api_proxy::mitm::AccountCacheCapture { rewriter, ledger })
 }
 
 /// Run the credential broker process (TPWI **M20**).
@@ -1292,6 +1424,7 @@ async fn run_raw_tls_mitm_launch(
     request_log: Option<PathBuf>,
     data_handling: DataHandlingCliArgs,
     capture_attribution: llm_api_proxy::mitm::CaptureAttribution,
+    account_cache_args: AccountCacheCliArgs,
     command: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     // ---- THE SESSION TRUST CLASS IS RESOLVED FIRST, BEFORE ANY SIDE EFFECT ----
@@ -1402,6 +1535,23 @@ async fn run_raw_tls_mitm_launch(
             refusal.to_string(),
         ))
     })?;
+
+    // ---- ACCOUNT CREDENTIAL PROFILES, ALSO AT CONFIG-VALIDATION TIME ----
+    //
+    // RAR1. `--account-credential` loads provider credential material into THIS
+    // process, which runs beside the agent. Under a third-party grant the
+    // credential belongs in the broker at another uid, so the profiles are
+    // refused here, above every side effect, exactly like the plaintext writer.
+    if session_trust.third_party_no_store().is_some()
+        && !account_cache_args.account_credentials.is_empty()
+    {
+        return Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "account_credential_rewrite_forbidden: --account-credential loads provider \
+             credentials into the agent-colocated proxy, which a third-party-no-store \
+             session must not do; use the credential broker",
+        )));
+    }
 
     // ---- THE ISOLATION GATE, THIRD, AND STILL BEFORE ANY SIDE EFFECT ----
     //
@@ -1563,6 +1713,10 @@ async fn run_raw_tls_mitm_launch(
     let routes = parse_mitm_routes(route_args)?;
 
     std::fs::create_dir_all(&out_dir)?;
+    // RAR1: profiles are validated before any CA material is written, so a bad
+    // `--account-credential` refuses the launch without side effects.
+    let account_cache = build_account_cache_capture(&account_cache_args, &out_dir)?;
+    let account_cache_ledger = account_cache.ledger.clone();
     let generated_ca = generate_ca("agent-harbor-raw-tls-mitm-launcher-ca")?;
     let (ca_cert_path, ca_key_path) = write_ca_to_dir(&generated_ca, &out_dir)?;
     #[cfg(unix)]
@@ -1740,6 +1894,7 @@ async fn run_raw_tls_mitm_launch(
         credential_broker,
         request_record_tee,
         capture_attribution,
+        account_cache,
         task_tracker: Some(mitm_connection_tracker.clone()),
     })
     .await?;
@@ -1776,6 +1931,9 @@ async fn run_raw_tls_mitm_launch(
         "captures": out_dir.join("captures.ndjson"),
         "plaintext": plaintext_artifacts_path,
         "credential_broker": credential_broker.map(|relay| relay.addr().to_string()),
+        "cache_affinity_ledger": account_cache_ledger
+            .as_ref()
+            .and_then(|ledger| ledger.path().map(|path| path.display().to_string())),
     });
     std::fs::write(
         out_dir.join("launcher.json"),
@@ -1958,6 +2116,10 @@ async fn run_raw_tls_mitm_launch(
         let _ = server_join.await;
     }
     finish_capture_log(capture_tx, capture_task, RAW_MITM_SHUTDOWN_DRAIN_TIMEOUT).await?;
+    // After the drain above, every exchange that completed is in the ledger.
+    if let Some(ledger) = account_cache_ledger {
+        ledger.write_summary(&out_dir.join(CACHE_AFFINITY_SUMMARY_FILE))?;
+    }
 
     Ok(status.code().unwrap_or(128))
 }
@@ -2493,6 +2655,7 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         credential_broker: None,
         request_record_tee: None,
         capture_attribution: Default::default(),
+        account_cache: Default::default(),
         task_tracker: None,
     })
     .await?;
@@ -9086,6 +9249,99 @@ timeline:
             0,
             "timed-out capture task must be aborted"
         );
+    }
+
+    /// RAR1: the account cache-affinity flags parse, build a rewriter and a
+    /// ledger, and refuse inconsistent or malformed input before any side
+    /// effect of the launch.
+    #[test]
+    fn raw_mitm_launch_account_cache_flags_build_the_capture() {
+        let cli = Cli::try_parse_from([
+            "llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--origin",
+            "93.184.216.34:443",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--account-credential",
+            "a=/tmp/a.json",
+            "--account-credential",
+            "b=/tmp/b.json",
+            "--active-account",
+            "a",
+            "--active-account-file",
+            "/tmp/active",
+            "--cache-affinity-ledger",
+            "--",
+            "true",
+        ])
+        .expect("raw-tls-mitm-launch should accept the account cache flags");
+        match cli.command {
+            Commands::RawTlsMitmLaunch {
+                account_credentials,
+                active_account,
+                active_account_file,
+                cache_affinity_ledger,
+                ..
+            } => {
+                assert_eq!(account_credentials, ["a=/tmp/a.json", "b=/tmp/b.json"]);
+                assert_eq!(active_account.as_deref(), Some("a"));
+                assert_eq!(active_account_file, Some(PathBuf::from("/tmp/active")));
+                assert!(cache_affinity_ledger);
+            }
+            _ => panic!("expected raw-tls-mitm-launch command"),
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile = dir.path().join("a.json");
+        std::fs::write(
+            &profile,
+            r#"{"upstream_account_fingerprint":"org-a","headers":{"x-api-key":"k"}}"#,
+        )
+        .expect("write profile");
+        let capture = build_account_cache_capture(
+            &AccountCacheCliArgs {
+                account_credentials: vec![format!("a={}", profile.display())],
+                active_account: Some("a".to_string()),
+                active_account_file: None,
+                cache_affinity_ledger: true,
+            },
+            dir.path(),
+        )
+        .expect("capture");
+        let rewriter = capture.rewriter.expect("rewriter");
+        assert_eq!(rewriter.active_id().expect("active").as_deref(), Some("a"));
+        let ledger = capture.ledger.expect("ledger");
+        assert_eq!(
+            ledger.path(),
+            Some(dir.path().join(CACHE_AFFINITY_LEDGER_FILE).as_path())
+        );
+
+        // Negative controls: no flags means no capture; a malformed spec, an
+        // active account without profiles, and an unknown active id refuse.
+        let none = build_account_cache_capture(&AccountCacheCliArgs::default(), dir.path())
+            .expect("empty capture");
+        assert!(none.rewriter.is_none() && none.ledger.is_none());
+        for args in [
+            AccountCacheCliArgs {
+                account_credentials: vec!["missing-separator".to_string()],
+                ..AccountCacheCliArgs::default()
+            },
+            AccountCacheCliArgs {
+                active_account: Some("a".to_string()),
+                ..AccountCacheCliArgs::default()
+            },
+            AccountCacheCliArgs {
+                account_credentials: vec![format!("a={}", profile.display())],
+                active_account: Some("nope".to_string()),
+                ..AccountCacheCliArgs::default()
+            },
+        ] {
+            assert!(
+                build_account_cache_capture(&args, dir.path()).is_err(),
+                "{args:?}"
+            );
+        }
     }
 
     #[test]

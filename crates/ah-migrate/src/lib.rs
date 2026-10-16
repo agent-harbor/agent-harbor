@@ -2489,6 +2489,10 @@ const SERVING_ALLOWED: &[&str] = &[
     // inbound message API").
     "AH_INBOUND_EMAIL_KEYS",
     "AH_INBOUND_EMAIL_REVOKED_KEY_IDS",
+    // Seals login mail held for a pending login in the serving database
+    // (Communication-Channels.md "Held mail is encrypted"); every replica
+    // holds the same key.
+    "AH_INBOUND_LOGIN_MAIL_KEY",
     "AH_JWT_AUDIENCE",
     "AH_JWT_ISSUER",
     "AH_JWT_SECRET",

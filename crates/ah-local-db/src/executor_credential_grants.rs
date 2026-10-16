@@ -115,12 +115,21 @@ impl ExecutorCredentialKey {
     /// characters) or standard base64, the encodings the other deployment keys
     /// accept. `None` for anything else.
     pub fn decode(raw: &str) -> Option<Self> {
-        let raw = raw.trim();
-        if raw.len() == 64 && raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Self::from_bytes(&hex::decode(raw).ok()?);
-        }
-        Self::from_bytes(&STANDARD.decode(raw).ok()?)
+        Self::from_bytes(&decode_deployment_key(raw)?)
     }
+}
+
+/// Decode an operator-supplied deployment key: hex (64 characters) or standard
+/// base64. The caller checks the length. Shared by every deployment key this
+/// crate decodes ([`ExecutorCredentialKey`],
+/// [`crate::inbound_login_mailboxes::LoginMailKey`]) so they accept identical
+/// encodings.
+pub(crate) fn decode_deployment_key(raw: &str) -> Option<Vec<u8>> {
+    let raw = raw.trim();
+    if raw.len() == 64 && raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return hex::decode(raw).ok();
+    }
+    STANDARD.decode(raw).ok()
 }
 
 /// What a grant is bound to. Every value comes from the server's own records

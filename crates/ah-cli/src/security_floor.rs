@@ -351,12 +351,14 @@ impl ClampedConsumerKeys {
         // report's own assertions vacuous.
         match &row.constraint {
             Constraint::Honoured => None,
-            Constraint::ClampedToScopeFloor { .. } | Constraint::PinnedByGrantFloor => {
-                match &row.effective {
-                    Some(SecurityValue::List(items)) => Some(Ok(items.clone())),
-                    _ => None,
-                }
-            }
+            Constraint::ClampedToScopeFloor { .. }
+            | Constraint::PinnedByGrantFloor
+            | Constraint::NarrowedByIntersection { .. }
+            | Constraint::WideningRejected { .. }
+            | Constraint::UntrustedValueIgnored { .. } => match &row.effective {
+                Some(SecurityValue::List(items)) => Some(Ok(items.clone())),
+                _ => None,
+            },
             Constraint::Refused(_) => Some(Err(())),
         }
     }
@@ -543,6 +545,26 @@ pub fn explain_rows(report: &PolicyFloorReport) -> Vec<ExplainRow> {
                     "PINNED by the third-party grant floor (nothing weaker was requested)"
                         .to_string(),
                 ),
+                Constraint::NarrowedByIntersection { scopes } => Some(format!(
+                    "INTERSECTED across the {} scopes (each layer may only narrow this set)",
+                    scopes.join(", ")
+                )),
+                Constraint::WideningRejected { .. } => {
+                    row.violation().map(|violation| format!("WIDENING REJECTED: {violation}"))
+                }
+                Constraint::UntrustedValueIgnored {
+                    by_scope,
+                    trusted_scope,
+                } => Some(match trusted_scope {
+                    Some(trusted) => format!(
+                        "IGNORED: the untrusted {by_scope} scope may not set this routing \
+                         attribute; the {trusted} scope's value stands"
+                    ),
+                    None => format!(
+                        "IGNORED: the untrusted {by_scope} scope may not set this routing \
+                         attribute, and no trusted scope set one"
+                    ),
+                }),
                 Constraint::Refused(refusal) => {
                     Some(format!("REFUSED ({}): {refusal}", refusal.kind.id()))
                 }

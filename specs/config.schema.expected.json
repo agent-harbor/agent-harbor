@@ -568,6 +568,60 @@
           },
           "type": "object"
         },
+        "llm-policy": {
+          "additionalProperties": false,
+          "description": "`[repo.llm-policy]` (mirrors `ah_config_types::repo::RepoLlmPolicyConfig`): per-repository LLM provider/account restrictions and the trusted routing attributes. Every field is a plain string so an unknown spelling narrows to nothing rather than failing the layer.",
+          "properties": {
+            "allowed-accounts": {
+              "description": "Accounts (`label` or `agent:label`) allowed to see the repository's code (set intersection across layers; untrusted layers may only narrow).",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "allowed-providers": {
+              "description": "Upstream providers allowed to see the repository's code (set intersection across layers; untrusted layers may only narrow).",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "classification": {
+              "description": "`open-source` | `personal` | `proprietary`; honoured only from trusted layers.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "organization": {
+              "description": "Owner/organization slug; honoured only from trusted layers.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tags": {
+              "description": "Routing tags; honoured only from trusted layers.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "supported-agents": {
           "anyOf": [
             {
