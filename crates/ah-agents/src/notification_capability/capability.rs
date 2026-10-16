@@ -55,7 +55,9 @@ use serde::{Deserialize, Serialize};
 
 use ah_core::AgentType;
 use ah_domain_types::agent_version::{check_version_in_range, parse_agent_version};
-use ah_domain_types::monitor_bootstrap::StreamWatchToolContract;
+use ah_domain_types::monitor_bootstrap::{
+    DeferredToolAnnouncement, HarnessConversation, StreamWatchToolContract,
+};
 
 use super::hook::HookFormat;
 
@@ -156,6 +158,60 @@ impl StreamWatchTool {
     }
 }
 
+/// How the harness announces the tool when it defers it behind tool search
+/// (the static form of [`DeferredToolAnnouncement`]).
+///
+/// A row that carries one claims, for its whole verified range, that the
+/// harness runs a call of the **announced but not loaded** tool when the input
+/// validates against the tool's own schema, and that the input the contract
+/// fills (`command`, `description`, `persistent: true`, `timeout_ms` at
+/// [`StreamWatchTool::deadline_max_ms`]) validates against every schema
+/// variant the range has — so the proxy may synthesize the call without the
+/// schema in the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeferredToolRecord {
+    /// The harness's tool-search tool, declared whenever deferral is on.
+    pub search_tool: &'static str,
+    /// The text that opens the list of deferred tool names.
+    pub heading: &'static str,
+}
+
+impl DeferredToolRecord {
+    /// The wire form handed to the LLM API proxy.
+    pub fn announcement(&self) -> DeferredToolAnnouncement {
+        DeferredToolAnnouncement {
+            search_tool: self.search_tool.to_string(),
+            heading: self.heading.to_string(),
+        }
+    }
+}
+
+/// How the harness's requests name the conversation they belong to (the
+/// static form of [`HarnessConversation`]): which header carries the
+/// conversation id, and which header only a sub-agent's request carries.
+///
+/// A row that carries one also claims that the launcher can **pin** the
+/// conversation id at launch (Claude Code: `--session-id <uuid>`), so the proxy
+/// knows the session's own conversation before its first request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConversationRecord {
+    /// The request header carrying the conversation id, lower case.
+    pub session_header: &'static str,
+    /// The request header set only on a sub-agent's requests, lower case.
+    pub subagent_header: &'static str,
+}
+
+impl ConversationRecord {
+    /// The wire form handed to the LLM API proxy, with no id pinned yet.
+    pub fn conversation(&self) -> HarnessConversation {
+        HarnessConversation {
+            session_header: self.session_header.to_string(),
+            subagent_header: self.subagent_header.to_string(),
+            pinned_id: None,
+        }
+    }
+}
+
 /// One agent's background stream-watching tool and the version range it was
 /// verified against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +231,16 @@ pub struct VerifiedStreamWatchContract {
     /// foreground command is in flight**. `false` means output that arrives
     /// during a foreground tool call waits until that call returns.
     pub acts_during_foreground_command: bool,
+    /// How the harness announces the tool when it defers it behind tool
+    /// search, if it ever does.
+    pub deferral: Option<DeferredToolRecord>,
+    /// How the harness's requests name their conversation, if they do.
+    pub conversation: Option<ConversationRecord>,
+    /// The tool the harness checks the stream-watching command's permission
+    /// against, when it applies a shell tool's permission rules to it: the
+    /// launch then allows exactly the bootstrapped command under that tool's
+    /// rules (Claude Code: an exact `Bash(<command>)` allow rule).
+    pub permission_tool: Option<&'static str>,
     /// What the claim was checked against.
     pub evidence: &'static str,
 }
@@ -184,10 +250,11 @@ pub struct VerifiedStreamWatchContract {
 ///
 /// Claude Code's `Monitor` is the only surveyed facility whose output reaches
 /// the model line by line as it arrives. It is gated server-side
-/// (`tengu_amber_sentinel`) and deferred behind tool search when that is on,
-/// so a verified version does not guarantee the tool is offered: the proxy
-/// synthesizes the call only when the request actually declares the tool,
-/// with a schema the contract fills.
+/// (`tengu_amber_sentinel`), so a verified version does not guarantee the tool
+/// is offered: the proxy synthesizes the call only when the request offers it —
+/// declared in `tools` (with a schema the contract fills, also when marked
+/// `defer_loading` after the model loaded it), or announced in the deferred-tool
+/// list when tool search defers it ([`DeferredToolRecord`]).
 pub const VERIFIED_STREAM_WATCH_TOOLS: &[VerifiedStreamWatchContract] =
     &[VerifiedStreamWatchContract {
         agent: "claude_code",
@@ -203,6 +270,15 @@ pub const VERIFIED_STREAM_WATCH_TOOLS: &[VerifiedStreamWatchContract] =
         first: "2.1.140",
         last: "2.1.300",
         acts_during_foreground_command: false,
+        deferral: Some(DeferredToolRecord {
+            search_tool: "ToolSearch",
+            heading: "The following deferred tools are now available via ToolSearch.",
+        }),
+        conversation: Some(ConversationRecord {
+            session_header: "x-claude-code-session-id",
+            subagent_header: "x-claude-code-agent-id",
+        }),
+        permission_tool: Some("Bash"),
         evidence: "the Monitor tool module of the claude-code 2.1.272 binary the dev shell pins \
                    (nix/agent-versions.nix claude-code-default), read from its embedded JS: \
                    name \"Monitor\"; input `description` (string, required), `command` \
@@ -210,14 +286,42 @@ pub const VERIFIED_STREAM_WATCH_TOOLS: &[VerifiedStreamWatchContract] =
                    `timeout_ms` (number, 1000..=3600000, default 300000, required in the \
                    emitted JSON schema because it has a default) and, when the \
                    tengu_breezy_crescent flag is off, `persistent` (boolean: \"Run for the \
-                   lifetime of the session\"); permission is the Bash rule for `command`; \
-                   each stdout line (200 ms batches) is queued as a <task-notification> \
-                   with priority \"next\", folded into the conversation after the current \
-                   tool batch (PostToolBatch) or at turn start, or starting a turn when \
-                   idle — only priority \"now\" interrupts a turn, so output arriving \
-                   during a foreground tool call waits for it (also read at 2.1.300); the \
-                   five contract strings are present in every claude-code build \
-                   2.1.140..=2.1.300 in the Nix store (115 builds scanned)",
+                   lifetime of the session\"); each stdout line (200 ms batches) is queued \
+                   as a <task-notification> with priority \"next\", folded into the \
+                   conversation after the current tool batch (PostToolBatch) or at turn \
+                   start, or starting a turn when idle — only priority \"now\" interrupts a \
+                   turn, so output arriving during a foreground tool call waits for it (also \
+                   read at 2.1.300); the five contract strings are present in every \
+                   claude-code build 2.1.140..=2.1.300 in the Nix store (115 builds scanned). \
+                   Deferral: the tool is `shouldDefer: true`, so with tool search on it is \
+                   left out of `tools` until loaded and its name is listed after \"The \
+                   following deferred tools are now available via ToolSearch.\" in a \
+                   conversation text block; runToolUse finds a tool_use's tool in the whole \
+                   tool pool and validates the input with the tool's own zod schema, and \
+                   deferral only appends \"This tool's schema was not sent to the API\" \
+                   when that validation fails; the session-length variant is a strict \
+                   object, the bounded variant (tengu_breezy_crescent, default on) a plain \
+                   one that strips `persistent`, so {command, description, persistent: true, \
+                   timeout_ms: 3600000} validates in both — observed by running the real \
+                   binaries offline against a fake provider with tool search on (Monitor \
+                   absent from `tools`, only announced) and off: 2.1.272 and 2.1.300 in both \
+                   variants (\"Monitor started (task …, expires in 10m …)\" and \"(task …, \
+                   persistent — runs until TaskStop or session end)\"), 2.1.140, 2.1.200 and \
+                   2.1.240, which have only the session-length schema, likewise; the \
+                   heading and the hint strings are in all 115 builds. Permission: \
+                   checkPermissions runs the Bash permission checker on `command`, so in \
+                   the default mode the call is denied (\"This command requires approval\" \
+                   under --print) unless a Bash rule allows it; an exact \
+                   `Bash(<command>)` allow rule in settings admits it (rule content escaped \
+                   with `\\` `\\(` `\\)`), a `Monitor(<command>)` rule does not, and \
+                   --allowedTools splits a rule at a `)` inside its content — observed with \
+                   the real 2.1.140, 2.1.200, 2.1.272 and 2.1.300 binaries. Conversation: \
+                   every request carries \
+                   X-Claude-Code-Session-Id (the process session id, which --session-id \
+                   pins) and the same id in metadata.user_id; an Agent/Task sub-agent's \
+                   request adds x-claude-code-agent-id; a nested claude process mints its \
+                   own session id — observed with the real 2.1.272 binary; both header \
+                   names and --session-id are in all 115 builds",
     }];
 
 /// Surveyed background facilities that do **not** qualify for the
@@ -344,6 +448,17 @@ pub enum StreamTier {
         verified_last: String,
         /// Whether output reaches the agent while a foreground command runs.
         acts_during_foreground_command: bool,
+        /// How the harness announces the tool when it defers it. Boxed, as
+        /// is `conversation`, to keep this variant near the others' size.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deferral: Option<Box<DeferredToolAnnouncement>>,
+        /// How the harness's requests name their conversation (no id pinned).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation: Option<Box<HarnessConversation>>,
+        /// The shell tool whose permission rules the harness applies to the
+        /// stream-watching command, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_tool: Option<String>,
     },
     /// The agent has a verified tool contract, but the reported version is
     /// not one it was verified for. The tier is **not** used.
@@ -446,9 +561,10 @@ impl NotificationCapability {
     /// rest of the chain.
     ///
     /// This is the tier the launch plans for, decided before any request is
-    /// seen. The bootstrap itself fires only on a request that offers the
-    /// tool, and the provider can withhold it (Claude Code's `Monitor` is
-    /// gated server-side and deferred behind tool search). Whether a monitor
+    /// seen. The bootstrap itself fires only when the session's first
+    /// main-loop request offers the tool — declared, or announced as deferred
+    /// behind tool search — and the provider can withhold it (Claude Code's
+    /// `Monitor` is gated server-side). Whether a monitor
     /// actually attached is a runtime fact: the session's presence record
     /// (`ah_notification_routing::MonitorPresence`). A reader that must not
     /// leave events undelivered should consult that rather than this answer.
@@ -535,6 +651,9 @@ fn stream_tier(agent: &str, reported_version: Option<&str>) -> StreamTier {
             verified_first: row.first.to_string(),
             verified_last: row.last.to_string(),
             acts_during_foreground_command: row.acts_during_foreground_command,
+            deferral: row.deferral.as_ref().map(|record| Box::new(record.announcement())),
+            conversation: row.conversation.as_ref().map(|record| Box::new(record.conversation())),
+            permission_tool: row.permission_tool.map(str::to_string),
         },
         Err(reason) => StreamTier::Unverified {
             tool: row.tool.name.to_string(),
@@ -656,6 +775,25 @@ mod tests {
                 "{} is recorded both as verified and as not qualifying",
                 row.agent
             );
+            // The managed proxy keeps only the conversation headers it knows
+            // of; a row naming another one would never be seen there.
+            if let Some(conversation) = &row.conversation {
+                for header in [conversation.session_header, conversation.subagent_header] {
+                    assert!(
+                        ah_domain_types::monitor_bootstrap::CONVERSATION_IDENTITY_HEADERS
+                            .contains(&header),
+                        "{}: {header} is not in CONVERSATION_IDENTITY_HEADERS",
+                        row.agent
+                    );
+                }
+            }
+            if let Some(deferral) = &row.deferral {
+                assert!(
+                    !deferral.search_tool.is_empty() && !deferral.heading.trim().is_empty(),
+                    "{}: an empty deferral contract",
+                    row.agent
+                );
+            }
         }
     }
 

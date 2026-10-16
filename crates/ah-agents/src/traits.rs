@@ -142,6 +142,20 @@ pub struct AgentLaunchConfig {
     /// back to the next tier — rather than assuming the contract holds. Every
     /// other adapter **ignores this field**.
     pub notification_hook: Option<crate::notification_capability::NotificationHookLaunch>,
+
+    /// Launch the agent so the LLM API proxy's first-response `ah agent
+    /// monitor` bootstrap works in its harness
+    /// (`specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
+    /// bootstrap"; [`crate::notification_capability::stream`]).
+    ///
+    /// Claude Code starts its conversation under the pinned id
+    /// (`--session-id`), which is how the proxy recognises the session's own
+    /// top-level conversation, and is allowed to run exactly the bootstrapped
+    /// command under its Bash permission rules, which is what the harness
+    /// checks a `Monitor` command against — nothing broader. Every other
+    /// adapter **ignores this field**; only Claude Code has a verified
+    /// background stream-watching tool.
+    pub monitor_bootstrap: Option<crate::notification_capability::MonitorBootstrapLaunch>,
 }
 
 /// A system prompt and the channel it travels on.
@@ -622,6 +636,7 @@ impl AgentLaunchConfig {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         }
     }
 
@@ -639,6 +654,16 @@ impl AgentLaunchConfig {
         launch: crate::notification_capability::NotificationHookLaunch,
     ) -> Self {
         self.notification_hook = Some(launch);
+        self
+    }
+
+    /// Launch the agent for the proxy's monitor bootstrap as `launch` says
+    /// (see [`Self::monitor_bootstrap`]).
+    pub fn monitor_bootstrap(
+        mut self,
+        launch: crate::notification_capability::MonitorBootstrapLaunch,
+    ) -> Self {
+        self.monitor_bootstrap = Some(launch);
         self
     }
 

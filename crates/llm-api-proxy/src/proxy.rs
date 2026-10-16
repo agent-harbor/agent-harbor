@@ -1835,10 +1835,16 @@ impl LlmApiProxy {
         if let Some(ledger) = spec.ledger.as_deref() {
             crate::monitor_bootstrap::check_requested_ledger_path(ledger)?;
         }
-        let bootstrap = crate::monitor_bootstrap::MonitorBootstrap::new(
-            spec,
-            crate::monitor_bootstrap::org_from_env(),
-        )?;
+        // The presence lookup runs in the organization the spec names, which
+        // the launcher took from the organization it authenticated: this one
+        // proxy serves sessions of many organizations, so its own environment
+        // names none of them. `/prepare-session` is unauthenticated, so a
+        // caller can name any organization here — but the bootstrap only ever
+        // answers requests carrying the API key registered with it, and the
+        // lookup is read-only (`monitor_bootstrap::MonitorBootstrap`), so
+        // naming another organization changes nothing but whether the caller's
+        // own session is bootstrapped.
+        let bootstrap = crate::monitor_bootstrap::MonitorBootstrap::new(spec)?;
         self.monitor_bootstraps.write().await.insert(api_key, Arc::new(bootstrap));
         Ok(())
     }
@@ -1860,11 +1866,10 @@ impl LlmApiProxy {
             fold_synthesized_turns(&mut request.payload);
             return None;
         };
-        let user_agent = request.headers.get("user-agent").cloned();
         match bootstrap
             .intercept(
                 MessagesEndpoint::Messages,
-                user_agent.as_deref(),
+                &request.headers,
                 &mut request.payload,
             )
             .await

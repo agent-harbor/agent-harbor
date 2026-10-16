@@ -83,12 +83,18 @@ reports that monitor stopped while your session is still running (a bounded watc
 expires after at most 30 minutes), start it again with the same command plus
 `--since <the last event id you received>`.
 
+Only the session's main conversation is bootstrapped. If you are a sub-agent your
+harness started (Claude Code's `Agent`/`Task` tool), the session's monitor belongs
+to the conversation that started you: do not start one.
+
 If your first user turn carries no such note, nothing started it: start it
 yourself, once. The line a spawning command prints — `if ah agent monitor is running,
 you will be notified when this finishes` — is conditional for this reason, and for
 you the condition is false until you make it true. This applies when your traffic
 does not pass the proxy, when your harness has no `Monitor` tool or has it
-switched off or deferred, or when you are an agent other than Claude Code.
+switched off, or when you are an agent other than Claude Code. A `Monitor` your
+harness lists only as a deferred tool still counts as having one: the proxy starts
+the monitor there too.
 
 Another delivery arrives without your doing anything: when Agent Harbor launched you
 as Codex or Gemini CLI at a verified version, it installed a hook that adds the

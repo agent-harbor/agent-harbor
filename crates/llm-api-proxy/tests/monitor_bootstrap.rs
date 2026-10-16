@@ -19,9 +19,14 @@
 //! The requests are Claude Code's own shape: the main-loop tool list recorded
 //! from claude-code 2.1.142 (`agent-requests/claude-code/2.1.142/tools.json`)
 //! plus the `Monitor` tool as claude-code 2.1.272 declares it, adaptive
-//! thinking, and a `claude-cli/<version>` User-Agent. The fake upstream records
-//! every request it receives, so "the upstream received no request #1" is an
-//! observed count, not an inference.
+//! thinking, a `claude-cli/<version>` User-Agent and the session's pinned
+//! `X-Claude-Code-Session-Id`. With tool search on, the request is the shape
+//! the real claude-code 2.1.272 binary sends (recorded against a fake provider):
+//! no `Monitor` in `tools`, `ToolSearch` and the deferred-tool placeholder
+//! instead, the deferred names announced in a mid-conversation `system`
+//! message, and a trailing `system` message. The fake upstream records every
+//! request it receives, so "the upstream received no request #1" is an observed
+//! count, not an inference.
 //!
 //! @tag notifications
 //! @tag agent-notification-channel
@@ -60,8 +65,20 @@ const PROVIDER_HOST: &str = "api.anthropic.test";
 /// The session every test bootstraps.
 const SESSION: &str = "ses-monitor-bootstrap";
 
-/// The organization the presence check reads under.
+/// The organization the session belongs to; the presence check reads under it.
 const ORG: &str = "00000000-0000-0000-0000-000000000000";
+
+/// The Claude Code conversation id the launcher pinned (`--session-id`).
+const CONVERSATION: &str = "3c7a9f12-5b6e-4d8a-9c01-2e3f4a5b6c7d";
+
+/// The header carrying it.
+const CONVERSATION_HEADER: &str = "x-claude-code-session-id";
+
+/// The header only a Claude Code sub-agent's request carries.
+const SUBAGENT_HEADER: &str = "x-claude-code-agent-id";
+
+/// The deferred-tool announcement heading of claude-code 2.1.272.
+const DEFERRED_HEADING: &str = "The following deferred tools are now available via ToolSearch.";
 
 /// The `ah` binary the bound command names. The tests never run it (the
 /// higher-layer test in `crates/ah-cli/tests/monitor_bootstrap_harness.rs`
@@ -324,9 +341,15 @@ impl ProxiedSession {
         }
     }
 
-    /// POST one Messages request, as Claude Code at `user_agent` sends it.
+    /// POST one Messages request, as the session's own Claude Code at
+    /// `user_agent` sends it.
     async fn send(&self, body: &Value, user_agent: &str) -> reqwest::Response {
         send_with(&self.client, body, user_agent).await
+    }
+
+    /// POST one Messages request with exactly `headers` besides the API key.
+    async fn send_as(&self, body: &Value, headers: &[(&str, &str)]) -> reqwest::Response {
+        send_with_headers(&self.client, body, headers).await
     }
 
     /// Every event the MITM reported since the last call.
@@ -345,16 +368,33 @@ impl Drop for ProxiedSession {
     }
 }
 
+/// POST as the session's own top-level Claude Code conversation: its
+/// User-Agent and the conversation id the launcher pinned.
 async fn send_with(client: &reqwest::Client, body: &Value, user_agent: &str) -> reqwest::Response {
-    client
+    send_with_headers(
+        client,
+        body,
+        &[
+            ("user-agent", user_agent),
+            (CONVERSATION_HEADER, CONVERSATION),
+        ],
+    )
+    .await
+}
+
+async fn send_with_headers(
+    client: &reqwest::Client,
+    body: &Value,
+    headers: &[(&str, &str)],
+) -> reqwest::Response {
+    let mut request = client
         .post(format!("https://{PROVIDER_HOST}/v1/messages?beta=true"))
-        .header("user-agent", user_agent)
         .header("x-api-key", "sk-ant-test")
-        .header("anthropic-version", "2023-06-01")
-        .json(body)
-        .send()
-        .await
-        .expect("send through the MITM")
+        .header("anthropic-version", "2023-06-01");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request.json(body).send().await.expect("send through the MITM")
 }
 
 fn claude_user_agent(version: &str) -> String {
@@ -366,7 +406,8 @@ fn claude_user_agent(version: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// The spec the launcher resolves for a Claude Code session at
-/// `reported_version` — `None` when the record does not verify its stream
+/// `reported_version`, in organization [`ORG`] with the conversation id
+/// [`CONVERSATION`] pinned — `None` when the record does not verify its stream
 /// tool for that version. `database` is the presence-check database (`None`
 /// skips the check).
 fn launcher_spec(
@@ -375,21 +416,35 @@ fn launcher_spec(
     reported_version: &str,
     database: Option<PathBuf>,
 ) -> Option<MonitorBootstrapSpec> {
+    launcher_spec_in(dir, agent, reported_version, database, SESSION, ORG)
+}
+
+/// [`launcher_spec`] for session `session` of organization `org`.
+fn launcher_spec_in(
+    dir: &Path,
+    agent: AgentType,
+    reported_version: &str,
+    database: Option<PathBuf>,
+    session: &str,
+    org: &str,
+) -> Option<MonitorBootstrapSpec> {
     let capability = notification_capability(&agent, Some(reported_version));
-    let binding =
-        HookBinding::new(SESSION, dir.join("ah-home").join("daemon.sqlite")).expect("binding");
+    let binding = HookBinding::new(session, dir.join("ah-home").join("daemon.sqlite"))
+        .and_then(|binding| binding.with_tenant(org))
+        .expect("binding");
     let mut spec = monitor_bootstrap_spec(
         &capability,
         Path::new(AH),
         &binding,
-        Some(dir.join("synthesized-turns.jsonl")),
+        Some(dir.join(session).join("synthesized-turns.jsonl")),
+        Some(CONVERSATION.to_string()),
     )?;
     spec.database = database;
     Some(spec)
 }
 
 fn bootstrap_for(spec: MonitorBootstrapSpec) -> Arc<MonitorBootstrap> {
-    Arc::new(MonitorBootstrap::new(spec, ORG).expect("bootstrap"))
+    Arc::new(MonitorBootstrap::new(spec).expect("bootstrap"))
 }
 
 // ---------------------------------------------------------------------------
@@ -478,6 +533,85 @@ fn title_request() -> Value {
 fn quota_probe() -> Value {
     json!({"model": "claude-haiku-4-5", "max_tokens": 1,
            "messages": [{"role": "user", "content": "quota"}]})
+}
+
+/// The mid-conversation `system` message claude-code 2.1.272 sends after the
+/// prompt, announcing the tools tool search defers (`deferred`, which names
+/// `Monitor` unless the server-side gate is off).
+fn environment_message(deferred: &[&str]) -> Value {
+    let announcement = if deferred.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "{DEFERRED_HEADING} Their schemas are NOT loaded \u{2014} calling them directly will \
+             fail with InputValidationError. Use ToolSearch with query \
+             \"select:<name>[,<name>...]\" to load tool schemas before calling them:\n{}\n\n",
+            deferred.join("\n")
+        )
+    };
+    json!({"role": "system", "content": [{"type": "text", "text": format!(
+        "# Environment\nYou have been invoked in the following environment: \n - Platform: darwin\n\n\
+         {announcement}Available agent types for the Agent tool:\n- claude: Catch-all"
+    )}]})
+}
+
+/// The tools claude-code 2.1.272 declares with tool search on: the deferrable
+/// ones (`Monitor` among them) are absent, `ToolSearch` and the placeholder
+/// stand in.
+fn tool_search_tools() -> Vec<Value> {
+    let mut tools: Vec<Value> = recorded_claude_tools()
+        .into_iter()
+        .filter(|tool| {
+            !matches!(
+                tool["name"].as_str(),
+                Some("WebFetch" | "WebSearch" | "NotebookEdit" | "TaskOutput" | "TaskStop")
+            )
+        })
+        .collect();
+    tools.push(json!({"name": "ToolSearch", "description": "Fetches full schema definitions for deferred tools.",
+        "input_schema": {"type": "object", "properties": {"query": {"type": "string"},
+            "max_results": {"type": "number", "default": 5}}, "required": ["query", "max_results"]}}));
+    tools.push(
+        json!({"name": "DeferredToolPlaceholder", "description": "Placeholder.",
+        "input_schema": {"type": "object", "properties": {}}, "defer_loading": true}),
+    );
+    tools
+}
+
+/// Claude Code 2.1.272's first main-loop turn with tool search on: the prompt,
+/// the environment `system` message announcing `deferred`, and the trailing
+/// token-budget `system` message.
+fn tool_search_first_turn(deferred: &[&str]) -> Value {
+    main_loop_request(
+        true,
+        tool_search_tools(),
+        vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "Fix the failing test."}]}),
+            environment_message(deferred),
+            json!({"role": "system", "content": [{"type": "text",
+                "text": "<total_tokens>1000000 tokens left</total_tokens>"}]}),
+        ],
+    )
+}
+
+/// The request #2 claude-code 2.1.272 sends with tool search on after running
+/// the synthesized call (as recorded from the real binary): the first turn's
+/// messages, the synthesized assistant turn, the tool result, and a fresh
+/// token-budget `system` message.
+fn tool_search_second_turn(synthesized: &Value, result: &str) -> Value {
+    let id = synthesized_tool_use(synthesized)["id"].clone();
+    main_loop_request(
+        true,
+        tool_search_tools(),
+        vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "Fix the failing test."}]}),
+            environment_message(&["CronCreate", "Monitor", "WebFetch"]),
+            json!({"role": "assistant", "content": synthesized["content"].clone()}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": result}]}),
+            json!({"role": "system", "content": [{"type": "text",
+                "text": "<total_tokens>999000 tokens left</total_tokens>"}]}),
+        ],
+    )
 }
 
 /// The request Claude Code sends after running the synthesized call: the
@@ -900,10 +1034,10 @@ async fn test_proxy_first_response_bootstraps_ah_agent_monitor() {
 
 /// When the agent's version is outside the capability record's verified
 /// range, the agent has no background stream-watching tool in the record, the
-/// requesting agent reports a version outside the range, or the request does
-/// not declare the tool (the session-length stream watcher is not offered),
-/// request #1 goes to the upstream untouched and nothing is synthesized or
-/// recorded.
+/// requesting agent reports a version outside the range, or the harness does
+/// not offer the tool (not declared, and — with tool search on — not in the
+/// deferred-tool list, as when the server-side gate is off), request #1 goes to
+/// the upstream untouched and nothing is synthesized or recorded.
 ///
 /// @tag agent-notification-channel
 #[tokio::test]
@@ -948,13 +1082,9 @@ async fn test_unverified_or_non_streaming_agent_skips_bootstrap_cleanly() {
             claude_user_agent(CLAUDE_VERSION),
         ),
         (
-            "the tool is deferred behind tool search",
+            "tool search is on and the deferred-tool list does not name the tool",
             Some(verified()),
-            first_turn(true, {
-                let mut monitor = monitor_tool(true);
-                monitor["defer_loading"] = json!(true);
-                main_loop_tools(Some(monitor))
-            }),
+            tool_search_first_turn(&["CronCreate", "WebFetch"]),
             claude_user_agent(CLAUDE_VERSION),
         ),
     ];
@@ -1354,6 +1484,7 @@ async fn test_managed_proxy_session_is_bootstrapped() {
         headers: HashMap::from([
             ("x-api-key".to_string(), api_key.clone()),
             ("user-agent".to_string(), claude_user_agent(CLAUDE_VERSION)),
+            (CONVERSATION_HEADER.to_string(), CONVERSATION.to_string()),
         ]),
         request_id: "req-test".into(),
     };
@@ -1383,4 +1514,326 @@ async fn test_managed_proxy_session_is_bootstrapped() {
     let text = upstream_text(&forwarded[0]);
     assert!(!text.contains(SYNTHETIC_TOOL_USE_ID_PREFIX), "{text}");
     assert!(text.contains("Monitor started (task b7x2k9"), "{text}");
+}
+
+// ---------------------------------------------------------------------------
+// Follow-up guarantees: deferred tools, the session's own conversation, and
+// per-session organizations
+// ---------------------------------------------------------------------------
+
+/// With tool search on — Claude Code's common case — `Monitor` is deferred: it
+/// is not in the request's `tools` at all, only named in the deferred-tool list
+/// of a mid-conversation `system` message. The harness still runs a call of it
+/// when the input validates against its own schema, so the proxy bootstraps it
+/// from the version-pinned contract (`command`, `description`,
+/// `persistent: true`, `timeout_ms` at the verified maximum, which the record
+/// verified against both schema variants). The request is the shape the real
+/// claude-code 2.1.272 sends, ending in a `system` message. Request #2 goes
+/// upstream folded. A `Monitor` the model has loaded (declared with
+/// `defer_loading: true` and its schema) is bootstrapped from its declared
+/// schema.
+///
+/// @tag agent-notification-channel
+#[tokio::test]
+async fn test_deferred_monitor_is_bootstrapped() {
+    let mut log = TestLog::new("test_deferred_monitor_is_bootstrapped");
+    let user_agent = claude_user_agent(CLAUDE_VERSION);
+
+    // ---- announced, not declared ----
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spec =
+        launcher_spec(dir.path(), AgentType::ClaudeCode, CLAUDE_VERSION, None).expect("verified");
+    let session = ProxiedSession::start(Some(bootstrap_for(spec.clone()))).await;
+    let first = tool_search_first_turn(&["CronCreate", "Monitor", "WebFetch"]);
+    assert!(
+        first["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .all(|tool| tool["name"] != "Monitor"),
+        "the deferred tool is not declared"
+    );
+    let response = session.send(&first, &user_agent).await;
+    assert_eq!(
+        response
+            .headers()
+            .get(SYNTHESIZED_RESPONSE_HEADER)
+            .and_then(|value| value.to_str().ok()),
+        Some(SYNTHESIZED_MONITOR_BOOTSTRAP),
+        "an announced deferred Monitor is bootstrapped"
+    );
+    let body = response.text().await.expect("body");
+    log.record(format!("deferred: request #1 response: {body}"));
+    let message = assemble_anthropic_stream(&body).expect("valid Anthropic SSE");
+    let call = synthesized_tool_use(&message);
+    assert_eq!(call["name"], "Monitor");
+    assert_eq!(
+        call["input"],
+        json!({"command": spec.command, "description": MONITOR_DESCRIPTION,
+               "persistent": true, "timeout_ms": 3_600_000}),
+        "the input is the version-pinned contract's, since no schema was sent"
+    );
+    assert!(
+        session.upstream.requests().is_empty(),
+        "no request #1 upstream"
+    );
+
+    let second = tool_search_second_turn(
+        &message,
+        "Monitor started (task b1, expires in 10m unless the source ends first).",
+    );
+    let _ = session.send(&second, &user_agent).await.text().await;
+    let forwarded = session.upstream.requests();
+    log.record(format!("deferred: upstream received: {forwarded:?}"));
+    assert_eq!(forwarded.len(), 1, "request #2 reaches the provider");
+    let messages = forwarded[0].body["messages"].as_array().expect("messages");
+    let roles: Vec<_> = messages.iter().map(|m| m["role"].as_str().unwrap_or("?")).collect();
+    assert_eq!(
+        roles,
+        ["user", "system", "user", "system"],
+        "the synthesized turn is folded out; the system messages stay in place"
+    );
+    let note = messages[2]["content"][0]["text"].as_str().expect("the note");
+    assert!(
+        note.starts_with("[Agent Harbor]") && note.contains("Monitor started (task b1"),
+        "{note}"
+    );
+    assert!(!upstream_text(&forwarded[0]).contains(SYNTHETIC_TOOL_USE_ID_PREFIX));
+
+    // ---- loaded: declared with defer_loading and its schema ----
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spec =
+        launcher_spec(dir.path(), AgentType::ClaudeCode, CLAUDE_VERSION, None).expect("verified");
+    let session = ProxiedSession::start(Some(bootstrap_for(spec.clone()))).await;
+    let mut loaded = monitor_tool(false);
+    loaded["defer_loading"] = json!(true);
+    let mut tools = tool_search_tools();
+    tools.push(loaded.clone());
+    let first = main_loop_request(
+        true,
+        tools,
+        vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "Fix the failing test."}]}),
+            environment_message(&["CronCreate"]),
+        ],
+    );
+    let response = session.send(&first, &user_agent).await;
+    assert!(
+        response.headers().get(SYNTHESIZED_RESPONSE_HEADER).is_some(),
+        "a loaded deferred Monitor is bootstrapped"
+    );
+    let message =
+        assemble_anthropic_stream(&response.text().await.expect("body")).expect("valid SSE");
+    assert_bootstrap_turn(&message, &spec, &loaded);
+    assert!(
+        synthesized_tool_use(&message)["input"].get("persistent").is_none(),
+        "the declared schema decides: the bounded variant has no persistent"
+    );
+}
+
+/// Only the session's own top-level conversation is bootstrapped, and the
+/// decision is made on its first main-loop request.
+///
+/// - A Claude Code sub-agent's request (`x-claude-code-agent-id`) and a request
+///   of another conversation (a nested `claude` process, its own
+///   `X-Claude-Code-Session-Id`) are forwarded and do not decide anything: the
+///   main loop's first qualifying request is then bootstrapped, exactly once.
+/// - When the main loop's first request does not qualify (here: the harness
+///   offers no `Monitor`), the latch closes: a later sub-agent request, a
+///   request of another conversation, and the main loop's own later qualifying
+///   request are all forwarded, and nothing is recorded.
+///
+/// @tag agent-notification-channel
+#[tokio::test]
+async fn test_only_the_sessions_own_main_loop_is_bootstrapped() {
+    let mut log = TestLog::new("test_only_the_sessions_own_main_loop_is_bootstrapped");
+    let user_agent = claude_user_agent(CLAUDE_VERSION);
+    let qualifying = tool_search_first_turn(&["Monitor"]);
+    let subagent_headers = [
+        ("user-agent", user_agent.as_str()),
+        (CONVERSATION_HEADER, CONVERSATION),
+        (SUBAGENT_HEADER, "a50d7ee7e88a6a0db"),
+    ];
+    let nested_headers = [
+        ("user-agent", user_agent.as_str()),
+        (CONVERSATION_HEADER, "9e8d7c6b-0000-4000-8000-00000000c41d"),
+    ];
+    let synthesized = |response: &reqwest::Response| {
+        response.headers().get(SYNTHESIZED_RESPONSE_HEADER).is_some()
+    };
+
+    // ---- other conversations first: they neither fire nor decide ----
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spec =
+        launcher_spec(dir.path(), AgentType::ClaudeCode, CLAUDE_VERSION, None).expect("verified");
+    let ledger = spec.ledger.clone().expect("ledger");
+    let session = ProxiedSession::start(Some(bootstrap_for(spec))).await;
+    for (case, headers) in [
+        ("a sub-agent's request", &subagent_headers[..]),
+        ("another conversation's request", &nested_headers[..]),
+    ] {
+        let response = session.send_as(&qualifying, headers).await;
+        assert!(!synthesized(&response), "{case} must not be bootstrapped");
+        let _ = response.text().await;
+    }
+    assert_eq!(
+        session.upstream.requests().len(),
+        2,
+        "both are forwarded to the provider"
+    );
+    let main = session.send(&qualifying, &user_agent).await;
+    assert!(
+        synthesized(&main),
+        "the main loop's first qualifying request is bootstrapped"
+    );
+    let _ = main.text().await;
+    let again = session.send(&qualifying, &user_agent).await;
+    assert!(!synthesized(&again), "exactly once");
+    let _ = again.text().await;
+    let records = ledger_records(&ledger);
+    log.record(format!("others first: ledger {records:?}"));
+    assert_eq!(records.len(), 1, "one synthesized turn");
+
+    // ---- a non-qualifying first main-loop request closes the latch ----
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spec =
+        launcher_spec(dir.path(), AgentType::ClaudeCode, CLAUDE_VERSION, None).expect("verified");
+    let ledger = spec.ledger.clone().expect("ledger");
+    let session = ProxiedSession::start(Some(bootstrap_for(spec))).await;
+    let not_offered = tool_search_first_turn(&["CronCreate", "WebFetch"]);
+    let first = session.send(&not_offered, &user_agent).await;
+    assert!(
+        !synthesized(&first),
+        "the first main-loop request does not offer Monitor"
+    );
+    let _ = first.text().await;
+    for (case, headers) in [
+        ("a later sub-agent request", &subagent_headers[..]),
+        (
+            "a later request of another conversation",
+            &nested_headers[..],
+        ),
+    ] {
+        let response = session.send_as(&qualifying, headers).await;
+        assert!(
+            !synthesized(&response),
+            "{case} must never fire the parent's bootstrap"
+        );
+        let _ = response.text().await;
+    }
+    let later = session.send(&qualifying, &user_agent).await;
+    assert!(
+        !synthesized(&later),
+        "the decision was made on Request #1; the main loop's later request is forwarded"
+    );
+    let _ = later.text().await;
+    assert_eq!(
+        session.upstream.requests().len(),
+        4,
+        "every request reached the provider"
+    );
+    assert!(
+        ledger_records(&ledger).is_empty(),
+        "nothing was synthesized or recorded"
+    );
+}
+
+/// One managed proxy serves sessions of many organizations; each session's
+/// bootstrap reads its monitor presence in **its own** organization, which the
+/// launcher put in the spec — never the proxy's environment. Two sessions with
+/// the same session id in organizations A and B, against a database holding a
+/// fresh heartbeat for that id in A only: A's first request is forwarded (its
+/// monitor is attached), B's is bootstrapped. The spec arrives through
+/// `/prepare-session` as JSON, so it is round-tripped through JSON first.
+///
+/// @tag agent-notification-channel
+#[tokio::test]
+async fn test_managed_proxy_consults_each_sessions_own_organization() {
+    use ah_notification_routing::{MonitorPresence, NotificationStore};
+    use llm_api_proxy::proxy::{ExtendedProviderDefinition, ProviderDefinition, ProxyMode};
+    use llm_api_proxy::{LlmApiProxy, ProxyConfig, converters::ApiFormat, proxy::ProxyRequest};
+    const ORG_A: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const ORG_B: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const SHARED_SESSION: &str = "ses-shared-id";
+    let mut log = TestLog::new("test_managed_proxy_consults_each_sessions_own_organization");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = dir.path().join("daemon.sqlite");
+    let store = NotificationStore::open_at_url(&format!("sqlite:{}", database.display()))
+        .await
+        .expect("migrate the notification schema");
+    MonitorPresence::new(store.pool().clone())
+        .heartbeat(ORG_A, SHARED_SESSION, 0, chrono::Utc::now())
+        .await
+        .expect("heartbeat");
+
+    let upstream = FakeUpstream::start().await;
+    let proxy = LlmApiProxy::new(ProxyConfig::default()).await.expect("proxy");
+    let tools = main_loop_tools(Some(monitor_tool(true)));
+    let mut answers = Vec::new();
+    for (org, api_key) in [(ORG_A, "sk-session-org-a"), (ORG_B, "sk-session-org-b")] {
+        proxy
+            .prepare_session_extended(
+                api_key.to_string(),
+                vec![ExtendedProviderDefinition {
+                    provider: ProviderDefinition {
+                        name: "anthropic".into(),
+                        base_url: format!("http://{}", upstream.addr),
+                        headers: HashMap::from([("x-api-key".into(), "sk-ant-upstream".into())]),
+                        auth_mode: Default::default(),
+                        browser_backend: None,
+                    },
+                    alternate_credentials: vec![],
+                    dynamic_credential_source: None,
+                }],
+                vec![],
+                "anthropic".into(),
+                false,
+            )
+            .await
+            .expect("prepare the session");
+        let spec = launcher_spec_in(
+            &dir.path().join(org),
+            AgentType::ClaudeCode,
+            CLAUDE_VERSION,
+            Some(database.clone()),
+            SHARED_SESSION,
+            org,
+        )
+        .expect("verified");
+        let wire: MonitorBootstrapSpec =
+            serde_json::from_value(serde_json::to_value(&spec).expect("encode")).expect("decode");
+        assert_eq!(wire.org_id, org, "the organization travels in the spec");
+        proxy
+            .register_monitor_bootstrap(api_key.to_string(), wire)
+            .await
+            .expect("register");
+        let response = proxy
+            .proxy_request(ProxyRequest {
+                client_format: ApiFormat::Anthropic,
+                mode: ProxyMode::Live,
+                streaming: false,
+                payload: first_turn(false, tools.clone()),
+                headers: HashMap::from([
+                    ("x-api-key".to_string(), api_key.to_string()),
+                    ("user-agent".to_string(), claude_user_agent(CLAUDE_VERSION)),
+                    (CONVERSATION_HEADER.to_string(), CONVERSATION.to_string()),
+                ]),
+                request_id: format!("req-{org}"),
+            })
+            .await
+            .expect("proxied");
+        let bootstrapped = response.headers.contains_key(SYNTHESIZED_RESPONSE_HEADER);
+        log.record(format!("{org}: bootstrapped={bootstrapped}"));
+        answers.push((org, bootstrapped));
+    }
+    assert_eq!(
+        answers,
+        [(ORG_A, false), (ORG_B, true)],
+        "A's attached monitor suppresses only A's bootstrap; B is looked up in B"
+    );
+    assert_eq!(
+        upstream.requests().len(),
+        1,
+        "only A's request reached the provider"
+    );
 }

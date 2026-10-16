@@ -704,10 +704,11 @@ instruction, the LLM API proxy performs a **first-response monitor bootstrap**
 on the session's first main-loop request whenever the agent's version-pinned
 capability record declares a background stream-watching tool:
 
-1. **Intercept Request #1**: When the third-party agent sends its first
-   qualifying LLM request for the session through `llm-api-proxy`, and the
-   session's own monitor is not already attached, the proxy checks the
-   request's declared `tools` against the agent's capability record.
+1. **Intercept Request #1**: When the session's own top-level agent loop sends
+   its first LLM request through `llm-api-proxy`, and the session's own
+   monitor is not already attached, the proxy checks that the harness offers
+   the tool the agent's capability record names — declared in `tools`, or
+   announced as deferred behind tool search.
 2. **Return a synthetic monitor-launch turn**: Instead of forwarding Request #1
    to the upstream LLM provider, the proxy returns a synthetic assistant
    response in the provider's wire format — an SSE stream when the request
@@ -733,10 +734,10 @@ agent keeps working. The synthesized call fills `command` (the bound monitor
 command), `description`, `persistent: true` when the tool declares it, and
 `timeout_ms` at the schema's maximum. Claude Code's defaulted fields are
 required in the schema it emits. Without `persistent`, Claude Code caps the
-watch at 30 minutes, notifies at expiry, and lets the model re-arm it. The note
-below tells the model to re-arm with `--since`. The record also states
-whether the agent can act on monitor output **while a foreground command is in
-flight**. For Claude Code it cannot: monitor events have priority `next` and wait
+watch at 30 minutes (10 in the `--print` runs observed), notifies at expiry,
+and lets the model re-arm it. The note below tells the model to re-arm with
+`--since`. The record also states whether the agent can act on monitor output
+**while a foreground command is in flight**. For Claude Code it cannot: monitor events have priority `next` and wait
 until the running tool batch returns; only priority `now` interrupts a turn. That
 fact is what `[anti_halting.process_timeouts] mode = "auto"` resolves against
 ([Agent-Anti-Halting.md](Agent-Anti-Halting.md#process-timeout-delivery-and-periodic-backoff)).
@@ -744,25 +745,52 @@ The other surveyed background facilities do not qualify, because their output
 does not reach the model as it arrives
 (§ "Background stream-watching tools (M9)").
 
-**Which requests.** A request is bootstrapped only when all of these hold:
+**Which requests.** The bootstrap belongs to one conversation, the session's
+own top-level agent loop. A sub-agent the agent starts, or a nested agent
+process that inherited the proxy's environment, sends requests through the same
+proxy, and a monitor started for one of them would be bound to the session's id
+and would claim its presence. So the proxy first asks whether a request could be
+the session's Request #1 at all — a **candidate**:
+
+- its `User-Agent` names the agent;
+- it carries no sub-agent marker (Claude Code sets `x-claude-code-agent-id` on
+  every request a sub-agent makes, and only then);
+- its conversation header names the conversation the launcher pinned
+  (`X-Claude-Code-Session-Id`, which `ah agent start` sets with
+  `--session-id`; a nested `claude` process has its own id);
+- it declares tools. Claude Code's side requests — session-title generation,
+  the quota probe — declare none.
+
+The **first** candidate is Request #1, and the decision is made on it once,
+under one atomic latch. It is answered when the session's own monitor is not
+attached and it **qualifies**:
 
 - its `User-Agent` names the agent at a version inside the verified range. The
   proxy re-checks this per request rather than trusting the launch-time probe
   alone.
-- it declares the tool with a schema the contract fills, and not deferred
-  behind tool search (`defer_loading`).
+- the harness offers the tool. Either the request declares it with a schema the
+  contract fills — also when it is marked `defer_loading` because the model
+  loaded it — or, with tool search on, the request declares the search tool
+  (`ToolSearch`) and lists the tool under "The following deferred tools are now
+  available via ToolSearch." In the second case no schema is sent, and the call
+  carries the version-pinned input (`command`, `description`, `persistent:
+true`, `timeout_ms` 3600000) that the capability record verified against every
+  schema variant of its range (§ "Background stream-watching tools (M9)").
 - its `tool_choice` allows the call.
 - it is not constrained to structured output.
-- its conversation ends with a user turn.
+- its last message other than a mid-conversation `system` message is a user
+  turn. Claude Code 2.1.272 usually ends a request with `system` messages (the
+  environment block, the token budget).
 
-Claude Code's side requests — session-title generation and the quota probe —
-declare no tools and pass through untouched. One atomic latch per session means
-exactly one of several concurrent qualifying requests is answered. The latch never
-re-arms in that proxy, because a second bootstrap would put a tool call into the
-middle of the agent's work.
+A Request #1 that does not qualify closes the latch all the same: the session is
+not bootstrapped, and no later request — a sub-agent's, another conversation's,
+or the main loop's own — can fire it. The latch never re-arms in that proxy,
+because a second bootstrap would put a tool call into the middle of the agent's
+work.
 
 **No monitor attached.** Before firing, the proxy reads the session's presence
-record (§ "The command"). A fresh heartbeat from the session's own monitor —
+record (§ "The command") in the session's own organization, which the spec
+names. A fresh heartbeat from the session's own monitor —
 after a proxy restart, say — means no bootstrap. A database the proxy cannot
 read cannot prove a monitor, so the proxy assumes none: the bootstrap is at most
 once, and a session with no monitor is the failure this exists to prevent.
@@ -771,10 +799,34 @@ once, and a session with no monitor is the failure this exists to prevent.
 `AH_SESSION_ID=<id> <ah> agent monitor --session=<id> --database=<path>`, every
 word shell-quoted. The session and database are resolved by `ah agent start`
 before its environment scrub, exactly as for the notification hook
-(§ "Hook-mediated delivery"). The organization comes from `AH_TENANT_ID`, as for
-every in-session reader. Setting `AH_SESSION_ID` makes the monitor the session's
-own reader whatever the launch path left in the agent's environment, so it
-records presence.
+(§ "Hook-mediated delivery"). The monitor's organization comes from
+`AH_TENANT_ID`, as for every in-session reader, and the spec carries the same
+organization for the proxy (below). Setting `AH_SESSION_ID` makes the monitor the
+session's own reader whatever the launch path left in the agent's environment,
+so it records presence.
+
+**Launching the agent for it.** `ah agent start` launches an armed Claude Code
+session with two additions, and nothing broader:
+
+- `--session-id <uuid>`, a fresh id the launcher mints and puts in the spec, so
+  the proxy knows the session's own conversation before its first request.
+- One allow rule, `Bash(<the bound command>)`, passed for the agent process
+  only, through `--settings`, and never written into a settings file. Claude
+  Code checks a `Monitor` command against its Bash permission rules, so in the
+  default permission mode the synthesized call would ask, and under `--print`
+  would be denied ("This command requires approval"). The rule is an exact
+  match with no `:*` wildcard, so it admits that one command string and no
+  other. Its content is escaped as Claude Code serializes rules (`\` `\(`
+  `\)`). It travels in a settings document because the `--allowedTools` list
+  parser cuts a rule at a `)` inside its content. A `Monitor(...)` rule is not
+  consulted. No file holds it because neither HOME is the session's own: an
+  isolated launch runs in the Agent Harbor-managed agent home that every
+  isolated session of that agent shares, where a written rule would outlive the
+  session and keep admitting its command, and a concurrent launch would
+  overwrite it (Claude Code reloads a changed settings file); the user's own
+  HOME is never written. `ah agent start` currently also passes
+  `--dangerously-skip-permissions`, but managed settings can disable bypass
+  mode, and the rule must hold without it.
 
 **What the provider is sent: the fold.** The provider never produced the
 synthetic turn, and it is not forwarded as if it had. Before any request carrying
@@ -820,7 +872,17 @@ is never reported as an LLM API call or as model tool use.
 - the managed proxy (`ah agent start --llm-api-proxy-url`), where the launcher
   hands the spec to `/prepare-session` as `monitor_bootstrap`. The spec arrives
   over the network, so the proxy accepts its ledger only at an absolute path,
-  without `.` or `..` components, named `synthesized-turns.jsonl`.
+  without `.` or `..` components, named `synthesized-turns.jsonl`. One managed
+  proxy serves sessions of many organizations, so it reads presence in the
+  spec's `org_id`, never in its own environment. A session id means something
+  only inside its organization (the M1/M2 tenancy rule). `/prepare-session` is
+  unauthenticated, so a local caller can name any organization, session and
+  database. The bootstrap still answers only requests that carry the API key
+  registered with it, and the lookup is read-only. The caller can therefore
+  change nothing but whether its own session is bootstrapped. It can learn one
+  bit per registered session: whether that `(organization, session)` has a
+  fresh heartbeat in a database the proxy can read. The caller-named database
+  path already exposed that.
 
 `ah agent start` resolves the spec
 (`ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec`) from the capability
@@ -836,9 +898,10 @@ through a proxy and its session is not bootstrapped. That is the boundary of
 this mechanism, not unfinished work: next-turn TUI injection (M6) is the
 delivery path designed for sessions without a proxy. Inside a proxied session the
 bootstrap still needs the agent to offer the tool. The provider gates Claude
-Code's `Monitor` server-side (`tengu_amber_sentinel`, default off) and defers it
-behind tool search when that is on (§ "Background stream-watching tools (M9)").
-An agent with no qualifying tool has nothing to call.
+Code's `Monitor` server-side (`tengu_amber_sentinel`, default off). With the gate
+off the tool is neither declared nor announced. Tool search deferring it is no
+obstacle (§ "Background stream-watching tools (M9)"). An agent with no
+qualifying tool has nothing to call.
 
 The in-VM capture listener (`AH_IN_VM_MITM_ENABLE`) gets no bootstrap, only the
 fold. The in-VM executor binds no notification queue to the agent it starts:
@@ -1171,10 +1234,19 @@ the shipped bundle at the version the dev shell pins:
 | Copilot CLI | 1.0.78  | `bash` `mode: "async"`                                           | Only on completion; polling `read_bash`                                                                                                                  | no                        |
 
 Claude Code's `Monitor` is gated server-side (`tengu_amber_sentinel`, default
-off) and deferred behind tool search when that is on. A verified version is
-therefore necessary but not sufficient: the proxy bootstraps only a request that
-actually declares the tool. None of these agents acts on background output while a
-foreground command is in flight. Claude Code holds monitor events until the running
+off). A verified version is therefore necessary but not sufficient: the proxy
+bootstraps only a request that offers the tool. When tool search is on, Claude
+Code defers `Monitor` (`shouldDefer`). The tool is then left out of `tools` until
+the model loads it, and only its name is listed in the deferred-tool
+announcement. Claude Code still runs a call of a deferred tool by name: it finds
+the tool in its whole pool and validates the input with the tool's own schema.
+Deferral only adds a hint when that validation fails. Its two schema variants
+both accept the contract's input: the session-length variant is a strict object
+with `persistent`, and the bounded one (`tengu_breezy_crescent`) is a plain
+object that strips `persistent`. That was observed with the real 2.1.140,
+2.1.200, 2.1.240, 2.1.272 and 2.1.300 binaries against a fake provider, so the
+proxy bootstraps an announced deferred `Monitor` too. None of these agents acts
+on background output while a foreground command is in flight. Claude Code holds monitor events until the running
 tool batch returns, and that is the record's answer to the question
 `[anti_halting.process_timeouts] mode = "auto"` asks.
 

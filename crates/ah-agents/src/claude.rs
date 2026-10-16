@@ -747,6 +747,16 @@ impl ClaudeAgent {
         }
     }
 
+    /// An adapter that launches the Claude Code binary at `binary_path`
+    /// rather than the one [`Self::new`] resolves — for a caller that has
+    /// already chosen the binary, such as a test that must run the version the
+    /// dev shell pins.
+    pub fn with_binary_path(binary_path: impl Into<String>) -> Self {
+        Self {
+            binary_path: binary_path.into(),
+        }
+    }
+
     /// Retrieve Claude Code credentials from platform-specific sources
     ///
     /// Both macOS and Linux: reads from `~/.claude.json`, `~/.claude/.credentials.json`,
@@ -1219,14 +1229,18 @@ impl AgentExecutor for ClaudeAgent {
                 None => hook_settings = Some(observer),
             }
         }
-        if let Some(settings) = &hook_settings {
-            let settings_json = serde_json::to_string_pretty(&settings).map_err(|e| {
-                AgentError::ConfigCreationFailed(format!(
-                    "Failed to serialize Claude settings.json: {}",
-                    e
-                ))
-            })?;
+        // Settings scoped to this process alone, passed through `--settings`:
+        // the hooks above in host-home mode, and the monitor bootstrap's allow
+        // rule below in every mode.
+        let mut process_settings: Option<serde_json::Value> = None;
+        if let Some(settings) = hook_settings {
             if using_custom_home {
+                let settings_json = serde_json::to_string_pretty(&settings).map_err(|e| {
+                    AgentError::ConfigCreationFailed(format!(
+                        "Failed to serialize Claude settings.json: {}",
+                        e
+                    ))
+                })?;
                 let claude_dir = config.home_dir.join(".claude");
                 tokio::fs::create_dir_all(&claude_dir).await.map_err(|e| {
                     AgentError::ConfigCreationFailed(format!(
@@ -1242,8 +1256,44 @@ impl AgentExecutor for ClaudeAgent {
                     ))
                 })?;
             } else {
-                session_only_settings = Some(settings_json);
+                process_settings = Some(settings);
             }
+        }
+        // Agent Notification Channel M9: the LLM API proxy answers this
+        // session's first request with a `Monitor` call on the bound
+        // `ah agent monitor` command, and Claude Code checks a `Monitor` command
+        // against its **Bash** permission rules. In the default permission mode
+        // that call would prompt — and under `--print`, be denied outright — so
+        // the session is allowed exactly that one command, by one exact rule.
+        //
+        // The rule is passed for this process only (`--settings`) and never
+        // written into a settings file, whichever HOME this is. An isolated
+        // launch's HOME is the AH-managed agent home that every isolated
+        // session of this agent shares (`ah agent start`'s
+        // `managed_agent_home_path`): a rule written there would outlive the
+        // session and keep allowing its command in later sessions, and a
+        // concurrent launch would overwrite it — Claude Code reloads a changed
+        // settings file — taking it away from this session before its call is
+        // checked. The user's real HOME is never written at all. A settings
+        // document rather than `--allowedTools`, whose list parser cuts a rule
+        // at a `)` inside its content. Nothing broader is allowed.
+        if let Some(rule) = config
+            .monitor_bootstrap
+            .as_ref()
+            .and_then(|launch| launch.permission_allow_rule())
+        {
+            add_permission_allow_rule(
+                process_settings.get_or_insert_with(|| serde_json::json!({})),
+                rule,
+            );
+        }
+        if let Some(settings) = &process_settings {
+            session_only_settings = Some(serde_json::to_string_pretty(settings).map_err(|e| {
+                AgentError::ConfigCreationFailed(format!(
+                    "Failed to serialize Claude --settings: {}",
+                    e
+                ))
+            })?);
         }
 
         // The variables are `crate::llm_credentials`' role table for `claude`,
@@ -1383,6 +1433,20 @@ impl AgentExecutor for ClaudeAgent {
             cmd.arg(model);
         }
 
+        // Agent Notification Channel M9: start the conversation under the id
+        // the launcher pinned, which every request then carries as
+        // `X-Claude-Code-Session-Id` — how the LLM API proxy tells this
+        // session's own top-level conversation from a sub-agent's or a nested
+        // `claude` process's, and bootstraps only it.
+        if let Some(conversation_id) = config
+            .monitor_bootstrap
+            .as_ref()
+            .and_then(|launch| launch.conversation_id.as_deref())
+        {
+            cmd.arg("--session-id");
+            cmd.arg(conversation_id);
+        }
+
         // The dedicated system-prompt channel
         // (`specs/Configuration.md` § "System Prompt Modes & Delivery
         // Channels"). Claude Code is the adapter that has both flags, which is
@@ -1424,7 +1488,8 @@ impl AgentExecutor for ClaudeAgent {
             }
         }
 
-        // Host-home snapshot hook: scoped to this process (see above).
+        // Process-scoped settings: the host-home hooks and the monitor
+        // bootstrap's allow rule (see above).
         if let Some(settings_json) = &session_only_settings {
             cmd.arg("--settings");
             cmd.arg(settings_json);
@@ -1835,6 +1900,27 @@ impl CredentialAcquirer for ClaudeAgent {
                  ~/.claude/.credentials.json or ~/.config/claude/.credentials.json"
                     .to_string(),
             )),
+        }
+    }
+}
+
+/// Add `rule` to the `permissions.allow` list of a Claude Code settings
+/// document (<https://code.claude.com/docs/en/settings>, "Permission settings"),
+/// creating the list when absent and never adding a rule twice. Only the allow
+/// list is touched: no permission mode, deny or ask rule changes.
+fn add_permission_allow_rule(settings: &mut serde_json::Value, rule: String) {
+    let Some(settings) = settings.as_object_mut() else {
+        return;
+    };
+    let permissions = settings.entry("permissions").or_insert_with(|| serde_json::json!({}));
+    let Some(permissions) = permissions.as_object_mut() else {
+        return;
+    };
+    let allow = permissions.entry("allow").or_insert_with(|| serde_json::json!([]));
+    if let Some(allow) = allow.as_array_mut() {
+        let rule = serde_json::Value::String(rule);
+        if !allow.contains(&rule) {
+            allow.push(rule);
         }
     }
 }
@@ -2311,6 +2397,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         };
 
         // This should fail because no credentials are available
@@ -2373,6 +2460,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2500,6 +2588,7 @@ mod tests {
                 system_prompt: None,
                 compaction: None,
                 notification_hook: None,
+                monitor_bootstrap: None,
             })
             .await
             .unwrap();
@@ -2676,6 +2765,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2742,6 +2832,7 @@ mod tests {
                 system_prompt: None,
                 compaction: None,
                 notification_hook: None,
+                monitor_bootstrap: None,
             };
             let inherited_config = config.clone();
             let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2823,6 +2914,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2894,6 +2986,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2961,6 +3054,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         };
 
         let _cmd = agent.prepare_launch(config).await.unwrap();
@@ -3003,6 +3097,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         }
     }
 
@@ -3256,6 +3351,157 @@ mod tests {
         assert!(settings["hooks"]["PreCompact"].is_array(), "{settings}");
         assert!(settings["hooks"]["PostCompact"].is_array(), "{settings}");
         assert!(settings["hooks"].get("PostToolUse").is_none());
+    }
+
+    /// Agent Notification Channel M9: a launch armed for the proxy's monitor
+    /// bootstrap starts the conversation under the pinned id and allows
+    /// **exactly** the bootstrapped `ah agent monitor` command — one exact
+    /// `Bash(<command>)` allow rule, the rule Claude Code checks a `Monitor`
+    /// command against — for this process only, through `--settings`, whether
+    /// the HOME is isolated (the AH-managed agent home every isolated session
+    /// shares, whose settings file keeps only the hooks) or the user's own; no
+    /// settings file ever holds the rule. No other permission changes, no
+    /// wildcard, no `Monitor` rule; and an unarmed launch gets neither the rule
+    /// nor `--session-id`.
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_monitor_bootstrap_allows_exactly_the_bound_command() {
+        use crate::notification_capability::{
+            HookBinding, MonitorBootstrapLaunch, monitor_bootstrap_spec, notification_capability,
+        };
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let real_home = TempDir::new().unwrap();
+        let session_home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let _home_guard = EnvVarGuard::set_home(real_home.path());
+        let _keychain_guard = EnvVarGuard::set("AH_DISABLE_KEYCHAIN_FALLBACK", "1");
+        let _anthropic_guard = EnvVarGuard::set("ANTHROPIC_API_KEY", "test-key");
+        let _recorder_guard = EnvVarGuard::remove("AH_RECORDER_IPC_SOCKET");
+
+        // The launch requirements exactly as the launcher derives them from
+        // the capability record, for an `ah` whose path needs rule escaping.
+        let capability = notification_capability(&ah_core::AgentType::ClaudeCode, Some("2.1.272"));
+        let binding = HookBinding::new("ses_m9", "/var/lib/ah home/daemon.sqlite")
+            .and_then(|binding| binding.with_tenant("org_m9"))
+            .unwrap();
+        let conversation = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+        let spec = monitor_bootstrap_spec(
+            &capability,
+            Path::new("/opt/ah (dev)/bin/ah"),
+            &binding,
+            None,
+            Some(conversation.to_string()),
+        )
+        .expect("claude-code 2.1.272 is verified");
+        let launch = MonitorBootstrapLaunch::for_spec(&capability, &spec);
+        let expected_rule = format!(
+            "Bash({})",
+            spec.command.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)")
+        );
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let args_of = |cmd: &tokio::process::Command| -> Vec<String> {
+            cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        let assert_exactly_the_rule = |settings: &serde_json::Value, variant: &str| {
+            assert_eq!(
+                settings["permissions"],
+                serde_json::json!({"allow": [expected_rule]}),
+                "{variant}: exactly one allow rule and no other permission setting: {settings}"
+            );
+            let rule = settings["permissions"]["allow"][0].as_str().unwrap();
+            assert!(
+                rule.starts_with("Bash(AH_SESSION_ID=ses_m9 ") && !rule.contains('*'),
+                "{variant}: an exact Bash rule for the bound command: {rule}"
+            );
+        };
+        let assert_pinned = |args: &[String], variant: &str| {
+            let at = args
+                .iter()
+                .position(|a| a == "--session-id")
+                .unwrap_or_else(|| panic!("{variant}: no --session-id in {args:?}"));
+            assert_eq!(args[at + 1], conversation, "{variant}");
+            if let Some(separator) = args.iter().position(|a| a == "--") {
+                assert!(
+                    at < separator,
+                    "{variant}: --session-id after the prompt separator"
+                );
+            }
+        };
+
+        let process_settings = |args: &[String], variant: &str| -> serde_json::Value {
+            let at = args
+                .iter()
+                .position(|a| a == "--settings")
+                .unwrap_or_else(|| panic!("{variant}: no --settings in {args:?}"));
+            serde_json::from_str(&args[at + 1]).unwrap()
+        };
+        let read_settings = |home: &Path| -> Option<serde_json::Value> {
+            let path = home.join(".claude").join("settings.json");
+            let text = std::fs::read_to_string(path).ok()?;
+            Some(serde_json::from_str(&text).unwrap())
+        };
+
+        // Isolated HOME, with the snapshot hook: the hooks go into the HOME's
+        // settings file, the rule only into this process's --settings — the
+        // isolated HOME is shared by every isolated session of the agent.
+        let mut config = snapshot_hook_launch_config(session_home.path(), work.path());
+        config.monitor_bootstrap = Some(launch.clone());
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let written = read_settings(session_home.path()).expect("the hooks' settings file");
+        assert!(written["hooks"]["PostToolUse"].is_array(), "{written}");
+        assert!(
+            written.get("permissions").is_none(),
+            "isolated HOME: the rule is never written into the shared agent home: {written}"
+        );
+        let args = args_of(&cmd);
+        let settings = process_settings(&args, "isolated HOME");
+        assert_exactly_the_rule(&settings, "isolated HOME");
+        assert!(
+            settings.get("hooks").is_none(),
+            "isolated HOME: the hooks stay in the settings file: {settings}"
+        );
+        assert_pinned(&args, "isolated HOME");
+
+        // Isolated HOME without any hook: no settings file is written at all.
+        let bare_home = TempDir::new().unwrap();
+        let mut config = snapshot_hook_launch_config(bare_home.path(), work.path());
+        config.snapshot_cmd = None;
+        config.monitor_bootstrap = Some(launch.clone());
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        assert_eq!(read_settings(bare_home.path()), None);
+        let args = args_of(&cmd);
+        let settings = process_settings(&args, "isolated HOME, no hooks");
+        assert_exactly_the_rule(&settings, "isolated HOME, no hooks");
+        assert!(settings.get("hooks").is_none(), "{settings}");
+
+        // The user's real HOME: the hooks and the rule together, through
+        // --settings, never written into the real settings file.
+        let mut config = snapshot_hook_launch_config(real_home.path(), work.path());
+        config.monitor_bootstrap = Some(launch.clone());
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        assert_eq!(read_settings(real_home.path()), None);
+        let args = args_of(&cmd);
+        let settings = process_settings(&args, "host HOME");
+        assert_exactly_the_rule(&settings, "host HOME");
+        assert!(settings["hooks"]["PostToolUse"].is_array(), "{settings}");
+        assert_pinned(&args, "host HOME");
+
+        // Not armed: no rule anywhere, no pinned conversation.
+        let plain_home = TempDir::new().unwrap();
+        let cmd = agent
+            .prepare_launch(snapshot_hook_launch_config(plain_home.path(), work.path()))
+            .await
+            .unwrap();
+        let written = read_settings(plain_home.path()).expect("the hooks' settings file");
+        assert!(written.get("permissions").is_none(), "{written}");
+        let args = args_of(&cmd);
+        assert!(!args.iter().any(|a| a == "--settings"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--session-id"));
     }
 
     /// Verifies status reports unavailable when Claude CLI is not found.
@@ -3847,6 +4093,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -3922,6 +4169,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -3986,6 +4234,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4059,6 +4308,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4149,6 +4399,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4203,6 +4454,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4376,6 +4628,7 @@ mod tests {
                 system_prompt: None,
                 compaction: None,
                 notification_hook: None,
+                monitor_bootstrap: None,
             })
             .await
             .expect("prepare_launch");

@@ -20,7 +20,15 @@
 //! into one [`MonitorBootstrapSpec`] per session and hands it to the proxy.
 //! The proxy therefore never needs its own copy of the record; it re-checks
 //! only what can change per request (the requesting agent's `User-Agent`
-//! version, and whether the request actually declares the tool).
+//! version, whether the request comes from the session's own top-level
+//! conversation, and whether the harness actually offers the tool — declared
+//! in the request's `tools`, or announced as deferred behind tool search).
+//!
+//! The spec also carries the session's **organization**. A session id means
+//! something only inside its organization (the M1/M2 tenancy rule), and the
+//! managed proxy serves sessions of every organization from one process, so
+//! the organization travels per session from the launcher — which
+//! authenticated it — rather than being read from the proxy's own environment.
 
 use std::path::PathBuf;
 
@@ -61,6 +69,17 @@ pub const SYNTHESIZED_MONITOR_BOOTSTRAP: &str = "monitor-bootstrap";
 /// request-capture directory when the spec names no ledger of its own.
 pub const SYNTHESIZED_TURN_LEDGER_FILE: &str = "synthesized-turns.jsonl";
 
+/// Every request header a capability record row names as a harness
+/// conversation-identity header ([`HarnessConversation`]), lower case.
+///
+/// The managed proxy reduces a request's headers to the few it acts on before
+/// routing it; it keeps these so the bootstrap can tell the session's own
+/// conversation from a sub-agent's or another process's. The capability record
+/// (`ah_agents::notification_capability`) asserts that every header its rows
+/// name is listed here, so the two cannot drift apart.
+pub const CONVERSATION_IDENTITY_HEADERS: &[&str] =
+    &["x-claude-code-session-id", "x-claude-code-agent-id"];
+
 /// A background stream-watching tool, as the agent declares it in the
 /// request's `tools`: the tool the synthesized call invokes and the input
 /// fields it fills.
@@ -91,6 +110,51 @@ pub struct StreamWatchToolContract {
     pub deadline_max_ms: u64,
 }
 
+/// How the agent harness advertises a tool it **defers behind tool search**,
+/// whose schema the request then does not carry.
+///
+/// Claude Code defers `Monitor` (`shouldDefer`) whenever its tool search is
+/// on: the tool is left out of the request's `tools` until the model loads it
+/// with the search tool, and its name is listed under [`Self::heading`] in a
+/// text block of the conversation. The harness still runs a call of the tool by
+/// name, validating the input against the tool's own schema — deferral only
+/// adds a hint when that validation fails — and the synthesized call never
+/// reaches the provider (it is folded out). So the proxy may synthesize the
+/// call for an announced deferred tool, filling the input from the
+/// version-pinned contract, which the capability record states validates
+/// against every schema variant of its verified range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferredToolAnnouncement {
+    /// The harness's tool-search tool, which a request declares in `tools`
+    /// whenever deferral is on (`ToolSearch`).
+    pub search_tool: String,
+    /// The text that opens the list of deferred tool names, one name per
+    /// following line, up to the first blank line.
+    pub heading: String,
+}
+
+/// How a request names the **harness conversation** it belongs to, so the
+/// proxy bootstraps only the session's own top-level conversation — never a
+/// sub-agent's request, nor a request from another agent process that shares
+/// the proxy's environment.
+///
+/// For Claude Code: every request carries `X-Claude-Code-Session-Id`, the
+/// process's session id (which `--session-id` pins at launch); a request a
+/// sub-agent (the `Agent`/`Task` tool) makes also carries
+/// `x-claude-code-agent-id`; a nested `claude` process has its own session id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessConversation {
+    /// The request header carrying the harness's conversation id, lower case.
+    pub session_header: String,
+    /// The request header a harness sets only on its sub-agents' requests,
+    /// lower case.
+    pub subagent_header: String,
+    /// The conversation id the launcher started the agent under. `None` when
+    /// it pinned none: the session's first main-loop request is then taken as
+    /// its own.
+    pub pinned_id: Option<String>,
+}
+
 /// One session's monitor bootstrap, resolved by the launcher from the agent's
 /// capability record and handed to the proxy (`raw-tls-mitm-launch
 /// --monitor-bootstrap`, or the `monitor_bootstrap` field of a proxy
@@ -111,8 +175,22 @@ pub struct MonitorBootstrapSpec {
     pub user_agent_product: String,
     /// The tool the synthesized call invokes.
     pub tool: StreamWatchToolContract,
+    /// How the harness announces the tool when it defers it behind tool
+    /// search; `None` when it never does, and an undeclared tool is then not
+    /// offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_deferral: Option<DeferredToolAnnouncement>,
+    /// How a request names its harness conversation; `None` when the agent's
+    /// requests carry no such identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<HarnessConversation>,
     /// The Agent Harbor session the monitor streams.
     pub session_id: String,
+    /// The organization the session belongs to, which the session id is
+    /// interpreted in: the presence check reads `(org_id, session_id)`. Named
+    /// by the launcher from the organization it authenticated, never derived
+    /// from a proxy's own environment.
+    pub org_id: String,
     /// The daemon database holding the session's queue, consulted for a
     /// monitor that is already attached. `None` skips that check.
     pub database: Option<PathBuf>,
@@ -133,6 +211,8 @@ pub enum InvalidMonitorBootstrapSpec {
     BlankField(&'static str),
     /// The verified range does not parse or is reversed.
     Range(String),
+    /// A conversation-identity header name is not a lower-case HTTP token.
+    HeaderName(String),
 }
 
 impl std::fmt::Display for InvalidMonitorBootstrapSpec {
@@ -148,6 +228,11 @@ impl std::fmt::Display for InvalidMonitorBootstrapSpec {
                     "monitor bootstrap spec has an unusable verified range: {range}"
                 )
             }
+            Self::HeaderName(name) => write!(
+                f,
+                "monitor bootstrap spec names {name:?} as a request header, which is not a \
+                 lower-case HTTP header name"
+            ),
         }
     }
 }
@@ -165,10 +250,33 @@ impl MonitorBootstrapSpec {
             ("tool.command_field", &self.tool.command_field),
             ("tool.description_field", &self.tool.description_field),
             ("session_id", &self.session_id),
+            ("org_id", &self.org_id),
             ("command", &self.command),
         ] {
-            if value.is_empty() || value.trim() != value {
+            if is_blank_or_padded(value) {
                 return Err(InvalidMonitorBootstrapSpec::BlankField(field));
+            }
+        }
+        if let Some(deferral) = &self.tool_deferral {
+            for (field, value) in [
+                ("tool_deferral.search_tool", &deferral.search_tool),
+                ("tool_deferral.heading", &deferral.heading),
+            ] {
+                if is_blank_or_padded(value) {
+                    return Err(InvalidMonitorBootstrapSpec::BlankField(field));
+                }
+            }
+        }
+        if let Some(conversation) = &self.conversation {
+            for name in [&conversation.session_header, &conversation.subagent_header] {
+                if !is_lower_case_header_name(name) {
+                    return Err(InvalidMonitorBootstrapSpec::HeaderName(name.clone()));
+                }
+            }
+            if conversation.pinned_id.as_deref().is_some_and(is_blank_or_padded) {
+                return Err(InvalidMonitorBootstrapSpec::BlankField(
+                    "conversation.pinned_id",
+                ));
             }
         }
         let first = crate::agent_version::parse_agent_version(&self.verified_first);
@@ -180,6 +288,16 @@ impl MonitorBootstrapSpec {
                 self.verified_first, self.verified_last
             ))),
         }
+    }
+
+    /// Whether the request's `User-Agent` names this spec's agent at all (with
+    /// a version, in range or not). A request that does not is another
+    /// program's, sharing the proxy's environment, and is never the session's
+    /// first main-loop request.
+    pub fn user_agent_names_agent(&self, user_agent: Option<&str>) -> bool {
+        user_agent
+            .and_then(|value| user_agent_product_version(value, &self.user_agent_product))
+            .is_some()
     }
 
     /// Whether the request's `User-Agent` names this spec's agent at a version
@@ -207,6 +325,23 @@ impl MonitorBootstrapSpec {
     }
 }
 
+/// Whether a text field is empty or carries surrounding whitespace.
+fn is_blank_or_padded(value: &str) -> bool {
+    value.is_empty() || value.trim() != value
+}
+
+/// Whether `name` is a lower-case HTTP header name: a non-empty RFC 9110
+/// token restricted to lower-case letters, digits and `-`, the spelling the
+/// proxies look headers up by.
+///
+/// <https://www.rfc-editor.org/rfc/rfc9110#section-5.1>
+fn is_lower_case_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,7 +361,17 @@ mod tests {
                 deadline_field: Some("timeout_ms".into()),
                 deadline_max_ms: 3_600_000,
             },
+            tool_deferral: Some(DeferredToolAnnouncement {
+                search_tool: "ToolSearch".into(),
+                heading: "The following deferred tools are now available via ToolSearch.".into(),
+            }),
+            conversation: Some(HarnessConversation {
+                session_header: "x-claude-code-session-id".into(),
+                subagent_header: "x-claude-code-agent-id".into(),
+                pinned_id: Some("6f1c1d1e-0000-4000-8000-000000000001".into()),
+            }),
             session_id: "ses-1".into(),
+            org_id: "00000000-0000-0000-0000-000000000000".into(),
             database: None,
             command: "ah agent monitor".into(),
             ledger: None,
@@ -248,6 +393,54 @@ mod tests {
             reversed.validate(),
             Err(InvalidMonitorBootstrapSpec::Range(_))
         ));
+        let mut no_org = spec();
+        no_org.org_id = String::new();
+        assert_eq!(
+            no_org.validate(),
+            Err(InvalidMonitorBootstrapSpec::BlankField("org_id")),
+            "a session id means nothing outside its organization"
+        );
+        let mut bad_header = spec();
+        bad_header.conversation.as_mut().expect("conversation").session_header =
+            "X-Claude-Code-Session-Id".into();
+        assert!(matches!(
+            bad_header.validate(),
+            Err(InvalidMonitorBootstrapSpec::HeaderName(_))
+        ));
+        let mut blank_pin = spec();
+        blank_pin.conversation.as_mut().expect("conversation").pinned_id = Some(" ".into());
+        assert_eq!(
+            blank_pin.validate(),
+            Err(InvalidMonitorBootstrapSpec::BlankField(
+                "conversation.pinned_id"
+            ))
+        );
+    }
+
+    #[test]
+    fn the_spec_round_trips_and_older_specs_without_the_optional_contracts_parse() {
+        let spec = spec();
+        let json = serde_json::to_value(&spec).expect("encode");
+        assert_eq!(
+            serde_json::from_value::<MonitorBootstrapSpec>(json.clone()).expect("decode"),
+            spec
+        );
+        let mut bare = json;
+        let object = bare.as_object_mut().expect("object");
+        object.remove("tool_deferral");
+        object.remove("conversation");
+        let parsed: MonitorBootstrapSpec = serde_json::from_value(bare.clone()).expect("decode");
+        assert_eq!(parsed.tool_deferral, None);
+        assert_eq!(parsed.conversation, None);
+        object_without(&mut bare, "org_id");
+        assert!(
+            serde_json::from_value::<MonitorBootstrapSpec>(bare).is_err(),
+            "a spec that names no organization does not parse"
+        );
+    }
+
+    fn object_without(value: &mut serde_json::Value, key: &str) {
+        value.as_object_mut().expect("object").remove(key);
     }
 
     #[test]
@@ -269,5 +462,8 @@ mod tests {
                 "{user_agent:?} must not qualify"
             );
         }
+        assert!(spec.user_agent_names_agent(Some("claude-cli/2.1.301 (external, cli)")));
+        assert!(!spec.user_agent_names_agent(Some("node-fetch/1.0")));
+        assert!(!spec.user_agent_names_agent(None));
     }
 }

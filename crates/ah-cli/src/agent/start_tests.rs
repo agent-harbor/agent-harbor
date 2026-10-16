@@ -11524,7 +11524,7 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
         "a launch the bootstrap cannot apply to probes nothing"
     );
 
-    let spec = monitor_bootstrap_for_launch(
+    let (spec, launch) = monitor_bootstrap_for_launch(
         AgentSoftware::Claude,
         &claude,
         ah.clone(),
@@ -11539,6 +11539,23 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
     assert_eq!(spec.agent, "claude_code");
     assert_eq!(spec.agent_version, "2.1.272");
     assert_eq!(spec.session_id, "ses_m9");
+    assert_eq!(
+        spec.org_id, "org_a",
+        "the proxy reads the session's presence in the organization the launcher authenticated"
+    );
+    let pinned = spec
+        .conversation
+        .as_ref()
+        .and_then(|conversation| conversation.pinned_id.clone())
+        .expect("a conversation id is pinned for Claude Code");
+    assert!(uuid::Uuid::parse_str(&pinned).is_ok(), "{pinned}");
+    assert_eq!(
+        launch.conversation_id.as_deref(),
+        Some(pinned.as_str()),
+        "the adapter starts the conversation the proxy will recognise"
+    );
+    assert_eq!(launch.command, spec.command);
+    assert_eq!(launch.permission_tool.as_deref(), Some("Bash"));
     assert_eq!(spec.tool.name, "Monitor");
     assert_eq!(
         spec.database,
@@ -11574,9 +11591,13 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
         true,
         Some(Some("2.1.272".to_string())),
     )
-    .await;
-    assert!(reused.is_some());
+    .await
+    .expect("reused");
     assert_eq!(claude.probes(), 1, "an already-probed version is reused");
+    assert_ne!(
+        reused.0.conversation, spec.conversation,
+        "every launch pins a conversation id of its own"
+    );
 
     for behaviour in [
         VersionProbeBehaviour::Reports("2.1.139"),

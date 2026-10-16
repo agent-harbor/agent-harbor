@@ -402,14 +402,25 @@ fn notification_agent_type(agent: AgentSoftware) -> Option<ah_core::AgentType> {
 /// The first-response `ah agent monitor` bootstrap for this launch (Agent
 /// Notification Channel M9, `native-stream`;
 /// `specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
-/// bootstrap"), or `None` when the session will not get one.
+/// bootstrap"): the spec the LLM API proxy is handed, and what the agent must
+/// be launched with for it to work
+/// ([`ah_agents::notification_capability::MonitorBootstrapLaunch`]) — or
+/// `None` when the session will not get one.
 ///
 /// It needs all of: an LLM API proxy in the session's path (`proxied` — the
 /// bootstrap is the proxy's), an agent whose capability record verifies a
 /// background stream-watching tool for the version it reports, the session
-/// binding (`binding`, from [`notification_hook_binding`]: the session id and
-/// the absolute daemon database, which the environment scrub would otherwise
-/// hide from the monitor), and this `ah` (`ah_binary`) for the command.
+/// binding (`binding`, from [`notification_hook_binding`]: the session id, the
+/// absolute daemon database the environment scrub would otherwise hide from
+/// the monitor, and the organization the session belongs to, which the proxy
+/// reads the session's monitor presence in), and this `ah` (`ah_binary`) for
+/// the command.
+///
+/// For an agent whose requests name their conversation (Claude Code's
+/// `X-Claude-Code-Session-Id`), a fresh conversation id is minted here: the
+/// adapter starts the agent under it (`--session-id`) and the proxy bootstraps
+/// only that conversation — never a sub-agent's, nor a nested agent process's
+/// that inherited the proxy's environment.
 ///
 /// The agent's `--version` is probed only for an agent that has a verified
 /// row at all and only when proxied, so a launch the bootstrap cannot apply to
@@ -424,9 +435,13 @@ pub(crate) async fn monitor_bootstrap_for_launch(
     binding: Option<&ah_agents::notification_capability::HookBinding>,
     proxied: bool,
     probed_version: Option<Option<String>>,
-) -> Option<ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec> {
+) -> Option<(
+    ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec,
+    ah_agents::notification_capability::MonitorBootstrapLaunch,
+)> {
     use ah_agents::notification_capability::{
-        VERIFIED_STREAM_WATCH_TOOLS, monitor_bootstrap_spec, notification_capability,
+        MonitorBootstrapLaunch, StreamTier, VERIFIED_STREAM_WATCH_TOOLS, monitor_bootstrap_spec,
+        notification_capability,
     };
     if !proxied {
         return None;
@@ -453,18 +468,35 @@ pub(crate) async fn monitor_bootstrap_for_launch(
     let capability = notification_capability(&agent_type, version.as_deref());
     let ledger = crate::agent_launchers::request_capture_out_dir(agent, binding.session_id())
         .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE);
-    let spec = monitor_bootstrap_spec(&capability, &ah_binary, binding, Some(ledger));
-    if spec.is_none() {
+    let conversation_id = matches!(
+        &capability.stream,
+        StreamTier::Verified {
+            conversation: Some(_),
+            ..
+        }
+    )
+    .then(|| uuid::Uuid::new_v4().to_string());
+    let Some(spec) = monitor_bootstrap_spec(
+        &capability,
+        &ah_binary,
+        binding,
+        Some(ledger),
+        conversation_id,
+    ) else {
         tracing::info!(
             component = "ah-cli",
             operation = "monitor_bootstrap",
             agent = executor.name(),
-            reason = capability.stream_degradation().unwrap_or_default(),
-            "the agent's background stream-watching tool is not verified for this version; \
-             the session is not bootstrapped"
+            reason = capability
+                .stream_degradation()
+                .unwrap_or_else(|| "the session binding names no organization".to_string()),
+            "the agent's background stream-watching tool is not verified for this version, or \
+             the session cannot be bound to it; the session is not bootstrapped"
         );
-    }
-    spec
+        return None;
+    };
+    let launch = MonitorBootstrapLaunch::for_spec(&capability, &spec);
+    Some((spec, launch))
 }
 
 /// Every agent `ah agent start` can run locally — for the questions that are
@@ -6183,9 +6215,13 @@ impl AgentStartArgs {
         // session passes starts `ah agent monitor` under that tool on the
         // first request. Resolved here, while the binding is at hand; handed
         // to the proxy below (managed proxy) or by the capture wrapper.
+        //
+        // The agent is launched for it too: the adapter starts the conversation
+        // under the id the spec pinned and allows exactly the bootstrapped
+        // command (`AgentLaunchConfig::monitor_bootstrap`).
         let proxied = self.llm_api_proxy_url.is_some()
             || self.request_capture_should_wrap_agent(agent_software);
-        self.monitor_bootstrap = monitor_bootstrap_for_launch(
+        self.monitor_bootstrap = match monitor_bootstrap_for_launch(
             agent_software,
             agent.as_ref(),
             std::env::current_exe().ok(),
@@ -6193,7 +6229,14 @@ impl AgentStartArgs {
             proxied,
             config.notification_hook.as_ref().map(|hook| hook.agent_version.clone()),
         )
-        .await;
+        .await
+        {
+            Some((spec, launch)) => {
+                config = config.monitor_bootstrap(launch);
+                Some(spec)
+            }
+            None => None,
+        };
 
         // Handle LLM API proxy configuration.
         if let Some(proxy_url) = &self.llm_api_proxy_url {

@@ -35,10 +35,10 @@ pub mod hook;
 pub mod stream;
 
 pub use capability::{
-    CLINE_AGENT_KEY, HookTier, NotificationCapability, NotificationTier, StreamTier,
-    StreamWatchTool, UNQUALIFIED_STREAM_WATCH_TOOLS, VERIFIED_STREAM_WATCH_TOOLS,
-    VERIFIED_VERSIONS, VerifiedHookContract, VerifiedStreamWatchContract, notification_capability,
-    notification_capability_for_key,
+    CLINE_AGENT_KEY, ConversationRecord, DeferredToolRecord, HookTier, NotificationCapability,
+    NotificationTier, StreamTier, StreamWatchTool, UNQUALIFIED_STREAM_WATCH_TOOLS,
+    VERIFIED_STREAM_WATCH_TOOLS, VERIFIED_VERSIONS, VerifiedHookContract,
+    VerifiedStreamWatchContract, notification_capability, notification_capability_for_key,
 };
 pub use hook::{
     BOUND_DATABASE_ENV, BOUND_ENDPOINT_ENV, BOUND_SESSION_ENV, BOUND_TENANT_ENV, HOOK_READER,
@@ -46,4 +46,6 @@ pub use hook::{
     MAX_EVENTS_PER_DELIVERY, NOOP_OUTPUT, NoticeTrust, NotificationHookLaunch,
     UnsupportedHookEvent,
 };
-pub use stream::{monitor_bootstrap_spec, monitor_command};
+pub use stream::{
+    MonitorBootstrapLaunch, monitor_bootstrap_spec, monitor_command, permission_allow_rule,
+};

@@ -10,8 +10,9 @@
 //! and the harness only does that when the *model* calls the tool. So on the
 //! session's first main-loop request the proxy answers in the model's place:
 //!
-//! 1. **Request #1** — the agent's first request that declares the tool — is
-//!    not forwarded. The proxy returns a synthesized assistant turn in the
+//! 1. **Request #1** — the first main-loop request of the session's own
+//!    conversation, when the harness offers the tool (below) — is not
+//!    forwarded. The proxy returns a synthesized assistant turn in the
 //!    provider's wire format (SSE when the request streams, JSON otherwise):
 //!    the text [`BOOTSTRAP_ASSISTANT_TEXT`] and one call of the tool on the
 //!    bound `ah agent monitor` command.
@@ -48,22 +49,39 @@
 //! across a proxy restart or a resumed conversation. Every proxy path applies
 //! it, whether or not it was handed a bootstrap.
 //!
-//! ## At most once, and never on the wrong request
+//! ## Request #1, and only the session's own
 //!
-//! - A request qualifies only when its `User-Agent` names the agent at a
-//!   verified version, it declares the tool with a schema the contract fills
-//!   (and not deferred behind tool search), its `tool_choice` permits the
-//!   call, it is not constrained to structured output, and its conversation
-//!   ends with a user turn. Claude Code's side requests — session-title
-//!   generation, the quota probe — declare no tools and pass through.
-//! - The session's own monitor already attached
-//!   ([`ah_notification_routing::MonitorPresence`]) means no bootstrap.
-//! - One atomic latch per session: of two concurrent qualifying requests,
-//!   exactly one is answered; the other is forwarded. Once fired the latch
-//!   never re-arms in this proxy, even if the monitor later dies — a
-//!   re-bootstrap would put a tool call into the middle of the agent's work.
-//!   A monitor that stops is re-armed by the model (the note tells it how),
-//!   and a proxy restart re-checks presence.
+//! The bootstrap belongs to **one conversation**: the session's own top-level
+//! agent loop. A sub-agent the agent starts, or a nested agent process that
+//! inherited the proxy's environment, sends requests through the same proxy,
+//! and a monitor they started would be bound to this session's id and claim
+//! its presence. So:
+//!
+//! - A request is a **candidate** for the session's first main-loop request
+//!   only when its `User-Agent` names the agent, it carries no sub-agent marker
+//!   (Claude Code's `x-claude-code-agent-id`), its conversation header names
+//!   the conversation the launcher pinned (`X-Claude-Code-Session-Id`, which
+//!   `--session-id` set), and it declares tools — Claude Code's side requests
+//!   (session title, quota probe) declare none.
+//! - The **first** candidate is the session's Request #1, and the decision is
+//!   made on it, once (an atomic latch): if it qualifies, and the session's own
+//!   monitor is not already attached
+//!   ([`ah_notification_routing::MonitorPresence`], read in the session's own
+//!   organization), it is answered; otherwise the latch stays closed and the
+//!   session is not bootstrapped. No later request — another conversation's, a
+//!   sub-agent's, or the main loop's own — can fire it.
+//! - Request #1 **qualifies** when its `User-Agent` version is inside the
+//!   verified range, the harness offers the tool — declared in `tools` with a
+//!   schema the contract fills (marked `defer_loading` or not), or announced as
+//!   a deferred tool behind tool search, in which case the contract's input is
+//!   the version-pinned one the capability record verified — its `tool_choice`
+//!   permits the call, it is not constrained to structured output, and its last
+//!   message other than a mid-conversation `system` one is a user turn.
+//!
+//! Once decided the latch never re-arms in this proxy, even if the monitor
+//! later dies — a re-bootstrap would put a tool call into the middle of the
+//! agent's work. A monitor that stops is re-armed by the model (the note tells
+//! it how), and a proxy restart re-checks presence.
 
 use std::collections::HashSet;
 use std::io::Write as _;
@@ -72,7 +90,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ah_domain_types::monitor_bootstrap::{
-    BOOTSTRAP_ASSISTANT_TEXT, MONITOR_DESCRIPTION, MonitorBootstrapSpec,
+    BOOTSTRAP_ASSISTANT_TEXT, DeferredToolAnnouncement, MONITOR_DESCRIPTION, MonitorBootstrapSpec,
     SYNTHESIZED_MONITOR_BOOTSTRAP, SYNTHESIZED_RESPONSE_HEADER, SYNTHETIC_MESSAGE_ID_PREFIX,
     SYNTHETIC_TOOL_USE_ID_PREFIX,
 };
@@ -96,9 +114,32 @@ pub const LEDGER_KIND_FOLDED: &str = "monitor_bootstrap_folded";
 /// The `origin` every record carries: nothing in it came from a provider.
 pub const LEDGER_ORIGIN: &str = "agent_harbor_synthesized";
 
-/// The environment variable naming the organization the session acts in, as
-/// for every other in-session reader of the notification queue.
-const ENV_TENANT_ID: &str = "AH_TENANT_ID";
+/// The request headers of one proxied request, looked up by name without
+/// regard to case (RFC 9110 §5.1: field names are case-insensitive). Each proxy
+/// path keeps its headers in its own shape; the bootstrap reads them through
+/// this.
+pub trait RequestHeaders {
+    /// The value of the header `name`, if the request carries it.
+    fn header(&self, name: &str) -> Option<&str>;
+}
+
+impl RequestHeaders for [(String, String)] {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+impl RequestHeaders for std::collections::HashMap<String, String> {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.get(name).map(String::as_str).or_else(|| {
+            self.iter()
+                .find(|(header, _)| header.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        })
+    }
+}
 
 /// Which Anthropic Messages endpoint a request is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,17 +166,6 @@ pub fn messages_endpoint(method: &str, path: &str) -> Option<MessagesEndpoint> {
     } else {
         None
     }
-}
-
-/// The organization a proxy acts in: `AH_TENANT_ID`, else the single-user
-/// default tenant — the same resolution `ah agent monitor` uses, so the proxy
-/// and the monitor look at the same presence row.
-pub fn org_from_env() -> String {
-    std::env::var(ENV_TENANT_ID)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string())
 }
 
 /// A synthesized response, exactly as delivered to the agent.
@@ -290,22 +320,23 @@ pub fn check_requested_ledger_path(path: &Path) -> Result<()> {
 }
 
 /// One session's monitor bootstrap: the spec the launcher resolved, the
-/// ledger, the at-most-once latch, and the presence check.
+/// ledger, the latch on the session's Request #1, and the presence check.
 #[derive(Debug)]
 pub struct MonitorBootstrap {
     spec: MonitorBootstrapSpec,
-    org_id: String,
     ledger: SynthesizedTurnLedger,
-    fired: AtomicBool,
+    decided: AtomicBool,
     recorded_folds: Mutex<HashSet<String>>,
     presence: OnceCell<Option<MonitorPresence>>,
 }
 
 impl MonitorBootstrap {
-    /// A bootstrap for `spec`, in organization `org_id`. Refuses a spec that
-    /// does not validate or names no ledger, and fails if the ledger cannot
-    /// be opened: a turn that cannot be audited is not synthesized.
-    pub fn new(spec: MonitorBootstrapSpec, org_id: impl Into<String>) -> Result<Self> {
+    /// A bootstrap for `spec`. Refuses a spec that does not validate or names
+    /// no ledger, and fails if the ledger cannot be opened: a turn that cannot
+    /// be audited is not synthesized. The presence check reads the spec's own
+    /// organization ([`MonitorBootstrapSpec::org_id`]), never the proxy's
+    /// environment: one managed proxy serves sessions of many organizations.
+    pub fn new(spec: MonitorBootstrapSpec) -> Result<Self> {
         spec.validate().context("invalid monitor bootstrap spec")?;
         let Some(ledger_path) = spec.ledger.clone() else {
             bail!(
@@ -315,9 +346,8 @@ impl MonitorBootstrap {
         let ledger = SynthesizedTurnLedger::open(&ledger_path)?;
         Ok(Self {
             spec,
-            org_id: org_id.into(),
             ledger,
-            fired: AtomicBool::new(false),
+            decided: AtomicBool::new(false),
             recorded_folds: Mutex::new(HashSet::new()),
             presence: OnceCell::new(),
         })
@@ -333,34 +363,24 @@ impl MonitorBootstrap {
         &self.ledger
     }
 
-    /// Whether this session's bootstrap has fired (or was settled without
-    /// firing because a monitor was already attached).
+    /// Whether this session's Request #1 has been seen and decided — answered,
+    /// or forwarded because it did not qualify or a monitor was already
+    /// attached. Nothing is bootstrapped once this is true.
     pub fn settled(&self) -> bool {
-        self.fired.load(Ordering::SeqCst)
+        self.decided.load(Ordering::SeqCst)
     }
 
     /// Decide what to do with one Anthropic Messages request, given its
-    /// `User-Agent`. `payload` is rewritten in place when a fold applies.
-    pub async fn intercept(
+    /// headers. `payload` is rewritten in place when a fold applies.
+    pub async fn intercept<H: RequestHeaders + ?Sized>(
         &self,
         endpoint: MessagesEndpoint,
-        user_agent: Option<&str>,
+        headers: &H,
         payload: &mut Value,
     ) -> Interception {
         if endpoint == MessagesEndpoint::Messages && !self.settled() {
-            match self.plan(user_agent, payload) {
-                Ok(input) => {
-                    if let Some(response) = self.fire(user_agent, payload, input).await {
-                        return Interception::Respond(response);
-                    }
-                }
-                Err(reason) => tracing::debug!(
-                    component = "llm-api-proxy",
-                    operation = "monitor_bootstrap",
-                    session_id = %self.spec.session_id,
-                    reason = %reason,
-                    "request does not qualify for the monitor bootstrap; forwarding it"
-                ),
+            if let Some(response) = self.decide(headers, payload).await {
+                return Interception::Respond(response);
             }
         }
         let folded = fold_synthesized_turns(payload);
@@ -371,7 +391,97 @@ impl MonitorBootstrap {
         Interception::Rewritten
     }
 
-    /// The tool input to synthesize if this request qualifies; why not
+    /// The bootstrap stage for a request while the session is undecided:
+    /// a request that is not a candidate passes; the first candidate takes the
+    /// latch and is answered only if it qualifies and no monitor is attached.
+    async fn decide<H: RequestHeaders + ?Sized>(
+        &self,
+        headers: &H,
+        payload: &Value,
+    ) -> Option<SyntheticResponse> {
+        let user_agent = headers.header("user-agent");
+        if let Err(reason) = self.check_candidate(headers, payload) {
+            tracing::debug!(
+                component = "llm-api-proxy",
+                operation = "monitor_bootstrap",
+                session_id = %self.spec.session_id,
+                reason = %reason,
+                "request is not the session's own main-loop request; forwarding it"
+            );
+            return None;
+        }
+        if self
+            .decided
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            // A concurrent candidate took the latch; this one is forwarded.
+            return None;
+        }
+        let input = match self.plan(user_agent, payload) {
+            Ok(input) => input,
+            Err(reason) => {
+                tracing::info!(
+                    component = "llm-api-proxy",
+                    operation = "monitor_bootstrap",
+                    session_id = %self.spec.session_id,
+                    reason = %reason,
+                    "the session's first main-loop request does not qualify for the monitor \
+                     bootstrap; the session is not bootstrapped"
+                );
+                return None;
+            }
+        };
+        self.fire(user_agent, payload, input).await
+    }
+
+    /// Whether `payload`, with `headers`, may be the session's Request #1 —
+    /// a tool-bearing request of the agent's own top-level conversation (module
+    /// docs, "Request #1, and only the session's own"); why not otherwise.
+    fn check_candidate<H: RequestHeaders + ?Sized>(
+        &self,
+        headers: &H,
+        payload: &Value,
+    ) -> Result<(), String> {
+        let user_agent = headers.header("user-agent");
+        if !self.spec.user_agent_names_agent(user_agent) {
+            return Err(format!(
+                "its User-Agent {user_agent:?} does not name {}",
+                self.spec.user_agent_product
+            ));
+        }
+        if let Some(conversation) = &self.spec.conversation {
+            if let Some(agent) = headers
+                .header(&conversation.subagent_header)
+                .filter(|value| !value.trim().is_empty())
+            {
+                return Err(format!(
+                    "it is a sub-agent's request ({} {agent:?})",
+                    conversation.subagent_header
+                ));
+            }
+            if let Some(pinned) = conversation.pinned_id.as_deref() {
+                let named = headers.header(&conversation.session_header);
+                if named.map(str::trim) != Some(pinned) {
+                    return Err(format!(
+                        "it belongs to another conversation ({} {named:?}, not the session's \
+                         {pinned:?})",
+                        conversation.session_header
+                    ));
+                }
+            }
+        }
+        let declares_tools = payload
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| !tools.is_empty());
+        if !declares_tools {
+            return Err("it declares no tools, so it is a side request".to_string());
+        }
+        Ok(())
+    }
+
+    /// The tool input to synthesize if Request #1 qualifies; why not
     /// otherwise.
     fn plan(
         &self,
@@ -385,8 +495,8 @@ impl MonitorBootstrap {
         plan_tool_input(&self.spec, payload)
     }
 
-    /// Settle the latch and, unless a monitor is already attached or another
-    /// request won the latch, synthesize, record and return the turn.
+    /// Unless the session's own monitor is already attached, synthesize,
+    /// record and return the turn. The caller holds the latch.
     async fn fire(
         &self,
         user_agent: Option<&str>,
@@ -394,27 +504,17 @@ impl MonitorBootstrap {
         input: Map<String, Value>,
     ) -> Option<SyntheticResponse> {
         if self.monitor_attached().await {
-            if !self.fired.swap(true, Ordering::SeqCst) {
-                tracing::info!(
-                    component = "llm-api-proxy",
-                    operation = "monitor_bootstrap",
-                    session_id = %self.spec.session_id,
-                    "the session's own ah agent monitor is already attached; not bootstrapping one"
-                );
-            }
-            return None;
-        }
-        if self
-            .fired
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            // A concurrent request won the latch; this one is forwarded.
+            tracing::info!(
+                component = "llm-api-proxy",
+                operation = "monitor_bootstrap",
+                session_id = %self.spec.session_id,
+                "the session's own ah agent monitor is already attached; not bootstrapping one"
+            );
             return None;
         }
         let response = synthesize_anthropic_turn(payload, &self.spec.tool.name, input);
         if let Err(error) = self.ledger.append(&self.bootstrap_record(user_agent, &response)) {
-            // The latch stays settled: a ledger that failed once is not
+            // The latch stays closed: a ledger that failed once is not
             // retried on every later request of the session.
             tracing::error!(
                 component = "llm-api-proxy",
@@ -437,10 +537,10 @@ impl MonitorBootstrap {
         Some(response)
     }
 
-    /// Whether the session's own monitor is attached. A database that cannot
-    /// be read cannot prove a monitor, so it answers "not attached" — the
-    /// bootstrap is at most once, and a session with no monitor is the
-    /// failure this exists to prevent.
+    /// Whether the session's own monitor is attached, read in the session's
+    /// own organization. A database that cannot be read cannot prove a
+    /// monitor, so it answers "not attached" — the bootstrap is at most once,
+    /// and a session with no monitor is the failure this exists to prevent.
     async fn monitor_attached(&self) -> bool {
         let Some(database) = self.spec.database.as_deref() else {
             return false;
@@ -467,7 +567,10 @@ impl MonitorBootstrap {
         let Some(presence) = presence else {
             return false;
         };
-        match presence.attached(&self.org_id, &self.spec.session_id, chrono::Utc::now()).await {
+        match presence
+            .attached(&self.spec.org_id, &self.spec.session_id, chrono::Utc::now())
+            .await
+        {
             Ok(attached) => attached,
             Err(error) => {
                 tracing::warn!(
@@ -575,11 +678,21 @@ fn check_tool_choice(payload: &Value, tool: &str) -> Result<(), String> {
 
 /// The synthesized turn answers a user turn; a conversation that ends with an
 /// assistant turn (a prefill) is not one the agent's loop sent for a reply.
+///
+/// Mid-conversation `system` messages do not count: Claude Code 2.1.272 sends
+/// them under the `mid-conversation-system` beta, usually last (the
+/// environment block, the token budget), and the turn the reply answers is
+/// still the user turn before them.
 fn check_ends_with_user_turn(payload: &Value) -> Result<(), String> {
     let role = payload
         .get("messages")
         .and_then(Value::as_array)
-        .and_then(|messages| messages.last())
+        .and_then(|messages| {
+            messages
+                .iter()
+                .rev()
+                .find(|message| message.get("role").and_then(Value::as_str) != Some("system"))
+        })
         .and_then(|message| message.get("role"))
         .and_then(Value::as_str);
     if role != Some("user") {
@@ -613,12 +726,99 @@ fn declared_property<'a>(
     Some((field, property))
 }
 
-/// The input of the synthesized call, if the request declares the spec's
-/// tool with a schema the contract fills; why not otherwise.
+/// Whether the request announces `tool` as a deferred tool behind tool search
+/// (`announcement`): it declares the search tool, and a text block of a
+/// message or of the system prompt lists `tool` on a line of its own under the
+/// announcement's heading, before the list's first blank line.
+fn announces_deferred_tool(
+    payload: &Value,
+    announcement: &DeferredToolAnnouncement,
+    tool: &str,
+) -> bool {
+    let declares_search_tool =
+        payload.get("tools").and_then(Value::as_array).is_some_and(|tools| {
+            tools.iter().any(|declared| {
+                declared.get("name").and_then(Value::as_str)
+                    == Some(announcement.search_tool.as_str())
+            })
+        });
+    if !declares_search_tool {
+        return false;
+    }
+    let lists_tool = |text: &str| {
+        text.match_indices(announcement.heading.as_str()).any(|(at, _)| {
+            let after_heading = &text[at + announcement.heading.len()..];
+            // The heading line goes on (the instructions after it); the names
+            // start on the next line.
+            let Some((_, names)) = after_heading.split_once('\n') else {
+                return false;
+            };
+            names
+                .lines()
+                .map(str::trim)
+                .take_while(|line| !line.is_empty())
+                .any(|line| line == tool)
+        })
+    };
+    let texts_of = |content: &Value| -> Vec<String> {
+        match content {
+            Value::String(text) => vec![text.clone()],
+            Value::Array(blocks) => blocks
+                .iter()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let in_system = payload.get("system").map(texts_of).unwrap_or_default();
+    let in_messages = payload
+        .get("messages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message.get("content"))
+        .flat_map(texts_of);
+    in_system.into_iter().chain(in_messages).any(|text| lists_tool(&text))
+}
+
+/// The input the contract fills for a tool whose schema the request does not
+/// carry (an announced deferred tool): every field the contract knows, with
+/// the watch kept alive as long as the contract allows. The capability record
+/// states that this input validates against every schema variant of its
+/// verified range ([`DeferredToolAnnouncement`]).
+fn contract_tool_input(spec: &MonitorBootstrapSpec) -> Map<String, Value> {
+    let contract = &spec.tool;
+    let mut input = Map::new();
+    input.insert(
+        contract.command_field.clone(),
+        Value::String(spec.command.clone()),
+    );
+    input.insert(
+        contract.description_field.clone(),
+        Value::String(MONITOR_DESCRIPTION.to_string()),
+    );
+    if let Some(field) = &contract.persistent_field {
+        input.insert(field.clone(), Value::Bool(true));
+    }
+    if let Some(field) = &contract.deadline_field {
+        input.insert(field.clone(), json!(contract.deadline_max_ms));
+    }
+    input
+}
+
+/// The input of the synthesized call, if the harness offers the spec's tool;
+/// why not otherwise.
 ///
-/// Every field the declared schema `required`s must be one the contract
-/// fills, so the harness's own validation accepts the call: Claude Code
-/// emits defaulted fields (`timeout_ms`, `persistent`) as required.
+/// - **Declared** in `tools` (also when marked `defer_loading`, once the model
+///   has loaded it: the harness runs it either way): every field the declared
+///   schema `required`s must be one the contract fills, so the harness's own
+///   validation accepts the call — Claude Code emits defaulted fields
+///   (`timeout_ms`, `persistent`) as required.
+/// - **Announced** as a deferred tool behind tool search, its schema absent:
+///   the version-pinned contract input ([`contract_tool_input`]), when the
+///   spec carries the harness's deferral contract.
 fn plan_tool_input(
     spec: &MonitorBootstrapSpec,
     payload: &Value,
@@ -628,19 +828,26 @@ fn plan_tool_input(
         .get("tools")
         .and_then(Value::as_array)
         .ok_or_else(|| "the request declares no tools".to_string())?;
-    let tool = tools
+    let Some(tool) = tools
         .iter()
         .find(|tool| tool.get("name").and_then(Value::as_str) == Some(contract.name.as_str()))
-        .ok_or_else(|| format!("the request does not declare the {} tool", contract.name))?;
+    else {
+        return match &spec.tool_deferral {
+            Some(announcement)
+                if announces_deferred_tool(payload, announcement, &contract.name) =>
+            {
+                Ok(contract_tool_input(spec))
+            }
+            _ => Err(format!(
+                "the request neither declares the {} tool nor announces it as deferred behind \
+                 tool search",
+                contract.name
+            )),
+        };
+    };
     if tool.get("type").and_then(Value::as_str).is_some_and(|ty| ty != "custom") {
         return Err(format!(
             "{} is declared as a server tool, not a client tool",
-            contract.name
-        ));
-    }
-    if tool.get("defer_loading").and_then(Value::as_bool) == Some(true) {
-        return Err(format!(
-            "{} is deferred behind tool search, so the model has not been shown it",
             contract.name
         ));
     }
@@ -1048,7 +1255,10 @@ pub fn fold_request_body(body: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ah_domain_types::monitor_bootstrap::StreamWatchToolContract;
+    use ah_domain_types::monitor_bootstrap::{HarnessConversation, StreamWatchToolContract};
+
+    const HEADING: &str = "The following deferred tools are now available via ToolSearch.";
+    const CONVERSATION: &str = "0b9cf3a2-7e1d-4c66-9d0b-5a1f2e3d4c5b";
 
     fn spec(ledger: PathBuf) -> MonitorBootstrapSpec {
         MonitorBootstrapSpec {
@@ -1065,11 +1275,62 @@ mod tests {
                 deadline_field: Some("timeout_ms".into()),
                 deadline_max_ms: 3_600_000,
             },
+            tool_deferral: Some(DeferredToolAnnouncement {
+                search_tool: "ToolSearch".into(),
+                heading: HEADING.into(),
+            }),
+            conversation: Some(HarnessConversation {
+                session_header: "x-claude-code-session-id".into(),
+                subagent_header: "x-claude-code-agent-id".into(),
+                pinned_id: Some(CONVERSATION.into()),
+            }),
             session_id: "ses-unit".into(),
+            org_id: "org-unit".into(),
             database: None,
             command: "AH_SESSION_ID=ses-unit ah agent monitor --session=ses-unit".into(),
             ledger: Some(ledger),
         }
+    }
+
+    /// The announcement Claude Code 2.1.272 puts in a mid-conversation system
+    /// message when tool search defers tools, verbatim apart from the list.
+    fn announcement(names: &[&str]) -> String {
+        format!(
+            "# Environment\nYou have been invoked in the following environment.\n\n{HEADING} \
+             Their schemas are NOT loaded \u{2014} calling them directly will fail with \
+             InputValidationError. Use ToolSearch with query \"select:<name>[,<name>...]\" to \
+             load tool schemas before calling them:\n{}\n\nAvailable agent types for the Agent \
+             tool:\n- claude: Catch-all",
+            names.join("\n")
+        )
+    }
+
+    fn tool_search_request(names: &[&str]) -> Value {
+        json!({
+            "tools": [
+                {"name": "Bash", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}},
+                {"name": "ToolSearch", "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}},
+                {"name": "DeferredToolPlaceholder", "input_schema": {"type": "object", "properties": {}}, "defer_loading": true}
+            ],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "say hi"}]},
+                {"role": "system", "content": [{"type": "text", "text": announcement(names)}]}
+            ]
+        })
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    fn main_loop_headers() -> Vec<(String, String)> {
+        headers(&[
+            ("User-Agent", "claude-cli/2.1.272 (external, cli)"),
+            ("X-Claude-Code-Session-Id", CONVERSATION),
+        ])
     }
 
     fn monitor_tool(persistent: bool) -> Value {
@@ -1107,8 +1368,6 @@ mod tests {
     #[test]
     fn an_incompatible_declaration_is_refused_with_a_reason() {
         let spec = spec(PathBuf::from("/unused"));
-        let mut deferred = monitor_tool(true);
-        deferred["defer_loading"] = json!(true);
         let mut extra_required = monitor_tool(true);
         extra_required["input_schema"]["required"] = json!(["description", "ws"]);
         let mut no_lifetime = monitor_tool(false);
@@ -1118,14 +1377,169 @@ mod tests {
             .remove("timeout_ms");
         no_lifetime["input_schema"]["required"] = json!(["description"]);
         for (tools, expected) in [
-            (json!([]), "does not declare the Monitor tool"),
-            (json!([deferred]), "deferred"),
+            (json!([]), "neither declares the Monitor tool"),
             (json!([extra_required]), "requires `ws`"),
             (json!([no_lifetime]), "neither a persistent nor a deadline"),
         ] {
             let error = plan_tool_input(&spec, &json!({"tools": tools})).unwrap_err();
             assert!(error.contains(expected), "{error}");
         }
+    }
+
+    /// A `Monitor` the model has loaded is declared with `defer_loading: true`
+    /// and its full schema; the harness runs it like any declared tool, so the
+    /// declared schema decides.
+    #[test]
+    fn a_loaded_deferred_tool_is_planned_from_its_declared_schema() {
+        let spec = spec(PathBuf::from("/unused"));
+        let mut loaded = monitor_tool(false);
+        loaded["defer_loading"] = json!(true);
+        let input = plan_tool_input(&spec, &json!({"tools": [loaded]})).expect("planned");
+        assert!(
+            input.get("persistent").is_none(),
+            "the declared schema has no persistent"
+        );
+        assert_eq!(input["timeout_ms"], json!(3_600_000));
+    }
+
+    /// With tool search on, `Monitor` is not in `tools` at all; its name is
+    /// announced in the deferred-tool list. The call is then planned from the
+    /// version-pinned contract — and only when the list names it, under the
+    /// announced heading, and the search tool is declared.
+    #[test]
+    fn an_announced_deferred_tool_is_planned_from_the_contract() {
+        let spec = spec(PathBuf::from("/unused"));
+        let input = plan_tool_input(
+            &spec,
+            &tool_search_request(&["CronCreate", "Monitor", "WebFetch"]),
+        )
+        .expect("an announced deferred Monitor is offered");
+        assert_eq!(
+            Value::Object(input),
+            json!({"command": spec.command, "description": MONITOR_DESCRIPTION,
+                   "persistent": true, "timeout_ms": 3_600_000})
+        );
+
+        let not_listed = tool_search_request(&["CronCreate", "WebFetch"]);
+        let mut monitor_after_the_list = tool_search_request(&["CronCreate"]);
+        monitor_after_the_list["messages"][1]["content"][0]["text"] =
+            json!(format!("{HEADING}:\nCronCreate\n\nMonitor"));
+        let mut no_search_tool = tool_search_request(&["Monitor"]);
+        no_search_tool["tools"].as_array_mut().expect("tools").remove(1);
+        let mut no_deferral_contract = spec.clone();
+        no_deferral_contract.tool_deferral = None;
+        for (case, spec, payload) in [
+            ("not in the list", &spec, not_listed),
+            ("after the list's end", &spec, monitor_after_the_list),
+            ("no search tool", &spec, no_search_tool),
+            (
+                "no deferral contract",
+                &no_deferral_contract,
+                tool_search_request(&["Monitor"]),
+            ),
+        ] {
+            assert!(plan_tool_input(spec, &payload).is_err(), "{case}");
+        }
+        // The announcement may also sit in the system prompt or a user turn.
+        let mut in_system_prompt = tool_search_request(&[]);
+        in_system_prompt["system"] = json!([{"type": "text", "text": announcement(&["Monitor"])}]);
+        assert!(plan_tool_input(&spec, &in_system_prompt).is_ok());
+    }
+
+    #[test]
+    fn mid_conversation_system_messages_do_not_end_the_conversation() {
+        let ends_with_system = json!({"messages": [
+            {"role": "user", "content": "go"},
+            {"role": "system", "content": "<total_tokens>1000</total_tokens>"}
+        ]});
+        assert!(check_ends_with_user_turn(&ends_with_system).is_ok());
+        let prefill = json!({"messages": [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "Sure"},
+            {"role": "system", "content": "x"}
+        ]});
+        assert!(check_ends_with_user_turn(&prefill).is_err());
+    }
+
+    /// Only a tool-bearing request of the session's own top-level conversation
+    /// is a candidate for Request #1.
+    #[test]
+    fn only_the_sessions_own_main_loop_is_a_candidate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bootstrap = MonitorBootstrap::new(spec(dir.path().join("l.jsonl"))).expect("bootstrap");
+        let request = tool_search_request(&["Monitor"]);
+        assert_eq!(
+            bootstrap.check_candidate(main_loop_headers().as_slice(), &request),
+            Ok(())
+        );
+        let mut subagent = main_loop_headers();
+        subagent.push(("x-claude-code-agent-id".into(), "a50d7ee7e88a6a0db".into()));
+        let other_conversation = headers(&[
+            ("user-agent", "claude-cli/2.1.272 (external, cli)"),
+            (
+                "x-claude-code-session-id",
+                "7d1e0000-0000-4000-8000-000000000000",
+            ),
+        ]);
+        let unpinned = headers(&[("user-agent", "claude-cli/2.1.272 (external, cli)")]);
+        let other_program = headers(&[
+            ("user-agent", "python-httpx/0.27"),
+            ("x-claude-code-session-id", CONVERSATION),
+        ]);
+        for (case, headers, payload, reason) in [
+            ("sub-agent", subagent, request.clone(), "sub-agent"),
+            (
+                "other conversation",
+                other_conversation,
+                request.clone(),
+                "another conversation",
+            ),
+            (
+                "no conversation header",
+                unpinned,
+                request.clone(),
+                "another conversation",
+            ),
+            (
+                "another program",
+                other_program,
+                request.clone(),
+                "does not name",
+            ),
+            (
+                "side request",
+                main_loop_headers(),
+                json!({"messages": []}),
+                "declares no tools",
+            ),
+        ] {
+            let error = bootstrap.check_candidate(headers.as_slice(), &payload).expect_err(case);
+            assert!(error.contains(reason), "{case}: {error}");
+        }
+        let mut unpinned_spec = spec(dir.path().join("m.jsonl"));
+        unpinned_spec.conversation.as_mut().expect("conversation").pinned_id = None;
+        let unpinned_bootstrap = MonitorBootstrap::new(unpinned_spec).expect("bootstrap");
+        assert_eq!(
+            unpinned_bootstrap.check_candidate(
+                headers(&[("user-agent", "claude-cli/2.1.272 (external, cli)")]).as_slice(),
+                &request
+            ),
+            Ok(()),
+            "with no pinned conversation the first main-loop request is taken as the session's"
+        );
+    }
+
+    #[test]
+    fn headers_are_looked_up_without_regard_to_case() {
+        let pairs = headers(&[("X-Claude-Code-Session-Id", "c")]);
+        assert_eq!(
+            pairs.as_slice().header("x-claude-code-session-id"),
+            Some("c")
+        );
+        let map: std::collections::HashMap<String, String> =
+            [("user-agent".to_string(), "u".to_string())].into();
+        assert_eq!(map.header("User-Agent"), Some("u"));
+        assert_eq!(map.header("x-missing"), None);
     }
 
     #[test]
@@ -1271,10 +1685,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let blocker = dir.path().join("file");
         std::fs::write(&blocker, b"").expect("write");
-        let error = MonitorBootstrap::new(spec(blocker.join("ledger.jsonl")), "org").unwrap_err();
+        let error = MonitorBootstrap::new(spec(blocker.join("ledger.jsonl"))).unwrap_err();
         assert!(format!("{error:#}").contains("ledger"), "{error:#}");
         let mut no_ledger = spec(dir.path().join("l.jsonl"));
         no_ledger.ledger = None;
-        assert!(MonitorBootstrap::new(no_ledger, "org").is_err());
+        assert!(MonitorBootstrap::new(no_ledger).is_err());
     }
 }

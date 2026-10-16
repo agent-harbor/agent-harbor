@@ -1438,10 +1438,7 @@ fn build_monitor_bootstrap(
         spec.ledger =
             Some(out_dir.join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE));
     }
-    match llm_api_proxy::monitor_bootstrap::MonitorBootstrap::new(
-        spec,
-        llm_api_proxy::monitor_bootstrap::org_from_env(),
-    ) {
+    match llm_api_proxy::monitor_bootstrap::MonitorBootstrap::new(spec) {
         Ok(bootstrap) => Some(std::sync::Arc::new(bootstrap)),
         Err(error) => {
             tracing::warn!(
@@ -5113,7 +5110,10 @@ fn cursor_connect_stream_response(
 fn extract_headers_for_proxy(headers: &HeaderMap) -> std::collections::HashMap<String, String> {
     let mut result = std::collections::HashMap::new();
 
-    // Extract headers that are relevant for session lookup and authentication
+    // Extract headers that are relevant for session lookup and authentication,
+    // and the harness conversation-identity headers the monitor bootstrap
+    // tells a session's own conversation by (Agent Notification Channel M9;
+    // `ah_domain_types::monitor_bootstrap::CONVERSATION_IDENTITY_HEADERS`).
     let relevant_headers = [
         "authorization",
         "api-key",
@@ -5121,7 +5121,13 @@ fn extract_headers_for_proxy(headers: &HeaderMap) -> std::collections::HashMap<S
         "x-goog-api-key",
         "anthropic-version",
         "user-agent",
-    ];
+    ]
+    .into_iter()
+    .chain(
+        ah_domain_types::monitor_bootstrap::CONVERSATION_IDENTITY_HEADERS
+            .iter()
+            .copied(),
+    );
 
     for header_name in relevant_headers {
         if let Some(value) = headers.get(header_name) {
@@ -9506,7 +9512,7 @@ timeline:
             "tool": {"name": "Monitor", "command_field": "command",
                      "description_field": "description", "persistent_field": "persistent",
                      "deadline_field": "timeout_ms", "deadline_max_ms": 3600000},
-            "session_id": "ses-flag", "database": null,
+            "session_id": "ses-flag", "org_id": "org-flag", "database": null,
             "command": "AH_SESSION_ID=ses-flag ah agent monitor --session=ses-flag",
             "ledger": null
         })
@@ -9540,12 +9546,63 @@ timeline:
                 .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE)
         );
         assert_eq!(bootstrap.spec().session_id, "ses-flag");
+        assert_eq!(
+            bootstrap.spec().org_id,
+            "org-flag",
+            "the presence lookup's organization comes from the spec, not the proxy's environment"
+        );
         assert!(build_monitor_bootstrap("{not json", out_dir.path()).is_none());
+        let mut no_org: serde_json::Value = serde_json::from_str(&spec).expect("spec JSON");
+        no_org.as_object_mut().expect("object").remove("org_id");
+        let no_org = no_org.to_string();
+        assert!(
+            build_monitor_bootstrap(&no_org, out_dir.path()).is_none(),
+            "a spec that names no organization is refused"
+        );
         let blank_command = spec.replace(
             "AH_SESSION_ID=ses-flag ah agent monitor --session=ses-flag",
             "",
         );
         assert!(build_monitor_bootstrap(&blank_command, out_dir.path()).is_none());
+    }
+
+    /// Agent Notification Channel M9: the managed proxy reduces a request's
+    /// headers to the few it acts on before routing it, and the monitor
+    /// bootstrap tells the session's own top-level conversation from a
+    /// sub-agent's or a nested process's by the harness's
+    /// conversation-identity headers. Dropping them here would leave every
+    /// managed-proxy session unbootstrapped (its pinned conversation id never
+    /// seen) and a sub-agent indistinguishable from the main loop.
+    #[test]
+    fn extract_headers_for_proxy_keeps_the_conversation_identity_headers() {
+        use axum::http::{HeaderName, HeaderValue};
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static("claude-cli/2.1.272 (external, cli)"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-claude-code-session-id"),
+            HeaderValue::from_static("5d0c7a1b-9e2f-4a3b-8c4d-6e7f8a9b0c1d"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-claude-code-agent-id"),
+            HeaderValue::from_static("a50d7ee7e88a6a0db"),
+        );
+        headers.insert("x-unrelated", HeaderValue::from_static("dropped"));
+        let kept = extract_headers_for_proxy(&headers);
+        for name in ah_domain_types::monitor_bootstrap::CONVERSATION_IDENTITY_HEADERS {
+            assert_eq!(
+                kept.get(*name).map(String::as_str),
+                headers.get(*name).and_then(|value| value.to_str().ok()),
+                "{name} reaches the monitor bootstrap: {kept:?}"
+            );
+        }
+        assert_eq!(
+            kept.get("x-claude-code-session-id").map(String::as_str),
+            Some("5d0c7a1b-9e2f-4a3b-8c4d-6e7f8a9b0c1d")
+        );
+        assert!(!kept.contains_key("x-unrelated"), "{kept:?}");
     }
 
     /// The real config path activates the shielding transform only when

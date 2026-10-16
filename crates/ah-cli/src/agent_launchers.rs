@@ -2560,12 +2560,14 @@ mod tests {
             "ses_m9",
             "/var/lib/ah/daemon.sqlite",
         )
+        .and_then(|binding| binding.with_tenant("org_m9"))
         .expect("bindable");
         let spec = ah_agents::notification_capability::monitor_bootstrap_spec(
             &capability,
             std::path::Path::new("/opt/ah/bin/ah"),
             &binding,
             None,
+            Some("conv_m9".to_string()),
         )
         .expect("verified");
         let args: Vec<String> = [

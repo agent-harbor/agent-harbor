@@ -3348,11 +3348,7 @@ async fn apply_monitor_bootstrap(
         return BootstrapStage::Forward(body);
     };
     let interception = match &context.monitor_bootstrap {
-        Some(bootstrap) => {
-            bootstrap
-                .intercept(endpoint, header_value(headers, "user-agent"), &mut payload)
-                .await
-        }
+        Some(bootstrap) => bootstrap.intercept(endpoint, headers, &mut payload).await,
         None if monitor_bootstrap::fold_synthesized_turns(&mut payload).is_empty() => {
             Interception::Unchanged
         }
