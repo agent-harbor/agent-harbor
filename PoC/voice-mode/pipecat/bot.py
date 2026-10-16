@@ -65,6 +65,8 @@ def parse_args():
     ap.add_argument("--input-device", type=int, default=None, help="PyAudio input device index")
     ap.add_argument("--output-device", type=int, default=None, help="PyAudio output device index")
     ap.add_argument("--list-devices", action="store_true", help="print audio devices and exit")
+    ap.add_argument("--quiet", action="store_true",
+                    help="no live event timeline; only the per-turn summary")
     ap.add_argument("--file", action="append", default=[], metavar="WAV",
                     help="test mode: feed this WAV as the user's speech (repeatable, one per turn)")
     ap.add_argument("--out", default=None, metavar="WAV", help="test mode: where to write the bot's audio")
@@ -101,11 +103,13 @@ def make_latency_observer(stats):
         BotStartedSpeakingFrame,
         BotStoppedSpeakingFrame,
         InterruptionFrame,
+        LLMFullResponseEndFrame,
         LLMTextFrame,
         TranscriptionFrame,
         TTSAudioRawFrame,
         UserStartedSpeakingFrame,
         UserStoppedSpeakingFrame,
+        VADUserStartedSpeakingFrame,
         VADUserStoppedSpeakingFrame,
     )
     from pipecat.observers.base_observer import BaseObserver, FramePushed
@@ -119,10 +123,22 @@ def make_latency_observer(stats):
             self.turns = stats["turns"]
             self.cur = None
             self.speaking_turn = None  # the turn whose reply is currently audible
+            self.speech_start = None  # when the VAD last heard speech begin
+            self.reply_text = ""
 
         def _new_turn(self):
             self.cur = {}
             self.turns.append(self.cur)
+
+        def _event(self, now, what):
+            """Print one timeline line the moment it happens (--quiet turns it off)."""
+            if stats.get("quiet"):
+                return
+            start = self.speech_start or now
+            eos = self.cur.get("eos") if self.cur else None
+            after = f"{now - eos:+6.2f}" if eos is not None and now >= eos else "      "
+            clock = time.strftime("%H:%M:%S", time.localtime(now)) + f".{int(now * 100) % 100:02d}"
+            print(f"  {clock}  {now - start:+6.2f}s {after}  {what}", flush=True)
 
         async def on_push_frame(self, data: FramePushed):
             # VAD, user-turn and bot-speaking frames are broadcast both ways;
@@ -131,12 +147,19 @@ def make_latency_observer(stats):
                 return
             f = data.frame
             now = time.time()
-            if isinstance(f, InterruptionFrame):
+            if isinstance(f, VADUserStartedSpeakingFrame):
+                if self.speech_start is None or (self.cur and "turn_end" in self.cur):
+                    self.speech_start = now
+                    print("", flush=True)
+                self._event(now, "speech detected (VAD)")
+            elif isinstance(f, InterruptionFrame):
                 if self.speaking_turn is not None:
                     self.speaking_turn.setdefault("interrupted_at", now)
+                    self._event(now, "interrupted: the bot stops talking")
             elif isinstance(f, UserStartedSpeakingFrame):
                 self._new_turn()
                 self.cur["user_started"] = now
+                self.reply_text = ""
             elif self.cur is None:
                 pass
             elif isinstance(f, VADUserStoppedSpeakingFrame):
@@ -144,24 +167,37 @@ def make_latency_observer(stats):
                 self.cur["eos"] = f.timestamp - f.stop_secs
                 for k in ("transcript", "turn_end"):
                     self.cur.pop(k, None)
+                self._event(now, f"pause ({f.stop_secs:.1f}s of silence): transcribing + end-of-turn check")
             elif isinstance(f, TranscriptionFrame):
                 self.cur.setdefault("transcript", now)
                 self.cur["text"] = (self.cur.get("text", "") + " " + f.text).strip()
+                self._event(now, f"heard: {f.text.strip()!r}")
             elif isinstance(f, UserStoppedSpeakingFrame):
                 self.cur.setdefault("turn_end", now)
+                self._event(now, "turn complete -> asking the brain")
             elif isinstance(f, LLMTextFrame):
+                if "llm_first" not in self.cur:
+                    self._event(now, f"brain's first words: {f.text!r}")
                 self.cur.setdefault("llm_first", now)
+                self.reply_text += f.text
+            elif isinstance(f, LLMFullResponseEndFrame):
+                if self.reply_text.strip():
+                    self._event(now, f"brain done: {self.reply_text.strip()[:160]!r}")
             elif isinstance(f, TTSAudioRawFrame):
+                if "tts_first" not in self.cur:
+                    self._event(now, "voice audio ready")
                 self.cur.setdefault("tts_first", now)
             elif isinstance(f, BotStartedSpeakingFrame):
                 self.speaking_turn = self.cur
                 if "bot_started" not in self.cur:
+                    self._event(now, "speaking")
                     self.cur["bot_started"] = now
                     print_turn(len(self.turns), self.cur, stats.get("true_eos"))
                     stats["on_bot_started"] and stats["on_bot_started"]()
             elif isinstance(f, BotStoppedSpeakingFrame):
                 if self.speaking_turn is not None:
                     self.speaking_turn.setdefault("bot_stopped", now)
+                    self._event(now, "finished speaking")
                 self.speaking_turn = None
                 stats["on_bot_stopped"] and stats["on_bot_stopped"]()
 
@@ -473,7 +509,7 @@ async def main():
         ),
     )
 
-    stats = {"turns": [], "on_bot_started": None, "on_bot_stopped": None}
+    stats = {"turns": [], "on_bot_started": None, "on_bot_stopped": None, "quiet": args.quiet}
     task_holder = {}
 
     async def finish():

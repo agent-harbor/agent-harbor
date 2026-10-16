@@ -273,7 +273,11 @@ class Brain:
         # stops at its next chunk, so the next turn waits only briefly.
         with self.lock:
             first = None
-            for kind, value in live.split_decision(self.responder.stream(self.system, conversation(messages))):
+            prefill = live.ROUTE if self.responder.prefills else ""
+            reply = self.responder.stream(self.system, conversation(messages), prefill=prefill)
+            if prefill:
+                reply = itertools.chain([prefill], reply)
+            for kind, value in live.split_decision(reply):
                 if first is None:
                     first = time.time() - started
                     log(f"responder first output in {first:.2f}s")
