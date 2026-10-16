@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3 delivered the dispatch path, but no production login mail is consumed yet: (a) Credential-Automation M23 CM5 must wire the credential broker to AppState.inbound_login_mailboxes (register login addresses, open pending logins, build EmailLinkAuthenticator over LoginMailboxes) — until then login-<token> mail is dropped as unknown_login_address; (b) resolved: the login registry, pending logins and held login mail are in the serving database, shared by the replicas (held mail sealed under AH_INBOUND_LOGIN_MAIL_KEY, which the hosted serving environment must carry before M7 — a PostgreSQL server with inbound mailboxes refuses to start without it); (c) no production Email Channel dispatcher or agent-mailbox provisioning exists for named purposes. M8 moves the IMAP source and relay webhooks onto the M3 dispatch path and the shared InboundMailAuthenticator; M4-M6 infra milestones can proceed in parallel (M6 implements the signing scheme and test vector of Communication-Channels.md in the Cloudflare Worker)
+  :next_steps: M3 delivered the dispatch path, but no production login mail is consumed yet: (a) Credential-Automation M23 CM5 must wire the credential broker to AppState.inbound_login_mailboxes (register login addresses, open pending logins, build EmailLinkAuthenticator over LoginMailboxes) — until then login-<token> mail is dropped as unknown_login_address; (b) resolved: the login registry, pending logins and held login mail are in the serving database, shared by the replicas (held mail sealed under AH_INBOUND_LOGIN_MAIL_KEY, which the hosted serving environment must carry before M7 — a PostgreSQL server with inbound mailboxes refuses to start without it); (c) no production Email Channel dispatcher or agent-mailbox provisioning exists for named purposes. M8 moves the IMAP source and relay webhooks onto the M3 dispatch path and the shared InboundMailAuthenticator; M4 and M5 are applied in production (agent-harbor/infra#517, #518; M4's outbound test-send check is pending). M6 scaffolding is agent-harbor/infra#519 (adapter Worker, gated Email Routing, optional runtime secrets); Cloudflare catch-all rules work only on the apex domain, so routing mail.agent-harbor.com needs an operator decision (recommended: subaddressing with one literal rule in@mail.agent-harbor.com -> Worker and hosted addresses in+{slug}.{purpose}@mail.agent-harbor.com)
   :last_updated: 2026-10-16
   :current_milestone: M8
   :executive_summary: Give agents mailboxes Agent Harbor owns — {user-slug}.{purpose}@{mail-domain}, mail.agent-harbor.com on the hosted platform — received through a provider-neutral inbound message API, fed on the hosted platform by a Cloudflare Email Routing catch-all and an adapter Email Worker, with relay-webhook and IMAP backends for self-hosted deployments. Delivers the CM4 inbound bridge that login-link forwarding and credential setup depend on.
@@ -296,39 +296,39 @@
 
 ** M4: Move the SES bounce domain off mail.agent-harbor.com (infra)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: small
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] agent-harbor/infra pull request: SES MAIL FROM domain becomes bounces.agent-harbor.com (terraform/aws/agent-harbor-prod mail_from_domain); its MX (feedback-smtp.us-east-1.amazonses.com) and SPF TXT move to that name in terraform/cloudflare/agent-harbor-prod; the old mail.agent-harbor.com MX/TXT are removed in the same change, ordered so SES never points at a name without records.
-    - [ ] After merge, SES reports the new MAIL FROM domain as verified and outbound mail from noreply@agent-harbor.com still passes SPF/DKIM/DMARC.
+    - [x] agent-harbor/infra pull request: SES MAIL FROM domain becomes bounces.agent-harbor.com (terraform/aws/agent-harbor-prod mail_from_domain); its MX (feedback-smtp.us-east-1.amazonses.com) and SPF TXT move to that name in terraform/cloudflare/agent-harbor-prod; the old mail.agent-harbor.com MX/TXT are removed in the same change, ordered so SES never points at a name without records. Delivered by agent-harbor/infra#517 (merged and applied 2026-10-16). The AWS and Cloudflare roots apply in parallel, so one pull request cannot order them; behavior_on_mx_failure = USE_DEFAULT_VALUE (pinned by email.tftest.hcl) makes SES fall back to its amazonses.com MAIL FROM for the seconds the new name lacks records, so mail keeps flowing. Both records were renamed in place.
+    - [x] After merge, SES reports the new MAIL FROM domain as verified (confirmed by the operator after apply). Authoritative DNS after apply: bounces.agent-harbor.com MX 10 feedback-smtp.us-east-1.amazonses.com and SPF v=spf1 include:amazonses.com ~all; no MX/TXT on mail.agent-harbor.com; apex MX unchanged (Google). The outbound SPF/DKIM/DMARC check is the second verification entry below.
 
 *** Verification
-    - test_name: infra_ses_mail_from_moved
-      description: Terraform plan in CI shows only the MAIL FROM change and the record moves; after apply, SES MAIL FROM status is Success for bounces.agent-harbor.com
-      status: pending
+    - test_name: just terraform-offline aws/agent-harbor-prod
+      description: (agent-harbor/infra) infra_ses_mail_from_moved — the census pins mail_from_domain = bounces.agent-harbor.com and behavior_on_mx_failure = USE_DEFAULT_VALUE; the PR #517 credentialed plans matched exactly (aws 0 add / 1 change / 0 destroy, the in-place mail_from_domain update; cloudflare 0 / 2 / 0, the two in-place record renames); after apply SES MAIL FROM status is Success for bounces.agent-harbor.com
+      status: passing 2026-10-16
     - test_name: infra_outbound_mail_still_authenticated
-      description: A test mail sent through the platform's sender shows spf=pass, dkim=pass, dmarc=pass at the recipient
+      description: A test mail sent through the platform's sender shows spf=pass, dkim=pass, dmarc=pass at the recipient (dmarc=pass needs the _dmarc.agent-harbor.com record that M5 published)
       status: pending
 
 ** M5: Adopt the apex mail records into Terraform (infra)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: small
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] agent-harbor/infra pull request: the apex Google Workspace MX records, SPF, google._domainkey DKIM and site-verification TXT of agent-harbor.com are imported into terraform/cloudflare/agent-harbor-prod (no value changes), inventory.md updated, census tests updated.
+    - [x] agent-harbor/infra pull request: the apex Google Workspace MX records, SPF, google._domainkey DKIM and site-verification TXT of agent-harbor.com are imported into terraform/cloudflare/agent-harbor-prod (no value changes), inventory.md updated, census tests updated. Delivered by agent-harbor/infra#518 (merged and applied 2026-10-16): 8 records imported with gated import blocks (var.adopt_apex_mail_records), mirroring Cloudflare's stored quoted TXT form and explicit TTLs. The same pull request published _dmarc.agent-harbor.com TXT "v=DMARC1; p=none" (operator-approved; monitoring only, no reporting address), which M4's outbound dmarc=pass check needs.
 
 *** Verification
-    - test_name: infra_apex_mail_records_adopted
-      description: The CI plan for the import shows no changes to record values; the census test covers the apex mail records
-      status: pending
+    - test_name: just terraform-offline cloudflare/agent-harbor-prod
+      description: (agent-harbor/infra) infra_apex_mail_records_adopted — the census test apex_google_workspace_mail_records asserts every adopted value and TTL; the final PR #518 credentialed plan was 8 to import, 1 to add (DMARC), 0 to change, 0 to destroy, and the apply imported 8 records and added DMARC with 0 changed
+      status: passing 2026-10-16
 
 ** M6: Email Routing on mail.agent-harbor.com (infra)
    :PROPERTIES:
