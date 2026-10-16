@@ -1087,6 +1087,74 @@ mod electron_rpc_timeout_tests {
         path
     }
 
+    /// Dropping the client must take the whole automation process group down,
+    /// not only the direct child: Chromium helpers would otherwise linger.
+    /// A shell script stands in for Electron (it needs no display or
+    /// profile); it forks a grandchild into its process group and reports the
+    /// grandchild's pid through the file named by its first argument.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_client_kills_the_automation_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("fake-electron.sh");
+        let pid_file = dir.path().join("helper.pid");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             sleep 300 &\n\
+             echo $! > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"\n\
+             echo '{\"jsonrpc\":\"2.0\",\"method\":\"ready\",\"params\":{}}'\n\
+             exec sleep 300\n",
+        )
+        .expect("write fake electron");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake electron");
+
+        let config = ElectronLaunchConfig {
+            binary_path: script,
+            pre_args: vec![pid_file.display().to_string()],
+        };
+        #[cfg(target_os = "linux")]
+        let display = crate::display_session::DisplaySession::for_test_wayland("wayland-test-drop");
+        #[cfg(not(target_os = "linux"))]
+        let display = crate::display_session::DisplaySession::ensure().expect("display session");
+
+        let mut client =
+            ElectronRpcClient::spawn(&config, dir.path(), &display).expect("spawn fake electron");
+        client.wait_for_ready(Duration::from_secs(10)).expect("fake electron ready");
+        let helper_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .expect("helper pid file")
+            .trim()
+            .parse()
+            .expect("helper pid");
+        // SAFETY: signal 0 only checks for existence.
+        assert_eq!(
+            unsafe { libc::kill(helper_pid, 0) },
+            0,
+            "helper should be running"
+        );
+
+        drop(client);
+
+        // The helper was re-parented and is reaped by init; poll until gone.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while unsafe { libc::kill(helper_pid, 0) } == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let still_alive = unsafe { libc::kill(helper_pid, 0) } == 0;
+        if still_alive {
+            unsafe {
+                libc::kill(helper_pid, libc::SIGKILL);
+            }
+        }
+        assert!(
+            !still_alive,
+            "helper {helper_pid} survived dropping the client"
+        );
+    }
+
     #[test]
     fn electron_stdout_receive_times_out_when_process_stays_silent() {
         let log_path = test_log_path("electron_stdout_receive_times_out_when_process_stays_silent");
@@ -2187,17 +2255,45 @@ impl ElectronRpcClient {
         std::thread::sleep(Duration::from_millis(500));
 
         // Force kill if still running
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.terminate_and_reap();
 
         Ok(())
+    }
+
+    /// Kill the Electron automation host (if still running) and reap it.
+    ///
+    /// `spawn` makes Electron the leader of its own process group on Unix, so
+    /// the whole group is killed: Chromium helpers (GPU, network, renderer)
+    /// share stdout/stderr with the main process and must not outlive it.
+    /// The group is only signalled while the child is still unreaped, so its
+    /// pid (= pgid) cannot have been recycled by an unrelated process.
+    fn terminate_and_reap(&mut self) {
+        match self.child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(err) => debug!(error = %err, "Could not poll Electron automation host"),
+        }
+
+        #[cfg(unix)]
+        if let Ok(pgid) = libc::pid_t::try_from(self.child.id()) {
+            // SAFETY: plain syscall; a negative pid targets the process group.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 impl Drop for ElectronRpcClient {
     fn drop(&mut self) {
-        // Try to kill the child process if it's still running
-        let _ = self.child.kill();
+        // Runs on every early return / `?` / unwinding panic between `spawn`
+        // and `shutdown`. Abnormal termination of `ah` itself (SIGKILL, a
+        // default-action SIGINT, `panic = "abort"`) skips this; the automation
+        // host then detects the closed stdin / broken pipes / re-parenting
+        // itself and exits (see `electron-app/src/main/automation-stdio.ts`).
+        self.terminate_and_reap();
     }
 }
 
