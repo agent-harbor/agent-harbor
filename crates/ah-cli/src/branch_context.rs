@@ -754,11 +754,21 @@ fn dataset_roots(
 /// The paths the host must keep seeing written while a command runs in a
 /// branch view, whatever the branch replaces around them.
 ///
-/// - Agent Harbor's own state: the managed state root (agent homes, whose
-///   transcripts the recorder reads from the host side), the configuration
-///   directory (accounts, credential vault) and the database directory. A
-///   launcher inside the view still writes all three, and a write that landed in
-///   the clone would be invisible to the daemon and lost with the branch.
+/// - Agent Harbor's own state: **every** root [`ah_core::ah_state_roots`]
+///   lists — the managed state root (agent homes, whose transcripts the
+///   recorder reads from the host side), the configuration directory
+///   (accounts, credential vault), the daemon database directory with the
+///   logs, recordings, session reports and detached-run logs beside it, the
+///   CLI state database directory and the caches. A launcher inside the view
+///   still reads and writes all of them — a launch re-run in the view resolves
+///   its `--branch` again from the daemon database — and a read of the clone's
+///   copy is a read of the past (the branch it is in did not exist yet), a
+///   write to it invisible to the daemon and lost with the branch. This list
+///   once named three directories itself and missed the daemon database
+///   (`~/.local/share/agent-harbor`, beside `~/.local/state/agent-harbor`),
+///   which is why it now takes the one list every view shares. The roots are
+///   created on the host first ([`ah_core::ensure_ah_state_roots_exist`]):
+///   only an existing directory can be carried.
 /// - Every known agent's configuration directory under the real user home, and
 ///   the directories holding its credential files. Managed agent homes link
 ///   their credentials back to these (`.credentials.json ->
@@ -772,12 +782,11 @@ fn dataset_roots(
 /// Every entry is canonical (a carried path must not be a symlink) and exists;
 /// [`plan_view_binding`] keeps only the ones the bind would cover.
 pub fn launcher_live_paths() -> Vec<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    ah_core::ensure_ah_state_roots_exist();
+    let mut candidates: Vec<PathBuf> = ah_core::ah_state_roots();
     if let Ok(root) = crate::agent::start::ah_managed_state_root() {
         candidates.push(root);
     }
-    candidates.extend(ah_core::ah_base_config_dir());
-    candidates.extend(ah_local_db::Database::default_base_dir().ok());
     if let Some(home) = ah_core::resolve_real_user_home() {
         for executor in crate::agent::start::every_local_agent_executor() {
             candidates.push(executor.config_dir(&home));
@@ -1929,6 +1938,116 @@ garbage line without separator
         assert_eq!(
             plan_branch_view(clone, Path::new("/no/such/source"), "zfs"),
             BranchView::AtProviderPath(clone.to_path_buf())
+        );
+    }
+
+    /// **Every Agent Harbor store a launcher in a view touches is carried.**
+    ///
+    /// The 2026-10-16 defect: in the default layout (no `AH_HOME`, no XDG
+    /// overrides) the daemon database lives in `~/.local/share/agent-harbor`,
+    /// which this list did not name — it named `~/.local/state/agent-harbor`
+    /// (`Database::default_base_dir`, the CLI's `state.db`) and called that
+    /// "the database directory". A launch re-run in a ZFS branch view of the
+    /// home dataset therefore resolved its `--branch` from the clone's stale
+    /// copy and failed with "no branch on this host". Each store is checked
+    /// through **its own resolver**, then through [`plan_view_binding`] over a
+    /// mount table in which that home is the cloned dataset.
+    ///
+    /// @tag ah-cli
+    /// @tag unit
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial]
+    fn test_every_ah_store_in_the_default_layout_is_carried_across_a_home_view() {
+        let base = tempfile::TempDir::new().expect("base");
+        let dataset = base.path().canonicalize().expect("canonical base");
+        let home = dataset.join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = [
+            "HOME",
+            "AH_HOME",
+            "_AH_TEST_HOME",
+            "AH_DEV_MODE",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "AH_CACHE_HOME",
+            "AH_DAEMON_DB_PATH",
+            "AH_RECORDINGS_DIR",
+            "AH_DETACHED_RUNS_DIR",
+        ]
+        .into_iter()
+        .map(|key| (key, std::env::var_os(key)))
+        .collect();
+        for (key, _) in &saved {
+            std::env::remove_var(key);
+        }
+        std::env::set_var("HOME", &home);
+
+        let live = launcher_live_paths();
+        let stores = [
+            ah_local_db::Database::default_daemon_path().expect("daemon db"),
+            ah_local_db::Database::default_path().expect("state db"),
+            ah_logging::get_standard_log_path(),
+            crate::detach::detached_run_dir("session").expect("detached run dir"),
+            ah_core::session_report_file::session_recordings_root().join("session"),
+            crate::agent::start::ah_managed_state_root().expect("state root").join("x"),
+            ah_core::ah_base_config_dir().expect("config dir").join("accounts.toml"),
+        ];
+        let mut mounts = vec![
+            mount("/", "/", "zfs", "zfs_root/root"),
+            mount(
+                dataset.to_str().expect("utf-8"),
+                "/",
+                "zfs",
+                "zfs_root/test",
+            ),
+            mount(
+                "/tmp/ah-zfs-clones/c",
+                "/",
+                "zfs",
+                "zfs_root/test-ah_branch_1",
+            ),
+        ];
+        mounts.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
+        let rel = home.strip_prefix(&dataset).expect("rel").join("repo");
+        let binding = plan_view_binding(
+            &Path::new("/tmp/ah-zfs-clones/c").join(&rel),
+            &dataset.join(&rel),
+            &mounts,
+            &live,
+            &[],
+        );
+
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let binding = binding.expect("plan");
+        assert_eq!(
+            binding.bind_target, dataset,
+            "the home's dataset is bound whole"
+        );
+        for store in &stores {
+            assert!(
+                store.starts_with(&home),
+                "fixture: {} must resolve inside the test home",
+                store.display()
+            );
+            assert!(
+                binding.carried_host_paths.iter().any(|carried| store.starts_with(carried)),
+                "{} is Agent Harbor state, but a view over its home carries only {:?}: a \
+                 launcher in the view would use the clone's copy",
+                store.display(),
+                binding.carried_host_paths
+            );
+        }
+        assert!(
+            !binding.carried_host_paths.iter().any(|carried| carried == &home),
+            "the home itself is never carried"
         );
     }
 }

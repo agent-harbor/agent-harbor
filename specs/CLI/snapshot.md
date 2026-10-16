@@ -275,16 +275,25 @@ Two kinds of path keep their host content across the bind:
   and carrying it would send writes there to the host.
 - **Agent Harbor's own state, and agent credentials.** Several paths stay live:
   the managed state root (`$AH_HOME` or `~/.agent-harbor`, which holds the agent
-  homes whose transcripts the recorder reads), the configuration and database
-  directories, every agent's configuration directory under the real home, the
-  directories holding agent credential files, and the running `ah` executable.
-  These must be written where the host reads them. An OAuth refresh written
+  homes whose transcripts the recorder reads) and **every** other Agent Harbor
+  state directory — each `agent-harbor` directory under the configuration,
+  data, state, cache and runtime bases (`~/.config`, `~/.local/share` with the
+  daemon database, logs, recordings, session reports and detached-run logs,
+  `~/.local/state` with the CLI database, `~/.cache`) and every explicit
+  override (`AH_CACHE_HOME`, `AH_RECORDINGS_DIR`, `AH_DETACHED_RUNS_DIR`, the
+  directory of `AH_DAEMON_DB_PATH`), from one list every view uses
+  (`ah_core::ah_state_roots`) — then every agent's configuration directory
+  under the real home, the directories holding agent credential files, and the
+  running `ah` executable. These must be written where the host reads them. An OAuth refresh written
   into a clone would rotate the host's token away. Credential _files_ directly
   in the home (`~/.claude.json`) are the branch's copy: a file bind cannot be
-  replaced by an atomic rename. Only directories that exist can be carried; an
-  agent launcher creates its own agent's directories on the host first. A
-  carried path that the branch's copy lacks gets an empty mount point created
-  in the copy.
+  replaced by an atomic rename. A launcher in the view reads this state too —
+  a launch re-run inside the view resolves its `--branch` again — and the
+  clone's copy of it is the past: the branch it is in may not exist there.
+  Only directories that exist can be carried; every view creates the Agent
+  Harbor state directories on the host first, and an agent launcher its own
+  agent's directories. A carried path that the branch's copy lacks gets an
+  empty mount point created in the copy.
 - **A sandbox's writable paths.** `--mount-rw`/`rw-paths` persist to the host
   ([Local-Sandboxing-on-Linux.md](../Sandboxing/Local-Sandboxing-on-Linux.md)
   §5.4.1), and an `ah sandbox` that binds a snapshot or a branch keeps that
