@@ -12,6 +12,7 @@
 //! | `{slug}.login-<token>` (credential-bearing) | the login handler (`email_link`)         |
 //! | `{slug}.{purpose}` (named purpose)          | the named-purpose handler (Email Channel) |
 //! | invalid, foreign-domain, no mailboxes      | dropped                                  |
+//! | no original recipient (IMAP)               | dropped                                  |
 //!
 //! A handler that finds no mailbox behind a well-formed address (an unknown
 //! purpose or slug, a token nobody registered) drops it too. Every recipient,
@@ -123,14 +124,18 @@ impl DispatchOutcome {
 /// token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DispatchRecord {
-    /// The key id of the adapter that delivered the message.
+    /// The key id of the adapter that delivered the message, or the source
+    /// for the other backends (`imap`, `relay:mailgun`, `relay:sendgrid`,
+    /// `relay:postmark`).
     pub adapter_key_id: String,
-    /// The delivery nonce.
+    /// The delivery nonce, or the source's delivery id (`uid-<n>` for IMAP,
+    /// a random id per relay webhook request).
     pub nonce: String,
     /// 1-based position of the recipient in the delivery.
     pub recipient_index: usize,
     /// How the address model read the recipient: `mailbox`, `invalid`,
-    /// `foreign_domain` or `unconfigured`.
+    /// `foreign_domain`, `unconfigured`, or `missing` (the source named no
+    /// original recipient).
     pub route: &'static str,
     /// The user slug, for a mailbox under a template with slugs.
     pub slug: Option<String>,
@@ -262,6 +267,10 @@ impl InboundMailDispatcher {
                 record.outcome = DispatchOutcome::Dropped("no_inbound_mailboxes");
                 return record;
             }
+            RecipientRoute::Missing => {
+                record.outcome = DispatchOutcome::Dropped("no_original_recipient");
+                return record;
+            }
         };
         record.slug = mailbox.slug.as_ref().map(|slug| slug.as_str().to_string());
         record.purpose = Some(mailbox.purpose_name().to_string());
@@ -312,6 +321,7 @@ fn route_label(route: &RecipientRoute) -> &'static str {
         RecipientRoute::Invalid(_) => "invalid",
         RecipientRoute::ForeignDomain => "foreign_domain",
         RecipientRoute::Unconfigured => "unconfigured",
+        RecipientRoute::Missing => "missing",
     }
 }
 

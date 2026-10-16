@@ -517,8 +517,10 @@ pub struct ServerConfig {
     /// inbound address model (`mail-domain` / `address-template`, used to
     /// route envelope recipients) and the inbound message API's limits
     /// (`max-message-bytes`, `signature-window-seconds`). Validated when the
-    /// server's dependencies are built.
-    pub inbound_email: ah_config_types::inbound_email::InboundEmailConfig,
+    /// server's dependencies are built. Boxed: the configuration is moved by
+    /// value through the server's start-up futures, whose debug-build frames
+    /// sit close to a test thread's stack size.
+    pub inbound_email: Box<ah_config_types::inbound_email::InboundEmailConfig>,
 
     /// Inbound Email M2: the inbound message API's adapter keys. Secrets, so
     /// never read from the configuration file: the binary fills them from the
@@ -537,6 +539,19 @@ pub struct ServerConfig {
     /// PostgreSQL with inbound mailboxes refuses to start, and any other
     /// server seals with a key of its own process. `Debug` redacts it.
     pub inbound_login_mail_key: Option<ah_local_db::LoginMailKey>,
+
+    /// Inbound Email M8: the deployment's relay-provider webhook secrets
+    /// (Mailgun, SendGrid, Postmark), which enable the agent-mailbox relay
+    /// routes. Filled from `AH_INBOUND_EMAIL_MAILGUN_SIGNING_KEY`,
+    /// `AH_INBOUND_EMAIL_SENDGRID_VERIFICATION_KEY` (a public key) and
+    /// `AH_INBOUND_EMAIL_POSTMARK_BASIC_AUTH` by
+    /// [`Self::with_inbound_email_process_env`]. `Debug` names the configured
+    /// providers only.
+    pub inbound_email_relay: crate::inbound_email::relay::RelaySecrets,
+
+    /// Inbound Email M8: the password of the `[inbound-email.imap]` catch-all
+    /// mailbox, from `AH_INBOUND_EMAIL_IMAP_PASSWORD`. `Debug` redacts it.
+    pub inbound_email_imap_password: Option<crate::inbound_email::imap::ImapPassword>,
 
     /// Where the shared platform-bot token is read from at startup (M2
     /// of the Telegram-Chat initiative).  When `None`, the server runs
@@ -978,9 +993,11 @@ impl Default for ServerConfig {
             rendezvous_url: None,
             workspace_root: None,
             token_encryption_key_path: None,
-            inbound_email: ah_config_types::inbound_email::InboundEmailConfig::default(),
+            inbound_email: Box::default(),
             inbound_email_keys: crate::inbound_email::keyring::InboundEmailKeyring::empty(),
             inbound_login_mail_key: None,
+            inbound_email_relay: crate::inbound_email::relay::RelaySecrets::default(),
+            inbound_email_imap_password: None,
             platform_bot_token_source: None,
             public_base_url: None,
             max_branded_bots_per_tenant: DEFAULT_MAX_BRANDED_BOTS_PER_TENANT,
@@ -1770,12 +1787,16 @@ impl ServerConfig {
         Ok(self)
     }
 
-    /// [`Self::with_inbound_email_env`] and
-    /// [`Self::with_inbound_login_mail_key`] over the process environment:
-    /// what the `ah-rest-server` binary and the `ah` daemon call at startup.
+    /// [`Self::with_inbound_email_env`],
+    /// [`Self::with_inbound_login_mail_key`], the relay-provider secrets and
+    /// the IMAP mailbox password over the process environment: what the
+    /// `ah-rest-server` binary and the `ah` daemon call at startup.
     pub fn with_inbound_email_process_env(mut self) -> Result<Self, String> {
         self.inbound_email_keys =
             crate::inbound_email::keyring::InboundEmailKeyring::from_process_env()?;
+        self.inbound_email_relay = crate::inbound_email::relay::RelaySecrets::from_process_env()?;
+        self.inbound_email_imap_password =
+            crate::inbound_email::imap::ImapPassword::from_process_env();
         let login_mail_key = std::env::var(ah_local_db::INBOUND_LOGIN_MAIL_KEY_ENV)
             .ok()
             .map(zeroize::Zeroizing::new);
@@ -1918,7 +1939,7 @@ impl ServerConfig {
         }
 
         if let Some(inbound_email) = &toml.inbound_email {
-            config.inbound_email = inbound_email.clone();
+            config.inbound_email = Box::new(inbound_email.clone());
         }
 
         if let Some(starting_point) = &toml.starting_point {

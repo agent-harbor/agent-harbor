@@ -1,0 +1,52 @@
+#+TITLE: The front-door rate limit trusts a client-supplied =X-Forwarded-For=, so any caller can pick its own bucket or skip the limit
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-16
+  :observed_in: review of Inbound Email M8 (per-adapter-key rate limiting)
+  :area: crates/ah-rest-server/src/middleware/rate_limit.rs (rate_limit_middleware)
+  :END:
+
+* Observed
+
+  =rate_limit_middleware= takes the client IP as the whole raw value of the request's
+  =X-Forwarded-For= header:
+
+  #+begin_src rust
+  let client_ip = req.headers().get("x-forwarded-for")
+      .and_then(|h| h.to_str().ok()).unwrap_or("unknown");
+  if client_ip == "unknown" || client_ip.starts_with("127.") || client_ip == "::1" {
+      return Ok(next.run(req).await);
+  }
+  #+end_src
+
+  Nothing checks that the header was written by a trusted proxy, and the whole header (not
+  the address the last trusted hop appended) is the bucket key. So a caller can:
+
+  - send a different =X-Forwarded-For= on every request and get a fresh =ip:<value>= bucket
+    each time, which voids every per-IP limit;
+  - send =X-Forwarded-For: 127.0.0.1= (or no header at all on a server reached directly)
+    and skip rate limiting entirely.
+
+  Requests without a tenant context, and since Inbound Email M8 every request to the
+  =/api/v1/inbound-email/= routes that does not name a usable adapter key, depend on this
+  per-IP limit.
+
+* Expected
+
+  =specs/Communication-Channels.md= §"Inbound email: agent mailboxes", "Rate limits": requests
+  that do not name a usable adapter key are "counted per client IP (=X-Forwarded-For=)
+  against the server's general limit". That only limits anything when the client IP is the
+  address the deployment's own proxy observed: the right-most =X-Forwarded-For= entry added by
+  a configured trusted proxy (or the socket peer address when there is none), with the
+  localhost exemption applied to the peer, not to a header value.
+
+* Related
+
+  Other tenant-exempt routes (the pre-session OAuth / SSO / executor-enrolment routes) are
+  still bucketed under the synthetic default =TenantContext= the tenant middleware inserts,
+  i.e. one =tenant:<default>= bucket shared by every unauthenticated caller of all of them.
+  M8 moved only the inbound-email routes to per-IP keying
+  (=RateLimitState::bucket_for=); widening that to every tenant-exempt route is part of the
+  same fix, once the client IP itself can be trusted.

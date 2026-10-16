@@ -43,18 +43,18 @@ alternative** and its **automated multi-provider setup**:
 
 ## Implementation Status
 
-| Component                                                                                      | Status | Notes                                                                                                                                                                                                    |
-| ---------------------------------------------------------------------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `InboundAddress` minting/rotation, `PendingLinkStore` nonce correlation, single-use guard      | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)                                                                                                                  |
-| `EmailLinkAuthenticator` + `PlusEmail` autonomy gating + secret-free audit events              | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)                                                                                                                  |
-| Opt-in IMAP polling source (`ImapEmailSource`)                                                 | ✓      | [`crates/ah-credentials/src/email_imap_source.rs`](../crates/ah-credentials/src/email_imap_source.rs)                                                                                                    |
-| Inbound bridge: inbound message API, DKIM/DMARC verification, purpose dispatch to `email_link` | ✓      | [`crates/ah-credentials/src/login_mailboxes.rs`](../crates/ah-credentials/src/login_mailboxes.rs), [`crates/ah-rest-server/src/inbound_email/`](../crates/ah-rest-server/src/inbound_email/) (M23 / CM4) |
-| Hosted adapter: Cloudflare Email Routing + Email Worker on `mail.agent-harbor.com`             | ☐      | Planned (Inbound Email M6, M7)                                                                                                                                                                           |
-| Login addresses registered and pending logins opened by the running credential broker          | ☐      | The bridge exposes `AppState::inbound_login_mailboxes`; no login driver uses it yet (M23 / CM5)                                                                                                          |
-| Login registry and pending logins shared by every server replica                               | ✓      | In the server database, held mail encrypted: [`crates/ah-local-db/src/inbound_login_mailboxes.rs`](../crates/ah-local-db/src/inbound_login_mailboxes.rs) (Inbound Email M3, gap (b))                     |
-| `ForwardingSetupSession` inbound auto-confirmation for mail-provider verification emails       | ☐      | Planned (M23 / CM5)                                                                                                                                                                                      |
-| Tier-1 deterministic forwarding playbooks (Gmail, Outlook/M365, Fastmail, Proton Mail)         | ☐      | Planned (M23 / CM5)                                                                                                                                                                                      |
-| Tier-2 interactive agent-driven forwarding setup (`ah browser` / `ah desktop`)                 | ☐      | Planned (M23 / CM5)                                                                                                                                                                                      |
+| Component                                                                                                                         | Status | Notes                                                                                                                                                                                                    |
+| --------------------------------------------------------------------------------------------------------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `InboundAddress` minting/rotation, `PendingLinkStore` nonce correlation, single-use guard                                         | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)                                                                                                                  |
+| `EmailLinkAuthenticator` + `PlusEmail` autonomy gating + secret-free audit events                                                 | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)                                                                                                                  |
+| IMAP catch-all source (provider-neutral half: recipient header, parsing; server polling in `ah_rest_server::inbound_email::imap`) | ✓      | [`crates/ah-credentials/src/email_imap_source.rs`](../crates/ah-credentials/src/email_imap_source.rs)                                                                                                    |
+| Inbound bridge: inbound message API, DKIM/DMARC verification, purpose dispatch to `email_link`                                    | ✓      | [`crates/ah-credentials/src/login_mailboxes.rs`](../crates/ah-credentials/src/login_mailboxes.rs), [`crates/ah-rest-server/src/inbound_email/`](../crates/ah-rest-server/src/inbound_email/) (M23 / CM4) |
+| Hosted adapter: Cloudflare Email Routing + Email Worker on `mail.agent-harbor.com`                                                | ☐      | Planned (Inbound Email M6, M7)                                                                                                                                                                           |
+| Login addresses registered and pending logins opened by the running credential broker                                             | ☐      | The bridge exposes `AppState::inbound_login_mailboxes`; no login driver uses it yet (M23 / CM5)                                                                                                          |
+| Login registry and pending logins shared by every server replica                                                                  | ✓      | In the server database, held mail encrypted: [`crates/ah-local-db/src/inbound_login_mailboxes.rs`](../crates/ah-local-db/src/inbound_login_mailboxes.rs) (Inbound Email M3, gap (b))                     |
+| `ForwardingSetupSession` inbound auto-confirmation for mail-provider verification emails                                          | ☐      | Planned (M23 / CM5)                                                                                                                                                                                      |
+| Tier-1 deterministic forwarding playbooks (Gmail, Outlook/M365, Fastmail, Proton Mail)                                            | ☐      | Planned (M23 / CM5)                                                                                                                                                                                      |
+| Tier-2 interactive agent-driven forwarding setup (`ah browser` / `ah desktop`)                                                    | ☐      | Planned (M23 / CM5)                                                                                                                                                                                      |
 
 ## Runtime Login-Link Flow
 
@@ -247,8 +247,12 @@ Tracked in
   message API (adapter HMAC + timestamp + nonce), DKIM/DMARC verification and purpose dispatch to the
   login mailboxes ([Inbound Email milestones](../milestones/2026-10-15-Inbound-Email.milestones.org)
   M1-M3).
-- ☐ **M23 (CM4)**: The hosted Cloudflare Email Worker adapter (Inbound Email M6/M7), the self-hosted
-  IMAP / relay backends on the same dispatch path (Inbound Email M8), and `ForwardingSetupSession`.
+- ✓ **M23 (CM4)**: The self-hosted IMAP catch-all source and relay webhooks (Mailgun, SendGrid,
+  Postmark) on the same verification and dispatch path, into the database-backed login mailboxes
+  (Inbound Email M8; setup in
+  [docs/operations/inbound-email-self-hosted.md](../docs/operations/inbound-email-self-hosted.md)).
+- ☐ **M23 (CM4)**: The hosted Cloudflare Email Worker adapter (Inbound Email M6/M7) and
+  `ForwardingSetupSession`.
 - ☐ **M23 (CM5)**: `ForwardingSetupSession` auto-confirmation handler, Tier-1 deterministic
   forwarding playbooks (Gmail consumer browser-UI + `gmail.settings.basic` API, Google Workspace
   service-account API, Outlook/M365, Fastmail, Proton Mail), and Tier-2 interactive agent-driven
@@ -260,11 +264,13 @@ Tracked in
 
 - [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs):
   `InboundAddress`, `PendingLinkRequest`, `EmailLinkAuthenticator`, `EmailLinkAuditEvent`, the
-  `LoginLinkInbox` trait the authenticator takes links from, and the in-memory `PendingLinkStore`
-  with `PolledLinkInbox` (an `InboundEmailSource` plus that store) for the opt-in IMAP source and
-  tests.
+  `LoginLinkInbox` trait the authenticator takes links from, and — test support only (feature
+  `test-support`) — the in-memory `PendingLinkStore` with `PolledLinkInbox`.
 - [`crates/ah-credentials/src/email_imap_source.rs`](../crates/ah-credentials/src/email_imap_source.rs):
-  opt-in IMAP inbound source (`ImapEmailSource`).
+  the IMAP catch-all source's mailbox seam (`RawMailboxReader`), its routing key
+  (`original_recipient`: the topmost configured trace header, never `To:`) and the `InboundEmail`
+  parser; the server polls it in `ah_rest_server::inbound_email::imap` into the same login
+  mailboxes as every other source.
 - [`crates/ah-credentials/src/login_mailboxes.rs`](../crates/ah-credentials/src/login_mailboxes.rs):
   `LoginMailboxes` (registered login addresses, pending logins, correlated mail held per pending
   request), the production `LoginLinkInbox`, over

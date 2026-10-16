@@ -29,29 +29,23 @@
 
 mod inbound_email_support;
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use ah_bot_manager::adapters::email::DkimResult;
 use ah_bot_manager::adapters::email::events::ParsedEmailEvent;
 use ah_bot_manager::{
-    ChatOrgInstall, CreateChannelParams, CreateOrgInstallParams, EMAIL_CHANNEL_TYPE,
-    EmailApiClient, InboundMailAuthenticator, RealEmailApiClient, StaticDkimResolver,
+    ChatOrgInstall, EMAIL_CHANNEL_TYPE, EmailApiClient, InboundMailAuthenticator,
+    RealEmailApiClient, StaticDkimResolver,
 };
 use ah_credentials::email_link::{EmailLinkAuthenticator, InboundAddress, RecordingEmailLinkAudit};
 use ah_credentials::inbound_address::{AddressTemplate, UserSlug};
 use ah_credentials::login_mailboxes::LoginMailboxes;
 use ah_credentials::two_factor::{AutonomyLevel, AutonomyPolicy, RecordingLoginRequestSink};
-use ah_local_db::{
-    AuditEventFilter, AuditEventRecord, AuditEventStore, AuditEventType, DEFAULT_TENANT_ID,
-    Database, TenantContext,
-};
+use ah_local_db::{AuditEventRecord, DEFAULT_TENANT_ID, Database};
 use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_rest_server::email_inbound::{
     EmailInboundDispatcher, ProductionEmailDispatcher, SingleEmailClientResolver,
 };
-use ah_rest_server::inbound_email::audit::INBOUND_EMAIL_DISPATCH_EVENT;
 use ah_rest_server::inbound_email::nonce::DbInboundNonceStore;
 use ah_rest_server::inbound_email::{InboundEmailApi, InboundEmailSettings};
 use chrono::Utc;
@@ -229,49 +223,6 @@ async fn start(options: Options) -> DispatchFixture {
     }
 }
 
-/// An Email Channel install whose bot mailbox is the agent mailbox `mailbox`.
-/// Its transport is the inbound message API, so no IMAP poll loop starts.
-async fn seed_email_install(state: &ah_rest_server::state::AppState, mailbox: &str) {
-    let channel = state
-        .channel_store
-        .create(
-            &TenantContext::default(),
-            &CreateChannelParams {
-                channel_type: EMAIL_CHANNEL_TYPE.to_string(),
-                chat_id: None,
-                token: Some("placeholder".to_string()),
-                agent: None,
-                workspace_path: None,
-                model: None,
-                config: HashMap::new(),
-                purpose: None,
-                transport: None,
-                production: false,
-                id: None,
-            },
-        )
-        .await
-        .expect("create channel");
-    state
-        .chat_org_installs
-        .create(CreateOrgInstallParams {
-            channel_id: channel.record.id.clone(),
-            channel_type: EMAIL_CHANNEL_TYPE.to_string(),
-            platform_org_id: mailbox.to_string(),
-            platform_base_url: None,
-            access_token_enc: b"placeholder".to_vec(),
-            org_id: DEFAULT_TENANT_ID.to_string(),
-            installed_by_ah_user_id: "installer".to_string(),
-            install_metadata: Some(serde_json::json!({
-                "bot_email_address": mailbox,
-                "transport": "inbound-api",
-            })),
-            enterprise_id: None,
-        })
-        .await
-        .expect("create email install");
-}
-
 impl DispatchFixture {
     /// Mint and register a login address for `account`.
     async fn login_address(&self, account: &str, slug: &str) -> InboundAddress {
@@ -316,64 +267,6 @@ impl DispatchFixture {
         assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
         assert_eq!(reply.body["status"], "accepted");
         wait_for_records(&self.db, before + recipients.len()).await.split_off(before)
-    }
-}
-
-/// Every dispatch record in the audit log, oldest first.
-async fn dispatch_records(db: &Database) -> Vec<AuditEventRecord> {
-    let tenant = TenantContext::default();
-    let mut records = AuditEventStore::new(db.pool(), &tenant)
-        .list(&AuditEventFilter {
-            event_type: Some(AuditEventType::Other(
-                INBOUND_EMAIL_DISPATCH_EVENT.to_string(),
-            )),
-            ..AuditEventFilter::default()
-        })
-        .await
-        .expect("list audit events");
-    // Ids grow with insertion; timestamps only have second resolution.
-    records.sort_by_key(|r| r.id.0);
-    records
-}
-
-async fn wait_for_records(db: &Database, count: usize) -> Vec<AuditEventRecord> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        let records = dispatch_records(db).await;
-        if records.len() >= count {
-            return records;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "expected {count} dispatch records, found {}",
-            records.len()
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
-
-/// The outcome code of a record (`delivered`, a drop reason, `handler_failed`).
-fn outcome(record: &AuditEventRecord) -> &str {
-    record.reason.as_deref().unwrap_or_default()
-}
-
-fn details(record: &AuditEventRecord) -> &serde_json::Value {
-    record.details.as_ref().expect("details")
-}
-
-/// A record carries metadata only: none of `secrets` appears anywhere in it.
-fn assert_metadata_only(record: &AuditEventRecord, secrets: &[&str]) {
-    let text = format!(
-        "{} {} {}",
-        record.path,
-        record.reason.as_deref().unwrap_or_default(),
-        details(record)
-    );
-    for secret in secrets {
-        assert!(
-            !text.to_ascii_lowercase().contains(&secret.to_ascii_lowercase()),
-            "audit record leaks {secret:?}: {text}"
-        );
     }
 }
 

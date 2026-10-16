@@ -115,10 +115,10 @@ impl SharedDatabase {
     fn config(&self, key: Option<&str>) -> ServerConfig {
         ServerConfig {
             database_path: self.database_path.clone(),
-            inbound_email: InboundEmailConfig {
+            inbound_email: Box::new(InboundEmailConfig {
                 mail_domain: Some(MAIL_DOMAIN.to_string()),
                 ..InboundEmailConfig::default()
-            },
+            }),
             ..base_config()
         }
         .with_inbound_login_mail_key(key)

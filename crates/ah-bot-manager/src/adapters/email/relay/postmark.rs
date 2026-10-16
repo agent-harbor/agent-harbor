@@ -17,7 +17,9 @@
 
 use base64::Engine;
 
-use super::common::{RelayParseError, parsed_into_raw_email, validate_header_value};
+use super::common::{
+    RelayDelivery, RelayParseError, parsed_into_raw_email, split_recipients, validate_header_value,
+};
 use crate::adapters::email::client::RawEmail;
 
 /// Auth verifier for Postmark Inbound webhooks.
@@ -101,6 +103,34 @@ pub fn parse_postmark_json(value: &serde_json::Value) -> Result<RawEmail, RelayP
     Ok(parsed_into_raw_email(0, raw.into_bytes()))
 }
 
+/// The Postmark inbound-stream setting that adds the raw message to the
+/// webhook JSON as `RawEmail` (<https://postmarkapp.com/developer/webhooks/inbound-webhook>).
+pub const POSTMARK_RAW_MIME_SETTING: &str =
+    "enable \"Include raw email content in JSON payload\" on the Postmark inbound stream";
+
+/// The agent-mailbox delivery in a Postmark inbound webhook: the raw message
+/// (`RawEmail`, present only with [`POSTMARK_RAW_MIME_SETTING`]) and the
+/// envelope recipient Postmark received it for (`OriginalRecipient`). Postmark
+/// reports no envelope sender. Basic auth is verified separately
+/// ([`PostmarkAuth`]).
+pub fn postmark_delivery(value: &serde_json::Value) -> Result<RelayDelivery, RelayParseError> {
+    let raw_mime = value
+        .get("RawEmail")
+        .and_then(|v| v.as_str())
+        .filter(|raw| !raw.is_empty())
+        .ok_or(RelayParseError::RawMimeMissing(POSTMARK_RAW_MIME_SETTING))?
+        .as_bytes()
+        .to_vec();
+    let recipient = value.get("OriginalRecipient").and_then(|v| v.as_str()).ok_or_else(|| {
+        RelayParseError::EnvelopeMissing("no `OriginalRecipient` field".to_string())
+    })?;
+    Ok(RelayDelivery {
+        raw_mime,
+        envelope_to: split_recipients("OriginalRecipient", recipient)?,
+        envelope_from: None,
+    })
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -173,6 +203,35 @@ mod tests_unit {
             }
             other => panic!("expected MalformedPayload, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn postmark_delivery_requires_raw_email_and_original_recipient() {
+        let payload = serde_json::json!({
+            "From": "alice@x.com",
+            "To": "alice@gmail.com",
+            "OriginalRecipient": "a.manager@ah.example.com",
+            "TextBody": "body",
+        });
+        assert!(matches!(
+            postmark_delivery(&payload),
+            Err(RelayParseError::RawMimeMissing(_))
+        ));
+        let payload = serde_json::json!({
+            "RawEmail": "From: a\r\n\r\nbody",
+            "To": "alice@gmail.com",
+            "OriginalRecipient": "a.manager@ah.example.com",
+        });
+        let delivery = postmark_delivery(&payload).expect("delivery");
+        assert_eq!(delivery.envelope_to, vec!["a.manager@ah.example.com"]);
+        let payload = serde_json::json!({ "RawEmail": "From: a\r\n\r\nbody", "To": "x@y" });
+        assert!(
+            matches!(
+                postmark_delivery(&payload),
+                Err(RelayParseError::EnvelopeMissing(_))
+            ),
+            "To: is never the routing key"
+        );
     }
 
     /// Header-injection regression for the `MessageID` field.

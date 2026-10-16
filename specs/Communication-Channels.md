@@ -325,6 +325,21 @@ X-AH-Signature: keyid=<id>, ts=<unix>, nonce=<random>, sig=<hex>
   failure; `413` over the size limit; `5xx` retryable (adapters retry with
   backoff; the nonce makes retries safe to deduplicate). A `429` from the
   server's front-door rate limiting is retryable like a `5xx`.
+- **Rate limits.** A request whose `X-AH-Signature` names a configured,
+  unrevoked key with a timestamp inside the window (the checks of step 2
+  below, made before the body is read) is counted per adapter key against
+  `inbound-email.adapter-requests-per-minute` (default 3000): an Email Worker
+  sends one request per recipient from egress addresses shared with every
+  other Worker, so a per-IP limit would refuse legitimate bursts. Every other
+  request to the route, and every relay webhook request, is counted per client
+  IP (`X-Forwarded-For`) against the server's general limit (default 60 a
+  minute) — not under the synthetic default tenant the tenant middleware gives
+  tenant-exempt routes, which would pool all unauthenticated callers. The HMAC
+  covers the body and is checked later, so a party that knows a key id (key
+  ids are not secret) can spend that key's allowance with requests that are
+  then refused `401`; it cannot get a message accepted, and the adapter
+  retries the `429`. Implementation: `middleware::rate_limit`
+  (`RateLimitState::bucket_for`), `InboundEmailApi::rate_limit_key_id`.
 
 Implementation: `ah_rest_server::inbound_email` (request verification, keys,
 replay store, dispatch seam), `handlers::inbound_email` (the route),
@@ -513,15 +528,20 @@ the author.
   body canonicalization `cfdkim` keeps private; legitimate senders rarely use
   `l=`, so the narrower rule costs little.
 - The verifier is `ah_bot_manager::InboundMailAuthenticator`, built on the same
-  `cfdkim` invocation and DMARC record parser the Email Channel uses. The relay
-  webhooks and IMAP polling of the Email Channel still apply that channel's
-  per-install DMARC override to its own DKIM verdict (verified against the
-  RFC5322.From domain only); they move onto this verifier when they dispatch
-  through the purpose-dispatch path.
+  `cfdkim` invocation and DMARC record parser the Email Channel uses. Every
+  source of agent-mailbox mail uses it — the inbound message API, the relay
+  webhooks for agent mailboxes and the IMAP source (below) — through one
+  function, `InboundEmailApi::ingest`, which runs this verification, the
+  `p=reject` drop and the hand-off to the dispatch seam. The Email Channel's
+  own transports for a tenant's bot mailbox on the tenant's domain (its
+  per-install IMAP poll loop and `POST /api/v1/chat/email/relay-webhook/{secret}`)
+  are not agent-mailbox sources: they keep that channel's per-install DMARC
+  override over its own DKIM verdict, under the Email Channel's rules.
 
 **The dispatch seam.** An accepted message — raw bytes, envelope recipients
 with their routes (`Mailbox` with slug and purpose, `Invalid` on the mail
-domain, `ForeignDomain`, or `Unconfigured`), envelope sender, receipt time,
+domain, `ForeignDomain`, `Unconfigured`, or `Missing` when an IMAP message
+names no original recipient), envelope sender, receipt time,
 adapter key id, nonce and the authentication result — is handed to an
 `InboundMessageSink`. The server's sink is a bounded in-process queue whose
 receiver purpose dispatch takes once at startup; a full queue is `503`. Purpose
@@ -534,11 +554,11 @@ queue for the server's lifetime. Each envelope recipient of a message is
 dispatched **independently** — its own gate, handler and outcome; a handler
 that fails or panics costs only its own recipient:
 
-| Recipient route                            | Handler                                                                                                                                                                                                                                                            |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `Mailbox` with `login-<token>`             | the login mailboxes in front of `email_link`: the token (and slug) must belong to a registered login address, and the message must correlate to an open, unexpired pending login of that address's account — sender domain on its allowlist, subject shape, window |
-| `Mailbox` with a named purpose             | the Email Channel: the active `email` install whose `bot_email_address` is the recipient, through that install's dispatcher (slash commands, sender bindings, thread replies)                                                                                      |
-| `Invalid`, `ForeignDomain`, `Unconfigured` | none: dropped                                                                                                                                                                                                                                                      |
+| Recipient route                                       | Handler                                                                                                                                                                                                                                                            |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `Mailbox` with `login-<token>`                        | the login mailboxes in front of `email_link`: the token (and slug) must belong to a registered login address, and the message must correlate to an open, unexpired pending login of that address's account — sender domain on its allowlist, subject shape, window |
+| `Mailbox` with a named purpose                        | the Email Channel: the active `email` install whose `bot_email_address` is the recipient, through that install's dispatcher (slash commands, sender bindings, thread replies)                                                                                      |
+| `Invalid`, `ForeignDomain`, `Unconfigured`, `Missing` | none: dropped                                                                                                                                                                                                                                                      |
 
 - **Authentication gate.** Every purpose acts on content, so a recipient
   reaches a handler only when the message is authenticated over its whole body
@@ -625,12 +645,13 @@ that fails or panics costs only its own recipient:
   accepts mail only while a pending login of that account is open.
 - **Audit.** Every recipient, delivered or dropped, writes one row to the
   server's audit log (`audit_events`, `event_type` `inbound_email_dispatch`,
-  default tenant): adapter key id, nonce, recipient position, route, slug and
+  default tenant): adapter key id (or the source: `imap`, `relay:<provider>`),
+  nonce (or the source's delivery id), recipient position, route, slug and
   purpose name (`login`, never the token), the sender verdict, the From domain,
   the receipt time and the outcome (`delivered`, `handler_failed`, or a drop
   reason such as `unknown_mailbox`, `unknown_login_address`, `uncorrelated`,
   `duplicate`, `sender_not_allowed`, `unauthenticated`, `body_length_limited`,
-  `foreign_domain`, `invalid_address`). No row carries message content or a
+  `foreign_domain`, `invalid_address`, `no_original_recipient`). No row carries message content or a
   recipient address.
 
 Implementation: `ah_rest_server::inbound_email::dispatch` (the dispatcher, the
@@ -643,15 +664,88 @@ production `LoginLinkInbox` of the login-link authenticator), over
 hold and take).
 
 **Adapters and sources** (downstream processing — DKIM verification by Agent
-Harbor itself, DMARC alignment, parsing, purpose dispatch — is shared, behind
-the `InboundEmailSource` seam):
+Harbor itself, DMARC alignment, parsing, purpose dispatch — is shared through
+`InboundEmailApi::ingest`; setup for self-hosted deployments:
+[docs/operations/inbound-email-self-hosted.md](../docs/operations/inbound-email-self-hosted.md)):
 
 | Adapter / source                             | How mail reaches Agent Harbor                                                                                                                                      | Fit                                                                                     |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------- |
 | Cloudflare Email Worker                      | Email Routing catch-all on the mail domain → a Worker translates the Cloudflare message (`message.raw`, `message.to`, `message.from`) into the inbound message API | hosted platform (first adapter); self-hosted deployments on a Cloudflare-managed domain |
 | Other thin adapters                          | e.g. an SES receipt-rule Lambda or an MTA delivery hook calling the same API                                                                                       | added when a deployment needs them                                                      |
-| Relay webhooks (Mailgun, SendGrid, Postmark) | existing provider-specific endpoints with the providers' signature schemes; may later move to adapters of the inbound message API                                  | self-hosted deployments already on those providers                                      |
-| IMAP                                         | a dedicated or catch-all mailbox polled over IMAP (`email_imap_source`), inside Agent Harbor                                                                       | simplest self-hosted setup; Google Workspace / Gmail catch-all mailboxes                |
+| Relay webhooks (Mailgun, SendGrid, Postmark) | deployment-level endpoints `POST /api/v1/inbound-email/relay/{mailgun/mime,sendgrid,postmark}`, each provider's own webhook authentication; raw message required   | self-hosted deployments already on those providers                                      |
+| IMAP                                         | a dedicated catch-all mailbox polled over IMAPS by the server (`[inbound-email.imap]`)                                                                             | simplest self-hosted setup; Google Workspace / Gmail catch-all mailboxes                |
+
+**Relay webhooks.** A deployment whose mail domain's MX points at Mailgun,
+SendGrid or Postmark routes all of the domain's mail to one endpoint per
+provider (`ah_rest_server::inbound_email::relay`). A request is processed as:
+(1) the provider's own webhook authentication with the deployment's secret —
+Mailgun's HMAC over `timestamp + token` within ±5 minutes
+(`AH_INBOUND_EMAIL_MAILGUN_SIGNING_KEY`), SendGrid's ECDSA signature — which
+SendGrid sends only when a Parse webhook security policy with signature
+verification is attached to the Parse host
+([Securing your Inbound Parse Webhooks](https://www.twilio.com/docs/sendgrid/for-developers/parsing-email/securing-your-parse-webhooks)):
+`X-Twilio-Email-Event-Webhook-Signature` is base64 DER ECDSA P-256 / SHA-256
+over the `X-Twilio-Email-Event-Webhook-Timestamp` value followed by the raw
+body, verified with the policy's public key
+(`AH_INBOUND_EMAIL_SENDGRID_VERIFICATION_KEY`, base64 SubjectPublicKeyInfo),
+and the timestamp must be within ±5 minutes — Postmark's HTTP Basic
+credentials, checked before the body is read
+(`AH_INBOUND_EMAIL_POSTMARK_BASIC_AUTH`, `<user>:<password>`) — `401`
+otherwise, `404` when the provider is not configured;
+(2) the **raw message**, required: Mailgun posts it as `body-mime` only to a
+route URL ending in `mime` (hence the path), SendGrid as `email` only with
+Inbound Parse's "POST the raw, full MIME message", Postmark as `RawEmail` only
+with the inbound stream's "Include raw email content in JSON payload". A
+payload with parsed fields only is `400`, naming the setting: a message
+rebuilt from parsed fields has no verifiable DKIM signature; (3) the
+**envelope recipients** from the provider's envelope fields — Mailgun
+`recipient`, SendGrid `envelope.to`, Postmark `OriginalRecipient` — never
+`To:`, at most 50, each a single plausible address, routed through the address
+template; (4) `InboundEmailApi::ingest`. Accepted (and DMARC-dropped) mail is
+`200`, as the providers expect; transient failures `503`, which they retry;
+the payload may be up to three times `max-message-bytes` plus 1 MiB (the
+providers add parsed copies), the raw message itself at most
+`max-message-bytes` (`413`). Audit records name the source
+(`adapter_key_id` `relay:mailgun` / `relay:sendgrid` / `relay:postmark`) and a
+random delivery id. Retries are not deduplicated at the door; login mail is
+single-use and the Email Channel deduplicates by `Message-ID`. These routes are
+separate from the Email Channel's per-install relay webhook.
+
+**IMAP source.** A self-hosted deployment can have the server poll one
+**dedicated catch-all mailbox** of its mail domain over IMAPS
+(`[inbound-email.imap]`; password `AH_INBOUND_EMAIL_IMAP_PASSWORD`;
+`ah_rest_server::inbound_email::imap`, `ah_credentials::email_imap_source`).
+IMAP has no envelope, so the routing key is a trace header the receiving
+provider's final delivery agent stamps when it files the message, configured
+as `inbound-email.imap.recipient-header`: `Delivered-To` (default; RFC 9228,
+Gmail / Google Workspace and most delivery agents), `X-Original-To` (Postfix,
+before alias or catch-all rewriting), `Envelope-To` (Exim) or
+`X-Forwarded-To`. A sender can write any of these headers too, and trace
+headers are prepended, so:
+
+- only the **topmost** occurrence of the configured header — the one the
+  final delivery agent added, above anything the sender or a forwarder wrote —
+  is read; a deeper one is never used;
+- there is **no fallback** to another header name: a header the provider does
+  not stamp is wholly sender-controlled;
+- `To:` and `Cc:` are **never** read;
+- a message without the header, or whose topmost one is not exactly one
+  address, gets the route `Missing` and is dropped and audited
+  (`no_original_recipient`, route `missing`).
+
+This is safe only on a dedicated catch-all whose provider stamps the header on
+every delivery; on a shared or personal mailbox, mail that arrived another way
+carries only sender-written headers. A routed address must still be a mailbox
+of the template, and every purpose still requires a DKIM-authenticated sender.
+Each poll fetches up to 100 unseen messages without marking them
+(`BODY.PEEK[]`), passes each through `InboundEmailApi::ingest` and marks it
+`\Seen` once ingestion decided (accepted, DMARC-dropped, or permanently
+unusable); a transient failure leaves it and the rest unseen for the next poll.
+A crash between dispatch and marking delivers a message twice at most. Audit
+records carry `adapter_key_id` `imap` and `nonce` `uid-<IMAP UID>`. The server
+refuses to start with an invalid `imap` table, without an address template or
+without the password. Login mail from IMAP reaches the same database-backed
+login mailboxes as every other source; there is no in-memory path.
 
 **Retention.** Credential-bearing messages are never kept beyond their use;
 everything else follows the channel's normal retention. The raw message is

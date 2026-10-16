@@ -9,6 +9,11 @@
 //!
 //! The route is exempt from the tenant middleware: an adapter authenticates
 //! with its own request signature, not a user session.
+//!
+//! Also the agent-mailbox relay webhooks (Inbound Email M8,
+//! [`crate::inbound_email::relay`]): `POST /api/v1/inbound-email/relay/
+//! {mailgun/mime, sendgrid, postmark}`, authenticated by the relay provider's
+//! own scheme and likewise tenant-exempt.
 
 use axum::{
     Json,
@@ -19,6 +24,9 @@ use axum::{
 };
 use serde_json::json;
 
+use ah_bot_manager::RelayProvider;
+
+use crate::inbound_email::relay::RelayRejection;
 use crate::inbound_email::{InboundAcceptance, InboundRejection, RETRY_AFTER_SECS};
 use crate::state::AppState;
 
@@ -62,6 +70,95 @@ pub async fn receive_message(
             (StatusCode::ACCEPTED, Json(json!({ "status": "accepted" }))).into_response()
         }
         Err(rejection) => rejection_response(&rejection),
+    }
+}
+
+/// Mailgun route webhook for agent mailboxes (the route URL must end in
+/// `mime`, so Mailgun posts the raw message as `body-mime`).
+#[utoipa::path(
+    post,
+    path = "/api/v1/inbound-email/relay/mailgun/mime",
+    request_body(content = String, content_type = "application/x-www-form-urlencoded", description = "Mailgun route forward payload (urlencoded; multipart is accepted too) with `body-mime`, `recipient`, `sender`, `timestamp`, `token`, `signature`."),
+    responses(
+        (status = 200, description = "Accepted for processing"),
+        (status = 400, description = "Malformed payload, no raw message (`body-mime`) or no `recipient`"),
+        (status = 401, description = "Signature verification failed"),
+        (status = 404, description = "No Mailgun signing key is configured"),
+        (status = 413, description = "The message exceeds `inbound-email.max-message-bytes`"),
+        (status = 503, description = "Temporary failure; Mailgun retries")
+    ),
+    tag = "inbound-email"
+)]
+pub async fn receive_mailgun(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    relay(&state, RelayProvider::Mailgun, headers, body).await
+}
+
+/// SendGrid Inbound Parse webhook for agent mailboxes ("POST the raw, full
+/// MIME message" must be enabled).
+#[utoipa::path(
+    post,
+    path = "/api/v1/inbound-email/relay/sendgrid",
+    request_body(content = String, content_type = "multipart/form-data", description = "SendGrid Inbound Parse payload with the raw message (`email`) and `envelope`."),
+    responses(
+        (status = 200, description = "Accepted for processing"),
+        (status = 400, description = "Malformed payload, no raw message (`email`) or no `envelope`"),
+        (status = 401, description = "SendGrid ECDSA signature (Parse webhook security policy) missing or invalid, or stale timestamp"),
+        (status = 404, description = "No SendGrid verification key is configured"),
+        (status = 413, description = "The message exceeds `inbound-email.max-message-bytes`"),
+        (status = 503, description = "Temporary failure; SendGrid retries")
+    ),
+    tag = "inbound-email"
+)]
+pub async fn receive_sendgrid(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    relay(&state, RelayProvider::Sendgrid, headers, body).await
+}
+
+/// Postmark inbound webhook for agent mailboxes ("Include raw email content
+/// in JSON payload" must be enabled).
+#[utoipa::path(
+    post,
+    path = "/api/v1/inbound-email/relay/postmark",
+    request_body(content = String, content_type = "application/json", description = "Postmark inbound webhook JSON with `RawEmail` and `OriginalRecipient`."),
+    responses(
+        (status = 200, description = "Accepted for processing"),
+        (status = 400, description = "Malformed payload, no `RawEmail` or no `OriginalRecipient`"),
+        (status = 401, description = "Basic credentials missing or wrong"),
+        (status = 404, description = "No Postmark credentials are configured"),
+        (status = 413, description = "The message exceeds `inbound-email.max-message-bytes`"),
+        (status = 503, description = "Temporary failure; Postmark retries")
+    ),
+    tag = "inbound-email"
+)]
+pub async fn receive_postmark(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    relay(&state, RelayProvider::Postmark, headers, body).await
+}
+
+async fn relay(
+    state: &AppState,
+    provider: RelayProvider,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    match state.inbound_email.receive_relay(provider, &headers, body).await {
+        // The providers expect 200; a DMARC drop and a duplicate are
+        // acknowledged alike, because a retry cannot change them.
+        Ok(_) => (StatusCode::OK, Json(json!({ "status": "accepted" }))).into_response(),
+        Err(RelayRejection::NotConfigured) => {
+            (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response()
+        }
+        Err(RelayRejection::Inbound(rejection)) => rejection_response(&rejection),
     }
 }
 

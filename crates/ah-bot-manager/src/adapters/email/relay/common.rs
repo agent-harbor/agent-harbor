@@ -3,6 +3,8 @@
 
 //! Common types for the relay-mode webhook parsers.
 
+use std::collections::HashMap;
+
 use crate::adapters::email::client::RawEmail;
 
 /// Identifier for which relay provider an install uses.  Mirrors the
@@ -41,6 +43,226 @@ pub enum RelayParseError {
     /// Unknown / unsupported provider.
     #[error("unknown provider: {0}")]
     UnknownProvider(String),
+    /// The payload carries only parsed fields, not the raw message, so Agent
+    /// Harbor cannot verify its DKIM signatures. The text names the provider
+    /// setting that makes the provider include the raw message.
+    #[error("the payload carries no raw MIME message: {0}")]
+    RawMimeMissing(&'static str),
+    /// The payload names no envelope recipient (the routing key).
+    #[error("the payload carries no envelope recipient: {0}")]
+    EnvelopeMissing(String),
+}
+
+/// What an agent-mailbox relay webhook delivers to the inbound path
+/// (`specs/Communication-Channels.md` §"Inbound email: agent mailboxes",
+/// "Relay webhooks"): the raw message byte-for-byte, so Agent Harbor verifies
+/// DKIM itself, and the SMTP envelope the provider reported, whose recipients
+/// are the routing key. Built only from payloads that carry the raw message;
+/// the parsed-field reconstruction of [`parse_mailgun_form`](super::parse_mailgun_form)
+/// and friends is never used for it.
+///
+/// `Debug` prints sizes only: the message can carry a one-time login link and
+/// a recipient can be a secret login address.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RelayDelivery {
+    /// The raw RFC 5322 message as the provider received it.
+    pub raw_mime: Vec<u8>,
+    /// The envelope recipients (RCPT TO) of this delivery, in the provider's
+    /// order.
+    pub envelope_to: Vec<String>,
+    /// The envelope sender (MAIL FROM), when the provider reports one.
+    pub envelope_from: Option<String>,
+}
+
+impl std::fmt::Debug for RelayDelivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayDelivery")
+            .field("raw_mime_len", &self.raw_mime.len())
+            .field("envelope_to", &self.envelope_to.len())
+            .field("envelope_from", &self.envelope_from.is_some())
+            .finish()
+    }
+}
+
+/// Split a provider's recipient field (one address, or a comma-separated
+/// list) into trimmed, non-empty addresses, refusing CR/LF/NUL.
+pub(crate) fn split_recipients(field: &str, value: &str) -> Result<Vec<String>, RelayParseError> {
+    validate_header_value(field, value)?;
+    let recipients: Vec<String> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(str::to_string)
+        .collect();
+    if recipients.is_empty() {
+        return Err(RelayParseError::EnvelopeMissing(format!(
+            "`{field}` is empty"
+        )));
+    }
+    Ok(recipients)
+}
+
+/// A UTF-8 form field, or `None` when absent; a non-UTF-8 value is malformed.
+pub(crate) fn text_field<'a>(
+    parts: &'a HashMap<String, Vec<u8>>,
+    name: &str,
+) -> Result<Option<&'a str>, RelayParseError> {
+    parts
+        .get(name)
+        .map(|value| {
+            std::str::from_utf8(value).map_err(|_| {
+                RelayParseError::MalformedPayload(format!("form field `{name}` is not UTF-8"))
+            })
+        })
+        .transpose()
+}
+
+/// Parse a `multipart/form-data` body
+/// ([RFC 7578](https://www.rfc-editor.org/rfc/rfc7578)) into its fields,
+/// keeping every value byte-for-byte (a raw MIME message must not be
+/// re-encoded, or its DKIM body hash breaks). `content_type` is the request's
+/// `Content-Type`, whose `boundary` parameter delimits the parts. A part
+/// without a `name` is skipped; a repeated name keeps the first value.
+///
+/// Hand-rolled because the relay providers post a small fixed set of fields
+/// and the server would otherwise need a multipart stack for three webhooks.
+pub fn parse_multipart_form(
+    content_type: &str,
+    body: &[u8],
+) -> Result<HashMap<String, Vec<u8>>, String> {
+    let boundary = multipart_boundary(content_type)
+        .ok_or_else(|| "missing or malformed multipart boundary".to_string())?;
+    let delimiter = format!("--{boundary}").into_bytes();
+    let mut fields = HashMap::new();
+
+    // The preamble before the first delimiter is ignored (RFC 2046 §5.1.1).
+    let Some(first) = find_subslice(body, &delimiter) else {
+        return Err("no multipart delimiter in the body".to_string());
+    };
+    let mut rest = &body[first + delimiter.len()..];
+    loop {
+        // `--` after a delimiter closes the body.
+        if rest.starts_with(b"--") {
+            break;
+        }
+        rest = rest.strip_prefix(b"\r\n").or_else(|| rest.strip_prefix(b"\n")).unwrap_or(rest);
+        // The part ends at the next delimiter, which is preceded by CRLF
+        // (or a bare LF from lenient clients) that belongs to the delimiter.
+        let Some(end) = find_subslice(rest, &delimiter) else {
+            return Err("unterminated multipart body".to_string());
+        };
+        let mut part = &rest[..end];
+        part = part.strip_suffix(b"\r\n").or_else(|| part.strip_suffix(b"\n")).unwrap_or(part);
+        let (headers, value) = match find_subslice(part, b"\r\n\r\n") {
+            Some(split) => (&part[..split], &part[split + 4..]),
+            None => match find_subslice(part, b"\n\n") {
+                Some(split) => (&part[..split], &part[split + 2..]),
+                None => (part, &[][..]),
+            },
+        };
+        if let Some(name) = disposition_name(headers) {
+            fields.entry(name).or_insert_with(|| value.to_vec());
+        }
+        rest = &rest[end + delimiter.len()..];
+    }
+    Ok(fields)
+}
+
+/// Parse an HTML form body of either encoding the relay providers use:
+/// `multipart/form-data` ([`parse_multipart_form`]) or
+/// `application/x-www-form-urlencoded` ([`parse_urlencoded_form`]; Mailgun
+/// posts its raw-MIME forwards this way), chosen by `content_type`.
+pub fn parse_form_body(
+    content_type: &str,
+    body: &[u8],
+) -> Result<HashMap<String, Vec<u8>>, String> {
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
+    if media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+        parse_urlencoded_form(body)
+    } else {
+        parse_multipart_form(content_type, body)
+    }
+}
+
+/// Parse an `application/x-www-form-urlencoded` body
+/// (<https://url.spec.whatwg.org/#urlencoded-parsing>) into its fields,
+/// percent-decoding every value to **bytes** (`+` is a space): a raw MIME
+/// message must survive byte-for-byte, so no UTF-8 conversion happens. A
+/// repeated name keeps the first value; a malformed escape is an error.
+pub fn parse_urlencoded_form(body: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
+    let mut fields = HashMap::new();
+    for pair in body.split(|&b| b == b'&').filter(|pair| !pair.is_empty()) {
+        let (name, value) = match pair.iter().position(|&b| b == b'=') {
+            Some(eq) => (&pair[..eq], &pair[eq + 1..]),
+            None => (pair, &[][..]),
+        };
+        let name = String::from_utf8(percent_decode(name)?)
+            .map_err(|_| "a form field name is not UTF-8".to_string())?;
+        fields.entry(name).or_insert(percent_decode(value)?);
+    }
+    Ok(fields)
+}
+
+fn percent_decode(input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        match input[i] {
+            b'+' => out.push(b' '),
+            b'%' => {
+                let hex = input
+                    .get(i + 1..i + 3)
+                    .and_then(|h| std::str::from_utf8(h).ok())
+                    .and_then(|h| u8::from_str_radix(h, 16).ok())
+                    .ok_or_else(|| "malformed percent escape in the form body".to_string())?;
+                out.push(hex);
+                i += 2;
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// The `boundary` parameter of a `multipart/form-data` content type.
+fn multipart_boundary(content_type: &str) -> Option<String> {
+    let mut params = content_type.split(';');
+    let media_type = params.next()?.trim();
+    if !media_type.eq_ignore_ascii_case("multipart/form-data") {
+        return None;
+    }
+    params.find_map(|param| {
+        let (key, value) = param.split_once('=')?;
+        if !key.trim().eq_ignore_ascii_case("boundary") {
+            return None;
+        }
+        let value = value.trim().trim_matches('"');
+        (!value.is_empty() && value.len() <= 70).then(|| value.to_string())
+    })
+}
+
+/// The `name` parameter of a part's `Content-Disposition: form-data` header
+/// (not `filename`).
+fn disposition_name(headers: &[u8]) -> Option<String> {
+    let headers = std::str::from_utf8(headers).ok()?;
+    let disposition = headers.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case("content-disposition").then_some(value)
+    })?;
+    disposition.split(';').skip(1).find_map(|param| {
+        let (key, value) = param.split_once('=')?;
+        key.trim()
+            .eq_ignore_ascii_case("name")
+            .then(|| value.trim().trim_matches('"').to_string())
+    })
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 /// Build a [`RawEmail`] from the relay-extracted MIME bytes.  The
@@ -69,4 +291,51 @@ pub fn validate_header_value(field: &str, value: &str) -> Result<(), RelayParseE
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multipart_keeps_values_byte_for_byte() {
+        let raw: &[u8] = b"From: a@x.example\r\nSubject: caf\xe9\r\n\r\nbody\r\n";
+        let mut body = Vec::new();
+        body.extend_from_slice(b"preamble\r\n--B0\r\nContent-Disposition: form-data; filename=\"m.eml\"; name=\"email\"\r\nContent-Type: message/rfc822\r\n\r\n");
+        body.extend_from_slice(raw);
+        body.extend_from_slice(b"\r\n--B0\r\nContent-Disposition: form-data; name=\"to\"\r\n\r\nbot@x.example\r\n--B0--\r\n");
+        let fields =
+            parse_multipart_form("multipart/form-data; boundary=\"B0\"", &body).expect("parse");
+        assert_eq!(fields.get("email").map(Vec::as_slice), Some(raw));
+        assert_eq!(
+            fields.get("to").map(Vec::as_slice),
+            Some(&b"bot@x.example"[..])
+        );
+        assert!(parse_multipart_form("application/json", &body).is_err());
+        assert!(parse_multipart_form("multipart/form-data; boundary=B0", b"--B0\r\nx").is_err());
+    }
+
+    #[test]
+    fn urlencoded_values_decode_to_bytes() {
+        let fields = parse_form_body(
+            "application/x-www-form-urlencoded; charset=utf-8",
+            b"recipient=a.manager%40ah.example.com&body-mime=From%3A+a%0D%0A%0D%0Acaf%E9&empty",
+        )
+        .expect("parse");
+        assert_eq!(fields["recipient"], b"a.manager@ah.example.com");
+        assert_eq!(fields["body-mime"], b"From: a\r\n\r\ncaf\xe9");
+        assert_eq!(fields["empty"], b"");
+        assert!(parse_urlencoded_form(b"a=%G1").is_err());
+        assert!(parse_urlencoded_form(b"a=%4").is_err());
+    }
+
+    #[test]
+    fn recipients_split_and_refuse_injection() {
+        assert_eq!(
+            split_recipients("recipient", " a@x.example, b@x.example ,").unwrap(),
+            vec!["a@x.example".to_string(), "b@x.example".to_string()]
+        );
+        assert!(split_recipients("recipient", " , ").is_err());
+        assert!(split_recipients("recipient", "a@x.example\r\nBcc: c@y").is_err());
+    }
 }

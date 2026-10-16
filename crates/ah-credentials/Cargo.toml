@@ -10,6 +10,12 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+# The in-memory login-link plumbing (`PendingLinkStore`, `PolledLinkInbox`,
+# `RecordingInboundSource`, `InboundEmailSource`): test support only. Production
+# login mail reaches the database-backed `login_mailboxes::LoginMailboxes`.
+test-support = []
+
 [dependencies]
 
 # Encryption & key management
@@ -78,6 +84,8 @@ zeroize = { version = "1.6", features = ["zeroize_derive"] }
 
 [dev-dependencies]
 ah-cred-test-server = { path = "../ah-cred-test-server" }
+# The crate's own integration tests use the in-memory test support.
+ah-credentials = { path = ".", features = ["test-support"] }
 config-core = { path = "../config-core" }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }

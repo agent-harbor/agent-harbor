@@ -44,13 +44,17 @@ pub use crypto::{
     encrypt_credential_data, generate_salt, rotate_account_key,
 };
 pub use email_imap_source::{
-    ImapInboundSource, MailboxError, RawInboundMessage, RawMailboxReader, parse_inbound_email,
+    MailboxError, OriginalRecipient, RawInboundMessage, RawMailboxReader, original_recipient,
+    parse_inbound_email,
 };
 pub use email_link::{
     EmailLinkAuditEvent, EmailLinkAuditSink, EmailLinkAuthenticator, EmailLinkError,
-    InboundAddress, InboundEmail, InboundEmailSource, InboxError, LoginLinkInbox,
-    PendingLinkRequest, PendingLinkStore, PolledLinkInbox, RecordingEmailLinkAudit,
-    RecordingInboundSource, ResolvedLink,
+    InboundAddress, InboundEmail, InboxError, LoginLinkInbox, PendingLinkRequest,
+    RecordingEmailLinkAudit, ResolvedLink,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use email_link::{
+    InboundEmailSource, PendingLinkStore, PolledLinkInbox, RecordingInboundSource,
 };
 pub use enrollment::{
     EnrollFactor, EnrollPurpose, EnrolledFactor, EnrollmentInputs, EnrollmentIntent,
