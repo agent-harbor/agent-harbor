@@ -4166,6 +4166,11 @@ test-milestone-hook-target-contract:
 test-extras-ci-coverage-contract:
     @bash "{{root-dir}}/tests/extras-ci-coverage-contract-test" "{{just_executable()}}"
 
+# CI runs on `agents`, and the Linux integration suites run where their
+# capabilities are (ci.yml `test` and `sandbox-isolation`).
+test-agents-branch-ci-contract:
+    @bash "{{root-dir}}/tests/agents-branch-ci-contract-test" "{{just_executable()}}"
+
 # Exercise the real shared hook, including exact vendored-byte approval.
 test-large-file-hook:
     @python3 "{{root-dir}}/tests/large_file_hook_tests.py"
