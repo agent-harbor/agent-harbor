@@ -1,0 +1,65 @@
+#+TITLE: A host-home launch made with a redirected `$HOME` seeds the user's real Claude Code configuration
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-16
+  :observed_in: agent-harbor @ fa9a926bb (agents)
+  :area: crates/ah-agents/src/claude.rs (`ClaudeAgent::prepare_launch`) and the same `using_custom_home` test in amp, codex, copilot, cursor, gemini and opencode; tests/agent-matrix/sandbox-modes/tests/claude_sandbox_modes.rs
+  :END:
+
+* Observed
+
+  On 2026-10-15 at 00:53:49 +0300 the developer's real =~/.claude/settings.json=
+  was rewritten to hold Claude Code hooks that run the dev build in the shared
+  cargo target:
+
+  #+begin_example
+  "Stop": [... "/home/zahary/.cache/ah/cargo-target/959fa8e115d0dd28/debug/ah agent fs snapshot 2>/dev/null --activity awaiting-input || true" ...]
+  "UserPromptSubmit": [... "... agent fs snapshot 2>/dev/null --activity resumed || true" ...]
+  "PostToolUse": [{"matcher": "^(Bash|Write|Edit|NotebookEdit|MultiEdit)$", ... "... agent fs snapshot 2>/dev/null || true"}]
+  #+end_example
+
+  That is `snapshot_hook_settings` applied to the `snapshot_cmd`
+  `AgentStartArgs::build_agent_config` builds (`<ah_full_path> agent fs snapshot
+  2>/dev/null`). Every later Claude Code session on the host ran whatever dev
+  `ah` was built at the time against the real =~/.local/share/agent-harbor=, so
+  unreleased migrations were applied to the developer's real database.
+
+  The real =~/.claude.json= carries the fingerprint of `setup_onboarding_skip`
+  as well: `"lastSessionId": "9fdef27f-462a-4c46-ae37-7623a8b1d951"`, the
+  `"print the current time"` history entry, `"installMethod": "unknown"` and a
+  microsecond `firstStartTime` (`2026-10-14T15:05:38.266072Z`). The
+  `autoUpdates: false` and `bypassPermissionsModeAccepted: true` it seeds were
+  then migrated by Claude Code into =~/.claude/settings.json= as
+  `env.DISABLE_AUTOUPDATER` and `skipDangerousModePermissionPrompt`, which are
+  still there.
+
+* Cause
+
+  `prepare_launch` decided that the launch home was an AH-owned session home
+  when it differed from `$HOME`, and then wrote `.claude.json` and
+  `.claude/settings.json` into it and pointed the child's `HOME` at it.
+  `--home-isolation host` launches with
+  `ah_core::resolve_real_user_home()` — the passwd entry, not `$HOME`. A caller
+  whose `$HOME` is redirected therefore hands the launcher the real home while
+  `$HOME` names something else, and the real home is treated as a session home.
+
+  `claude_sandbox_modes` does exactly that: it runs `ah claude --home-isolation
+  host --fs-snapshots git` with `HOME` set to a temp dir and nothing else ("Pin
+  HOME so we never touch the developer's real ~/.claude"), so every cell of the
+  matrix in a full `just test-rust` overwrote both real files.
+
+* Expected
+
+  Credentials-Management.md (Tool caches in AH-managed homes) and
+  CLI/review.md (`--home-isolation`): a `host` launch uses "the caller's
+  existing HOME" and "inherit[s] the developer's environment unchanged". The
+  launcher seeds only homes Agent Harbor owns, whatever `$HOME` says, and no
+  test can reach the developer's real home.
+
+* Related
+
+  - 2026-10-11 `fix(claude): never write the snapshot hook into the user's real ~/.claude`
+    (e33b89f81) fixed the case where the launch home equals `$HOME`.
+  - issues/2026-10-16-host-home-launches-and-tests-still-write-into-the-users-real-agent-homes.org

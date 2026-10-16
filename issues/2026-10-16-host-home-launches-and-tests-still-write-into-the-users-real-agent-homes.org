@@ -1,0 +1,82 @@
+#+TITLE: Host-home launches and some tests still write into the user's real agent homes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-16
+  :observed_in: agent-harbor @ fa9a926bb (agents)
+  :area: crates/ah-agents/src/grok.rs (`GrokAgent::prepare_session_grok_home`, `write_proxy_model_config`); `write_prompt_stdin_file` in crates/ah-agents/src/{claude,codex,gemini}.rs
+  :END:
+
+* Observed
+
+  Found while tracing the real =~/.claude/settings.json= leak
+  (issues/2026-10-16-a-host-home-launch-with-a-redirected-home-seeds-the-users-real-claude-config.org).
+  The developer's home also holds:
+
+  1. =~/.grok/config.toml= (written 2026-10-15 16:57:50) routes every model to
+     the sandbox-mode matrix's dead endpoint:
+
+     #+begin_example
+     [endpoints]
+     models_base_url = "http://127.0.0.1:9/v1"
+     [model."grok-4.7"]
+     base_url = "http://127.0.0.1:9/v1"
+     ...
+     [ui]
+     permission_mode = "always-approve"
+     yolo = true
+     #+end_example
+
+     `http://127.0.0.1:9/v1` is the `--llm-api` of
+     `tests/agent-matrix/sandbox-modes/tests/grok_sandbox_modes.rs`, which ran
+     `ah grok --home-isolation host` with only `HOME` redirected. The launch
+     home was the passwd home, and the Grok launcher writes
+     `write_minimal_config` and `write_proxy_model_config` into
+     `<launch home>/.grok` whether or not that home is AH-owned. So the real
+     `grok` CLI is now pointed at a port nothing listens on. The test now sets
+     `_AH_TEST_HOME`; the launcher behaviour remains: a real `ah grok
+     --home-isolation host --llm-api URL` rewrites the user's real
+     =~/.grok/config.toml= the same way, permanently.
+
+  2. Empty =~/.claude/agent-harbor-prompts= (2026-10-14 06:45) and
+     =~/.codex/agent-harbor-prompts= (2026-10-14 08:52). A `--print` /
+     `codex exec` launch writes its stdin prompt file under
+     `<launch home>/.claude|.codex/agent-harbor-prompts`
+     (`write_prompt_stdin_file` in `crates/ah-agents/src/claude.rs` and
+     `codex.rs`) in host-home launches too, so every host-home test run against
+     the passwd home leaves the directory behind. The files themselves are
+     removed. Harmless in content, but it is still a test writing into the
+     developer's home, and a host-home launch leaving AH-specific directories
+     in the native agent configuration.
+
+  3. Not attributed: at 2026-10-15 16:57:29–16:59:28 real `codex`,
+     `antigravity` and `grok` CLIs initialised fresh state in the real home
+     (=~/.codex/installation_id=, the `*_1.sqlite` stores,
+     =~/.gemini/antigravity-cli/= with "You are not logged into Antigravity",
+     =~/.gemini/config/=, =~/.grok/installed-plugins/=). The same minute as
+     item 1, so probably a test or harness that launched several real agents
+     with the real `HOME`; which one was not identified.
+
+* Expected
+
+  specs/3rd-Party-Agents/Grok-Build.md (credentials): "AH does not mutate the
+  user's real `~/.grok/` directly." Credentials-Management.md: a
+  `--home-isolation host` launch inherits the developer's environment
+  unchanged. A test never writes into the developer's real home.
+
+* Suggested direction
+
+  - Grok: in a host-home launch (`!AgentLaunchConfig::uses_isolated_home()`),
+    write the proxy model config into a per-launch `GROK_HOME` (as Codex does
+    with an isolated `CODEX_HOME` for API-key auth) instead of `~/.grok`.
+  - Prompt files: in a host-home launch put them in a per-session directory
+    (AH's own state or the system temp dir) instead of the native agent home.
+  - A suite-level canary: run `just test-rust` with `_AH_TEST_HOME` and `HOME`
+    pointing at a scratch home, and fail if the passwd home's agent
+    directories changed.
+
+* Related
+
+  - issues/2026-10-14-a-full-suite-run-leaves-a-git-worktree-of-the-agent-harbor-checkout-in-the-users-cache.org
+  - issues/2026-10-15-sub-session-reporting-tests-leave-aht-directories-in-home.org
