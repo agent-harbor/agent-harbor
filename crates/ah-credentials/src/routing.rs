@@ -22,11 +22,12 @@
 //! session-admission wiring (RAR3) reads the same layers a test does.
 
 use ah_config_types::llm_policy::{
-    CredentialRoutingConfig, RoutingMatchValue, RoutingRuleMatch, UpstreamLlmProvider,
-    workspace_repository_llm_policy,
+    CredentialRoutingConfig, ManagerLlmPolicyConfig, RoutingMatchValue, RoutingRuleMatch,
+    UpstreamLlmProvider, workspace_repository_llm_policy,
 };
-use ah_config_types::policy_floor::ScopeRef;
+use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef, intersect_policy_token_lists};
 use ah_config_types::repo::RepoLlmPolicyConfig;
+use ah_config_types::sandbox_profiles::ConfigLayerView;
 use ah_domain_types::AgentSoftware;
 use serde::Serialize;
 
@@ -398,16 +399,43 @@ pub fn repo_policy_layers_from_resolved(
     layers: &[config_core::ResolvedLayer],
     repo_id: Option<&str>,
 ) -> Result<Vec<RepoPolicyLayer>, String> {
+    repo_policy_layers(
+        layers.iter().map(|layer| {
+            (
+                ScopeRef::new(layer.scope.policy_tag(), layer.tier),
+                &layer.json,
+            )
+        }),
+        repo_id,
+    )
+}
+
+/// [`repo_policy_layers_from_resolved`] over the layer views a resolution hands
+/// its catalogs (`ah_config_types::sandbox_profiles::EffectiveConfig`), which
+/// carry the same scope, tier and pin-masked document.
+pub fn repo_policy_layers_from_views(
+    layers: &[ConfigLayerView],
+    repo_id: Option<&str>,
+) -> Result<Vec<RepoPolicyLayer>, String> {
+    repo_policy_layers(
+        layers.iter().map(|layer| (layer.scope.clone(), &layer.document)),
+        repo_id,
+    )
+}
+
+fn repo_policy_layers<'a>(
+    layers: impl Iterator<Item = (ScopeRef, &'a serde_json::Value)>,
+    repo_id: Option<&str>,
+) -> Result<Vec<RepoPolicyLayer>, String> {
     let mut out = Vec::new();
-    for layer in layers {
-        let scope = ScopeRef::new(layer.scope.policy_tag(), layer.tier);
-        if let Some(policy) = layer.json.get("repo").and_then(|repo| repo.get("llm-policy")) {
+    for (scope, json) in layers {
+        if let Some(policy) = json.get("repo").and_then(|repo| repo.get("llm-policy")) {
             let policy: RepoLlmPolicyConfig = serde_json::from_value(policy.clone())
                 .map_err(|e| format!("{}: repo.llm-policy: {e}", scope.tag))?;
             out.push(RepoPolicyLayer::new(scope.clone(), policy));
         }
         if let Some(repo_id) = repo_id {
-            if let Some(policy) = workspace_repository_llm_policy(&layer.json, repo_id)
+            if let Some(policy) = workspace_repository_llm_policy(json, repo_id)
                 .map_err(|e| format!("{}: {e}", scope.tag))?
             {
                 out.push(RepoPolicyLayer::new(scope, policy));
@@ -422,11 +450,26 @@ pub fn repo_policy_layers_from_resolved(
 pub fn routing_layers_from_resolved(
     layers: &[config_core::ResolvedLayer],
 ) -> Result<Vec<RoutingLayer>, String> {
+    routing_layers(layers.iter().map(|layer| {
+        (
+            ScopeRef::new(layer.scope.policy_tag(), layer.tier),
+            &layer.json,
+        )
+    }))
+}
+
+/// [`routing_layers_from_resolved`] over layer views.
+pub fn routing_layers_from_views(layers: &[ConfigLayerView]) -> Result<Vec<RoutingLayer>, String> {
+    routing_layers(layers.iter().map(|layer| (layer.scope.clone(), &layer.document)))
+}
+
+fn routing_layers<'a>(
+    layers: impl Iterator<Item = (ScopeRef, &'a serde_json::Value)>,
+) -> Result<Vec<RoutingLayer>, String> {
     let mut out = Vec::new();
-    for layer in layers {
-        let scope = ScopeRef::new(layer.scope.policy_tag(), layer.tier);
+    for (scope, json) in layers {
         if let Some(routing) =
-            layer.json.get("credentials").and_then(|credentials| credentials.get("routing"))
+            json.get("credentials").and_then(|credentials| credentials.get("routing"))
         {
             let routing: CredentialRoutingConfig = serde_json::from_value(routing.clone())
                 .map_err(|e| format!("{}: credentials.routing: {e}", scope.tag))?;
@@ -434,6 +477,77 @@ pub fn routing_layers_from_resolved(
         }
     }
     Ok(out)
+}
+
+/// The effective `[manager_agent.llm-policy]` over layer views
+/// (`RAR-AREQ5`).
+///
+/// Only **trusted** layers count: the Manager's own credential policy decides
+/// which account may read a multi-tenant workspace's manifest, so an in-tree
+/// `.agents/config.toml` (untrusted) can neither switch the Manager into
+/// manifest-only triage nor name the account it triages with. Across trusted
+/// layers `triage-mode` takes the highest-precedence value and the
+/// `allowed-providers` / `allowed-accounts` lists **intersect** (a more specific
+/// trusted layer narrows, never widens, the same lattice as `[repo.llm-policy]`).
+pub fn manager_llm_policy_from_views(
+    layers: &[ConfigLayerView],
+) -> Result<ManagerLlmPolicyConfig, String> {
+    let mut effective = ManagerLlmPolicyConfig::default();
+    for layer in layers.iter().filter(|layer| layer.scope.tier != ConfigScopeTier::Untrusted) {
+        let Some(policy) = layer
+            .document
+            .get("manager_agent")
+            .and_then(|manager| manager.get("llm-policy"))
+        else {
+            continue;
+        };
+        let policy: ManagerLlmPolicyConfig = serde_json::from_value(policy.clone())
+            .map_err(|e| format!("{}: manager_agent.llm-policy: {e}", layer.scope.tag))?;
+        if policy.triage_mode.is_some() {
+            effective.triage_mode = policy.triage_mode;
+        }
+        effective.allowed_providers =
+            intersect_optional(effective.allowed_providers, policy.allowed_providers, false);
+        effective.allowed_accounts =
+            intersect_optional(effective.allowed_accounts, policy.allowed_accounts, true);
+    }
+    Ok(effective)
+}
+
+/// Intersect two optional token lists (`None` = unrestricted).
+/// `agent_qualified` makes `claude:x` count as inside a bare `x` (account
+/// tokens); provider tokens are compared as plain strings.
+fn intersect_optional(
+    a: Option<Vec<String>>,
+    b: Option<Vec<String>>,
+    agent_qualified: bool,
+) -> Option<Vec<String>> {
+    match (a, b) {
+        (None, other) | (other, None) => other,
+        (Some(a), Some(b)) => Some(intersect_policy_token_lists(
+            [a.as_slice(), b.as_slice()],
+            agent_qualified,
+        )),
+    }
+}
+
+/// The configured accounts the Manager's own `[manager_agent.llm-policy]`
+/// permits while it triages from the manifest: an account whose provider is in
+/// `allowed-providers` and that an `allowed-accounts` token names (an omitted
+/// list is unrestricted, as everywhere in repository policy).
+pub fn manager_policy_permits(
+    policy: &ManagerLlmPolicyConfig,
+    account: &ConfiguredAccount,
+) -> bool {
+    let providers: Option<Vec<String>> = policy
+        .allowed_providers
+        .as_ref()
+        .map(|list| list.iter().map(|p| p.trim().to_ascii_lowercase()).collect());
+    account.provider_allowed(providers.as_deref())
+        && policy
+            .allowed_accounts
+            .as_ref()
+            .is_none_or(|tokens| tokens.iter().any(|token| account.matches_token(token)))
 }
 
 #[cfg(test)]
@@ -596,5 +710,76 @@ mod tests {
             Some(UpstreamLlmProvider::Openai)
         );
         assert_eq!(provider_for_agent(AgentSoftware::Opencode), None);
+    }
+
+    #[test]
+    fn t_manager_policy_reads_trusted_layers_and_intersects_them() {
+        let view = |tag: &str, tier: ConfigScopeTier, doc: serde_json::Value| ConfigLayerView {
+            scope: ScopeRef::new(tag, tier),
+            origin: None,
+            document: doc,
+        };
+        let layers = vec![
+            view(
+                "user",
+                ConfigScopeTier::Configured,
+                serde_json::json!({ "manager_agent": { "llm-policy": {
+                    "triage-mode": "manifest-only",
+                    "allowed-accounts": ["triage-claude", "corp-claude"],
+                    "allowed-providers": ["anthropic", "openai"]
+                } } }),
+            ),
+            view(
+                "db-workspace",
+                ConfigScopeTier::Configured,
+                serde_json::json!({ "manager_agent": { "llm-policy": {
+                    "allowed-accounts": ["triage-claude"]
+                } } }),
+            ),
+            // An in-tree file can neither widen the Manager's accounts nor
+            // turn manifest-only triage off.
+            view(
+                "repo",
+                ConfigScopeTier::Untrusted,
+                serde_json::json!({ "manager_agent": { "llm-policy": {
+                    "triage-mode": "intersection",
+                    "allowed-accounts": ["personal-claude"]
+                } } }),
+            ),
+        ];
+        let policy = manager_llm_policy_from_views(&layers).expect("parses");
+        assert_eq!(
+            policy.triage_mode,
+            Some(ah_config_types::llm_policy::TriageMode::ManifestOnly)
+        );
+        assert_eq!(
+            policy.allowed_accounts,
+            Some(vec!["triage-claude".to_string()])
+        );
+        assert_eq!(
+            policy.allowed_providers,
+            Some(vec!["anthropic".to_string(), "openai".to_string()])
+        );
+        let triage = ConfiguredAccount::new(
+            "claude",
+            "triage-claude",
+            Some(UpstreamLlmProvider::Anthropic),
+        );
+        let personal = ConfiguredAccount::new(
+            "claude",
+            "personal-claude",
+            Some(UpstreamLlmProvider::Anthropic),
+        );
+        let byo = ConfiguredAccount::new("opencode", "triage-claude", None);
+        assert!(manager_policy_permits(&policy, &triage));
+        assert!(!manager_policy_permits(&policy, &personal));
+        assert!(
+            !manager_policy_permits(&policy, &byo),
+            "unknown provider under a provider list"
+        );
+        assert!(manager_policy_permits(
+            &ManagerLlmPolicyConfig::default(),
+            &personal
+        ));
     }
 }

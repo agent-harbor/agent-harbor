@@ -282,6 +282,64 @@ pub enum ChatService {
     Grok,
 }
 
+impl ChatService {
+    /// The upstream provider repository LLM policy names this service by
+    /// (`allowed-providers`).
+    pub fn upstream_provider(self) -> ah_credentials::config::UpstreamLlmProvider {
+        use ah_credentials::config::UpstreamLlmProvider as P;
+        match self {
+            ChatService::ChatGpt => P::Openai,
+            ChatService::Claude => P::Anthropic,
+            ChatService::Gemini => P::Google,
+            ChatService::Grok => P::Xai,
+        }
+    }
+}
+
+/// Whether ask-expert may send a brief from repositories governed by `policy`
+/// to `service` through the browser profile `profile` (`RAR-AREQ4`, auxiliary
+/// LLM calls).
+///
+/// The brief is written from the repositories visible where ask-expert runs,
+/// so the service's provider must be an allowed provider. When the governed
+/// repositories restrict *accounts*, the browser profile is the account the
+/// brief reaches: its name must be a permitted account of that provider
+/// (name the profile after the account, e.g. `company-a-claude`).
+pub fn check_ask_expert_repo_policy(
+    service: ChatService,
+    profile: &str,
+    policy: &ah_credentials::config::EffectiveRepoLlmPolicy,
+) -> Result<()> {
+    let provider = service.upstream_provider();
+    if !policy.permits_provider(Some(provider)) {
+        anyhow::bail!(
+            "{}: ask-expert would send this brief to {service} ({}), which the governed \
+             repositories [{}] do not allow (allowed providers: {})",
+            ah_credentials::config::DISJOINT_REPOSITORY_LLM_POLICY_CODE,
+            provider.id(),
+            policy.governed_repositories.join(", "),
+            policy.allowed_providers.join(", ")
+        );
+    }
+    if policy.restricts_accounts()
+        && !policy
+            .permitted_accounts
+            .iter()
+            .any(|account| account.matches_token(profile) && account.provider == Some(provider))
+    {
+        anyhow::bail!(
+            "{}: the governed repositories [{}] restrict LLM accounts, and browser profile \
+             {profile:?} is not a permitted {} account (permitted: {}); use --browser-profile \
+             with a profile named after a permitted account",
+            ah_credentials::config::DISJOINT_REPOSITORY_LLM_POLICY_CODE,
+            policy.governed_repositories.join(", "),
+            provider.id(),
+            policy.allowed_accounts.join(", ")
+        );
+    }
+    Ok(())
+}
+
 impl std::fmt::Display for ChatService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -3209,6 +3267,27 @@ impl AskExpertArgs {
             "Resolved ask-expert configuration"
         );
 
+        // Resolve browser profile using the resolved config
+        // Priority: resolved.browser_profile > "default"
+        let profile = self.resolve_browser_profile_with_config(&resolved)?;
+
+        // The brief is written from the repositories visible here: the
+        // service and the account behind the browser profile must be ones
+        // their repository LLM policy permits (RAR3). Checked before the brief
+        // is read, so a refusal consumes nothing.
+        let cwd = std::env::current_dir().context("reading the working directory")?;
+        let credentials_config = crate::agent::repo_llm_policy::process_credentials_config()?;
+        if let Some(resolved_policy) =
+            crate::agent::repo_llm_policy::resolve_launch_repo_policy(&cwd, &credentials_config)
+                .await?
+        {
+            check_ask_expert_repo_policy(
+                resolved.service,
+                &profile.name,
+                resolved_policy.policy(),
+            )?;
+        }
+
         // Read research brief from stdin
         let mut research_brief = String::new();
         io::stdin()
@@ -3218,10 +3297,6 @@ impl AskExpertArgs {
         if research_brief.trim().is_empty() {
             anyhow::bail!("Research brief cannot be empty. Please provide input via stdin.");
         }
-
-        // Resolve browser profile using the resolved config
-        // Priority: resolved.browser_profile > "default"
-        let profile = self.resolve_browser_profile_with_config(&resolved)?;
 
         debug!(
             profile_name = %profile.name,

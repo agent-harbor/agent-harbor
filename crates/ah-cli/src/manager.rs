@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{info, warn};
 
+use crate::agent::repo_llm_policy::ManagerLaunch;
 use crate::config::Config;
 use crate::rest_cli::{RestTargetArgs, print_json_value};
 
@@ -396,6 +397,7 @@ impl ManagerRunArgs {
         ah_lib: &AhLib,
     ) -> anyhow::Result<()> {
         let prompt = build_opaque_prompt(ah_lib, description)?;
+        let launch = self.resolve_launch(work_dir).await?;
 
         if self.dry_run {
             println!("=== Manager Agent — Opaque Mode (dry-run) ===");
@@ -404,6 +406,13 @@ impl ManagerRunArgs {
                 println!("Model:     {model}");
             }
             println!("Workspace: {}", work_dir.display());
+            if let ManagerLaunch::ManifestOnlyTriage(triage) = &launch {
+                println!(
+                    "Triage:    manifest-only (account {}; parked: {})",
+                    triage.session.associated_account.as_deref().unwrap_or("-"),
+                    triage.session.parked_repositories.join(", ")
+                );
+            }
             println!("Task:      {description}");
             println!();
             println!("--- Prompt ({} chars) ---", prompt.len());
@@ -419,28 +428,7 @@ impl ManagerRunArgs {
         println!("  Workspace: {}", work_dir.display());
         println!();
 
-        let mut cmd = ah_invocation()?;
-        cmd.arg("agent").arg("start");
-        cmd.arg("--agent").arg(&self.agent);
-        if let Some(ref model) = self.model {
-            cmd.arg("--model").arg(model);
-        }
-        if self.non_interactive {
-            cmd.arg("--non-interactive");
-        }
-        cmd.arg("--prompt").arg(&prompt);
-        cmd.current_dir(work_dir);
-
-        let status = cmd
-            .status()
-            .map_err(|e| anyhow::anyhow!("Failed to launch manager agent: {e}"))?;
-        if !status.success() {
-            anyhow::bail!(
-                "Manager agent exited with status: {}",
-                status.code().unwrap_or(-1)
-            );
-        }
-        Ok(())
+        self.launch_manager_agent(&prompt, work_dir, &launch)
     }
 
     async fn run_transparent(
@@ -450,6 +438,7 @@ impl ManagerRunArgs {
         ah_lib: &AhLib,
     ) -> anyhow::Result<()> {
         let prompt = build_transparent_prompt(ah_lib, description)?;
+        let launch = self.resolve_launch(work_dir).await?;
 
         if self.dry_run {
             println!("=== Manager Agent — Transparent Mode (dry-run) ===");
@@ -458,6 +447,13 @@ impl ManagerRunArgs {
                 println!("Model:     {model}");
             }
             println!("Workspace: {}", work_dir.display());
+            if let ManagerLaunch::ManifestOnlyTriage(triage) = &launch {
+                println!(
+                    "Triage:    manifest-only (account {}; parked: {})",
+                    triage.session.associated_account.as_deref().unwrap_or("-"),
+                    triage.session.parked_repositories.join(", ")
+                );
+            }
             println!("Task:      {description}");
             println!();
             println!("--- Prompt ({} chars) ---", prompt.len());
@@ -473,6 +469,33 @@ impl ManagerRunArgs {
         println!("  Workspace: {}", work_dir.display());
         println!();
 
+        self.launch_manager_agent(&prompt, work_dir, &launch)
+    }
+
+    /// How the Manager launches under the workspace's repository LLM policy
+    /// (`RAR-AREQ5`): on the workspace, or in manifest-only triage.
+    async fn resolve_launch(&self, work_dir: &Path) -> anyhow::Result<ManagerLaunch> {
+        let credentials_config = crate::agent::repo_llm_policy::process_credentials_config()?;
+        crate::agent::repo_llm_policy::resolve_manager_launch(
+            work_dir,
+            &credentials_config,
+            &self.agent,
+        )
+        .await
+    }
+
+    /// The `ah agent start` command that launches the Manager agent, and the
+    /// manifest-only triage root it runs in (kept alive until it exits).
+    ///
+    /// In manifest-only triage the Manager runs in place in a fresh directory
+    /// holding only the workspace manifest — no member working tree — on the
+    /// account `[manager_agent.llm-policy]` permits.
+    pub(crate) fn manager_agent_command(
+        &self,
+        prompt: &str,
+        work_dir: &Path,
+        launch: &ManagerLaunch,
+    ) -> anyhow::Result<(std::process::Command, Option<tempfile::TempDir>)> {
         let mut cmd = ah_invocation()?;
         cmd.arg("agent").arg("start");
         cmd.arg("--agent").arg(&self.agent);
@@ -482,9 +505,50 @@ impl ManagerRunArgs {
         if self.non_interactive {
             cmd.arg("--non-interactive");
         }
-        cmd.arg("--prompt").arg(&prompt);
-        cmd.current_dir(work_dir);
+        let triage_root = match launch {
+            ManagerLaunch::Workspace => {
+                cmd.arg("--prompt").arg(prompt);
+                cmd.current_dir(work_dir);
+                None
+            }
+            ManagerLaunch::ManifestOnlyTriage(triage) => {
+                let account = triage.session.associated_account.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("manifest-only triage bound no account for the Manager")
+                })?;
+                let root = tempfile::Builder::new()
+                    .prefix("ah-manager-triage-")
+                    .tempdir()
+                    .map_err(|e| anyhow::anyhow!("creating the triage session root: {e}"))?;
+                crate::agent::repo_llm_policy::prepare_manifest_only_triage_root(
+                    &triage.session_root,
+                    root.path(),
+                )?;
+                cmd.arg("--account").arg(account);
+                cmd.arg("--working-copy").arg("in-place");
+                cmd.arg("--prompt").arg(format!(
+                    "{prompt}\n\n## Manifest-only triage\n\nThe workspace's repositories \
+                     ({}) have LLM account restrictions that no single account satisfies, so \
+                     you are triaging from the workspace manifest only: the current directory \
+                     holds `.agents/workspace.toml` / `.agents/projects.toml` and no \
+                     repository working tree. Do not read repository code. Decide which \
+                     repositories the task needs and hand implementation to sessions whose \
+                     workspace is reduced to them.\n",
+                    triage.session.parked_repositories.join(", ")
+                ));
+                cmd.current_dir(root.path());
+                Some(root)
+            }
+        };
+        Ok((cmd, triage_root))
+    }
 
+    fn launch_manager_agent(
+        &self,
+        prompt: &str,
+        work_dir: &Path,
+        launch: &ManagerLaunch,
+    ) -> anyhow::Result<()> {
+        let (mut cmd, _triage_root) = self.manager_agent_command(prompt, work_dir, launch)?;
         let status = cmd
             .status()
             .map_err(|e| anyhow::anyhow!("Failed to launch manager agent: {e}"))?;

@@ -2877,7 +2877,8 @@ export type DiagnosticCode =
   | 'credential-not-interchangeable'
   | 'refused-for-tenant'
   | 'closure-unavailable'
-  | 'closure-outside-grant';
+  | 'closure-outside-grant'
+  | 'disjoint-repository-llm-policy';
 
 /** One field-level diagnostic of an execution profile resolution. */
 export interface FieldDiagnostic {

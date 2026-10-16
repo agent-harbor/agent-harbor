@@ -474,6 +474,78 @@ impl EffectiveRepoLlmPolicy {
     pub fn rank(&self, account: &ConfiguredAccount) -> Option<usize> {
         self.permitted_accounts.iter().position(|a| a == account)
     }
+
+    /// Whether the stored `account` may receive the governed repositories'
+    /// content (`RAR-AREQ4`): the policy view of a registry account, checked
+    /// against the ranked permitted list.
+    pub fn permits_account(&self, account: &crate::types::Account) -> bool {
+        self.permits(&ConfiguredAccount::from_account(account))
+    }
+
+    /// Whether requests to `provider` may carry the governed repositories'
+    /// content. An unknown provider (`None`: a bring-your-own endpoint) is
+    /// permitted only while no governed repository restricts providers, the
+    /// same rule [`ConfiguredAccount::provider_allowed`] applies to accounts.
+    pub fn permits_provider(&self, provider: Option<UpstreamLlmProvider>) -> bool {
+        if !self.providers_restricted {
+            return true;
+        }
+        provider.is_some_and(|provider| self.allowed_providers.iter().any(|p| p == provider.id()))
+    }
+
+    /// Whether any governed repository restricts providers or accounts, or a
+    /// trusted `default-unmatched-policy = "deny"` is in force. When this is
+    /// false every configured account is permitted and ambient (unregistered)
+    /// credentials may be used as before; when it is true only an account the
+    /// policy names can receive the governed content.
+    pub fn restricts(&self) -> bool {
+        self.providers_restricted
+            || self.default_unmatched_policy == DefaultUnmatchedPolicy::Deny
+            || self.repositories.iter().any(RepoPolicyResolution::restricts)
+    }
+
+    /// Whether any governed repository restricts *accounts* (an inline
+    /// `allowed-accounts` or a matched routing rule's `allowed-accounts`), as
+    /// opposed to providers only.
+    pub fn restricts_accounts(&self) -> bool {
+        self.repositories.iter().any(|repo| {
+            repo.origins.iter().any(|origin| match origin {
+                RepoConstraintOrigin::InlinePolicy { key, .. } => {
+                    key == SecurityCriticalKey::RepoLlmPolicyAllowedAccounts.dotted()
+                }
+                RepoConstraintOrigin::RoutingRule {
+                    allowed_accounts, ..
+                } => allowed_accounts.is_some(),
+            })
+        })
+    }
+
+    /// The `preferred-accounts` tier of `account`: the index of the first
+    /// preferred token naming it, or `preferred_accounts.len()` for a permitted
+    /// account no rule prefers. Lower is preferred. Selection strategies run
+    /// *within* the best tier that has an eligible account
+    /// (`Credentials-Management.md` §"Declarative routing rules").
+    pub fn preference_tier(&self, account: &ConfiguredAccount) -> usize {
+        self.preferred_accounts
+            .iter()
+            .position(|token| account.matches_token(token))
+            .unwrap_or(self.preferred_accounts.len())
+    }
+
+    /// Whether an account *token* (a bare label or `<agent>:<label>`, as an
+    /// explicit `--account` or a contract's `associated_account` spells it)
+    /// names a permitted account.
+    pub fn permits_token(&self, token: &str) -> bool {
+        self.permitted_accounts.iter().any(|account| account.matches_token(token))
+    }
+
+    /// The permitted accounts of one agent (`claude`, `codex`, …), ranked.
+    pub fn permitted_for_agent<'a>(
+        &'a self,
+        agent: &'a str,
+    ) -> impl Iterator<Item = &'a ConfiguredAccount> + 'a {
+        self.permitted_accounts.iter().filter(move |account| account.agent == agent)
+    }
 }
 
 /// Why admission failed closed.

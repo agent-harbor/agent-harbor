@@ -328,12 +328,19 @@ async fn preview_locally(
         (Err(message), _) => Box::new(Unavailable(message)),
         (_, Err(error)) => Box::new(Unavailable(error.to_string())),
     };
+    // The repository LLM policy of the repositories visible here, so the
+    // preview refuses a disjoint governed set exactly as admission does
+    // (`disjoint-repository-llm-policy`).
+    let credentials_config = crate::agent::repo_llm_policy::process_credentials_config()?;
+    let repo_llm_policy =
+        crate::agent::repo_llm_policy::preview_policy_inputs(cwd, &credentials_config).await?;
     let context = PreviewContext {
         config: &config.effective,
         workspaces: &workspaces,
         planner: planner.as_ref(),
         revisions: None,
         tenancy: Tenancy::SingleTenant,
+        repo_llm_policy: repo_llm_policy.as_ref(),
     };
     Ok(preview(&context, request).await)
 }

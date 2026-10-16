@@ -3871,7 +3871,8 @@
           "credential-not-interchangeable",
           "refused-for-tenant",
           "closure-unavailable",
-          "closure-outside-grant"
+          "closure-outside-grant",
+          "disjoint-repository-llm-policy"
         ]
       },
       "DiagnosticSeverity": {

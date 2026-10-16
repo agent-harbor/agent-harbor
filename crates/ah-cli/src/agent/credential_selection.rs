@@ -12,9 +12,11 @@
 //!
 //! Strategy 3 (On-the-fly Proxy Switching) is implemented in `llm-api-proxy`.
 
+use ah_credentials::config::{ConfiguredAccount, EffectiveRepoLlmPolicy};
 use ah_credentials::{
     Account, AccountCandidate, AccountRegistry, AgentSoftware, CredentialsConfig, PolicyWeights,
-    RateLimitInfo, SelectionStrategy, advance_and_save, load_rotation_state, select_assignments,
+    RateLimitInfo, SelectionStrategy, advance_and_save, filter_candidates_by_repo_policy,
+    load_rotation_state, select_assignments, select_assignments_with_repo_policy,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -110,40 +112,112 @@ pub async fn select_credential(
     agent: &AgentSoftware,
     active_accounts: &[Account],
 ) -> Result<SelectedCredential> {
-    match active_accounts.len() {
-        0 => anyhow::bail!("No active accounts available for {:?}", agent),
-        1 => {
-            let account = active_accounts[0].clone();
-            debug!(
-                account = %account.name,
-                agent = %agent.cli_arg(),
-                "Single active account, using directly"
-            );
-            Ok(SelectedCredential {
-                account,
-                reason: SelectionReason::OnlyAccount,
-            })
+    select_credential_with_repo_policy(config, agent, active_accounts, None).await
+}
+
+/// [`select_credential`] constrained by the session's repository LLM policy
+/// (`RAR-AREQ4`).
+///
+/// With a policy, the active accounts are filtered by
+/// $\text{AllowedProviders}(S) \cap \text{AllowedAccounts}(S)$ **before** any
+/// strategy dispatch — before the single-account `OnlyAccount` shortcut and
+/// before the scored policy's `PolicyFallbackMostRecentlyUsed` fallback — so
+/// neither can pick an excluded account. When every active account is
+/// excluded, selection fails closed with
+/// [`ah_credentials::NoPermittedAccountError`] (never an excluded account, never
+/// ambient credentials).
+///
+/// Among the permitted accounts, `preferred-accounts` rank first: the
+/// single-account strategies (`Default`, `RoundRobin`, `HighestLimit`) run over
+/// the best preferred tier present, and the scored strategy (`Auto`) ranks by
+/// tier before score so a preferred account that is backed off or at its cap
+/// yields to the next tier rather than being skipped silently.
+pub async fn select_credential_with_repo_policy(
+    config: &CredentialsConfig,
+    agent: &AgentSoftware,
+    active_accounts: &[Account],
+    repo_policy: Option<&EffectiveRepoLlmPolicy>,
+) -> Result<SelectedCredential> {
+    if active_accounts.is_empty() {
+        anyhow::bail!("No active accounts available for {:?}", agent);
+    }
+    let permitted: Vec<Account> = match repo_policy {
+        Some(policy) => {
+            let candidates: Vec<AccountCandidate> = active_accounts
+                .iter()
+                .map(|account| AccountCandidate {
+                    account: account.clone(),
+                    concurrent_sessions: 0,
+                })
+                .collect();
+            let filtered = filter_candidates_by_repo_policy(&candidates, policy, agent)?;
+            let refused = active_accounts.len() - filtered.candidates.len();
+            if refused > 0 {
+                info!(
+                    agent = %agent.cli_arg(),
+                    refused,
+                    governed_repositories = ?policy.governed_repositories,
+                    "Repository LLM policy excluded active accounts before selection"
+                );
+            }
+            filtered.candidates.into_iter().map(|candidate| candidate.account).collect()
         }
-        _ => {
-            // Multiple accounts - apply strategy
-            match config.selection_strategy {
-                SelectionStrategy::Default => select_most_recently_used(active_accounts),
-                SelectionStrategy::RoundRobin => {
-                    select_round_robin(config, agent, active_accounts).await
+        None => active_accounts.to_vec(),
+    };
+
+    if permitted.len() == 1 {
+        let account = permitted[0].clone();
+        debug!(
+            account = %account.name,
+            agent = %agent.cli_arg(),
+            "Single permitted active account, using directly"
+        );
+        return Ok(SelectedCredential {
+            account,
+            reason: SelectionReason::OnlyAccount,
+        });
+    }
+
+    // Multiple accounts - apply strategy. The scored strategy sees every
+    // permitted account (it ranks preferred tiers itself); the others run over
+    // the best preferred tier present.
+    match config.selection_strategy {
+        SelectionStrategy::Auto => select_via_policy(config, agent, &permitted, repo_policy).await,
+        strategy => {
+            let tier = best_preferred_tier(&permitted, repo_policy);
+            match strategy {
+                SelectionStrategy::RoundRobin => select_round_robin(config, agent, &tier).await,
+                SelectionStrategy::HighestLimit => select_highest_limit(config, agent, &tier).await,
+                SelectionStrategy::Default | SelectionStrategy::Auto => {
+                    select_most_recently_used(&tier)
                 }
-                SelectionStrategy::HighestLimit => {
-                    select_highest_limit(config, agent, active_accounts).await
-                }
-                SelectionStrategy::Auto => select_via_policy(config, agent, active_accounts).await,
             }
         }
     }
 }
 
+/// The accounts of the best `preferred-accounts` tier present in `accounts`
+/// (all of them without a policy, or when no rule prefers any of them), in
+/// their original order.
+fn best_preferred_tier(
+    accounts: &[Account],
+    repo_policy: Option<&EffectiveRepoLlmPolicy>,
+) -> Vec<Account> {
+    let Some(policy) = repo_policy else {
+        return accounts.to_vec();
+    };
+    let tier =
+        |account: &Account| policy.preference_tier(&ConfiguredAccount::from_account(account));
+    let best = accounts.iter().map(tier).min().unwrap_or_default();
+    accounts.iter().filter(|account| tier(account) == best).cloned().collect()
+}
+
 /// Select an account via the scored-policy strategy
 /// (`SelectionStrategy::Auto`). Wraps `selection::select_assignments` with
 /// `slots_needed=1` and converts the result back into the M9
-/// `SelectedCredential` shape.
+/// `SelectedCredential` shape. With a repository policy it calls
+/// `select_assignments_with_repo_policy`, whose `preferred-accounts` tiers
+/// outrank scores.
 ///
 /// `concurrent_sessions` is set to `0` for every candidate because the
 /// per-account concurrent-session count requires daemon visibility that
@@ -155,6 +229,7 @@ async fn select_via_policy(
     config: &CredentialsConfig,
     agent: &AgentSoftware,
     active_accounts: &[Account],
+    repo_policy: Option<&EffectiveRepoLlmPolicy>,
 ) -> Result<SelectedCredential> {
     let weights = PolicyWeights::default();
     let rotation = load_rotation_state(config)
@@ -168,7 +243,18 @@ async fn select_via_policy(
         })
         .collect();
     let now = Utc::now();
-    let assignments = select_assignments(&candidates, 1, &weights, &rotation, agent, now);
+    let assignments = match repo_policy {
+        Some(policy) => select_assignments_with_repo_policy(
+            &candidates,
+            1,
+            &weights,
+            &rotation,
+            agent,
+            now,
+            policy,
+        )?,
+        None => select_assignments(&candidates, 1, &weights, &rotation, agent, now),
+    };
 
     // Re-compute the per-candidate score so we can surface it for
     // observability. (The pure policy function discards the scores after
@@ -221,12 +307,14 @@ async fn select_via_policy(
     // concurrency cap, in back-off, or expired). Fall back to
     // most-recently-used rather than failing the launch — surface this
     // distinctly so operators see *why* the chosen account looks unusual.
+    // `active_accounts` is already the repository-policy-permitted set, so
+    // the fallback never leaves it; it does honour `preferred-accounts`.
     warn!(
         agent = %agent.cli_arg(),
         candidate_count = active_accounts.len(),
         "Scored policy excluded every candidate; falling back to most-recently-used"
     );
-    let fallback = select_most_recently_used(active_accounts)?;
+    let fallback = select_most_recently_used(&best_preferred_tier(active_accounts, repo_policy))?;
     Ok(SelectedCredential {
         account: fallback.account,
         reason: SelectionReason::PolicyFallbackMostRecentlyUsed,
@@ -843,5 +931,419 @@ mod tests {
         let selected = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
         assert_eq!(selected.account.name, "solo");
         assert!(matches!(selected.reason, SelectionReason::OnlyAccount));
+    }
+
+    // =========================================================================
+    // RAR3: repository-policy-constrained selection (`RAR-AREQ4`)
+    // =========================================================================
+
+    mod repo_policy {
+        use super::*;
+        use crate::agent::account_resolution::{
+            AccountResolutionConfig, ResolvedCredentials, resolve_account,
+        };
+        use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef};
+        use ah_credentials::config::{
+            CredentialRoutingConfig, CredentialRoutingRule, GovernedRepo, RepoLlmPolicyConfig,
+            RoutingLayer, RoutingMatchValue, RoutingRuleMatch, resolve_effective_repo_llm_policy,
+        };
+        use ah_credentials::test_utils::TestLog;
+        use ah_credentials::{
+            NoPermittedAccountError, RotationState, select_assignments,
+            select_assignments_with_repo_policy,
+        };
+
+        const CORPORATE_REPO: &str = "company-a-api";
+
+        fn configured(accounts: &[&Account]) -> Vec<ConfiguredAccount> {
+            accounts.iter().map(|a| ConfiguredAccount::from_account(a)).collect()
+        }
+
+        /// The corporate repository allows only the corporate Claude accounts
+        /// (trusted workspace-manifest policy); `preferred` adds a trusted
+        /// user routing rule ranking one of them first.
+        fn corporate_policy(
+            accounts: &[&Account],
+            preferred: Option<&str>,
+        ) -> EffectiveRepoLlmPolicy {
+            let repo = GovernedRepo::new(CORPORATE_REPO).with_layer(
+                ScopeRef::new("workspace-file", ConfigScopeTier::Configured),
+                RepoLlmPolicyConfig {
+                    allowed_accounts: Some(vec![
+                        "corp-claude".to_string(),
+                        "corp-claude-2".to_string(),
+                    ]),
+                    ..RepoLlmPolicyConfig::default()
+                },
+            );
+            let routing: Vec<RoutingLayer> = preferred
+                .map(|preferred| {
+                    RoutingLayer::new(
+                        ScopeRef::new("user", ConfigScopeTier::Configured),
+                        CredentialRoutingConfig {
+                            default_unmatched_policy: None,
+                            rules: vec![CredentialRoutingRule {
+                                name: "company-a".to_string(),
+                                matcher: RoutingRuleMatch {
+                                    repo_id: Some(RoutingMatchValue::One(
+                                        CORPORATE_REPO.to_string(),
+                                    )),
+                                    ..RoutingRuleMatch::default()
+                                },
+                                allowed_providers: None,
+                                allowed_accounts: None,
+                                preferred_accounts: Some(vec![preferred.to_string()]),
+                            }],
+                        },
+                    )
+                })
+                .into_iter()
+                .collect();
+            resolve_effective_repo_llm_policy(&[repo], &routing, &configured(accounts))
+                .expect("the corporate repository permits its corporate accounts")
+        }
+
+        /// An open-source repository nothing restricts.
+        fn unconstrained_policy(accounts: &[&Account]) -> EffectiveRepoLlmPolicy {
+            resolve_effective_repo_llm_policy(
+                &[GovernedRepo::new("shared-oss")],
+                &[],
+                &configured(accounts),
+            )
+            .expect("an unconstrained repository permits every account")
+        }
+
+        fn healthy(name: &str, remaining: u64) -> Account {
+            let mut account = make_account_with_limit(name, AgentSoftware::Claude, remaining);
+            account.telemetry.rate_limits.as_mut().unwrap().reset_at =
+                Some(Utc::now() + chrono::Duration::hours(5));
+            account
+        }
+
+        fn cooling_down(mut account: Account, last_used_hours_ago: i64) -> Account {
+            account.telemetry.next_verify_after = Some(Utc::now() + chrono::Duration::hours(1));
+            account.last_used = Utc::now() - chrono::Duration::hours(last_used_hours_ago);
+            account.created = account.last_used - chrono::Duration::hours(1);
+            account
+        }
+
+        fn candidates(accounts: &[Account]) -> Vec<AccountCandidate> {
+            accounts
+                .iter()
+                .map(|account| AccountCandidate {
+                    account: account.clone(),
+                    concurrent_sessions: 0,
+                })
+                .collect()
+        }
+
+        fn names(assignments: &[ah_credentials::AccountAssignment]) -> Vec<&str> {
+            assignments.iter().map(|a| a.account_name.as_str()).collect()
+        }
+
+        async fn registry_with(config: &CredentialsConfig, accounts: &[Account]) {
+            let registry = AccountRegistry::new(config.clone());
+            registry.load().await.ok();
+            for account in accounts {
+                registry.add_account(account.clone()).await.unwrap();
+                ah_credentials::storage::write_account_credentials(
+                    config,
+                    account,
+                    &serde_json::json!({ "api_key": format!("test-key-{}", account.name) }),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+            registry.save().await.unwrap();
+        }
+
+        fn resolution(policy: &EffectiveRepoLlmPolicy) -> AccountResolutionConfig {
+            AccountResolutionConfig {
+                explicit_account: None,
+                agent: AgentSoftware::Claude,
+                allow_interactive: false,
+                task_account_hint: None,
+                repo_policy: Some(policy.clone()),
+            }
+        }
+
+        fn refusal(error: &anyhow::Error) -> &NoPermittedAccountError {
+            error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<NoPermittedAccountError>())
+                .unwrap_or_else(|| panic!("expected NoPermittedAccountError, got {error:#}"))
+        }
+
+        /// RAR3 verification: `select_assignments` (ah-credentials) and
+        /// `resolve_account` / `select_credential_with_repo_policy` (ah-cli)
+        /// filter by the repository policy BEFORE the `OnlyAccount` shortcut
+        /// and the `PolicyFallbackMostRecentlyUsed` fallback, and honour
+        /// `preferred-accounts`.
+        #[tokio::test]
+        async fn test_selection_respects_repo_policy_across_only_account_and_mru_fallback() {
+            let log = TestLog::new(
+                "test_selection_respects_repo_policy_across_only_account_and_mru_fallback",
+            );
+            let agent = AgentSoftware::Claude;
+            let weights = PolicyWeights::default();
+            let rotation = RotationState::new();
+            let now = Utc::now();
+
+            // personal-claude has far more headroom than corp-claude.
+            let personal = healthy("personal-claude", 900);
+            let corp = healthy("corp-claude", 100);
+            let corp_2 = healthy("corp-claude-2", 100);
+            let all = [&personal, &corp, &corp_2];
+            let policy = corporate_policy(&all, None);
+            assert_eq!(
+                policy.allowed_accounts,
+                vec!["corp-claude", "corp-claude-2"]
+            );
+            log.append(format!(
+                "corporate policy permits {:?}",
+                policy.allowed_accounts
+            ));
+
+            // ---- (1) A single configured personal account is refused, never
+            // OnlyAccount.
+            let temp_dir = TempDir::new().unwrap();
+            setup_storage(&temp_dir).await;
+            let mut config = make_test_config(&temp_dir);
+            config.selection_strategy = SelectionStrategy::Auto;
+            let only_personal = vec![personal.clone()];
+            let error =
+                select_credential_with_repo_policy(&config, &agent, &only_personal, Some(&policy))
+                    .await
+                    .expect_err("a lone personal account is refused for the corporate repository");
+            log.append(format!("(1) select_credential: {error:#}"));
+            assert_eq!(refusal(&error).candidates, vec!["personal-claude"]);
+            assert_eq!(
+                refusal(&error).permitted,
+                vec!["claude:corp-claude", "claude:corp-claude-2"]
+            );
+            assert_eq!(refusal(&error).governed_repositories, vec![CORPORATE_REPO]);
+            let error = select_assignments_with_repo_policy(
+                &candidates(&only_personal),
+                1,
+                &weights,
+                &rotation,
+                &agent,
+                now,
+                &policy,
+            )
+            .expect_err("select_assignments refuses it too");
+            assert_eq!(error.candidates, vec!["personal-claude"]);
+            // Through the launch resolver, with the account on disk: refused,
+            // and no fallback to ambient environment credentials.
+            registry_with(&config, &only_personal).await;
+            let error = resolve_account(&config, &resolution(&policy))
+                .await
+                .expect_err("resolve_account fails closed");
+            log.append(format!("(1) resolve_account: {error:#}"));
+            assert_eq!(refusal(&error).candidates, vec!["personal-claude"]);
+            // An explicit --account personal-claude is refused as well.
+            let explicit = AccountResolutionConfig {
+                explicit_account: Some("personal-claude".to_string()),
+                ..resolution(&policy)
+            };
+            let error = resolve_account(&config, &explicit)
+                .await
+                .expect_err("an explicit excluded account is refused");
+            assert_eq!(refusal(&error).candidates, vec!["personal-claude"]);
+
+            // ---- (2) Every permitted account is cooling down: the fallback is
+            // the most recently used PERMITTED account, although the excluded
+            // personal-claude is healthy and the most recently used overall.
+            let mut fresh_personal = personal.clone();
+            fresh_personal.last_used = Utc::now();
+            fresh_personal.created = fresh_personal.last_used - chrono::Duration::hours(1);
+            let cooling = vec![
+                fresh_personal,
+                cooling_down(corp.clone(), 1),
+                cooling_down(corp_2.clone(), 2),
+            ];
+            // Unconstrained selection would hand the session to personal-claude.
+            assert_eq!(
+                names(&select_assignments(
+                    &candidates(&cooling),
+                    1,
+                    &weights,
+                    &rotation,
+                    &agent,
+                    now
+                )),
+                vec!["personal-claude"]
+            );
+            assert!(
+                select_assignments_with_repo_policy(
+                    &candidates(&cooling),
+                    1,
+                    &weights,
+                    &rotation,
+                    &agent,
+                    now,
+                    &policy,
+                )
+                .expect("permitted accounts exist")
+                .is_empty(),
+                "every permitted account is backed off"
+            );
+            let temp_dir = TempDir::new().unwrap();
+            setup_storage(&temp_dir).await;
+            let mut config = make_test_config(&temp_dir);
+            config.selection_strategy = SelectionStrategy::Auto;
+            let selected =
+                select_credential_with_repo_policy(&config, &agent, &cooling, Some(&policy))
+                    .await
+                    .expect("falls back within the permitted accounts");
+            log.append(format!(
+                "(2) select_credential: {} ({})",
+                selected.account.name, selected.reason
+            ));
+            assert_eq!(selected.account.name, "corp-claude");
+            assert!(
+                matches!(
+                    selected.reason,
+                    SelectionReason::PolicyFallbackMostRecentlyUsed
+                ),
+                "{:?}",
+                selected.reason
+            );
+            registry_with(&config, &cooling).await;
+            match resolve_account(&config, &resolution(&policy)).await.expect("resolves") {
+                ResolvedCredentials::Account(account) => assert_eq!(account.name, "corp-claude"),
+                ResolvedCredentials::EnvironmentFallback => panic!("expected corp-claude"),
+            }
+
+            // ---- (3) [personal-claude (higher health), corp-claude (permitted)]
+            // selects corp-claude.
+            let pair = vec![personal.clone(), corp.clone()];
+            assert_eq!(
+                names(
+                    &select_assignments_with_repo_policy(
+                        &candidates(&pair),
+                        1,
+                        &weights,
+                        &rotation,
+                        &agent,
+                        now,
+                        &policy,
+                    )
+                    .expect("corp-claude is permitted")
+                ),
+                vec!["corp-claude"]
+            );
+            let temp_dir = TempDir::new().unwrap();
+            setup_storage(&temp_dir).await;
+            let mut config = make_test_config(&temp_dir);
+            config.selection_strategy = SelectionStrategy::Auto;
+            let selected =
+                select_credential_with_repo_policy(&config, &agent, &pair, Some(&policy))
+                    .await
+                    .expect("selects");
+            assert_eq!(selected.account.name, "corp-claude");
+            registry_with(&config, &pair).await;
+            match resolve_account(&config, &resolution(&policy)).await.expect("resolves") {
+                ResolvedCredentials::Account(account) => assert_eq!(account.name, "corp-claude"),
+                ResolvedCredentials::EnvironmentFallback => panic!("expected corp-claude"),
+            }
+
+            // `preferred-accounts`: with two permitted corporate accounts, the
+            // preferred corp-claude-2 wins although corp-claude has more
+            // headroom and personal-claude the most.
+            let mut roomy_corp = healthy("corp-claude", 600);
+            roomy_corp.last_used = Utc::now();
+            let three = vec![personal.clone(), roomy_corp, corp_2.clone()];
+            let preferring = corporate_policy(&all, Some("corp-claude-2"));
+            assert_eq!(preferring.preferred_accounts, vec!["corp-claude-2"]);
+            assert_eq!(
+                names(
+                    &select_assignments_with_repo_policy(
+                        &candidates(&three),
+                        1,
+                        &weights,
+                        &rotation,
+                        &agent,
+                        now,
+                        &preferring,
+                    )
+                    .expect("permitted")
+                ),
+                vec!["corp-claude-2"]
+            );
+            for strategy in [
+                SelectionStrategy::Auto,
+                SelectionStrategy::Default,
+                SelectionStrategy::HighestLimit,
+                SelectionStrategy::RoundRobin,
+            ] {
+                let temp_dir = TempDir::new().unwrap();
+                setup_storage(&temp_dir).await;
+                let mut config = make_test_config(&temp_dir);
+                config.selection_strategy = strategy;
+                let selected =
+                    select_credential_with_repo_policy(&config, &agent, &three, Some(&preferring))
+                        .await
+                        .expect("selects");
+                assert_eq!(selected.account.name, "corp-claude-2", "{strategy:?}");
+            }
+            // Without a preference the scored policy picks the roomier
+            // corp-claude among the permitted accounts.
+            assert_eq!(
+                names(
+                    &select_assignments_with_repo_policy(
+                        &candidates(&three),
+                        1,
+                        &weights,
+                        &rotation,
+                        &agent,
+                        now,
+                        &policy,
+                    )
+                    .expect("permitted")
+                ),
+                vec!["corp-claude"]
+            );
+
+            // ---- Negative control: an unconstrained policy over the same
+            // candidates selects personal-claude for its higher headroom.
+            let open = unconstrained_policy(&all);
+            assert!(!open.restricts());
+            assert_eq!(
+                names(
+                    &select_assignments_with_repo_policy(
+                        &candidates(&pair),
+                        1,
+                        &weights,
+                        &rotation,
+                        &agent,
+                        now,
+                        &open,
+                    )
+                    .expect("everything is permitted")
+                ),
+                vec!["personal-claude"]
+            );
+            let temp_dir = TempDir::new().unwrap();
+            setup_storage(&temp_dir).await;
+            let mut config = make_test_config(&temp_dir);
+            config.selection_strategy = SelectionStrategy::Auto;
+            let selected = select_credential_with_repo_policy(&config, &agent, &pair, Some(&open))
+                .await
+                .expect("selects");
+            log.append(format!(
+                "negative control: {} ({})",
+                selected.account.name, selected.reason
+            ));
+            assert_eq!(selected.account.name, "personal-claude");
+            assert!(matches!(selected.reason, SelectionReason::Policy { .. }));
+            let selected =
+                select_credential_with_repo_policy(&config, &agent, &only_personal, Some(&open))
+                    .await
+                    .expect("the lone account is permitted");
+            assert!(matches!(selected.reason, SelectionReason::OnlyAccount));
+        }
     }
 }

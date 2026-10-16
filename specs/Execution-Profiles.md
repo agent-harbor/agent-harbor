@@ -291,7 +291,7 @@ writable. Compute the dependency closure before admission and show added repos
 with their reason. A dependency outside the grant is a refusal requiring an
 explicit configuration change, not a silently widened grant.
 
-☐ From the resolved repository closure (`GovernedRepos(S)`, the union of the
+✓ (`RAR3`) From the resolved repository closure (`GovernedRepos(S)`, the union of the
 remaining list of repositories visible to the run after project selection,
 parent-session narrowing, or Manager workspace reduction and any
 `HistoryExposedRepos(S)` inherited from a parent transcript; _Serves: `RAR-AREQ1`,
@@ -307,6 +307,27 @@ profile's selected agent (and the run is not a Manager entering manifest-only
 triage mode per `RAR-AREQ5`), admission and `execution-profile preview` refuse
 with a `disjoint-repository-llm-policy` (`DisjointRepositoryLlmPolicy`)
 diagnostic that lists the conflicting repositories and their rule origins.
+
+Implementation (`RAR3`): `LaunchSettings::repo_llm_policy`
+(`ah_execution_profiles::session_policy::RepoLlmPolicyInputs`: the workspace members with
+their `[repo.llm-policy]` layers, the members parked in `<session-root>/.ah-parked/`, the
+inherited history, the session role, the routing and `[manager_agent.llm-policy]` layers and
+the configured accounts) makes `resolve_contract` derive `RemainingRepos(S)` (members not
+parked and inside the `repositories` grant) and record `remaining_repositories`,
+`history_exposed_repositories` (the inherited set plus the remaining repositories, i.e.
+`GovernedRepos(S)`, which a fork or resume inherits), `parked_repositories`,
+`manifest_only_triage`, `allowed_providers`, `allowed_accounts` and `associated_account`
+(the requested account when permitted, else the profile agent's highest-ranked permitted
+account) on `ResolvedExecutionContract`. A refusal is `ContractError` (on
+`llm_policy_error`) plus a `disjoint-repository-llm-policy` error diagnostic on
+`repositories`, so `launch_request` (admission) and the local
+`ah execution-profile preview` refuse it; the server preview passes no policy inputs (the server holds no
+credential account registry and no view of the executor's session root), which `RAR6`
+closes.
+`restore_parked_repository_in_place` always refuses a parked repository
+(`parked-repository-restore-rejected`): expansion is a new preparation, and the refusal
+also reports when the expanded governed set would be disjoint from the session's bound
+account.
 
 Resolve profile + permitted binding overrides once through the normal configuration
 engine, then authorize the resulting contract. Collection fields have schema-defined

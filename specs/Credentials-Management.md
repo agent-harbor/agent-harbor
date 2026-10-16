@@ -823,10 +823,12 @@ recommendation.
 
 > **Implementation Status:** ◐ In progress (`RAR1`–`RAR6` in
 > [2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org](../milestones/2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org)).
-> `RAR1` (prompt-cache research) and `RAR2` (configuration schema, policy floor and the
-> governed-repository intersection resolver) are implemented; enforcement at session
-> start, runtime switching and auxiliary calls (`RAR3`–`RAR5`) and surfacing (`RAR6`)
-> are planned.
+> `RAR1` (prompt-cache research), `RAR2` (configuration schema, policy floor and the
+> governed-repository intersection resolver) and `RAR3` (governed-repository extraction,
+> Manager manifest-only triage, contract admission and policy-constrained launch,
+> review and ask-expert account selection) are implemented; durable session affinity
+> (`RAR4`), the runtime wait-out/switch decision (`RAR5`) and surfacing (`RAR6`) are
+> planned.
 
 Users of Agent Harbor commonly hold multiple LLM accounts across several providers while working on
 a mix of **open-source**, **personal private**, and **proprietary company-governed** projects.
@@ -998,15 +1000,23 @@ Metadata and restrictions come from two sources that compose through the standar
       match at least one trusted routing rule or explicit trusted policy, failing closed if an
       unclassified repository is present.
 
-### Intersection Over the Remaining Repository Set and History Taint ☐
+### Intersection Over the Remaining Repository Set and History Taint ✓
 
 _Serves: `RAR-AREQ3`, `RAR-AREQ4`, `RAR-AREQ5`_
 
 > **Status:** the per-repository policy, the cross-repository intersection and the
 > fail-closed `DisjointRepositoryLlmPolicy` diagnosis (items 1, 2 and 4) are computed by
-> `ah_credentials::config::resolve_effective_repo_llm_policy` (`RAR2`). Deriving
-> $\text{GovernedRepos}(S)$ for a session, Manager manifest-only triage (item 3) and
-> admission are `RAR3`.
+> `ah_credentials::config::resolve_effective_repo_llm_policy` (`RAR2`).
+> `ah_execution_profiles::session_policy::resolve_session_llm_policy` (`RAR3`) derives
+> $\text{RemainingRepos}(S)$ (workspace members not parked in `.ah-parked/` and inside the
+> `repositories` grant) and $\text{GovernedRepos}(S)$, implements item 3 (a Manager whose
+> full workspace is disjoint triages from the manifest under
+> `[manager_agent.llm-policy] triage-mode = "manifest-only"`, read from trusted layers only,
+> with every member parked; without manager lists it falls back to the workspace root
+> repository's policy), and backs `resolve_contract` admission, the CLI launch and the
+> `ah manager run` Manager launch (`ah_cli::agent::repo_llm_policy`, which keys workspace
+> members by their `.agents/projects.toml` membership ids). A parked repository is never
+> restored in place.
 
 When a task starts in a multi-repository workspace, it is typically received first by a
 [Manager session](Manager-Agent.md), which may reduce the set of repositories in the workspace
@@ -1062,6 +1072,24 @@ $$\text{GovernedRepos}(S) = \text{RemainingRepos}(S) \cup \text{HistoryExposedRe
 ### Enforcement at Session Start, Runtime Switching, and Auxiliary Calls ☐
 
 _Serves: `RAR-AREQ4`_
+
+> **Status (`RAR3`):** item 1 is implemented —
+> `ah_credentials::selection::select_assignments_with_repo_policy` /
+> `filter_candidates_by_repo_policy` and
+> `ah_cli::agent::credential_selection::select_credential_with_repo_policy` filter before
+> the `OnlyAccount` shortcut and the `PolicyFallbackMostRecentlyUsed` fallback, rank
+> `preferred-accounts` first and fail closed with `NoPermittedAccountError`;
+> `resolve_account` refuses an excluded `--account`, skips an excluded task hint or
+> configured default, and refuses the ambient-credential fallback when the governed
+> repositories restrict anything. For item 2 a launch's proxy session is confined to the
+> policy (the routed provider must be allowed, static alternates are permitted accounts
+> only, and `DynamicCredentialSource::permitted_accounts` confines every reload); the
+> wait-out/switch decision and `associated_account` update are `RAR5`. For item 3,
+> `ah review` (reviewer fan-out and `--account`) and ask-expert (service provider, and the
+> browser profile as the account when accounts are restricted) enforce the policy of the
+> repositories visible where they run; compaction/summarization and title generation run
+> inside the agent on the session's own (policy-selected) credentials through the proxy —
+> Agent Harbor makes no such LLM call of its own.
 
 Repository provider and account restrictions are enforced as a **hard invariant** at every point
 where repository content reaches an LLM:

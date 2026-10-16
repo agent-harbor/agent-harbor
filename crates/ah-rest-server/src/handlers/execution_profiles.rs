@@ -247,6 +247,11 @@ pub async fn preview_execution_profile(
         planner: &planner,
         revisions: Some(&revisions),
         tenancy: tenancy(&state),
+        // The server does not see the requester's checkout: which workspace
+        // members are parked in its session root, which accounts it holds.
+        // A local `ah execution-profile preview` resolves the repository LLM
+        // policy; the server's preview reports the profile contract only.
+        repo_llm_policy: None,
     };
     Ok(Json(preview(&context, &request).await))
 }
@@ -321,6 +326,11 @@ pub async fn publish_execution_profile(
         planner: &planner,
         revisions: None,
         tenancy: tenancy(&state),
+        // The server does not see the requester's checkout: which workspace
+        // members are parked in its session root, which accounts it holds.
+        // A local `ah execution-profile preview` resolves the repository LLM
+        // policy; the server's preview reports the profile contract only.
+        repo_llm_policy: None,
     };
     let resolution = resolve_request(
         &context,

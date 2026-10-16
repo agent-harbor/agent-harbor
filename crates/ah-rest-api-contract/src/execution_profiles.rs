@@ -151,6 +151,11 @@ pub enum DiagnosticCode {
     ClosureUnavailable,
     /// The dependency closure adds a repository outside the repository grant.
     ClosureOutsideGrant,
+    /// The session's governed repositories permit no common LLM provider or
+    /// configured account, or the requested account is outside the permitted
+    /// set (`specs/Credentials-Management.md` §"Fail-closed on empty
+    /// intersection").
+    DisjointRepositoryLlmPolicy,
 }
 
 impl DiagnosticCode {
@@ -175,6 +180,7 @@ impl DiagnosticCode {
             Self::RefusedForTenant => "refused-for-tenant",
             Self::ClosureUnavailable => "closure-unavailable",
             Self::ClosureOutsideGrant => "closure-outside-grant",
+            Self::DisjointRepositoryLlmPolicy => "disjoint-repository-llm-policy",
         }
     }
 }
