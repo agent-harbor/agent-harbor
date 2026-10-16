@@ -1,0 +1,35 @@
+#+TITLE: Branch-view live state roots: AH_CACHE_HOME carries the whole cache, branch sandboxes can show AH runtime/data dirs, unused roots are created
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-16
+  :observed_in: agent-harbor ea805a4ea (fix(branch): keep every Agent Harbor state root live in a branch view), host review
+  :area: crates/ah-core/src/state_roots.rs, crates/ah-cli/src/branch_context.rs::launcher_live_paths, sandbox-core fs_policy.rs
+  :END:
+
+* Observed
+
+  1. =state_roots::EXPLICIT_DIRECTORY_OVERRIDES= treats =AH_CACHE_HOME= as a directory Agent Harbor
+     owns, but it is a cache *base* (=ah-fs-snapshots/src/git.rs::cache_dir_env_first= joins
+     =ah/git-worktrees= and =ah/git-shadows= onto it). Both devcontainer images set
+     =AH_CACHE_HOME=/home/<user>/.cache= (=packaging/devcontainers/ubuntu-base/Dockerfile:188=,
+     =nix-on-ubuntu-base/Dockerfile:195=), so there the whole =~/.cache= — =ah/cargo-target=
+     included — is carried live into branch views, breaking the warm-build-in-the-branch guarantee.
+     Carry =$AH_CACHE_HOME/ah/{git-worktrees,git-shadows}= instead; and in the default layout those
+     two are not on the list at all, so "the one list" is incomplete.
+  2. For =ah sandbox= over a branch, carried paths become =sandbox_mount_targets=
+     (=sandbox-core/src/process/fs_policy.rs:89=) and are re-attached through hidden directories
+     (=:342-375=): if =XDG_RUNTIME_DIR= lies inside the cloned dataset, =$XDG_RUNTIME_DIR/agent-harbor=
+     (=browser-entities/*.json= with =rpc_endpoint=) becomes visible in the sandbox, contrary to
+     "host session IPC is hidden"; a static-mode blacklist of =~/.local/share= no longer hides
+     =~/.local/share/agent-harbor= (daemon DB, recordings) in a branch sandbox.
+  3. =ensure_ah_state_roots_exist()= creates every platform base's =agent-harbor= dir (and parents)
+     on every view, used or not (reproduced with relocated XDG dirs); nested in an agent session it
+     would create them inside the managed agent home. Create only the resolver-chosen roots the
+     planned bind covers.
+
+* Expected
+
+  One complete list of Agent Harbor-owned state, nothing broader; sandbox hiding rules apply to
+  carried paths; no directories created that no resolver uses.
