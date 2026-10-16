@@ -32,9 +32,15 @@ name: Durable-HA CI (OSS)
 
 on:
   workflow_dispatch:
+  # `agents` is where work lands before its periodic promotion PR to `dev`;
+  # see ci.yml's `push` trigger. Pinned by tests/agents_branch_ci_contract.py.
+  push:
+    branches:
+      - agents
   pull_request:
     branches:
       - dev
+      - agents
   merge_group:
 
 concurrency:

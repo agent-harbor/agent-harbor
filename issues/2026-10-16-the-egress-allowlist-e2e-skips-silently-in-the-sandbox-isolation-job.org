@@ -1,0 +1,52 @@
+#+TITLE: =egress_allowlist_e2e= skips silently in the sandbox-isolation job when =nft= or =curl= is missing, although that job forbids skips
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-16
+  :observed_in: agent-harbor =agents= 9cc45fa1d (crates/sandbox-core/tests/egress_allowlist_e2e.rs, crates/ci-skip-tracker/src/lib.rs)
+  :area: ci-skip-tracker =skip_void!=, .github/workflows/ci.yml =sandbox-isolation=
+  :END:
+
+* Observed
+
+  The =sandbox-isolation= job sets =AH_RUN_CI_SKIPPED_TESTS=1= so that, per
+  =docs/Sandbox-Isolation-Testing.md=, its suites "FAIL rather than skip when a
+  capability is missing ... a runner that lost a capability shows up red, never as a
+  vacuous green". That variable is honoured by =skip_in_ci!= through =is_ci()=:
+
+  #+begin_src rust
+  // crates/ci-skip-tracker/src/lib.rs
+  if std::env::var_os(RUN_CI_SKIPPED_TESTS_ENV).is_some() { return false; }
+  #+end_src
+
+  =skip_void!= does not consult =is_ci()= at all -- it records the skip and returns
+  unconditionally. =crates/sandbox-core/tests/egress_allowlist_e2e.rs= uses =skip_void!=
+  for every one of its prerequisites:
+
+  #+begin_example
+  skip_void!("slirp4netns not available — cannot exercise the sandbox egress uplink");
+  skip_void!("nft (nftables) not available — cannot install the egress allowlist");
+  skip_void!("curl not available — cannot probe reachability inside the sandbox");
+  #+end_example
+
+  =just test-sandbox-isolation= runs =-p sandbox-core=, which includes this suite. The
+  dev shell provides =slirp4netns= (now also a declared prerequisite in
+  =scripts/check-sandbox-isolation-prereqs.sh=), but =nft= and =curl= resolve to host
+  paths (=/run/current-system/sw/bin/nft=, =~/.nix-profile/bin/curl= on a developer
+  workstation). On an ephemeral guest without them the egress allowlist test is a
+  tracked skip inside a job whose stated contract is "fail, never skip", and the job is
+  green with the egress uplink untested.
+
+  =fork_safety_e2e= has the same shape (=record_skipped_test= without user namespaces),
+  but there the prerequisite check already verifies user namespaces before the suite
+  runs, so the skip cannot occur on that runner.
+
+* Expected
+
+  Either =skip_void!= (and =skip_void_if_env_set!=) honours =AH_RUN_CI_SKIPPED_TESTS=
+  the way =skip_in_ci!= does -- turning the skip into a failure naming the missing
+  tool -- or the prerequisite script declares =nft= and =curl= alongside
+  =slirp4netns= so the job fails one readable line earlier. Not done here because
+  =nft= and =curl= are not dev-shell inputs, so declaring them could turn the job red
+  on a guest that lacks them without a run to confirm either way.

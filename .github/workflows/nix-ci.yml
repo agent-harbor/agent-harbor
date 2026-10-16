@@ -8,10 +8,14 @@
 name: Nix CI
 
 on:
+  # `agents` is where work lands before its periodic promotion PR to `dev`;
+  # without it here a broken package build on `agents` was first seen on
+  # promotion day. Pinned by tests/agents_branch_ci_contract.py and
+  # tests/ah_migrate_reproducibility_contract.py.
   push:
-    branches: [dev]
+    branches: [dev, agents]
   pull_request:
-    branches: [dev]
+    branches: [dev, agents]
   # `dev` merges through a GitHub merge queue. Build devshell / Build package
   # are required checks there, so they must also report on the queue's
   # temporary merge commit, or every queued PR waits for them forever.

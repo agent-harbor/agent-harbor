@@ -397,6 +397,15 @@ RUST_TEST_UNIT_FILTER := \
   "| package(sandbox-integration)" + \
   ")"
 
+# The `sandbox_repository_boundary` tests that need a ZFS pool and the
+# ah-fs-snapshots daemon (`ah branch create --fs-snapshots zfs`, AH_TEST_ZFS=1).
+# No hosted or ephemeral CI runner has either, so ci.yml's sandbox-isolation
+# job excludes exactly these by name (`test-sandboxed-session-suites-linux`)
+# and lists them as not run (`list-sandbox-repository-boundary-zfs-tests`);
+# `test-sandbox-repository-boundary-zfs` runs them on a ZFS host. One list,
+# used by all three, so the excluded and the listed sets cannot drift apart.
+SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS := "w6f_zfs_whole_workspace_is_writable|w6f_inherited_branch_cli_preserves_launch_cwd|w6g_member_created_branch_static_workspace_commits|w6g_member_create_exec_static_workspace_commits|w6h_saved_branch_survives_source_changes"
+
 # IMPORTANT: Never use long scripts in Justfile recipes!
 # Long scripts set a custom shell, overriding our nix-env.sh setting.
 # Move complex scripts to the scripts/ folder instead.
@@ -1037,6 +1046,42 @@ test-plugin-host *args: clean-ci-skipped-tests
 # containment (this run is not pinned to a delegated cgroup).
 test-plugin-host-namespaces *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-plugin-host --profile single --lib --no-tests=fail -E "test(/^process::tests::namespace::/)" {{args}}'
+
+# The ah-cli integration suites that need only the `ah` binary nextest builds,
+# python3 and the ephemeral Postgres the wrapper provides -- no namespaces, no
+# cgroup delegation, no ZFS -- so they run on the generic Linux shard (ci.yml
+# `test`, x86_64-linux) instead of in no workflow at all (they are outside the
+# --lib shard). The three sandboxed `sub_session_reporting` tests need the real
+# sandbox and run in `test-sandboxed-session-suites-linux`; the two filters are
+# complements of the same expression. `--no-tests=fail`: a renamed suite cannot
+# turn this into a run of nothing. Pinned by tests/agents_branch_ci_contract.py.
+test-ah-cli-integration-linux *args: clean-ci-skipped-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test session_report --test supervisor_notify_endpoint --test daemon_rest --test recorder_daemon_channel --test unsandboxed_stop_reaps_agent_tree --test sub_session_reporting -E "not (binary(sub_session_reporting) & test(/sandbox/))" {{args}}'
+
+# The ah-cli suites that launch the real sandbox: the sandboxed
+# `sub_session_reporting` tests (`ah <agent>` in the default posture) and
+# `sandbox_repository_boundary` without its ZFS-only tests (see
+# SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS). They need unprivileged user
+# namespaces, the systemd user bus and a writable delegated cgroup -- the
+# boundary suite subdivides the cgroup it runs in rather than asking systemd for
+# a scope, so `in-delegated-cgroup.sh` enters a `Delegate=yes` scope unless the
+# current cgroup is already writable (an AH sandbox, a delegated scope). They
+# fail, never skip, without these, so they run where ci.yml verifies them: the
+# `sandbox-isolation` job (Linux).
+test-sandboxed-session-suites-linux *args: clean-ci-skipped-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test sub_session_reporting --test sandbox_repository_boundary -E "(binary(sub_session_reporting) & test(/sandbox/)) | (binary(sandbox_repository_boundary) & not test(/^({{SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS}})$/))" {{args}}'
+
+# The ZFS-only `sandbox_repository_boundary` tests, for a host with a ZFS pool
+# and the ah-fs-snapshots daemon (`just create-test-filesystems`,
+# `just start-ah-fs-snapshots-daemon`). CI lists these instead of running them.
+test-sandbox-repository-boundary-zfs *args: clean-ci-skipped-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test sandbox_repository_boundary -E "test(/^({{SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS}})$/)" {{args}}'
+
+# One `zfs-only-test: <name>` line per test the sandbox-isolation job does not
+# run. The prefix is what ci.yml selects: the recipe shell prints the dev-shell
+# banner on stdout, so a consumer must not treat every line as a test name.
+list-sandbox-repository-boundary-zfs-tests:
+    @printf '%s\n' "{{SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS}}" | tr '|' '\n' | sed 's/^/zfs-only-test: /'
 
 # GOSTI2/AH1 gate `t_ah_creates_vm_via_gosti` plus the stub-level crud
 # contract test and the binding's unit tests. Drives GostiOrchestrator (local

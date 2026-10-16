@@ -39,8 +39,8 @@ Specs: [Local-Sandboxing-on-Linux.md](../specs/Sandboxing/Local-Sandboxing-on-Li
 ## Linux (blocking)
 
 `just test-sandbox-isolation` runs, and the `Sandbox isolation | x86_64-linux`
-job in `.github/workflows/ci.yml` runs on every PR as part of the required
-`Rust tests` gate:
+job in `.github/workflows/ci.yml` runs on every PR, on every push to `agents`
+and in the merge queue as part of the required `Rust tests` gate:
 
 | Suite                                                         | Drives                                                        | Covers                                                                                 |
 | ------------------------------------------------------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
@@ -51,6 +51,34 @@ job in `.github/workflows/ci.yml` runs on every PR as part of the required
 | `tests/debugging-enforcement` (`debugging_test_orchestrator`) | `sbx-helper`                                                  | in-sandbox ptrace works; host process unreachable                                      |
 | `crates/sandbox-core` (lib + `tests/`)                        | `sandbox-core`                                                | lifecycle, `/proc`, `/tmp`, network namespace, sensitive-path hiding                   |
 | `crates/sandbox-fs` (lib)                                     | pure planner                                                  | the static-mode writable set, overlay filtering, fail-closed inputs                    |
+
+The same job then runs `just test-sandboxed-session-suites-linux`, the ah-cli
+suites that launch the real sandbox and are outside the `--lib` shard of the
+`Rust tests` job (pinned by `tests/agents_branch_ci_contract.py`):
+
+| Suite                                                                  | Drives                                                                       | Covers                                                                                            |
+| ---------------------------------------------------------------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `crates/ah-cli/tests/sub_session_reporting.rs` (the `*sandbox*` tests) | the real `ah <agent>` launch in the default sandbox posture                  | the blocker command over the carried endpoint; background jobs observed at settle                 |
+| `crates/ah-cli/tests/sandbox_repository_boundary.rs` (all but ZFS)     | the production sandbox command in a child of the test's own delegated cgroup | Git metadata binds, in-place launches, repo-tool workspaces, retargeted object stores stay sealed |
+
+The boundary suite subdivides the cgroup it runs in rather than asking systemd
+for a scope, so the recipe runs through `scripts/in-delegated-cgroup.sh`, which
+enters a `systemd-run --user --scope -p Delegate=yes` scope unless the current
+cgroup is already writable (an AH sandbox, a delegated scope).
+
+**Not run in CI, listed by name.** Five `sandbox_repository_boundary` tests
+drive `ah branch create --fs-snapshots zfs` or set `AH_TEST_ZFS=1` and need a
+ZFS pool plus the ah-fs-snapshots daemon, which no hosted or ephemeral runner
+has. The Justfile variable `SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS` names them;
+the CI recipe excludes exactly that list, the job prints it as run annotations
+("Not run here"), and `just test-sandbox-repository-boundary-zfs` runs it on a
+ZFS host (`just create-test-filesystems`, `just start-ah-fs-snapshots-daemon`):
+
+- `w6f_zfs_whole_workspace_is_writable`
+- `w6f_inherited_branch_cli_preserves_launch_cwd`
+- `w6g_member_created_branch_static_workspace_commits`
+- `w6g_member_create_exec_static_workspace_commits`
+- `w6h_saved_branch_survives_source_changes`
 
 The REST direct-launch leg (`crates/ah-cli/tests/sandbox_jobs_rest.rs`,
 `t_ah_rest_direct_launch_isolation`, AH4 part 3) joins this job once it lands
@@ -63,7 +91,8 @@ Linux ≥ 5.12 (`mount_setattr`, `open_tree`, `move_mount`), cgroup v2,
 unprivileged user namespaces with PID and network namespaces, overlayfs in a
 user namespace (`userxattr`), a systemd **user** manager that can delegate a
 cgroup (`systemd-run --user --scope -p Delegate=yes`), and `python3`,
-`setsid`, `unshare`.
+`setsid`, `unshare`, `slirp4netns` (the egress uplink; the dev shell provides
+it, and sandbox-core's egress allowlist e2e would otherwise record a skip).
 
 The CI job runs on `[self-hosted, linux, x64, ephemeral]`. The ephemeral Incus
 runners have `security.nesting` (user namespaces, overlayfs) and a runner user

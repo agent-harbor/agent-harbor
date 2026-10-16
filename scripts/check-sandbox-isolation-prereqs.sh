@@ -98,7 +98,9 @@ else
   report MISSING "cgroup delegation" "no systemd user manager (try --provision on a runner with sudo)"
 fi
 
-for tool in python3 setsid unshare sleep sh; do
+# slirp4netns is the sandbox's egress uplink (sandbox-core's egress allowlist
+# e2e records a skip without it, and a skip here is a silent pass).
+for tool in python3 setsid unshare sleep sh slirp4netns; do
   if command -v "$tool" >/dev/null 2>&1; then
     report ok "tool: $tool" "$(command -v "$tool")"
   else

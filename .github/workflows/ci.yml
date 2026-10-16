@@ -24,10 +24,21 @@ on:
   # Enable option to manually run the action:
   workflow_dispatch:
 
-  # Run on PRs that target `main`:
+  # Work lands on `agents` directly and reaches `dev` through a promotion PR.
+  # A push to `agents` runs the lint and Rust gates, so a regression is
+  # attributed to the commit that introduced it while its author still has the
+  # context; the expensive non-gate jobs below carry
+  # `if: github.event_name != 'push'` and run on the promotion PR and in the
+  # merge queue. Pinned by tests/agents_branch_ci_contract.py.
+  push:
+    branches:
+      - agents
+
+  # Run on PRs that target `dev` or `agents`:
   pull_request:
     branches:
       - dev
+      - agents
 
   # Run the pipeline for each PR part of merge queues as well
   merge_group:
@@ -200,6 +211,9 @@ jobs:
 
       - name: Verify complete Extras CI coverage
         run: just test-extras-ci-coverage-contract
+
+      - name: Verify agents-branch CI coverage
+        run: just test-agents-branch-ci-contract
 
       - name: Verify content-bound large-file hook policy
         run: just test-large-file-hook
@@ -470,6 +484,22 @@ jobs:
           trap 'rm -rf "$AH_HOME"' EXIT
           just test-rust-package-focused ah-rest-server --test complete_rest_m11_session_files
 
+      # The ah-cli session-reporting, supervisor-endpoint, daemon, recorder
+      # and unsandboxed-stop suites are integration tests (crates/ah-cli/tests),
+      # outside the --lib shard above, so until this step they ran in no
+      # workflow. They need only the `ah` binary nextest builds, python3 and
+      # the ephemeral Postgres the recipe provides -- no namespaces, cgroup
+      # delegation or ZFS -- so the generic Linux shard hosts them. The three
+      # sandboxed `sub_session_reporting` tests run in `sandbox-isolation`
+      # below, where those capabilities are verified. `--no-tests=fail` in the
+      # recipe: a renamed suite cannot turn this into a run of nothing.
+      - name: Run Linux ah-cli integration suites
+        if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
+        run: |
+          export AH_HOME=$(mktemp -d)
+          trap 'rm -rf "$AH_HOME"' EXIT
+          just test-ah-cli-integration-linux --locked --retries 0
+
       # The shared setup action currently exports the devshell loader path
       # job-wide. Clear it before JavaScript actions so the runner's host Node
       # does not load Nix GCC libraries built against a newer glibc. The shared
@@ -715,6 +745,28 @@ jobs:
       - name: Run Linux sandbox isolation suites
         run: just test-sandbox-isolation
 
+      # The sandboxed `sub_session_reporting` tests (a real `ah <agent>` launch
+      # in the default sandbox posture) and `sandbox_repository_boundary` (the
+      # production Git path policy inside a real sandbox) need unprivileged
+      # user namespaces, the systemd user bus and a writable delegated cgroup:
+      # the boundary suite subdivides the cgroup it runs in instead of asking
+      # systemd for a scope, so the recipe first enters a `Delegate=yes` scope
+      # (scripts/in-delegated-cgroup.sh). The prerequisite step above verified
+      # all three; the suites fail, never skip, without them.
+      - name: Run sandboxed session suites
+        run: just test-sandboxed-session-suites-linux --locked --retries 0
+
+      # Five `sandbox_repository_boundary` tests drive `ah branch create
+      # --fs-snapshots zfs` or AH_TEST_ZFS=1 and need a ZFS pool plus the
+      # ah-fs-snapshots daemon, which this guest does not have. The step above
+      # excludes them by name (Justfile SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS)
+      # and this one surfaces them as run annotations, so "not run" is visible
+      # in the summary instead of vanishing. `just
+      # test-sandbox-repository-boundary-zfs` runs them on a ZFS host.
+      - name: List the ZFS-only tests this runner does not run
+        run: |
+          just list-sandbox-repository-boundary-zfs-tests | sed -n 's/^zfs-only-test: /::notice title=Not run here (needs ZFS and ah-fs-snapshots-daemon)::ah-cli sandbox_repository_boundary::/p'
+
       - name: Restore host loader environment for Actions runtime
         if: ${{ always() && runner.os == 'Linux' }}
         run: echo 'LD_LIBRARY_PATH=' >> "$GITHUB_ENV"
@@ -930,6 +982,8 @@ jobs:
         run: just test-cloud-automation-playwright-mock
 
   commitlint:
+    # Not on pushes to `agents`; see the `push` trigger above.
+    if: github.event_name != 'push'
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 15
 
@@ -1000,6 +1054,8 @@ jobs:
         run: yarn commitlint --from ${{ github.event.pull_request.base.sha }} --to ${{ github.event.pull_request.head.sha }}
 
   webui:
+    # Not on pushes to `agents`; see the `push` trigger above.
+    if: github.event_name != 'push'
     # Pinned to bare-metal: this job compiles the Rust workspace with cargo, not
     # `nix build`, so Attic cannot cache its output — only a persistent
     # CARGO_TARGET_DIR can. Bare-metal hosts keep that cache warm across runs;
@@ -1082,6 +1138,8 @@ jobs:
       #     BASE_URL: http://localhost:3000
 
   editor-support-benchmarks:
+    # Not on pushes to `agents`; see the `push` trigger above.
+    if: github.event_name != 'push'
     name: Editor support benchmarks (warning-only)
     # `bare-metal`: timing-sensitive; measured without container overhead.
     # `x86-64-v3`: with bare-metal, pins the GPU hosts so numbers stay comparable over time.
@@ -1142,6 +1200,8 @@ jobs:
   # target self-hosted capability labels directly.
   # --------------------------------------------------------------------------
   choose-windows-runner:
+    # Not on pushes to `agents`; see the `push` trigger above.
+    if: github.event_name != 'push'
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@dev
     with:
       preferred: windows-latest
@@ -1611,6 +1671,8 @@ jobs:
   # so its failures do not heal by re-running.
   # --------------------------------------------------------------------------
   cache-substitution-windows:
+    # Not on pushes to `agents`; see the `push` trigger above.
+    if: github.event_name != 'push'
     name: Cache substitution | windows-x64
     # Self-hosted, and deliberately NOT through `choose-windows-runner`: the
     # shared cache is reachable only from the fleet (repro-cache resolves to a
@@ -1873,6 +1935,8 @@ jobs:
   # Build Linux packages once, then test across multiple distros
   # This provides continuous validation of the packaging infrastructure
   build-linux-packages:
+    # Not on pushes to `agents`; see the `push` trigger above.
+    if: github.event_name != 'push'
     name: Build Linux packages
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 150
