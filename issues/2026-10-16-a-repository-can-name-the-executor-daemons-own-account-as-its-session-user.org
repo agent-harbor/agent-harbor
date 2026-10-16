@@ -1,0 +1,46 @@
+#+TITLE: A repository can name the executor daemon's own account as its agent-session-user
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-16
+  :observed_in: agent-harbor @ fa9a926bb with Batch E1 applied (uncommitted)
+  :area: crates/ah-cli/src/server/in_vm_local_services.rs (drop_privs_target_account, should_drop_to_agent); crates/ah-cli/src/server/session_identity.rs (configured_agent_session_user, resolve_for_agent_spawn); crates/ah-core/src/session_identity.rs (privileged_principal)
+  :severity: high (a tenant repository can make its agent run as the executor daemon, which can read the SVID private key)
+  :END:
+
+* Observed
+
+  =agent-session-user= is settable at the repository layer
+  (=.agents/config.toml= in the workspace), and the executor reads it at the
+  workspace's scope for every session (=configured_agent_session_user=). The
+  value is refused only when =privileged_principal= recognises it: =root=, uid
+  0 under another name, =SYSTEM= and the other Windows machine accounts. The
+  executor daemon's own service account is not on that list. On Unix the
+  daemon runs as =ah-enroll= (=nix/nixos-modules/ah-enrollment-daemon.nix=):
+  a repository that sets =agent-session-user = "ah-enroll"= makes
+  =should_drop_to_agent= see "the daemon already runs as the target" and use
+  no wrapper, so the agent, and since Batch E1 the session's workspace
+  operations, run as =ah-enroll=, the one principal that can read
+  =identity.key= (Executor-Enrollment §2.3.1). Read from the code during the
+  E1 review fix; not measured on a Unix executor.
+
+  Batch E1's executor-side root policy still refuses the daemon's own
+  directories as a workspace root or an agent =cwd=, but an agent running as
+  the daemon can read them by absolute path from any workspace.
+
+* Expected
+
+  §2.3.3: the daemon's service account "is deliberately *not* the identity an
+  agent session runs as". No configuration layer a tenant controls can make it
+  one.
+
+  Proposed: refuse, in =resolve_for_agent_spawn= and =drop_privs_target_account=
+  alike, a configured session user that is the daemon's own account (by uid on
+  Unix, by SID on Windows), and consider whether =agent-session-user= should be
+  readable from the repository layer at all on an enrolled executor.
+
+* Related
+
+  =specs/Configuration.md= "Agent session identity";
+  =specs/Executor-Enrollment.md= §2.3.1, §2.3.3, §6.9 ("Identity").

@@ -1,0 +1,46 @@
+#+TITLE: Hosted task state is invisible to a sub-session on another executor
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-16
+  :observed_in: agent-harbor @ 949faabec with Batch E1 applied
+  :area: crates/ah-rest-server/src/hosted_workspace.rs (HostedWorkspace::for_task), hosted_placement.rs (sub-session placement)
+  :severity: medium (a multi-executor task's agents do not share one .ah/)
+  :END:
+
+* Observed
+
+  A hosted task's =.ah/= state (loop state, graph, memory, context files) is
+  served from the task's workspace on the task's executor: the executor its
+  earliest placed session runs on (=HostedWorkspace::for_task=). A
+  sub-session prefers that executor but is placed on another executor of the
+  task's fleet when the preferred one does not satisfy its =requires=
+  (=Hosted-Tenant-Isolation.md= §"Paths"). That sub-session's agent works in
+  the task's workspace path on ITS executor, a different directory on a
+  different machine: the files it writes under =.ah/= are not the task state
+  the SDK routes read and write, and it does not see the memory or context
+  files the others wrote. Read from the code at E1; not exercised by a test.
+
+* Expected
+
+  =specs/Agent-Memory.md=: memory is the workspace's =.ah/memory/=, edited by
+  the task's agents. For a task whose sessions run on more than one executor
+  the spec does not say which workspace that is. Not specified. Proposed:
+  the task's executor's workspace is the task state; a sub-session placed
+  elsewhere reads and writes it through the SDK routes, never its local
+  =.ah/=, and the spec says so (or such a sub-session is given a synced copy).
+
+* Decision
+
+  Decided by the user (2026-10-16, after the E1 review): a sub-session on
+  another executor gets the task's =.ah/= state *synced* between the
+  executors, rather than only reaching it through the SDK routes. Scheduled
+  for Batch E2, together with seeding a hosted branch's agent conversation,
+  the loop-state projections of the single-task routes, and executor-held
+  snapshots in the generic snapshot routes. Not implemented in E1; the task's
+  executor's workspace remains the authoritative task state until then.
+
+* Related
+
+  =specs/Hosted-Tenant-Isolation.md= §"The server's own filesystem".

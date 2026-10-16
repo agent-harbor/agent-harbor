@@ -784,7 +784,7 @@
 
 ** M11: Hosted session placement for every creation path (Batch P1)
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M9
    :complexity: large
    :END:
@@ -812,7 +812,8 @@
       honoured for the task's own sessions), =POST /api/v1/sessions=, SDK
       sub-sessions (=409 no_matching_executor=, =executor.connected= when
       nothing is connected), ACP =session/new= placed. Task-graph nodes are
-      refused with the hosted task graph (see the task-state item below).
+      placed like sub-sessions, from the graph on the task's executor (Batch
+      E1, M12).
     - [X] ACP =session/new= and =session/list= take the organization from the
       authenticated identity only, and in a real-hosted deployment re-verify
       the caller's live membership on the hosted request pool (Batch P1
@@ -821,10 +822,9 @@
       mode and recorded as superseded; the =manager-harness= engine runs on the
       executor as the =manager-harness= agent (executor-side launch in
       =in_vm_local_services.rs=).
-    - [ ] Session branches on the parent's executor: blocked on an owner
-      decision about how an executor forks a workspace at a snapshot
-      ([[file:../issues/2026-10-10-a-hosted-session-cannot-be-branched-on-its-executor.org][issue]]);
-      until then a hosted branch is refused with =501= before any side effect.
+    - [X] Session branches on the parent's executor: the executor forks the
+      parent's snapshot into the branch's workspace and the child is placed
+      there, and only there (Batch E1, M12).
     - [X] The manager harness itself authenticates its session creation with
       the SDK token and spawns sub-sessions through the SDK route, placed on the
       task's fleet; it runs the model's snippets with the prompt's =m= global
@@ -850,9 +850,8 @@
       =501= after authorization, =taskContextFiles= is refused at task
       creation, and the task routes' loop-state projections are absent
       (Batch P1 review).
-    - [ ] Hosted task state served from the session's workspace on its
-      executor, which also re-enables hosted task-graph nodes (next batch;
-      [[file:../issues/2026-10-12-hosted-task-state-is-not-served-from-the-sessions-executor.org][issue]]).
+    - [X] Hosted task state served from the task's workspace on its
+      executor, which also re-enables hosted task-graph nodes (Batch E1, M12).
     - [X] ACP session methods other than =session/new= and =session/list= are
       bound to the caller's organization and principal: =session/load=,
       =prompt=, =cancel= (request and notification), =pause=, =resume= and the
@@ -885,16 +884,15 @@
       active team and the organization-level sessions), and a live ACP
       subscription stops within a second of its caller's membership being
       revoked (Batch S2).
-    - [ ] Hosted snapshots, moments, checkpoints and seek on the session's
-      executor
-      ([[file:../issues/2026-10-10-hosted-session-snapshots-cannot-run-on-the-sessions-executor.org][issue]]).
+    - [X] Hosted snapshots, moments, checkpoints and seek on the session's
+      executor (Batch E1, M12).
 
 *** Verification
     - test_name: hosted_byo_post_sessions_runs_on_the_orgs_executor_never_locally
       description: POST /api/v1/sessions is placed on the org's executor, runs there, is finalized by its result, and reaches neither the other org's executor nor the local executor
       status: passing
-    - test_name: hosted_byo_sub_sessions_run_on_the_tasks_fleet_and_the_graph_is_refused
-      description: a sub-session is placed on the task's executor and its completion leaves the task running until its own session ends; a hosted task graph is refused with 501 and starts no node
+    - test_name: hosted_byo_sub_sessions_run_on_the_tasks_fleet_and_the_graph_never_falls_back_to_the_server
+      description: a sub-session is placed on the task's executor and its completion leaves the task running until its own session ends; with the task's executor offline the graph answers 503 executor_unavailable and starts no node
       status: passing
     - test_name: hosted_byo_sub_session_without_a_qualifying_executor_is_409
       description: unmet requirements and an empty fleet are 409 no_matching_executor before any session exists
@@ -945,10 +943,10 @@
       description: manager-harness runs on the org's executor with a working SDK token; agent-harbor is refused naming the workflow commands
       status: passing
     - test_name: hosted_byo_session_branch_never_runs_or_materializes_on_the_server
-      description: both branch routes refuse a hosted branch after authorization and leave no session
+      description: both branch routes resolve a hosted parent's snapshot against its timeline registry, never the server's store; with no such snapshot they answer 404 and leave no session; another org gets 404
       status: passing
     - test_name: hosted_byo_session_snapshots_never_touch_the_servers_filesystem
-      description: the snapshot, moment, checkpoint, seek and POST /snapshots routes refuse a hosted session with 501 after authorization and never read or write the server's filesystem
+      description: with the session's executor offline the snapshot, moment, checkpoint and POST /snapshots routes answer 503 executor_unavailable and seek 404, after authorization; none reads or writes the server's filesystem
       status: passing
     - test_name: hosted_byo_placement_never_borrows_another_users_executor
       description: a hosted session or sub-session is never placed on another person's self-enrolled executor (Fleet Connect M1 owner predicate on connected executors)
@@ -957,5 +955,120 @@
       description: a failed assignment insert rolls back the session row and its launch parameters
       status: passing
     - test_name: hosted_byo_workspace_routes_never_touch_the_servers_filesystem
-      description: the task diff, task milestones, resolve-path, the session git-worktree fallback, the workspacePath list filters, semantic search, a sub-session's named worktree, the editor stash, feedback content and the task-state routes (org A writes, org B reads the same path; both refused) never read or write the hosted server's filesystem at a tenant-chosen path; the task routes' loop-state projections are absent; the server checkout's git index is untouched
+      description: with the executors offline the task diff, task milestones, resolve-path, the editor stash, a sub-session's named worktree and the task-state routes (org A writes, org B reads the same path) answer 503 executor_unavailable; the session git-worktree fallback and the workspacePath list filters 501; semantic search 404; none reads or writes the hosted server's filesystem at a tenant-chosen path; taskContextFiles with a relative path are 400 at creation; the task routes' loop-state projections are absent; the server checkout's git index is untouched
+      status: passing
+
+** M12: Hosted workspaces served by the session's executor (Batch E1)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M11
+   :complexity: large
+   :END:
+
+   The design is in
+   [[file:../specs/Hosted-Tenant-Isolation.md][Hosted-Tenant-Isolation.md §The server's own filesystem]]
+   and [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md §6.9]].
+   Batch P1 refused every hosted route that read or wrote a tenant-chosen path
+   on the server; this serves each from the executor that holds the workspace,
+   and lifts the refusal route by route.
+
+*** Deliverables
+    - [X] One executor-control verb, =PullRpcRequest::Workspace { session_id,
+      root, op }=, with stat, read, write (compare-and-set), list, inspect,
+      milestone append, snapshot create / manifest / blob and materialize
+      (seek, fork); the non-idempotent operations run behind the executor's
+      command journal.
+    - [X] Executor side (=executor_workspace.rs=): every path confined below the
+      root through a capability handle (no =..=, no link out, no absolute or
+      drive path), writes only below =.ah/=; inspections run the server's own
+      code on the executor's disk; snapshots in the executor's own
+      AgentHarborFS snapshot service, one per executor process.
+    - [X] Server side (=hosted_workspace.rs=): the workspace resolved from the
+      placement in the organization's signed transaction, the root from the
+      server's durable record; =503 executor_unavailable= when the executor's
+      lease is not live, before anything is enqueued.
+    - [X] The task-state routes (loop state, graph and graph-node admission,
+      memory, milestone append, context files and =taskContextFiles=, thinking
+      reports), the inspections (task diff, task milestones, resolve-path, the
+      editor stash, a sub-session's named worktree), the snapshot routes
+      (=fs-snapshots=, =moments=, =checkpoint=, =seek=, =POST /api/v1/snapshots=
+      =sessionId=, the snapshot manifest and blob) and both branch routes (fork
+      on the parent's executor, child placed there) served by the executor.
+    - [X] The gateway delivers a long-running command (=ExecuteAgent=,
+      =AwaitAgentResult=) on a task of its own and renews its claim while it is
+      in flight: before, one running agent held up every command behind it on
+      the gateway, workspace operations and sub-session launches included.
+    - [X] The executor serves only workspace roots its sessions may use
+      (review of Batch E1;
+      [[file:../issues/2026-10-16-an-executor-serves-any-workspace-root-the-server-names.org][issue]],
+      fixed): a root, or an =ExecuteAgent= =cwd=, must be inside the
+      directories the executor serves session workspaces from and never be,
+      be inside, or contain one of the daemon's own directories (its state
+      and SVID key, database, snapshot stores, recordings, configuration),
+      checked canonically; every operation runs as the session's own identity
+      (the =ah server workspace-op= helper through =drop-privs-exec= or
+      =run-as-user=); the inspections' =git= ignores the repository's
+      configured programs and never writes its index; a seek or fork never
+      materializes through a link. The server checks a hosted workspace path
+      lexically at creation.
+    - [X] =--log-file NUL= no longer stops every internal helper on Windows
+      (found while running the helper;
+      [[file:../issues/2026-10-16-every-internal-helper-fails-on-windows-with-log-file-nul.org][issue]],
+      fixed).
+    - [X] Follow-ups recorded as issues: the task routes' loop-state projections,
+      seeding a hosted branch's agent conversation, executor-held snapshots in
+      the generic snapshot routes, task state for a sub-session on another
+      executor.
+
+*** Verification
+    - test_name: hosted_task_state_is_served_from_the_tasks_executor
+      description: over a real gateway and QUIC executors, loop state (CAS by ETag), memory (write, append, read, search), the milestone append and the context files (registered, discovered, read, written, appended) are on the task's executor's disk; org B naming the same path reads none of it; B on A's task answers as a missing task; offline is 503 executor_unavailable; the server's disk is untouched
+      status: passing
+    - test_name: hosted_task_graph_nodes_are_placed_and_the_graph_lives_on_the_executor
+      description: PUT /graph stores the graph on the task's executor and places its ready node on that executor; GET /graph reads it back; B's graph never shows it; offline is 503
+      status: passing
+    - test_name: hosted_workspace_inspection_runs_on_the_executor
+      description: the task diff (git), milestones, resolve-path and the editor stash run on the executor's workspace; cross-org is not-found; offline is 503; the server's disk is untouched
+      status: passing
+    - test_name: hosted_snapshots_seek_and_branches_run_on_the_parents_executor
+      description: snapshots, moments and checkpoints are taken on and held by the executor (registry rows only on the server); manifest, blob and seek are served there; a branch forks the snapshot on the parent's executor and runs there in the fork; cross-org answers as missing; offline is 503
+      status: passing
+    - test_name: the_executor_confines_every_workspace_path_below_the_workspace
+      description: raw workspace commands with escaping paths, a write outside .ah/ and a relative root are refused on the executor (path_refused); on Unix a link out of the workspace is never followed
+      status: passing
+    - test_name: platform_path_spellings_never_leave_the_workspace_or_task_state
+      description: Win32 trailing dots and spaces, reserved device names, .AH, stream names and verbatim, UNC and drive-relative prefixes never read, create or change anything outside the workspace or outside .ah/
+      status: passing
+    - test_name: a_seek_or_fork_never_materializes_through_a_link_beside_the_workspace
+      description: a link or junction at <parent of root>/.ah-session-seek or .ah-session-branches is never followed by a seek or fork
+      status: passing
+    - test_name: a_seek_or_fork_never_materializes_through_a_link_inside_the_area
+      description: a link at .ah-session-seek/<session> is refused, a fork onto an existing entry is precondition_failed, nothing is written through either; without them a seek materializes and a second seek replaces the first
+      status: passing
+    - test_name: the_daemons_own_directories_are_never_a_workspace_root
+      description: the daemon's state directory, a directory inside it, one containing it, the snapshot store and a link to the state directory are refused as a root (snapshot, read, list, task diff) and as an agent cwd; the SVID key is copied nowhere; the workspace beside them is served
+      status: passing
+    - test_name: a_root_outside_the_served_roots_is_refused
+      description: a root outside the served directories, existing or not, is refused for a read, a write and an agent cwd; an executor that declares no roots refuses every root
+      status: passing
+    - test_name: an_inspection_never_runs_the_repositorys_configured_programs
+      description: a repository configuring a clean filter, a filter process, a textconv, an external diff driver, diff.external and an fsmonitor hook gets a task diff that runs none of them and leaves its index unchanged, and still shows the change and the untracked file
+      status: passing
+    - test_name: a_linked_worktree_in_the_daemons_directory_is_refused
+      description: a worktree the repository added inside the daemon's directory is refused as a sub-session's workspace; one in the served directory resolves
+      status: passing
+    - test_name: execute_agent_refuses_a_cwd_the_executor_does_not_serve
+      description: ExecuteAgent with the daemon's directory, a link to it, or an unserved directory as cwd is path_refused and nothing runs
+      status: passing
+    - test_name: the_executor_never_serves_its_own_directories_as_a_workspace
+      description: end to end, a member's hosted task whose workspace is the executor's daemon-state directory, a directory inside it, or one containing it gets 400 for a session snapshot and path_refused for a raw read; nothing is registered and the key is copied nowhere
+      status: passing
+    - test_name: workspace_operations_run_in_the_helper_under_the_same_rules
+      description: the real ah server workspace-op helper writes, reads and snapshots; the daemon's directory is refused before it starts, a link to it is refused by the helper, a seek through a planted link is refused
+      status: passing
+    - test_name: a_hosted_workspace_path_is_checked_lexically_for_any_executor_platform
+      description: Unix and Windows absolute paths are accepted on any server; empty, relative, UNC, drive-relative, ..-climbing and control-character paths are refused
+      status: passing
+    - test_name: the_windows_null_device_is_a_log_sink
+      description: on Windows, --log-file NUL initializes and discards the log instead of failing with Incorrect function
       status: passing
