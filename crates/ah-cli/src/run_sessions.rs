@@ -800,6 +800,26 @@ impl RunSessions {
         }
     }
 
+    /// The sessions the run's row records as its spawners
+    /// (`parent_session_ids`), empty when it records none or cannot be read.
+    ///
+    /// The fact `specs/Sub-Session-Reporting.md` § "Which launches are
+    /// sub-session launches" makes a session a sub-session.
+    pub async fn spawned_by(&self) -> Vec<String> {
+        let Ok(tenant) = self.session_tenant(&self.run_id.clone()).await else {
+            return Vec::new();
+        };
+        let sessions = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
+        match sessions.get(&self.run_id).await {
+            Ok(Some(record)) => {
+                ah_local_db::SpawnParentage::decode(record.parent_session_ids.as_deref())
+                    .ids()
+                    .to_vec()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// The run's own session `status`, or `None` when it cannot be read.
     pub async fn run_status(&self) -> Option<String> {
         self.current_status(&self.run_id.clone()).await
@@ -1062,7 +1082,7 @@ fn agent_config_json(agent: AgentSoftware) -> Option<String> {
 
 /// Every field a review session does not use, so the two constructors above
 /// state only what they mean.
-fn blank_record(id: &str) -> SessionRecord {
+pub(crate) fn blank_record(id: &str) -> SessionRecord {
     SessionRecord {
         id: id.to_string(),
         task_id: None,

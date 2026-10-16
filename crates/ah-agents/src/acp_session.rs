@@ -174,9 +174,25 @@ const USAGE_LIMIT_PREFIXES: &[&str] = &[
 /// one of [`USAGE_LIMIT_PREFIXES`], or be a "<model> requires usage credits"
 /// notice, whose model name varies by release.
 fn usage_limit_message(value: &Value) -> Option<&str> {
-    let message = value.pointer("/error/message")?.as_str()?.trim();
-    let message = message.strip_prefix("Internal error: ").unwrap_or(message);
-    let message = message.strip_prefix("API Error: ").unwrap_or(message);
+    usage_limit_text(value.pointer("/error/message")?.as_str()?)
+}
+
+/// The provider's usage-limit notice in `message`, without the wrappers that
+/// carry it, or `None` when `message` is not one.
+///
+/// Strips `Internal error: ` (the Claude bridge) and `API Error: ` (Claude
+/// Code), and — for a line read from an agent's terminal output rather than an
+/// ACP error — `ERROR: ` (`codex exec`'s error line) and `Error: `; what is
+/// left must begin with one of [`USAGE_LIMIT_PREFIXES`] or be a "<model>
+/// requires usage credits" notice. Shared with the detached settlement, which
+/// names a usage limit as the cause of a failed session
+/// (`specs/Sub-Session-Reporting.md` § "How the result reaches the parent").
+#[must_use]
+pub fn usage_limit_text(message: &str) -> Option<&str> {
+    let mut message = message.trim();
+    for wrapper in ["ERROR: ", "Error: ", "Internal error: ", "API Error: "] {
+        message = message.strip_prefix(wrapper).unwrap_or(message);
+    }
     let first_sentence = message.split(['.', '\u{b7}']).next().unwrap_or_default();
     (USAGE_LIMIT_PREFIXES.iter().any(|prefix| message.starts_with(prefix))
         || first_sentence.trim_end().ends_with(" requires usage credits"))

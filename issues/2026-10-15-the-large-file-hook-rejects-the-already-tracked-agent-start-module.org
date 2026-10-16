@@ -1,0 +1,27 @@
+#+TITLE: The large-file hook rejects the already tracked agent start module
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-15
+  :observed_in: agent-harbor 6199aac4c and the W6f working tree
+  :area: scripts/hooks/check-added-large-files.py, crates/ah-cli/src/agent/start.rs
+  :END:
+
+* Observed
+
+  =prek run --files crates/ah-cli/src/agent/start.rs= rejects the file above
+  its default 1048576-byte limit. The tracked baseline is already 1075267
+  bytes; the W6f edit is 1076336 bytes. The hook checks all selected files,
+  despite its "check added large files" label.
+
+  W6f runs the complete hook set with its documented =LIMIT= setting equal
+  to the edited module's exact size (1076336). No hook is skipped. Evidence:
+  =target/ah-w6f/prek.log= and =target/ah-w6f/prek-final.log=.
+
+* Expected
+
+  Routine changes to an existing source module should have a clear path
+  through the commit gate. Either split the oversized module into coherent
+  units or explicitly define and test the policy for existing oversized
+  source files. Avoid a broad filename exclusion.

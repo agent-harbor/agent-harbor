@@ -80,13 +80,16 @@ fn git(repo: &Path, args: &[&str], log: &mut fs::File) -> String {
 }
 
 fn external_git_directory(gitfile: bool, alternate: bool) {
-    // Stay on the workspace's snapshot-capable filesystem, not a /tmp tmpfs.
+    // A host /tmp fixture would make an outside-write probe vacuous after
+    // the sandbox replaces /tmp. The Cargo fixture directory is on ZFS here.
+    assert!(!Path::new(env!("CARGO_TARGET_TMPDIR")).starts_with("/tmp"));
     let root = tempfile::Builder::new()
         .prefix("git-dir-regression-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .unwrap();
-    let log_path = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("sandbox-external-git-{}.log", uuid::Uuid::new_v4()));
+    let artifact_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-w6f");
+    fs::create_dir_all(&artifact_dir).unwrap();
+    let log_path = artifact_dir.join(format!("sandbox-external-git-{}.log", uuid::Uuid::new_v4()));
     let mut log = fs::File::create(&log_path).unwrap();
     let repo = root.path().join("x");
     fs::create_dir(&repo).unwrap();
@@ -149,9 +152,8 @@ fn external_git_directory(gitfile: bool, alternate: bool) {
         )
         .unwrap();
     }
-    // A workspace marker on the member does not bound the boundary (nor does
-    // this source checkout); the Git directory widens it to the fixture root.
-    fs::write(repo.join(".ah-workspace"), "").unwrap();
+    // Declare the whole workspace independently of the source checkout.
+    fs::write(root.path().join(".ah-workspace"), "").unwrap();
     let home = tempfile::tempdir().unwrap();
     let scope = nested_scope();
     let mut command = if let Some(scope) = &scope {
@@ -198,7 +200,8 @@ fn external_git_directory(gitfile: bool, alternate: bool) {
         .env("AH_HOME", home.path())
         .env(
             "AH_FS_SNAPSHOTS_DAEMON_SOCKET",
-            "/run/agentharborfsd/ah-fs-snapshots-daemon",
+            std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
+                .unwrap_or_else(|_| "/run/agentharborfsd/ah-fs-snapshots-daemon".into()),
         )
         .output()
         .unwrap();

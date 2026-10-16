@@ -1,0 +1,68 @@
+#+TITLE: An unsandboxed detached `--no-record` launch bypasses settlement
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-14
+  :observed_in: agent-harbor @ feat/sub-session-reporting-report (on origin/agents 3b16b24ba), debug `ah`, isolated AH_HOME
+  :area: crates/ah-cli/src/detach.rs (run_detachable / DetachedChildSettlement), crates/ah-cli/src/agent/start.rs (std::process::exit after the agent exits)
+  :END:
+
+* Observed
+
+  With a stand-in =claude= (=AH_CLAUDE_BINARY=, sleeps 1 s, prints =hello=, exits 0) and an
+  isolated home (=target/ah-report/manual/run.sh= in the session that recorded this):
+
+  #+begin_src sh
+  ah claude --detach --no-monitoring --no-sandbox --working-copy in-place \
+     --cwd repo --non-interactive --no-record --json "do x"
+  #+end_src
+
+  The launcher printed the coordinates and exited 0. Fifteen seconds later no =ah= process
+  was left, =detached-run.log= held =hello=, and
+  =session-reports/<id>.json= still read ="state": "running"= with no outcome. No
+  =session.finished= was published, so a parent waiting on =ah agent monitor= is never told.
+
+  Correction (R7, 2026-10-15): the observation above explicitly used =--no-sandbox=.
+  It does not establish that all unrecorded launches bypass settlement. In the default
+  Linux sandbox path, =AgentStartArgs::run= returns to =DetachedChildSettlement::settle=.
+  R7 reproduced that settlement writing to the fallback store after =AH_HOME= and
+  =AH_DAEMON_DB_PATH= were scrubbed. The integration test
+  =settlement::r7_settlement_never_writes_a_fallback_store_after_scrub= failed on rebased
+  HEAD =9336ea0aa= with "settlement wrote stray fallback store". R7 captures the store
+  before the scrub and preserves the detached identity for unrecorded launches.
+
+  The unsandboxed path remains separate: code inspection at that same HEAD shows
+  =exec_agent_with_optional_request_capture= replacing/exiting the process, and the
+  desktop spawn/wait arm explicitly calling =std::process::exit=. These do not return
+  to =run_detachable=. This remaining mechanism has not been host-retested in R7;
+  retain this issue for the original unsandboxed reproducer rather than claiming that
+  fixing the sandbox store also fixes every =--no-record= mode.
+
+* Expected
+
+  =specs/Auto-Daemonization.md= (body text of the section on the shared detach mechanism):
+  "The run id *is* the session id for every detached launch — ... — and the child settles
+  that same session when it finishes, whichever way it finishes." The observed unsandboxed =--no-record= launch
+  finishes without settling.
+
+* Suggested direction
+
+  Have the agent-start path return its exit status to the caller instead of calling
+  =std::process::exit= when it runs inside a detached child (=AH_DETACHED_SESSION_ID= set), or
+  settle before exiting there. A process-level test: the launch above, then wait for the
+  stored report to be =finished=.
+
+* Related
+
+  - =issues/2026-10-12-a-recorded-launch-inside-an-ah-sandbox-refuses-its-socket-because-root-is-owned-by-nobody.org=
+    — why this was tried: inside an AH sandbox the recorded path cannot run at all, and
+    =--no-record= is the obvious workaround, which then never settles.
+
+* Also observed (host review of the sub-session reporting series, 2026-10-15)
+
+  On the remaining unsandboxed path (=ah claude --detach --no-sandbox --no-record …=) the report
+  stayed =running= more than 45 s after the agent exited, and both background jobs the agent had
+  started — one with =&=, one with =setsid=, both ignoring HUP/TERM — survived as orphans (ppid 1)
+  and had to be killed by hand. On this path the agent escapes the command supervisor's
+  retirement as well as settlement, so a fix must cover both.

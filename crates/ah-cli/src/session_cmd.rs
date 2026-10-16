@@ -879,24 +879,7 @@ pub async fn handle_session_command(
                 print_json(&response)
             } else {
                 for session in response.items {
-                    write_stdout_line(format!(
-                        "{}\t{:?}{}",
-                        session.id,
-                        session.status,
-                        if session.activity.awaiting_input
-                            && session
-                                .activity
-                                .awaiting_input_source
-                                .as_deref()
-                                .is_some_and(|source| source.starts_with("settle-heuristic:"))
-                        {
-                            "\tawaiting input (estimated)"
-                        } else if session.activity.awaiting_input {
-                            "\tawaiting input"
-                        } else {
-                            ""
-                        }
-                    ))?;
+                    write_stdout_line(format_session_list_row(&session))?;
                 }
                 Ok(())
             }
@@ -4086,6 +4069,39 @@ fn session_file_content_path(session_id: &str, path: &str, snapshot_id: Option<&
     url
 }
 
+/// One `ah session list` row: id, status, the agent's reported `outcome:`
+/// once its report states one, and whether it awaits input.
+///
+/// The outcome is there so a coordinator can triage twenty sessions from this
+/// list without opening twenty reports (`specs/Sub-Session-Reporting.md` §
+/// "How the result reaches the parent").
+fn format_session_list_row(session: &Session) -> String {
+    format!(
+        "{}\t{:?}{}{}",
+        session.id,
+        session.status,
+        session
+            .activity
+            .reported_outcome
+            .as_deref()
+            .map(|outcome| format!("\toutcome: {}", crate::session_report::inert_text(outcome)))
+            .unwrap_or_default(),
+        if session.activity.awaiting_input
+            && session
+                .activity
+                .awaiting_input_source
+                .as_deref()
+                .is_some_and(|source| source.starts_with("settle-heuristic:"))
+        {
+            "\tawaiting input (estimated)"
+        } else if session.activity.awaiting_input {
+            "\tawaiting input"
+        } else {
+            ""
+        }
+    )
+}
+
 /// Render a session detail block for `ah session show`.
 ///
 /// Returns a multi-line string (terminated by a trailing newline) that surfaces
@@ -4105,6 +4121,14 @@ fn format_session_detail(session: &Session) -> String {
     }
     if let Some(reason) = &session.activity.failure_reason {
         out.push_str(&format!("Failure:   {reason}\n"));
+    }
+    if let Some(outcome) = &session.activity.reported_outcome {
+        out.push_str(&format!(
+            "Reported:  outcome {} (the agent's claim; ah session report {} has Agent Harbor's \
+             checks)\n",
+            crate::session_report::inert_text(outcome),
+            session.id
+        ));
     }
     if let Some(tenant) = &session.org_id {
         out.push_str(&format!("Tenant:    {}\n", tenant));
@@ -4737,6 +4761,26 @@ mod tests {
                 logs: "/api/v1/sessions/demo-repo/feature/logs".to_string(),
             },
         }
+    }
+
+    /// `ah session list` carries the agent's reported `outcome:` so a
+    /// coordinator triages without opening each report
+    /// (`specs/Sub-Session-Reporting.md` § "How the result reaches the
+    /// parent"); a session with none shows no outcome column.
+    #[test]
+    fn session_list_rows_carry_the_reported_outcome() {
+        let mut session = sample_session();
+        assert!(
+            !format_session_list_row(&session).contains("outcome"),
+            "{}",
+            format_session_list_row(&session)
+        );
+        session.activity.reported_outcome = Some("partial".to_string());
+        assert_eq!(
+            format_session_list_row(&session),
+            format!("demo-repo/feature\t{:?}\toutcome: partial", session.status)
+        );
+        assert!(format_session_detail(&session).contains("Reported:  outcome partial"));
     }
 
     #[test]

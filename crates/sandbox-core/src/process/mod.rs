@@ -71,6 +71,8 @@ mod setup_helper;
 mod setup_log;
 /// Captured, asynchronously supervised execution: [`SandboxedChild`].
 mod supervised;
+/// Trusted workload lifecycle observation before namespace teardown.
+pub mod workload_observation;
 
 /// How long [`ProcessManager::reap`] waits for the setup's last diagnostics
 /// once the sandbox has exited. Draining takes microseconds; the bound only
@@ -173,6 +175,8 @@ struct LaunchOptions {
     /// [`SLIRP_HOST_ADDR`]; empty (the default) keeps the host's loopback
     /// out of reach (see [`ProcessManager::with_host_loopback_ports`]).
     host_loopback_ports: Vec<u16>,
+    /// Opt-in process attribution marker for trusted pre-retirement reporting.
+    observation_marker: Option<(String, String)>,
 }
 
 /// Everything computed in the parent before forking that the children need.
@@ -1205,6 +1209,8 @@ pub struct ProcessManager {
     mount_namespace_scope: MountNamespaceScope,
     /// Launch options outside the public config literal.
     launch_options: LaunchOptions,
+    #[serde(skip)]
+    workload_observer: Option<workload_observation::WorkloadObserver>,
 }
 
 impl Default for ProcessManager {
@@ -1228,6 +1234,7 @@ impl ProcessManager {
             filesystem_config: None,
             mount_namespace_scope: MountNamespaceScope::default(),
             launch_options: LaunchOptions::default(),
+            workload_observer: None,
         }
     }
 
@@ -1717,8 +1724,11 @@ impl ProcessManager {
                 drop(setup_exec);
                 // Without the forwarder the setup still runs; only its
                 // diagnostics are lost, which is reported here.
-                let setup_log = match setup_log::SetupLogForwarder::start(log_read, child.as_raw())
-                {
+                let setup_log = match setup_log::SetupLogForwarder::start(
+                    log_read,
+                    child.as_raw(),
+                    self.workload_observer.clone(),
+                ) {
                     Ok(forwarder) => Some(forwarder),
                     Err(e) => {
                         warn!(

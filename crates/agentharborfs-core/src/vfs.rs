@@ -60,7 +60,7 @@ use crate::{
     WindowsOpenTarget,
 };
 
-use crate::{Backstore, LowerFs, ObjectIdentity, ObjectMetadata};
+use crate::{Backstore, ListingDotEntry, LowerFs, ObjectIdentity, ObjectMetadata};
 #[cfg(feature = "events")]
 use crate::{EventKind, EventSink, SubscriptionId};
 
@@ -5477,6 +5477,163 @@ impl FsCore {
                 self.child_metadata_in_branch(branch, pid, &dir, names)
             }
             _ => vec![None; names.len()],
+        })
+    }
+
+    /// The `.` and `..` entries a Windows listing of the directory handle
+    /// `handle_id` holds ahead of its other entries
+    /// (`agentharborfs_proto::dot_entries`) — none for a volume root (a
+    /// workspace that is a drive's root), and none off Windows. They lead
+    /// the stream, so only the handle's first read carries them: asked for
+    /// once its listing is taken ([`DirListing`]) — by that first read —
+    /// there are none, and a scan restarted on a fresh stream has them
+    /// again.
+    ///
+    /// `.` reports what an open of the directory reports — its identity
+    /// ([`Self::object_identity_in_branch`]) and record
+    /// ([`Self::object_metadata_in_branch`]) where it is named now, or, for a
+    /// directory another open removed, its node's. `..` reports its parent's
+    /// — the workspace's own parent, a host directory, for the workspace
+    /// root — or, on a ReFS volume, the directory's own record with file id
+    /// 0, as ReFS reports it (`win_host_object::dot_dot_record`); a parent
+    /// that cannot be asked about is reported so too.
+    pub fn listing_dot_entries(
+        &self,
+        pid: &PID,
+        handle_id: HandleId,
+    ) -> FsResult<Vec<ListingDotEntry>> {
+        #[cfg(windows)]
+        {
+            use agentharborfs_proto::dot_entries::{self, DotDotRecord};
+            let (node_id, listed, host_dir) = {
+                let handles = self.handles.lock().unwrap();
+                let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
+                match &handle.kind {
+                    HandleType::Directory {
+                        listed,
+                        listing: DirListing::Deferred(source),
+                        ..
+                    } => (
+                        handle.node_id,
+                        listed.clone(),
+                        match source {
+                            DirListingSource::Host(dir) => Some(dir.clone()),
+                            _ => None,
+                        },
+                    ),
+                    // Read already: the stream is past its `.` and `..`.
+                    HandleType::Directory { .. } => return Ok(Vec::new()),
+                    HandleType::File { .. } => return Err(FsError::InvalidArgument),
+                }
+            };
+            let host_entry = |path: &Path| {
+                crate::win_host_object::query(path).ok().map(|object| ListingDotEntry {
+                    name: dot_entries::DOT,
+                    file_index: object.file_index,
+                    metadata: Some(object.metadata()),
+                })
+            };
+            let (dot, parent, record) = match (listed, host_dir) {
+                (Some((branch, opened_at)), _) => {
+                    let now = if node_id == NodeId(0) {
+                        Some(opened_at.clone())
+                    } else {
+                        self.node_path_in_branch(branch, pid, node_id, &opened_at)
+                    };
+                    let workspace = self.config.overlay.lower_root.clone();
+                    let dir = now.as_deref().unwrap_or(&opened_at);
+                    let at_root =
+                        dir.components().all(|c| matches!(c, std::path::Component::RootDir));
+                    if !dot_entries::lists_dot_entries(
+                        at_root && workspace.as_ref().is_some_and(|w| w.parent().is_none()),
+                    ) {
+                        return Ok(Vec::new());
+                    }
+                    let in_branch = |path: &Path| ListingDotEntry {
+                        name: dot_entries::DOT,
+                        file_index: self
+                            .object_identity_in_branch(branch, pid, path)
+                            .ok()
+                            .flatten()
+                            .map_or(0, ObjectIdentity::file_index),
+                        metadata: self.object_metadata_in_branch(branch, pid, path),
+                    };
+                    let dot = match &now {
+                        Some(path) => in_branch(path),
+                        None => ListingDotEntry {
+                            name: dot_entries::DOT,
+                            file_index: self.node_identity(branch, node_id).file_index(),
+                            metadata: self.node_directory_metadata(branch, node_id),
+                        },
+                    };
+                    let parent = if at_root {
+                        workspace.as_deref().and_then(Path::parent).and_then(host_entry)
+                    } else {
+                        dir.parent().map(in_branch)
+                    };
+                    let record = workspace
+                        .as_deref()
+                        .map_or(DotDotRecord::Parent, crate::win_host_object::dot_dot_record);
+                    (dot, parent, record)
+                }
+                (None, Some(dir)) => {
+                    let Some(parent_dir) = dir.parent() else {
+                        return Ok(Vec::new());
+                    };
+                    let Some(dot) = host_entry(&dir) else {
+                        return Ok(Vec::new());
+                    };
+                    (
+                        dot,
+                        host_entry(parent_dir),
+                        crate::win_host_object::dot_dot_record(&dir),
+                    )
+                }
+                (None, None) => return Ok(Vec::new()),
+            };
+            let without_id = ListingDotEntry {
+                file_index: 0,
+                ..dot
+            };
+            let dot_dot = match record {
+                DotDotRecord::DirectoryWithoutId => without_id,
+                DotDotRecord::Parent => parent.unwrap_or(without_id),
+            };
+            Ok(vec![
+                dot,
+                ListingDotEntry {
+                    name: dot_entries::DOT_DOT,
+                    ..dot_dot
+                },
+            ])
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (pid, handle_id);
+            Ok(Vec::new())
+        }
+    }
+
+    /// The record of the directory node `node_id` of `branch` itself — a directory with
+    /// the node's times — for one no name leads to any more
+    /// ([`Self::listing_dot_entries`]); `None` for a node that is no
+    /// directory.
+    #[cfg(windows)]
+    fn node_directory_metadata(&self, branch: BranchId, node_id: NodeId) -> Option<ObjectMetadata> {
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(branch, &node_id)?;
+        if !matches!(node.kind, NodeKind::Directory { .. }) {
+            return None;
+        }
+        let t = node.times;
+        Some(ObjectMetadata {
+            attributes: windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY,
+            size: 0,
+            allocation_size: 0,
+            creation_time: unix_to_filetime(t.birthtime, t.birthtime_nsec),
+            last_access_time: unix_to_filetime(t.atime, t.atime_nsec),
+            last_write_time: unix_to_filetime(t.mtime, t.mtime_nsec),
+            change_time: unix_to_filetime(t.ctime, t.ctime_nsec),
         })
     }
 

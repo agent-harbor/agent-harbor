@@ -54,14 +54,15 @@ pub use agent_event_queue::{AgentEventQueue, QueueError, RETRACTION_SOURCE, Retr
 pub use agent_session_producers::{
     AgentSessionProgress, ArtifactName, ArtifactNameError, ConfirmationClaim, ConfirmationRefusal,
     ConfirmationWorkspace, ConfirmedArtifact, DEFAULT_SLOW_THRESHOLD, FinishedRun, ISSUE_CONFIRMED,
-    ISSUES_DIR, MILESTONES_DIR, ResolvedSlowThreshold, RunStep, RunTally, SESSION_FINISHED,
-    SESSION_SLOW, SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY, SLOW_THRESHOLD_PER_COMMAND_KEY,
-    SlowThresholdInputs, TerminalOutcome, ThresholdError, ThresholdSource, VerifiedConfirmation,
-    VerifiedWithdrawal, WithdrawalRefusal, WorkerVerdict, artifact_path, confirmation_follow_up,
-    confirmation_summary, executive_summary_of, finished_summary, human_duration,
-    issue_confirmed_event, issue_confirmed_kind, register_issue_confirmed_producer,
-    register_m3_producers, report_command, resolve_slow_threshold, session_finished_kind,
-    session_slow_kind, slow_summary, spawn_announcement, verify_confirmation, verify_withdrawal,
+    ISSUES_DIR, MILESTONES_DIR, ReportedOutcome, ResolvedSlowThreshold, RunStep, RunTally,
+    SESSION_FINISHED, SESSION_SLOW, SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY,
+    SLOW_THRESHOLD_PER_COMMAND_KEY, SlowThresholdInputs, TerminalOutcome, ThresholdError,
+    ThresholdSource, VerifiedConfirmation, VerifiedWithdrawal, WithdrawalRefusal, WorkerVerdict,
+    artifact_path, confirmation_follow_up, confirmation_summary, executive_summary_of,
+    finished_summary, human_duration, issue_confirmed_event, issue_confirmed_kind,
+    one_bounded_line, register_issue_confirmed_producer, register_m3_producers, report_command,
+    resolve_slow_threshold, session_finished_kind, session_slow_kind, slow_summary,
+    spawn_announcement, verify_confirmation, verify_withdrawal,
 };
 pub use agent_session_records::{
     AgentSessionRecords, ResolvedAgentSession, STATUS_FINISHED, STATUS_RECLAIMED, SessionLifecycle,

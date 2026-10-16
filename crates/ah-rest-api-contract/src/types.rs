@@ -3073,6 +3073,14 @@ pub struct SessionActivity {
     /// Provider or execution error for a failed session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
+    /// The `outcome:` the session's own report states — `done`, `partial`,
+    /// `blocked` or `failed` — once it has settled with one
+    /// (`specs/Sub-Session-Reporting.md` § "How the result reaches the
+    /// parent": "Triage without opening every report"). The agent's claim,
+    /// validated against that closed vocabulary; `ah session report <id>` has
+    /// Agent Harbor's annotations on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_outcome: Option<String>,
 }
 
 /// A [`Session`] enriched with its authoritative [`SessionLiveness`] for the

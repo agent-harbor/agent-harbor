@@ -1,0 +1,36 @@
+#+TITLE: Namespace survivor observation misses jobs that clear their environment
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-15
+  :observed_in: agent-harbor 2f86960ff (rebased ee3ac5aae); R6 host review and source inspection
+  :area: crates/sandbox-core/src/process/workload_observation.rs, specs/Sub-Session-Reporting.md
+  :END:
+
+* Observed
+
+  R6 host review reports that a job launched with =env -i= is not annotated.
+  Source inspection confirms that =observe_survivors= reads each process's
+  =environ= and skips it unless it contains the launch marker. This is static
+  confirmation of the selection rule, not a fresh runtime reproduction.
+
+* Expected
+
+  Sub-Session-Reporting, "How the result reaches the parent", explicitly
+  documents the current limitation: "elsewhere, and for a job that cleared that
+  variable, only Claude Code's own" diagnostic is seen. This is an improvement
+  request, not a claim that the current implementation violates that exception.
+
+  The same section says: "For PID namespaces the trusted setup helper observes
+  before retirement, while namespace init is still alive". Namespace or cgroup
+  membership should identify workload jobs independently of mutable environment
+  entries, while excluding namespace infrastructure and host processes.
+
+* Verification needed
+
+  Extend the real namespace teardown test with an =env -i= detached survivor;
+  prove it fails with marker selection and passes with membership selection.
+  Keep the helper descriptor-protection assertions. Update the documented
+  limitation when the implementation changes. Deferred from R6's report-store
+  fix to keep process discovery and persistence changes separately reviewable.

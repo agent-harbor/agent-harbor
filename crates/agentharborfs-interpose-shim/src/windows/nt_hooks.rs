@@ -53,14 +53,15 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(unused_doc_comments)]
 
+use agentharborfs_proto::dot_entries;
 use agentharborfs_proto::messages::{Request, Response, WindowsRename};
 use windows_sys::Win32::Foundation::HANDLE;
 
 use super::error_map::{
     STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_DAEMON_UNREACHABLE,
     STATUS_FILE_IS_A_DIRECTORY, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER,
-    STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE, STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS,
-    STATUS_UNSUCCESSFUL, posix_errno_to_ntstatus,
+    STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE, STATUS_OBJECT_NAME_COLLISION,
+    STATUS_OBJECT_NAME_INVALID, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, posix_errno_to_ntstatus,
 };
 use super::handle_map::PendingDirEntry;
 use super::log::{Outcome, log_hook_str};
@@ -3152,7 +3153,10 @@ unsafe fn fill_buffer_and_retain_surplus(
 /// For RestartScan semantics, the caller closes + reopens the daemon
 /// dir stream BEFORE invoking this function — that resets the
 /// position-cursor in `FsCore::readdir`.
-unsafe fn drain_daemon_dir_entries(fd_id: u64) -> Result<Vec<DirEntryView>, NTSTATUS> {
+unsafe fn drain_daemon_dir_entries(
+    fd_id: u64,
+    with_dot_entries: bool,
+) -> Result<Vec<DirEntryView>, NTSTATUS> {
     let mut out: Vec<DirEntryView> = Vec::new();
     // Defensive upper bound — directories beyond this are pathological;
     // we'd rather truncate than spin forever if a daemon bug makes the
@@ -3163,7 +3167,10 @@ unsafe fn drain_daemon_dir_entries(fd_id: u64) -> Result<Vec<DirEntryView>, NTST
         // carry a `FileId` report each entry's, and the entries this call
         // cannot take are served from the surplus buffer to a later call,
         // whatever class that one asks for.
-        let request = Request::dir_read_with_identities(fd_id);
+        //
+        // The stream's first read leads with `.` and `..` when the scan
+        // lists them ([`dot_entries_listed`]).
+        let request = Request::dir_read_windows(fd_id, true, with_dot_entries);
         match send_daemon_request(request) {
             Some(Ok(Response::DirRead(resp))) => {
                 if resp.entries.is_empty() {
@@ -3255,19 +3262,25 @@ fn matches_name_mask(name: &str, mask: &str) -> bool {
 /// `ERROR_FILE_NOT_FOUND`; answering it `STATUS_NO_MORE_FILES` made a find of
 /// a missing workspace name `ERROR_NO_MORE_FILES` (until 2026-10-07).
 ///
-/// The shim's listings carry no `.` / `..` entries, which NTFS lists in
-/// every directory but a volume root: a first query whose pattern matches
-/// one of them (`*`, no pattern) found an entry on the host, so it keeps
-/// `STATUS_NO_MORE_FILES` rather than claiming the host would have found
-/// nothing.
-fn empty_query_status(first_query: bool, mask: Option<&str>) -> NTSTATUS {
-    let matches_dot_entries =
-        |mask: &str| matches_name_mask(".", mask) || matches_name_mask("..", mask);
-    if first_query && !mask.is_none_or(matches_dot_entries) {
+/// A listing holds `.` and `..` ([`dot_entries_listed`]) wherever the
+/// host's does, so a first query that finds nothing found nothing on the
+/// host either. (Until 2026-10-09 the shim listed neither, and answered such
+/// a query whose pattern matched them `STATUS_NO_MORE_FILES` in their
+/// stead.)
+fn empty_query_status(first_query: bool) -> NTSTATUS {
+    if first_query {
         STATUS_NO_SUCH_FILE
     } else {
         STATUS_NO_MORE_FILES
     }
+}
+
+/// Whether a scan with the search pattern `mask` (none: every entry) lists
+/// the directory's `.` and `..`: both exactly when the pattern matches `.`,
+/// as NTFS and ReFS list them (`agentharborfs_proto::dot_entries`). The
+/// daemon is asked for them only then (`drain_daemon_dir_entries`).
+fn dot_entries_listed(mask: Option<&str>) -> bool {
+    dot_entries::pattern_lists_dot_entries(mask.is_none_or(|mask| matches_name_mask(".", mask)))
 }
 
 /// Restart the daemon-side directory stream by closing + reopening it.
@@ -3426,6 +3439,21 @@ unsafe fn nt_query_directory_via_daemon(
         return NtQueryDirOutcome::Handled(STATUS_INVALID_PARAMETER);
     }
 
+    // A pattern that is exactly `.` or `..` names no entry a scan could
+    // return: NTFS and ReFS refuse it, `STATUS_OBJECT_NAME_INVALID`, on
+    // every query (`agentharborfs_proto::dot_entries::pattern_is_invalid`).
+    if file_name_mask.as_deref().is_some_and(dot_entries::pattern_is_invalid) {
+        log_hook_str(
+            api,
+            None,
+            Some(&original_path),
+            "DirRead",
+            Outcome::Error(STATUS_OBJECT_NAME_INVALID as u32),
+        );
+        write_iosb(iosb, STATUS_OBJECT_NAME_INVALID, 0);
+        return NtQueryDirOutcome::Handled(STATUS_OBJECT_NAME_INVALID);
+    }
+
     // Whether this query starts the scan: one that finds nothing answers
     // differently from a later one (`empty_query_status`).
     let first_query = super::handle_map::get().begin_dir_query(active_fd_id);
@@ -3445,7 +3473,8 @@ unsafe fn nt_query_directory_via_daemon(
         carried_over
     } else {
         // Fetch entries from the daemon.
-        match drain_daemon_dir_entries(active_fd_id) {
+        match drain_daemon_dir_entries(active_fd_id, dot_entries_listed(file_name_mask.as_deref()))
+        {
             Ok(e) => e,
             Err(status) => {
                 log_hook_str(
@@ -3483,20 +3512,28 @@ unsafe fn nt_query_directory_via_daemon(
     // whatever this call happens to pass would drop entries the caller
     // is entitled to see — a silent truncation of exactly the kind the
     // surplus buffer exists to prevent.
+    //
+    // `.` and `..` go as a pair, by whether the pattern matches `.`
+    // ([`dot_entries_listed`]): `?` lists `..` too.
     if !served_from_surplus {
         if let Some(mask) = file_name_mask.as_deref() {
             let mask_lower = mask.to_ascii_lowercase();
+            let dots = dot_entries_listed(Some(&mask_lower));
             entries.retain(|e| {
                 let name: String = std::char::decode_utf16(e.name_utf16.iter().copied())
                     .filter_map(|r| r.ok())
                     .collect();
-                matches_name_mask(&name, &mask_lower)
+                if dot_entries::is_dot_entry(&name) {
+                    dots
+                } else {
+                    matches_name_mask(&name, &mask_lower)
+                }
             });
         }
     }
 
     if entries.is_empty() {
-        let status = empty_query_status(first_query, file_name_mask.as_deref());
+        let status = empty_query_status(first_query);
         log_hook_str(
             api,
             None,
@@ -5469,25 +5506,30 @@ mod tests {
 
     /// A query that starts a scan and finds nothing is `STATUS_NO_SUCH_FILE`
     /// (`FindFirstFileA` of a missing name: `ERROR_FILE_NOT_FOUND`), a later
-    /// one `STATUS_NO_MORE_FILES`; a pattern NTFS would have matched with
-    /// `.` / `..`, which the shim does not list, keeps the latter.
+    /// one `STATUS_NO_MORE_FILES`.
     #[test]
     fn an_empty_query_that_starts_a_scan_is_no_such_file() {
-        assert_eq!(
-            empty_query_status(true, Some("nope.txt")),
-            STATUS_NO_SUCH_FILE
-        );
-        assert_eq!(empty_query_status(true, Some("*.rs")), STATUS_NO_SUCH_FILE);
-        assert_eq!(
-            empty_query_status(false, Some("nope.txt")),
-            STATUS_NO_MORE_FILES
-        );
-        for dot_matching in [None, Some("*"), Some("*.*"), Some(".*"), Some("")] {
-            assert_eq!(
-                empty_query_status(true, dot_matching),
-                STATUS_NO_MORE_FILES,
-                "{dot_matching:?}"
-            );
+        assert_eq!(empty_query_status(true), STATUS_NO_SUCH_FILE);
+        assert_eq!(empty_query_status(false), STATUS_NO_MORE_FILES);
+    }
+
+    /// A scan lists `.` and `..` exactly when its pattern matches `.`, as
+    /// NTFS and ReFS do (`?` included) — and not for a mask naming other
+    /// entries.
+    #[test]
+    fn a_scan_lists_the_dot_entries_when_its_pattern_matches_dot() {
+        for listed in [
+            None,
+            Some("*"),
+            Some("*.*"),
+            Some(".*"),
+            Some(""),
+            Some("?"),
+        ] {
+            assert!(dot_entries_listed(listed), "{listed:?}");
+        }
+        for unlisted in [Some("nope.txt"), Some("*.rs"), Some("a*"), Some("??")] {
+            assert!(!dot_entries_listed(unlisted), "{unlisted:?}");
         }
     }
 

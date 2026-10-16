@@ -45,3 +45,15 @@
   Closing it needs, per provider, a measured snapshot of the boundary with
   =relocate= applied to the view, then the separate Git binds
   (=RepositoryIsolation::git_binds=).
+
+* Update 2026-10-15 (W6f)
+
+  The owner's whole-workspace decision replaces the per-repository Git-bind
+  policy cited above. W6f makes =ah sandbox= prepare AgentHarborFS from the
+  workspace root and sets its bind target explicitly. Managed Git views bind
+  their complete worktree while leaving primary/shadow metadata unbound;
+  namespace tests cover launches below that worktree and a cache beneath a
+  live workspace marker. AgentHarborFS provider behavior has not been measured
+  here, so this issue remains open for that verification. Its closure criteria
+  should follow =Sandbox-Spec.md=, Workspace write boundary, rather than
+  restore the retired per-repository bind policy.

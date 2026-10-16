@@ -74,8 +74,11 @@
 //!     a request may narrow it to a descendant and no further.
 //!
 //! What a holder can do: append one `issue.confirmed`, or retract one, for an
-//! artifact *this* process can see on disk. What it cannot do: read any event,
-//! write any other kind, address any other session, reach any other database,
+//! artifact *this* process can see on disk; or send a parent-only message through
+//! the host's existing cross-agent handler (see `supervisor_message`). The host
+//! fixes that message's sender, recipient and upstream at bind time. What the
+//! holder cannot do: read any event, address any other session through this
+//! endpoint, choose an HTTP URL, reach any other database,
 //! attribute a finding to another session, or point the existence check outside
 //! the workspace. The substrate's own gate still decides —
 //! [`verify_confirmation`] runs **here**, on this side of the boundary, so a
@@ -287,6 +290,11 @@ pub struct SupervisorNotifyRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum SupervisorNotifyResponse {
+    /// A parent-only message passed through the existing server policy.
+    MessageDispatched {
+        /// The server's correlated dispatch outcome.
+        outcome: crate::agent::command::MessageOutcome,
+    },
     /// One `issue.confirmed` was appended or coalesced.
     Published {
         /// The queue it went to.
@@ -375,6 +383,8 @@ pub fn workspace_root_for(working_dir: &Path) -> PathBuf {
 /// Everything one endpoint is scoped to, fixed when it is bound.
 #[derive(Debug, Clone)]
 pub struct SupervisorNotifyScope {
+    /// Upstream fixed by the launcher, never accepted from the sandbox peer.
+    pub remote_server: Option<String>,
     /// The session whose queue receives the events.
     pub recipient_session: String,
     /// The database holding that queue — the supervisor's, resolved by the
@@ -397,6 +407,11 @@ impl SupervisorNotifyScope {
     /// alternative is the silence this whole mechanism exists to remove.
     pub async fn answer(&self, line: &str) -> SupervisorNotifyResponse {
         let refuse = |reason: String| SupervisorNotifyResponse::Refused { reason };
+        if let Ok(request) =
+            serde_json::from_str::<crate::supervisor_message::ParentMessageRequest>(line.trim())
+        {
+            return self.answer_message(request).await;
+        }
 
         let request: SupervisorNotifyRequest = match serde_json::from_str(line.trim()) {
             Ok(request) => request,
@@ -682,7 +697,7 @@ pub use listener::SupervisorNotifyEndpoint;
 #[cfg(unix)]
 pub async fn request(
     socket: &Path,
-    request: &SupervisorNotifyRequest,
+    request: &impl Serialize,
 ) -> anyhow::Result<SupervisorNotifyResponse> {
     use anyhow::Context;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -720,7 +735,7 @@ pub async fn request(
 #[cfg(not(unix))]
 pub async fn request(
     socket: &Path,
-    _request: &SupervisorNotifyRequest,
+    _request: &impl Serialize,
 ) -> anyhow::Result<SupervisorNotifyResponse> {
     anyhow::bail!(
         "{} named {} but this platform has no Unix sockets, so no endpoint can be bound or \

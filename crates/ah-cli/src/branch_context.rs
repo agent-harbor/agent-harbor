@@ -39,8 +39,8 @@
 //! consumers need both:
 //!
 //! - `AH_BRANCH_PATH` (the spec name) is where the branch's working copy is
-//!   **visible** — the original repository path, and the command's cwd. Anything
-//!   reasoning about "where am I working" uses this.
+//!   **visible** — the original workspace root. The command may run below it;
+//!   nested sandboxes use this root as their writable boundary.
 //! - `AH_BRANCH_EXEC_PATH` (historically the only name) keeps its literal
 //!   meaning: where the **provider** created the working copy. A snapshot taken
 //!   from inside the view must resolve *that* path, or it would resolve the
@@ -345,17 +345,34 @@ pub enum BranchView {
     BoundOverSourcePath {
         /// The provider's working copy — the bind source.
         exec_path: PathBuf,
-        /// The original repository path — the bind target and the cwd.
+        /// The original workspace path — the bind target.
         source_path: PathBuf,
     },
 }
 
 impl BranchView {
-    /// The path the command's cwd will be, and the value of `AH_BRANCH_PATH`.
+    /// The visible root of the view, and the value of `AH_BRANCH_PATH`.
     pub fn visible_path(&self) -> &Path {
         match self {
             BranchView::AtProviderPath(path) => path,
             BranchView::BoundOverSourcePath { source_path, .. } => source_path,
+        }
+    }
+
+    /// Map the recorded provider cwd into this root view without narrowing the
+    /// branch identity inherited by nested sandboxes.
+    pub fn working_directory(&self, exec_cwd: &Path) -> Result<PathBuf> {
+        let relative = exec_cwd.strip_prefix(self.provider_path()).with_context(|| {
+            format!(
+                "branch launch cwd {} is outside workspace view {}",
+                exec_cwd.display(),
+                self.provider_path().display()
+            )
+        })?;
+        if relative.as_os_str().is_empty() {
+            Ok(self.visible_path().to_path_buf())
+        } else {
+            Ok(self.visible_path().join(relative))
         }
     }
 
@@ -394,6 +411,75 @@ pub fn plan_branch_view(exec_path: &Path, source_path: &Path, provider: &str) ->
     } else {
         BranchView::AtProviderPath(exec_path.to_path_buf())
     }
+}
+
+/// The root view of a native snapshot prepared from a workspace, when the
+/// provider's returned path has already been mapped to the launch cwd.
+/// Branch identity must describe the creation root, not that cwd: nested
+/// sandboxes use the branch identity as their writable boundary.
+pub fn plan_workspace_branch_view(
+    exec_cwd: &Path,
+    source_cwd: &Path,
+    provider: &str,
+) -> Result<BranchView> {
+    plan_recorded_workspace_branch_view(exec_cwd, source_cwd, provider, None)
+}
+
+/// Plan a saved branch without consulting live workspace markers. Legacy rows
+/// can still be recovered at the provider path if their source has disappeared.
+pub fn plan_recorded_workspace_branch_view(
+    exec_cwd: &Path,
+    source_cwd: &Path,
+    provider: &str,
+    recorded_root: Option<&Path>,
+) -> Result<BranchView> {
+    // WorkspacePrepare expands only native Linux snapshots to the workspace.
+    // Other providers still return a view prepared at the launch directory.
+    if !cfg!(target_os = "linux") || !matches!(provider, "zfs" | "btrfs") {
+        return Ok(plan_branch_view(exec_cwd, source_cwd, provider));
+    }
+    let (source_cwd, source_root) = match recorded_root {
+        Some(root) => (source_cwd.to_path_buf(), root.to_path_buf()),
+        None => match source_cwd.canonicalize() {
+            Ok(cwd) => {
+                let root = ah_core::repository_isolation::workspace_root(&cwd)
+                    .with_context(|| format!("resolve workspace root for {}", cwd.display()))?;
+                (cwd, root)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "Cannot resolve legacy branch source {}: {}; using clone {}",
+                    source_cwd.display(),
+                    error,
+                    exec_cwd.display()
+                );
+                return Ok(BranchView::AtProviderPath(exec_cwd.to_path_buf()));
+            }
+        },
+    };
+    let relative = source_cwd.strip_prefix(&source_root).with_context(|| {
+        format!(
+            "branch source {} is outside recorded workspace {}",
+            source_cwd.display(),
+            source_root.display()
+        )
+    })?;
+    let exec_root = exec_cwd.ancestors().nth(relative.components().count()).with_context(|| {
+        format!(
+            "snapshot {} does not contain launch cwd {} below workspace {}",
+            exec_cwd.display(),
+            source_cwd.display(),
+            source_root.display()
+        )
+    })?;
+    anyhow::ensure!(
+        exec_root.join(relative) == exec_cwd,
+        "snapshot launch cwd {} does not match source {} below workspace {}",
+        exec_cwd.display(),
+        source_cwd.display(),
+        source_root.display()
+    );
+    Ok(plan_branch_view(exec_root, &source_root, provider))
 }
 
 /// One row of `/proc/self/mountinfo`, reduced to what view planning needs.
@@ -928,7 +1014,7 @@ pub fn exit_like(status: std::process::ExitStatus) -> ! {
     std::process::exit(status.code().unwrap_or(1))
 }
 
-/// Run `argv` inside the branch and never come back.
+/// Run `argv` inside the branch at the recorded provider cwd and never come back.
 ///
 /// On success this process *becomes* the command (or exits with exactly its
 /// status), which is what `ah branch exec`'s contract requires: stdio, the
@@ -938,6 +1024,7 @@ pub fn exit_like(status: std::process::ExitStatus) -> ! {
 pub async fn run_in_branch(
     ctx: &BranchContext<'_>,
     view: &BranchView,
+    exec_cwd: &Path,
     argv: &[OsString],
 ) -> Result<std::convert::Infallible> {
     anyhow::ensure!(!argv.is_empty(), "no command to run in the branch");
@@ -947,14 +1034,22 @@ pub async fn run_in_branch(
     // spawns the command through a fork rather than through `Command::env`.
     export_branch_env(ctx);
 
+    let cwd = view.working_directory(exec_cwd)?;
     match view {
-        BranchView::AtProviderPath(path) => exec_at_path(path, argv),
+        BranchView::AtProviderPath(_) => exec_at_path(&cwd, argv),
         BranchView::BoundOverSourcePath {
             exec_path,
             source_path,
         } => {
-            let status =
-                run_in_bound_view(ctx.branch_id, exec_path, source_path, argv, &mut |_| {}).await?;
+            let status = run_in_bound_view(
+                ctx.branch_id,
+                exec_path,
+                source_path,
+                &cwd,
+                argv,
+                &mut |_| {},
+            )
+            .await?;
             exit_like(status)
         }
     }
@@ -1089,16 +1184,23 @@ pub async fn reexec_in_bound_view(
             return Ok(std::os::unix::process::ExitStatusExt::from_raw(signal));
         }
         let leftovers = leftovers::SessionLeftovers::adopt();
-        let status = run_in_bound_view(branch_id, exec_path, source_path, &argv, &mut |pid| {
-            leftovers.session_started(pid);
-            // `sandbox-core` forwards termination signals to the agent from
-            // now on. One that arrived between the check above and that point
-            // was only recorded: hand it over, so it is not lost.
-            if let Some(signal) = hold.requested() {
-                // SAFETY: kill(2) on our own unreaped child.
-                unsafe { libc::kill(pid as libc::pid_t, signal) };
-            }
-        })
+        let status = run_in_bound_view(
+            branch_id,
+            exec_path,
+            source_path,
+            source_path,
+            &argv,
+            &mut |pid| {
+                leftovers.session_started(pid);
+                // `sandbox-core` forwards termination signals to the agent from
+                // now on. One that arrived between the check above and that point
+                // was only recorded: hand it over, so it is not lost.
+                if let Some(signal) = hold.requested() {
+                    // SAFETY: kill(2) on our own unreaped child.
+                    unsafe { libc::kill(pid as libc::pid_t, signal) };
+                }
+            },
+        )
         .await;
         let remaining = leftovers.stop(hold).await;
         if !remaining.is_empty() {
@@ -1117,11 +1219,19 @@ pub async fn reexec_in_bound_view(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = hold;
-        run_in_bound_view(branch_id, exec_path, source_path, &argv, &mut |_| {}).await
+        run_in_bound_view(
+            branch_id,
+            exec_path,
+            source_path,
+            source_path,
+            &argv,
+            &mut |_| {},
+        )
+        .await
     }
 }
 
-/// Run `argv` with the branch bound over its source, cwd `source_path`.
+/// Run `argv` with the branch bound over its source and the separate launch cwd.
 ///
 /// What is bound is planned by [`plan_view_binding`] from this process's mount
 /// table: the clone's dataset root over the source dataset's mount point when
@@ -1144,6 +1254,7 @@ async fn run_in_bound_view(
     branch_id: &str,
     exec_path: &Path,
     source_path: &Path,
+    cwd: &Path,
     argv: &[OsString],
     started: &mut (dyn FnMut(u32) + Send),
 ) -> Result<std::process::ExitStatus> {
@@ -1155,15 +1266,15 @@ async fn run_in_bound_view(
     tracing::debug!(
         bind_source = %binding.bind_source.display(),
         bind_target = %binding.bind_target.display(),
-        working_dir = %binding.working_dir.display(),
+        working_dir = %cwd.display(),
         carried = ?binding.carried_host_paths,
         "entering the path-preserving branch view"
     );
     let overlay = overlay_for_binding(&binding, Some(branch_id.to_string()))?;
-    let working_dir = binding.working_dir.to_str().map(str::to_string).ok_or_else(|| {
+    let working_dir = cwd.to_str().map(str::to_string).ok_or_else(|| {
         anyhow::anyhow!(
             "cannot run in the non-UTF-8 working directory {}",
-            binding.working_dir.display()
+            cwd.display()
         )
     })?;
 
@@ -1257,6 +1368,7 @@ async fn run_in_bound_view(
     _branch_id: &str,
     exec_path: &Path,
     source_path: &Path,
+    _cwd: &Path,
     _argv: &[OsString],
     _started: &mut (dyn FnMut(u32) + Send),
 ) -> Result<std::process::ExitStatus> {

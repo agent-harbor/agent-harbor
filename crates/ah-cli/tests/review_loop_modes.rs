@@ -1460,6 +1460,7 @@ async fn test_a_runs_session_stays_live_through_post_reviewer_phases() {
             attempts: &[],
             failure: None,
             conclusion: None,
+            ..Default::default()
         },
     )
     .expect("record the live phase");

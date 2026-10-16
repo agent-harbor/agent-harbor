@@ -454,7 +454,8 @@ pub fn supervisor_channel_from_env() -> Option<SupervisorChannel> {
 /// verbatim rather than replaced by the ambient `AH_SESSION_ID`. The reader this
 /// variable exists for is an agent with an `ah agent monitor` attached to its
 /// own queue, and the id a launcher puts in `AH_SESSION_ID` is a **recording
-/// id**: `uuid::Uuid::new_v4()`, with no `sessions` row and no monitor. Pointing
+/// id**. Sub-session launches now record its parentage in a `sessions` row,
+/// but that does not attach a monitor waiting on its children. Pointing
 /// a grandchild at it would address the one reader that cannot be reached
 /// instead of the one that can, so the channel names the outermost session that
 /// is genuinely being supervised and every further launch forwards it.

@@ -200,6 +200,34 @@ impl Fixture {
     }
 }
 
+/// cmd.exe cannot search a `PATH` longer than this many characters: past it,
+/// every bare command name — `ping` included — "is not recognized"
+/// (<https://learn.microsoft.com/en-us/troubleshoot/windows-client/shell-experience/command-line-string-limitation>;
+/// measured 2026-10-13: 8191 resolves, 8192 does not). The long-lived
+/// sessions below sleep with `ping`, so a `PATH` past it ends them at once.
+const CMD_EXE_MAX_SEARCHABLE_PATH_CHARS: usize = 8191;
+
+/// The length of this process's `PATH`, which `ah sandbox` hands its child
+/// (prefixed with `ah`'s directory unless that is already on it).
+fn host_path_chars() -> usize {
+    use std::os::windows::ffi::OsStrExt as _;
+    std::env::var_os("PATH").map(|p| p.encode_wide().count()).unwrap_or(0)
+}
+
+/// Why a session that had to stay alive ended on its own, for the panic
+/// message: its exit status and captured output.
+fn ended_early(child: &mut Child, fx: &Fixture, name: &str) -> Option<String> {
+    let status = child.try_wait().ok().flatten()?;
+    Some(format!(
+        "the `{name}` session ENDED on its own ({status:?}) while it had to be \
+         running — its sleeper never ran, so whatever is asserted next is a \
+         consequence, not the cause. The test process's PATH is {} characters \
+         (cmd.exe searches at most {CMD_EXE_MAX_SEARCHABLE_PATH_CHARS}). {}",
+        host_path_chars(),
+        fx.read_output(name)
+    ))
+}
+
 fn entries(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
@@ -299,6 +327,9 @@ fn killed_session_backstore_is_reclaimed_by_the_next_session() {
     let mut victim = fx.spawn("victim", &script);
     let found = wait_for_session_with_content(&fx.sessions_dir(), Duration::from_secs(120));
     let Some((victim_dir, victim_lease)) = found else {
+        if let Some(why) = ended_early(&mut victim, &fx, "victim") {
+            panic!("{why}; {log}");
+        }
         let _ = victim.kill();
         let _ = victim.wait();
         panic!(
@@ -309,6 +340,11 @@ fn killed_session_backstore_is_reclaimed_by_the_next_session() {
         );
     };
     log.line(format!("victim backstore {}", victim_dir.display()));
+    // The test is about a session killed while it runs; one that already
+    // ended by itself proves nothing about the sweep.
+    if let Some(why) = ended_early(&mut victim, &fx, "victim") {
+        panic!("{why}; {log}");
+    }
 
     // TerminateProcess: exactly what a harness timeout does.
     victim.kill().expect("kill ah");
@@ -353,6 +389,9 @@ fn live_session_backstore_survives_another_sessions_startup_sweep() {
     );
     let found = wait_for_session_with_content(&fx.sessions_dir(), Duration::from_secs(120));
     let Some((live_dir, live_lease)) = found else {
+        if let Some(why) = ended_early(&mut live, &fx, "live") {
+            panic!("{why}; {log}");
+        }
         let _ = live.kill();
         let _ = live.wait();
         panic!(
@@ -371,6 +410,13 @@ fn live_session_backstore_survives_another_sessions_startup_sweep() {
     assert_eq!(out.status_code, Some(0), "concurrent session failed; {log}");
     let after = entries(&live_dir);
     log.line(format!("after concurrent session: {after:?}"));
+    if !(live_dir.is_dir() && live_lease.is_file()) {
+        // A session that ended by itself removed its own backstore; that is
+        // not the sweep's doing, so say what actually happened.
+        if let Some(why) = ended_early(&mut live, &fx, "live") {
+            panic!("{why}; {log}");
+        }
+    }
     assert!(
         live_dir.is_dir() && live_lease.is_file(),
         "a concurrent session's startup sweep removed a LIVE session's backstore; {log}"
@@ -391,4 +437,36 @@ fn live_session_backstore_survives_another_sessions_startup_sweep() {
     );
     let left = entries(&fx.sessions_dir());
     assert!(left.is_empty(), "left: {left:?}; {log}");
+}
+
+/// The premise of (a)–(c), pinned on its own: the sandboxed `cmd.exe`
+/// resolves a System32 tool by its bare name, as `cmd.exe` on the host does.
+/// The long-lived sessions above sleep with `ping`; when it "is not
+/// recognized" they end at once and the lifecycle tests report a
+/// consequence (a vanished backstore) instead of the cause.
+///
+/// Regression test for agent-harbor-pm `issues/2026-10-12-the-backstore-
+/// lifecycle-tests-sandboxed-cmd-cannot-find-ping-under-nextest.md`: under
+/// nextest the test process's `PATH` was 8402 characters — mostly entries
+/// naming no directory, inherited from the user's environment — and cmd.exe
+/// searches no `PATH` longer than 8191. `scripts/run-test-suite.sh` now drops
+/// duplicate and missing entries (`scripts/lib/windows-search-path.sh`), and
+/// `ah sandbox` no longer adds a second copy of its own directory.
+#[test]
+fn sandboxed_cmd_resolves_a_system32_tool_by_bare_name() {
+    const TEST: &str = "sandboxed_cmd_resolves_system32_tool";
+    let fx = Fixture::new(TEST);
+    let mut log = TestLog::new(&fx.logs, TEST);
+    let path_chars = host_path_chars();
+    log.line(format!("test process PATH: {path_chars} characters"));
+
+    let out = fx.run(&mut log, "where ping");
+    assert!(
+        out.status_code == Some(0) && out.stdout.to_ascii_lowercase().contains("ping.exe"),
+        "the sandboxed cmd.exe could not resolve `ping` by its name (exit {:?}). The \
+         test process's PATH is {path_chars} characters and cmd.exe searches at most \
+         {CMD_EXE_MAX_SEARCHABLE_PATH_CHARS}: past that it resolves no bare name at \
+         all, inside the sandbox or out; {log}",
+        out.status_code
+    );
 }

@@ -856,46 +856,9 @@ fn volume_root_for_path(p: &Path) -> Option<PathBuf> {
 /// volumes (the overwhelmingly common case on Windows boxes).
 #[cfg(target_os = "windows")]
 pub(crate) fn windows_volume_is_refs(path: &Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetVolumeInformationW(
-            lpRootPathName: *const u16,
-            lpVolumeNameBuffer: *mut u16,
-            nVolumeNameSize: u32,
-            lpVolumeSerialNumber: *mut u32,
-            lpMaximumComponentLength: *mut u32,
-            lpFileSystemFlags: *mut u32,
-            lpFileSystemNameBuffer: *mut u16,
-            nFileSystemNameSize: u32,
-        ) -> i32;
-    }
-
-    let Some(root) = volume_root_for_path(path) else {
-        return false;
-    };
-    let root_wide: Vec<u16> = root.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-
-    let mut fs_name = [0u16; 32];
-    let ok = unsafe {
-        GetVolumeInformationW(
-            root_wide.as_ptr(),
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            fs_name.as_mut_ptr(),
-            fs_name.len() as u32,
-        )
-    };
-    if ok == 0 {
-        return false;
-    }
-    let len = fs_name.iter().position(|&c| c == 0).unwrap_or(fs_name.len());
-    let name = String::from_utf16_lossy(&fs_name[..len]);
-    name.eq_ignore_ascii_case("ReFS")
+    volume_root_for_path(path)
+        .and_then(|root| crate::win_host_object::file_system_name(&root).ok())
+        .is_some_and(|name| name.eq_ignore_ascii_case("ReFS"))
 }
 
 // ─── Tests ─────────────────────────────────────────────────────────────

@@ -287,6 +287,7 @@ impl ReviewRun {
                     attempts,
                     failure: None,
                     conclusion: None,
+                    ..ReportProgress::default()
                 },
             )
             .map(|_| ())
@@ -314,6 +315,7 @@ impl ReviewRun {
                                 attempts: &attempts,
                                 failure: None,
                                 conclusion: None,
+                                ..ReportProgress::default()
                             },
                         );
                     }
@@ -523,6 +525,7 @@ impl ReviewRun {
                     attempts: &attempts,
                     failure: input.failure.as_deref(),
                     conclusion: None,
+                    ..ReportProgress::default()
                 },
             )
         }) {
@@ -656,6 +659,7 @@ impl ReviewRun {
                         attempts: &attempts,
                         failure,
                         conclusion: None,
+                        ..ReportProgress::default()
                     },
                 ) {
                     tracing::warn!(

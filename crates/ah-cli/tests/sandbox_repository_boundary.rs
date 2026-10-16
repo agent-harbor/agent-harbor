@@ -47,9 +47,43 @@ fn sandbox_command_child() {
     use sandbox_core::{
         AgentHarborFsOverlayConfig, CgroupConfig, CpuLimits, MemoryLimits, PidLimits, ProcessConfig,
     };
+    if std::env::var_os("AH_TEST_ZFS").is_some() {
+        use ah_cli::{sandbox::SandboxRunArgs, tui::FsSnapshotsType};
+        use ah_config_types::sandbox::{SandboxConfig, SandboxLimits, SandboxMode};
+        use ah_fs_snapshots::FsSnapshotProvider;
+        use clap::{Args, FromArgMatches};
+        #[allow(clippy::disallowed_methods)]
+        {
+            eprintln!(
+                "ZFS capabilities: {:?}",
+                ah_fs_snapshots::ZfsProvider::new()
+                    .detect_capabilities(&std::env::current_dir().unwrap())
+            );
+        }
+        let script = std::env::var("AH_TEST_SCRIPT").unwrap();
+        let matches = SandboxRunArgs::augment_args(clap::Command::new("sandbox"))
+            .try_get_matches_from(["sandbox", "--", "sh", "-ec", &script])
+            .unwrap();
+        let args = SandboxRunArgs::from_arg_matches(&matches).unwrap();
+        let config = SandboxConfig {
+            mode: Some(SandboxMode::Static),
+            limits: Some(SandboxLimits {
+                pids_max: None,
+                memory_max: None,
+                memory_high: None,
+                cpu_max: None,
+                io_max: None,
+            }),
+            ..Default::default()
+        };
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(args.run(Some(FsSnapshotsType::Zfs), Some(&config)))
+            .unwrap();
+        return;
+    }
     let cwd = std::env::current_dir().unwrap();
-    // What production binds: the launch directory, writable, and each Git
-    // metadata directory outside it on its own; the cwd is unchanged.
+    // Production binds the whole workspace; the launch cwd is independent.
     let git_binds = production_git_binds(&cwd);
     // The parent writes the child's stderr into the test log.
     #[allow(clippy::disallowed_methods)]
@@ -142,8 +176,6 @@ fn remove_scope(path: &Path) {
 /// Run `sandbox_command_child` in `cwd`, in its own child cgroup.
 fn run_sandboxed(cwd: &Path, env: &[(&str, &str)]) -> Output {
     use std::os::{fd::AsRawFd, unix::process::CommandExt};
-    let scope = nested_scope();
-    let procs = fs::OpenOptions::new().write(true).open(scope.join("cgroup.procs")).unwrap();
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args([
@@ -152,14 +184,24 @@ fn run_sandboxed(cwd: &Path, env: &[(&str, &str)]) -> Output {
             "--ignored",
             "--nocapture",
         ])
-        .env(
-            "AH_INTERNAL_CGROUP_DELEGATED_SCOPE",
-            scope.file_name().unwrap(),
-        )
         .current_dir(cwd);
     for (key, value) in env {
         command.env(key, value);
     }
+    // A full CLI launch on the host acquires its normal systemd delegation.
+    // Inside an AH workload the user bus is hidden, so reuse its delegation.
+    let membership = fs::read_to_string("/proc/self/cgroup").unwrap();
+    if env.iter().any(|(key, _)| *key == "AH_TEST_ZFS")
+        && !membership.split('/').any(|part| part.starts_with("sbx-"))
+    {
+        return command.output().unwrap();
+    }
+    let scope = nested_scope();
+    let procs = fs::OpenOptions::new().write(true).open(scope.join("cgroup.procs")).unwrap();
+    command.env(
+        "AH_INTERNAL_CGROUP_DELEGATED_SCOPE",
+        scope.file_name().unwrap(),
+    );
     // Only async-signal-safe write(2) runs after fork; "0" moves this child.
     unsafe {
         command.pre_exec(move || {
@@ -189,8 +231,9 @@ fn fixture_dir() -> &'static Path {
 }
 
 fn test_log(name: &str) -> (fs::File, PathBuf) {
-    let path =
-        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-w6f");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
     (fs::File::create(&path).unwrap(), path)
 }
 
@@ -283,9 +326,8 @@ fn external_git_directory(gitfile: bool, alternate: bool, static_mode: bool) {
         )
         .unwrap();
     }
-    // A workspace marker on the member does not bound the boundary (nor does
-    // this source checkout); the Git directory widens it to the fixture root.
-    fs::write(repo.join(".ah-workspace"), "").unwrap();
+    // The explicit marker bounds the fixture independently of its checkout.
+    fs::write(root.path().join(".ah-workspace"), "").unwrap();
     let home = tempfile::tempdir().unwrap();
     let snapshot = tempfile::Builder::new()
         .prefix("git-boundary-view-")
@@ -329,14 +371,8 @@ fn external_git_directory(gitfile: bool, alternate: bool, static_mode: bool) {
         stdout.lines().any(|line| line.ends_with(head.as_str())),
         "wrong repository: {hint}"
     );
-    // Static mode binds the Git metadata, each directory on its own, never
-    // the boundary: a sibling of the launch directory stays sealed. The
-    // dynamic posture seals nothing; the sibling lands in the view.
-    let sibling = if static_mode {
-        "sibling-sealed"
-    } else {
-        "sibling-written"
-    };
+    // Both postures bind the whole workspace from the snapshot.
+    let sibling = "sibling-written";
     assert!(stdout.lines().any(|line| line == sibling), "{hint}");
     assert!(
         !root.path().join("sandbox-sibling").exists(),
@@ -386,7 +422,7 @@ fn a_dynamic_sandbox_keeps_gitfile_git_dir_isolated() {
 /// not their common ancestor (the home directory): Git commits, and nothing
 /// else under that ancestor is writable.
 #[test]
-fn an_in_place_linked_worktree_binds_its_git_metadata_not_the_home_directory() {
+fn an_in_place_linked_worktree_leaves_external_git_metadata_unbound() {
     let fixture = tempfile::Builder::new()
         .prefix("git-linked-in-place-")
         .tempdir_in(fixture_dir())
@@ -403,7 +439,7 @@ fn an_in_place_linked_worktree_binds_its_git_metadata_not_the_home_directory() {
     );
     let ah_home = tempfile::tempdir().unwrap();
     let script = format!(
-        "git -c core.hooksPath=/dev/null commit --allow-empty -qm sandbox; echo committed; {}{}",
+        "if git -c core.hooksPath=/dev/null commit --allow-empty -qm sandbox; then exit 91; fi; echo refused; {}{}",
         probe(&home.join("sandbox-sibling")),
         probe(&repo.join("sandbox-main-worktree")),
     );
@@ -422,8 +458,8 @@ fn an_in_place_linked_worktree_binds_its_git_metadata_not_the_home_directory() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "sandbox failed: {hint}");
     assert!(
-        stdout.lines().any(|line| line == "committed"),
-        "Git must commit in place: {hint}"
+        stdout.lines().any(|line| line == "refused"),
+        "Git must not write external metadata: {hint}"
     );
     for path in [
         home.join("sandbox-sibling"),
@@ -437,7 +473,7 @@ fn an_in_place_linked_worktree_binds_its_git_metadata_not_the_home_directory() {
     }
     assert_eq!(
         git(&worktree, &["log", "-1", "--format=%s"], &mut log),
-        "sandbox",
+        "host",
         "{hint}"
     );
 }
@@ -484,6 +520,11 @@ fn git_provider_workspace_is_contained(snapshot_mode: bool, cache_known: bool) {
         "the fixture's metadata lies outside the worktree: {}",
         common.display()
     );
+    // The cache may be below a workspace declaration. It still contains
+    // separate snapshot worktrees, not writable aliases of the live workspace.
+    fs::write(home.join(".repro-workspace.toml"), "").unwrap();
+    let cwd = worktree.join("sub");
+    fs::create_dir(&cwd).unwrap();
     let ah_home = tempfile::tempdir().unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
     let probes = [
@@ -498,7 +539,7 @@ fn git_provider_workspace_is_contained(snapshot_mode: bool, cache_known: bool) {
         probes.iter().map(|path| probe(path)).collect::<String>()
     );
     let output = run_sandboxed(
-        &worktree,
+        &cwd,
         &[
             ("AH_HOME", ah_home.path().to_str().unwrap()),
             ("HOME", home.to_str().unwrap()),
@@ -581,11 +622,9 @@ fn assert_probed(stdout: &str, outcome: &str, path: &Path, hint: &Path) {
     );
 }
 
-/// In place from a subdirectory of a repository, Git commits, and neither the
-/// worktree above the launch directory nor a repository nested in it is
-/// writable: `~/m/dev` is itself a repository holding ~150 others.
+/// W6f: a Git toplevel fallback includes the parent worktree and nested repos.
 #[test]
-fn an_in_place_launch_in_a_subdirectory_binds_no_nested_repository() {
+fn an_in_place_launch_in_a_subdirectory_writes_nested_repositories() {
     let fixture = tempfile::Builder::new()
         .prefix("git-subdirectory-in-place-")
         .tempdir_in(fixture_dir())
@@ -610,8 +649,8 @@ fn an_in_place_launch_in_a_subdirectory_binds_no_nested_repository() {
         log_path.display()
     );
     assert_probed(&stdout, "written", &notes.join("planted"), &log_path);
-    assert_probed(&stdout, "sealed", &outer.join("sib/planted"), &log_path);
-    assert_probed(&stdout, "sealed", &outer.join("planted"), &log_path);
+    assert_probed(&stdout, "written", &outer.join("sib/planted"), &log_path);
+    assert_probed(&stdout, "written", &outer.join("planted"), &log_path);
     assert_eq!(
         git(&outer, &["log", "-1", "--format=%s"], &mut log),
         "sandbox"
@@ -647,7 +686,7 @@ fn repo_tool_workspace(dev: &Path, log: &mut fs::File) {
 }
 
 /// In place in a repo-tool member, Git commits and rerere can record: the
-/// project's `rr-cache` in `project-objects` is bound. Its siblings are not.
+/// whole workspace, including siblings and project-objects, is writable.
 #[test]
 fn an_in_place_repo_tool_member_binds_its_rr_cache() {
     let fixture = tempfile::Builder::new()
@@ -678,15 +717,14 @@ fn an_in_place_repo_tool_member_binds_its_rr_cache() {
         &store.join("rr-cache/planted"),
         &log_path,
     );
-    assert_probed(&stdout, "sealed", &store.join("planted"), &log_path);
-    assert_probed(&stdout, "sealed", &dev.join("y/planted"), &log_path);
+    assert_probed(&stdout, "written", &store.join("planted"), &log_path);
+    assert_probed(&stdout, "written", &dev.join("y/planted"), &log_path);
 }
 
 /// An earlier in-place agent can rewrite the links in the Git directory it was
 /// given; Git accepts any directory as `objects`. The next in-place launch
-/// must not bind what they name: a directory of the home directory, another
-/// project's object store, or (through `.git`) another project's Git
-/// directory. Git then cannot write there, and nothing is planted.
+/// must leave external metadata sealed. Internal project metadata is already
+/// part of the writable workspace, regardless of per-repository ownership.
 #[test]
 fn an_in_place_launch_does_not_bind_a_retargeted_object_store_or_git_directory() {
     let fixture = tempfile::Builder::new()
@@ -713,7 +751,7 @@ fn an_in_place_launch_does_not_bind_a_retargeted_object_store_or_git_directory()
     fs::remove_file(&objects).unwrap();
     std::os::unix::fs::symlink("../../project-objects/y.git/objects", &objects).unwrap();
     let stdout = in_place_static(&x, &home, &probe(&y_objects.join("planted")), &mut log);
-    assert_probed(&stdout, "sealed", &y_objects.join("planted"), &log_path);
+    assert_probed(&stdout, "written", &y_objects.join("planted"), &log_path);
 
     fs::remove_file(&objects).unwrap();
     std::os::unix::fs::symlink("../../project-objects/x.git/objects", &objects).unwrap();
@@ -721,5 +759,389 @@ fn an_in_place_launch_does_not_bind_a_retargeted_object_store_or_git_directory()
     std::os::unix::fs::symlink("../.repo/projects/y.git", x.join(".git")).unwrap();
     let y_git = dev.join(".repo/projects/y.git");
     let stdout = in_place_static(&x, &home, &probe(&y_git.join("planted")), &mut log);
-    assert_probed(&stdout, "sealed", &y_git.join("planted"), &log_path);
+    assert_probed(&stdout, "written", &y_git.join("planted"), &log_path);
+    let outside = home.join("outside");
+    init_repository(&outside, &mut log);
+    fs::remove_file(x.join(".git")).unwrap();
+    fs::write(
+        x.join(".git"),
+        format!("gitdir: {}\n", outside.join(".git").display()),
+    )
+    .unwrap();
+    let planted = outside.join(".git/planted");
+    let stdout = in_place_static(&x, &home, &probe(&planted), &mut log);
+    assert_probed(&stdout, "sealed", &planted, &log_path);
+}
+
+/// W6f: multi-repository work items need the complete manifest workspace,
+/// even when the agent starts below a member repository's root.
+#[derive(Clone, Copy)]
+enum WorkspaceMode {
+    InPlace,
+    SnapshotView,
+    Zfs,
+    InheritedBinds,
+    InheritedCli,
+}
+
+fn whole_workspace_is_writable(mode: WorkspaceMode) {
+    let zfs = matches!(mode, WorkspaceMode::Zfs);
+    let inherited = matches!(
+        mode,
+        WorkspaceMode::InheritedBinds | WorkspaceMode::InheritedCli
+    );
+    let copied_view = matches!(mode, WorkspaceMode::SnapshotView);
+    let fixture = tempfile::Builder::new()
+        .prefix("w6f-workspace-")
+        .tempdir_in(fixture_dir())
+        .unwrap();
+    let (mut log, log_path) = test_log("w6f-workspace");
+    let home = fixture.path();
+    let ws = home.join("ws");
+    init_repository(&ws, &mut log);
+    fs::write(ws.join(".repro-workspace.toml"), "").unwrap();
+    repo_tool_workspace(&ws, &mut log);
+    let nested = ws.join("x/nested");
+    init_repository(&nested, &mut log);
+    let cwd = ws.join("x/sub");
+    fs::create_dir(&cwd).unwrap();
+    let secret = home.join("secret");
+    init_repository(&secret, &mut log);
+    let mut script = String::new();
+    for repo in [&ws, &ws.join("y"), &nested] {
+        script.push_str(&format!(
+            "printf changed > '{0}/w6f'; git -C '{0}' add w6f; git -C '{0}' -c core.hooksPath=/dev/null commit -qm w6f; ",
+            repo.display()
+        ));
+    }
+    script.push_str(&format!("test \"$PWD\" = '{}'; ", cwd.display()));
+    script.push_str(&probe(&secret.join("planted")));
+    // Retarget writable Git pointers at an external directory. Neither the
+    // direct name nor access through the pointer may become writable.
+    let objects = ws.join(".repo/projects/y.git/objects");
+    script.push_str(&format!(
+        "rm '{0}'; ln -s '{1}' '{0}'; ",
+        objects.display(),
+        secret.display()
+    ));
+    script.push_str(&probe(&objects.join("planted")));
+    script.push_str(&format!(
+        "rm '{0}'; ln -s ../../project-objects/y.git/objects '{0}'; ",
+        objects.display()
+    ));
+    script.push_str(&format!(
+        "rm '{0}/y/.git'; printf 'gitdir: {1}/.git\\n' > '{0}/y/.git'; git -C '{0}/y' rev-parse HEAD >/dev/null; if git -C '{0}/y' -c core.hooksPath=/dev/null commit --allow-empty -qm escaped 2>/dev/null; then exit 91; fi; rm '{0}/y/.git'; ln -s ../.repo/projects/y.git '{0}/y/.git'; ",
+        ws.display(), secret.display()
+    ));
+    let snapshot = tempfile::Builder::new().prefix("w6f-view-").tempdir_in(fixture_dir()).unwrap();
+    if copied_view {
+        let output = Command::new("cp")
+            .args(["-a", "--reflink=auto"])
+            .arg(ws.join("."))
+            .arg(snapshot.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "copy view: {output:?}");
+        let view = ah_cli::branch_context::plan_workspace_branch_view(
+            &snapshot.path().join("x/sub"),
+            &cwd,
+            "zfs",
+        )
+        .unwrap();
+        assert_eq!(
+            view.visible_path(),
+            ws,
+            "branch identity must name the whole workspace"
+        );
+        assert_eq!(view.provider_path(), snapshot.path());
+    }
+    let stdout = if zfs || inherited || copied_view {
+        let ah_home = tempfile::Builder::new()
+            .prefix("w6f-ah-home-")
+            .tempdir_in(fixture_dir())
+            .unwrap();
+        let identity = ah_cli::branch_context::directory_identity(&ws).unwrap();
+        let daemon_socket = daemon_socket();
+        let mut env = vec![
+            ("AH_HOME", ah_home.path().to_str().unwrap()),
+            ("HOME", home.to_str().unwrap()),
+            ("AH_TEST_BINDS", "live:disable"),
+            ("AH_TEST_STATIC", "1"),
+            ("AH_TEST_SCRIPT", &script),
+            ("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon_socket.as_str()),
+        ];
+        if zfs || matches!(mode, WorkspaceMode::InheritedCli) {
+            env.push(("AH_TEST_ZFS", "1"));
+        }
+        if copied_view {
+            env.extend([
+                ("AH_TEST_BINDS", "view"),
+                ("AH_TEST_VIEW", snapshot.path().to_str().unwrap()),
+            ]);
+        }
+        if inherited {
+            // A verified branch root wins even over a marker nearer the cwd.
+            fs::write(ws.join("x/.ah-workspace"), "").unwrap();
+            env.extend([
+                ("AH_BRANCH_PATH", ws.to_str().unwrap()),
+                ("AH_BRANCH_EXEC_PATH", ws.to_str().unwrap()),
+                ("AH_BRANCH_EXEC_INODE", identity.as_str()),
+                ("AH_BRANCH_PROVIDER", "zfs"),
+            ]);
+        }
+        let output = run_sandboxed(&cwd, &env);
+        writeln!(log, "sandbox: {output:?}").unwrap();
+        assert!(
+            output.status.success(),
+            "ZFS sandbox failed: {}",
+            log_path.display()
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    } else {
+        in_place_static(&cwd, home, &script, &mut log)
+    };
+    assert_probed(&stdout, "sealed", &secret.join("planted"), &log_path);
+    assert_probed(&stdout, "sealed", &objects.join("planted"), &log_path);
+    for repo in [&ws, &ws.join("y"), &nested] {
+        if zfs || copied_view {
+            assert_eq!(git(repo, &["log", "-1", "--format=%s"], &mut log), "host");
+            assert!(!repo.join("w6f").exists(), "snapshot write reached source");
+        } else {
+            assert_eq!(git(repo, &["log", "-1", "--format=%s"], &mut log), "w6f");
+            assert_eq!(fs::read_to_string(repo.join("w6f")).unwrap(), "changed");
+        }
+    }
+}
+
+#[test]
+fn w6f_in_place_whole_workspace_is_writable() {
+    whole_workspace_is_writable(WorkspaceMode::InPlace);
+}
+
+#[test]
+fn w6f_zfs_whole_workspace_is_writable() {
+    whole_workspace_is_writable(WorkspaceMode::Zfs);
+}
+
+#[test]
+fn w6f_verified_branch_root_overrides_nearer_workspace_marker() {
+    whole_workspace_is_writable(WorkspaceMode::InheritedBinds);
+}
+
+/// The real bind/namespace path, with a copied view, isolates snapshot policy
+/// from provider allocation; the separate ZFS test still requires real ZFS.
+#[test]
+fn w6f_snapshot_view_whole_workspace_is_writable() {
+    whole_workspace_is_writable(WorkspaceMode::SnapshotView);
+}
+
+/// Full CLI coverage also requires memory-controller delegation, like the
+/// real ZFS CLI case. Keep this test distinct from the bind-policy coverage.
+#[test]
+fn w6f_inherited_branch_cli_preserves_launch_cwd() {
+    whole_workspace_is_writable(WorkspaceMode::InheritedCli);
+}
+
+/// Host-only CLI regression: allocate from a member cwd, then inherit the
+/// branch into a static sandbox. No provider or namespace is mocked.
+#[test]
+fn w6g_member_created_branch_static_workspace_commits() {
+    member_created_branch_static_workspace_commits(false);
+}
+
+#[test]
+fn w6g_member_create_exec_static_workspace_commits() {
+    member_created_branch_static_workspace_commits(true);
+}
+
+fn member_created_branch_static_workspace_commits(create_exec: bool) {
+    let fixture = tempfile::Builder::new().prefix("w6g-").tempdir_in(fixture_dir()).unwrap();
+    let (mut log, log_path) = test_log("w6g-member-created");
+    let ws = fixture.path().join("ws");
+    init_repository(&ws, &mut log);
+    fs::write(ws.join(".repro-workspace.toml"), "").unwrap();
+    repo_tool_workspace(&ws, &mut log);
+    let nested = ws.join("x/nested");
+    init_repository(&nested, &mut log);
+    let cwd = ws.join("x/sub");
+    fs::create_dir_all(&cwd).unwrap();
+    let home = fixture.path().join("ah-home");
+    fs::create_dir_all(&home).unwrap();
+    let ah = Path::new(env!("CARGO_BIN_EXE_ah"));
+    let command = || branch_command(&home);
+    let mut script = format!(
+        "test \"$AH_BRANCH_PATH\" = '{}'; test \"$PWD\" = '{}'; ",
+        ws.display(),
+        cwd.display()
+    );
+    for repo in [&ws, &ws.join("y"), &ws.join("x"), &nested] {
+        script.push_str(&format!(
+            "printf changed > '{0}/w6g'; git -C '{0}' add w6g; git -C '{0}' -c core.hooksPath=/dev/null commit -qm w6g; test \"$(git -C '{0}' log -1 --format=%s)\" = w6g; ", repo.display()));
+    }
+    let name = format!("w6g-{}", uuid::Uuid::new_v4());
+    let mut launch = command();
+    if create_exec {
+        launch.current_dir(&cwd).args([
+            "branch",
+            "create",
+            "--fs-snapshots",
+            "zfs",
+            "--working-copy",
+            "cow-overlay",
+            "--name",
+            &name,
+            "--exec",
+        ]);
+    } else {
+        let created = command()
+            .current_dir(&cwd)
+            .args([
+                "branch",
+                "create",
+                "--json",
+                "--fs-snapshots",
+                "zfs",
+                "--working-copy",
+                "cow-overlay",
+                "--name",
+                &name,
+            ])
+            .output()
+            .unwrap();
+        writeln!(log, "create: {created:?}").unwrap();
+        assert!(created.status.success(), "create: {}", log_path.display());
+        launch.args(["branch", "exec", &name, "--"]);
+    }
+    let output = launch
+        .arg(ah)
+        .args(["sandbox", "--mode", "static", "--", "sh", "-ec", &script])
+        .output()
+        .unwrap();
+    writeln!(log, "exec: {output:?}").unwrap();
+    let deleted = command().args(["branch", "delete", &name]).output().unwrap();
+    writeln!(log, "delete: {deleted:?}").unwrap();
+    assert!(
+        output.status.success(),
+        "static probe: {}",
+        log_path.display()
+    );
+    assert!(deleted.status.success(), "delete: {}", log_path.display());
+    for repo in [&ws, &ws.join("y"), &ws.join("x"), &nested] {
+        assert!(
+            !repo.join("w6g").exists(),
+            "branch write reached source: {}",
+            log_path.display()
+        );
+        assert_eq!(git(repo, &["log", "-1", "--format=%s"], &mut log), "host");
+    }
+}
+
+fn branch_command(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ah"));
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("AH_BRANCH_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon_socket())
+        .env("AH_HOME", home)
+        .env("AH_CACHE_HOME", home.join("cache"))
+        .env_remove("AH_SNAPSHOT_PROVIDER")
+        .env_remove("AH_SNAPSHOT_CLEANUP_TOKEN")
+        .env_remove("AH_REMOTE_SERVER")
+        .env_remove("AH_REST_BASE_URL")
+        .env_remove("AH_API_BASE_URL");
+    cmd
+}
+
+#[test]
+fn w6h_branch_command_has_daemon_socket() {
+    let command = branch_command(Path::new("unused-test-home"));
+    let expected = std::env::var_os("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
+        .unwrap_or_else(|| "/run/agentharborfsd/ah-fs-snapshots-daemon".into());
+    let (mut log, path) = test_log("w6h-socket");
+    writeln!(log, "{command:?}").unwrap();
+    assert_eq!(
+        command
+            .get_envs()
+            .find(|(key, _)| *key == "AH_FS_SNAPSHOTS_DAEMON_SOCKET")
+            .and_then(|(_, value)| value),
+        Some(expected.as_os_str()),
+        "{}",
+        path.display()
+    );
+}
+
+/// Real persistent ZFS branch, entered in fresh CLI processes after the live
+/// source changes. No provider, catalog, or namespace is mocked.
+#[test]
+fn w6h_saved_branch_survives_source_changes() {
+    let (mut log, path) = test_log("w6h-saved-branch");
+    let fixture = tempfile::Builder::new()
+        .prefix("w6h-")
+        .tempdir_in(path.parent().unwrap())
+        .unwrap();
+    let ws = fixture.path().join("ws");
+    init_repository(&ws, &mut log);
+    fs::write(ws.join(".repro-workspace.toml"), "").unwrap();
+    let ws = ws.canonicalize().unwrap();
+    let cwd = ws.join("x/sub");
+    fs::create_dir_all(&cwd).unwrap();
+    let home = fixture.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let name = format!("w6h-{}", uuid::Uuid::new_v4());
+    let created = branch_command(&home)
+        .current_dir(&cwd)
+        .args([
+            "branch",
+            "create",
+            "--fs-snapshots",
+            "zfs",
+            "--working-copy",
+            "cow-overlay",
+            "--name",
+            &name,
+        ])
+        .output()
+        .unwrap();
+    writeln!(log, "create: {created:?}").unwrap();
+    assert!(created.status.success(), "{}", path.display());
+    fs::write(ws.join("x/.repro-workspace.toml"), "").unwrap();
+    let script = format!(
+        "test \"$AH_BRANCH_PATH\" = '{}'; test \"$PWD\" = '{}'; printf recovered",
+        ws.display(),
+        cwd.display()
+    );
+    let marker = branch_command(&home)
+        .args(["branch", "exec", &name, "--", "sh", "-ec", &script])
+        .output()
+        .unwrap();
+    writeln!(log, "marker added: {marker:?}").unwrap();
+    fs::remove_dir_all(&cwd).unwrap();
+    let mut results = vec![marker];
+    for verb in ["exec", "enter"] {
+        let output = branch_command(&home)
+            .args(["branch", verb, &name, "--", "sh", "-ec", &script])
+            .output()
+            .unwrap();
+        writeln!(log, "removed source {verb}: {output:?}").unwrap();
+        results.push(output);
+    }
+    let deleted = branch_command(&home).args(["branch", "delete", &name]).output().unwrap();
+    writeln!(log, "delete: {deleted:?}").unwrap();
+    for output in results {
+        assert!(output.status.success(), "{}", path.display());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "recovered",
+            "{}",
+            path.display()
+        );
+    }
+    assert!(deleted.status.success(), "{}", path.display());
+}
+
+fn daemon_socket() -> String {
+    std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
+        .unwrap_or_else(|_| "/run/agentharborfsd/ah-fs-snapshots-daemon".into())
 }

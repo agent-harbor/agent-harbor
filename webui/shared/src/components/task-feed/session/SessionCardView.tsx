@@ -127,6 +127,15 @@ export const SessionCardView = (props: SessionCardViewProps) => {
                   : 'Awaiting input'}
               </span>
             </Show>
+            <Show when={props.reportedOutcome}>
+              <span
+                class={props.reportedOutcome === 'done' ? 'text-green-600' : 'text-amber-600'}
+                title="The agent's own outcome line; `ah session report` has Agent Harbor's checks"
+                data-testid="session-reported-outcome"
+              >
+                outcome: {props.reportedOutcome}
+              </span>
+            </Show>
             <Show when={props.failureReason}>
               <span class="text-red-500 truncate" title={props.failureReason}>
                 {props.failureReason}

@@ -221,6 +221,13 @@ ARGS
 The agent-written section comes first from the session's report file
 (`$AH_SESSION_REPORT_FILE`) and only then from the final-message capture below;
 see [Sub-Session-Reporting.md](../Sub-Session-Reporting.md#how-the-result-reaches-the-parent).
+The verdict line ends with the report's `outcome:` word ("the agent reports
+outcome partial") when it states one, and Agent Harbor's annotations —
+uncommitted changes, a missing report file, a background job still running —
+follow it under their own heading in the concise output, above the external
+banner. `--detail` labels the agent's section as its report or its final
+message. `ah session list` adds an `outcome: <word>` column and
+`ah session show` a `Reported:` line for a session whose report states one.
 
 ```text
 ah session report <ID> [OPTIONS]

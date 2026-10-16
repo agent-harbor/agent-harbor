@@ -1166,10 +1166,9 @@ impl WorkspacePrepareArgs {
             }
         };
 
-        // A ZFS or Btrfs clone snapshots the workspace root widened to the
-        // repository's Git metadata, so the clone is a working repository on
-        // its own (Local-Sandboxing-on-Linux.md § "Repository boundary"). The
-        // agent's cwd is mapped back to the launch directory inside it below.
+        // A ZFS or Btrfs clone snapshots the declared workspace root; Git
+        // pointers cannot widen it. Metadata must come from that same snapshot.
+        // The agent's cwd is mapped back to the launch directory inside it below.
         // Every other provider snapshots the launch directory, and the Git
         // provider's worktree names its own metadata; an unusable `.git` is
         // theirs to report.
