@@ -51,7 +51,7 @@ alternative** and its **automated multi-provider setup**:
 | Inbound bridge: inbound message API, DKIM/DMARC verification, purpose dispatch to `email_link` | ✓      | [`crates/ah-credentials/src/login_mailboxes.rs`](../crates/ah-credentials/src/login_mailboxes.rs), [`crates/ah-rest-server/src/inbound_email/`](../crates/ah-rest-server/src/inbound_email/) (M23 / CM4) |
 | Hosted adapter: Cloudflare Email Routing + Email Worker on `mail.agent-harbor.com`             | ☐      | Planned (Inbound Email M6, M7)                                                                                                                                                                           |
 | Login addresses registered and pending logins opened by the running credential broker          | ☐      | The bridge exposes `AppState::inbound_login_mailboxes`; no login driver uses it yet (M23 / CM5)                                                                                                          |
-| Login registry and pending logins shared by every server replica                               | ☐      | Per-process today; the hosted deployment runs two replicas behind one Cloudflare Tunnel (Inbound Email M7)                                                                                               |
+| Login registry and pending logins shared by every server replica                               | ✓      | In the server database, held mail encrypted: [`crates/ah-local-db/src/inbound_login_mailboxes.rs`](../crates/ah-local-db/src/inbound_login_mailboxes.rs) (Inbound Email M3, gap (b))                     |
 | `ForwardingSetupSession` inbound auto-confirmation for mail-provider verification emails       | ☐      | Planned (M23 / CM5)                                                                                                                                                                                      |
 | Tier-1 deterministic forwarding playbooks (Gmail, Outlook/M365, Fastmail, Proton Mail)         | ☐      | Planned (M23 / CM5)                                                                                                                                                                                      |
 | Tier-2 interactive agent-driven forwarding setup (`ah browser` / `ah desktop`)                 | ☐      | Planned (M23 / CM5)                                                                                                                                                                                      |
@@ -67,9 +67,11 @@ Serves: CRED-AREQ4.
    matching login/verification emails to this address. The user retains full control and can disable
    the filter or rotate the address at any time.
 2. **Initiation & Correlation:** Right before Agent Harbor submits a login or token-mint request
-   that triggers an email challenge, it registers a `PendingLinkRequest` in `PendingLinkStore`
-   recording an initiation timestamp, a short validity window, the expected authenticated sender
-   domain allowlist, and subject/shape expectations.
+   that triggers an email challenge, it opens a pending login (`LoginMailboxes::open`) recording
+   an initiation timestamp, a short validity window, the expected authenticated sender domain
+   allowlist, and subject/shape expectations. Pending logins live in the server database, so the
+   replica that receives the mail sees a login another replica opened (Communication-Channels.md
+   §"Inbound email: agent mailboxes", "Shared login state").
 3. **Receipt & Verification:** Forwarded mail arrives through the provider-neutral inbound message
    API ([Communication-Channels.md](Communication-Channels.md) §"Inbound email: agent mailboxes"),
    which verifies DKIM and DMARC alignment itself (SPF is not used: forwarders own the connecting
@@ -78,10 +80,12 @@ Serves: CRED-AREQ4.
    accept it only when the token and slug belong to a registered `InboundAddress`, the message is
    authenticated over its whole body (a DKIM signature with a body-length tag `l=` does not count),
    and it correlates to an open, unexpired `PendingLinkRequest` of that address's account — sender
-   domain on the request's allowlist, subject shape, window. Accepted mail is held in memory, at
-   most one message per pending request, until that account's `EmailLinkAuthenticator` polls it
-   (`LoginMailboxes::source`); everything else is dropped and audited without content. The
-   authenticator then extracts the one-time magic link or verification code.
+   domain on the request's allowlist, subject shape, window. Accepted mail is held in the server
+   database, encrypted, at most one message per pending request, until that account's
+   `EmailLinkAuthenticator` takes it (`LoginMailboxes` is its `LoginLinkInbox`); everything else is
+   dropped and audited without content. Taking the mail consumes its pending request in the same
+   transaction, so of two replicas only one can take it; the authenticator then extracts the
+   one-time magic link or verification code.
 4. **Single-Use Completion:** The login driver follows the magic link or submits the verification
    code inside the executor's browser context, marks the `PendingLinkRequest` consumed (preventing
    replay), and seals the freshly minted soft credential (`LongLivedIssuedToken` or `SessionBundle`)
@@ -209,9 +213,12 @@ controls:
   after a short window (default 5 minutes); replayed messages are rejected. Correlation is scoped to
   the account the inbound address belongs to, so one account's mail cannot consume another
   account's pending login.
-- **Discard after processing:** the raw message is never persisted and its buffer is wiped after
-  dispatch; the extracted text of an accepted login mail lives only in memory until it is consumed
-  or its request closes, and is wiped when dropped.
+- **Discard after use:** the raw message is never persisted and its buffer is wiped after
+  dispatch. The extracted text of an accepted login mail is held, sealed under the deployment's
+  login mail key (`AH_INBOUND_LOGIN_MAIL_KEY`, which no database holds), in the server database
+  only until its request is consumed (deleted in the consuming transaction), closed, or expired
+  (deleted at the next login-mailbox operation); in memory it is wiped when dropped. The login
+  registry stores a SHA-256 of each token, never the token or the address.
 - **Agent isolation:** Both `EmailLinkAuthenticator` and `ForwardingSetupSession` run inside the
   trusted credential broker outside the coding LLM agent's sandbox. A task coding agent never sees
   the inbound address, raw emails, or login links; even an interactive Tier-2 setup agent only
@@ -252,13 +259,17 @@ Tracked in
 ## Implementation
 
 - [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs):
-  `InboundAddress`, `PendingLinkRequest`, `PendingLinkStore`, `EmailLinkAuthenticator`,
-  `EmailLinkAuditEvent`, and `InboundEmailSource` trait.
+  `InboundAddress`, `PendingLinkRequest`, `EmailLinkAuthenticator`, `EmailLinkAuditEvent`, the
+  `LoginLinkInbox` trait the authenticator takes links from, and the in-memory `PendingLinkStore`
+  with `PolledLinkInbox` (an `InboundEmailSource` plus that store) for the opt-in IMAP source and
+  tests.
 - [`crates/ah-credentials/src/email_imap_source.rs`](../crates/ah-credentials/src/email_imap_source.rs):
   opt-in IMAP inbound source (`ImapEmailSource`).
 - [`crates/ah-credentials/src/login_mailboxes.rs`](../crates/ah-credentials/src/login_mailboxes.rs):
-  `LoginMailboxes` (registered login addresses, correlated mail held per pending request) and
-  `LoginMailboxSource`, the production `InboundEmailSource`.
+  `LoginMailboxes` (registered login addresses, pending logins, correlated mail held per pending
+  request), the production `LoginLinkInbox`, over
+  [`crates/ah-local-db/src/inbound_login_mailboxes.rs`](../crates/ah-local-db/src/inbound_login_mailboxes.rs)
+  (the shared tables, sealing, atomic hold and take).
 - [`crates/ah-rest-server/src/inbound_email/dispatch.rs`](../crates/ah-rest-server/src/inbound_email/dispatch.rs)
   and [`handlers.rs`](../crates/ah-rest-server/src/inbound_email/handlers.rs): purpose dispatch of
   the inbound message API, the authentication gate, and the login handler.
@@ -276,3 +287,10 @@ Tracked in
   message API is consumed once through `email_link`; repeats and unsolicited mail are dropped),
   `test_inbound_login_unauthenticated_not_consumed`, and
   `test_inbound_body_length_tag_not_trusted`.
+- [`crates/ah-rest-server/tests/inbound_login_replicas.rs`](../crates/ah-rest-server/tests/inbound_login_replicas.rs):
+  `test_inbound_login_mailbox_shared_across_replicas` (two servers over one database: a login
+  opened through one is fed by mail posted to the other and consumed exactly once, also under a
+  concurrent race), `test_inbound_login_state_survives_restart`, and
+  `test_inbound_login_held_mail_deleted_after_consume_and_expiry`.
+- [`crates/ah-local-db/tests/inbound_login_mailboxes.rs`](../crates/ah-local-db/tests/inbound_login_mailboxes.rs):
+  the store on SQLite and PostgreSQL — sealed at rest, racing holds and takes, pruning.

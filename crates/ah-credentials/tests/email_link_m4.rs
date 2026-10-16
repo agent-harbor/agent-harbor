@@ -18,7 +18,7 @@ use ah_cred_test_server::{AppState, ServerConfig, serve};
 use ah_credentials::config::CredentialsConfig;
 use ah_credentials::email_link::{
     EmailLinkAuthenticator, EmailLinkError, InboundAddress, InboundEmail, PendingLinkStore,
-    RecordingEmailLinkAudit, RecordingInboundSource,
+    PolledLinkInbox, RecordingEmailLinkAudit, RecordingInboundSource,
 };
 use ah_credentials::inbound_address::{AddressTemplate, UserSlug};
 use ah_credentials::login_driver::{HttpLoginTransport, LoginTransport};
@@ -127,7 +127,8 @@ async fn e2e_email_magic_link_completes_login_against_mock() {
     // The forwarded, DKIM-valid, correlated email arrives on the inbound surface.
     source.deliver(forwarded_email(&link));
 
-    let auth = EmailLinkAuthenticator::new(account, &source, &store, &policy, &requests, &audit);
+    let inbox = PolledLinkInbox::new(&source, &store);
+    let auth = EmailLinkAuthenticator::new(account, &inbox, &policy, &requests, &audit);
     let captured = auth
         .complete_login(&transport, now)
         .await
@@ -276,9 +277,10 @@ async fn test_email_link_gated_by_autonomy_raises_login_request() {
     );
     source.deliver(forwarded_email(&link));
 
-    let auth = EmailLinkAuthenticator::new(account, &source, &store, &policy, &requests, &audit);
+    let inbox = PolledLinkInbox::new(&source, &store);
+    let auth = EmailLinkAuthenticator::new(account, &inbox, &policy, &requests, &audit);
     assert!(!auth.autonomy_permits());
-    let err = auth.resolve(now).expect_err("email channel not granted");
+    let err = auth.resolve(now).await.expect_err("email channel not granted");
     assert!(format!("{err}").contains("autonomy policy"), "got: {err}");
     assert_eq!(
         requests.requests().len(),

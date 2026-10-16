@@ -528,6 +528,16 @@ pub struct ServerConfig {
     /// request. `Debug` lists key ids only.
     pub inbound_email_keys: crate::inbound_email::keyring::InboundEmailKeyring,
 
+    /// Inbound Email M3: the deployment's login mail key, which seals login
+    /// mail held in the server database for a pending login
+    /// (Communication-Channels.md, "Held mail is encrypted"). A secret shared
+    /// by every replica, so never read from the configuration file: the
+    /// binary fills it from `AH_INBOUND_LOGIN_MAIL_KEY` with
+    /// [`Self::with_inbound_login_mail_key`]. When `None`, a server on
+    /// PostgreSQL with inbound mailboxes refuses to start, and any other
+    /// server seals with a key of its own process. `Debug` redacts it.
+    pub inbound_login_mail_key: Option<ah_local_db::LoginMailKey>,
+
     /// Where the shared platform-bot token is read from at startup (M2
     /// of the Telegram-Chat initiative).  When `None`, the server runs
     /// with no platform bot configured — useful for development against
@@ -970,6 +980,7 @@ impl Default for ServerConfig {
             token_encryption_key_path: None,
             inbound_email: ah_config_types::inbound_email::InboundEmailConfig::default(),
             inbound_email_keys: crate::inbound_email::keyring::InboundEmailKeyring::empty(),
+            inbound_login_mail_key: None,
             platform_bot_token_source: None,
             public_base_url: None,
             max_branded_bots_per_tenant: DEFAULT_MAX_BRANDED_BOTS_PER_TENANT,
@@ -1759,11 +1770,32 @@ impl ServerConfig {
         Ok(self)
     }
 
-    /// [`Self::with_inbound_email_env`] over the process environment: what the
-    /// `ah-rest-server` binary and the `ah` daemon call at startup.
+    /// [`Self::with_inbound_email_env`] and
+    /// [`Self::with_inbound_login_mail_key`] over the process environment:
+    /// what the `ah-rest-server` binary and the `ah` daemon call at startup.
     pub fn with_inbound_email_process_env(mut self) -> Result<Self, String> {
         self.inbound_email_keys =
             crate::inbound_email::keyring::InboundEmailKeyring::from_process_env()?;
+        let login_mail_key = std::env::var(ah_local_db::INBOUND_LOGIN_MAIL_KEY_ENV)
+            .ok()
+            .map(zeroize::Zeroizing::new);
+        self.with_inbound_login_mail_key(login_mail_key.as_deref().map(String::as_str))
+    }
+
+    /// Install the login mail key from the runtime-secret environment value
+    /// `AH_INBOUND_LOGIN_MAIL_KEY` (absent or empty leaves it unset). A value
+    /// that is not exactly 32 bytes as hex or base64 is an error, so a typo
+    /// cannot leave a deployment sealing with keys its replicas do not share.
+    pub fn with_inbound_login_mail_key(mut self, raw: Option<&str>) -> Result<Self, String> {
+        self.inbound_login_mail_key = match raw.map(str::trim).filter(|raw| !raw.is_empty()) {
+            None => None,
+            Some(raw) => Some(ah_local_db::LoginMailKey::decode(raw).ok_or_else(|| {
+                format!(
+                    "{} must be exactly 32 bytes as hex or base64",
+                    ah_local_db::INBOUND_LOGIN_MAIL_KEY_ENV
+                )
+            })?),
+        };
         Ok(self)
     }
 

@@ -221,11 +221,12 @@ impl std::fmt::Debug for InboundEmail {
     }
 }
 
-/// The brokered Email-Channel inbound surface, scoped to one account's
-/// [`InboundAddress`]; it runs outside the LLM agent's reach. In production
-/// this is [`crate::login_mailboxes::LoginMailboxSource`], fed by the inbound
-/// message API's purpose dispatch (or [`crate::email_imap_source`] for an IMAP
-/// mailbox). Tests use [`RecordingInboundSource`].
+/// A brokered inbound surface delivering one account's forwarded mail; it
+/// runs outside the LLM agent's reach. [`crate::email_imap_source`] polls an
+/// IMAP mailbox; tests use [`RecordingInboundSource`]. Wrapped in a
+/// [`PolledLinkInbox`] it feeds an [`EmailLinkAuthenticator`]. (The server's
+/// login mailboxes, fed by the inbound message API's purpose dispatch, are a
+/// [`LoginLinkInbox`] of their own: [`crate::login_mailboxes::LoginMailboxes`].)
 pub trait InboundEmailSource: Send + Sync {
     /// Take the next delivered inbound message for the bound address, if any.
     fn poll(&self) -> Option<InboundEmail>;
@@ -333,6 +334,11 @@ pub struct ResolvedLink {
 /// Tracks open pending link requests and enforces single-use / timing /
 /// correlation. Consuming a request atomically moves it to the consumed set so a
 /// replay is refused.
+///
+/// The store lives in the memory of one process: it serves the opt-in IMAP
+/// source and tests. The server keeps its pending logins in its database
+/// instead ([`crate::login_mailboxes::LoginMailboxes`]), so every replica
+/// sees them and a restart keeps them.
 #[derive(Debug, Default)]
 pub struct PendingLinkStore {
     open: Mutex<HashMap<Uuid, PendingLinkRequest>>,
@@ -429,7 +435,7 @@ impl PendingLinkStore {
         let domain =
             email.authenticated_domain.as_deref().ok_or(EmailLinkError::Unauthenticated)?;
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        let nonce = correlate(&open, Some(account), domain, email)?;
+        let nonce = correlate(open.values(), Some(account), domain, email)?;
         if open.get(&nonce).is_some_and(|req| now > req.expires_at) {
             open.remove(&nonce);
             return Err(EmailLinkError::Expired);
@@ -450,7 +456,7 @@ impl PendingLinkStore {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
 
         // 2. Correlate to an open request (allowlist + subject shape).
-        let nonce = correlate(&open, account, domain, email)?;
+        let nonce = correlate(open.values(), account, domain, email)?;
 
         // 3. Timing window, and 4. single-use: the request leaves the open set
         //    either way, so it can never be correlated again — an expired one
@@ -465,32 +471,46 @@ impl PendingLinkStore {
         }
 
         // 5. Extract the one-time link / code.
-        let url = extract_link(&email.body);
-        let code = extract_code(&email.body);
-        if url.is_none() && code.is_none() {
-            return Err(EmailLinkError::NoLink);
-        }
-        Ok(ResolvedLink {
-            nonce,
-            url,
-            code,
-            sender_domain: domain.to_string(),
-        })
+        extract_resolved(nonce, domain, email)
     }
 }
 
-/// Find the open request `email` correlates to: one (of `account`, when
-/// given) whose allowlist includes the authenticated `domain` and whose
-/// subject shape matches, preferring the most recently issued. The refusal
-/// reason is precise but leak-free (audit / tests only).
-fn correlate(
-    open: &HashMap<Uuid, PendingLinkRequest>,
+/// The one-time material of `email`, which consumed the request `nonce` and
+/// was authenticated for `domain`, or [`EmailLinkError::NoLink`].
+pub(crate) fn extract_resolved(
+    nonce: Uuid,
+    domain: &str,
+    email: &InboundEmail,
+) -> std::result::Result<ResolvedLink, EmailLinkError> {
+    let url = extract_link(&email.body);
+    let code = extract_code(&email.body);
+    if url.is_none() && code.is_none() {
+        return Err(EmailLinkError::NoLink);
+    }
+    Ok(ResolvedLink {
+        nonce,
+        url,
+        code,
+        sender_domain: domain.to_string(),
+    })
+}
+
+/// Find the open request `email` correlates to among `open`: one (of
+/// `account`, when given) whose allowlist includes the authenticated `domain`
+/// and whose subject shape matches, preferring the most recently issued. The
+/// refusal reason is precise but leak-free (audit / tests only). Shared by the
+/// in-memory [`PendingLinkStore`] and the database-backed
+/// [`crate::login_mailboxes::LoginMailboxes`], so both correlate alike.
+pub(crate) fn correlate<'r>(
+    open: impl IntoIterator<Item = &'r PendingLinkRequest>,
     account: Option<&str>,
     domain: &str,
     email: &InboundEmail,
 ) -> std::result::Result<Uuid, EmailLinkError> {
-    let mut scoped =
-        open.values().filter(|req| account.is_none_or(|a| req.account == a)).peekable();
+    let mut scoped = open
+        .into_iter()
+        .filter(|req| account.is_none_or(|a| req.account == a))
+        .peekable();
     if scoped.peek().is_none() {
         // Nothing was initiated for this: an unsolicited link.
         return Err(EmailLinkError::Uncorrelated);
@@ -511,6 +531,70 @@ fn correlate(
         .map(|req| req.nonce)
         // Domain allowed by some open request, but the shape didn't match.
         .ok_or(EmailLinkError::Uncorrelated)
+}
+
+/// Why a [`LoginLinkInbox`] produced no link.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InboxError {
+    /// No login mail is waiting for the account.
+    #[error("no forwarded email available on the inbound surface")]
+    Empty,
+    /// A login mail was waiting but the correlation engine refused it
+    /// (its request was consumed by the attempt where the engine says so).
+    #[error("email link refused: {0}")]
+    Refused(EmailLinkError),
+    /// The inbox's storage failed, or held mail could not be opened. The
+    /// message never carries mail content.
+    #[error("login mailbox unavailable: {0}")]
+    Unavailable(String),
+}
+
+/// Where an [`EmailLinkAuthenticator`] takes login links from: the next login
+/// mail for an account that correlates to one of the account's open pending
+/// requests, with that request **consumed** (single use) and the one-time
+/// material extracted.
+///
+/// In production this is [`crate::login_mailboxes::LoginMailboxes`], shared by
+/// every server replica through the server database. [`PolledLinkInbox`]
+/// combines an [`InboundEmailSource`] with the in-memory [`PendingLinkStore`]
+/// (the opt-in IMAP source, tests).
+#[async_trait::async_trait]
+pub trait LoginLinkInbox: Send + Sync {
+    /// Take the next login link of `account` at `now`.
+    async fn take_link(
+        &self,
+        account: &str,
+        now: DateTime<Utc>,
+    ) -> std::result::Result<ResolvedLink, InboxError>;
+}
+
+/// A [`LoginLinkInbox`] over an [`InboundEmailSource`] and an in-memory
+/// [`PendingLinkStore`]: polls one message and consumes the account's
+/// request it correlates to ([`PendingLinkStore::consume_matching_for_account`]).
+pub struct PolledLinkInbox<'a, S: InboundEmailSource> {
+    source: &'a S,
+    store: &'a PendingLinkStore,
+}
+
+impl<'a, S: InboundEmailSource> PolledLinkInbox<'a, S> {
+    /// An inbox polling `source` and correlating against `store`.
+    pub fn new(source: &'a S, store: &'a PendingLinkStore) -> Self {
+        Self { source, store }
+    }
+}
+
+#[async_trait::async_trait]
+impl<S: InboundEmailSource> LoginLinkInbox for PolledLinkInbox<'_, S> {
+    async fn take_link(
+        &self,
+        account: &str,
+        now: DateTime<Utc>,
+    ) -> std::result::Result<ResolvedLink, InboxError> {
+        let email = self.source.poll().ok_or(InboxError::Empty)?;
+        self.store
+            .consume_matching_for_account(account, &email, now)
+            .map_err(InboxError::Refused)
+    }
 }
 
 /// Extract the first `http(s)` URL from an email body (the one-time login link).
@@ -584,32 +668,29 @@ impl EmailLinkAuditSink for RecordingEmailLinkAudit {
 }
 
 /// The Email-OTP / magic-link authenticator: gated by the autonomy dial, it
-/// polls the brokered inbound surface, correlates + authenticates + single-use-
-/// consumes a forwarded link, audits (metadata only), and completes the login by
-/// following the one-time link in the executor browser transport.
-pub struct EmailLinkAuthenticator<'a, S: InboundEmailSource> {
+/// takes a correlated, authenticated, single-use-consumed forwarded link from
+/// the brokered [`LoginLinkInbox`], audits (metadata only), and completes the
+/// login by following the one-time link in the executor browser transport.
+pub struct EmailLinkAuthenticator<'a> {
     account: String,
-    source: &'a S,
-    store: &'a PendingLinkStore,
+    inbox: &'a dyn LoginLinkInbox,
     policy: &'a AutonomyPolicy,
     login_requests: &'a dyn LoginRequestSink,
     audit: &'a dyn EmailLinkAuditSink,
 }
 
-impl<'a, S: InboundEmailSource> EmailLinkAuthenticator<'a, S> {
-    /// Build the authenticator for `account`.
+impl<'a> EmailLinkAuthenticator<'a> {
+    /// Build the authenticator for `account`, taking links from `inbox`.
     pub fn new(
         account: impl Into<String>,
-        source: &'a S,
-        store: &'a PendingLinkStore,
+        inbox: &'a dyn LoginLinkInbox,
         policy: &'a AutonomyPolicy,
         login_requests: &'a dyn LoginRequestSink,
         audit: &'a dyn EmailLinkAuditSink,
     ) -> Self {
         Self {
             account: account.into(),
-            source,
-            store,
+            inbox,
             policy,
             login_requests,
             audit,
@@ -623,9 +704,10 @@ impl<'a, S: InboundEmailSource> EmailLinkAuthenticator<'a, S> {
     }
 
     /// Resolve a one-time link/code from the inbound surface: enforce the autonomy
-    /// gate, poll, authenticate + correlate + single-use-consume, and audit. On a
-    /// policy refusal a durable [`LoginRequest`] is raised (human fallback).
-    pub fn resolve(&self, now: DateTime<Utc>) -> Result<ResolvedLink> {
+    /// gate, take an authenticated, correlated, single-use-consumed link from
+    /// the inbox, and audit. On a policy refusal a durable [`LoginRequest`] is
+    /// raised (human fallback).
+    pub async fn resolve(&self, now: DateTime<Utc>) -> Result<ResolvedLink> {
         if !self.autonomy_permits() {
             self.login_requests.raise(LoginRequest::new(
                 &self.account,
@@ -644,14 +726,11 @@ impl<'a, S: InboundEmailSource> EmailLinkAuthenticator<'a, S> {
             )));
         }
 
-        let email = self.source.poll().ok_or_else(|| {
-            Error::LoginFlow("no forwarded email available on the inbound surface".into())
-        })?;
-
         let resolved = self
-            .store
-            .consume_matching_for_account(&self.account, &email, now)
-            .map_err(|e| Error::LoginFlow(format!("email link refused: {e}")))?;
+            .inbox
+            .take_link(&self.account, now)
+            .await
+            .map_err(|e| Error::LoginFlow(e.to_string()))?;
 
         // Mandatory audit on a consumed link — metadata only, never the link/code.
         self.audit.record(EmailLinkAuditEvent {
@@ -675,7 +754,7 @@ impl<'a, S: InboundEmailSource> EmailLinkAuthenticator<'a, S> {
         transport: &T,
         now: DateTime<Utc>,
     ) -> Result<CapturedCredential> {
-        let resolved = self.resolve(now)?;
+        let resolved = self.resolve(now).await?;
         let url = resolved.url.ok_or_else(|| {
             Error::LoginFlow(
                 "email carried a code, not a link; relay the code to the requester".into(),
@@ -739,8 +818,8 @@ mod tests {
     /// A store shared by several accounts (the server's login mailboxes share
     /// one) must never let one account's authenticator consume another
     /// account's pending login, even for mail that would otherwise correlate.
-    #[test]
-    fn authenticator_never_consumes_another_accounts_pending_login() {
+    #[tokio::test]
+    async fn authenticator_never_consumes_another_accounts_pending_login() {
         let now = Utc::now();
         let store = PendingLinkStore::new();
         let bob_nonce = store.open(
@@ -772,9 +851,12 @@ mod tests {
         source.deliver(mail());
         let requests = crate::two_factor::RecordingLoginRequestSink::new();
         let audit = RecordingEmailLinkAudit::new();
-        let alice =
-            EmailLinkAuthenticator::new("alice", &source, &store, &policy, &requests, &audit);
-        assert!(alice.resolve(now).is_err(), "alice cannot take bob's login");
+        let inbox = PolledLinkInbox::new(&source, &store);
+        let alice = EmailLinkAuthenticator::new("alice", &inbox, &policy, &requests, &audit);
+        assert!(
+            alice.resolve(now).await.is_err(),
+            "alice cannot take bob's login"
+        );
         assert!(store.is_open(bob_nonce), "bob's pending login is untouched");
         assert_eq!(audit.len(), 0);
 

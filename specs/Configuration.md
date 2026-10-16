@@ -1536,9 +1536,10 @@ to start when a value is out of range:
 | `inbound-email.max-message-bytes`        | integer | Largest raw message the API accepts; larger requests are answered `413`. 65536 to 104857600.  | 26214400 (25 MiB) |
 | `inbound-email.signature-window-seconds` | integer | How far a request's signature timestamp may be from the server clock, either way. 30 to 3600. | 300               |
 
-The adapter keys that sign requests to the API are secrets and are **not**
-configuration keys: the server reads them from its runtime-secret environment
-(`AH_INBOUND_EMAIL_KEYS`, `AH_INBOUND_EMAIL_REVOKED_KEY_IDS`; see Communication-Channels.md).
+The adapter keys that sign requests to the API, and the key that encrypts login mail
+held for a pending login, are secrets and are **not** configuration keys: the server
+reads them from its runtime-secret environment (`AH_INBOUND_EMAIL_KEYS`,
+`AH_INBOUND_EMAIL_REVOKED_KEY_IDS`, `AH_INBOUND_LOGIN_MAIL_KEY`; see Communication-Channels.md).
 
 ### `[general]` / TUI keys and `[keymap]`
 

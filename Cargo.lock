@@ -1740,6 +1740,7 @@ dependencies = [
  "ah-config-types",
  "ah-cred-test-server",
  "ah-domain-types",
+ "ah-local-db",
  "ah-vault-crypto",
  "anyhow",
  "argon2",

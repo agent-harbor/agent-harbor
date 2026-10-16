@@ -33,6 +33,7 @@ pub mod hook_consent;
 pub mod hosted_executor_assignments;
 pub mod image_gc_reconciliation;
 pub mod inbound_email_nonces;
+pub mod inbound_login_mailboxes;
 pub mod instance_leases;
 pub mod migrations;
 pub mod models;
@@ -132,6 +133,13 @@ pub use enrollment::{
 
 /// Replay / retry state of the provider-neutral inbound message API.
 pub use inbound_email_nonces::{InboundEmailNonceStore, NonceClaim, NonceState};
+
+/// Shared login-mailbox state of the inbound email bridge: the login address
+/// registry, pending logins and the sealed login mail held for them.
+pub use inbound_login_mailboxes::{
+    HoldOutcome, INBOUND_LOGIN_MAIL_KEY_ENV, InboundLoginMailboxStore, LoginAddressRow,
+    LoginMailKey, LoginRequestRow, NewLoginRequest, TakeOutcome, login_token_sha256,
+};
 
 /// Delegated Agent audit-log row (re-exported from the domain-types
 /// crate where the canonical definition lives; surfaced here so
