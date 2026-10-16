@@ -20,6 +20,8 @@ fn test_socket_info_serialization() {
         retransmits: 2,
         rtt_us: Some(15000),
         inode: 12345,
+        recv_queue_bytes: Some(0),
+        send_queue_bytes: None,
     };
 
     // Serialize to JSON
@@ -55,6 +57,8 @@ fn test_socket_info_serialization_with_none_fields() {
         retransmits: 0,
         rtt_us: None,
         inode: 0,
+        recv_queue_bytes: None,
+        send_queue_bytes: None,
     };
 
     let json = serde_json::to_string(&socket);

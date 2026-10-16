@@ -16,7 +16,10 @@
 //! `redaction` module to remove sensitive data before transmitting bundles
 //! to external systems.
 
+use crate::network::NetworkDiagnostics;
+use crate::runtime::RuntimeDiagnostic;
 use crate::{BlockedCategory, Classification};
+use ah_proc_inspect::{FdInfo, ProcessInfo};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -216,6 +219,73 @@ impl Default for OutputSample {
     }
 }
 
+/// What one level of the diagnostic escalation ladder did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LevelRecord {
+    /// The level.
+    pub level: DiagnosticLevel,
+    /// What happened: `completed`, `skipped: <why>`, `failed: <why>`.
+    pub outcome: String,
+    /// The category the level concluded, when it ran.
+    pub category: Option<BlockedCategory>,
+    /// Its confidence, when it ran.
+    pub confidence: Option<f32>,
+    /// Wall-clock time the level took, in milliseconds.
+    pub elapsed_ms: u64,
+    /// The budget the level was given, in milliseconds.
+    pub budget_ms: u64,
+}
+
+/// One thread's sampled stacks (L2), summarised.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadStackSummary {
+    /// The thread.
+    pub thread_id: u64,
+    /// Samples taken of it.
+    pub samples: u32,
+    /// Share of samples in its most frequent stack (0.0–1.0).
+    pub dominant_share: f32,
+    /// Average pairwise similarity of its sampled stacks (0.0–1.0).
+    pub similarity: f32,
+    /// The most frequent stack, innermost frame first (`module!symbol`),
+    /// truncated to a handful of frames.
+    pub top_frames: Vec<String>,
+}
+
+/// The stack sampling evidence (L2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StackEvidence {
+    /// Where the stacks came from (`sample(1)`, `/proc/<pid>/task/*/stack`).
+    pub source: String,
+    /// The process that was sampled.
+    pub pid: u32,
+    /// Per-thread summaries.
+    pub threads: Vec<ThreadStackSummary>,
+}
+
+/// The EWMA progress assessment the engine made over the diagnosis window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProgressEvidence {
+    /// Progress samples taken (whole process tree, aggregated).
+    pub samples: usize,
+    /// The forward-progress score (0.0–1.0).
+    pub score: f64,
+    /// The timeout decision the score supports (`continue`,
+    /// `extend deadline due to progress`, `trigger diagnostic
+    /// investigation`, `kill process immediately`).
+    pub decision: String,
+    /// CPU time consumed by the tree over the window, in milliseconds.
+    pub cpu_time_ms: u64,
+    /// System calls made over the window, when the platform counts them.
+    pub syscalls: Option<u64>,
+    /// File-system I/O over the window, in bytes.
+    pub io_bytes: u64,
+    /// Output bytes the command printed over the window.
+    pub output_bytes: u64,
+    /// How long the window was, in milliseconds.
+    pub window_ms: u64,
+}
+
 /// A complete evidence bundle for a hang diagnosis.
 ///
 /// This structure represents all the information gathered during a hang
@@ -311,6 +381,44 @@ pub struct HangEvidenceBundle {
     /// Each string describes a specific issue that prevented
     /// full diagnosis.
     pub degradation_reasons: Vec<String>,
+
+    /// The platform the diagnosis ran on (`linux`, `macos`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+
+    /// The process of the tree the classification is about, when the
+    /// diagnosis looked past the command's own pid (a shell waiting on a
+    /// child is not where a hang is).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_pid: Option<u32>,
+
+    /// The command's process tree, root first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub process_tree: Vec<ProcessInfo>,
+
+    /// The focus process's open descriptors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub descriptors: Vec<FdInfo>,
+
+    /// Socket diagnostics (L3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkDiagnostics>,
+
+    /// Stack sampling evidence (L2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stacks: Option<StackEvidence>,
+
+    /// Runtime-native diagnostics (JVM thread dumps, Node.js reports).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_diagnostics: Vec<RuntimeDiagnostic>,
+
+    /// The progress assessment made over the diagnosis window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressEvidence>,
+
+    /// What each level of the ladder did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub levels: Vec<LevelRecord>,
 }
 
 impl HangEvidenceBundle {
@@ -330,6 +438,15 @@ impl HangEvidenceBundle {
             diagnostic_level: DiagnosticLevel::L0,
             degraded: false,
             degradation_reasons: Vec::new(),
+            platform: None,
+            focus_pid: None,
+            process_tree: Vec::new(),
+            descriptors: Vec::new(),
+            network: None,
+            stacks: None,
+            runtime_diagnostics: Vec::new(),
+            progress: None,
+            levels: Vec::new(),
         }
     }
 

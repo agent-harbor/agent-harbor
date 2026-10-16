@@ -235,6 +235,20 @@ pub trait RuntimeProbe: Send + Sync {
     /// On non-Unix platforms, signal-based probes may return
     /// `ProbeError::CommandFailed` with an appropriate message.
     fn capture(&self, pid: u32, timeout: Duration) -> Result<RuntimeDiagnostic, ProbeError>;
+
+    /// Whether [`Self::capture`] is **non-destructive** for `process`.
+    ///
+    /// Signal-based probes are only safe when the target has a handler for
+    /// the signal: the default action of `SIGUSR1`/`SIGUSR2` is to terminate
+    /// the process, so signalling a Python process without a registered
+    /// `faulthandler` (or a Node.js process launched without
+    /// `--report-on-signal`) would kill the command being diagnosed. An
+    /// automatic caller — the diagnostic engine — only captures when this
+    /// returns `true`; the default is `false`, so a probe must opt in.
+    fn capture_is_safe(&self, process: &ProcessInfo) -> bool {
+        let _ = process;
+        false
+    }
 }
 
 #[cfg(test)]

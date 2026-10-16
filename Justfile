@@ -192,6 +192,12 @@ CARGO_BUILD_AH_FLEETCTL := "-p ah-fleetctl"
 CARGO_BUILD_AH_FOLLOWERD := "-p ah-followerd"
 CARGO_BUILD_AH_ACCESS_POINTD := "-p ah-access-pointd"
 CARGO_BUILD_AH_FS_SNAPSHOTS_DAEMON := "-p ah-fs-snapshots-daemon"
+# The anti-halting hang fixtures (`hang_stdin_block`, `hang_deadlock`, ...) are
+# spawned by path from `target/debug` by the ah-hang-diag classifier/engine
+# tests and the ah-command-trace-server monitor tests. A missing fixture fails
+# those tests (they must not skip), so the package has to be built before
+# nextest starts.
+CARGO_BUILD_HANG_DIAG_FIXTURES := "-p ah-hang-diag-fixtures"
 # The remote-session daemon bin is deployed+launched by the SSH-remote loopback
 # tests (ah-remote-session, ah-cli), so it must be freshly built for them.
 CARGO_BUILD_AH_REMOTE_SESSION_DAEMON := "-p ah-remote-session-daemon"
@@ -212,6 +218,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_SBX_HELPER + " " + \
   CARGO_BUILD_AGENTHARBORFS_DAEMON + " " + \
   CARGO_BUILD_AH_FS_SNAPSHOTS_DAEMON + " " + \
+  CARGO_BUILD_HANG_DIAG_FIXTURES + " " + \
   CARGO_BUILD_AGENTHARBORFS_INTERPOSE_TEST + " " + \
   CARGO_BUILD_DEBUGGING_ENFORCEMENT + " " + \
   CARGO_BUILD_TUI_TESTING + " " + \

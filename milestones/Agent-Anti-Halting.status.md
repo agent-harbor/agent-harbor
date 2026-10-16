@@ -254,7 +254,7 @@ Implement Linux-specific process inspection via procfs.
 
 ## Milestone 2: Process Inspection — macOS
 
-**Status**: Not Started
+**Status**: Complete (Agent Notification Channel M10 phase 1; verified on macOS 26 / Apple Silicon)
 
 **Target Crate**: `crates/ah-proc-inspect` (macOS module)
 
@@ -264,15 +264,15 @@ Implement macOS-specific process inspection via libproc.
 
 ### Deliverables
 
-- [ ] Implement `MacosProcessInspector` struct
-- [ ] `proc_pidinfo(PROC_PIDTASKINFO)` for process stats
-- [ ] `proc_pidinfo(PROC_PIDLISTFDS)` for FD enumeration
-- [ ] `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` for socket details
-- [ ] `proc_pidinfo(PROC_PIDLISTTHREADS)` for thread enumeration
-- [ ] `proc_name()` for executable name
-- [ ] Process tree enumeration via parent PID traversal
-- [ ] Graceful handling without debugger entitlement
-- [ ] Add [libproc crate](https://crates.io/crates/libproc) or [proc_pidinfo crate](https://crates.io/crates/proc_pidinfo) dependency
+- [x] Implement `MacosProcessInspector` struct (`ProcessInspector` impl, `crates/ah-proc-inspect/src/macos/inspector.rs`)
+- [x] `proc_pidinfo(PROC_PIDTASKINFO)` for process stats (`PROC_PIDTASKALLINFO`: CPU with Mach-tick → ns conversion, RSS, BSD/Mach syscall counts, context switches, thread counts, controlling tty and its foreground group; plus `proc_pid_rusage(RUSAGE_INFO_V4)` for disk/logical I/O)
+- [x] `proc_pidinfo(PROC_PIDLISTFDS)` for FD enumeration (bounded to `MAX_FDS_TO_INSPECT`; vnode paths via `PROC_PIDFDVNODEPATHINFO`, terminals recognised; pipes via `PROC_PIDFDPIPEINFO` with buffered bytes and peer handle)
+- [x] `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` for socket details (family, type, protocol, TCP state, both endpoints, receive/send queue bytes; Unix socket paths)
+- [x] `proc_pidinfo(PROC_PIDLISTTHREADS)` for thread enumeration (`PROC_PIDLISTTHREADIDS` + `PROC_PIDTHREADID64INFO` so ids match `sample(1)`'s `Thread_<id>`, falling back to `PROC_PIDLISTTHREADS`; Mach run state, decayed CPU usage, CPU times, names)
+- [x] `proc_name()` for executable name (`proc_pidpath` for the executable, `pbi_name` for the name, `sysctl(KERN_PROCARGS2)` for argv — never the environment)
+- [x] Process tree enumeration via parent PID traversal (`proc_listchildpids`, breadth-first, bounded to 4096 processes)
+- [x] Graceful handling without debugger entitlement (no `task_for_pid` anywhere; another user's process degrades to `PROC_PIDT_SHORTBSDINFO`, refused reads are `PermissionDenied`, zombies are `ProcessExited`)
+- [x] Add [libproc crate](https://crates.io/crates/libproc) or [proc_pidinfo crate](https://crates.io/crates/proc_pidinfo) dependency — neither is in `Cargo.lock`; the `libc` crate's bindings are used, plus the few `<sys/proc_info.h>` structures `libc` lacks, declared in `macos/libproc/ffi.rs` with compile-time size/offset assertions against the SDK
 
 ### Implementation Notes
 
@@ -298,19 +298,25 @@ Implement macOS-specific process inspection via libproc.
 
 - `crates/ah-proc-inspect/src/macos/mod.rs`
 - `crates/ah-proc-inspect/src/macos/inspector.rs`
+- `crates/ah-proc-inspect/src/macos/libproc/mod.rs`
+- `crates/ah-proc-inspect/src/macos/libproc/ffi.rs`
 - `crates/ah-proc-inspect/src/macos/libproc/task_info.rs`
+- `crates/ah-proc-inspect/src/macos/libproc/thread_info.rs`
 - `crates/ah-proc-inspect/src/macos/libproc/fd_info.rs`
 - `crates/ah-proc-inspect/src/macos/libproc/socket_info.rs`
+- `crates/ah-proc-inspect/src/macos/libproc/procargs.rs`
+- `crates/ah-proc-inspect/src/macos/tests.rs`
 
 ### Verification
 
-- [ ] `cargo test -p ah-proc-inspect --features macos` — All macOS tests pass
-- [ ] `cargo test -p ah-proc-inspect test_macos_inspect_self` — Can inspect own process
-- [ ] `cargo test -p ah-proc-inspect test_macos_task_info` — Reads CPU/memory stats
-- [ ] `cargo test -p ah-proc-inspect test_macos_fd_enumeration` — Lists FDs
-- [ ] `cargo test -p ah-proc-inspect test_macos_socket_inspection` — Gets socket addresses
-- [ ] `cargo test -p ah-proc-inspect test_macos_process_tree` — Builds process tree
-- [ ] `cargo test -p ah-proc-inspect test_macos_no_entitlement_graceful` — Works without debugger entitlement
+- [x] `cargo test -p ah-proc-inspect --features macos` — All macOS tests pass (`just test-rust-package ah-proc-inspect`: 42 passed)
+- [x] `cargo test -p ah-proc-inspect test_macos_inspect_self` — Can inspect own process
+- [x] `cargo test -p ah-proc-inspect test_macos_task_info` — Reads CPU/memory stats (CPU in ns, not Mach ticks; syscall counts)
+- [x] `cargo test -p ah-proc-inspect test_macos_fd_enumeration` — Lists FDs (regular file, pipe with buffered bytes, pty slave as tty)
+- [x] `cargo test -p ah-proc-inspect test_macos_socket_inspection` — Gets socket addresses (LISTEN/ESTABLISHED, endpoints, unread receive-queue bytes)
+- [x] `cargo test -p ah-proc-inspect test_macos_process_tree` — Builds process tree
+- [x] `cargo test -p ah-proc-inspect test_macos_no_entitlement_graceful` — Works without debugger entitlement (launchd described through the uid-free short info; refused reads are `PermissionDenied`)
+- [x] `cargo test -p ah-proc-inspect test_macos_process_exited` / `test_macos_process_args_exclude_environment` — reaped vs zombie processes; argv without the environment, also when `argv[0]` is empty (`argv` is located by XNU's 8-byte padding after the executable path, never by skipping NULs, which would read the environment in place of each empty argument — `empty_arguments_do_not_shift_the_read_into_the_environment`)
 
 ---
 
@@ -755,7 +761,7 @@ variant's own documentation.
 
 ## Milestone 9: Blocked-On-What Detection — Core Classification
 
-**Status**: Not Started
+**Status**: Complete (verified 2026-10-17 against the existing `ah-hang-diag` code and tests during Agent Notification Channel M10 phase 1)
 
 **Target Crate**: `crates/ah-hang-diag`
 
@@ -765,8 +771,8 @@ Define the classification engine core types and traits.
 
 ### Deliverables
 
-- [ ] Create `ah-hang-diag` crate with workspace membership
-- [ ] Define `BlockedCategory` enum:
+- [x] Create `ah-hang-diag` crate with workspace membership
+- [x] Define `BlockedCategory` enum:
   ```rust
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
   pub enum BlockedCategory {
@@ -780,13 +786,13 @@ Define the classification engine core types and traits.
       Unknown,
   }
   ```
-- [ ] Define `BlockedInfo` struct with per-thread details
-- [ ] Define `Classification` struct with category, confidence, evidence
-- [ ] Define `Classifier` trait for platform-specific implementations
-- [ ] Define diagnostic level budgets (L0: 200ms, L1: 1s)
-- [ ] Implement deadline-bounded execution wrapper
-- [ ] Implement interactive prompt pattern matching engine
-- [ ] Add configurable interactive patterns via regex
+- [x] Define `BlockedInfo` struct with per-thread details
+- [x] Define `Classification` struct with category, confidence, evidence
+- [x] Define `Classifier` trait for platform-specific implementations
+- [x] Define diagnostic level budgets (L0: 200ms, L1: 1s)
+- [x] Implement deadline-bounded execution wrapper
+- [x] Implement interactive prompt pattern matching engine
+- [x] Add configurable interactive patterns via regex
 
 ### Implementation Notes
 
@@ -823,12 +829,12 @@ Continue\?
 
 ### Verification
 
-- [ ] `cargo test -p ah-hang-diag` — All unit tests pass
-- [ ] `cargo test -p ah-hang-diag test_category_serialization` — Serde round-trip
-- [ ] `cargo test -p ah-hang-diag test_interactive_pattern_yn` — Matches "[y/n]"
-- [ ] `cargo test -p ah-hang-diag test_interactive_pattern_password` — Matches "password:"
-- [ ] `cargo test -p ah-hang-diag test_interactive_pattern_continue` — Matches "Continue?"
-- [ ] `cargo test -p ah-hang-diag test_budget_enforcement` — Deadline exceeded returns partial
+- [x] `cargo test -p ah-hang-diag` — All unit tests pass
+- [x] `cargo test -p ah-hang-diag test_category_serialization` — Serde round-trip
+- [x] `cargo test -p ah-hang-diag test_interactive_pattern_yn` — Matches "[y/n]"
+- [x] `cargo test -p ah-hang-diag test_interactive_pattern_password` — Matches "password:"
+- [x] `cargo test -p ah-hang-diag test_interactive_pattern_continue` — Matches "Continue?"
+- [x] `cargo test -p ah-hang-diag test_budget_enforcement` — Deadline exceeded returns partial
 
 ---
 
@@ -960,7 +966,7 @@ RegisterWaitChainCOMCallback(CoGetCallState, CoGetActivationState);
 
 ## Milestone 12: Blocked-On-What Detection — macOS
 
-**Status**: Not Started
+**Status**: Complete (Agent Notification Channel M10 phase 1; calibrated against the fixtures on macOS 26 / Apple Silicon — `specs/Agent-Anti-Halting.md` § "macOS: confidence by level")
 
 **Target Crate**: `crates/ah-hang-diag` (macOS module)
 
@@ -970,14 +976,15 @@ Implement macOS-specific classification (degraded mode).
 
 ### Deliverables
 
-- [ ] Implement `MacosClassifier` struct
-- [ ] L0: Thread enumeration via `proc_pidinfo(PROC_PIDLISTTHREADS)`
-- [ ] L0: Basic thread state via `thread_info(THREAD_BASIC_INFO)`
-- [ ] L1: FD enumeration + socket state for network classification
-- [ ] Detect socket in connecting state → `Network`
-- [ ] Detect pipe read on fd 0 → `Interactive` (limited confidence)
-- [ ] Mark classification as degraded when entitlements unavailable
-- [ ] Document limitations in evidence bundle
+- [x] Implement `MacosClassifier` struct (`Classifier` impl: L0 one snapshot, L1 two snapshots 400 ms apart)
+- [x] L0: Thread enumeration via `proc_pidinfo(PROC_PIDLISTTHREADS)` (`PROC_PIDLISTTHREADIDS`, falling back to `PROC_PIDLISTTHREADS`)
+- [x] L0: Basic thread state via `thread_info(THREAD_BASIC_INFO)` — through `proc_pidinfo(PROC_PIDTHREADID64INFO)`, which XNU fills from the thread's basic info without the caller needing the thread port (run state, CPU usage, CPU times)
+- [x] L1: FD enumeration + socket state for network classification, plus the CPU and system-call deltas between two snapshots (spin / polling / working / quiescent)
+- [x] Detect socket in connecting state → `Network` (`SYN_SENT`: 0.85 at L0, 0.9 at L1)
+- [x] Detect pipe read on fd 0 → `Interactive` (limited confidence) — a blocked process whose fd 0 is a **terminal** in the foreground is `Interactive` at 0.6 (L0) / 0.7 (L1), 0.9 once L2 shows the `read()`; a **pipe** on fd 0 is `WaitingForEvent`, as in the Linux syscall table
+- [x] Mark classification as degraded when entitlements unavailable (every macOS classification carries `MACOS_DEGRADED_NOTE`; every macOS bundle is `degraded` with the limitation listed)
+- [x] Document limitations in evidence bundle (degradation reasons per level: no syscall/wait-channel visibility, `sample(1)` fallback, missing descriptor inventory, no retransmission counters)
+- [x] L2 on macOS: stack-based reading of each thread's innermost frame (`read`, `__recvfrom`, `__connect`, lock waits, `kevent`, `__semwait_signal`, joins, child waits, Mach IPC) combined with the descriptor inventory (`macos/l2_stack.rs`), applied by `HangDiagnosticEngine`
 
 ### Implementation Notes
 
@@ -999,22 +1006,28 @@ Implement macOS-specific classification (degraded mode).
 
 - `crates/ah-hang-diag/src/macos/mod.rs`
 - `crates/ah-hang-diag/src/macos/classifier.rs`
+- `crates/ah-hang-diag/src/macos/snapshot.rs`
 - `crates/ah-hang-diag/src/macos/l0_basic.rs`
 - `crates/ah-hang-diag/src/macos/l1_fd.rs`
+- `crates/ah-hang-diag/src/macos/l2_stack.rs`
+- `crates/ah-hang-diag/src/macos/tests.rs`
+- `crates/ah-hang-diag/src/engine/macos_backend.rs`, `crates/ah-hang-diag/src/engine/tests_macos.rs`
 
 ### Verification
 
-- [ ] `cargo test -p ah-hang-diag --features macos` — All macOS tests pass
-- [ ] `cargo test -p ah-hang-diag test_macos_thread_state` — Gets thread states
-- [ ] `cargo test -p ah-hang-diag test_macos_socket_connecting` — Detects connecting socket
-- [ ] `cargo test -p ah-hang-diag test_macos_degraded_flag` — Sets degraded flag correctly
-- [ ] `cargo test -p ah-hang-diag test_macos_no_entitlement` — Works without debugger entitlement
+- [x] `cargo test -p ah-hang-diag --features macos` — All macOS tests pass
+- [x] `cargo test -p ah-hang-diag test_macos_thread_state` — Gets thread states
+- [x] `cargo test -p ah-hang-diag test_macos_socket_connecting` — Detects connecting socket
+- [x] `cargo test -p ah-hang-diag test_macos_degraded_flag` — Sets degraded flag correctly
+- [x] `cargo test -p ah-hang-diag test_macos_no_entitlement` — Works without debugger entitlement
+- [x] `cargo test -p ah-hang-diag test_macos_l1_separates_spinning_polling_and_quiescent` — L1 deltas
+- [x] `cargo test -p ah-hang-diag tests_macos` — the whole ladder on every fixture: `hang_stdin_block` (pty) `Interactive` ≥ 0.9, `hang_deadlock` ≥ 0.85, `hang_busyloop_cpu` ≥ 0.9, `hang_busyloop_sleep` ≥ 0.7, `hang_network_connect` ≥ 0.85, `hang_network_recv` ≥ 0.8, `hang_pipe_read` ≥ 0.8; `progress_compile` / `progress_download` not concluded; degraded-not-failed without `sample(1)`
 
 ---
 
 ## Milestone 13: Stack Sampling — Core & Similarity
 
-**Status**: Not Started
+**Status**: Complete (verified 2026-10-17 on macOS against the existing, platform-independent `ah-hang-diag` stack module and its tests during Agent Notification Channel M10 phase 1; the engine's macOS L2 uses it and is verified; its Linux L2 use is compiled only, and runs in Agent Notification Channel M13)
 
 **Target Crate**: `crates/ah-hang-diag` (stack module)
 
@@ -1024,7 +1037,7 @@ Define stack sampling types and similarity algorithm.
 
 ### Deliverables
 
-- [ ] Define `StackSample` struct:
+- [x] Define `StackSample` struct:
   ```rust
   pub struct StackSample {
       pub timestamp: Instant,
@@ -1033,15 +1046,15 @@ Define stack sampling types and similarity algorithm.
       pub fingerprint: StackFingerprint,
   }
   ```
-- [ ] Define `StackFrame` struct with address, symbol, module
-- [ ] Define `StackFingerprint` for fast comparison (hash of frame addresses)
-- [ ] Implement `StackSimilarity::compare()` returning 0.0-1.0 score
-- [ ] Implement multi-sample collection logic (N samples over window)
-- [ ] Implement classification rules:
+- [x] Define `StackFrame` struct with address, symbol, module
+- [x] Define `StackFingerprint` for fast comparison (hash of frame addresses)
+- [x] Implement `StackSimilarity::compare()` returning 0.0-1.0 score
+- [x] Implement multi-sample collection logic (N samples over window)
+- [x] Implement classification rules:
   - High CPU + >95% similar stacks → `BusyLoop` (0.9 confidence)
   - Low CPU + futex waits → `DeadlockOrContention`
   - Varying stacks (<50% similar) → normal execution
-- [ ] Define L2 time budget (≤3s)
+- [x] Define L2 time budget (≤3s)
 
 ### Implementation Notes
 
@@ -1084,12 +1097,12 @@ impl StackFingerprint {
 
 ### Verification
 
-- [ ] `cargo test -p ah-hang-diag test_fingerprint_identical` — Same frames → same fingerprint
-- [ ] `cargo test -p ah-hang-diag test_fingerprint_different` — Different frames → different fingerprint
-- [ ] `cargo test -p ah-hang-diag test_similarity_identical` — Identical stacks → 1.0
-- [ ] `cargo test -p ah-hang-diag test_similarity_disjoint` — No overlap → 0.0
-- [ ] `cargo test -p ah-hang-diag test_similarity_partial` — Partial overlap → proportional score
-- [ ] `cargo test -p ah-hang-diag test_classify_busyloop` — High similarity + high CPU → BusyLoop
+- [x] `cargo test -p ah-hang-diag test_fingerprint_identical` — Same frames → same fingerprint
+- [x] `cargo test -p ah-hang-diag test_fingerprint_different` — Different frames → different fingerprint
+- [x] `cargo test -p ah-hang-diag test_similarity_identical` — Identical stacks → 1.0
+- [x] `cargo test -p ah-hang-diag test_similarity_disjoint` — No overlap → 0.0
+- [x] `cargo test -p ah-hang-diag test_similarity_partial` — Partial overlap → proportional score
+- [x] `cargo test -p ah-hang-diag test_classify_busyloop` — High similarity + high CPU → BusyLoop
 
 ---
 
@@ -1234,7 +1247,7 @@ ResumeThread(hThread);
 
 ## Milestone 16: Stack Sampling — macOS (degraded)
 
-**Status**: Not Started
+**Status**: In Progress (the `sample(1)` fallback, entitlement detection, parsing and degraded marking are complete and used by the engine's L2; the entitled `task_for_pid` + `thread_get_state` unwinder is not implemented — Agent Harbor ships no entitled binary, so it could not be exercised on the host)
 
 **Target Crate**: `crates/ah-hang-diag` (macOS stack module)
 
@@ -1244,13 +1257,13 @@ Implement macOS stack sampling with degraded fallbacks.
 
 ### Deliverables
 
-- [ ] Implement `MacosStackSampler` struct
-- [ ] Detect debugger entitlement availability
-- [ ] When entitled: `task_for_pid` + `thread_get_state` + stack reading
-- [ ] Without entitlement: external `sample` tool fallback
-- [ ] Parse `sample` command output for stack frames
-- [ ] Mark all results as degraded when using fallback
-- [ ] Return empty samples if `sample` tool unavailable
+- [x] Implement `MacosStackSampler` struct (`crates/ah-hang-diag/src/stack/macos/mod.rs`)
+- [x] Detect debugger entitlement availability (`task_port_available`: asks `task_for_pid` for the port and releases it at once)
+- [ ] When entitled: `task_for_pid` + `thread_get_state` + stack reading — not implemented; an entitled caller also uses `sample(1)` and its observation says so
+- [x] Without entitlement: external `sample` tool fallback (`sample <pid> 1 <interval> -mayDie -file <tmp>`, killed when the L2 budget runs out or the diagnosis is cancelled)
+- [x] Parse `sample` command output for stack frames (call-graph tree → per-thread weighted stacks; frames compared by function for similarity)
+- [x] Mark all results as degraded when using fallback
+- [x] Return empty samples if `sample` tool unavailable — `SampleToolError::Unavailable`, which the engine records as "L2 unavailable" and carries on with L1's reading
 
 ### Implementation Notes
 
@@ -1275,23 +1288,23 @@ Parse output for stack frames (format varies by macOS version).
 
 ### Key Source Files
 
-- `crates/ah-hang-diag/src/macos/stack/mod.rs`
-- `crates/ah-hang-diag/src/macos/stack/sampler.rs`
-- `crates/ah-hang-diag/src/macos/stack/entitled.rs`
-- `crates/ah-hang-diag/src/macos/stack/sample_tool.rs`
+- `crates/ah-hang-diag/src/stack/macos/mod.rs` (sampler, function-level `StackWindow`)
+- `crates/ah-hang-diag/src/stack/macos/entitlement.rs`
+- `crates/ah-hang-diag/src/stack/macos/sample_tool.rs`
 
 ### Verification
 
-- [ ] `cargo test -p ah-hang-diag --features macos test_entitlement_detection` — Detects entitlement
-- [ ] `cargo test -p ah-hang-diag --features macos test_sample_tool_fallback` — Uses sample tool
-- [ ] `cargo test -p ah-hang-diag --features macos test_degraded_flag` — Results marked degraded
-- [ ] `cargo test -p ah-hang-diag --features macos test_no_sample_graceful` — Graceful when sample unavailable
+- [x] `cargo test -p ah-hang-diag --features macos test_entitlement_detection` — Detects entitlement
+- [x] `cargo test -p ah-hang-diag --features macos test_sample_tool_fallback` — Uses sample tool
+- [x] `cargo test -p ah-hang-diag --features macos test_degraded_flag` — Results marked degraded
+- [x] `cargo test -p ah-hang-diag --features macos test_no_sample_graceful` — Graceful when sample unavailable
+- [x] `cargo test -p ah-hang-diag test_sample_tool_report_parses_threads_paths_and_weights` — report parser
 
 ---
 
 ## Milestone 17: Network Hang Diagnosis — Core
 
-**Status**: Not Started
+**Status**: Complete (verified 2026-10-17 against the existing `ah-hang-diag` network module and its tests during Agent Notification Channel M10 phase 1; `SocketInfo` gained optional receive/send queue sizes, and the engine's L3 reading is `engine::classify_network`)
 
 **Target Crate**: `crates/ah-hang-diag` (network module)
 
@@ -1301,7 +1314,7 @@ Define network diagnostics types and interfaces.
 
 ### Deliverables
 
-- [ ] Define `SocketInfo` struct:
+- [x] Define `SocketInfo` struct:
   ```rust
   pub struct SocketInfo {
       pub family: AddressFamily,     // IPv4, IPv6
@@ -1313,12 +1326,12 @@ Define network diagnostics types and interfaces.
       pub rtt_us: Option<u32>,
   }
   ```
-- [ ] Define `TcpState` enum matching TCP state machine
-- [ ] Define `NetworkDiagnostics` struct with socket list + analysis
-- [ ] Define `NetworkClassifier` trait
-- [ ] Implement socket-to-process correlation interface
-- [ ] Define L3 time budget (≤5-10s)
-- [ ] Implement bounded enumeration (max entries)
+- [x] Define `TcpState` enum matching TCP state machine
+- [x] Define `NetworkDiagnostics` struct with socket list + analysis
+- [x] Define `NetworkClassifier` trait
+- [x] Implement socket-to-process correlation interface (`NetworkClassifier::diagnose(pid)`: Linux inode correlation in `network/linux/inode_map.rs`, macOS the process's own descriptor table)
+- [x] Define L3 time budget (≤5-10s)
+- [x] Implement bounded enumeration (max entries)
 
 ### Implementation Notes
 
@@ -1341,9 +1354,9 @@ Define network diagnostics types and interfaces.
 
 ### Verification
 
-- [ ] `cargo test -p ah-hang-diag test_socket_info_serialization` — Serde round-trip
-- [ ] `cargo test -p ah-hang-diag test_tcp_state_classification` — SYN_SENT → Network
-- [ ] `cargo test -p ah-hang-diag test_bounded_enumeration` — Respects max entries
+- [x] `cargo test -p ah-hang-diag test_socket_info_serialization` — Serde round-trip
+- [x] `cargo test -p ah-hang-diag test_tcp_state_classification` — SYN_SENT → Network
+- [x] `cargo test -p ah-hang-diag test_bounded_enumeration` — Respects max entries
 
 ---
 
@@ -1451,7 +1464,7 @@ Implement Windows socket diagnostics via IP Helper API.
 
 ## Milestone 20: Network Hang Diagnosis — macOS libproc
 
-**Status**: Not Started
+**Status**: Complete (Agent Notification Channel M10 phase 1)
 
 **Target Crate**: `crates/ah-hang-diag` (macOS network module)
 
@@ -1461,12 +1474,12 @@ Implement macOS socket diagnostics via libproc.
 
 ### Deliverables
 
-- [ ] Implement `MacosNetworkClassifier` struct
-- [ ] `proc_pidinfo(PROC_PIDLISTFDS)` for FD enumeration
-- [ ] `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` for socket details
-- [ ] Filter for socket FDs (`PROX_FDTYPE_SOCKET`)
-- [ ] Parse `socket_fdinfo` for state, addresses
-- [ ] Bound enumeration to max FDs
+- [x] Implement `MacosNetworkClassifier` struct (`NetworkClassifier` impl)
+- [x] `proc_pidinfo(PROC_PIDLISTFDS)` for FD enumeration
+- [x] `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` for socket details
+- [x] Filter for socket FDs (`PROX_FDTYPE_SOCKET`)
+- [x] Parse `socket_fdinfo` for state, addresses (plus receive/send queue bytes; `TcpState::from_macos_state`; no retransmit/RTT counters exist without private frameworks)
+- [x] Bound enumeration to max FDs (`MAX_FDS_TO_INSPECT` = 500 descriptors, `NetworkDiagConfig::max_entries` sockets, truncation reported)
 
 ### Implementation Notes
 
@@ -1485,20 +1498,20 @@ for fd in fds.filter(|f| f.proc_fdtype == PROX_FDTYPE_SOCKET) {
 
 ### Key Source Files
 
-- `crates/ah-hang-diag/src/macos/network/mod.rs`
-- `crates/ah-hang-diag/src/macos/network/socket_info.rs`
+- `crates/ah-hang-diag/src/network/macos/mod.rs`
+- `crates/ah-proc-inspect/src/macos/libproc/socket_info.rs` (the `socket_fdinfo` decoding)
 
 ### Verification
 
-- [ ] `cargo test -p ah-hang-diag --features macos test_socket_enumeration` — Lists sockets
-- [ ] `cargo test -p ah-hang-diag --features macos test_socket_state` — Gets TCP state
-- [ ] `cargo test -p ah-hang-diag --features macos test_socket_bounded` — Respects max FDs
+- [x] `cargo test -p ah-hang-diag --features macos test_socket_enumeration` — Lists sockets
+- [x] `cargo test -p ah-hang-diag --features macos test_socket_state` — Gets TCP state
+- [x] `cargo test -p ah-hang-diag --features macos test_socket_bounded` — Respects max FDs
 
 ---
 
 ## Milestone 21: Runtime-Aware Hang Probes
 
-**Status**: Not Started
+**Status**: In Progress (probes and their engine integration exist; the faulthandler / `--report-on-signal` launch wrappers and the stuck-runtime integration tests do not)
 
 **Target Crate**: `crates/ah-hang-diag` (runtime module)
 
@@ -1508,7 +1521,7 @@ Implement language runtime-specific diagnostic probes.
 
 ### Deliverables
 
-- [ ] Define `RuntimeProbe` trait:
+- [x] Define `RuntimeProbe` trait (with `capture_is_safe`: a probe runs unattended only when non-destructive for the process — `SIGUSR1`/`SIGUSR2` terminate a process with no handler):
   ```rust
   pub trait RuntimeProbe: Send + Sync {
       fn detect(&self, process: &ProcessInfo) -> bool;
@@ -1523,10 +1536,10 @@ Implement language runtime-specific diagnostic probes.
   - Detect via exe containing "node"
   - `--report-on-signal` for new processes
   - Send `SIGUSR2` to trigger report for running processes
-- [ ] Implement `JvmProbe`:
+- [x] Implement `JvmProbe`:
   - Detect via exe containing "java" or jvm process markers
   - `jcmd <pid> Thread.print` for thread dump
-- [ ] Parse and attach runtime diagnostics to evidence bundle
+- [x] Parse and attach runtime diagnostics to evidence bundle (`HangDiagnosticEngine` runs the applicable, safe probes of the tree at L2 within its budget and records them in `HangEvidenceBundle::runtime_diagnostics`, redacted on persistence — `engine::tests::test_engine_runs_only_safe_runtime_probes`)
 - [ ] Timeout-bounded probe execution
 
 ### Implementation Notes
@@ -1562,9 +1575,9 @@ jcmd <pid> Thread.print
 
 ### Verification
 
-- [ ] `cargo test -p ah-hang-diag test_detect_python` — Identifies Python process
-- [ ] `cargo test -p ah-hang-diag test_detect_node` — Identifies Node.js process
-- [ ] `cargo test -p ah-hang-diag test_detect_jvm` — Identifies JVM process
+- [x] `cargo test -p ah-hang-diag test_detect_python` — Identifies Python process (`test_detect_python_various_paths`)
+- [x] `cargo test -p ah-hang-diag test_detect_node` — Identifies Node.js process (`test_detect_node_various_paths`)
+- [x] `cargo test -p ah-hang-diag test_detect_jvm` — Identifies JVM process (`test_detect_jvm_various_paths`)
 - [ ] Integration: Stuck Python script, verify faulthandler traceback captured
 - [ ] Integration: Stuck Node.js, verify diagnostic report captured
 - [ ] Integration: Stuck Java, verify jcmd thread dump captured
@@ -1573,7 +1586,7 @@ jcmd <pid> Thread.print
 
 ## Milestone 22: Evidence Bundle & Remediation Templates
 
-**Status**: Not Started
+**Status**: In Progress (bundle, redaction, remediation and storage exist and are what the engine and monitor use; JSON-schema validation, IP redaction and `test_bundle_schema` do not)
 
 **Target Crate**: `crates/ah-hang-diag` (evidence module)
 
@@ -1583,14 +1596,14 @@ Implement canonical `HangEvidenceBundle` and remediation system.
 
 ### Deliverables
 
-- [ ] Define `HangEvidenceBundle` struct matching spec JSON schema
+- [ ] Define `HangEvidenceBundle` struct matching spec JSON schema — the struct now carries the engine's `platform`, `focus_pid`, `process_tree`, `descriptors`, `stacks`, `network`, `runtime_diagnostics`, `progress` and per-level `levels` (Agent Notification Channel M10 phase 1), but its field names still differ from the spec's example (`thread_summary`, `resource_snapshot`, `blocked_operations`, `artifacts`)
 - [ ] Implement JSON serialization with schema validation
 - [ ] Define redaction patterns (API keys, tokens, credentials, IPs)
-- [ ] Implement `redact_evidence_bundle()` function
-- [ ] Define `RemediationTemplate` for each `BlockedCategory`
-- [ ] Implement `recommended_agent_actions` generation
-- [ ] Implement artifact collection and file storage
-- [ ] Add configurable retention policy
+- [x] Implement `redact_evidence_bundle()` function
+- [x] Define `RemediationTemplate` for each `BlockedCategory`
+- [x] Implement `recommended_agent_actions` generation (`get_remediation_actions`, filled by the engine for the concluded category)
+- [x] Implement artifact collection and file storage
+- [x] Add configurable retention policy
 
 ### Implementation Notes
 
@@ -1628,15 +1641,16 @@ const REDACTION_PATTERNS: &[(&str, &str)] = &[
 
 ### Verification
 
-- [ ] `cargo test -p ah-hang-diag test_bundle_serialization` — Valid JSON output
+- [x] `cargo test -p ah-hang-diag test_bundle_serialization` — Valid JSON output
 - [ ] `cargo test -p ah-hang-diag test_bundle_schema` — Matches JSON schema
-- [ ] `cargo test -p ah-hang-diag test_redact_api_key` — API keys redacted
-- [ ] `cargo test -p ah-hang-diag test_redact_github_token` — GitHub tokens redacted
-- [ ] `cargo test -p ah-hang-diag test_redact_jwt` — JWTs redacted
-- [ ] `cargo test -p ah-hang-diag test_redact_url_creds` — URL credentials redacted
-- [ ] `cargo test -p ah-hang-diag test_remediation_interactive` — Correct suggestions
-- [ ] `cargo test -p ah-hang-diag test_remediation_network` — Correct suggestions
-- [ ] `cargo test -p ah-hang-diag test_artifact_storage` — Files saved correctly
+- [x] `cargo test -p ah-hang-diag test_redact_api_key` — API keys redacted
+- [x] `cargo test -p ah-hang-diag test_redact_github_token` — GitHub tokens redacted
+- [x] `cargo test -p ah-hang-diag test_redact_jwt` — JWTs redacted
+- [x] `cargo test -p ah-hang-diag test_redact_url_creds` — URL credentials redacted
+- [x] `cargo test -p ah-hang-diag test_remediation_interactive` — Correct suggestions
+- [x] `cargo test -p ah-hang-diag test_remediation_network` — Correct suggestions
+- [x] `cargo test -p ah-hang-diag test_artifact_storage` — Files saved correctly
+- [x] `cargo test -p ah-hang-diag test_redact_engine_evidence` / `test_redact_args_hides_secret_option_values` — argv in the process tree, credential-file paths, runtime dumps and level outcomes are redacted
 
 ---
 
@@ -1747,7 +1761,7 @@ Implement PTY preservation for interactive processes.
 
 ## Milestone 25a: Progress-Aware Timeouts — Scoring Model
 
-**Status**: Not Started
+**Status**: Complete (verified 2026-10-17 against the existing `ah-hang-diag` progress module and its tests during Agent Notification Channel M10 phase 1)
 
 **Target Crate**: `crates/ah-hang-diag` (progress module)
 
@@ -1757,16 +1771,16 @@ Define the progress scoring model with deterministic test interface. This milest
 
 ### Deliverables
 
-- [ ] Define `ProgressSample` struct (platform-agnostic)
-- [ ] Define `ProgressSampler` trait for dependency injection
-- [ ] Define `ProgressWindow` with EWMA smoothing
-- [ ] Implement forward progress scoring with configurable weights
-- [ ] Implement `TimeoutDecision` enum
-- [ ] Implement `should_timeout()` decision function
-- [ ] Implement busy loop detection (high CPU + low syscalls + stable stacks)
-- [ ] Implement complete stall detection
-- [ ] Add configurable parameters with defaults
-- [ ] Implement `MockSampler` for deterministic testing
+- [x] Define `ProgressSample` struct (platform-agnostic)
+- [x] Define `ProgressSampler` trait for dependency injection
+- [x] Define `ProgressWindow` with EWMA smoothing
+- [x] Implement forward progress scoring with configurable weights
+- [x] Implement `TimeoutDecision` enum
+- [x] Implement `should_timeout()` decision function
+- [x] Implement busy loop detection (high CPU + low syscalls + stable stacks)
+- [x] Implement complete stall detection
+- [x] Add configurable parameters with defaults
+- [x] Implement `MockSampler` for deterministic testing
 
 ### Implementation Notes
 
@@ -1795,19 +1809,19 @@ Define the progress scoring model with deterministic test interface. This milest
 
 Tests MUST use `MockSampler` for determinism (no wall-clock timing):
 
-- [ ] `test_ewma_calculation` — EWMA math correct with known samples
-- [ ] `test_scoring_weights` — Weights applied correctly
-- [ ] `test_busyloop_signal` — High CPU + low syscall pattern triggers detection
-- [ ] `test_stall_signal` — Zero activity pattern triggers detection
-- [ ] `test_extend_on_progress` — Progress pattern extends deadline
-- [ ] `test_early_diagnose` — Stuck pattern triggers early diagnosis
-- [ ] `test_stable_stack_detection` — N identical stack samples detected
+- [x] `test_ewma_calculation` — EWMA math correct with known samples
+- [x] `test_scoring_weights` — Weights applied correctly
+- [x] `test_busyloop_signal` — High CPU + low syscall pattern triggers detection
+- [x] `test_stall_signal` — Zero activity pattern triggers detection
+- [x] `test_extend_on_progress` — Progress pattern extends deadline
+- [x] `test_early_diagnose` — Stuck pattern triggers early diagnosis (`test_early_diagnose_pattern`)
+- [x] `test_stable_stack_detection` — N identical stack samples detected
 
 ---
 
 ## Milestone 25b: Progress-Aware Timeouts — Sampler Integration
 
-**Status**: Not Started
+**Status**: In Progress (the scoring model drives the monitor through `HangDiagnosticEngine`; no standalone periodic sampling loop, and the named e2e tests are not written — the equivalent macOS coverage is `engine::tests_macos::test_macos_engine_progress_{compile,download}_is_not_hung`)
 
 **Target Crate**: `crates/ah-hang-diag` (progress module)
 
@@ -1817,10 +1831,10 @@ Integrate the scoring model with real platform samplers.
 
 ### Deliverables
 
-- [ ] Implement `RealSampler` using platform-specific signal collection (delegates to M26-M28)
+- [x] Implement `RealSampler` using platform-specific signal collection (delegates to M26-M28) — Linux and macOS (`MacosProgressSampler`)
 - [ ] Implement async sampling loop with configurable interval
-- [ ] Handle sampler errors gracefully (degraded mode)
-- [ ] Wire scoring model into anti-halting monitor
+- [x] Handle sampler errors gracefully (degraded mode) — the engine's tree progress skips processes it cannot sample and accumulates per pid, so an exiting child is not negative progress
+- [x] Wire scoring model into anti-halting monitor — `AntiHaltingMonitor::check_hang_conditions` runs `HangDiagnosticEngine`, whose EWMA verdict extends the deadline of a progressing command instead of concluding it (`ah-command-trace-server` `test_a_progressing_command_gets_its_deadline_extended`)
 
 ### Key Source Files
 
@@ -1914,7 +1928,7 @@ Implement Windows progress signal collection.
 
 ## Milestone 28: Progress-Aware Timeouts — macOS Signals
 
-**Status**: Not Started
+**Status**: In Progress (CPU, system-call and I/O signals complete and used by the engine; FSEvents file watching and per-socket byte counters are not implemented — file output is measured per process through `ri_logical_writes`, and macOS has no public per-process network byte counter)
 
 **Target Crate**: `crates/ah-hang-diag` (macOS progress module)
 
@@ -1924,21 +1938,20 @@ Implement macOS progress signal collection.
 
 ### Deliverables
 
-- [ ] `proc_pidinfo(PROC_PIDTASKINFO)` for CPU delta
-- [ ] `proc_pidinfo` for I/O stats (if available)
+- [x] `proc_pidinfo(PROC_PIDTASKINFO)` for CPU delta (`PROC_PIDTASKALLINFO`, Mach ticks converted with the kernel's `hw.tbfrequency` — `mach_timebase_info` reads 1/1 under Rosetta although the kernel still counts 24 MHz ticks; also the BSD + Mach syscall counts, differenced modulo 2^32 since the kernel keeps them as wrapping 32-bit counters)
+- [x] `proc_pidinfo` for I/O stats (if available) — `proc_pid_rusage(RUSAGE_INFO_V4)`: disk reads plus logical (buffer-cache) writes
 - [ ] FSEvents for file change detection
 - [ ] Socket bytes via proc_pidfdinfo
 
 ### Key Source Files
 
-- `crates/ah-hang-diag/src/progress/macos/mod.rs`
-- `crates/ah-hang-diag/src/progress/macos/cpu.rs`
-- `crates/ah-hang-diag/src/progress/macos/io.rs`
-- `crates/ah-hang-diag/src/progress/macos/files.rs`
+- `crates/ah-hang-diag/src/progress/macos/mod.rs` (`MacosProgressSampler`; CPU and I/O are one libproc read each, so they share a module)
+- `crates/ah-hang-diag/src/engine/progress.rs` (tree-aggregated sampling used by the engine)
 
 ### Verification
 
-- [ ] `cargo test -p ah-hang-diag --features macos test_cpu_delta` — CPU sampling
+- [x] `cargo test -p ah-hang-diag --features macos test_cpu_delta` — CPU sampling
+- [x] `cargo test -p ah-hang-diag --features macos test_io_delta` — file writes register as I/O progress
 - [ ] `cargo test -p ah-hang-diag --features macos test_file_changes` — FSEvents detection
 
 ---
@@ -2015,7 +2028,7 @@ Supervisor-level watchdog.
 
 ## Milestone 31: Test Fixtures & Calibration
 
-**Status**: Not Started
+**Status**: In Progress (all fixtures and the ready protocol exist and are built by `just build-rust-test-binaries`; `FixtureCommand` spawns them with a pty / null / pipe stdin; the per-fixture classification is asserted on macOS by `ah-hang-diag` `engine::tests_macos` (status M12); the named calibration and false-rate tests are not written)
 
 **Target Crate**: `crates/ah-hang-diag-fixtures`
 
@@ -2025,18 +2038,18 @@ Create deterministic test fixtures for calibrating the progress scoring model. T
 
 ### Deliverables
 
-- [ ] Create `ah-hang-diag-fixtures` crate
-- [ ] Implement `hang_stdin_block` fixture (blocks on TTY read)
-- [ ] Implement `hang_deadlock` fixture (two-thread mutex deadlock)
-- [ ] Implement `hang_busyloop_cpu` fixture (tight CPU loop)
-- [ ] Implement `hang_busyloop_sleep` fixture (loop with sleep)
-- [ ] Implement `hang_network_connect` fixture (connect to non-routable IP)
-- [ ] Implement `hang_network_recv` fixture (recv on stalled socket)
-- [ ] Implement `hang_pipe_read` fixture (read on empty pipe)
-- [ ] Implement `hang_futex_wait` fixture (futex with no wakeup)
-- [ ] Implement `progress_compile` fixture (simulated compile with file output)
-- [ ] Implement `progress_download` fixture (simulated download with network bytes)
-- [ ] Implement ready signaling (each fixture signals when stuck state reached)
+- [x] Create `ah-hang-diag-fixtures` crate
+- [x] Implement `hang_stdin_block` fixture (blocks on TTY read)
+- [x] Implement `hang_deadlock` fixture (two-thread mutex deadlock)
+- [x] Implement `hang_busyloop_cpu` fixture (tight CPU loop)
+- [x] Implement `hang_busyloop_sleep` fixture (loop with sleep)
+- [x] Implement `hang_network_connect` fixture (connect to non-routable IP)
+- [x] Implement `hang_network_recv` fixture (recv on stalled socket)
+- [x] Implement `hang_pipe_read` fixture (read on empty pipe)
+- [x] Implement `hang_futex_wait` fixture (futex with no wakeup)
+- [x] Implement `progress_compile` fixture (simulated compile with file output)
+- [x] Implement `progress_download` fixture (simulated download with network bytes)
+- [x] Implement ready signaling (each fixture signals when stuck state reached)
 
 ### Calibration Test
 
@@ -2090,7 +2103,7 @@ Tests MUST run serially (`--test-threads=1`):
 
 ## Milestone 32: Anti-Halting Monitor Runtime Integration
 
-**Status**: In Progress (Standalone crates and `AntiHaltingMonitor` wrapper built; the monitor's conclusion signal, redacted evidence-bundle persistence and the class-1 `stall.concluded` notification producer landed with Agent Notification Channel M7; the proxy first-response `ah agent monitor` bootstrap and the version-pinned notification capability model — including whether an agent acts on monitor output during a foreground command — landed with M9; runtime wiring into `CommandTraceBridge`, `ah-recorder`, `ah-cli`, and `[anti_halting.process_timeouts]` delivery tracked here and in `milestones/2026-09-26-Agent-Notification-Channel.milestones.org` M10–M12)
+**Status**: In Progress (Standalone crates and `AntiHaltingMonitor` wrapper built; the monitor's conclusion signal, redacted evidence-bundle persistence and the class-1 `stall.concluded` notification producer landed with Agent Notification Channel M7; the proxy first-response `ah agent monitor` bootstrap and the version-pinned notification capability model — including whether an agent acts on monitor output during a foreground command — landed with M9; the real `HangDiagnosticEngine` L0–L3 ladder behind the monitor's deadline — with the macOS process inspection, classifier, `sample(1)` stacks, libproc sockets and progress signals it needed — landed with M10 phase 1 (verified on macOS; Linux paths re-verified by M13); runtime wiring into `CommandTraceBridge`, `ah-rest-server`'s executor, `ah-recorder`, `ah-cli`, and `[anti_halting.process_timeouts]` delivery tracked here and in `milestones/2026-09-26-Agent-Notification-Channel.milestones.org` M10 phase 2–M12)
 
 **Target Crates**: `ah-command-trace-server`, `ah-agents`, `ah-recorder`, `ah-cli`, `llm-api-proxy`
 
@@ -2103,7 +2116,7 @@ Integrate all standalone diagnostic, containment, and detector crates into live 
 - [x] Add dependencies on diagnostic crates in `ah-command-trace-server`
 - [x] Implement initial `AntiHaltingMonitor` wrapper over `OutputGuard`, `LoopDetector`, and `StallDetector`
 - [x] Conclude a stall as a first-class monitor step and publish it as the class-1 `stall.concluded` notification: `AntiHaltingMonitor::conclude_stall` redacts and persists the `HangEvidenceBundle` under `evidence_dir` and emits `StallConcluded`; `AntiHaltingEvent::ladder_event` + `LadderEventForwarder` hand only ladder events to `ah_notification_routing::AntiHaltingChannel`, which publishes the conclusion (never an escalation step) with an `ah agent evidence show <bundle>` follow-up and retracts it when the command stops (Agent Notification Channel M7)
-- [ ] Replace `check_command_hang` output-activity stub in `crates/ah-command-trace-server/src/anti_halting/monitor.rs` with real `ah-hang-diag::HangDiagnosticEngine` L0–L3 escalation (`ah-proc-inspect`, stack similarity, network `sock_diag`, runtime probes, EWMA progress scoring, and redacted `HangEvidenceBundle`)
+- [x] Replace `check_command_hang` output-activity stub in `crates/ah-command-trace-server/src/anti_halting/monitor.rs` with real `ah-hang-diag::HangDiagnosticEngine` L0–L3 escalation (`ah-proc-inspect`, stack similarity, network `sock_diag`, runtime probes, EWMA progress scoring, and redacted `HangEvidenceBundle`) — `AntiHaltingMonitor::check_hang_conditions` starts the engine (`crates/ah-hang-diag/src/engine/`) on its own thread at the deadline, relays its levels as escalation steps, extends the deadline of a progressing command and routes a stall through `conclude_stall`; `[anti_halting.diagnostics]` (`DiagnosticsConfig`) selects the level, budget, stack sampling, captures and artifact storage (Agent Notification Channel M10 phase 1)
 - [ ] Instantiate `AntiHaltingMonitor` and `StallIncident` inside `CommandTraceBridge` (`crates/ah-agents/src/command_trace_bridge.rs`) and `ah-rest-server/src/executor.rs`, emitting `SessionEvent::AntiHaltingResumeConfirmed` on confirmed recovery
 - [x] Implement proxy first-response `ah agent monitor` bootstrap in `crates/llm-api-proxy/` (M9 of `2026-09-26-Agent-Notification-Channel.milestones.org`): `crates/llm-api-proxy/src/monitor_bootstrap.rs`, wired into the transparent-capture MITM (`raw-tls-mitm-launch --monitor-bootstrap`) and the managed proxy (`/prepare-session` `monitor_bootstrap`), resolved by `ah agent start` from the version-pinned `NotificationCapability` stream tier (Claude Code `Monitor`, 2.1.140–2.1.300), with own-monitor presence (`MonitorPresence`, read in the organization the spec names), the fold of the synthesized turn out of upstream requests, and the synthesized-turn audit ledger; a `Monitor` deferred behind tool search is bootstrapped from the version-pinned contract, only the session's own top-level conversation (pinned with `--session-id`, no sub-agent marker) can fire it, its first main-loop request decides, and the launch allows exactly the bound command under Claude Code's Bash permission rules. The record's `acts_during_foreground_command` (false for Claude Code) is the capability `[anti_halting.process_timeouts] mode = "auto"` resolves against
 - [ ] Implement `[anti_halting.process_timeouts]` (`mode = "auto" | "monitor" | "auto_background"`, `initial_timeout`, `backoff_multiplier`, `max_notification_interval`) resolved against the third-party agent's version-pinned capability record
@@ -2125,7 +2138,7 @@ Integrate all standalone diagnostic, containment, and detector crates into live 
 
 ### Verification
 
-- [ ] `cargo test -p ah-command-trace-server test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process` — Real `HangDiagnosticEngine` L0–L3 diagnosis triggered
+- [x] `cargo test -p ah-command-trace-server test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process` — Real `HangDiagnosticEngine` L0–L3 diagnosis triggered (on macOS: `hang_stdin_block` `Interactive` ≥ 0.9, `hang_deadlock` ≥ 0.85, `hang_busyloop_cpu` ≥ 0.9, one conclusion, the persisted bundle redacted of argv/env/output secrets; the Linux run is M13's)
 - [x] `cargo test -p ah-notification-routing --test agent_session_anti_halting` — the real monitor's conclusion reaches the session queue as one `stall.concluded` referencing its persisted bundle, and no escalation step publishes (Agent Notification Channel M7)
 - [x] `cargo test -p llm-api-proxy --test monitor_bootstrap` — the proxy answers a capable agent's first request with the synthesized `ah agent monitor` launch turn (SSE and JSON) without contacting the upstream, forwards request #2 folded, skips unverified / non-streaming agents, fires at most once, leaves side requests alone, respects an attached monitor, and records the turn in the audit ledger, bootstraps a deferred `Monitor`, never a sub-agent's or another conversation's request, and reads presence in each session's own organization; `cargo test -p ah-cli --test monitor_bootstrap_harness` — a harness running the synthesized call starts the real `ah agent monitor`, which delivers queued events, and the real dev-shell-pinned claude-code binary runs the synthesized call with no permission prompt (tool search on and off), and the real `ah agent start --agent claude` hands the stand-in agent (`--session-id`, the one exact allow rule in `--settings`) and the proxy in its path (capture wrapper `--monitor-bootstrap`, managed `/prepare-session`) the same bootstrap — none for an unverified version or a launch with no proxy (Agent Notification Channel M9)
 - [ ] `cargo test -p ah-agents test_command_trace_bridge_drives_monitor_and_emits_resume_confirmed` — Live bridge drives monitor and emits `AntiHaltingResumeConfirmed`

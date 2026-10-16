@@ -425,8 +425,51 @@ pub enum SocketState {
     /// Socket is in close-wait state.
     CloseWait,
 
-    /// Socket is in other state (SYN_SENT, SYN_RECV, FIN_WAIT, etc.).
+    /// A connect is in progress: the SYN was sent and not yet answered.
+    ///
+    /// A process blocked with a socket in this state is waiting on a peer
+    /// that does not answer — the clearest single-snapshot network hang.
+    SynSent,
+
+    /// A passive open received a SYN and answered it.
+    SynReceived,
+
+    /// The local side closed; waiting for the peer's acknowledgement.
+    FinWait1,
+
+    /// The local side's close was acknowledged; waiting for the peer's FIN.
+    FinWait2,
+
+    /// Both sides closed simultaneously.
+    Closing,
+
+    /// The peer closed first and the local close awaits acknowledgement.
+    LastAck,
+
+    /// A platform state this crate does not name, as the platform's raw
+    /// number (Linux `TCP_*` or macOS `TSI_S_*` numbering — not comparable
+    /// across platforms).
     Other(u8),
+}
+
+impl SocketState {
+    /// The conventional upper-case TCP state name (`SYN_SENT`, ...).
+    pub fn name(&self) -> &'static str {
+        match self {
+            SocketState::Established => "ESTABLISHED",
+            SocketState::Listen => "LISTEN",
+            SocketState::TimeWait => "TIME_WAIT",
+            SocketState::Closed => "CLOSED",
+            SocketState::CloseWait => "CLOSE_WAIT",
+            SocketState::SynSent => "SYN_SENT",
+            SocketState::SynReceived => "SYN_RECEIVED",
+            SocketState::FinWait1 => "FIN_WAIT_1",
+            SocketState::FinWait2 => "FIN_WAIT_2",
+            SocketState::Closing => "CLOSING",
+            SocketState::LastAck => "LAST_ACK",
+            SocketState::Other(_) => "OTHER",
+        }
+    }
 }
 
 #[cfg(test)]

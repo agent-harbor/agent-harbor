@@ -62,7 +62,7 @@ mod events;
 mod feedback;
 mod monitor;
 
-pub use config::{AntiHaltingConfig, DEFAULT_EVIDENCE_DIR};
+pub use config::{AntiHaltingConfig, DEFAULT_EVIDENCE_DIR, DiagnosticDepth, DiagnosticsConfig};
 pub use events::{
     AntiHaltingEvent, BroadcastEventEmitter, ChannelEventEmitter, EventEmitter,
     LadderEventForwarder, LoggingEventEmitter, StallIncident,

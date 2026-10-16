@@ -45,6 +45,8 @@ pub const HIGH_RETRANSMIT_THRESHOLD: u32 = 3;
 ///     retransmits: 5,
 ///     rtt_us: None,
 ///     inode: 12345,
+///     recv_queue_bytes: None,
+///     send_queue_bytes: None,
 /// };
 ///
 /// assert!(socket.looks_stuck());
@@ -110,6 +112,16 @@ pub struct SocketInfo {
     /// On other platforms, this may be a different identifier or 0
     /// if not available.
     pub inode: u64,
+
+    /// Bytes waiting in the receive buffer that the process has not read,
+    /// when the platform reports it (macOS `soi_rcv.sbi_cc`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recv_queue_bytes: Option<u32>,
+
+    /// Bytes waiting in the send buffer — for TCP, data the peer has not
+    /// acknowledged — when the platform reports it (macOS `soi_snd.sbi_cc`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_queue_bytes: Option<u32>,
 }
 
 impl SocketInfo {
@@ -127,7 +139,16 @@ impl SocketInfo {
             retransmits: 0,
             rtt_us: None,
             inode: 0,
+            recv_queue_bytes: None,
+            send_queue_bytes: None,
         }
+    }
+
+    /// Builder method to set the bytes queued in each direction.
+    pub fn with_queues(mut self, recv_queue_bytes: u32, send_queue_bytes: u32) -> Self {
+        self.recv_queue_bytes = Some(recv_queue_bytes);
+        self.send_queue_bytes = Some(send_queue_bytes);
+        self
     }
 
     /// Builder method to set the TCP state.
@@ -308,6 +329,8 @@ impl Default for SocketInfo {
             retransmits: 0,
             rtt_us: None,
             inode: 0,
+            recv_queue_bytes: None,
+            send_queue_bytes: None,
         }
     }
 }

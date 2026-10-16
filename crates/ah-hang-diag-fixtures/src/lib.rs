@@ -57,9 +57,11 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod error;
+pub mod harness;
 pub mod ready;
 
 pub use error::FixtureError;
+pub use harness::{FixtureCommand, FixtureProcess, FixtureStdin};
 pub use ready::{READY_FILE_ENV, READY_SIGNAL, signal_ready};
 
 use std::io::{BufRead, BufReader};

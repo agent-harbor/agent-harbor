@@ -12,6 +12,10 @@ description = "Blocked-on-what detection and classification for the anti-halting
 
 [features]
 default = []
+# Markers mirroring ah-proc-inspect's: the platform modules are compiled on
+# their target OS regardless.
+linux = []
+macos = []
 
 [dependencies]
 ah-proc-inspect = { workspace = true }
@@ -23,6 +27,7 @@ thiserror = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+ah-hang-diag-fixtures = { workspace = true }
 tempfile = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -284,6 +284,13 @@ devcontainer-image-launch-live = { max-threads = 1 }
 # evidence: daemon start-up is still each case's fixed cost, so the return
 # flattens well before core count.
 loop-modes-e2e = { max-threads = 6 }
+# Anti-halting diagnosis tests spawn the stuck `ah-hang-diag-fixtures`
+# binaries (one spins a core at 100%) and classify them from CPU and
+# system-call deltas measured over a few hundred milliseconds and from
+# `sample(1)` stacks. Concurrent runs skew each other's measurements, so they
+# run one at a time (`specs/Agent-Anti-Halting.md` § "Deterministic Test
+# Harness Requirements": anti-halting integration tests MUST run serially).
+hang-diagnosis-fixtures = { max-threads = 1 }
 
 [[profile.default.overrides]]
 # The production WebUI CSR test executes a real Nix build and validates the
@@ -296,6 +303,12 @@ loop-modes-e2e = { max-threads = 6 }
 # broader override can preempt its full-worker reservation.
 filter = 'package(ah-vm-recipe) & binary(agent_harbor_recipe) & test(production_webui_csr_builds_offline_with_complete_yarn_cache)'
 threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+# See the `hang-diagnosis-fixtures` group: every test that classifies a real
+# stuck fixture process. `profile.single` falls through to this entry.
+filter = '(package(=ah-hang-diag) & test(/^(macos::tests|engine::tests_macos)::/)) | (package(=ah-command-trace-server) & test(/^anti_halting::tests::test_(monitor_runs_real_hang_diagnostic_engine|a_progressing_command|an_exhausted_ladder|anti_halt_triggers|a_vanished_process)/)) | (package(=ah-notification-routing) & binary(=agent_session_anti_halting))'
+test-group = 'hang-diagnosis-fixtures'
 
 [[profile.default.overrides]]
 # Root and platform integration tests that install the signed-context

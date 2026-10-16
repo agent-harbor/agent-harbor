@@ -35,10 +35,16 @@
 //!
 //! # Platform Support
 //!
-//! This crate defines platform-agnostic types and traits. Platform-specific
-//! implementations (e.g., Linux `/proc` filesystem, macOS `libproc`) are
-//! expected to be provided by separate crates that implement the
-//! `ProcessInspector` trait.
+//! This crate defines platform-agnostic types and traits and the platform
+//! implementations of [`ProcessInspector`]:
+//!
+//! - **Linux** ([`LinuxProcessInspector`], `linux` module): the `/proc`
+//!   filesystem.
+//! - **macOS** ([`MacosProcessInspector`], `macos` module): `libproc`
+//!   (`proc_pidinfo` / `proc_pidfdinfo`) and `sysctl(KERN_PROCARGS2)`, with no
+//!   entitlement required; `macos::libproc` also exposes the richer
+//!   macOS-only reads (Mach thread run states, task syscall counters, TCP
+//!   states, pipe buffers) the hang classifier uses.
 //!
 //! # Safety
 //!
@@ -51,6 +57,8 @@
 pub mod error;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod mock;
 pub mod traits;
 pub mod types;
@@ -59,6 +67,8 @@ pub mod types;
 pub use error::InspectError;
 #[cfg(target_os = "linux")]
 pub use linux::LinuxProcessInspector;
+#[cfg(target_os = "macos")]
+pub use macos::MacosProcessInspector;
 pub use mock::MockProcessInspector;
 pub use traits::ProcessInspector;
 pub use types::{

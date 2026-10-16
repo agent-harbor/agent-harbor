@@ -1,0 +1,792 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The ladder itself, over the scripted [`MockBackend`]: escalation order,
+//! early stopping, budget enforcement, degraded marking, focus selection,
+//! progress verdicts, progress events and runtime-probe safety.
+//!
+//! `allowed_mocks`: the backend is scripted so that what is under test — the
+//! engine's control flow and budgets — is deterministic; the platform
+//! backends are exercised against real stuck processes in
+//! `engine::tests_macos` and `macos::tests`.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ah_proc_inspect::ProcessInfo;
+
+use super::*;
+use crate::progress::{MockSampler, ProgressSample};
+use crate::runtime::{DiagnosticType, ProbeError, RuntimeDiagnostic, RuntimeProbe};
+use crate::test_support::TestLog;
+
+const ROOT: u32 = 4100;
+const CHILD: u32 = 4101;
+
+fn finding(category: BlockedCategory, confidence: f32) -> LevelFindings {
+    LevelFindings::classified(
+        Classification::new(category, confidence)
+            .with_evidence(format!("{} at {confidence}", category.code())),
+    )
+}
+
+fn build_engine(
+    backend: MockBackend,
+    config: EngineConfig,
+) -> (HangDiagnosticEngine, Arc<MockBackend>) {
+    let backend = Arc::new(backend);
+    let engine = HangDiagnosticEngine::new(backend.clone(), config);
+    (engine, backend)
+}
+
+/// Run a diagnosis, collecting the progress events.
+fn run(
+    engine: &HangDiagnosticEngine,
+    request: &DiagnosisRequest,
+) -> (Result<DiagnosisOutcome, DiagError>, Vec<DiagnosisProgress>) {
+    let events = Mutex::new(Vec::new());
+    let result = engine.diagnose(
+        request,
+        &|event| events.lock().unwrap_or_else(|p| p.into_inner()).push(event),
+        &AtomicBool::new(false),
+    );
+    (
+        result,
+        events.into_inner().unwrap_or_else(|p| p.into_inner()),
+    )
+}
+
+/// With no level confident enough, the ladder runs L0, L1, L2 and L3 in
+/// order on the focus process and records each level in the bundle.
+#[test]
+fn test_engine_escalates_l0_through_l3_in_order() {
+    let mut log = TestLog::new("test_engine_escalates_l0_through_l3_in_order");
+    let backend = MockBackend::new()
+        .with_process(ROOT, 1, "cmd")
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L0,
+            finding(BlockedCategory::Unknown, 0.3),
+            Duration::ZERO,
+        )
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L1,
+            finding(BlockedCategory::WaitingForEvent, 0.5),
+            Duration::ZERO,
+        )
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L2,
+            finding(BlockedCategory::WaitingForEvent, 0.6),
+            Duration::ZERO,
+        )
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L3,
+            finding(BlockedCategory::Network, 0.85),
+            Duration::ZERO,
+        );
+    let (engine, backend) = build_engine(backend, EngineConfig::default());
+    let (outcome, events) = run(
+        &engine,
+        &DiagnosisRequest::new(ROOT).with_progress_aware(false),
+    );
+    let outcome = outcome.expect("diagnosis");
+    log.line(format!("{:#?}\n{events:#?}", outcome.bundle));
+
+    let levels = backend.calls();
+    assert_eq!(
+        levels,
+        vec![
+            (ROOT, DiagnosticLevel::L0),
+            (ROOT, DiagnosticLevel::L1),
+            (ROOT, DiagnosticLevel::L2),
+            (ROOT, DiagnosticLevel::L3)
+        ],
+        "{log}"
+    );
+    assert!(outcome.is_stalled(), "{log}");
+    assert_eq!(
+        outcome.bundle.diagnostic_level,
+        DiagnosticLevel::L3,
+        "{log}"
+    );
+    assert_eq!(outcome.bundle.category(), BlockedCategory::Network, "{log}");
+    assert_eq!(outcome.bundle.levels.len(), 4, "{log}");
+    assert!(
+        outcome.bundle.levels.iter().all(|record| record.outcome == "completed"),
+        "{log}"
+    );
+    assert_eq!(outcome.bundle.platform.as_deref(), Some("mock"), "{log}");
+    assert!(!outcome.bundle.recommended_actions.is_empty(), "{log}");
+}
+
+/// Escalation stops at the first level that reaches the early-stop
+/// confidence; the levels not run are recorded as skipped, not degraded.
+#[test]
+fn test_engine_stops_early_at_sufficient_confidence() {
+    let mut log = TestLog::new("test_engine_stops_early_at_sufficient_confidence");
+    let backend = MockBackend::new()
+        .with_process(ROOT, 1, "cmd")
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L0,
+            finding(BlockedCategory::Network, 0.85),
+            Duration::ZERO,
+        )
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L1,
+            finding(BlockedCategory::Network, 0.92),
+            Duration::ZERO,
+        );
+    let (engine, backend) = build_engine(backend, EngineConfig::default());
+    let (outcome, _) = run(
+        &engine,
+        &DiagnosisRequest::new(ROOT).with_progress_aware(false),
+    );
+    let outcome = outcome.expect("diagnosis");
+    log.line(format!("{:#?}", outcome.bundle));
+
+    assert_eq!(
+        backend.calls(),
+        vec![(ROOT, DiagnosticLevel::L0), (ROOT, DiagnosticLevel::L1)],
+        "{log}"
+    );
+    assert_eq!(
+        outcome.bundle.diagnostic_level,
+        DiagnosticLevel::L1,
+        "{log}"
+    );
+    assert!(
+        (outcome.bundle.classification.confidence - 0.92).abs() < 1e-6,
+        "{log}"
+    );
+    let skipped: Vec<_> = outcome
+        .bundle
+        .levels
+        .iter()
+        .filter(|record| record.outcome.starts_with("skipped"))
+        .map(|record| record.level)
+        .collect();
+    assert_eq!(
+        skipped,
+        vec![DiagnosticLevel::L2, DiagnosticLevel::L3],
+        "{log}"
+    );
+    assert!(
+        !outcome.bundle.degraded,
+        "early stopping is not degradation: {log}"
+    );
+}
+
+/// The incident's hard cap holds even when a platform level overruns: each
+/// level's budget is clamped to what remains, the levels the budget no
+/// longer covers are skipped, and the bundle says the budget ran out.
+#[test]
+fn test_engine_enforces_the_total_budget() {
+    let mut log = TestLog::new("test_engine_enforces_the_total_budget");
+    let backend = MockBackend::new()
+        .with_process(ROOT, 1, "cmd")
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L0,
+            finding(BlockedCategory::Unknown, 0.3),
+            Duration::ZERO,
+        )
+        // L1 ignores its budget and takes 700 ms of an 600 ms total.
+        .with_overrunning_level(
+            ROOT,
+            DiagnosticLevel::L1,
+            finding(BlockedCategory::Unknown, 0.4),
+            Duration::from_millis(700),
+        );
+    let config = EngineConfig::default().with_total_budget(Duration::from_millis(600));
+    let (engine, backend) = build_engine(backend, config);
+    let started = Instant::now();
+    let (outcome, _) = run(
+        &engine,
+        &DiagnosisRequest::new(ROOT).with_progress_aware(false),
+    );
+    let elapsed = started.elapsed();
+    let outcome = outcome.expect("diagnosis");
+    log.line(format!(
+        "elapsed {elapsed:?}\nbudgets {:#?}\n{:#?}",
+        backend.budgets(),
+        outcome.bundle
+    ));
+
+    assert_eq!(
+        backend.calls(),
+        vec![(ROOT, DiagnosticLevel::L0), (ROOT, DiagnosticLevel::L1)],
+        "no level starts once the total budget is gone: {log}"
+    );
+    assert!(elapsed < Duration::from_millis(1_500), "{log}");
+    for (_, level, budget) in backend.budgets() {
+        assert!(
+            budget <= Duration::from_millis(600),
+            "{level} got {budget:?}: {log}"
+        );
+    }
+    assert!(outcome.bundle.degraded, "{log}");
+    assert!(
+        outcome
+            .bundle
+            .degradation_reasons
+            .iter()
+            .any(|reason| reason.contains("diagnosis budget ran out")),
+        "{log}"
+    );
+    assert!(
+        outcome.bundle.levels.iter().any(|record| record.level == DiagnosticLevel::L2
+            && record.outcome.contains("budget is exhausted")),
+        "{log}"
+    );
+}
+
+/// A level budget larger than what remains of the total is clamped.
+#[test]
+fn test_engine_level_budgets_are_clamped_to_the_total() {
+    let mut log = TestLog::new("test_engine_level_budgets_are_clamped_to_the_total");
+    let backend = MockBackend::new().with_process(ROOT, 1, "cmd").with_level(
+        ROOT,
+        DiagnosticLevel::L0,
+        finding(BlockedCategory::Unknown, 0.3),
+        Duration::from_millis(50),
+    );
+    let config = EngineConfig::default().with_total_budget(Duration::from_millis(400));
+    let (engine, backend) = build_engine(backend, config);
+    let (outcome, _) = run(
+        &engine,
+        &DiagnosisRequest::new(ROOT).with_progress_aware(false),
+    );
+    let _ = outcome.expect("diagnosis");
+    let budgets = backend.budgets();
+    log.line(format!("{budgets:#?}"));
+    let l2 = budgets.iter().find(|(_, level, _)| *level == DiagnosticLevel::L2).map(|b| b.2);
+    let l3 = budgets.iter().find(|(_, level, _)| *level == DiagnosticLevel::L3).map(|b| b.2);
+    // L2's own budget is 3 s and L3's 10 s; both get at most the 400 ms total.
+    assert!(l2.is_some_and(|b| b <= Duration::from_millis(400)), "{log}");
+    assert!(l3.is_none_or(|b| b <= Duration::from_millis(400)), "{log}");
+}
+
+/// The platform's standing limitations and every level's degradation reasons
+/// end up in the bundle, which is marked degraded.
+#[test]
+fn test_engine_marks_degraded_evidence() {
+    let mut log = TestLog::new("test_engine_marks_degraded_evidence");
+    let mut l2 = finding(BlockedCategory::DeadlockOrContention, 0.6);
+    l2.degraded.push("L2 unavailable: stack sampler refused".to_string());
+    let backend = MockBackend::new()
+        .with_process(ROOT, 1, "cmd")
+        .with_limitation("platform: no wait channels")
+        .with_level(ROOT, DiagnosticLevel::L2, l2, Duration::ZERO);
+    let (engine, _) = build_engine(backend, EngineConfig::default());
+    let (outcome, _) = run(
+        &engine,
+        &DiagnosisRequest::new(ROOT).with_progress_aware(false),
+    );
+    let bundle = outcome.expect("diagnosis").bundle;
+    log.line(format!("{bundle:#?}"));
+    assert!(bundle.degraded, "{log}");
+    for reason in [
+        "platform: no wait channels",
+        "L2 unavailable: stack sampler refused",
+    ] {
+        assert!(
+            bundle.degradation_reasons.iter().any(|r| r == reason),
+            "{reason}: {log}"
+        );
+    }
+}
+
+/// The hang is located in the tree: a parent that only waits for its child
+/// is not the focus; the child's reading is, and the bundle names it.
+#[test]
+fn test_engine_focuses_on_the_stuck_child() {
+    let mut log = TestLog::new("test_engine_focuses_on_the_stuck_child");
+    let backend = MockBackend::new()
+        .with_process(ROOT, 1, "bash")
+        .with_process(CHILD, ROOT, "cat")
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L0,
+            finding(BlockedCategory::Interactive, 0.6),
+            Duration::ZERO,
+        )
+        .with_level(
+            CHILD,
+            DiagnosticLevel::L0,
+            finding(BlockedCategory::Interactive, 0.6),
+            Duration::ZERO,
+        )
+        .with_level(
+            CHILD,
+            DiagnosticLevel::L1,
+            finding(BlockedCategory::Interactive, 0.95),
+            Duration::ZERO,
+        );
+    let (engine, backend) = build_engine(backend, EngineConfig::default());
+    let (outcome, _) = run(
+        &engine,
+        &DiagnosisRequest::new(ROOT).with_progress_aware(false),
+    );
+    let bundle = outcome.expect("diagnosis").bundle;
+    log.line(format!("{:#?}\n{bundle:#?}", backend.calls()));
+    assert_eq!(bundle.pid, ROOT, "{log}");
+    assert_eq!(bundle.focus_pid, Some(CHILD), "{log}");
+    assert_eq!(bundle.process_tree.len(), 2, "{log}");
+    assert!(
+        backend.calls().contains(&(CHILD, DiagnosticLevel::L1)),
+        "L1 runs on the focus: {log}"
+    );
+    assert!(
+        !backend.calls().contains(&(ROOT, DiagnosticLevel::L1)),
+        "{log}"
+    );
+}
+
+/// A progress-aware diagnosis of a command doing I/O ends with
+/// `Progressing` after L1 instead of a classification; the same command
+/// diagnosed without progress awareness runs the full ladder.
+#[test]
+fn test_engine_reports_progressing_instead_of_concluding() {
+    let mut log = TestLog::new("test_engine_reports_progressing_instead_of_concluding");
+    let growing = MockSampler::cycling(
+        (1..=8)
+            .map(|step| {
+                ProgressSample::builder()
+                    .io_bytes(step * 400_000)
+                    .syscall_count(Some(step * 1_000))
+                    .build()
+            })
+            .collect(),
+    );
+    let (engine, backend) = build_engine(
+        MockBackend::new().with_process(ROOT, 1, "cc").with_progress_sampler(growing),
+        EngineConfig::default(),
+    );
+    let (outcome, _) = run(&engine, &DiagnosisRequest::new(ROOT));
+    let outcome = outcome.expect("diagnosis");
+    log.line(format!(
+        "{:?}\n{:#?}",
+        outcome.verdict, outcome.bundle.progress
+    ));
+    assert!(
+        matches!(outcome.verdict, Verdict::Progressing { .. }),
+        "{log}"
+    );
+    assert_eq!(
+        backend.calls(),
+        vec![(ROOT, DiagnosticLevel::L0), (ROOT, DiagnosticLevel::L1)],
+        "{log}"
+    );
+    let progress = outcome.bundle.progress.expect("progress evidence");
+    assert!(progress.io_bytes > 0 && progress.score > 0.1, "{log}");
+
+    let quiet = MockSampler::constant(ProgressSample::builder().io_bytes(7).build());
+    let (engine, backend) = build_engine(
+        MockBackend::new().with_process(ROOT, 1, "cc").with_progress_sampler(quiet),
+        EngineConfig::default(),
+    );
+    let (outcome, _) = run(&engine, &DiagnosisRequest::new(ROOT));
+    let outcome = outcome.expect("diagnosis");
+    log.line(format!("quiet: {:?}", outcome.verdict));
+    assert!(outcome.is_stalled(), "{log}");
+    assert_eq!(backend.calls().len(), 4, "{log}");
+}
+
+/// A command tree whose work is done by short-lived children: every read of
+/// the tree after L0's shows a new child (the one L0 saw has exited), and
+/// only the children write. The root itself does nothing.
+struct ChurningTree {
+    tree_reads: AtomicU64,
+}
+
+impl ChurningTree {
+    fn process(pid: u32) -> ProcessInfo {
+        let mut info = ProcessInfo::new(pid);
+        info.ppid = if pid == ROOT { 1 } else { ROOT };
+        info.cmdline = vec![if pid == ROOT { "make" } else { "cc" }.to_string()];
+        info
+    }
+}
+
+impl ah_proc_inspect::ProcessInspector for ChurningTree {
+    fn get_process_info(&self, pid: u32) -> Result<ProcessInfo, ah_proc_inspect::InspectError> {
+        Ok(Self::process(pid))
+    }
+    fn enumerate_threads(
+        &self,
+        _pid: u32,
+    ) -> Result<Vec<ah_proc_inspect::ThreadInfo>, ah_proc_inspect::InspectError> {
+        Ok(Vec::new())
+    }
+    fn enumerate_fds(
+        &self,
+        _pid: u32,
+    ) -> Result<Vec<ah_proc_inspect::FdInfo>, ah_proc_inspect::InspectError> {
+        Ok(Vec::new())
+    }
+    fn get_process_tree(
+        &self,
+        root: u32,
+    ) -> Result<Vec<ProcessInfo>, ah_proc_inspect::InspectError> {
+        let read = u32::try_from(self.tree_reads.fetch_add(1, Ordering::SeqCst)).unwrap_or(0);
+        Ok(vec![Self::process(root), Self::process(CHILD + read)])
+    }
+}
+
+/// The root makes no progress; each child has written 4 MB by the time it
+/// is sampled; a child seen before has exited (no sample).
+struct ChildrenWrite {
+    sampled: Mutex<std::collections::HashSet<u32>>,
+}
+
+impl crate::progress::ProgressSampler for ChildrenWrite {
+    fn sample(&self, pid: u32) -> Result<ProgressSample, crate::progress::SamplerError> {
+        if pid == ROOT {
+            return Ok(ProgressSample::builder().syscall_count(Some(10)).build());
+        }
+        let mut sampled = self.sampled.lock().unwrap_or_else(|p| p.into_inner());
+        if !sampled.insert(pid) {
+            return Err(crate::progress::SamplerError::ProcessNotFound(pid));
+        }
+        Ok(ProgressSample::builder().io_bytes(4_000_000).syscall_count(Some(1_000)).build())
+    }
+}
+
+struct QuietSession;
+
+impl LevelSession for QuietSession {
+    fn level0(
+        &mut self,
+        _: u32,
+        _: &crate::budget::DiagnosticBudget,
+    ) -> Result<LevelFindings, DiagError> {
+        Ok(LevelFindings::default())
+    }
+    fn level1(
+        &mut self,
+        _: u32,
+        _: &crate::budget::DiagnosticBudget,
+    ) -> Result<LevelFindings, DiagError> {
+        Ok(LevelFindings::default())
+    }
+    fn level2(
+        &mut self,
+        _: u32,
+        _: &StackPlan,
+        _: &crate::budget::DiagnosticBudget,
+        _: &AtomicBool,
+    ) -> Result<LevelFindings, DiagError> {
+        Ok(LevelFindings::default())
+    }
+    fn level3(
+        &mut self,
+        _: u32,
+        _: &crate::budget::DiagnosticBudget,
+    ) -> Result<LevelFindings, DiagError> {
+        Ok(LevelFindings::default())
+    }
+}
+
+struct ChurningBackend {
+    inspector: ChurningTree,
+    sampler: ChildrenWrite,
+}
+
+impl DiagnosticBackend for ChurningBackend {
+    fn platform(&self) -> &'static str {
+        "churning-test"
+    }
+    fn inspector(&self) -> &dyn ah_proc_inspect::ProcessInspector {
+        &self.inspector
+    }
+    fn progress_sampler(&self) -> &dyn crate::progress::ProgressSampler {
+        &self.sampler
+    }
+    fn session(&self) -> Box<dyn LevelSession> {
+        Box::new(QuietSession)
+    }
+}
+
+/// Progress is measured on the tree as it is at each sample, not as L0 saw
+/// it: a build whose compilers each live shorter than a level, so that the
+/// children L0 sampled are all gone by L1, is still found progressing
+/// through the children that replaced them.
+#[test]
+fn test_engine_progress_follows_short_lived_children() {
+    let mut log = TestLog::new("test_engine_progress_follows_short_lived_children");
+    let backend = ChurningBackend {
+        inspector: ChurningTree {
+            tree_reads: AtomicU64::new(0),
+        },
+        sampler: ChildrenWrite {
+            sampled: Mutex::new(std::collections::HashSet::new()),
+        },
+    };
+    let engine = HangDiagnosticEngine::new(Arc::new(backend), EngineConfig::default());
+    let (outcome, _) = run(&engine, &DiagnosisRequest::new(ROOT));
+    let outcome = outcome.expect("diagnosis");
+    log.line(format!(
+        "{:?}\n{:#?}",
+        outcome.verdict, outcome.bundle.progress
+    ));
+    assert!(
+        matches!(outcome.verdict, Verdict::Progressing { .. }),
+        "the replacement children's writes are the tree's progress: {log}"
+    );
+    let progress = outcome.bundle.progress.expect("progress evidence");
+    assert!(progress.io_bytes >= 4_000_000, "{log}");
+}
+
+/// Output the caller counts is progress too.
+#[test]
+fn test_engine_counts_command_output_as_progress() {
+    let mut log = TestLog::new("test_engine_counts_command_output_as_progress");
+    let output = Arc::new(AtomicU64::new(0));
+    let writer = output.clone();
+    let backend = MockBackend::new()
+        .with_process(ROOT, 1, "build")
+        // L1 takes 100 ms, during which the command prints 50 KB.
+        .with_level(
+            ROOT,
+            DiagnosticLevel::L1,
+            LevelFindings::default(),
+            Duration::from_millis(100),
+        );
+    let (engine, _) = build_engine(backend, EngineConfig::default());
+    let feeder = std::thread::spawn(move || {
+        for _ in 0..10 {
+            writer.fetch_add(5_000, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    });
+    let (outcome, _) = run(
+        &engine,
+        &DiagnosisRequest::new(ROOT).with_output_bytes(output),
+    );
+    let _ = feeder.join();
+    let outcome = outcome.expect("diagnosis");
+    log.line(format!(
+        "{:?}\n{:#?}",
+        outcome.verdict, outcome.bundle.progress
+    ));
+    assert!(
+        matches!(outcome.verdict, Verdict::Progressing { .. }),
+        "{log}"
+    );
+}
+
+/// Progress events are M7 escalation steps — started/completed per level,
+/// in order — and never a conclusion.
+#[test]
+fn test_engine_progress_events_are_escalation_steps() {
+    let mut log = TestLog::new("test_engine_progress_events_are_escalation_steps");
+    let backend = MockBackend::new().with_process(ROOT, 1, "cmd").with_level(
+        ROOT,
+        DiagnosticLevel::L2,
+        finding(BlockedCategory::BusyLoop, 0.95),
+        Duration::ZERO,
+    );
+    let (engine, _) = build_engine(backend, EngineConfig::default());
+    let (outcome, events) = run(
+        &engine,
+        &DiagnosisRequest::new(ROOT).with_progress_aware(false),
+    );
+    let _ = outcome.expect("diagnosis");
+    log.line(format!("{events:#?}"));
+    let steps: Vec<_> = events
+        .iter()
+        .map(|event| {
+            (
+                event.level(),
+                matches!(event, DiagnosisProgress::LevelStarted { .. }),
+            )
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        vec![
+            (DiagnosticLevel::L0, true),
+            (DiagnosticLevel::L0, false),
+            (DiagnosticLevel::L1, true),
+            (DiagnosticLevel::L1, false),
+            (DiagnosticLevel::L2, true),
+            (DiagnosticLevel::L2, false),
+        ],
+        "{log}"
+    );
+    assert!(
+        events.iter().all(|event| !event.ladder_event().is_conclusion()),
+        "{log}"
+    );
+    assert!(
+        matches!(
+            events.last(),
+            Some(DiagnosisProgress::LevelCompleted { classification, .. }) if classification.category == BlockedCategory::BusyLoop
+        ),
+        "{log}"
+    );
+}
+
+/// A command that does not exist has no stall to conclude.
+#[test]
+fn test_engine_missing_process_is_not_found() {
+    let (engine, _) = build_engine(MockBackend::new(), EngineConfig::default());
+    let (outcome, events) = run(&engine, &DiagnosisRequest::new(ROOT));
+    assert!(
+        matches!(outcome, Err(DiagError::ProcessNotFound(ROOT))),
+        "{outcome:?}"
+    );
+    assert!(events.is_empty());
+}
+
+/// The command exiting mid-ladder is not a stall either.
+#[test]
+fn test_engine_command_exiting_mid_ladder_is_not_found() {
+    let backend = MockBackend::new().with_process(ROOT, 1, "cmd").with_level_error(
+        ROOT,
+        DiagnosticLevel::L1,
+        DiagError::ProcessNotFound(ROOT),
+    );
+    // The command's own pid vanishing at a level is fatal even though it was
+    // there when the diagnosis started.
+    let (engine, _) = build_engine(backend, EngineConfig::default());
+    let (outcome, _) = run(
+        &engine,
+        &DiagnosisRequest::new(ROOT).with_progress_aware(false),
+    );
+    assert!(
+        matches!(outcome, Err(DiagError::ProcessNotFound(ROOT))),
+        "{outcome:?}"
+    );
+}
+
+/// Cancellation stops the ladder between levels.
+#[test]
+fn test_engine_cancel_stops_between_levels() {
+    let backend = MockBackend::new().with_process(ROOT, 1, "cmd");
+    let (engine, backend) = build_engine(backend, EngineConfig::default());
+    let cancel = AtomicBool::new(true);
+    let outcome = engine
+        .diagnose(
+            &DiagnosisRequest::new(ROOT).with_progress_aware(false),
+            &|_| {},
+            &cancel,
+        )
+        .expect("diagnosis");
+    assert_eq!(backend.calls(), vec![(ROOT, DiagnosticLevel::L0)]);
+    assert!(
+        outcome
+            .bundle
+            .levels
+            .iter()
+            .any(|record| record.outcome == "skipped: cancelled")
+    );
+}
+
+/// A probe that records whether it was run.
+struct RecordingProbe {
+    name: &'static str,
+    safe: bool,
+    captured: Arc<AtomicBool>,
+}
+
+impl RuntimeProbe for RecordingProbe {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn detect(&self, process: &ProcessInfo) -> bool {
+        process.cmdline.first().is_some_and(|arg| arg == "runtime")
+    }
+    fn capture(&self, pid: u32, _timeout: Duration) -> Result<RuntimeDiagnostic, ProbeError> {
+        self.captured.store(true, Ordering::SeqCst);
+        Ok(RuntimeDiagnostic::new(
+            self.name,
+            pid,
+            DiagnosticType::ThreadDump,
+            "thread dump: token=abc",
+        ))
+    }
+    fn capture_is_safe(&self, _process: &ProcessInfo) -> bool {
+        self.safe
+    }
+}
+
+/// Runtime probes run at L2 only when applicable **and** non-destructive;
+/// their output is attached to the bundle.
+#[test]
+fn test_engine_runs_only_safe_runtime_probes() {
+    let mut log = TestLog::new("test_engine_runs_only_safe_runtime_probes");
+    let safe = Arc::new(AtomicBool::new(false));
+    let unsafe_ran = Arc::new(AtomicBool::new(false));
+    let mut registry = crate::runtime::RuntimeProbeRegistry::new();
+    registry.register(Box::new(RecordingProbe {
+        name: "safe",
+        safe: true,
+        captured: safe.clone(),
+    }));
+    registry.register(Box::new(RecordingProbe {
+        name: "signal",
+        safe: false,
+        captured: unsafe_ran.clone(),
+    }));
+    let backend = MockBackend::new().with_process(ROOT, 1, "runtime");
+    let (engine, _) = build_engine(backend, EngineConfig::default());
+    let engine = engine.with_probes(registry);
+    let (outcome, _) = run(
+        &engine,
+        &DiagnosisRequest::new(ROOT).with_progress_aware(false),
+    );
+    let bundle = outcome.expect("diagnosis").bundle;
+    log.line(format!("{:#?}", bundle.runtime_diagnostics));
+    assert!(safe.load(Ordering::SeqCst), "{log}");
+    assert!(
+        !unsafe_ran.load(Ordering::SeqCst),
+        "a destructive probe never runs unattended: {log}"
+    );
+    assert_eq!(bundle.runtime_diagnostics.len(), 1, "{log}");
+    assert_eq!(bundle.runtime_diagnostics[0].runtime, "safe", "{log}");
+}
+
+/// A prompt in the command's last output corroborates an interactive
+/// reading, and the bundle carries the output sample.
+#[test]
+fn test_engine_prompt_in_output_raises_interactive_confidence() {
+    let mut log = TestLog::new("test_engine_prompt_in_output_raises_interactive_confidence");
+    let backend = MockBackend::new().with_process(ROOT, 1, "npm").with_level(
+        ROOT,
+        DiagnosticLevel::L0,
+        finding(BlockedCategory::Interactive, 0.6),
+        Duration::ZERO,
+    );
+    let (engine, _) = build_engine(
+        backend,
+        EngineConfig::default().with_max_level(DiagnosticLevel::L0),
+    );
+    let (outcome, _) = run(
+        &engine,
+        &DiagnosisRequest::new(ROOT)
+            .with_progress_aware(false)
+            .with_recent_output("Resolving packages...\nOk to proceed? (y/n) "),
+    );
+    let bundle = outcome.expect("diagnosis").bundle;
+    log.line(format!("{bundle:#?}"));
+    assert!(
+        (bundle.classification.confidence - 0.65).abs() < 1e-6,
+        "{log}"
+    );
+    assert!(
+        bundle.classification.evidence.iter().any(|line| line.contains("prompt")),
+        "{log}"
+    );
+    assert!(bundle.output_sample.is_some(), "{log}");
+    assert!(
+        bundle.levels.iter().any(|r| r.outcome.contains("configured maximum level")),
+        "{log}"
+    );
+}

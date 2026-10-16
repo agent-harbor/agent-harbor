@@ -139,6 +139,12 @@ impl RuntimeProbe for JvmProbe {
     fn capture(&self, pid: u32, timeout: Duration) -> Result<RuntimeDiagnostic, ProbeError> {
         capture_jvm_diagnostic(pid, timeout, self.jcmd_command())
     }
+
+    /// `jcmd <pid> Thread.print` asks the JVM's attach listener for a thread
+    /// dump; the JVM keeps running.
+    fn capture_is_safe(&self, process: &ProcessInfo) -> bool {
+        self.detect(process)
+    }
 }
 
 /// Captures a JVM thread dump using jcmd.

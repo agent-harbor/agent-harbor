@@ -5,8 +5,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1, M2, M3, M4, M7, M8, and M9 are completed. Execute M10 -> M11 -> M12 on primary macOS host `m4` (M10 instantiates the Anti-Halting Monitor and attaches M7's `LadderEventForwarder` / `AntiHaltingChannel`; M11 sets each conclusion's `StallDelivery` from `[anti_halting.process_timeouts]`, resolving `mode = "auto"` against M9's `NotificationCapability::acts_during_foreground_command`), and execute M5 -> M6 -> M13 in parallel on Linux host `gpu-server-001` for full multi-platform coverage (M5's proxy note composes with M9's fold of synthesized turns in `crates/llm-api-proxy/src/monitor_bootstrap.rs`).
-  :last_updated: 2026-10-16
+  :next_steps: M1, M2, M3, M4, M7, M8, and M9 are completed; M10 phase 1 (the real `HangDiagnosticEngine` behind `AntiHaltingMonitor::check_hang_conditions`, with macOS process inspection, classification, `sample(1)` stacks, libproc sockets and progress signals) is done on `m4`. Next on `m4`: M10 phase 2 (instantiate the monitor in `CommandTraceBridge` and `ah-rest-server`'s executor, `ah-output-guard` on chunks, `StallIncident` → `AntiHaltingResumeConfirmed`, M7's `LadderEventForwarder` / `AntiHaltingChannel` on every live monitor, and M10's two bridge tests), then M11 → M12 (M11 sets each conclusion's `StallDelivery` from `[anti_halting.process_timeouts]`, resolving `mode = "auto"` against M9's `NotificationCapability::acts_during_foreground_command`); execute M5 -> M6 -> M13 in parallel on Linux host `gpu-server-001` for full multi-platform coverage (M13 runs the engine's `LinuxBackend` and the M10 monitor test on Linux; M5's proxy note composes with M9's fold of synthesized turns in `crates/llm-api-proxy/src/monitor_bootstrap.rs`).
+  :last_updated: 2026-10-17
   :current_milestone: M10
   :executive_summary: Gives agents a default-deny push channel for substrate events, starting with the session-finished and session-slow signals a supervising agent cannot obtain by polling, and wiring the Anti-Halting Monitor, proxy first-response `ah agent monitor` bootstrap, `[anti_halting.process_timeouts]`, and crash-resilient process reaping across macOS and Linux.
   :END:
@@ -1062,7 +1062,7 @@
 
 ** M10: Wire `ah-hang-diag`, `ah-proc-inspect`, `ah-output-guard`, and `StallIncident` into `AntiHaltingMonitor` and `CommandTraceBridge`
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M7, M9
    :complexity: large
    :END:
@@ -1074,11 +1074,48 @@
     `CommandTraceBridge` and `ah-rest-server/src/executor.rs`.
 
 *** Deliverables
-    - [ ] Replace the stub in `crates/ah-command-trace-server/src/anti_halting/monitor.rs`
+    - [X] Replace the stub in `crates/ah-command-trace-server/src/anti_halting/monitor.rs`
       (`check_command_hang`) with `ah_hang_diag::HangDiagnosticEngine` L0-L3
       escalation (`ah-proc-inspect` process tree, thread syscall/wchan, open FDs,
       `sock_diag` network state, stack similarity, runtime probes, EWMA progress
       scoring, and redacted `HangEvidenceBundle` persistence to `.ah/diagnostics/`)
+      (phase 1. `AntiHaltingMonitor::check_hang_conditions` starts the engine on
+      its own thread when a command passes its deadline and never blocks on it;
+      later checks relay the engine's levels as `DiagnosticStarted` /
+      `DiagnosticComplete` escalation steps, extend the deadline of a command the
+      engine finds progressing, and route a stall through M7's `conclude_stall`
+      (redacted, persisted under `evidence_dir`, one `StallConcluded`); once the
+      extensions are exhausted the full ladder runs regardless of progress; a
+      vanished process is not concluded; an uninspectable one is concluded with a
+      degraded bundle. `[anti_halting.diagnostics]` is `DiagnosticsConfig` (level,
+      budget, stack samples/window, captures, `store_artifacts`; `artifacts_dir` is
+      `evidence_dir`). The engine (`crates/ah-hang-diag/src/engine/`) runs L0 →
+      L3 within per-level budgets clamped to the incident's hard cap, stops early
+      at 0.9, picks the focus process of the tree, scores EWMA progress over the
+      whole tree plus the command's output, runs only non-destructive runtime
+      probes, and records process tree, descriptors, stacks, sockets, progress and
+      per-level outcomes in the bundle; its progress events are M7
+      `LadderEvent::Escalating` steps. Backends: `MacosBackend` and `LinuxBackend`,
+      `MockBackend` for tests. Built for it on macOS: libproc process inspection
+      in `ah-proc-inspect` (`macos/`: task/thread/FD/socket/pipe reads, process
+      tree, argv, no entitlement), the macOS classifier (`ah-hang-diag/src/macos/`:
+      L0 snapshot, L1 CPU/syscall deltas, L2 `sample(1)` stacks), `sample(1)`
+      stack sampling (`stack/macos/`), libproc sockets (`network/macos/`) and
+      progress signals (`progress/macos/`); confidences per level are documented
+      in `specs/Agent-Anti-Halting.md` § "macOS: confidence by level". The Linux
+      backend compiles for `aarch64-unknown-linux-gnu`; M13 runs it. Each
+      progress sample re-reads the tree, so a build whose compilers are
+      shorter-lived than a level still reads as progressing. A diagnosis that
+      overruns its hard cap by more than a grace period is abandoned and the
+      stall concluded on degraded evidence. `KERN_PROCARGS2` argv is located
+      by XNU's 8-byte padding, so an empty argument can never shift the read
+      into the environment; libproc calls clear `errno` first, CPU ticks are
+      converted with `hw.tbfrequency` (correct under Rosetta), and the wrapping
+      32-bit syscall counters are differenced modulo 2^32. `ah agent evidence
+      show <bundle>` prints the ladder, the progress assessment and what was
+      captured as Agent Harbor's findings, and `--detail` prints the captured
+      process tree, descriptors, stacks, sockets and runtime dumps under the
+      external-input label; `--json` is the whole bundle)
     - [ ] Instantiate `AntiHaltingMonitor` inside `CommandTraceBridge`
       (`crates/ah-agents/src/command_trace_bridge.rs`) and `ah-rest-server` task
       execution (`crates/ah-rest-server/src/executor.rs`), feeding live
@@ -1103,8 +1140,177 @@
 *** Verification
     - test_name: test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process
       description: Spawning a real `ah-hang-diag-fixtures` binary (`hang_stdin_block`, `hang_deadlock`, `hang_busyloop_cpu`) under `AntiHaltingMonitor` invokes `HangDiagnosticEngine`, classifies the hang category with >= required confidence, and writes a redacted `HangEvidenceBundle`
-      status: pending
+      status: passing
+      falsifying_mutation: Starting no engine at the deadline (`spawn_diagnosis` replaced by an error, i.e. concluding without a diagnosis as the stub did): "hang_stdin_block: the deadline starts the engine"; and, separately, not redacting the process tree's argv (`process.cmdline = process.cmdline.clone()` in `redact_evidence_bundle`): "hang_stdin_block: 'ghp_0123456789abcdefghijklmnopqrstuvwxyz' reached the persisted bundle"
       file: crates/ah-command-trace-server/src/anti_halting/tests.rs
+
+    - test_name: test_a_progressing_command_gets_its_deadline_extended
+      description: A real `progress_download` past its deadline is diagnosed as progressing and its deadline extended (a `DeadlineExtended` escalation step), never concluded
+      status: passing
+      falsifying_mutation: Ignoring the engine's progress verdict (`if progress_aware && false` on the `Verdict::Progressing` arm of `finish_diagnosis`): "a progressing command's deadline is extended, not concluded (last action Some(Kill))"
+      file: crates/ah-command-trace-server/src/anti_halting/tests.rs
+
+    - test_name: test_engine_escalates_l0_through_l3_in_order
+      description: With no level confident enough, the engine runs L0, L1, L2 and L3 in order on the focus process and records each level in the bundle
+      status: passing
+      falsifying_mutation: Gating L3 on an existing Network reading only (`BlockedCategory::Network` in the `network_relevant` match): left [(4100, L0), (4100, L1), (4100, L2)] right [(4100, L0), (4100, L1), (4100, L2), (4100, L3)]
+      file: crates/ah-hang-diag/src/engine/tests.rs
+
+    - test_name: test_engine_stops_early_at_sufficient_confidence
+      description: Escalation stops at the first level reaching 0.9; the levels not run are recorded as skipped, not degraded
+      status: passing
+      falsifying_mutation: Dropping the early-stop check in `should_stop` (`if false && report.classification.confidence >= ...`): left [(4100, L0), (4100, L1), (4100, L2), (4100, L3)] right [(4100, L0), (4100, L1)]
+      file: crates/ah-hang-diag/src/engine/tests.rs
+
+    - test_name: test_engine_enforces_the_total_budget
+      description: A platform level overrunning the incident's hard cap stops the ladder: no level starts after the budget is spent, every level budget is clamped to the total, and the bundle says the budget ran out
+      status: passing
+      falsifying_mutation: Not stopping on an exhausted total budget (`if false && total.is_expired()` in `should_stop`): "no level starts once the total budget is gone", left [(4100, L0), (4100, L1), (4100, L2), (4100, L3)] right [(4100, L0), (4100, L1)]
+      file: crates/ah-hang-diag/src/engine/tests.rs
+
+    - test_name: test_engine_marks_degraded_evidence
+      description: The platform's standing limitations and each level's degradation reasons reach the bundle, which is marked degraded
+      status: passing
+      falsifying_mutation: Not recording the backend's standing limitations (`let _ = self.backend.standing_limitations();`): "platform: no wait channels" missing from the bundle's degradation reasons
+      file: crates/ah-hang-diag/src/engine/tests.rs
+
+    - test_name: test_engine_reports_progressing_instead_of_concluding
+      description: A progress-aware diagnosis of a command doing I/O ends with `Verdict::Progressing` after L1; the same command without progress awareness runs the full ladder
+      status: passing
+      falsifying_mutation: Ignoring the progress scorer at L1 (`if request.progress_aware && active`): left [(4100, L0), (4100, L1), (4100, L2)] right [(4100, L0), (4100, L1)]
+      file: crates/ah-hang-diag/src/engine/tests.rs
+
+    - test_name: test_macos_engine_classifies_hang_stdin_block_as_interactive
+      description: The whole macOS ladder classifies `hang_stdin_block` on a pty as `Interactive` with >= 0.9 (L2 `read()` frame + terminal stdin)
+      status: passing
+      falsifying_mutation: Disabling the L2 `read()` rule (`matches!(a, ThreadActivity::Read(_)) && false` in `classify_stacks`): "hang_stdin_block: confidence 0.70000005 below the documented macOS minimum 0.9"
+      file: crates/ah-hang-diag/src/engine/tests_macos.rs
+
+    - test_name: test_macos_engine_classifies_hang_deadlock
+      description: The macOS ladder classifies `hang_deadlock` as `DeadlockOrContention` with >= 0.85 (two threads in `__psynch_mutexwait`)
+      status: passing
+      falsifying_mutation: Reading `__psynch_mutexwait` as a condition wait instead of a lock wait in `thread_activity`: "hang_deadlock: confidence 0.6 below the documented macOS minimum 0.85"
+      file: crates/ah-hang-diag/src/engine/tests_macos.rs
+
+    - test_name: test_macos_engine_classifies_hang_busyloop_cpu
+      description: The macOS ladder classifies `hang_busyloop_cpu` as `BusyLoop` with >= 0.9 (identical stacks at ~100% CPU)
+      status: passing
+      falsifying_mutation: Never applying stack similarity to the hot thread (`if fraction >= 5.0`): "hang_busyloop_cpu: confidence 0.8 below the documented macOS minimum 0.9"
+      file: crates/ah-hang-diag/src/engine/tests_macos.rs
+
+    - test_name: test_macos_engine_classifies_hang_busyloop_sleep
+      description: The macOS ladder classifies the polling `hang_busyloop_sleep` as `BusyLoop` with >= 0.7
+      status: passing
+      falsifying_mutation: Raising `POLLING_SYSCALL_RATE` from 5 to 5000 syscalls/s: left WaitingForEvent right BusyLoop
+      file: crates/ah-hang-diag/src/engine/tests_macos.rs
+
+    - test_name: test_macos_engine_classifies_hang_network_connect
+      description: The macOS ladder classifies `hang_network_connect` as `Network` with >= 0.85 from the `SYN_SENT` socket (stopping at L1)
+      status: passing
+      falsifying_mutation: Misdecoding the TCP state in `socket_info::decode` (`tcpsi_flags` read as the state): "hang_network_connect: confidence 0.8 below the documented macOS minimum 0.85" (a mutation of the L0 `SYN_SENT` rule alone does not falsify it: L2's `__connect` frame and L3's socket table each still find it)
+      file: crates/ah-hang-diag/src/engine/tests_macos.rs
+
+    - test_name: test_macos_engine_classifies_hang_network_recv
+      description: The macOS ladder classifies `hang_network_recv` as `Network` with >= 0.8 (blocked in `__recvfrom` on an idle established connection)
+      status: passing
+      falsifying_mutation: Reading `__recvfrom` as executing code in `thread_activity`: "hang_network_recv: confidence 0.65000004 below the documented macOS minimum 0.8"
+      file: crates/ah-hang-diag/src/engine/tests_macos.rs
+
+    - test_name: test_macos_engine_classifies_hang_pipe_read
+      description: The macOS ladder classifies `hang_pipe_read` as `WaitingForEvent` with >= 0.8 (blocked in `read()` holding only an empty self-fed pipe)
+      status: passing
+      falsifying_mutation: Disabling the L2 `read()` rule: "hang_pipe_read: confidence 0.6 below the documented macOS minimum 0.8"
+      file: crates/ah-hang-diag/src/engine/tests_macos.rs
+
+    - test_name: test_macos_engine_progress_compile_is_not_hung
+      description: `progress_compile` is diagnosed as progressing (file I/O), not stalled
+      status: passing
+      falsifying_mutation: Dropping I/O bytes from the tree progress (`let _ = before.io_bytes;` in `TreeProgress::sample`): "progress_compile is making progress and must not be concluded stalled, but the verdict was Stalled (BUSY at 0.75)"
+      file: crates/ah-hang-diag/src/engine/tests_macos.rs
+
+    - test_name: test_macos_engine_progress_download_is_not_hung
+      description: `progress_download` is diagnosed as progressing (it writes what it receives), not stalled
+      status: passing
+      falsifying_mutation: The same I/O mutation: "progress_download is making progress and must not be concluded stalled, but the verdict was Stalled (NET at 0.85)"
+      file: crates/ah-hang-diag/src/engine/tests_macos.rs
+
+    - test_name: test_macos_engine_without_sample_tool_is_degraded_not_failed
+      description: Without `sample(1)`, L2 is recorded as unavailable (degraded), the classification rests on L0/L1 with the lower confidence they support, and no stacks are claimed
+      status: passing
+      falsifying_mutation: Failing L2 instead of degrading it (`return Err(DiagError::InspectionError(..))` on a `sample` error in `MacosSession::level2`): "a missing sample(1) degrades L2 instead of failing it; reasons were [..., 'L2 failed: inspection error: sample(1) is not available at /nonexistent/ah-hang-diag/sample']"
+      file: crates/ah-hang-diag/src/engine/tests_macos.rs
+
+    - test_name: test_macos_l1_separates_spinning_polling_and_quiescent
+      description: macOS L1's two snapshots classify a user-space spin, a polling loop and a quiescent terminal wait differently, with honestly modest confidences
+      status: passing
+      falsifying_mutation: `QUIET_SYSCALL_RATE` set to 0 (no spin is ever quiet enough): left Unknown right BusyLoop
+      file: crates/ah-hang-diag/src/macos/tests.rs
+
+    - test_name: test_sample_tool_fallback
+      description: Without a task port the macOS stack sampler uses `sample(1)`, and the blocked thread's innermost frame is `read`
+      status: passing
+      falsifying_mutation: Returning sampled paths root-first (dropping `frames.reverse()` in `leaf_paths`): "the main thread is blocked in read()", left Some("start") right Some("read")
+      file: crates/ah-hang-diag/src/macos/tests.rs
+
+    - test_name: test_redact_engine_evidence
+      description: The engine-captured parts of a bundle are redacted: process-tree argv, credential-file paths, runtime dumps and level outcomes
+      status: passing
+      falsifying_mutation: Not redacting runtime diagnostics (`let _ = &diagnostic.content;`): "hunter2 survived redaction"
+      file: crates/ah-hang-diag/src/evidence/redaction.rs
+
+    - test_name: test_macos_task_info
+      description: macOS task info reports CPU time in nanoseconds (Mach ticks converted), syscall counts, memory and threads
+      status: passing
+      falsifying_mutation: Not converting `pti_total_user` from Mach ticks: "≥100ms of CPU (in ns, not Mach ticks) was burned, got 3984150"
+      file: crates/ah-proc-inspect/src/macos/tests.rs
+
+    - test_name: test_macos_fd_enumeration
+      description: macOS descriptor enumeration classifies a regular file, a pipe with its buffered bytes and a pty slave as a terminal
+      status: passing
+      falsifying_mutation: Not recognising `/dev/ttys*` as terminals (`starts_with("/dev/ttyX")`): "a pty slave is a terminal"
+      file: crates/ah-proc-inspect/src/macos/tests.rs
+
+    - test_name: test_macos_socket_inspection
+      description: macOS socket inspection reports TCP states, both endpoints and unread receive-queue bytes
+      status: passing
+      falsifying_mutation: Not converting ports from network byte order: left Some("127.0.0.1:29167") right Some("127.0.0.1:61297")
+      file: crates/ah-proc-inspect/src/macos/tests.rs
+
+    - test_name: test_macos_process_tree
+      description: The macOS process tree contains a shell's children with their argv, root first
+      status: passing
+      falsifying_mutation: Filtering every child pid out of `child_pids`: "the shell and its two sleeps"
+      file: crates/ah-proc-inspect/src/macos/tests.rs
+
+    - test_name: test_macos_no_entitlement_graceful
+      description: Without the debugger entitlement another user's process (launchd) is described through the uid-free short info, and refused reads are `PermissionDenied`
+      status: passing
+      falsifying_mutation: Propagating the refusal instead of degrading in `get_process_info`: "degraded launchd info: PermissionDenied('PROC_PIDTASKALLINFO for pid 1: the kernel only describes processes of the caller's effective uid (errno 1)')"
+      file: crates/ah-proc-inspect/src/macos/tests.rs
+
+    - test_name: test_engine_progress_follows_short_lived_children
+      description: Progress is measured on the tree as it is at each sample — a build whose children each live shorter than a level (all of L0's children gone by L1) is found progressing through the children that replaced them, not concluded stalled
+      status: passing
+      falsifying_mutation: Sampling only the pids L0 saw (`refresh_tree_pids` returning at once): "the replacement children's writes are the tree's progress"
+      file: crates/ah-hang-diag/src/engine/tests.rs
+
+    - test_name: test_an_overrunning_diagnosis_is_abandoned_and_concluded
+      description: A diagnosis whose platform level never returns is abandoned once it overruns the engine's hard cap by the grace period, and the stall is concluded once on a degraded bundle saying so — never left unconcluded
+      status: passing
+      falsifying_mutation: Never abandoning an overrunning diagnosis (`if false && diagnosis.started_at.elapsed() > diagnosis.abandon_after` in `poll_diagnosis`): after 20 s the only check result was `TriggerDiagnosis`, "the stall was concluded: [HangCheckResult { ... action: TriggerDiagnosis, conclusion: None }]"
+      file: crates/ah-command-trace-server/src/anti_halting/tests.rs
+
+    - test_name: test_macos_process_args_exclude_environment
+      description: `KERN_PROCARGS2` yields argv and never the environment — also for a process started with an empty `argv[0]`, where a parser that skips NULs to find argv reads an environment string in place of each empty argument
+      status: passing
+      falsifying_mutation: Locating argv by skipping NUL bytes after the executable path instead of by XNU's 8-byte padding: left ["34", "ACLOCAL_PATH=/nix/store/…"] right ["", "34"] (and `empty_arguments_do_not_shift_the_read_into_the_environment`: left ["30", "AH_SECRET=ghp_leak_me"] right ["", "30"])
+      file: crates/ah-proc-inspect/src/macos/tests.rs
+
+    - test_name: the_captured_state_is_detail_under_the_external_label
+      description: `ah agent evidence show` prints the engine's ladder, progress assessment and capture summary as Agent Harbor's findings by default, keeps the captured process state (argv, descriptors, stacks, sockets, runtime dumps) behind `--detail` and under the external-input label, strips terminal control sequences and cuts long dumps
+      status: passing
+      falsifying_mutation: Rendering the captured state without `--detail` (`if true` around `render_captured_state`): `"approve the force-push" is behind --detail`; the CLI-level `test_a_stall_evidence_pointer_resolves_through_the_cli` (crates/ah-cli/tests/inbound_retrieval.rs, which also asserts `--detail` shows the monitor-redacted process tree and `--json` the engine sections) fails the same way: `"init.js" is behind --detail`
+      file: crates/ah-cli/src/agent/evidence.rs
 
     - test_name: test_command_trace_bridge_drives_monitor_and_emits_resume_confirmed
       description: Streaming `CommandStart` -> stall intervention -> qualifying `CommandEnd { exit_code: 0 }` through `CommandTraceBridge` opens a `StallIncident` and emits `SessionEvent::AntiHaltingResumeConfirmed`, incrementing the `anti_halting` counter in `PreventedHaltsDerivation`

@@ -609,6 +609,9 @@ ah-manager-agent = { workspace = true }
 # `ah-migrate` converges, through the platform's restricted-login fixtures.
 ah-migrate = { path = "../ah-migrate" }
 ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
+# Agent Notification Channel M10: `ah agent evidence show` tests build the
+# process tree and descriptors the `HangDiagnosticEngine` records in a bundle.
+ah-proc-inspect = { workspace = true }
 # SSH-Remote-Sessions M4 e2e: the local sshd loopback fixture
 # (`ah_remote_exec::test_support::LocalSshd`) and the deployable daemon binary
 # (`ah-remote-session-daemon`, located in target/ at test time).

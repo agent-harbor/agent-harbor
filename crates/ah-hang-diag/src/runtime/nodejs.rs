@@ -134,6 +134,20 @@ impl RuntimeProbe for NodeJsProbe {
         // Use the platform-specific capture implementation
         capture_nodejs_diagnostic(pid, timeout)
     }
+
+    /// `SIGUSR2` terminates a Node.js process unless it was started with
+    /// `--report-on-signal` and no other `--report-signal`
+    /// (<https://nodejs.org/api/report.html>). Only the command line is
+    /// visible to the engine (it never reads a process's environment), so a
+    /// `NODE_OPTIONS`-enabled report does not count.
+    fn capture_is_safe(&self, process: &ProcessInfo) -> bool {
+        self.detect(process)
+            && process.cmdline.iter().any(|arg| arg == "--report-on-signal")
+            && process
+                .cmdline
+                .iter()
+                .all(|arg| !arg.starts_with("--report-signal") || arg == "--report-signal=SIGUSR2")
+    }
 }
 
 /// Platform-specific capture implementation for Unix systems.

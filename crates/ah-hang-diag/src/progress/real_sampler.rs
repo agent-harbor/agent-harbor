@@ -17,8 +17,9 @@
 //! - `/proc/[pid]/io` - I/O bytes (read_bytes + write_bytes)
 //! - `/proc/[pid]/syscall` - Current syscall state
 //!
-//! On non-Linux platforms, the sampler falls back to a stub implementation
-//! that returns `SamplerError::MetricNotAvailable`.
+//! On macOS it delegates to [`super::MacosProgressSampler`] (libproc task
+//! counters and `proc_pid_rusage`). On other platforms it returns
+//! `SamplerError::MetricNotAvailable`.
 //!
 //! # Degraded Mode
 //!
@@ -90,11 +91,16 @@ impl ProgressSampler for RealSampler {
             self.sample_linux(pid)
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            super::macos::MacosProgressSampler::new().sample(pid)
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = pid;
             Err(SamplerError::MetricNotAvailable(
-                "RealSampler is only supported on Linux".to_string(),
+                "RealSampler is only supported on Linux and macOS".to_string(),
             ))
         }
     }
@@ -325,17 +331,17 @@ mod tests {
         // Use a very high PID that's unlikely to exist
         let result = sampler.sample(u32::MAX - 1);
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert!(
             matches!(result, Err(SamplerError::ProcessNotFound(_))),
             "Expected ProcessNotFound, got {:?}",
             result
         );
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         assert!(
             matches!(result, Err(SamplerError::MetricNotAvailable(_))),
-            "Expected MetricNotAvailable on non-Linux, got {:?}",
+            "Expected MetricNotAvailable on this platform, got {:?}",
             result
         );
     }

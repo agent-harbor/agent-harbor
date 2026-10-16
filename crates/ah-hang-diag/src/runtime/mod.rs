@@ -181,6 +181,18 @@ impl RuntimeProbeRegistry {
     /// # Returns
     ///
     /// A vector of results from all matching probes.
+    /// The probes that apply to `process` **and** are safe to run on it
+    /// unattended ([`RuntimeProbe::capture_is_safe`]).
+    pub fn safe_probes_for<'a>(
+        &'a self,
+        process: &'a ProcessInfo,
+    ) -> impl Iterator<Item = &'a dyn RuntimeProbe> + 'a {
+        self.probes
+            .iter()
+            .filter(move |probe| probe.detect(process) && probe.capture_is_safe(process))
+            .map(|probe| probe.as_ref())
+    }
+
     pub fn capture_all(
         &self,
         pid: u32,

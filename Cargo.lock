@@ -1228,6 +1228,7 @@ dependencies = [
  "ah-passthrough-protocol",
  "ah-platform-api",
  "ah-proc-contain",
+ "ah-proc-inspect",
  "ah-project-materializer",
  "ah-recorder",
  "ah-remote-exec",
@@ -1523,6 +1524,7 @@ dependencies = [
  "ah-cmdtrace-allowlist",
  "ah-command-trace-proto",
  "ah-hang-diag",
+ "ah-hang-diag-fixtures",
  "ah-ipc",
  "ah-loop-detector",
  "ah-output-guard",
@@ -2222,6 +2224,7 @@ dependencies = [
 name = "ah-hang-diag"
 version = "0.6.12"
 dependencies = [
+ "ah-hang-diag-fixtures",
  "ah-proc-inspect",
  "chrono",
  "inotify",
