@@ -85,6 +85,45 @@ pub async fn drain_once_budgeted(
     gateway_node: &str,
     budget: Option<&ConnectionBudget>,
 ) -> usize {
+    drain_pass(pool, presence, gateway_node, budget, false).await
+}
+
+/// One drain pass of the production worker loop
+/// ([`spawn_command_dispatch_worker`]): like [`drain_once_budgeted`], except
+/// that a long-running command ([`is_long_running`]) is delivered on a task of
+/// its own, so it never holds up the commands behind it.
+///
+/// Before this, the loop delivered every command in turn and waited for each
+/// result. An `ExecuteAgent` answers when its agent exits, hours later, so
+/// every other command for every executor this gateway serves waited behind
+/// it: a hosted task's workspace operations, its sub-sessions' launches, and
+/// the manager harness's own SDK calls into its task's state.
+pub async fn drain_once_concurrent(
+    pool: &AnyPool,
+    presence: &ExecutorPresenceRegistry,
+    gateway_node: &str,
+    budget: Option<&ConnectionBudget>,
+) -> usize {
+    drain_pass(pool, presence, gateway_node, budget, true).await
+}
+
+/// Whether a command is delivered on a task of its own by
+/// [`drain_once_concurrent`]: the verbs that answer only when an agent run
+/// ends.
+pub fn is_long_running(request: &PullRpcRequest) -> bool {
+    matches!(
+        request,
+        PullRpcRequest::ExecuteAgent { .. } | PullRpcRequest::AwaitAgentResult { .. }
+    )
+}
+
+async fn drain_pass(
+    pool: &AnyPool,
+    presence: &ExecutorPresenceRegistry,
+    gateway_node: &str,
+    budget: Option<&ConnectionBudget>,
+    detach_long_running: bool,
+) -> usize {
     let _permit = match budget {
         Some(b) => match b.acquire(Workload::CommandWorker).await {
             Ok(p) => Some(p),
@@ -108,7 +147,7 @@ pub async fn drain_once_budgeted(
                 break;
             }
         };
-        dispatch_claimed_command(pool, presence, gateway_node, &claimed).await;
+        dispatch_claimed(pool, presence, gateway_node, &claimed, detach_long_running).await;
         dispatched += 1;
     }
     dispatched
@@ -134,6 +173,101 @@ pub async fn dispatch_claimed_command(
     gateway_node: &str,
     cmd: &ClaimedCommand,
 ) {
+    dispatch_claimed(pool, presence, gateway_node, cmd, false).await;
+}
+
+/// The interval at which a long-running command's claim is renewed while it is
+/// in flight: well inside [`CLAIM_TTL_SECS`].
+const CLAIM_RENEWAL_INTERVAL: Duration = Duration::from_secs(20);
+
+async fn dispatch_claimed(
+    pool: &AnyPool,
+    presence: &ExecutorPresenceRegistry,
+    gateway_node: &str,
+    cmd: &ClaimedCommand,
+    detach_long_running: bool,
+) {
+    let Some((conn, fencing, request)) = prepare_dispatch(pool, presence, gateway_node, cmd).await
+    else {
+        return;
+    };
+    if detach_long_running && is_long_running(&request) {
+        let pool = pool.clone();
+        let gateway_node = gateway_node.to_string();
+        let cmd = cmd.clone();
+        tokio::spawn(async move {
+            // Renew the claim for as long as the call is in flight, so no peer
+            // reclaims and redelivers a command this live gateway is still
+            // delivering; if this gateway dies, renewal stops and the claim
+            // expires as before.
+            let renewal = {
+                let pool = pool.clone();
+                let gateway_node = gateway_node.clone();
+                let command_id = cmd.command_id.clone();
+                async move {
+                    let store = CommandStore::new(&pool);
+                    let mut ticker = tokio::time::interval(CLAIM_RENEWAL_INTERVAL);
+                    ticker.tick().await;
+                    loop {
+                        ticker.tick().await;
+                        match store.renew_claim(&command_id, &gateway_node, CLAIM_TTL_SECS).await {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                warn!(
+                                    command_id = %command_id,
+                                    "M5: an in-flight command's claim is no longer this gateway's; \
+                                     stopping its renewal"
+                                );
+                                return;
+                            }
+                            Err(err) => warn!(
+                                command_id = %command_id,
+                                error = %err,
+                                "M5: could not renew an in-flight command's claim"
+                            ),
+                        }
+                    }
+                }
+            };
+            let delivery = deliver(&pool, &gateway_node, &cmd, &conn, fencing, &request);
+            tokio::pin!(delivery);
+            tokio::select! {
+                () = &mut delivery => {}
+                () = renewal => {
+                    // The claim is gone. Keep waiting for this delivery's
+                    // result rather than cancel the stream from this side;
+                    // its terminal write is fenced on the claim and becomes a
+                    // no-op.
+                    (&mut delivery).await;
+                }
+            }
+        });
+        return;
+    }
+    deliver(pool, gateway_node, cmd, &conn, fencing, &request).await;
+}
+
+fn fencing_for(cmd: &ClaimedCommand) -> RpcFencing {
+    RpcFencing {
+        cell_id: cmd.cell_id.clone(),
+        org_id: cmd.org_id.clone(),
+        shard_id: cmd.shard_id.clone(),
+        shard_epoch: cmd.shard_epoch,
+        // The command_id IS the operation identity carried on the RPC so the
+        // executor journal de-dupes a redelivery of the SAME command.
+        operation_id: cmd.command_id.clone(),
+    }
+}
+
+/// Resolve the connection a claimed command is delivered over, build its
+/// request, and mark it `sent`; `None` when it cannot be delivered now (the
+/// failure is already recorded).
+async fn prepare_dispatch(
+    pool: &AnyPool,
+    presence: &ExecutorPresenceRegistry,
+    gateway_node: &str,
+    cmd: &ClaimedCommand,
+) -> Option<(quinn::Connection, RpcFencing, PullRpcRequest)> {
     let store = CommandStore::new(pool);
 
     // Read the command's own organization's connection and the tenant bound
@@ -177,7 +311,7 @@ pub async fn dispatch_claimed_command(
                 gateway_node,
             )
             .await;
-        return;
+        return None;
     };
 
     if let Some(org_id) = connection_tenant {
@@ -205,7 +339,7 @@ pub async fn dispatch_claimed_command(
                     gateway_node,
                 )
                 .await;
-            return;
+            return None;
         }
     }
 
@@ -227,19 +361,11 @@ pub async fn dispatch_claimed_command(
                     gateway_node,
                 )
                 .await;
-            return;
+            return None;
         }
     };
 
-    let fencing = RpcFencing {
-        cell_id: cmd.cell_id.clone(),
-        org_id: cmd.org_id.clone(),
-        shard_id: cmd.shard_id.clone(),
-        shard_epoch: cmd.shard_epoch,
-        // The command_id IS the operation identity carried on the RPC so the
-        // executor journal de-dupes a redelivery of the SAME command.
-        operation_id: cmd.command_id.clone(),
-    };
+    let fencing = fencing_for(cmd);
 
     // Mark sent BEFORE the wire call: a crash after this leaves the command in
     // `sent`; its claim expires and a peer reclaims + redelivers, and the
@@ -254,8 +380,20 @@ pub async fn dispatch_claimed_command(
         shard_epoch = cmd.shard_epoch,
         "M5: dispatching command over owned QUIC connection (fenced)"
     );
+    Some((conn, fencing, request))
+}
 
-    match unary_call_fenced(&conn, fencing, &request).await {
+/// Deliver a prepared command over `conn` and record its result.
+async fn deliver(
+    pool: &AnyPool,
+    gateway_node: &str,
+    cmd: &ClaimedCommand,
+    conn: &quinn::Connection,
+    fencing: RpcFencing,
+    request: &PullRpcRequest,
+) {
+    let store = CommandStore::new(pool);
+    match unary_call_fenced(conn, fencing, request).await {
         Ok(PullRpcResponse::Error(err)) if err.code == STALE_EPOCH_CODE => {
             // The executor rejected the command as stale-owner: this gateway is
             // no longer authoritative for that shard's epoch. Terminal — never
@@ -450,7 +588,7 @@ pub fn spawn_command_dispatch_worker(
         let mut purge_counter = 0u64;
         loop {
             ticker.tick().await;
-            let n = drain_once_budgeted(&pool, &presence, &gateway_node, budget.as_deref()).await;
+            let n = drain_once_concurrent(&pool, &presence, &gateway_node, budget.as_deref()).await;
             if n > 0 {
                 info!(
                     dispatched = n,
