@@ -4980,6 +4980,10 @@ not a marketplace-specific RPC.
   authoritative contract — headers, canonical signing string with a test
   vector, retry deduplication, sender verification — is
   [Communication-Channels.md §"The inbound message API"](../Communication-Channels.md#inbound-email-agent-mailboxes).
+- ☐ `/api/v1/login-mailboxes` (planned, Inbound Email M3B, draft awaiting review) → owner-scoped
+  login mailboxes: mint / list / rotate / revoke an account's inbound login address, open a pending
+  login by sender profile, take its link or code once, close it. User sessions only. Contract:
+  [Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](../Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point).
 
 ### Authentication Examples
 
