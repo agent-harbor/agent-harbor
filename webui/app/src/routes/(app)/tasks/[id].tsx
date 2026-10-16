@@ -527,6 +527,15 @@ async function fetchChatHistorySessions(
   }
 }
 
+/** Decode a percent-encoded route segment once; a malformed encoding is returned unchanged. */
+function decodeRouteSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
 async function fetchChatHistorySessionDetail(
   sessionId: string,
 ): Promise<ChatHistorySessionDetailDto | null> {
@@ -1177,8 +1186,12 @@ function TaskDetailsPageInner() {
   createEffect(() => {
     if (!clientMounted()) return;
     const explicitChatId = selectedChatSessionId();
-    const fallbackRouteId =
+    // The router hands us the path segment still percent-encoded, so a chat id
+    // such as `gemini%3Aalice%40example.com%3A…` (the form deep links produce)
+    // must be decoded once before it is re-encoded for the API call.
+    const routeId =
       !explicitChatId && task() == null && !taskDetailsResolving() ? browserTaskId() : undefined;
+    const fallbackRouteId = routeId === undefined ? undefined : decodeRouteSegment(routeId);
     const targetId = explicitChatId ?? fallbackRouteId;
     if (!targetId) {
       setActiveChatSession(null);
