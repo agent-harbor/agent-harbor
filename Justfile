@@ -1068,7 +1068,10 @@ test-ah-cli-integration-linux *args: clean-ci-skipped-tests
 # current cgroup is already writable (an AH sandbox, a delegated scope). They
 # fail, never skip, without these, so they run where ci.yml verifies them: the
 # `sandbox-isolation` job (Linux).
-test-sandboxed-session-suites-linux *args: clean-ci-skipped-tests
+# No `clean-ci-skipped-tests` here: it runs after `test-sandbox-isolation` in the
+# same CI job, and wiping the root records would drop that step's skips before
+# the job uploads them.
+test-sandboxed-session-suites-linux *args:
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test sub_session_reporting --test sandbox_repository_boundary -E "(binary(sub_session_reporting) & test(/sandbox/)) | (binary(sandbox_repository_boundary) & not test(/^({{SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS}})$/))" {{args}}'
 
 # The ZFS-only `sandbox_repository_boundary` tests, for a host with a ZFS pool
@@ -2948,8 +2951,8 @@ mutants-sandbox-isolation *args:
 # cgroup delegation, a helper binary) is missing. See
 # docs/Sandbox-Isolation-Testing.md.
 test-sandbox-isolation *args: build-sandbox-isolation-tests
-    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs -p sandbox-core -p sandbox-integration {{args}}
-    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p ah-cli --test sandbox_isolation_linux --test sandbox_jobs_rest {{args}}
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs -p sandbox-core -p sandbox-integration {{args}}
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p ah-cli --test sandbox_isolation_linux --test sandbox_jobs_rest {{args}}
 
 # Build debugging enforcement test binaries (debugging_test_orchestrator, ptrace_tester, process_visibility_tester, mount_test)
 build-debugging-test-binaries:

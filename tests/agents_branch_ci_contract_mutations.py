@@ -38,10 +38,11 @@ JUSTFILE = "Justfile"
 WRAPPER = "scripts/in-delegated-cgroup.sh"
 PREREQS = "scripts/check-sandbox-isolation-prereqs.sh"
 DOC = contract.ZFS_DOC
+DEPLOY_SITES = ".github/workflows/deploy-sites.yml"
 
 # Everything the contract reads, relative to the repository root.
 FIXTURE_FILES = (
-    CI, NIX_CI, DURABLE_HA, JUSTFILE, WRAPPER, PREREQS, DOC,
+    CI, NIX_CI, DURABLE_HA, JUSTFILE, WRAPPER, PREREQS, DOC, DEPLOY_SITES,
     "tests/agents-branch-ci-contract-test",
     *(f"crates/ah-cli/tests/{suite}.rs" for suite in contract.HOSTED_SUITES + ("sandbox_repository_boundary",)),
 )
@@ -208,6 +209,22 @@ MUTATIONS: dict[str, tuple[str, str, str]] = {
         "    needs: [test, sandbox-isolation]\n",
         "    needs: [test]\n",
     ),
+    # -- deploys and skip records --
+    "deploys-follow-agents-ci-again": (
+        DEPLOY_SITES,
+        "    branches-ignore: [agents]\n",
+        "    branches: [dev, '**']\n",
+    ),
+    "isolation-skips-land-in-the-crate-dir": (
+        JUSTFILE,
+        '    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs',
+        '    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs',
+    ),
+    "sandboxed-suites-wipe-the-isolation-skips": (
+        JUSTFILE,
+        "test-sandboxed-session-suites-linux *args:\n",
+        "test-sandboxed-session-suites-linux *args: clean-ci-skipped-tests\n",
+    ),
     # -- recipes and the ZFS list --
     "zfs-recipe-without-the-cgroup-wrapper": (
         JUSTFILE,
@@ -216,8 +233,8 @@ MUTATIONS: dict[str, tuple[str, str, str]] = {
     ),
     "sandboxed-recipe-without-the-cgroup-wrapper": (
         JUSTFILE,
-        'test-sandboxed-session-suites-linux *args: clean-ci-skipped-tests\n    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c',
-        'test-sandboxed-session-suites-linux *args: clean-ci-skipped-tests\n    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c',
+        'test-sandboxed-session-suites-linux *args:\n    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c',
+        'test-sandboxed-session-suites-linux *args:\n    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c',
     ),
     "zfs-list-excludes-one-more-test": (
         JUSTFILE,

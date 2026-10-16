@@ -53,7 +53,10 @@ on:
   workflow_run:
     workflows: ['CI']
     types: [completed]
-    branches: [dev, '**']
+    # Every branch except `agents`: CI runs on each push to `agents` (one run per
+    # commit), and a site build with deploy secrets per agents commit is cost and
+    # side effect without a reader. Promotion PRs and `dev` still deploy.
+    branches-ignore: [agents]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}

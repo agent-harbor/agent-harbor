@@ -662,6 +662,26 @@ class Contract:
                 f"contract wrapper must execute {checker} and propagate failure",
             )
 
+    def check_deploys_and_skip_records(self) -> None:
+        """Pushes to `agents` must not start site deploys, and the isolation job's
+        skip records must reach the artifact it uploads."""
+        deploy = self.load("deploy-sites.yml")
+        run = deploy["on"].get("workflow_run")
+        require(isinstance(run, dict), "deploy-sites.yml: workflow_run trigger missing")
+        require("branches" not in run, "deploy-sites.yml: workflow_run must not use a branches allow-list (`**` lets every agents CI run deploy)")
+        require(run.get("branches-ignore") == ["agents"], "deploy-sites.yml: workflow_run must ignore exactly the agents branch")
+        parsed = subprocess.run(
+            [self.just, "--justfile", str(self.root / "Justfile"), "--dump", "--dump-format", "json"],
+            check=True, text=True, encoding="utf-8", capture_output=True, timeout=30,
+        )
+        recipes = json.loads(parsed.stdout)["recipes"]
+        isolation = self.recipe(recipes, "test-sandbox-isolation").splitlines()
+        require(isolation and all(line.startswith('CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" ') for line in isolation),
+                "test-sandbox-isolation: every run must set CI_SKIP_TRACKER_WORKSPACE_ROOT, or its skip records land in the crate directory the upload never reads")
+        deps = [d["recipe"] for d in recipes["test-sandboxed-session-suites-linux"].get("dependencies", [])]
+        require("clean-ci-skipped-tests" not in deps,
+                "test-sandboxed-session-suites-linux: must not clean skip records — it runs after test-sandbox-isolation in the same job")
+
     def run(self) -> None:
         ci = self.check_triggers("ci.yml", push=["agents"], pull_request=["dev", "agents"])
         self.check_triggers("nix-ci.yml", push=["dev"], pull_request=["dev", "agents"])
@@ -678,6 +698,7 @@ class Contract:
         self.check_docs()
         self.check_cgroup_wrapper()
         self.check_prereqs()
+        self.check_deploys_and_skip_records()
 
 
 def scratch_parent(root: Path) -> Path:
