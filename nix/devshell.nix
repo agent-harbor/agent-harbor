@@ -700,6 +700,20 @@
 
         export PATH="$_ah_repo_root/dev-bin:$PATH:$CARGO_TARGET_DIR/debug"
 
+        # Put NixOS's setuid wrappers ahead of everything. On NixOS `sudo`,
+        # `mount`, `umount` and `fusermount3` exist twice — the plain store
+        # binary and the setuid wrapper in /run/wrappers/bin — and only the
+        # wrapper can escalate. A host whose login PATH lacks that directory
+        # (our self-hosted CI runners) inherits the ordering into this shell and
+        # into every `just` recipe, and the failures are opaque:
+        #   fusermount3: mount failed: Permission denied
+        #   sudo: /run/current-system/sw/bin/sudo must be owned by uid 0 ...
+        # That is what made the `fuse-harness` CI job fail while the same
+        # harness passed in a developer shell. Nineteen fuse/pjdfstest scripts
+        # shell out to `sudo`, so fix it once here rather than in each.
+        # Idempotent, and a no-op off NixOS where the directory is absent.
+        source "$_ah_repo_root/scripts/lib/suid-wrappers-path.sh"
+
         # libclang for bindgen (used by whisper-rs-sys in ah-voice)
         export LIBCLANG_PATH="${pkgs.llvmPackages.libclang.lib}/lib"
         export ORT_LIB_LOCATION="${pkgs.onnxruntime}/lib"

@@ -6,6 +6,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# shellcheck source=scripts/lib/fuse-host-processes.sh
+source "$SCRIPT_DIR/lib/fuse-host-processes.sh"
 LOG_ROOT="$REPO_ROOT/logs"
 TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 RUN_DIR="$LOG_ROOT/fuse-mount-concurrent-$TIMESTAMP"
@@ -42,7 +45,10 @@ wait_for_mount_state() {
 }
 
 agentharborfs_pids() {
-  pgrep -f agentharborfs-fuse-host || true
+  # Precise: argv[0] must be the binary. A bare `pgrep -f` also matches
+  # `cargo nextest ... --exclude agentharborfs-fuse-host`, which wedged this
+  # harness whenever such a job ran alongside it.
+  agentharborfs_host_pids
 }
 
 ensure_no_agentharborfs_processes() {

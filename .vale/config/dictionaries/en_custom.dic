@@ -1,4 +1,4 @@
-3036
+3044
 "fa\xE7ade"
 "Fran\xE7ois"
 AAAAC
@@ -285,6 +285,7 @@ callsite
 callsites
 camelCase
 cand
+canmount
 canonicalised
 canonicalises
 capamb
@@ -544,6 +545,7 @@ defstructs
 defun
 delayacct
 delaycompress
+delegatable
 deletability
 Deliverables
 demuxed
@@ -862,6 +864,7 @@ Forgejo
 forkable
 forkpty
 formedness
+FOWNER
 fpath
 fprintf
 Framelink
@@ -1229,6 +1232,7 @@ kimi
 kimicode
 Kiro
 kmem
+kmod
 Kojima
 Kolla
 kprobe
@@ -1646,6 +1650,7 @@ NSAccessibility
 nscd
 nsec
 nsenter
+nsfile
 NSIS
 nsjail
 nspanel
@@ -2749,6 +2754,7 @@ unvalidated
 unviable
 unwired
 unwritable
+unzone
 unzoom
 unzoomed
 Uocm
@@ -3026,6 +3032,7 @@ ZDOTDIR
 zellij
 zeroization
 zeroize
+zfsprops
 zfsutils
 zhao
 zmouse
