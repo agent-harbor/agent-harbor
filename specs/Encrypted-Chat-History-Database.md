@@ -2,7 +2,41 @@
 
 **Status:** Draft / Foundational Implementation  
 **Primary Crates:** `ah-local-db` (`chat_history`), `ah-config-types` (`ask`), `ah-vault-crypto`, `ah-vault`, `ah-rest-server` (`handlers::chat_history`), `ah-cli` (`ask`, `threads`, `cloud_coding`)  
-**Related Specs:** [`Federated-Session-Search.md`](./Federated-Session-Search.md), [`Semantic-Index.md`](./Semantic-Index.md), [`ah-agent-record.md`](./ah-agent-record.md), [`WebUI-PRD.md`](./WebUI-PRD.md), [`Slint-Tier1-Launcher-PRD.md`](./Slint-Tier1-Launcher-PRD.md)
+**Related Specs:** [`Federated-Session-Search.md`](./Federated-Session-Search.md), [`Semantic-Index.md`](./Semantic-Index.md), [`ah-agent-record.md`](./ah-agent-record.md), [`WebUI-PRD.md`](./WebUI-PRD.md), [`Slint-Tier1-Launcher-PRD.md`](./Slint-Tier1-Launcher-PRD.md), [`Sensitive-Data-Sources.md`](./Sensitive-Data-Sources.md) (who may read this data)
+
+## Implementation Status
+
+| Component                                                      | Status | Notes                                                                                                                                    |
+| -------------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| Per-row zstd + AEAD payloads, HKDF key hierarchy               | ✓      | `crates/ah-local-db/src/chat_history.rs`                                                                                                 |
+| Blind word/trigram index, BM25 ranking, encrypted FTS snapshot | ✓      | Superseded by FTS5 inside an encrypted database ([Planned Changes](#planned-changes))                                                    |
+| Master key in the OS Keychain                                  | ⚠     | Read from a `0600` file first; see [Known Defects](#known-defects)                                                                       |
+| `.ahr` `AHRE` envelope                                         | ⚠     | Library functions only; the recorder does not call them yet                                                                              |
+| Backfill CLI, REST endpoints, WebUI history view               | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state)) |
+| Page-level database encryption, lockable history key           | ☐      | [Planned Changes](#planned-changes)                                                                                                      |
+
+## Known Defects
+
+Found on 2026-10-16. Each is fixed by milestone SDS1 in
+[milestones/2026-10-16-Sensitive-Data-Sources.milestones.org](../milestones/2026-10-16-Sensitive-Data-Sources.milestones.org).
+
+1. **The key file is consulted before the Keychain.**
+   `load_or_provision_keychain_master_key` returns the contents of
+   `chat-history.master.key` without touching the Keychain whenever the file
+   exists. It also writes the file after every successful Keychain read. Any
+   same-user process can read the key, so §2.2's description of the file as a
+   headless fallback does not match the code.
+2. **Hard-coded fallback key.** `crates/ah-rest-server/src/handlers/chat_history.rs`
+   uses `SymmetricKey::from_bytes([0x5A; 32])` with only a warning when the key
+   cannot be loaded. Content written in that state is effectively plaintext.
+3. **Permission race on key-file creation.** The file is written with the
+   process umask and `chmod 0600` afterwards. A failed `chmod` is ignored.
+4. **Secret heuristic gaps.** The blind-index tokenizer keeps hyphens but the
+   secret filter checks `sk_`, not `sk-`, so OpenAI- and Anthropic-style keys
+   are indexed.
+5. **Plaintext copies.** Coding sessions are indexed from
+   `session_events.payload` and `task_launch_params.prompt`, which remain
+   plaintext in `daemon.sqlite`, as does `channel_messages.content`.
 
 ---
 
@@ -72,7 +106,7 @@ flowchart TD
 
 1. **OS Keychain Storage & Headless `0600` File Mirror (`M_chat`):**
    - Stored via `keyring_core::Entry::new("agent-harbor.chat-history", "master-key-v1")` (using `apple-native-keyring-store` on macOS Security.framework Login Keychain, `windows-native-keyring-store` on Windows Credential Manager, `keyring` Secret Service on Linux, and `keyring_core::mock::Store` in headless unit tests).
-   - **Headless / SSH Session Synchronization (`<Database::default_base_dir()>/chat-history.master.key` or `$AH_CHAT_HISTORY_KEY_FILE`):** On macOS (`m1-mini`) and Linux headless executors, processes spawned inside non-interactive SSH sessions may receive `errSecInteractionNotAllowed (-25308)` from the GUI Keychain. `load_or_provision_keychain_master_key()` therefore synchronizes the 32-byte master key with a `0600` owner-only key file in `<Database::default_base_dir()>/chat-history.master.key` so interactive GUI daemons (`ah-server`) and headless SSH CLI processes (`ah chat-history backfill`) always share the exact same 256-bit master key.
+   - **Headless / SSH Session Synchronization (`<Database::default_base_dir()>/chat-history.master.key` or `$AH_CHAT_HISTORY_KEY_FILE`):** On macOS and Linux headless executors, processes spawned inside non-interactive SSH sessions may receive `errSecInteractionNotAllowed (-25308)` from the GUI Keychain. `load_or_provision_keychain_master_key()` therefore synchronizes the 32-byte master key with a `0600` owner-only key file in `<Database::default_base_dir()>/chat-history.master.key` so interactive GUI daemons (`ah-server`) and headless SSH CLI processes (`ah chat-history backfill`) always share the exact same 256-bit master key.
    - Held in memory strictly inside `SymmetricKey` (`Zeroize` + `ZeroizeOnDrop`).
 
 2. **Database-Instance Salt (`db_salt`):**
@@ -438,3 +472,105 @@ stateDiagram-v2
   - Renders both coding tasks/sessions and synced/interactive chat sessions in a single chronological/BM25-ranked list, badging chat entries with their provider (`ChatGPT`, `Claude`, `Gemini`, `Grok`) and account (`account_email` or `profile_name`).
 - **Task Details as Conversation History Viewer:**
   - Selecting a chat session in the sidebar navigates to `/tasks/{session_id}` and renders the **Conversation History** view inside `TaskDetailsShell`, displaying the conversation title, provider badge, authenticated account/profile, model, turn count, timestamps, and the full multi-turn Markdown transcript.
+
+## Planned Changes
+
+<!-- cspell:ignore sqlcipher -->
+
+### Why not encrypt the trigrams themselves
+
+A blind-index token is a 16-byte truncated HMAC of a word or trigram. The key
+cannot be recovered from it: HMAC-SHA-256 is a pseudo-random function, and known
+or chosen (token, HMAC) pairs reveal nothing about `K_idx`. The leak is
+structural. Equal tokens produce equal HMACs, so anyone who can read the file
+sees which sessions share each token and how often each token occurs. Matching
+those counts against the known frequency statistics of English and source code
+recovers likely trigrams and words, and so partial content.
+
+Encrypting each token separately does not help. Randomized encryption makes
+lookup impossible, and deterministic encryption leaks exactly what the HMAC
+leaks. Rebuilding the index in memory removes the leak but does not scale with
+an index that grows without bound. The index has to stay on disk, inside
+encryption that hides its structure. That means encrypting the database pages.
+
+### ☐ Page-level encryption of the history database (SDS2, SDS3)
+
+- History moves to its own database file, `history.sqlite`, next to
+  `daemon.sqlite`, opened with SQLCipher page-level encryption (AES-256, HMAC
+  per page). Every page is encrypted, including FTS shadow tables and the WAL;
+  the `-shm` file holds no content. With page encryption the per-row AEAD
+  envelope becomes redundant and is dropped. Payload compression (zstd) stays
+  because it pays for itself in size.
+- **SQLite's own FTS5 replaces the blind index and the BM25 snapshot.** It
+  builds two indexes: `unicode61` for words and `trigram` for substrings.
+  Ranking is FTS5's built-in `bm25()` with a title weight. The index lives on
+  disk, grows with the data, and leaks nothing beyond page counts and file
+  size.
+- **The engine is SQLCipher through `libsqlite3-sys`.** Use
+  `bundled-sqlcipher` with CommonCrypto on macOS, and
+  `bundled-sqlcipher-vendored-openssl` on Linux and Windows. Feature
+  unification swaps the engine for every crate in the workspace (SQLCipher
+  4.5.3 is SQLite 3.39.4, down from 3.45.0). Unkeyed connections behave as
+  plain SQLite, so databases opened by the cookie importer and the agent
+  adapters keep working. SDS2 is a compatibility spike that runs the whole
+  test suite on all three platforms with the swapped engine before the switch
+  is committed. If it fails, the fallback is SQLite3 Multiple Ciphers: MIT
+  license, no OpenSSL, a SQLCipher-compatible scheme, linked through
+  `LIBSQLITE3_SYS_USE_PKG_CONFIG` or a patched `libsqlite3-sys`.
+- Under sqlx, `PRAGMA key` must be the first statement of every connection. For
+  the runtime `AnyPool` that means the first statement in `after_connect`.
+  Keys are passed raw (`x'…'`) to skip PBKDF2 on every open.
+- Migration: existing chat rows are decrypted with the current key hierarchy
+  and copied into `history.sqlite`. The old tables are then dropped and
+  `VACUUM`ed.
+
+### ☐ Encrypting `daemon.sqlite` (SDS3)
+
+`session_events`, `task_launch_params` and `channel_messages` hold transcripts,
+prompts and messages in plaintext. `daemon.sqlite` is encrypted the same way
+with a separate **daemon key**. The daemon key is always available to the
+daemon, because the daemon cannot run without its database. It protects against
+file readers, not API callers. API callers are governed by
+[Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md).
+
+### ☐ Key storage (SDS1, SDS3)
+
+- macOS and Windows: the keys live only in the OS store (the login Keychain
+  and Credential Manager). The `0600` file mirror is removed and existing
+  mirror files are deleted after the key is confirmed in the Keychain.
+- On macOS, Keychain items are bound to the signed Agent Harbor binaries
+  through the trusted-application ACL. Any other same-user binary that asks
+  triggers a visible prompt. Dev builds are re-signed on every build, so they
+  use separate `-dev` items rather than training the user to click "Always
+  Allow".
+- Linux: Secret Service when available. Headless hosts without one use a file
+  key only when configured explicitly (`[history] key-storage = "file"`), with
+  a startup warning. The OS store is always consulted first.
+- No fallback key ever. When no key is available, history is unavailable and
+  the daemon says why.
+
+### Lockable history key
+
+☐ Planned (SDS4).
+
+For sources configured `human-access = "locked"`, the history key is wrapped by
+a key derived from the history passphrase (Argon2id). It is held unwrapped only
+in daemon memory while unlocked, and wiped after a configurable idle period.
+
+Writes must not need the unlock: backfill, `ah ask` capture, and recording
+continue while history is locked.
+
+- Each history database has an X25519 key pair. The public key is stored in
+  plaintext. The private key is stored wrapped by the history key.
+- While history is locked, new content is sealed to the public key (an
+  ephemeral X25519 exchange, HKDF, then AEAD) and queued in an ingest spool in
+  `daemon.sqlite`. The spool is applied to `history.sqlite` on the next
+  unlock.
+- `.ahr` recordings are sealed the same way, wiring the `AHRE` envelope into
+  the recorder with a recipient key instead of a symmetric one, so the recorder
+  never holds a key that could decrypt past recordings.
+
+### Residual leakage, accepted
+
+File size, page count, WAL growth and write timing remain observable. They
+reveal how much history exists and when it changes, not what it says.
