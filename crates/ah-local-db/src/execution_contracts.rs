@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Admitted execution contracts (`specs/Execution-Profiles.md` § "Admission";
-//! campaign milestone WA5; migration `20261015000002_execution_contracts`).
+//! campaign milestone WA5; migration `20261016000100_execution_contracts`).
 //!
 //! Every launch path persists the contract it admitted **before** dispatch:
 //! a task's own contract (written before the task row, so a launch that stops
