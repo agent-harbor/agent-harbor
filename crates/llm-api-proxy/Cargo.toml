@@ -110,6 +110,10 @@ tower-http = { version = "0.6", features = ["cors", "request-id"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1.0", features = ["v4", "serde"] }
+# Remote proxy CA inspection: read back the name-constraints extension, validity
+# and basicConstraints of a CA certificate (src/remote/ca.rs). Same version rcgen
+# uses for its own x509-parser feature.
+x509-parser = "0.16"
 
 [dev-dependencies]
 # M9: the monitor-bootstrap tests resolve the bootstrap from the real agent
@@ -125,7 +129,6 @@ pretty_assertions = "1.4"
 serial_test = "3.5"
 tempfile = "3.0"
 tokio-test = "0.4"
-x509-parser = "0.16"
 
 # TPWI M18: the credential isolation profile, so this launcher can REFUSE to serve a
 # third-party grant from a single-uid process tree rather than silently doing it.

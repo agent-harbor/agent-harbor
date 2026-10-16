@@ -1215,16 +1215,13 @@ fn apply_secret_source_consent(
     }
 }
 
+/// `(--inject-node-extra-ca, --inject-curl-ca, --inject-codex-ca)` for `agent`.
+///
+/// The per-agent table lives in `llm_api_proxy::trust_env` so the local
+/// launch and the remote-proxy launch inject the same trust variables.
 fn request_capture_ca_injection(agent: AgentSoftware) -> (bool, bool, bool) {
-    match agent {
-        AgentSoftware::Claude | AgentSoftware::Gemini => (true, false, false),
-        AgentSoftware::Codex | AgentSoftware::CloudCodex => (true, true, true),
-        AgentSoftware::CursorCli | AgentSoftware::Opencode | AgentSoftware::Qwen => {
-            (true, true, false)
-        }
-        AgentSoftware::Goose | AgentSoftware::Grok => (false, true, false),
-        _ => (true, true, false),
-    }
+    let flags = llm_api_proxy::trust_env::TrustEnvFlags::for_agent(agent);
+    (flags.node_extra_ca, flags.curl_ca, flags.codex_ca)
 }
 
 fn find_node_connect_shim() -> Option<PathBuf> {

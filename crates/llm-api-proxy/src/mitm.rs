@@ -484,12 +484,25 @@ impl CredentialBrokerRelay {
 }
 
 /// Generated local CA material.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GeneratedCa {
     pub cert_pem: String,
     pub key_pem: String,
     pub cert_der: Vec<u8>,
     pub key_der: Vec<u8>,
+}
+
+/// The CA signing key must never reach a log (`specs/Remote-LLM-Proxy.md`
+/// § Non-goals), so `Debug` shows the certificate and redacts the key.
+impl std::fmt::Debug for GeneratedCa {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeneratedCa")
+            .field("cert_pem", &self.cert_pem)
+            .field("key_pem", &"<redacted>")
+            .field("cert_der", &self.cert_der)
+            .field("key_der", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Generated server certificate material signed by a local CA.

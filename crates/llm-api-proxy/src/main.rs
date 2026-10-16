@@ -2101,18 +2101,18 @@ async fn run_raw_tls_mitm_launch(
     // historical artifact of the "connect-redirect-only" framing that
     // predates AHR snapshot indicators.
 
-    if inject_node_extra_ca {
-        child.env("NODE_EXTRA_CA_CERTS", &ca_cert_path);
-    }
-    if inject_curl_ca {
-        let ca_bundle_path = write_augmented_ca_bundle(&ca_cert_path, &out_dir)?;
-        child
-            .env("CURL_CA_BUNDLE", &ca_bundle_path)
-            .env("SSL_CERT_FILE", &ca_bundle_path);
-    }
-    if inject_codex_ca {
-        child.env("CODEX_CA_CERTIFICATE", &ca_cert_path);
-    }
+    // Process-scoped trust in the per-session CA. The builder is shared with
+    // the remote-proxy launch so both produce the same environment.
+    llm_api_proxy::trust_env::TrustEnv::build(
+        &ca_cert_path,
+        &out_dir,
+        llm_api_proxy::trust_env::TrustEnvFlags {
+            node_extra_ca: inject_node_extra_ca,
+            curl_ca: inject_curl_ca,
+            codex_ca: inject_codex_ca,
+        },
+    )?
+    .apply_to(&mut child);
 
     if matches!(redirector, Redirector::Native { .. }) {
         child.env(
@@ -2384,84 +2384,6 @@ fn native_connect_redirect_env(redirect_rule: &str) -> Vec<(&'static str, String
         env.push(("AH_CMDTRACE_HIDE_PRELOAD_ENV", "1".to_string()));
     }
     env
-}
-
-fn write_augmented_ca_bundle(ca_cert_path: &FsPath, out_dir: &FsPath) -> std::io::Result<PathBuf> {
-    write_augmented_ca_bundle_from_candidates(
-        ca_cert_path,
-        out_dir,
-        default_root_ca_bundle_candidates(ca_cert_path),
-    )
-}
-
-fn write_augmented_ca_bundle_from_candidates(
-    ca_cert_path: &FsPath,
-    out_dir: &FsPath,
-    candidates: impl IntoIterator<Item = PathBuf>,
-) -> std::io::Result<PathBuf> {
-    let bundle_path = out_dir.join("ca-bundle.pem");
-    let mut output = Vec::new();
-    let mut appended_paths = Vec::new();
-
-    for candidate in candidates {
-        append_ca_bundle_if_readable(&mut output, &mut appended_paths, &candidate)?;
-    }
-    append_ca_bundle_if_readable(&mut output, &mut appended_paths, ca_cert_path)?;
-
-    std::fs::write(&bundle_path, output)?;
-    Ok(bundle_path)
-}
-
-fn default_root_ca_bundle_candidates(ca_cert_path: &FsPath) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    for key in [
-        "CURL_CA_BUNDLE",
-        "SSL_CERT_FILE",
-        "NIX_SSL_CERT_FILE",
-        "REQUESTS_CA_BUNDLE",
-    ] {
-        if let Some(value) = std::env::var_os(key) {
-            let path = PathBuf::from(value);
-            if !path.as_os_str().is_empty() && path != ca_cert_path {
-                candidates.push(path);
-            }
-        }
-    }
-
-    candidates.extend([
-        PathBuf::from("/etc/ssl/certs/ca-certificates.crt"),
-        PathBuf::from("/etc/ssl/cert.pem"),
-        PathBuf::from("/etc/pki/tls/certs/ca-bundle.crt"),
-        PathBuf::from("/nix/var/nix/profiles/default/etc/ssl/certs/ca-bundle.crt"),
-    ]);
-    candidates
-}
-
-fn append_ca_bundle_if_readable(
-    output: &mut Vec<u8>,
-    appended_paths: &mut Vec<PathBuf>,
-    path: &FsPath,
-) -> std::io::Result<()> {
-    if !path.is_file() {
-        return Ok(());
-    }
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if appended_paths.iter().any(|appended| appended == &canonical) {
-        return Ok(());
-    }
-    let content = std::fs::read(path)?;
-    if content.is_empty() {
-        return Ok(());
-    }
-    if !output.is_empty() && !output.ends_with(b"\n") {
-        output.push(b'\n');
-    }
-    output.extend_from_slice(&content);
-    if !output.ends_with(b"\n") {
-        output.push(b'\n');
-    }
-    appended_paths.push(canonical);
-    Ok(())
 }
 
 /// SBI-M4b: decide whether to wrap the agent launch in the `ah agent
@@ -9925,35 +9847,6 @@ timeline:
                 ),
             ]
         );
-    }
-
-    #[test]
-    fn augmented_ca_bundle_preserves_existing_roots() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root_ca = dir.path().join("root.pem");
-        let mitm_ca = dir.path().join("mitm.pem");
-        std::fs::write(
-            &root_ca,
-            b"-----BEGIN CERTIFICATE-----\nROOT\n-----END CERTIFICATE-----\n",
-        )
-        .expect("root cert");
-        std::fs::write(
-            &mitm_ca,
-            b"-----BEGIN CERTIFICATE-----\nMITM\n-----END CERTIFICATE-----\n",
-        )
-        .expect("mitm cert");
-
-        let bundle = write_augmented_ca_bundle_from_candidates(
-            &mitm_ca,
-            dir.path(),
-            [root_ca.clone(), root_ca],
-        )
-        .expect("write augmented CA bundle");
-        let content = std::fs::read_to_string(bundle).expect("read bundle");
-
-        assert!(content.contains("ROOT"));
-        assert!(content.contains("MITM"));
-        assert_eq!(content.matches("ROOT").count(), 1);
     }
 
     #[test]

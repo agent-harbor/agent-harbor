@@ -2,11 +2,11 @@
 
 * Document
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :last_updated: 2026-10-16
-:current_milestone: M0
-:executive_summary: Run llm-api-proxy as an authenticated remote service with a name-constrained, server-vouched CA so devices route agents through it and real provider credentials stay on the proxy host.
-:next_steps: Confirm decisions Q1-Q16 with the owner of specs/Remote-LLM-Proxy.md (in particular Q6, which refines spec step 3 so the device token never enters the agent environment). Then execute M0: remote_proxy_intercept_hosts() in ah-domain-types, the name-constrained CA module in llm-api-proxy (src/remote/ca.rs), trust_env.rs extracted from main.rs, and the in_vm_local_services host-list drift fix.
+:current_milestone: M1
+:executive_summary: Remote llm-api-proxy with a name-constrained, server-vouched CA and per-device tokens. M0 done (intercept hosts, constrained CA, trust env); M1 next.
+:next_steps: M0 is complete. Confirm decisions Q1-Q16 with the owner of specs/Remote-LLM-Proxy.md (in particular Q6, which refines spec step 3 so the device token never enters the agent environment), then execute M1: the llm-api-proxy serve-remote subcommand (TLS-first listener, CA lifecycle in a state directory built on remote::ca::generate, well-known CA endpoints, DeviceTokenVerifier with 407/401 before any upstream dial, DenyUnrouted CONNECT policy, /p/<host>/ base-URL routing).
 :END:
 
 * Introduction
@@ -53,7 +53,7 @@ The spec leaves the following points open. Each entry records the conservative r
 
 ** M0: Foundations: Intercepted-Host Source, Name-Constrained CA, Trust Environment
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on:
 :complexity: medium
 :END:
@@ -62,40 +62,44 @@ Establish the single source for the provider hosts the remote proxy intercepts, 
 
 *** Deliverables
 
-- [ ] =remote_proxy_intercept_hosts()= in =crates/ah-domain-types/src/agent.rs=: the union of the non-forward-only =production_redirect_hosts()= over =AgentSoftware::all()= (Q9), deduplicated and ordered deterministically.
-- [ ] Name-constrained CA module =crates/llm-api-proxy/src/remote/ca.rs=: =generate= (rcgen, permitted DNS subtrees from =remote_proxy_intercept_hosts()= plus =--public-name= values, excluded =iPAddress= =0.0.0.0/0= and =::/0= unless an IP public name is permitted), =fingerprint= (SHA-256 of the DER certificate), =inspect= (parse a PEM into fingerprint, =not_after= and name constraints) and =require_name_constrained= (reject a CA without a critical name-constraints extension or with constraints wider than the intercepted set).
-- [ ] =crates/llm-api-proxy/src/trust_env.rs=: the trust-environment builder (=NODE_EXTRA_CA_CERTS=, =SSL_CERT_FILE=, =CURL_CA_BUNDLE=, =CODEX_CA_CERTIFICATE= and the augmented bundle) extracted from =run_raw_tls_mitm_launch= / =write_augmented_ca_bundle= in =main.rs= and used by the existing launch path with unchanged output.
-- [ ] =spawn_session_mitm_proxy= in =crates/ah-cli/src/server/in_vm_local_services.rs= derives its host list from the shared source instead of its own hard-coded list.
+- [x] =remote_proxy_intercept_hosts()= in =crates/ah-domain-types/src/agent.rs=: the union of the non-forward-only =production_redirect_hosts()= over =AgentSoftware::all()= (Q9), deduplicated and ordered deterministically.
+- [x] Name-constrained CA module =crates/llm-api-proxy/src/remote/ca.rs=: =generate= (rcgen, permitted DNS subtrees from =remote_proxy_intercept_hosts()= plus =--public-name= values, excluded =iPAddress= =0.0.0.0/0= and =::/0= unless an IP public name is permitted), =fingerprint= (SHA-256 of the DER certificate), =inspect= (parse a PEM into fingerprint, =not_after= and name constraints) and =require_name_constrained= (reject a CA without a critical name-constraints extension or with constraints wider than the intercepted set).
+- [x] =crates/llm-api-proxy/src/trust_env.rs=: the trust-environment builder (=NODE_EXTRA_CA_CERTS=, =SSL_CERT_FILE=, =CURL_CA_BUNDLE=, =CODEX_CA_CERTIFICATE= and the augmented bundle) extracted from =run_raw_tls_mitm_launch= / =write_augmented_ca_bundle= in =main.rs= and used by the existing launch path with unchanged output.
+- [x] =spawn_session_mitm_proxy= in =crates/ah-cli/src/server/in_vm_local_services.rs= derives its host list from the shared source instead of its own hard-coded list.
 
 *** Verification
 
 - test_name: remote_proxy_ca_out_of_scope_leaf_rejected_by_agent_tls_stacks
-  description: (Planned file: crates/llm-api-proxy/tests/remote_proxy_ca.rs.) Generates a throwaway name-constrained CA, signs one leaf for an intercepted host and one for an out-of-scope host (www.example.com), serves each from a loopback TLS server and connects with a rustls client, curl and node, each trusting only that CA; the in-scope leaf is accepted and the out-of-scope leaf is rejected by every stack.
-  status: pending
+  file: crates/llm-api-proxy/tests/remote_proxy_ca.rs
+  description: Generates a throwaway name-constrained CA, signs one leaf for an intercepted host and one for an out-of-scope host (www.example.com), serves each from a loopback TLS server and connects with a rustls client, curl and node, each trusting only that CA; the in-scope leaf is accepted and the out-of-scope leaf is rejected by every stack.
+  status: passing 2026-10-16
   vacuity_guard: Asserts the in-scope handshake completes and returns the server's response body for each of the three stacks, so a rejection cannot come from a broken trust setup; asserts each out-of-scope failure is a certificate/name-constraint error, not a connection error.
   negative_control: The same out-of-scope leaf signed by an unconstrained throwaway CA is accepted by all three stacks, showing the rejection comes from the constraint.
   falsifying_mutation: Omitting the name-constraints extension from generate makes the out-of-scope leaf succeed and turns the test red.
   allowed_mocks: Loopback TLS servers stand in for provider and non-provider hosts (blast-radius containment, no external network).
 
 - test_name: remote_proxy_intercept_hosts_equal_ca_name_constraints
-  description: (Planned file: crates/llm-api-proxy/src/remote/ca.rs.) The permitted DNS subtrees read back from a generated CA with inspect equal remote_proxy_intercept_hosts() exactly (no public names), and equal that set plus the public name when one is given.
-  status: pending
+  file: crates/llm-api-proxy/src/remote/ca.rs
+  description: The permitted DNS subtrees read back from a generated CA with inspect equal remote_proxy_intercept_hosts() exactly (no public names), and equal that set plus the public name when one is given.
+  status: passing 2026-10-16
   vacuity_guard: Asserts the intercepted set is non-empty and contains at least one host per provider family present in AgentSoftware::all().
   negative_control: A forward-only host from production_redirect_hosts() is absent from both the intercepted set and the constraints.
   falsifying_mutation: Building the constraint list from a separate literal list missing one provider host turns the equality red.
   allowed_mocks: none
 
 - test_name: name_constrained_ca_excludes_ip_space_unless_permitted
-  description: (Planned file: crates/llm-api-proxy/src/remote/ca.rs.) A generated CA excludes the iPAddress subtrees 0.0.0.0/0 and ::/0 by default; when an IP public name (192.0.2.10) is permitted, that address is permitted and the rest of the IP space stays excluded; require_name_constrained rejects an unconstrained CA.
-  status: pending
+  file: crates/llm-api-proxy/src/remote/ca.rs
+  description: A generated CA excludes the iPAddress subtrees 0.0.0.0/0 and ::/0 by default; when an IP public name (192.0.2.10) is permitted, that address is permitted and the rest of the IP space stays excluded; require_name_constrained rejects an unconstrained CA.
+  status: passing 2026-10-16
   vacuity_guard: Asserts the excluded subtree list has exactly the two expected entries in the default case.
   negative_control: A leaf for 192.0.2.10 verifies under the CA with the IP permitted; a leaf for 192.0.2.11 does not.
   falsifying_mutation: Dropping the excluded iPAddress subtrees lets a leaf for 192.0.2.11 verify and turns the test red.
   allowed_mocks: none
 
 - test_name: trust_env_assignments_match_legacy_launch_flags
-  description: (Planned file: crates/llm-api-proxy/src/trust_env.rs.) For the same CA and agent kind, the extracted trust_env builder produces exactly the variable assignments and augmented bundle contents the pre-extraction raw-tls-mitm-launch path produced.
-  status: pending
+  file: crates/llm-api-proxy/src/trust_env.rs
+  description: For the same CA and agent kind, the extracted trust_env builder produces exactly the variable assignments and augmented bundle contents the pre-extraction raw-tls-mitm-launch path produced.
+  status: passing 2026-10-16
   vacuity_guard: Asserts the assignment set is non-empty and the augmented bundle contains both the system roots marker certificate and the throwaway CA.
   negative_control: A different throwaway CA changes only the CA-dependent values.
   falsifying_mutation: Dropping CODEX_CA_CERTIFICATE from the builder turns the comparison red.
@@ -106,9 +110,23 @@ Establish the single source for the provider hosts the remote proxy intercepts, 
 - crates/ah-domain-types/src/agent.rs - =AgentSoftware::provider_model()=, =production_redirect_hosts()=, =ProviderHost=; new =remote_proxy_intercept_hosts()=
 - crates/llm-api-proxy/src/remote/ca.rs - new name-constrained CA module
 - crates/llm-api-proxy/src/trust_env.rs - new trust-environment builder
-- crates/llm-api-proxy/src/main.rs - =run_raw_tls_mitm_launch=, =write_augmented_ca_bundle=
+- crates/llm-api-proxy/src/main.rs - =run_raw_tls_mitm_launch= (now calls =TrustEnv::build=; =write_augmented_ca_bundle= moved to =trust_env.rs=)
 - crates/llm-api-proxy/src/mitm.rs - =generate_ca=, =write_ca_to_dir=
-- crates/ah-cli/src/server/in_vm_local_services.rs - =spawn_session_mitm_proxy=
+- crates/ah-cli/src/server/in_vm_local_services.rs - =spawn_session_mitm_proxy=, new =in_vm_capture_route_hosts=
+- crates/ah-cli/src/agent_launchers.rs - =request_capture_ca_injection= now delegates to =TrustEnvFlags::for_agent=
+- crates/llm-api-proxy/src/remote/mod.rs - new =remote= module root
+- crates/llm-api-proxy/tests/remote_proxy_ca.rs - rustls, curl and Node.js handshakes against the name-constrained CA
+
+*** Implementation Details
+
+- =remote_proxy_intercept_hosts()= is sorted and deduplicated (a =BTreeSet=), so it does not depend on the order of =AgentSoftware::all()=. It is re-exported from the =ah-domain-types= crate root.
+- =remote::ca::name_constraints_for(public_names)= is the single function that turns the intercepted set and the public names into the constraint set; =generate= encodes it and =require_name_constrained= checks against it. When an IP public name is given, that address is permitted as a =/32= or =/128= subtree and only the /other/ address family is excluded as a whole, because an excluded =0.0.0.0/0= would override the permit (exclusions win in RFC 5280 §4.2.1.10).
+- =require_name_constrained= accepts a narrower CA (fewer hosts, a subdomain subtree) and rejects: a non-CA certificate, a missing or non-critical extension, no permitted DNS subtree, a DNS subtree outside the intercepted hosts and public names, an IP subtree that is not a permitted single address, an address family that is neither excluded nor restricted, and a permitted subtree of any other kind.
+- The generated CA has =pathLenConstraint= 0 (it can sign leaves only), validity from the start of the previous UTC day to =DEFAULT_CA_VALIDITY_DAYS= (3650) days out, and =O=Agent Harbor=. =fingerprint= is the lowercase hex SHA-256 of the DER certificate. =PublicName=, =IpSubnet= and =NameConstraintSet= serialise to the strings M1 needs for =proxy-ca.json=.
+- =GeneratedCa= now implements =Debug= by hand and redacts =key_pem= / =key_der=, so formatting a CA never prints its signing key (=generated_ca_debug_redacts_private_key= in =remote/ca.rs=).
+- =trust_env.rs= also owns the per-agent flag table (=TrustEnvFlags::for_agent=), moved from =ah-cli='s =request_capture_ca_injection=, so the remote launch in M5 can use the same table. Its test keeps a verbatim copy of the pre-extraction launch block and bundle writer as the oracle and compares every agent kind and every flag combination.
+- =in_vm_local_services= drift: the old hard-coded list routed =api.openai.com=, =api.anthropic.com=, =generativelanguage.googleapis.com= (all in the shared set) plus =api.mistral.ai=, =api.cohere.com= and =api.groq.com=, which no =AgentSoftware= bundles and which the in-VM env reaches only through base-URL variables. It lacked the rest of the shared set (=chatgpt.com=, =api2.cursor.sh=, the Cloud Code hosts, the Grok hosts, =opencode.ai=). The route table is now =remote_proxy_intercept_hosts()= plus those three base-URL-only hosts as an explicit, documented extension: no host that was captured stops being captured, and the shared-set hosts that were tunnelled uncaptured are now captured, which is the service's purpose. Forward-only OAuth hosts stay tunnelled, as before.
+- Node.js reports a name-constraint violation with the error code =UNSPECIFIED= (its fallback for X.509 verification errors it has no name for) and OpenSSL's "permitted subtree violation" message; curl exits 60 with the same OpenSSL text; rustls reports =NameConstraintViolation=. The integration test asserts the stack-specific diagnostic for each. A missing curl or node is recorded through =ci_skip_tracker::record_skipped_test= while the rustls variant still runs.
 
 ** M1: llm-api-proxy serve-remote
 :PROPERTIES:

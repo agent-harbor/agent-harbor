@@ -53,7 +53,7 @@ pub use agent::{
     AcpLaunchCommand, AgentCapabilities, AgentCapability, AgentCatalog, AgentChoice, AgentMetadata,
     AgentSoftware, AgentSoftwareAlias, AgentSoftwareAliasMatch, AgentSoftwareBuild,
     AgentSoftwareParseError, CredentialSwitchStrategy, CredentialSwitchingCapability,
-    ExtraPieceSupport, ExtraTranslationCapability, ModelInfo,
+    ExtraPieceSupport, ExtraTranslationCapability, ModelInfo, remote_proxy_intercept_hosts,
 };
 pub use command_diagnostics::redact_cli_args_for_diagnostics;
 pub use convergence::{

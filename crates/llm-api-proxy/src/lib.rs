@@ -29,6 +29,7 @@ pub mod notification_socket;
 pub mod openai_responses_types;
 pub mod pattern_backstop;
 pub mod proxy;
+pub mod remote;
 pub mod request_recorder;
 pub mod request_shield;
 pub mod response_rehydrate;
@@ -38,6 +39,9 @@ pub mod secret_shielding;
 pub mod subscription_mode;
 pub(crate) mod tool_calling;
 pub mod translation_common;
+/// Process-scoped trust injection for an intercepting proxy CA, shared by the
+/// local launch and the remote-proxy launch.
+pub mod trust_env;
 
 pub use config::{AuthMode, BackendConfig, BackendsConfig, ProxyConfig};
 pub use error::{Error, Result};
