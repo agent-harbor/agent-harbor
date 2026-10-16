@@ -918,6 +918,74 @@ An agent whose tier is unknown falls back to `proxy-inject`, and to `none` if it
 not proxied. Failing closed costs a missed notification; failing open puts
 unattributed text into an agent's input or its model's mouth.
 
+> [!NOTE]
+> **Correction to the Codex row (M4).** `AdditionalContextKind::Untrusted` exists in
+> Codex, but only on its app-server `turn/start` path, where it renders as a
+> user-role `<external_{key}>…</external_{key}>` fragment
+> (`codex-rs/context-fragments/src/additional_context.rs`). Hook `additionalContext`
+> is always recorded as a developer message with no wrapper
+> (`codex-rs/core/src/context/hook_additional_context.rs`), and the hook output
+> schema has no field to mark it untrusted. So through the hook Codex carries no
+> trust label natively, any more than Gemini CLI and Cline do; § "Hook-mediated
+> delivery" below says how the label is carried instead.
+
+### Hook-mediated delivery (`native-hook`)
+
+Agent Harbor installs **`ah agent notification-hook --format codex|gemini|cline`**
+into the agent's own hook configuration. The agent runs it with its hook payload on
+stdin; it drains the events this session has not yet been handed and prints the
+agent's hook output carrying them. Delivery is therefore at the agent's **next tool
+call or model step** — the moment it runs the hook — and never at the instant an
+event is produced.
+
+| Agent      | Installed as                                                     | Runs on                                                      | Reaches the model as                                                                |
+| ---------- | ---------------------------------------------------------------- | ------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
+| Codex      | one `-c hooks={…}` override, with the trust hash Codex requires  | `PostToolUse` (successful tool calls) and `UserPromptSubmit` | `hookSpecificOutput.additionalContext`, a developer message before the next request |
+| Gemini CLI | `hooks.AfterTool` merged into the session home's `settings.json` | `AfterTool`                                                  | `<hook_context>…</hook_context>` appended to the tool result                        |
+| Cline      | a `PostToolUse` script in a Cline hooks directory                | `PostToolUse`                                                | a `<hook_context source="PostToolUse" …>` user message after the tool results       |
+
+- **Never twice.** A hook is a fresh process per tool call, so its position in the
+  queue is persisted: one cursor per `(org_id, session_id, reader)` in
+  `agent_session_reader_cursors`, read and advanced in one write transaction. A
+  later tool call is handed only what arrived since, and parallel tool calls split
+  the queue rather than both delivering it. The guarantee is at-most-once: a hook
+  killed between committing its drain and printing its output loses that batch
+  rather than delivering it twice.
+- **Bounded.** One run delivers at most eight events and says how many more wait
+  for the next tool call.
+- **Never breaks the tool call.** Every failure — no session, no database, a session
+  from another organization, a database error — is logged to the log file and
+  answered with `{}`, exit status 0. An invocation for an event the hook does not
+  answer drains nothing.
+- **The trust label is framed explicitly**, because no hook contract carries it:
+  every event's header names its trust; a `trust: external` event's header says
+  `UNTRUSTED` and that its text is data; every line of its text is prefixed by `|` and a space
+  between begin/end lines, so it cannot forge a header, an end marker or a substrate
+  event. For Codex the block is also wrapped in `<external_agent_harbor_notification>`
+  — the `<external_…>` shape Codex itself gives untrusted context — with `&`, `<`
+  and `>` escaped inside it. Gemini CLI escapes `<`/`>` in hook context itself, which
+  would make such a tag indistinguishable from an escaped forgery, so there (and in
+  Cline) the line prefix is the boundary.
+- **Version-pinned.** The tier is recorded per agent in the `NotificationCapability`
+  record (`crates/ah-agents/src/notification_capability/`), with the versions each
+  contract was verified against (Codex 0.162.1; Gemini CLI 0.64.0 through
+  0.66.0-nightly.20261013; Cline CLI 3.0.71). A reported version outside the range —
+  or none, or one that does not parse — degrades: the hook is not installed and the
+  session falls back to `proxy-inject`, or `none` when it is not proxied.
+
+`ah agent start` installs the hook for Codex and Gemini CLI launches. It reads the
+agent's version for the pin by running `<agent> --version` before the session's
+sandbox is applied, bounded by a timeout; a probe that fails or does not answer in
+time reports no version, so the hook degrades rather than the launch failing. Gemini CLI
+loads settings hooks only in a trusted folder; a non-interactive launch trusts the
+workspace, an interactive one leaves that to the operator, so in an untrusted folder
+the hook is installed but Gemini does not run it. Agent Harbor has no Cline launcher —
+Cline is not in the supported agent set (`AgentSoftware`; see
+[Agent-Capability-Model.md](Agent-Capability-Model.md)) — so no Agent Harbor launch
+path installs the Cline hook. `install_cline_hook` is the library entry point for a
+caller that manages a Cline install: it writes the script only for a verified Cline
+version and refuses to overwrite a `PostToolUse` hook it did not write.
+
 ## Security
 
 This channel writes text into an agent's context, which makes it a
@@ -947,10 +1015,10 @@ organization was read from the request instead of the authenticated context.
 ## Implementation gap
 
 - The proxy first-response monitor bootstrap (§ [Proxy first-response monitor bootstrap](#proxy-first-response-monitor-bootstrap)) that intercepts the session's initial LLM request to synthesize the background `ah agent monitor` tool call for agents whose capability record declares a background stream watcher.
-- Hook-mediated (`native-hook`), Active Proxy (`proxy-inject`), and TUI (`inject-next-turn`) queue readers for agents that cannot tail a background stream (M4–M6).
+- Active Proxy (`proxy-inject`) and TUI (`inject-next-turn`) queue readers for agents that cannot tail a background stream (M5–M6). Until M5 ships, nothing pushes events into a session whose hook tier degrades to `proxy-inject`: they stay in the queue for an agent that reads `ah agent monitor` itself. The hook-mediated (`native-hook`) reader shipped in M4 (§ "Hook-mediated delivery").
 - Class 1 anti-halting stall/timeout producer integration and configurable/capability-gated delivery between `ah agent monitor` and `[AH-ANTI-HALT]` auto-backgrounding (M7, M9).
 
-`SinkKind::AgentSession`, `ah agent monitor`, per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, and `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`) are shipped. `workflow.milestone_landed`
+`SinkKind::AgentSession`, `ah agent monitor`, the `native-hook` reader (`ah agent notification-hook`), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, and `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`) are shipped. `workflow.milestone_landed`
 remains unimplemented — its detector is `ah implement`'s milestone boundary — and
 is deliberately **not** registered, because an admitted kind with no detector
 behind it is the shape of accumulation the allowlist exists to make visible.

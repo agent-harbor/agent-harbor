@@ -514,9 +514,17 @@ ah-fs-snapshots-traits = { workspace = true }
 stuck-binaries = { workspace = true }
 
 [dev-dependencies]
+# Agent Notification Channel M4 (`notification_hook_matrix`): the real
+# notification schema and queue the installed hook drains, and the
+# `sessions` record it resolves the session against.
+ah-notification-routing = { workspace = true }
 mock-agent = { workspace = true }
 # Additional test dependencies if needed
 serial_test = { workspace = true }
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio-rustls",
+  "sqlite",
+] }
 
 # Stuck command scenario tests (M33)
 [[test]]
@@ -598,4 +606,13 @@ harness = true
 [[test]]
 name = "agent_compaction"
 path = "tests/agent_compaction.rs"
+harness = true
+
+# Agent Notification Channel M4: per agent (Codex, Gemini CLI, Cline), a fake
+# agent runs the notification hook Agent Harbor installed into its
+# configuration and builds its next model request from the hook output. The
+# path is the one the milestone names.
+[[test]]
+name = "notification_hook_matrix"
+path = "notification_hook_matrix.rs"
 harness = true

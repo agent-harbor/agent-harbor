@@ -889,6 +889,7 @@ mod tests {
             skill_files: vec![],
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
         }
     }
 

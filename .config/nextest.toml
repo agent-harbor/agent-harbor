@@ -1730,6 +1730,17 @@ test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "20s" }
 
 [[profile.default.overrides]]
+# Agent Notification Channel M4: `notification_hook_matrix` builds `ah` (a
+# no-op when it is current, minutes after a source change) and then, per agent
+# (Codex, Gemini CLI, Cline), runs the installed notification hook as a real
+# `ah` process at every fake tool call — a dozen-odd short-lived processes per
+# cell, three of them concurrently by design. No real agent and no proxy, but
+# the build alone needs well beyond the default 60s ceiling.
+filter = 'package(acp-client-runs-scenario) & binary(notification_hook_matrix)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "20s" }
+
+[[profile.default.overrides]]
 # EG2b flagship: `egress_request_domain_e2e` drives the REAL `ah <agent>` binary
 # end-to-end through the LLM API Proxy for the dynamic domain-access (egress
 # broker) feature. It launches real agents multiple times per test (the

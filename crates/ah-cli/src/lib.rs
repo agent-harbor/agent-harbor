@@ -576,6 +576,23 @@ pub enum AgentCommands {
     /// reported facts, and `trust: external` marks text quoted from outside
     /// Agent Harbor. See `specs/Agent-Notification-Channel.md`.
     Monitor(agent::monitor::AgentMonitorArgs),
+    /// Drain this session's notifications into a coding agent's context, as
+    /// the agent's own hook.
+    ///
+    /// The agent notification channel's hook-mediated reader (the
+    /// `native-hook` tier): Agent Harbor installs this command into Codex,
+    /// Gemini CLI or Cline's hook configuration, the agent runs it at each
+    /// tool call or model step with its hook payload on stdin, and it prints
+    /// the agent's hook output carrying the events not yet delivered. An
+    /// event is delivered once — never again at a later step or by a parallel
+    /// one. Delivery happens at the next tool call or model step, not the
+    /// moment an event is produced.
+    ///
+    /// Always exits 0 and prints the agent's output format, `{}` when there is
+    /// nothing to deliver, so a failure never breaks the agent's tool call.
+    /// Text quoted from outside Agent Harbor is framed as untrusted. See
+    /// `specs/Agent-Notification-Channel.md`.
+    NotificationHook(agent::notification_hook::AgentNotificationHookArgs),
     /// Report, withdraw or read a confirmed defect.
     ///
     /// The push side of the agent notification channel's `issue.confirmed`

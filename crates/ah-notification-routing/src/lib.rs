@@ -50,7 +50,7 @@ pub use agent_admission::{AdmissionAllowlist, AdmissionClass, AdmissionError};
 pub use agent_event::{
     EventId, EventKind, EventKindError, EventSeverity, NO_EVENT_SEEN, NewEvent, NotificationEvent,
 };
-pub use agent_event_queue::{AgentEventQueue, QueueError, RETRACTION_SOURCE, Retraction};
+pub use agent_event_queue::{AgentEventQueue, Drained, QueueError, RETRACTION_SOURCE, Retraction};
 pub use agent_session_producers::{
     AgentSessionProgress, ArtifactName, ArtifactNameError, ConfirmationClaim, ConfirmationRefusal,
     ConfirmationWorkspace, ConfirmedArtifact, DEFAULT_SLOW_THRESHOLD, FinishedRun, ISSUE_CONFIRMED,

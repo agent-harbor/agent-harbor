@@ -837,6 +837,7 @@ mod tests {
             skill_files: vec![],
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
         }
     }
 
@@ -1709,6 +1710,7 @@ mod tests {
             skill_files: vec![],
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
         };
 
         let result = agent.prepare_launch(config).await;
@@ -1832,6 +1834,7 @@ mod tests {
             skill_files: vec![],
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
         };
 
         let result = agent.prepare_launch(config).await;
@@ -1884,6 +1887,7 @@ mod tests {
             skill_files: vec![],
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
         };
 
         let result = agent.prepare_launch(config).await;

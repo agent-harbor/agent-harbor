@@ -1,0 +1,38 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! How each agent can be **told** about an Agent Harbor notification while it
+//! works (`specs/Agent-Notification-Channel.md` § "Per-agent support").
+//!
+//! The substrate primitive is a per-session queue
+//! (`ah_notification_routing::AgentEventQueue`); what differs per agent is
+//! *who drains it* and *when*. This module is the per-agent record of that:
+//!
+//! - [`capability`] — the version-pinned [`NotificationCapability`] of an
+//!   agent, following [`crate::agent_compaction::capability`]: which delivery
+//!   tier it reaches, and against which agent versions that claim was
+//!   verified. A reported version outside the verified range **degrades**
+//!   (the tier is not used and the session falls back) rather than assuming
+//!   the contract holds.
+//! - [`hook`] — the `native-hook` tier (milestone M4): the per-agent hook
+//!   contracts for Codex (`additionalContext`), Gemini CLI (`AfterTool`
+//!   output appended to the tool result) and Cline (`hook_context`), how the
+//!   hook that drains the queue is installed into each agent's configuration,
+//!   and how drained events are rendered into each agent's context format
+//!   with the `trust` label kept visible.
+//!
+//! Delivery through a hook happens at the agent's **next tool call or model
+//! step** — the moment the agent runs its hook — never at the instant an event
+//! is produced.
+
+pub mod capability;
+pub mod hook;
+
+pub use capability::{
+    CLINE_AGENT_KEY, HookTier, NotificationCapability, NotificationTier, VERIFIED_VERSIONS,
+    VerifiedHookContract, notification_capability, notification_capability_for_key,
+};
+pub use hook::{
+    HOOK_READER, HookFormat, HookInvocation, HookNotice, MAX_EVENTS_PER_DELIVERY, NOOP_OUTPUT,
+    NoticeTrust, NotificationHookLaunch, UnsupportedHookEvent,
+};
