@@ -29,6 +29,7 @@ pub mod refresh;
 pub mod registry;
 pub mod reset;
 pub mod rotation;
+pub mod routing;
 pub mod selection;
 pub mod storage;
 pub mod two_factor;

@@ -639,6 +639,30 @@ fn render_key_explain(
         }
     }
 
+    // Security-critical keys: what the monotonic policy floor made of that
+    // history (RAR2: the intersection of `repo.llm-policy.allowed-*`, a rejected
+    // untrusted widening, an ignored untrusted routing attribute). The same
+    // provenance and the same floor `--explain-security` reports, for one key.
+    if let ah_config_types::policy_floor::KeyClass::SecurityCritical(security_key) =
+        ah_config_types::policy_floor::classify_key(key)
+    {
+        let report = crate::security_floor::evaluate(prov, SessionPolicy::from_env());
+        let rows = crate::security_floor::explain_rows(&report);
+        if let Some(row) = rows.iter().find(|row| row.key == security_key.dotted()) {
+            let _ = writeln!(out, "Security-critical: yes (monotonic policy floor)");
+            let _ = writeln!(
+                out,
+                "  constrained effective value: {}",
+                row.effective
+                    .as_deref()
+                    .unwrap_or("(none — no scope set it, or the launch is refused)")
+            );
+            if let Some(note) = &row.note {
+                let _ = writeln!(out, "  {note}");
+            }
+        }
+    }
+
     // Database-repo vs in-tree-repo conflict warning.
     for c in conflicts.iter().filter(|c| c.key == key) {
         let _ = writeln!(
@@ -1273,6 +1297,77 @@ mod tests {
             out.contains("Pin state: PINNED by db-org"),
             "explain must report the pin state and binding scope:\n{out}"
         );
+    }
+
+    /// RAR2: `ah config <key> --explain` shows the policy floor's provenance for
+    /// the repository LLM policy keys — the intersection, the rejected untrusted
+    /// widening (key, scope, rejected entries), the ignored untrusted routing
+    /// attribute, and a trusted pin with the override it dropped.
+    #[test]
+    #[serial]
+    fn test_explain_reports_repo_llm_policy_floor_provenance() {
+        let temp = tempfile::tempdir().unwrap();
+        let injected = vec![
+            InjectedLayer::with_fragment_and_pins(
+                Scope::DbOrg,
+                serde_json::json!({ "repo": { "llm-policy": {
+                    "allowed-accounts": ["corp-a-1", "corp-a-2"],
+                } } }),
+                "org",
+                ["repo.llm-policy.allowed-accounts".to_string()],
+            ),
+            InjectedLayer::new(
+                Scope::DbWorkspace,
+                serde_json::json!({ "repo": { "llm-policy": {
+                    "allowed-providers": ["anthropic"],
+                    "classification": "proprietary",
+                } } }),
+            ),
+            InjectedLayer::new(
+                Scope::Repo,
+                serde_json::json!({ "repo": { "llm-policy": {
+                    "allowed-providers": ["anthropic", "google"],
+                    "allowed-accounts": ["personal-1"],
+                    "classification": "open-source",
+                } } }),
+            ),
+        ];
+        let resolved = load_all_with_injected(&empty_paths(temp.path()), None, &injected).unwrap();
+
+        let providers = render_explain("repo.llm-policy.allowed-providers", &resolved);
+        for needle in [
+            "Security-critical: yes (monotonic policy floor)",
+            "constrained effective value: [\"anthropic\"]",
+            "WIDENING REJECTED",
+            "repo.llm-policy.allowed-providers",
+            "untrusted repo scope",
+            "db-workspace",
+            "\"google\"",
+        ] {
+            assert!(
+                providers.contains(needle),
+                "missing {needle:?}:\n{providers}"
+            );
+        }
+
+        let classification = render_explain("repo.llm-policy.classification", &resolved);
+        assert!(
+            classification.contains("constrained effective value: \"proprietary\"")
+                && classification.contains("IGNORED: the untrusted repo scope"),
+            "{classification}"
+        );
+
+        let accounts = render_explain("repo.llm-policy.allowed-accounts", &resolved);
+        assert!(
+            accounts.contains("Pin state: PINNED by db-org")
+                && accounts.contains("repo requested [\"personal-1\"] (dropped)")
+                && accounts.contains("constrained effective value: [\"corp-a-1\", \"corp-a-2\"]"),
+            "{accounts}"
+        );
+
+        // Negative control: an ordinary key gets no floor block.
+        let ordinary = render_explain("org-authority", &resolved);
+        assert!(!ordinary.contains("Security-critical"), "{ordinary}");
     }
 
     /// CFG6: `ah config --explain-security` reports requested vs effective

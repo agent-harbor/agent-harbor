@@ -76,6 +76,14 @@ pub struct SchemaRoot {
     #[serde(default)]
     pub credentials: Option<ah_config_types::credential_storage::CredentialsConfig>,
 
+    /// `[manager_agent]`: only `[manager_agent.llm-policy]` is typed here (RAR2,
+    /// `RAR-AREQ5`) — the Manager's own provider/account policy for manifest-only
+    /// triage of a workspace whose repositories have disjoint policies. The
+    /// section's other keys belong to the Manager Agent loop driver
+    /// (`specs/Manager-Agent.md` §"Configuration"), so the table stays open.
+    #[serde(default, rename = "manager_agent")]
+    pub manager_agent: Option<ah_config_types::llm_policy::ManagerAgentConfig>,
+
     /// Sudo-broker configuration (scoped, audited on-the-fly privileged access).
     /// See `specs/Sandboxing/Sudo-Broker.md` for details.
     pub sudo: Option<ah_config_types::sudo::SudoConfig>,

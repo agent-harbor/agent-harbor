@@ -55,6 +55,28 @@ mod schema {
         pub supported_agents: Option<SupportedAgents>,
         #[serde(default)]
         pub init: RepoInit,
+        pub llm_policy: Option<RepoLlmPolicy>,
+    }
+
+    /// `[repo.llm-policy]` (mirrors `ah_config_types::repo::RepoLlmPolicyConfig`):
+    /// per-repository LLM provider/account restrictions and the trusted routing
+    /// attributes. Every field is a plain string so an unknown spelling narrows to
+    /// nothing rather than failing the layer.
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct RepoLlmPolicy {
+        /// `open-source` | `personal` | `proprietary`; honoured only from trusted layers.
+        pub classification: Option<String>,
+        /// Owner/organization slug; honoured only from trusted layers.
+        pub organization: Option<String>,
+        /// Routing tags; honoured only from trusted layers.
+        pub tags: Option<Vec<String>>,
+        /// Upstream providers allowed to see the repository's code (set intersection
+        /// across layers; untrusted layers may only narrow).
+        pub allowed_providers: Option<Vec<String>>,
+        /// Accounts (`label` or `agent:label`) allowed to see the repository's code
+        /// (set intersection across layers; untrusted layers may only narrow).
+        pub allowed_accounts: Option<Vec<String>>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]

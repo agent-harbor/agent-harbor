@@ -4,9 +4,9 @@
 :PROPERTIES:
 :status: in_progress
 :last_updated: 2026-10-16
-:current_milestone: RAR2
+:current_milestone: RAR3
 :executive_summary: Repository-scoped LLM provider and account routing across Manager-reduced workspaces (with cumulative history taint), durable session-to-account affinity across fork/crash/migration for prompt-cache preservation, and configurable 5-hour session limit wait-out before runtime credential switching.
-:next_steps: RAR1 is completed (simulator findings recorded; real two-account measurements, per-agent client timeouts and real-provider 429 cache survival are carried as a RAR5 deliverable, run with `just probe-account-cache-affinity --mode real ...`). Execute RAR2 (per-repository LLM policy schema & intersection resolver), then RAR3, RAR4, RAR5, and RAR6.
+:next_steps: RAR1 and RAR2 are completed. Execute RAR3: derive GovernedRepos(S) for sessions and call ah_credentials::config::resolve_effective_repo_llm_policy (layers via ah_credentials::routing::repo_policy_layers_from_resolved / routing_layers_from_resolved) from resolve_contract, implement Manager manifest-only triage under [manager_agent.llm-policy], and filter/rank launch account selection by EffectiveRepoLlmPolicy.permitted_accounts; then RAR4, RAR5 (which also consumes [credentials.switching] wait-out-session-limit-up-to and carries the real-provider calibration from RAR1), and RAR6.
 :END:
 
 * Introduction
@@ -117,7 +117,7 @@ Conduct the upstream documentation review and empirical MITM research required t
 
 ** RAR2: Per-Repository LLM Provider & Account Policy Schema and Intersection Resolver
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: none
 :complexity: medium
 :END:
@@ -126,16 +126,16 @@ Define the configuration schema for per-repository LLM provider and account rest
 
 *** Deliverables
 
-- [ ] **Configuration Schema Types (=crates/ah-config-types= & =crates/ah-credentials=)**: Add =RepoLlmPolicyConfig= in =crates/ah-config-types/src/repo.rs= (=[repo.llm-policy]= with =classification=, =organization=, =tags=, =allowed_providers=, =allowed_accounts=), =CredentialRoutingConfig= / =CredentialRoutingRule= (=[credentials.routing]= with =default_unmatched_policy= and =[[credentials.routing.rules]]= with =name=, =match=, =allowed_providers=, =allowed_accounts=, =preferred_accounts=), =ManagerLlmPolicyConfig= (=[manager_agent.llm-policy]= with =triage_mode=, =allowed_providers=, =allowed_accounts=), and =CredentialSwitchingConfig= (=[credentials.switching]= with =wait_out_session_limit_up_to=); move the planned section in =specs/Configuration.md= into the implemented inventory and run =just regen-config-schema=.
-- [ ] **Security-Critical Monotonic Narrowing, Untrusted Spoofing Guard & Pinning (=crates/ah-config-types/src/policy_floor.rs=)**: Register =SecurityCriticalKey::RepoLlmPolicyAllowedProviders= and =SecurityCriticalKey::RepoLlmPolicyAllowedAccounts= in =crates/ah-config-types/src/policy_floor.rs= (around line 474) with monotonic set-intersection narrowing across scopes, ensure untrusted in-tree =.agents/config.toml= cannot set or override =classification=, =organization=, or =tags= used by routing-rule predicates, honour =enforced= pins, and expose provenance in =ah config <key> --explain=.
-- [ ] **Governed-Repository Intersection Resolver (=crates/ah-credentials/src/config.rs= & =routing.rs=)**: Implement =resolve_effective_repo_llm_policy(governed_repos, routing_config, configured_accounts) -> Result<EffectiveRepoLlmPolicy, DisjointRepoPolicyError>= implementing first-match within a layer, set intersection across layers and across $r \in \text{GovernedRepos}(S)$, =default-unmatched-policy = "allow" | "deny"=, =preferred-accounts= tie-break ordering, and account-to-provider compatibility filtering with per-repository constraint provenance (=RepoConstraintOrigin=).
+- [x] **Configuration Schema Types (=crates/ah-config-types= & =crates/ah-credentials=)**: Add =RepoLlmPolicyConfig= in =crates/ah-config-types/src/repo.rs= (=[repo.llm-policy]= with =classification=, =organization=, =tags=, =allowed_providers=, =allowed_accounts=), =CredentialRoutingConfig= / =CredentialRoutingRule= (=[credentials.routing]= with =default_unmatched_policy= and =[[credentials.routing.rules]]= with =name=, =match=, =allowed_providers=, =allowed_accounts=, =preferred_accounts=), =ManagerLlmPolicyConfig= (=[manager_agent.llm-policy]= with =triage_mode=, =allowed_providers=, =allowed_accounts=), and =CredentialSwitchingConfig= (=[credentials.switching]= with =wait_out_session_limit_up_to=); move the planned section in =specs/Configuration.md= into the implemented inventory and run =just regen-config-schema=.
+- [x] **Security-Critical Monotonic Narrowing, Untrusted Spoofing Guard & Pinning (=crates/ah-config-types/src/policy_floor.rs=)**: Register =SecurityCriticalKey::RepoLlmPolicyAllowedProviders= and =SecurityCriticalKey::RepoLlmPolicyAllowedAccounts= in =crates/ah-config-types/src/policy_floor.rs= (around line 474) with monotonic set-intersection narrowing across scopes, ensure untrusted in-tree =.agents/config.toml= cannot set or override =classification=, =organization=, or =tags= used by routing-rule predicates, honour =enforced= pins, and expose provenance in =ah config <key> --explain=.
+- [x] **Governed-Repository Intersection Resolver (=crates/ah-credentials/src/config.rs= & =routing.rs=)**: Implement =resolve_effective_repo_llm_policy(governed_repos, routing_config, configured_accounts) -> Result<EffectiveRepoLlmPolicy, DisjointRepoPolicyError>= implementing first-match within a layer, set intersection across layers and across $r \in \text{GovernedRepos}(S)$, =default-unmatched-policy = "allow" | "deny"=, =preferred-accounts= tie-break ordering, and account-to-provider compatibility filtering with per-repository constraint provenance (=RepoConstraintOrigin=).
 
 *** Verification
 
 - test_name: test_effective_repo_llm_policy_intersection_rule_precedence_and_disjoint_rejection
   file: crates/ah-credentials/src/config.rs
   description: Unit test verifying that resolve_effective_repo_llm_policy evaluates routing rules (AND across match keys, first-match within a layer, intersection across layers), computes the exact intersection of allowed_providers and allowed_accounts across GovernedRepos(S), honors default_unmatched_policy ("allow" vs "deny"), and returns DisjointRepoPolicyError naming both offending repositories when Company A and Personal repos with disjoint allowed_accounts are present in GovernedRepos(S).
-  status: pending
+  status: passing 2026-10-16
   vacuity_guard: Tests a 3-repo set (oss-lib unconstrained under default_unmatched_policy="allow", company-a-api allowed_accounts=["corp-a-1", "corp-a-2"], company-a-auth allowed_accounts=["corp-a-2", "corp-a-3"]) and asserts the intersection equals ["corp-a-2"], then adds personal-notes (allowed_accounts=["personal-1"]) and asserts Err(DisjointRepoPolicyError) containing both "company-a-api" and "personal-notes".
   negative_control: Verifies that removing "personal-notes" from governed_repos immediately restores Ok(EffectiveRepoLlmPolicy) with allowed_accounts == ["corp-a-2"], and that switching default_unmatched_policy to "deny" rejects oss-lib until an explicit rule matches it.
   falsifying_mutation: Using set union instead of set intersection, or allowing an untrusted in-tree .agents/config.toml to spoof classification="open-source" to match the personal rule, causes the assertions to fail.
@@ -144,7 +144,7 @@ Define the configuration schema for per-repository LLM provider and account rest
 - test_name: test_repo_llm_policy_security_monotonic_narrowing_and_pins
   file: crates/ah-config-types/src/policy_floor.rs
   description: Unit test verifying that a child repository .agents/config.toml can narrow allowed-providers and allowed-accounts inherited from trusted user/workspace/org config (e.g. ["anthropic", "openai"] -> ["anthropic"]), but attempting to widen them (e.g. adding "google" when workspace restricts to ["anthropic"]) or spoof classification/organization from an untrusted repo scope is rejected by the policy floor.
-  status: pending
+  status: passing 2026-10-16
   vacuity_guard: Asserts both that a narrowing child config succeeds with effective set ["anthropic"] and that a widening child config returns a policy-floor violation naming the offending key path and scope origin.
   negative_control: Verifies that non-security-critical keys in the same config merge via normal precedence without triggering monotonic set-intersection errors.
   falsifying_mutation: Omitting RepoLlmPolicyAllowedProviders or RepoLlmPolicyAllowedAccounts from SecurityCriticalKey in policy_floor.rs causes the widening child config to overwrite the trusted floor and fail the test.
@@ -158,6 +158,28 @@ Define the configuration schema for per-repository LLM provider and account rest
 - =crates/ah-credentials/src/config.rs= & =crates/ah-credentials/src/types.rs=
 - =specs/Configuration.md=
 - =specs/Credentials-Management.md=
+
+*** Implementation Details
+
+- *Schema.* =RepoLlmPolicyConfig= (=[repo.llm-policy]=) is a field of =RepoSection= and is mirrored in =config-core='s build-script schema, so it is in =specs/config.schema.expected.json= (regenerated with =just regen-config-schema=). =ah_config_types::llm_policy= holds =CredentialRoutingConfig= / =CredentialRoutingRule= / =RoutingRuleMatch= / =DefaultUnmatchedPolicy= (on =credential_storage::CredentialsConfig::routing=), =CredentialSwitchingConfig= with =WaitOutThreshold= (integer minutes or =h=/=m=/=s= duration string; on =CredentialsConfig::switching=), =ManagerAgentConfig= / =ManagerLlmPolicyConfig= / =TriageMode= (=SchemaRoot.manager_agent=; the rest of =[manager_agent]= stays open for the loop driver), =UpstreamLlmProvider=, and =workspace_repository_llm_policy= for =[repositories.<id>.llm-policy]= in a workspace layer. The plain-Git membership file (=projects.toml=) accepts the same table per repository (=RepositoryEntry::llm_policy=). Policy values are plain strings so an unknown spelling narrows to nothing instead of making the whole layer fail to load. =ah-credentials= re-exports these types from =config.rs=.
+- *Policy floor.* Five keys joined =SecurityCriticalKey=: =RepoLlmPolicyAllowedProviders= and =RepoLlmPolicyAllowedAccounts= with the new =Monotonicity::Intersection= lattice (effective value = intersection of every scope; an untrusted scope's entries outside the trusted intersection are rejected and reported as the non-fatal =Constraint::WideningRejected= / =PolicyFloorViolation=, naming key, scope and rejected entries; =claude:x= counts as inside a bare =x=), and =RepoLlmPolicyClassification= / =Organization= / =Tags= with =Monotonicity::TrustedScopesOnly= (an untrusted value is ignored, =Constraint::UntrustedValueIgnored=). Token intersection is hash-based (hostile list sizes stay linear). Pins work through =config-core='s =enforced= masking; =ah config <key> --explain= now prints the floor's effective value and note for security-critical keys next to the existing pin state and dropped overrides, and =--explain-security= lists the new keys (its key list is =SecurityCriticalKey::ALL=). Widening is reported rather than refused: the intersection already excludes the entries, matching how the floor clamps other untrusted relaxations; an empty result fails closed in the resolver.
+- *Resolver.* =resolve_effective_repo_llm_policy(&[GovernedRepo], &[RoutingLayer], &[ConfiguredAccount])= runs each repository's =[repo.llm-policy]= layers through the floor, derives the trusted routing subject (organization falls back to the owner of the normalized remote), applies the first matching rule of each trusted routing layer (untrusted routing layers are ignored and listed), intersects within and across repositories at the level of concrete configured accounts (account provider from =provider_for_agent=), applies the strictest trusted =default-unmatched-policy=, ranks permitted accounts by =preferred-accounts=, and records =RepoConstraintOrigin= per repository. =DisjointRepoPolicyError= (=disjoint-repository-llm-policy=) distinguishes empty provider intersection, no permitted account, unmatched repositories under =deny= and a routing rule whose glob/regex does not compile (fail closed, never "no match").
+- *Specs.* =specs/Configuration.md= moves the section into the implemented inventory (with match/glob semantics, layer trust and pins) and keeps only the enforcement and =--wait-out-session-limit-up-to= / =AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO= wiring (=RAR3=/=RAR5=) as planned; =specs/Credentials-Management.md= records the =RAR2= status.
+- *Mutation checks (applied temporarily, then reverted).* Set union instead of intersection across repositories (accounts and providers) and honouring an untrusted =classification= both turn =test_effective_repo_llm_policy_intersection_rule_precedence_and_disjoint_rejection= red (union yields =corp-a-3, corp-a-2, corp-a-1, personal-1=; the spoof selects the =personal-and-oss= rule and the three-repo set becomes disjoint). De-registering =repo.llm-policy.allowed-providers= from =SecurityCriticalKey=, or giving both keys an ordinary (=Unordered=) lattice, and honouring the spoof, each turn =test_repo_llm_policy_security_monotonic_narrowing_and_pins= red.
+- *Pre-existing failures not caused by RAR2.* =ah-credentials= =config_precedence_integration= (three tests) write =[credentials] storage-path=, which =ah_config_types::credential_storage::CredentialsConfig= already rejected at =ce363c9998= (=deny_unknown_fields= since TPWI M18), so the layer is dropped and =credentials= is missing. =ah-cli= =--lib= has five failures that reproduce identically at =ce363c9998= (=agent::models::tests::test_list_models_for_grok=, =agent::start::tests::test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_precedence=, =run_sessions::tests::test_the_review_registrar_delegates_to_the_shared_spawn_path=, =task::tests::integration_test_codex_sandbox=, =task::tests::integration_test_dirty_starting_point_preserves_staged_changes=).
+
+*** Key Source Files
+
+- crates/ah-config-types/src/repo.rs - =RepoLlmPolicyConfig=, =RepoSection::llm_policy=
+- crates/ah-config-types/src/llm_policy.rs - routing, switching and manager policy types, =UpstreamLlmProvider=, =WaitOutThreshold=, =workspace_repository_llm_policy=
+- crates/ah-config-types/src/credential_storage.rs - =CredentialsConfig::routing= / =switching=
+- crates/ah-config-types/src/policy_floor.rs - the five keys, =Monotonicity::Intersection= / =TrustedScopesOnly=, =PolicyFloorViolation=; =test_repo_llm_policy_security_monotonic_narrowing_and_pins=
+- crates/config-core/src/schema.rs, crates/config-core/build.rs, specs/config.schema.expected.json - schema root and the checked-in schema
+- crates/ah-credentials/src/routing.rs - =GovernedRepo=, =RoutingLayer=, =ConfiguredAccount=, =provider_for_agent=, =rule_matches=, =remote_owner=, layer extraction from =config_core::Resolved=
+- crates/ah-credentials/src/config.rs - =resolve_effective_repo_llm_policy=, =EffectiveRepoLlmPolicy=, =RepoConstraintOrigin=, =DisjointRepoPolicyError=; =test_effective_repo_llm_policy_intersection_rule_precedence_and_disjoint_rejection=
+- crates/ah-git-materializer/src/membership.rs - =RepositoryEntry::llm_policy=
+- crates/ah-cli/src/security_floor.rs, crates/ah-cli/src/config_commands.rs - explain notes for the new constraints; =test_explain_reports_repo_llm_policy_floor_provenance=
+- specs/Configuration.md, specs/Credentials-Management.md
 
 ** RAR3: Manager-to-Implementer Workspace Repository Reduction & Launch Credential Selection
 :PROPERTIES:

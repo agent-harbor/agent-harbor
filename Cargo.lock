@@ -2195,6 +2195,7 @@ dependencies = [
 name = "ah-git-materializer"
 version = "0.6.11"
 dependencies = [
+ "ah-config-types",
  "ah-project-materializer",
  "ah-repo",
  "ah-test-paths",

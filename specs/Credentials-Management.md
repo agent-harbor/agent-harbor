@@ -821,8 +821,12 @@ recommendation.
 
 ## Repository-Scoped Provider and Account Routing & Restrictions ☐
 
-> **Implementation Status:** ☐ Planned (`RAR1`–`RAR6` in
+> **Implementation Status:** ◐ In progress (`RAR1`–`RAR6` in
 > [2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org](../milestones/2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org)).
+> `RAR1` (prompt-cache research) and `RAR2` (configuration schema, policy floor and the
+> governed-repository intersection resolver) are implemented; enforcement at session
+> start, runtime switching and auxiliary calls (`RAR3`–`RAR5`) and surfacing (`RAR6`)
+> are planned.
 
 Users of Agent Harbor commonly hold multiple LLM accounts across several providers while working on
 a mix of **open-source**, **personal private**, and **proprietary company-governed** projects.
@@ -916,9 +920,16 @@ history).
   - _Observation_: Verified by rate-limit threshold unit tests and end-to-end proxy wait-out/switch
     tests (`RAR5`).
 
-### Per-Repository Governance Metadata and Declarative Routing Rules ☐
+### Per-Repository Governance Metadata and Declarative Routing Rules ✓
 
 _Serves: `RAR-AREQ1`, `RAR-AREQ2`_
+
+✓ Implemented by `RAR2`: the configuration schema, the monotonic policy floor for
+`repo.llm-policy.*` (`crates/ah-config-types/src/policy_floor.rs`) and the resolver
+`ah_credentials::config::resolve_effective_repo_llm_policy` (rule matching in
+`crates/ah-credentials/src/routing.rs`). The key-level details (glob syntax, layer
+trust, pins, the widening diagnostic) are in
+[Configuration.md → Repository LLM Provider/Account Policy and Credential Switching](Configuration.md#repository-llm-provideraccount-policy-and-credential-switching).
 
 Each repository $r$ can have associated LLM governance metadata restricting:
 
@@ -990,6 +1001,12 @@ Metadata and restrictions come from two sources that compose through the standar
 ### Intersection Over the Remaining Repository Set and History Taint ☐
 
 _Serves: `RAR-AREQ3`, `RAR-AREQ4`, `RAR-AREQ5`_
+
+> **Status:** the per-repository policy, the cross-repository intersection and the
+> fail-closed `DisjointRepositoryLlmPolicy` diagnosis (items 1, 2 and 4) are computed by
+> `ah_credentials::config::resolve_effective_repo_llm_policy` (`RAR2`). Deriving
+> $\text{GovernedRepos}(S)$ for a session, Manager manifest-only triage (item 3) and
+> admission are `RAR3`.
 
 When a task starts in a multi-repository workspace, it is typically received first by a
 [Manager session](Manager-Agent.md), which may reduce the set of repositories in the workspace
