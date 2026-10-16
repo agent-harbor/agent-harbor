@@ -990,7 +990,7 @@ fn owner_is_unmapped_in_this_user_namespace(owner: u32) -> bool {
 
 /// [`owner_is_unmapped_in_this_user_namespace`] for a given `uid_map`
 /// (`/proc/self/uid_map`: `<inside> <outside> <count>` per line).
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", test))]
 fn owner_is_unmapped(owner: u32, uid_map: &str, overflow_uid: u32) -> bool {
     if owner != overflow_uid {
         return false;

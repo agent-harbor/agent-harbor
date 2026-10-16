@@ -910,6 +910,49 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService {
       });
     }
 
+    if (messages.length > 0) {
+      return messages;
+    }
+
+    // Fallback for current grok.com UI where message bubbles use `.message-bubble`,
+    // `.bg-surface-user-bubble`, and `.response-content-markdown`.
+    const fallbackTurns = await frame
+      .evaluate(() => {
+        const bubbles = Array.from(
+          document.querySelectorAll(
+            '.message-bubble, [data-testid="user-message"], [data-testid="assistant-message"], .response-content-markdown',
+          ),
+        ) as HTMLElement[];
+        const topBubbles = bubbles.filter(
+          el => !bubbles.some(other => other !== el && other.contains(el)),
+        );
+        const out: { role: 'user' | 'assistant'; content: string }[] = [];
+        for (const el of topBubbles) {
+          const cls = el.className || '';
+          const testId = el.getAttribute('data-testid') || '';
+          const isUser =
+            cls.includes('bg-surface-user-bubble') ||
+            testId.includes('user') ||
+            !!el.closest('.bg-surface-user-bubble, [data-testid="user-message"]');
+          const md = el.querySelector('.response-content-markdown') || el;
+          const content = (md.textContent || '').trim();
+          if (!content) continue;
+          out.push({
+            role: isUser ? 'user' : 'assistant',
+            content,
+          });
+        }
+        return out;
+      })
+      .catch(() => [] as { role: 'user' | 'assistant'; content: string }[]);
+
+    for (const turn of fallbackTurns) {
+      messages.push({
+        role: turn.role === 'user' ? MessageRole.User : MessageRole.Assistant,
+        content: turn.content,
+      });
+    }
+
     return messages;
   }
 
@@ -928,6 +971,61 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService {
     // Scrape the sidebar's `/chat/{id}` anchors via the shared base helper (which
     // extracts ids through `conversationIdFromUrl` and applies dedup + limit).
     return this.listChatsFromSidebar(frame, options);
+  }
+
+  /**
+   * Enumerate Grok conversations via `/rest/app-chat/conversations` pagination
+   * combined with sidebar anchor scraping.
+   */
+  override async listThreads(frame: Frame, options?: ListChatsOptions): Promise<ChatSummary[]> {
+    const targetLimit = options?.limit && options.limit > 0 ? options.limit : 2000;
+    const apiItems = await frame
+      .evaluate(async (maxItems: number) => {
+        const out: { id: string; title?: string; url?: string }[] = [];
+        const seen = new Set<string>();
+        try {
+          let pageToken: string | undefined;
+          for (let page = 0; page < 25 && out.length < maxItems; page++) {
+            const url = pageToken
+              ? `/rest/app-chat/conversations?pageSize=100&pageToken=${encodeURIComponent(pageToken)}`
+              : '/rest/app-chat/conversations?pageSize=100';
+            const resp = await fetch(url, {
+              credentials: 'include',
+              headers: { Accept: 'application/json' },
+            });
+            if (!resp.ok) break;
+            const data = (await resp.json()) as {
+              conversations?: Array<{
+                conversationId?: string;
+                id?: string;
+                title?: string;
+              }>;
+              nextPageToken?: string;
+            };
+            const list = Array.isArray(data?.conversations) ? data.conversations : [];
+            if (list.length === 0) break;
+            for (const c of list) {
+              const id = c?.conversationId || c?.id;
+              if (!id || seen.has(id)) continue;
+              seen.add(id);
+              out.push({
+                id,
+                title: (c.title || '').trim() || undefined,
+                url: `https://grok.com/chat/${id}`,
+              });
+            }
+            if (!data?.nextPageToken) break;
+            pageToken = data.nextPageToken;
+          }
+        } catch {
+          /* fall through to DOM */
+        }
+        return out;
+      }, targetLimit)
+      .catch(() => [] as { id: string; title?: string; url?: string }[]);
+
+    const domItems = await super.listThreads(frame, undefined).catch(() => [] as ChatSummary[]);
+    return this.finalizeThreadSummaries([...apiItems, ...domItems], options);
   }
 
   /**

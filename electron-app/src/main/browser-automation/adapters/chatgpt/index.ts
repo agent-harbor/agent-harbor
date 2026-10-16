@@ -435,24 +435,34 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     // ChatGPT converts a large pasted buffer into a file attachment. A short
     // instruction is then typed as the actual message referencing it.
     if (prompt.length > ChatGptAdapter.LARGE_PROMPT_PASTE_THRESHOLD) {
-      // A review-style prompt is naturally "<instruction>\n\n<huge content>".
-      // Split on the first blank line: if the lead is a short instruction, type
-      // it as the message and attach only the bulk. Otherwise attach everything
-      // and fall back to a generic review instruction.
+      // `ah ask -f <file> "<question>"` (and `--attach-bundle`) joins sections
+      // with "\n\n---\n\n", placing the question at the end. Also support
+      // "<instruction>\n\n<huge content>" where a short instruction is at the start.
+      const tailSep = prompt.lastIndexOf('\n\n---\n\n');
+      const tail = tailSep > 0 ? prompt.slice(tailSep + 7).trim() : '';
+      const head = tailSep > 0 ? prompt.slice(0, tailSep) : '';
+      const useTail =
+        tail.length > 0 &&
+        tail.length <= 2000 &&
+        head.length > ChatGptAdapter.LARGE_PROMPT_PASTE_THRESHOLD;
+
       const sep = prompt.indexOf('\n\n');
       const lead = sep > 0 ? prompt.slice(0, sep).trim() : '';
       const body = sep > 0 ? prompt.slice(sep + 2) : prompt;
       const useLead =
+        !useTail &&
         lead.length > 0 &&
         lead.length <= 500 &&
         body.length > ChatGptAdapter.LARGE_PROMPT_PASTE_THRESHOLD;
-      await this.pasteAsAttachment(frame, useLead ? body : prompt);
-      await this.typeIntoInput(
-        frame,
-        useLead
+
+      const attachmentText = useTail ? head : useLead ? body : prompt;
+      const messageText = useTail
+        ? tail
+        : useLead
           ? lead
-          : 'Please review the attached content thoroughly and report your findings in detail.',
-      );
+          : 'Please review the attached content thoroughly and report your findings in detail.';
+      await this.pasteAsAttachment(frame, attachmentText);
+      await this.typeIntoInput(frame, messageText);
     } else {
       await this.typeIntoInput(frame, prompt);
     }
@@ -484,10 +494,20 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     // response text may not change for minutes during the research phase. For
     // regular queries use a generous window so reasoning models — whose answer
     // renders only after a silent thinking phase — are not cut off prematurely.
-    const stabilityThresholdMs = options?.deepResearch ? 60000 : 6000;
-    // For regular queries, give up after 30s if no response appears.
-    // For deep research, wait the full timeout since research takes minutes.
-    const maxWaitForResponseMs = options?.deepResearch ? timeout : Math.min(timeout, 30000);
+    const isExtendedReasoning =
+      options?.deepResearch ||
+      options?.mode === 'deep-think' ||
+      options?.mode === 'xthink' ||
+      options?.mode === 'think';
+    const stabilityThresholdMs = options?.deepResearch
+      ? 60000
+      : options?.mode === 'deep-think'
+        ? 15000
+        : 6000;
+    // For regular instant queries, give up after 30s if no response appears.
+    // For deep research and extended reasoning (e.g. Pro Extended), wait the
+    // full timeout since reasoning can take many minutes before text renders.
+    const maxWaitForResponseMs = isExtendedReasoning ? timeout : Math.min(timeout, 30000);
 
     while (Date.now() - startTime < timeout) {
       const content = await this.extractLastResponseContent(frame, {
@@ -624,15 +644,19 @@ export class ChatGptAdapter extends ChatServiceAdapter {
         clone.querySelectorAll('button, summary, h1, h2, h3, h4, span, div, a').forEach(e => {
           if (e.querySelector('*') !== null) return; // leaf elements only
           const t = (e.textContent || '').trim();
-          // Reasoning disclosure header, or a citation chip ("Pasted markdown").
-          if (t && t.length <= 60 && (labelRe.test(t) || t === 'Pasted markdown')) {
+          // Reasoning disclosure header, or a citation chip ("Pasted markdown" / "Pasted text").
+          if (
+            t &&
+            t.length <= 60 &&
+            (labelRe.test(t) || t === 'Pasted markdown' || t === 'Pasted text')
+          ) {
             e.remove();
           }
         });
         let text = (clone.textContent || '').trim();
         // Backstops for labels still glued on after leaf removal.
         text = text.replace(/^(?:ChatGPT said:\s*|Thinking(?=\S))/i, '').trim();
-        text = text.replace(/\s*\bPasted markdown\b\s*/g, ' ').trim();
+        text = text.replace(/\s*\bPasted (?:markdown|text)\b\s*/g, ' ').trim();
         return text;
       };
 
@@ -648,14 +672,16 @@ export class ChatGptAdapter extends ChatServiceAdapter {
         // `.markdown`. Prefer the LAST non-reasoning markdown so we return the
         // answer, not the reasoning preamble. While the model is still thinking
         // there is no such block yet → return '' and let the caller keep polling.
-        const answerBlocks = Array.from(
+        const rawAnswerBlocks = Array.from(
           last.querySelectorAll(
             '.markdown:not(.result-thinking), [class*="markdown"]:not(.result-thinking), [class*="MarkdownRoot-"]:not(.result-thinking), [data-markdown-copy="contents"]:not(.result-thinking), .prose:not(.result-thinking)',
           ),
+        ) as HTMLElement[];
+        const answerBlocks = rawAnswerBlocks.filter(
+          el => !rawAnswerBlocks.some(other => other !== el && other.contains(el)),
         );
-        const answer = answerBlocks[answerBlocks.length - 1] as HTMLElement | undefined;
-        if (answer) {
-          const text = cleanText(answer);
+        for (let i = answerBlocks.length - 1; i >= 0; i--) {
+          const text = cleanText(answerBlocks[i]);
           if (text) return text;
         }
         // No answer block yet, but if the only content is a reasoning block,
@@ -937,12 +963,104 @@ export class ChatGptAdapter extends ChatServiceAdapter {
    * @param options - Optional listing options (`limit`)
    */
   async listThreads(frame: Frame, options?: ListChatsOptions): Promise<ChatSummary[]> {
-    // Wait for at least one history anchor to attach (auth + React render race).
-    await frame
-      .waitForSelector('a[href^="/c/"]', { state: 'attached', timeout: 15000 })
-      .catch(() => undefined);
+    const targetLimit = options?.limit && options.limit > 0 ? options.limit : 2000;
 
-    // Scroll the history nav to pull in lazily-rendered/virtualized rows.
+    // 1. Try in-page authenticated `/backend-api/conversations` pagination across
+    //    all workspaces (personal + Team/Enterprise accounts) first.
+    const apiResult = await frame
+      .evaluate(async (maxItems: number) => {
+        const out: { id: string; title?: string; url?: string }[] = [];
+        const seen = new Set<string>();
+        let apiOk = false;
+        try {
+          const sessResp = await fetch('/api/auth/session', { credentials: 'include' });
+          if (sessResp.ok) {
+            const sess = (await sessResp.json()) as { accessToken?: string };
+            const token = sess?.accessToken;
+            if (token) {
+              const workspaceIds: (string | undefined)[] = [undefined];
+              try {
+                const cookieMatch = document.cookie.match(/(?:^|;\s*)_account=([^;]+)/);
+                if (cookieMatch?.[1]) {
+                  const cookieAcc = decodeURIComponent(cookieMatch[1]).trim();
+                  if (cookieAcc && !workspaceIds.includes(cookieAcc)) {
+                    workspaceIds.push(cookieAcc);
+                  }
+                }
+                const accResp = await fetch('/backend-api/accounts/check/v4-2023-04-27', {
+                  headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+                  credentials: 'include',
+                });
+                if (accResp.ok) {
+                  const accData = (await accResp.json()) as {
+                    accounts?: Record<string, { account?: { account_id?: string } }>;
+                  };
+                  if (accData?.accounts) {
+                    for (const key of Object.keys(accData.accounts)) {
+                      const id = accData.accounts[key]?.account?.account_id || key;
+                      if (id && id !== 'default' && !workspaceIds.includes(id)) {
+                        workspaceIds.push(id);
+                      }
+                    }
+                  }
+                }
+              } catch {
+                /* best effort workspace discovery */
+              }
+
+              for (const wsId of workspaceIds) {
+                const headers: Record<string, string> = {
+                  Authorization: `Bearer ${token}`,
+                  Accept: 'application/json',
+                };
+                if (wsId) {
+                  headers['ChatGPT-Account-Id'] = wsId;
+                }
+                let offset = 0;
+                const pageSize = 100;
+                while (out.length < maxItems && offset < 5000) {
+                  const resp = await fetch(
+                    `/backend-api/conversations?offset=${offset}&limit=${pageSize}&order=updated`,
+                    { headers, credentials: 'include' },
+                  );
+                  if (!resp.ok) break;
+                  apiOk = true;
+                  const data = (await resp.json()) as {
+                    items?: Array<{ id?: string; title?: string }>;
+                    total?: number;
+                  };
+                  const items = Array.isArray(data?.items) ? data.items : [];
+                  if (items.length === 0) break;
+                  for (const item of items) {
+                    if (!item?.id || seen.has(item.id)) continue;
+                    seen.add(item.id);
+                    out.push({
+                      id: item.id,
+                      title: item.title?.trim() || undefined,
+                      url: `https://chatgpt.com/c/${item.id}`,
+                    });
+                  }
+                  offset += items.length;
+                  if (typeof data.total === 'number' && offset >= data.total) break;
+                  if (items.length < pageSize) break;
+                }
+              }
+            }
+          }
+        } catch {
+          /* fall through to DOM scraping */
+        }
+        return { items: out, apiOk };
+      }, targetLimit)
+      .catch(() => ({ items: [] as { id: string; title?: string; url?: string }[], apiOk: false }));
+
+    // 2. Also wait for and scrape the sidebar DOM anchors (`a[href*="/c/"]`).
+    if (apiResult.items.length === 0) {
+      await frame
+        .waitForSelector('a[href*="/c/"]', { state: 'attached', timeout: 15000 })
+        .catch(() => undefined);
+    }
+
     await frame
       .evaluate(async () => {
         const nav =
@@ -950,35 +1068,39 @@ export class ChatGptAdapter extends ChatServiceAdapter {
         if (!nav) return;
         for (let i = 0; i < 12; i++) {
           nav.scrollTop = nav.scrollHeight;
-          await new Promise(r => setTimeout(r, 250));
+          await new Promise(r => setTimeout(r, 200));
         }
       })
       .catch(() => undefined);
 
-    const scraped = await frame.evaluate(() => {
-      const norm = (s: string | null | undefined) => (s || '').replace(/\s+/g, ' ').trim();
-      const anchors = Array.from(
-        document.querySelectorAll('a[href^="/c/"]'),
-      ) as HTMLAnchorElement[];
-      const seen = new Set<string>();
-      const out: { id: string; title?: string; url?: string }[] = [];
-      for (const a of anchors) {
-        const href = a.getAttribute('href') || '';
-        const m = href.match(/\/c\/([^/?#]+)/);
-        if (!m) continue;
-        const id = m[1];
-        if (seen.has(id)) continue;
-        seen.add(id);
-        out.push({
-          id,
-          title: norm(a.getAttribute('aria-label') ?? a.textContent) || undefined,
-          url: `https://chatgpt.com/c/${id}`,
-        });
-      }
-      return out;
-    });
+    const domScraped = await frame
+      .evaluate(() => {
+        const norm = (s: string | null | undefined) => (s || '').replace(/\s+/g, ' ').trim();
+        const anchors = Array.from(
+          document.querySelectorAll('a[href*="/c/"]'),
+        ) as HTMLAnchorElement[];
+        const seen = new Set<string>();
+        const out: { id: string; title?: string; url?: string }[] = [];
+        for (const a of anchors) {
+          const href = a.getAttribute('href') || '';
+          const m = href.match(/\/c\/([^/?#]+)/);
+          if (!m) continue;
+          const id = m[1];
+          if (seen.has(id)) continue;
+          seen.add(id);
+          out.push({
+            id,
+            title: norm(a.getAttribute('aria-label') ?? a.textContent) || undefined,
+            url: `https://chatgpt.com/c/${id}`,
+          });
+        }
+        return out;
+      })
+      .catch(() => [] as { id: string; title?: string; url?: string }[]);
 
-    if (scraped.length === 0) {
+    const combined = [...apiResult.items, ...domScraped];
+
+    if (combined.length === 0 && !apiResult.apiOk) {
       const diag = await frame
         .evaluate(() => {
           const els = Array.from(document.querySelectorAll('nav *')).slice(0, 40);
@@ -997,7 +1119,7 @@ export class ChatGptAdapter extends ChatServiceAdapter {
       );
     }
 
-    return this.finalizeThreadSummaries(scraped, options);
+    return this.finalizeThreadSummaries(combined, options);
   }
 
   /**
@@ -1224,11 +1346,19 @@ export class ChatGptAdapter extends ChatServiceAdapter {
         const btns = Array.from(
           document.querySelectorAll('button[aria-haspopup="menu"]'),
         ) as HTMLElement[];
-        // The composer mode button's text is exactly one of the known mode labels.
+        // The composer mode button's text is one of the known mode labels, optionally
+        // prefixed by a screen-reader span like "Thinking effort" or carrying
+        // aria-label="Select ChatGPT model".
         return (
           btns.find(b => {
-            const t = (b.textContent || '').replace(/\s+/g, ' ').trim();
-            return labels.some(l => t === l || t.startsWith(l));
+            const raw = (b.textContent || '').replace(/\s+/g, ' ').trim();
+            const t = raw.replace(/^Thinking effort\s*/i, '').trim();
+            const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+            return (
+              aria.includes('select chatgpt model') ||
+              aria.includes('thinking effort') ||
+              labels.some(l => t === l || t.startsWith(l) || raw.endsWith(l))
+            );
           }) || null
         );
       }, allKnownLabels);
@@ -1265,47 +1395,97 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     }
 
     // 2. If the target mode is already active, nothing to do.
-    const currentText = ((await buttonEl.textContent()) || '').replace(/\s+/g, ' ').trim();
+    const currentText = ((await buttonEl.textContent()) || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^Thinking effort\s*/i, '')
+      .trim();
     if (candidates.some(c => currentText === c || currentText.startsWith(c))) {
       return;
     }
 
-    // 3. Open the menu and click the matching radio option.
+    // 3. Open the menu and either adjust the 5-step Power slider (GPT-6 UI) or click
+    //    the matching radio option (legacy UI).
     await (buttonEl as unknown as { click: () => Promise<void> }).click();
     await frame
-      .waitForSelector('[role="menu"] [role="menuitemradio"]', {
-        state: 'visible',
-        timeout: ChatGptAdapter.MODEL_SELECTION_TIMEOUT_MS,
-      })
+      .waitForSelector(
+        '[data-model-picker-power-slider] [data-orientation="horizontal"], [role="menu"] [role="menuitemradio"], [role="menu"] [role="menuitem"]',
+        {
+          state: 'visible',
+          timeout: ChatGptAdapter.MODEL_SELECTION_TIMEOUT_MS,
+        },
+      )
       .catch(() => {
-        /* fall through to the click attempt, which will throw if truly absent */
+        /* fall through to the selection attempt */
       });
 
-    const clicked = await frame.evaluate((labels: string[]) => {
-      const items = Array.from(
-        document.querySelectorAll('[role="menuitemradio"], [role="menuitem"]'),
-      ) as HTMLElement[];
-      for (const label of labels) {
-        const item = items.find(el => {
-          const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
-          return t === label || t.startsWith(label);
-        });
-        if (item) {
-          item.click();
-          return label;
+    let selectedLabel: string | null = null;
+    const sliderTrack = await frame.$(
+      '[data-model-picker-power-slider] [data-orientation="horizontal"]',
+    );
+    if (sliderTrack) {
+      const box = await sliderTrack.boundingBox();
+      if (box) {
+        const sliderFractions: Record<string, number[]> = {
+          instant: [0.05],
+          think: [0.5, 0.28],
+          xthink: [0.72, 0.5],
+          'deep-think': [0.95, 0.72],
+        };
+        const fracs = sliderFractions[level] ?? [0.95];
+        for (const frac of fracs) {
+          await frame.page().mouse.click(box.x + box.width * frac, box.y + box.height / 2);
+          await new Promise(r => setTimeout(r, 350));
+          const labelNow = await frame
+            .evaluate(() =>
+              (
+                document.querySelector('[class*="ViewToggleEffortLabel"]')?.textContent || ''
+              ).trim(),
+            )
+            .catch(() => '');
+          if (labelNow && candidates.some(c => labelNow === c || c.startsWith(labelNow))) {
+            selectedLabel = labelNow;
+            break;
+          }
+          if (labelNow) {
+            selectedLabel = labelNow;
+          }
         }
+        await frame
+          .page()
+          .keyboard.press('Escape')
+          .catch(() => {});
       }
-      return null;
-    }, candidates);
+    }
 
-    if (!clicked) {
+    if (!selectedLabel) {
+      selectedLabel = await frame.evaluate((labels: string[]) => {
+        const items = Array.from(
+          document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], [role="option"]'),
+        ) as HTMLElement[];
+        for (const label of labels) {
+          const item = items.find(el => {
+            const raw = (el.textContent || '').replace(/\s+/g, ' ').trim();
+            const t = raw.replace(/^Thinking effort\s*/i, '').trim();
+            return t === label || t.startsWith(label) || raw.includes(label);
+          });
+          if (item) {
+            item.click();
+            return label;
+          }
+        }
+        return null;
+      }, candidates);
+    }
+
+    if (!selectedLabel) {
       await frame
         .page()
         .keyboard.press('Escape')
         .catch(() => {});
       throw ChatError.elementNotFound(
         `Intelligence mode option for "${level}"`,
-        `menuitemradio matching ${candidates.join(' | ')}`,
+        `power slider or menuitemradio matching ${candidates.join(' | ')}`,
       );
     }
 
@@ -1313,11 +1493,13 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     await new Promise(r => setTimeout(r, 600));
     const after = ((await buttonEl.textContent().catch(() => '')) || '')
       .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^Thinking effort\s*/i, '')
       .trim();
     if (!candidates.some(c => after === c || after.startsWith(c))) {
       // Not fatal — the click registered — but log so mismatches are visible.
       console.error(
-        `[chatgpt] selectIntelligenceMode: requested "${clicked}" but button shows "${after}"`,
+        `[chatgpt] selectIntelligenceMode: requested "${selectedLabel}" but button shows "${after}"`,
       );
     }
   }

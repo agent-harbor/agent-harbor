@@ -1260,6 +1260,47 @@ pub(crate) struct GetThreadResponse {
     pub(crate) content: String,
 }
 
+/// One extracted turn from the `backfillThreads` RPC.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackfillExtractedTurn {
+    pub(crate) role: String,
+    pub(crate) content: String,
+    #[serde(default)]
+    pub(crate) created_at: Option<String>,
+}
+
+/// One extracted thread from the `backfillThreads` RPC.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackfillExtractedThread {
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) title: Option<String>,
+    #[serde(default)]
+    pub(crate) updated_at: Option<String>,
+    #[serde(default)]
+    pub(crate) url: Option<String>,
+    #[serde(default)]
+    pub(crate) turns: Vec<BackfillExtractedTurn>,
+    #[serde(default)]
+    pub(crate) markdown: String,
+}
+
+/// Response from the `backfillThreads` RPC.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackfillThreadsResponse {
+    #[serde(default)]
+    pub(crate) provider: Option<String>,
+    #[serde(default)]
+    pub(crate) account_email: Option<String>,
+    #[serde(default)]
+    pub(crate) discovered_threads: Vec<ThreadSummary>,
+    #[serde(default)]
+    pub(crate) threads: Vec<BackfillExtractedThread>,
+}
+
 fn append_cdp_loopback_flags(cmd: &mut Command) {
     cmd.arg("--remote-debugging-port=0");
     cmd.arg("--remote-debugging-address=127.0.0.1");
@@ -1700,6 +1741,33 @@ impl ElectronRpcClient {
             params,
             timeout,
             "Timed out waiting for getThread response",
+        )
+    }
+
+    /// Discover and extract multiple conversation threads in a single browser
+    /// session (`backfillThreads` RPC).
+    pub(crate) fn call_backfill_threads(
+        &mut self,
+        provider: &str,
+        profile_path: &std::path::Path,
+        limit: Option<u64>,
+        skip_session_ids: &[String],
+        timeout: Duration,
+    ) -> Result<BackfillThreadsResponse> {
+        let mut params = serde_json::json!({
+            "provider": provider,
+            "profilePath": profile_path.to_string_lossy(),
+            "skipSessionIds": skip_session_ids,
+            "timeout": timeout.as_secs(),
+        });
+        if let Some(limit) = limit {
+            params["limit"] = serde_json::json!(limit);
+        }
+        self.call_rpc(
+            "backfillThreads",
+            params,
+            timeout,
+            "Timed out waiting for backfillThreads response",
         )
     }
 
@@ -2405,7 +2473,7 @@ fn query_chat_service_once(
     result
 }
 
-fn is_authentication_error(error: &anyhow::Error) -> bool {
+pub(crate) fn is_authentication_error(error: &anyhow::Error) -> bool {
     let message = error.to_string();
     message.contains("Not authenticated") || message.contains("AuthenticationFailed")
 }
@@ -2478,6 +2546,23 @@ pub(crate) fn get_thread(
     let timeout = Duration::from_secs(timeout_secs);
     with_ready_electron_client(profile_path, display_session, |client| {
         client.call_get_thread(&provider, profile_path, session_id, timeout)
+    })
+}
+
+/// Discover and extract multiple conversation threads in a single browser
+/// session (`backfillThreads` RPC).
+pub(crate) fn backfill_threads(
+    service: ChatService,
+    profile_path: &std::path::Path,
+    limit: Option<u64>,
+    skip_session_ids: &[String],
+    timeout_secs: u64,
+    display_session: &crate::display_session::DisplaySession,
+) -> Result<BackfillThreadsResponse> {
+    let provider = service.to_provider_string();
+    let timeout = Duration::from_secs(timeout_secs);
+    with_ready_electron_client(profile_path, display_session, |client| {
+        client.call_backfill_threads(&provider, profile_path, limit, skip_session_ids, timeout)
     })
 }
 

@@ -8,6 +8,7 @@ pub mod analytics;
 pub mod api_key_session;
 pub mod branches;
 pub mod capabilities;
+pub mod chat_history;
 mod chat_install_access;
 pub mod chat_install_placement;
 pub mod chat_onboarding;

@@ -691,6 +691,7 @@ impl DiscoverArgs {
             non_interactive: false,
             question: self.question,
             prompt_file: self.prompt_file,
+            files: Vec::new(),
             service: self.service,
             all: self.all,
             with_agents: self.with_agents,
@@ -711,7 +712,8 @@ impl DiscoverArgs {
             // `ah research`'s deprecated --browser-executable maps to --browser.
             browser: self.browser_executable.as_ref().map(|p| p.to_string_lossy().to_string()),
             // `ah research` always uses normal (memory-backed) chats.
-            incognito: false,
+            incognito: Some(false),
+            no_incognito: true,
             instant: self.instant,
             think: self.think,
             xthink: self.xthink,

@@ -230,8 +230,8 @@ fn resolve_sync_target(
     server_arg: Option<&str>,
     config: &ConfigResult,
 ) -> Result<(String, Option<String>)> {
+    let catalog = crate::server_catalog::load_user_catalog(&config.paths.user).unwrap_or_default();
     if let Some(name) = server_arg {
-        let catalog = crate::server_catalog::load_catalog(&config.paths.user).unwrap_or_default();
         if let Some(entry) = catalog.get(name) {
             // `api_key_file` (preferred) then inline `api_key`; other modes
             // resolve to no key without touching any file.
@@ -240,8 +240,26 @@ fn resolve_sync_target(
                 .map_err(|err| anyhow::anyhow!("server '{name}': {err}"))?;
             return Ok((entry.url.clone(), api_key));
         }
+        if let Some((catalog_name, entry)) = catalog
+            .iter()
+            .find(|(_, entry)| entry.url.trim_end_matches('/') == name.trim_end_matches('/'))
+        {
+            let api_key = entry
+                .resolve_api_key()
+                .map_err(|err| anyhow::anyhow!("server '{catalog_name}': {err}"))?;
+            return Ok((entry.url.clone(), api_key));
+        }
     }
     let url = crate::login::resolve_server(server_arg, config)?;
+    if let Some((catalog_name, entry)) = catalog
+        .iter()
+        .find(|(_, entry)| entry.url.trim_end_matches('/') == url.trim_end_matches('/'))
+    {
+        let api_key = entry
+            .resolve_api_key()
+            .map_err(|err| anyhow::anyhow!("server '{catalog_name}': {err}"))?;
+        return Ok((entry.url.clone(), api_key));
+    }
     Ok((url, None))
 }
 

@@ -29,6 +29,7 @@ pub(crate) mod browser_engine;
 pub mod browser_guest;
 pub mod browser_profiles;
 pub mod bundle;
+pub mod chat_history_cmd;
 pub mod cloud_coding;
 pub mod code;
 pub mod common_agent_flags;
@@ -309,6 +310,9 @@ pub enum Commands {
     Ask(ask::AskArgs),
     /// List and download existing chat/research threads from a provider profile
     Threads(threads::ThreadsArgs),
+    /// Backfill, list, search, and inspect the encrypted local chat history database
+    #[command(name = "chat-history")]
+    ChatHistory(chat_history_cmd::ChatHistoryArgs),
     /// Discover features for a new project (or legacy deep research)
     Research(research_cmd::ResearchArgs),
     /// Generate a specification suite for a project
@@ -746,6 +750,7 @@ impl Cli {
             Some(Commands::Bundle(_)) => {}
             Some(Commands::Ask(_)) => {}
             Some(Commands::Threads(_)) => {}
+            Some(Commands::ChatHistory(_)) => {}
             Some(Commands::Research(_)) => {}
             Some(Commands::Spec(_)) => {}
             Some(Commands::Plan(_)) => {}

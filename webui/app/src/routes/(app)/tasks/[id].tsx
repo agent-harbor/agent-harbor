@@ -451,6 +451,217 @@ const clientOnlyResourceOptions = {};
  * Spec: `specs/WebUI-PRD.md` expects a loading state while the task
  * resolves, not a blank page.
  */
+export interface ChatHistorySessionItemDto {
+  id: string;
+  sessionKind: 'coding' | 'chat';
+  provider: string;
+  accountEmail?: string | null;
+  profileName?: string | null;
+  externalId: string;
+  title: string;
+  model?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  turnCount: number;
+  sourceUrl?: string | null;
+  recordingPath?: string | null;
+  encryptedAtRest: boolean;
+  snippet?: string | null;
+  score?: number | null;
+}
+
+export interface ChatHistorySessionsResponseDto {
+  items: ChatHistorySessionItemDto[];
+  total: number;
+}
+
+export interface ChatHistoryTurnDto {
+  turnIndex: number;
+  role: string;
+  content: string;
+  timestamp?: string | null;
+  model?: string | null;
+}
+
+export interface ChatHistorySessionDetailDto {
+  id: string;
+  sessionKind: 'coding' | 'chat';
+  provider: string;
+  accountEmail?: string | null;
+  profileName?: string | null;
+  externalId: string;
+  title: string;
+  model?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  turnCount: number;
+  sourceUrl?: string | null;
+  recordingPath?: string | null;
+  encryptedAtRest: boolean;
+  turns: ChatHistoryTurnDto[];
+}
+
+async function fetchChatHistorySessions(
+  kind: 'all' | 'coding' | 'chat',
+  query: string,
+  limit = 100,
+): Promise<ChatHistorySessionItemDto[]> {
+  if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
+    return [];
+  }
+  try {
+    const params = new URLSearchParams({
+      kind,
+      limit: String(limit),
+    });
+    if (query.trim().length > 0) {
+      params.set('q', query.trim());
+    }
+    const response = await window.fetch(`/api/v1/chat-history/sessions?${params.toString()}`);
+    if (!response || !response.ok) return [];
+    const data = (await response.json()) as ChatHistorySessionsResponseDto;
+    return Array.isArray(data?.items) ? data.items : [];
+  } catch {
+    return [];
+  }
+}
+
+async function fetchChatHistorySessionDetail(
+  sessionId: string,
+): Promise<ChatHistorySessionDetailDto | null> {
+  if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
+    return null;
+  }
+  try {
+    const response = await window.fetch(
+      `/api/v1/chat-history/sessions/${encodeURIComponent(sessionId)}`,
+    );
+    if (!response || !response.ok) return null;
+    const data = (await response.json()) as ChatHistorySessionDetailDto;
+    return data && typeof data.id === 'string' ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+function ChatConversationHistoryView(props: {
+  detail: ChatHistorySessionDetailDto;
+  onBackToCoding?: (() => void) | undefined;
+}): JSX.Element {
+  const accountBadge = () => props.detail.accountEmail || props.detail.profileName || null;
+
+  return (
+    <div
+      class="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface-page"
+      data-testid="chat-conversation-history-view"
+    >
+      <div class="border-b border-bdr bg-surface-card px-4 py-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <span
+                class="rounded border border-brand/30 bg-brand/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-brand"
+                data-testid="chat-session-provider-badge"
+              >
+                {props.detail.provider}
+              </span>
+              <Show when={accountBadge()}>
+                <span
+                  class="rounded border border-bdr-subtle bg-surface-hover px-2 py-0.5 font-mono text-[11px] text-secondary"
+                  data-testid="chat-session-account-badge"
+                >
+                  {accountBadge()}
+                </span>
+              </Show>
+              <Show when={props.detail.model}>
+                <span
+                  class="rounded border border-bdr-subtle bg-surface-hover px-2 py-0.5 text-[11px] text-muted"
+                  data-testid="chat-session-model-badge"
+                >
+                  {props.detail.model}
+                </span>
+              </Show>
+              <span class="text-[11px] text-muted">
+                {props.detail.turnCount} turn{props.detail.turnCount === 1 ? '' : 's'}
+              </span>
+            </div>
+            <h2
+              class="mt-1.5 truncate text-sm font-semibold text-heading"
+              data-testid="chat-session-title"
+            >
+              {props.detail.title}
+            </h2>
+          </div>
+          <div class="flex items-center gap-2">
+            <Show when={props.detail.sourceUrl}>
+              <a
+                href={props.detail.sourceUrl!}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="rounded border border-bdr px-2.5 py-1 text-xs text-secondary transition-colors hover:border-brand/40 hover:text-brand"
+                data-testid="chat-session-source-link"
+              >
+                Open in provider
+              </a>
+            </Show>
+            <Show when={props.onBackToCoding}>
+              <button
+                type="button"
+                onClick={() => props.onBackToCoding?.()}
+                class="rounded border border-bdr px-2.5 py-1 text-xs text-secondary transition-colors hover:border-brand/40 hover:text-brand"
+                data-testid="chat-session-back-to-coding"
+              >
+                Back to coding session
+              </button>
+            </Show>
+          </div>
+        </div>
+      </div>
+
+      <div
+        class="min-h-0 flex-1 space-y-3 overflow-y-auto p-4"
+        data-testid="chat-conversation-turns-list"
+      >
+        <For each={props.detail.turns}>
+          {turn => (
+            <div
+              class={`rounded-lg border p-3 ${
+                turn.role === 'user'
+                  ? 'border-brand/25 bg-brand/5'
+                  : 'border-bdr-subtle bg-surface-card'
+              }`}
+              data-testid="chat-conversation-turn"
+              data-turn-role={turn.role}
+            >
+              <div class="mb-1.5 flex items-center justify-between gap-2 text-[11px] text-muted">
+                <span class="font-semibold uppercase tracking-wider text-secondary">
+                  {turn.role}
+                </span>
+                <div class="flex items-center gap-2">
+                  <Show when={turn.model}>
+                    <span class="font-mono">{turn.model}</span>
+                  </Show>
+                  <Show when={turn.timestamp}>
+                    <span>{turn.timestamp}</span>
+                  </Show>
+                </div>
+              </div>
+              <div class="whitespace-pre-wrap break-words text-xs leading-relaxed text-primary">
+                {turn.content}
+              </div>
+            </div>
+          )}
+        </For>
+        <Show when={props.detail.turns.length === 0}>
+          <div class="py-8 text-center text-xs text-muted">
+            No conversation turns recorded for this session.
+          </div>
+        </Show>
+      </div>
+    </div>
+  );
+}
+
 export default function TaskDetailsPage() {
   const params = useParams();
   return (
@@ -935,10 +1146,63 @@ function TaskDetailsPageInner() {
     };
   });
 
+  const [sidebarKindFilter, setSidebarKindFilter] = createSignal<'all' | 'coding' | 'chat'>('all');
+  const [sidebarSearchQuery, setSidebarSearchQuery] = createSignal('');
+  const [unifiedSidebarSessions, setUnifiedSidebarSessions] = createSignal<
+    ChatHistorySessionItemDto[]
+  >([]);
+  const [selectedChatSessionId, setSelectedChatSessionId] = createSignal<string | null>(null);
+  const [activeChatSession, setActiveChatSession] =
+    createSignal<ChatHistorySessionDetailDto | null>(null);
+
+  // Fetch unified coding + chat sessions for the left sidebar when filter or search query changes.
+  createEffect(() => {
+    if (!clientMounted()) return;
+    const kind = sidebarKindFilter();
+    const query = sidebarSearchQuery();
+    let cancelled = false;
+    void fetchChatHistorySessions(kind, query, 100).then(items => {
+      if (!cancelled) {
+        setUnifiedSidebarSessions(items);
+      }
+    });
+    onCleanup(() => {
+      cancelled = true;
+    });
+  });
+
+  // Fetch decrypted chat session details when a chat session is selected in the sidebar
+  // or when the route id resolves to a chat session.
+  createEffect(() => {
+    if (!clientMounted()) return;
+    const explicitChatId = selectedChatSessionId();
+    const fallbackRouteId =
+      !explicitChatId && task() == null && !taskDetailsResolving() ? browserTaskId() : undefined;
+    const targetId = explicitChatId ?? fallbackRouteId;
+    if (!targetId) {
+      setActiveChatSession(null);
+      return;
+    }
+    let cancelled = false;
+    void fetchChatHistorySessionDetail(targetId).then(detail => {
+      if (!cancelled) {
+        if (detail && (detail.sessionKind === 'chat' || explicitChatId != null)) {
+          setActiveChatSession(detail);
+        } else {
+          setActiveChatSession(null);
+        }
+      }
+    });
+    onCleanup(() => {
+      cancelled = true;
+    });
+  });
+
   const taskHistoryItems = createMemo((): TaskListItemProps[] => {
     const progress = taskListProgress();
     const focused = focusedSessionId();
     const sessions = sessionOptions();
+    const chatActive = selectedChatSessionId() != null;
 
     if (sessions.length > 0) {
       return sessions.map((session, index) => {
@@ -946,8 +1210,11 @@ function TaskDetailsPageInner() {
           sessionId: session.id,
           prompt: taskSessionDisplayTitle(session, index),
           status: toTaskHistoryStatus(session.status),
-          isSelected: session.id === focused,
-          onClick: id => setSelectedSessionId(id || null),
+          isSelected: !chatActive && session.id === focused,
+          onClick: id => {
+            setSelectedChatSessionId(null);
+            setSelectedSessionId(id || null);
+          },
         };
         const agentName = formatAgentLabel(taskSessionAgent(session));
         if (agentName) {
@@ -968,8 +1235,11 @@ function TaskDetailsPageInner() {
       sessionId: currentTaskId,
       prompt: promptDisplayTitle(currentTask.prompt, `Task ${currentTaskId}`),
       status: toTaskHistoryStatus(currentTask.status),
-      isSelected: true,
-      onClick: id => setSelectedSessionId(id || null),
+      isSelected: !chatActive,
+      onClick: id => {
+        setSelectedChatSessionId(null);
+        setSelectedSessionId(id || null);
+      },
     };
     const agentName = formatSessionAgentLabel(currentTask.agent);
     if (agentName) {
@@ -980,6 +1250,47 @@ function TaskDetailsPageInner() {
       item.progressLabel = progress.label;
     }
     return [item];
+  });
+
+  const filteredCodingTaskHistoryItems = createMemo((): TaskListItemProps[] => {
+    if (sidebarKindFilter() === 'chat') return [];
+    const query = sidebarSearchQuery().trim().toLowerCase();
+    const baseItems = taskHistoryItems();
+    const filteredBase =
+      query.length === 0
+        ? baseItems
+        : baseItems.filter(
+            item =>
+              item.prompt.toLowerCase().includes(query) ||
+              item.sessionId.toLowerCase().includes(query) ||
+              (item.agentName?.toLowerCase().includes(query) ?? false),
+          );
+
+    const existingIds = new Set(baseItems.map(item => item.sessionId));
+    const indexedCoding = unifiedSidebarSessions()
+      .filter(item => item.sessionKind === 'coding' && !existingIds.has(item.id))
+      .map(
+        (item): TaskListItemProps => ({
+          sessionId: item.id,
+          prompt: item.title || item.id,
+          status: 'completed',
+          isSelected:
+            selectedChatSessionId() == null &&
+            (focusedSessionId() === item.id || taskId() === item.id),
+          ...(item.provider ? { agentName: item.provider } : {}),
+          onClick: id => {
+            setSelectedChatSessionId(null);
+            navigate(`/tasks/${encodeURIComponent(id)}`);
+          },
+        }),
+      );
+
+    return [...filteredBase, ...indexedCoding];
+  });
+
+  const sidebarChatHistoryItems = createMemo((): ChatHistorySessionItemDto[] => {
+    if (sidebarKindFilter() === 'coding') return [];
+    return unifiedSidebarSessions().filter(item => item.sessionKind === 'chat');
   });
 
   const diffTarget = createMemo(() => {
@@ -1885,7 +2196,7 @@ function TaskDetailsPageInner() {
 
   return (
     <Show
-      when={task()}
+      when={task() || activeChatSession()}
       fallback={
         <Show
           when={!taskDetailsResolving()}
@@ -2170,7 +2481,7 @@ function TaskDetailsPageInner() {
           layout={taskDetailsLayout()}
           taskList={
             <>
-              <div class="border-b border-bdr-subtle p-2">
+              <div class="space-y-2 border-b border-bdr-subtle p-2">
                 <button
                   type="button"
                   onClick={() => navigate('/')}
@@ -2186,10 +2497,104 @@ function TaskDetailsPageInner() {
                   </svg>
                   New Task
                 </button>
+                <div
+                  class="grid grid-cols-3 gap-1 rounded-lg border border-bdr-subtle bg-surface-page p-0.5"
+                  role="tablist"
+                  aria-label="Session kind filter"
+                  data-testid="sidebar-session-kind-toggle"
+                >
+                  {(['all', 'coding', 'chat'] as const).map(kind => (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={sidebarKindFilter() === kind}
+                      data-testid={`sidebar-session-kind-${kind}`}
+                      onClick={() => setSidebarKindFilter(kind)}
+                      class={`rounded-md px-2 py-1 text-[11px] font-medium capitalize transition-colors ${
+                        sidebarKindFilter() === kind
+                          ? 'bg-brand/15 text-brand'
+                          : 'text-secondary hover:text-primary'
+                      }`}
+                    >
+                      {kind}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  type="search"
+                  value={sidebarSearchQuery()}
+                  onInput={event => setSidebarSearchQuery(event.currentTarget.value)}
+                  placeholder="Search coding & chat history..."
+                  aria-label="Search coding and chat history"
+                  data-testid="sidebar-session-search-input"
+                  class="w-full rounded-lg border border-bdr-subtle bg-surface-page px-2.5 py-1.5 text-xs text-primary placeholder:text-muted focus:border-brand/50 focus:outline-none"
+                />
               </div>
               <div class="flex-1 space-y-0.5 overflow-y-auto p-2">
-                <For each={taskHistoryItems()}>{item => <TaskListItem {...item} />}</For>
-                <Show when={taskHistoryItems().length === 0}>
+                <For each={filteredCodingTaskHistoryItems()}>
+                  {item => <TaskListItem {...item} />}
+                </For>
+                <For each={sidebarChatHistoryItems()}>
+                  {chatItem => {
+                    const isSelected = () =>
+                      selectedChatSessionId() === chatItem.id ||
+                      activeChatSession()?.id === chatItem.id;
+                    const accountLabel = () =>
+                      chatItem.accountEmail || chatItem.profileName || null;
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedChatSessionId(chatItem.id)}
+                        data-testid={`chat-history-sidebar-item-${chatItem.id}`}
+                        class={`w-full cursor-pointer rounded-lg border px-3 py-2 text-left transition-colors duration-150 ${
+                          isSelected()
+                            ? 'border-brand/30 bg-surface-hover'
+                            : 'border-transparent hover:bg-surface-hover/50'
+                        }`}
+                        title={chatItem.title}
+                      >
+                        <div class="flex min-w-0 items-center gap-2">
+                          <span
+                            class="h-2 w-2 flex-shrink-0 rounded-full bg-brand/70"
+                            title="Chat session"
+                          />
+                          <span
+                            class={`truncate font-mono text-xs ${
+                              isSelected() ? 'text-primary' : 'text-secondary'
+                            }`}
+                          >
+                            {chatItem.title}
+                          </span>
+                          <span
+                            class="flex-shrink-0 rounded border border-bdr-subtle bg-surface-hover px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wide text-muted"
+                            data-testid={`chat-history-sidebar-provider-${chatItem.id}`}
+                          >
+                            {chatItem.provider}
+                          </span>
+                        </div>
+                        <Show when={accountLabel()}>
+                          <div
+                            class="mt-1 ml-4 truncate font-mono text-[10px] text-muted"
+                            data-testid={`chat-history-sidebar-account-${chatItem.id}`}
+                          >
+                            {accountLabel()}
+                          </div>
+                        </Show>
+                        <Show when={chatItem.snippet}>
+                          <div class="mt-1 ml-4 line-clamp-2 text-[10px] text-muted">
+                            {chatItem.snippet}
+                          </div>
+                        </Show>
+                      </button>
+                    );
+                  }}
+                </For>
+                <Show
+                  when={
+                    filteredCodingTaskHistoryItems().length === 0 &&
+                    sidebarChatHistoryItems().length === 0
+                  }
+                >
                   <div class="px-3 py-4 text-center text-xs text-muted">No sessions loaded</div>
                 </Show>
               </div>
@@ -2204,208 +2609,223 @@ function TaskDetailsPageInner() {
             </>
           }
           center={
-            <>
-              <Show when={showFeedbackPanel() && pendingFeedbackItems().length > 0}>
-                <div class="max-h-[40vh] space-y-3 overflow-y-auto border-b border-bdr px-3 py-3">
-                  <div class="flex items-center justify-between">
-                    <h3 class="text-xs font-semibold uppercase tracking-wider text-status-warning">
-                      Pending Feedback
-                    </h3>
-                    <button
-                      type="button"
-                      onClick={() => setShowFeedbackPanel(false)}
-                      class="cursor-pointer text-xs text-muted hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
-                    >
-                      Close
-                    </button>
-                  </div>
-                  <For each={pendingFeedbackItems()}>
-                    {item => (
-                      <FeedbackResponse
-                        feedbackId={item.id}
-                        taskId={item.taskId}
-                        feedbackType={item.type}
-                        question={item.question}
-                        {...(item.options != null ? { options: item.options } : {})}
-                        {...(item.attachments != null ? { attachments: item.attachments } : {})}
-                        {...(item.context != null ? { context: item.context } : {})}
-                        {...(item.expiresAt != null ? { expiresAt: item.expiresAt } : {})}
-                        {...(item.links?.content != null ? { contentUrl: item.links.content } : {})}
-                        onRespond={handleFeedbackRespond}
-                      />
-                    )}
-                  </For>
-                </div>
-              </Show>
-              <Show when={scrubberTimeline()}>
-                {timeline => (
-                  <div class="hidden border-b border-bdr px-3 py-3 sm:block">
-                    <SessionTimelineScrubber
-                      timeline={timeline()}
-                      onMomentClick={momentId => void handleScrubberMomentClick(momentId)}
-                      onCreateBranch={handleScrubberBranch}
-                      disabled={timelineBusyMoment() !== null || sessionTimelineData.loading}
-                    />
-                    <Show when={timelineSeek()}>
-                      {seek => (
-                        <div
-                          class="mt-2 truncate text-[11px] text-muted"
-                          data-testid="timeline-seek-readonly"
-                          title={seek().mountPath}
-                        >
-                          Read-only snapshot {seek().snapshotId}
-                        </div>
-                      )}
-                    </Show>
-                  </div>
-                )}
-              </Show>
-              <Show
-                when={
-                  clientMounted() &&
-                  focusedSessionId() !== undefined &&
-                  focusedSessionStatus() !== undefined
-                }
-              >
-                {/* M8 — Activity ⇄ Terminal center-panel switch. */}
-                <div
-                  class="flex items-center gap-1 border-b border-bdr bg-surface-card px-2 py-1"
-                  role="tablist"
-                  aria-label="Center panel view"
-                  data-testid="center-view-tabs"
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={centerView() === 'activity'}
-                    data-testid="center-view-tab-activity"
-                    onClick={() => switchCenterView('activity')}
-                    class={`rounded px-2 py-1 text-xs font-medium transition-colors ${
-                      centerView() === 'activity'
-                        ? 'bg-brand/15 text-brand'
-                        : 'text-secondary hover:text-primary'
-                    }`}
-                  >
-                    Activity
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={centerView() === 'terminal'}
-                    data-testid="center-view-tab-terminal"
-                    onClick={() => switchCenterView('terminal')}
-                    class={`rounded px-2 py-1 text-xs font-medium transition-colors ${
-                      centerView() === 'terminal'
-                        ? 'bg-brand/15 text-brand'
-                        : 'text-secondary hover:text-primary'
-                    }`}
-                  >
-                    Terminal
-                  </button>
-                </div>
-                <Show
-                  when={centerView() === 'terminal'}
-                  fallback={
-                    <Show when={focusedSessionId()} keyed>
-                      {ownerSessionId => (
-                        <ActivityTimeline
-                          sessionId={ownerSessionId}
-                          sessionStatus={focusedSessionStatus()!}
-                          initialEvents={initialActivityEvents}
-                          initialEventsOwnerSessionId={initialActivityEventsOwnerSessionId}
-                          class="min-h-0 flex-1"
-                          onAnswerQuestion={answerOwnedQuestion(
-                            ownerSessionId,
-                            focusedSessionId,
-                            focusedSessionIsTerminal,
-                            (session, request, answer) =>
-                              apiClient.answerQuestion(session, request, answer),
-                          )}
-                          onHeroStop={handleStopFocusedSession}
-                          onSessionTerminal={() =>
-                            setStreamTerminalSessionId(focusedSessionId() ?? null)
-                          }
-                          onBranch={handleTimelineBranch}
-                          onOpenFileLink={handleOpenFileLink}
+            <Show
+              when={!activeChatSession()}
+              fallback={
+                <ChatConversationHistoryView
+                  detail={activeChatSession()!}
+                  onBackToCoding={task() ? () => setSelectedChatSessionId(null) : undefined}
+                />
+              }
+            >
+              <>
+                <Show when={showFeedbackPanel() && pendingFeedbackItems().length > 0}>
+                  <div class="max-h-[40vh] space-y-3 overflow-y-auto border-b border-bdr px-3 py-3">
+                    <div class="flex items-center justify-between">
+                      <h3 class="text-xs font-semibold uppercase tracking-wider text-status-warning">
+                        Pending Feedback
+                      </h3>
+                      <button
+                        type="button"
+                        onClick={() => setShowFeedbackPanel(false)}
+                        class="cursor-pointer text-xs text-muted hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+                      >
+                        Close
+                      </button>
+                    </div>
+                    <For each={pendingFeedbackItems()}>
+                      {item => (
+                        <FeedbackResponse
+                          feedbackId={item.id}
+                          taskId={item.taskId}
+                          feedbackType={item.type}
+                          question={item.question}
+                          {...(item.options != null ? { options: item.options } : {})}
+                          {...(item.attachments != null ? { attachments: item.attachments } : {})}
+                          {...(item.context != null ? { context: item.context } : {})}
+                          {...(item.expiresAt != null ? { expiresAt: item.expiresAt } : {})}
+                          {...(item.links?.content != null
+                            ? { contentUrl: item.links.content }
+                            : {})}
+                          onRespond={handleFeedbackRespond}
                         />
                       )}
-                    </Show>
-                  }
-                >
-                  <div
-                    class="min-h-0 flex-1 overflow-auto"
-                    data-testid="center-view-terminal"
-                    data-terminal-grid-cols={terminalGrid().cols}
-                    data-terminal-grid-rows={terminalGrid().rows}
-                    data-terminal-scroll={terminalViewLayout().scroll ? 'true' : 'false'}
-                    data-terminal-letterbox={terminalViewLayout().letterbox ? 'true' : 'false'}
-                    style={{
-                      'min-width': `${terminalViewLayout().desiredCenterWidthPx}px`,
-                    }}
-                  >
-                    {/* Remounted when the session ends while it is shown: the
-                        live socket is replaced by the recording playback. */}
-                    <Show when={terminalRecordingUrl() ? 'recording' : 'live'} keyed>
-                      <TerminalPanel
-                        sessionId={focusedSessionId()!}
-                        wsUrl={terminalWsUrl()}
-                        recordingUrl={terminalRecordingUrl()}
-                        readOnly={terminalReadOnly()}
-                        initialCols={terminalGrid().cols}
-                        initialRows={terminalGrid().rows}
-                        onGrid={grid => setTerminalGrid(grid)}
-                        spans={terminalLinkSpans()}
-                        onOpenFileLink={handleOpenFileLink}
-                      />
-                    </Show>
+                    </For>
                   </div>
                 </Show>
-              </Show>
-              <Show when={loginRequests.hasPending()}>
-                <div class="border-t border-bdr px-3 py-2" data-testid="login-required-host">
-                  <LoginRequiredCard
-                    vm={loginRequests.vm}
-                    revision={loginRequests.requests}
-                    onCancelled={() => loginRequests.sync()}
-                    onResolved={() => loginRequests.sync()}
+                <Show when={scrubberTimeline()}>
+                  {timeline => (
+                    <div class="hidden border-b border-bdr px-3 py-3 sm:block">
+                      <SessionTimelineScrubber
+                        timeline={timeline()}
+                        onMomentClick={momentId => void handleScrubberMomentClick(momentId)}
+                        onCreateBranch={handleScrubberBranch}
+                        disabled={timelineBusyMoment() !== null || sessionTimelineData.loading}
+                      />
+                      <Show when={timelineSeek()}>
+                        {seek => (
+                          <div
+                            class="mt-2 truncate text-[11px] text-muted"
+                            data-testid="timeline-seek-readonly"
+                            title={seek().mountPath}
+                          >
+                            Read-only snapshot {seek().snapshotId}
+                          </div>
+                        )}
+                      </Show>
+                    </div>
+                  )}
+                </Show>
+                <Show
+                  when={
+                    clientMounted() &&
+                    focusedSessionId() !== undefined &&
+                    focusedSessionStatus() !== undefined
+                  }
+                >
+                  {/* M8 — Activity ⇄ Terminal center-panel switch. */}
+                  <div
+                    class="flex items-center gap-1 border-b border-bdr bg-surface-card px-2 py-1"
+                    role="tablist"
+                    aria-label="Center panel view"
+                    data-testid="center-view-tabs"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={centerView() === 'activity'}
+                      data-testid="center-view-tab-activity"
+                      onClick={() => switchCenterView('activity')}
+                      class={`rounded px-2 py-1 text-xs font-medium transition-colors ${
+                        centerView() === 'activity'
+                          ? 'bg-brand/15 text-brand'
+                          : 'text-secondary hover:text-primary'
+                      }`}
+                    >
+                      Activity
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={centerView() === 'terminal'}
+                      data-testid="center-view-tab-terminal"
+                      onClick={() => switchCenterView('terminal')}
+                      class={`rounded px-2 py-1 text-xs font-medium transition-colors ${
+                        centerView() === 'terminal'
+                          ? 'bg-brand/15 text-brand'
+                          : 'text-secondary hover:text-primary'
+                      }`}
+                    >
+                      Terminal
+                    </button>
+                  </div>
+                  <Show
+                    when={centerView() === 'terminal'}
+                    fallback={
+                      <Show when={focusedSessionId()} keyed>
+                        {ownerSessionId => (
+                          <ActivityTimeline
+                            sessionId={ownerSessionId}
+                            sessionStatus={focusedSessionStatus()!}
+                            initialEvents={initialActivityEvents}
+                            initialEventsOwnerSessionId={initialActivityEventsOwnerSessionId}
+                            class="min-h-0 flex-1"
+                            onAnswerQuestion={answerOwnedQuestion(
+                              ownerSessionId,
+                              focusedSessionId,
+                              focusedSessionIsTerminal,
+                              (session, request, answer) =>
+                                apiClient.answerQuestion(session, request, answer),
+                            )}
+                            onHeroStop={handleStopFocusedSession}
+                            onSessionTerminal={() =>
+                              setStreamTerminalSessionId(focusedSessionId() ?? null)
+                            }
+                            onBranch={handleTimelineBranch}
+                            onOpenFileLink={handleOpenFileLink}
+                          />
+                        )}
+                      </Show>
+                    }
+                  >
+                    <div
+                      class="min-h-0 flex-1 overflow-auto"
+                      data-testid="center-view-terminal"
+                      data-terminal-grid-cols={terminalGrid().cols}
+                      data-terminal-grid-rows={terminalGrid().rows}
+                      data-terminal-scroll={terminalViewLayout().scroll ? 'true' : 'false'}
+                      data-terminal-letterbox={terminalViewLayout().letterbox ? 'true' : 'false'}
+                      style={{
+                        'min-width': `${terminalViewLayout().desiredCenterWidthPx}px`,
+                      }}
+                    >
+                      {/* Remounted when the session ends while it is shown: the
+                        live socket is replaced by the recording playback. */}
+                      <Show when={terminalRecordingUrl() ? 'recording' : 'live'} keyed>
+                        <TerminalPanel
+                          sessionId={focusedSessionId()!}
+                          wsUrl={terminalWsUrl()}
+                          recordingUrl={terminalRecordingUrl()}
+                          readOnly={terminalReadOnly()}
+                          initialCols={terminalGrid().cols}
+                          initialRows={terminalGrid().rows}
+                          onGrid={grid => setTerminalGrid(grid)}
+                          spans={terminalLinkSpans()}
+                          onOpenFileLink={handleOpenFileLink}
+                        />
+                      </Show>
+                    </div>
+                  </Show>
+                </Show>
+                <Show when={loginRequests.hasPending()}>
+                  <div class="border-t border-bdr px-3 py-2" data-testid="login-required-host">
+                    <LoginRequiredCard
+                      vm={loginRequests.vm}
+                      revision={loginRequests.requests}
+                      onCancelled={() => loginRequests.sync()}
+                      onResolved={() => loginRequests.sync()}
+                    />
+                  </div>
+                </Show>
+                <Show when={sudoApprovals.hasPending()}>
+                  <div class="border-t border-bdr px-3 py-2" data-testid="sudo-approval-host">
+                    <SudoApprovalCard
+                      vm={sudoApprovals.vm}
+                      onResolved={() => sudoApprovals.sync()}
+                    />
+                  </div>
+                </Show>
+                <Show when={domainApprovals.hasPending()}>
+                  <div class="border-t border-bdr px-3 py-2" data-testid="domain-approval-host">
+                    <DomainApprovalCard
+                      vm={domainApprovals.vm}
+                      onResolved={() => domainApprovals.sync()}
+                    />
+                  </div>
+                </Show>
+                <Show when={suggestions.hasPending()}>
+                  <div class="border-t border-bdr px-3 py-2" data-testid="suggestion-host">
+                    <SuggestionCard
+                      vm={suggestions.vm}
+                      revision={suggestions.suggestions}
+                      onResolved={() => suggestions.sync()}
+                    />
+                  </div>
+                </Show>
+                <div class="hidden border-t border-bdr sm:block">
+                  <InstructionsCard
+                    onSubmit={text => void handleSubmitPrompt(text)}
+                    onStop={() => void handleStopFocusedSession()}
+                    isProcessing={false}
+                    isForkMode={pendingBranchPoint() !== null}
+                    {...(pendingBranchPoint() !== null
+                      ? { placeholder: 'Continue from selected timeline moment...' }
+                      : {})}
+                    submissionState={promptSubmissionState()}
                   />
                 </div>
-              </Show>
-              <Show when={sudoApprovals.hasPending()}>
-                <div class="border-t border-bdr px-3 py-2" data-testid="sudo-approval-host">
-                  <SudoApprovalCard vm={sudoApprovals.vm} onResolved={() => sudoApprovals.sync()} />
-                </div>
-              </Show>
-              <Show when={domainApprovals.hasPending()}>
-                <div class="border-t border-bdr px-3 py-2" data-testid="domain-approval-host">
-                  <DomainApprovalCard
-                    vm={domainApprovals.vm}
-                    onResolved={() => domainApprovals.sync()}
-                  />
-                </div>
-              </Show>
-              <Show when={suggestions.hasPending()}>
-                <div class="border-t border-bdr px-3 py-2" data-testid="suggestion-host">
-                  <SuggestionCard
-                    vm={suggestions.vm}
-                    revision={suggestions.suggestions}
-                    onResolved={() => suggestions.sync()}
-                  />
-                </div>
-              </Show>
-              <div class="hidden border-t border-bdr sm:block">
-                <InstructionsCard
-                  onSubmit={text => void handleSubmitPrompt(text)}
-                  onStop={() => void handleStopFocusedSession()}
-                  isProcessing={false}
-                  isForkMode={pendingBranchPoint() !== null}
-                  {...(pendingBranchPoint() !== null
-                    ? { placeholder: 'Continue from selected timeline moment...' }
-                    : {})}
-                  submissionState={promptSubmissionState()}
-                />
-              </div>
-            </>
+              </>
+            </Show>
           }
           files={
             <>

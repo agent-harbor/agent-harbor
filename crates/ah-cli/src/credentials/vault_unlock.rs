@@ -97,6 +97,17 @@ pub fn try_unlock_vault(
     policy: PromptPolicy,
 ) -> Result<Option<UnlockedHow>> {
     let env = env_passphrase();
+    if non_empty(explicit.clone()).is_none() && non_empty(env.clone()).is_none() {
+        if let Some(file_pass) = default_passphrase_file() {
+            if vault.unlock(&file_pass).is_ok() {
+                return Ok(Some(UnlockedHow::Passphrase(file_pass)));
+            }
+        }
+        if matches!(try_os_keychain(vault), Ok(KeystoreAttempt::Unlocked)) {
+            tracing::debug!(target: LOG_TARGET, "vault unlocked via the OS keystore");
+            return Ok(Some(UnlockedHow::OsKeychain));
+        }
+    }
     let mut stdin_prompt = || {
         prompt_passphrase(
             "Vault passphrase: ",
@@ -152,7 +163,29 @@ pub fn prompt_passphrase(
 }
 
 fn env_passphrase() -> Option<String> {
-    std::env::var(VAULT_PASSPHRASE_ENV).ok()
+    if let Some(pass) = non_empty(std::env::var(VAULT_PASSPHRASE_ENV).ok()) {
+        return Some(pass);
+    }
+    if let Some(path) = non_empty(std::env::var("AH_VAULT_PASSPHRASE_FILE").ok()) {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let trimmed = raw.trim_end_matches(['\n', '\r']).to_string();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn default_passphrase_file() -> Option<String> {
+    if std::env::var_os("AH_HOME").is_some() {
+        return None;
+    }
+    let home = std::env::var_os("HOME")?;
+    let path = std::path::PathBuf::from(home).join(".local/share/agent-harbor/vault-passphrase");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim_end_matches(['\n', '\r']).to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {

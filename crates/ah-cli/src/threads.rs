@@ -56,6 +56,8 @@ pub enum ThreadsCommands {
     List(ThreadsListArgs),
     /// Download the full content of one conversation thread.
     Get(ThreadsGetArgs),
+    /// Backfill conversation threads into the local encrypted chat history store.
+    Backfill(crate::chat_history_cmd::ChatHistoryBackfillArgs),
 }
 
 /// Arguments shared by both subcommands for locating the browser profile.
@@ -118,6 +120,9 @@ impl ThreadsArgs {
         match self.command {
             ThreadsCommands::List(args) => args.run().await,
             ThreadsCommands::Get(args) => args.run().await,
+            ThreadsCommands::Backfill(args) => {
+                crate::chat_history_cmd::execute_backfill(args).await
+            }
         }
     }
 }

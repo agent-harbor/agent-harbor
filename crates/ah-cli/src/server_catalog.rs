@@ -126,7 +126,7 @@ impl ServersArgs {
                 Ok(())
             }
             ServersCommand::List => {
-                let servers = load_catalog(&config_path)?;
+                let servers = load_user_catalog(&config_path)?;
                 if json {
                     crate::rest_cli::print_json(&servers_list_json(&servers))?;
                 } else {
@@ -146,6 +146,14 @@ impl ServersArgs {
 
 /// The user-scope config file the catalog is written to.
 fn user_config_path(config: &ConfigResult) -> PathBuf {
+    if !config.paths.user.exists()
+        && config.paths.user == config_core::paths::platform_user_config_path()
+    {
+        let xdg = config_core::paths::xdg_user_config_path();
+        if xdg.exists() {
+            return xdg;
+        }
+    }
     config.paths.user.clone()
 }
 
@@ -309,6 +317,25 @@ pub fn load_catalog(config_path: &Path) -> Result<std::collections::BTreeMap<Str
     let content = std::fs::read_to_string(config_path)
         .with_context(|| format!("failed to read config '{}'", config_path.display()))?;
     parse_servers_catalog(&content).map_err(|err| anyhow!(err))
+}
+
+/// Load the user's server catalog from `config_path`, falling back to the XDG
+/// user config path (`~/.config/agent-harbor/config.toml`) when `config_path`
+/// is the platform default and does not exist on disk (e.g. macOS with a
+/// dotfiles-stowed `~/.config/agent-harbor/config.toml`).
+pub fn load_user_catalog(
+    config_path: &Path,
+) -> Result<std::collections::BTreeMap<String, ServerEntry>> {
+    if config_path.exists() {
+        return load_catalog(config_path);
+    }
+    if config_path == config_core::paths::platform_user_config_path() {
+        let xdg = config_core::paths::xdg_user_config_path();
+        if xdg.exists() {
+            return load_catalog(&xdg);
+        }
+    }
+    Ok(Default::default())
 }
 
 /// Render only catalog metadata. `ServerEntry` also serializes secrets

@@ -83,6 +83,7 @@ use std::{
     process::ExitStatus,
     time::{Duration, Instant},
 };
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn rerun(
     module: &str,
     name: &str,

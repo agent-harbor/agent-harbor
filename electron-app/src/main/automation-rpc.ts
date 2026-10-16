@@ -202,7 +202,7 @@ export const TEMPORARY_CHAT_URLS: Partial<Record<ProviderType, string>> = {
 
 const AGENT_BROWSER_PROFILES_DIR_ENV = 'AGENT_BROWSER_PROFILES_DIR';
 const PROVIDER_URL_OVERRIDES_ENV = 'AH_AUTOMATION_PROVIDER_URL_OVERRIDES';
-const PROFILE_NAME_PATTERN = /^[a-z0-9][a-z0-9-_]{0,62}$/;
+const PROFILE_NAME_PATTERN = /^[a-z0-9][a-z0-9-_@.]{0,62}$/;
 const DEFAULT_BROWSER_VIEWPORT_WIDTH = 1280;
 const DEFAULT_BROWSER_VIEWPORT_HEIGHT = 900;
 const MAX_BROWSER_VIEWPORT_DIMENSION = 8192;
@@ -639,6 +639,7 @@ interface BrowserAutomationInstance {
   chromiumProfilePath: string;
   electronSession: Session;
   window: BrowserWindow;
+  childWindows: BrowserWindow[];
   /** Playwright Page attached over CDP for script-level page operations. */
   page?: Page;
   startedAt: Date;
@@ -717,6 +718,7 @@ export class AutomationRpcServer {
       ['awaitLogin', this.handleAwaitLogin.bind(this)],
       ['listThreads', this.handleListThreads.bind(this)],
       ['getThread', this.handleGetThread.bind(this)],
+      ['backfillThreads', this.handleBackfillThreads.bind(this)],
     ]);
   }
 
@@ -1496,14 +1498,23 @@ export class AutomationRpcServer {
     adapter: ChatServiceAdapter,
     frame: Frame,
     provider: string,
-  ): Promise<void> {
+  ): Promise<{ status: 'authenticated'; username?: string }> {
     let loginStatus = await adapter
       .verifyLogin(frame)
       .catch(() => ({ status: 'unknown' as const }));
-    const deadline = Date.now() + 25000;
+    let notAuthCount = loginStatus.status === 'not_authenticated' ? 1 : 0;
+    const deadline = Date.now() + 20000;
     while (loginStatus.status !== 'authenticated' && Date.now() < deadline) {
+      if (notAuthCount >= 2) {
+        break;
+      }
       await new Promise(resolve => setTimeout(resolve, 1500));
       loginStatus = await adapter.verifyLogin(frame).catch(() => ({ status: 'unknown' as const }));
+      if (loginStatus.status === 'not_authenticated') {
+        notAuthCount++;
+      } else {
+        notAuthCount = 0;
+      }
     }
     if (loginStatus.status !== 'authenticated') {
       throw new RpcError(
@@ -1512,6 +1523,1092 @@ export class AutomationRpcServer {
         { provider, loginStatus },
       );
     }
+    return {
+      status: 'authenticated',
+      username: 'username' in loginStatus ? loginStatus.username : undefined,
+    };
+  }
+
+  /**
+   * Backfill conversation threads and their full turn history for a `(provider, profile)`
+   * within a SINGLE authenticated browser window.
+   */
+  private async handleBackfillThreads(params: unknown): Promise<{
+    provider: string;
+    accountEmail?: string;
+    username?: string;
+    discoveredThreads: Array<{
+      id: string;
+      title?: string;
+      url?: string;
+      updatedAt?: string;
+    }>;
+    threads: Array<{
+      id: string;
+      title: string;
+      url: string;
+      createdAt?: string;
+      updatedAt?: string;
+      model?: string;
+      workspaceId?: string;
+      turns: Array<{
+        index: number;
+        role: string;
+        content: string;
+        timestamp?: string;
+        turnId?: string;
+      }>;
+      markdown: string;
+    }>;
+  }> {
+    const req = this.validateBackfillThreadsRequest(params);
+    const timeoutMs = Math.max(30000, (req.timeout ?? 600) * 1000);
+    const maxThreads = req.limit !== undefined && req.limit > 0 ? req.limit : 2000;
+    const skipSet = new Set<string>(req.skipSessionIds ?? []);
+    const adapter = this.createAdapter(req.provider);
+
+    const instance = await this.openBrowserAutomationInstance(req.profilePath, {
+      closeOnTimeout: false,
+      headless: true,
+      startUrl: providerUrlFor(req.provider),
+      timeout: timeoutMs,
+      width: 1600,
+      height: 1000,
+    });
+
+    try {
+      const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
+      this.defeatBackgroundThrottling(instance, page);
+      await preparePageForProviderChecks(page, timeoutMs);
+      const frame = page.mainFrame();
+
+      const authInfo = await this.requireAuthenticated(adapter, frame, req.provider);
+      let accountEmail: string | undefined =
+        authInfo.username && authInfo.username.includes('@') ? authInfo.username : undefined;
+
+      type ExtractedTurn = {
+        index: number;
+        role: string;
+        content: string;
+        timestamp?: string;
+        turnId?: string;
+      };
+      type ExtractedThread = {
+        id: string;
+        title: string;
+        url: string;
+        createdAt?: string;
+        updatedAt?: string;
+        model?: string;
+        workspaceId?: string;
+        turns: ExtractedTurn[];
+        markdown: string;
+      };
+      type DiscoveredSummary = {
+        id: string;
+        title?: string;
+        url?: string;
+        updatedAt?: string;
+        workspaceId?: string;
+      };
+
+      const formatMarkdown = (turns: ExtractedTurn[]): string =>
+        turns
+          .filter(t => t.content.trim().length > 0)
+          .map(t => {
+            const who =
+              t.role === 'user' ? 'User' : t.role === 'assistant' ? 'Assistant' : 'System';
+            return `## ${who}\n\n${t.content.trim()}`;
+          })
+          .join('\n\n');
+
+      const parseMarkdownToTurns = (md: string): ExtractedTurn[] => {
+        const turns: ExtractedTurn[] = [];
+        const sections = md.split(/^## (User|Assistant|System)\s*$/m);
+        // sections: [preamble, role1, body1, role2, body2, ...]
+        let idx = 0;
+        for (let i = 1; i + 1 < sections.length; i += 2) {
+          const roleHeader = sections[i].trim().toLowerCase();
+          const body = sections[i + 1].trim();
+          if (!body) continue;
+          const role =
+            roleHeader === 'user' ? 'user' : roleHeader === 'assistant' ? 'assistant' : 'system';
+          turns.push({ index: idx++, role, content: body });
+        }
+        if (turns.length === 0 && md.trim().length > 0) {
+          turns.push({ index: 0, role: 'assistant', content: md.trim() });
+        }
+        return turns;
+      };
+
+      // ----------------------------------------------------------------------
+      // 1. ChatGPT Backfill (In-page `/backend-api` pagination + DOM fallback)
+      // ----------------------------------------------------------------------
+      if (req.provider === 'chatgpt') {
+        const gptBatch = await frame
+          .evaluate(
+            async ({ maxItems, skipIds }: { maxItems: number; skipIds: string[] }) => {
+              const skip = new Set<string>(skipIds);
+              const discovered: Array<{
+                id: string;
+                title?: string;
+                url?: string;
+                createdAt?: string;
+                updatedAt?: string;
+                workspaceId?: string;
+              }> = [];
+              const seenIds = new Set<string>();
+              let email: string | undefined;
+              let token: string | undefined;
+
+              try {
+                const sessResp = await fetch('/api/auth/session', { credentials: 'include' });
+                if (sessResp.ok) {
+                  const sess = (await sessResp.json()) as {
+                    accessToken?: string;
+                    user?: { email?: string };
+                  };
+                  token = sess?.accessToken;
+                  if (sess?.user?.email) {
+                    email = sess.user.email;
+                  }
+                }
+              } catch {
+                /* ignore */
+              }
+
+              const toIso = (val: unknown): string | undefined => {
+                if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+                  // ChatGPT timestamps are seconds (or ms if > 1e11)
+                  const ms = val > 1e11 ? val : val * 1000;
+                  return new Date(ms).toISOString();
+                }
+                if (typeof val === 'string' && val.trim()) {
+                  const d = new Date(val);
+                  if (!Number.isNaN(d.getTime())) return d.toISOString();
+                }
+                return undefined;
+              };
+
+              if (token) {
+                const workspaceIds: (string | undefined)[] = [undefined];
+                try {
+                  const cookieMatch = document.cookie.match(/(?:^|;\s*)_account=([^;]+)/);
+                  if (cookieMatch?.[1]) {
+                    const cookieAcc = decodeURIComponent(cookieMatch[1]).trim();
+                    if (cookieAcc && !workspaceIds.includes(cookieAcc)) {
+                      workspaceIds.push(cookieAcc);
+                    }
+                  }
+                  const accResp = await fetch('/backend-api/accounts/check/v4-2023-04-27', {
+                    headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+                    credentials: 'include',
+                  });
+                  if (accResp.ok) {
+                    const accData = (await accResp.json()) as {
+                      accounts?: Record<string, { account?: { account_id?: string } }>;
+                    };
+                    if (accData?.accounts) {
+                      for (const key of Object.keys(accData.accounts)) {
+                        const id = accData.accounts[key]?.account?.account_id || key;
+                        if (id && id !== 'default' && !workspaceIds.includes(id)) {
+                          workspaceIds.push(id);
+                        }
+                      }
+                    }
+                  }
+                } catch {
+                  /* ignore */
+                }
+
+                for (const wsId of workspaceIds) {
+                  const headers: Record<string, string> = {
+                    Authorization: `Bearer ${token}`,
+                    Accept: 'application/json',
+                  };
+                  if (wsId) headers['ChatGPT-Account-Id'] = wsId;
+
+                  for (const isArchived of [false, true]) {
+                    let offset = 0;
+                    const pageSize = 100;
+                    while (offset < 5000) {
+                      const archParam = isArchived ? '&is_archived=true' : '';
+                      const resp = await fetch(
+                        `/backend-api/conversations?offset=${offset}&limit=${pageSize}&order=updated${archParam}`,
+                        { headers, credentials: 'include' },
+                      );
+                      if (!resp.ok) break;
+                      const data = (await resp.json()) as {
+                        items?: Array<{
+                          id?: string;
+                          title?: string;
+                          create_time?: number | string;
+                          update_time?: number | string;
+                        }>;
+                        total?: number;
+                      };
+                      const items = Array.isArray(data?.items) ? data.items : [];
+                      if (items.length === 0) break;
+                      for (const item of items) {
+                        if (!item?.id || seenIds.has(item.id)) continue;
+                        seenIds.add(item.id);
+                        discovered.push({
+                          id: item.id,
+                          title: item.title?.trim() || undefined,
+                          url: `https://chatgpt.com/c/${item.id}`,
+                          createdAt: toIso(item.create_time),
+                          updatedAt: toIso(item.update_time),
+                          workspaceId: wsId,
+                        });
+                      }
+                      offset += items.length;
+                      if (typeof data.total === 'number' && offset >= data.total) break;
+                      if (items.length < pageSize) break;
+                    }
+                  }
+                }
+              }
+
+              // Fetch full conversation detail for up to maxItems non-skipped threads
+              const targets = discovered.filter(d => !skip.has(d.id)).slice(0, maxItems);
+              const extracted: Array<{
+                id: string;
+                title: string;
+                url: string;
+                createdAt?: string;
+                updatedAt?: string;
+                model?: string;
+                workspaceId?: string;
+                turns: Array<{
+                  index: number;
+                  role: string;
+                  content: string;
+                  timestamp?: string;
+                  turnId?: string;
+                }>;
+              }> = [];
+
+              if (token && targets.length > 0) {
+                const concurrency = 8;
+                for (let i = 0; i < targets.length; i += concurrency) {
+                  const chunk = targets.slice(i, i + concurrency);
+                  const chunkResults = await Promise.all(
+                    chunk.map(async item => {
+                      const headers: Record<string, string> = {
+                        Authorization: `Bearer ${token}`,
+                        Accept: 'application/json',
+                      };
+                      if (item.workspaceId) {
+                        headers['ChatGPT-Account-Id'] = item.workspaceId;
+                      }
+                      try {
+                        const r = await fetch(`/backend-api/conversation/${item.id}`, {
+                          headers,
+                          credentials: 'include',
+                          signal: AbortSignal.timeout(10000),
+                        });
+                        if (!r.ok) return null;
+                        const detail = (await r.json()) as {
+                          title?: string;
+                          create_time?: number | string;
+                          update_time?: number | string;
+                          default_model_slug?: string;
+                          current_node?: string;
+                          mapping?: Record<
+                            string,
+                            {
+                              id?: string;
+                              parent?: string | null;
+                              children?: string[];
+                              message?: {
+                                id?: string;
+                                author?: { role?: string };
+                                create_time?: number | string;
+                                content?: {
+                                  content_type?: string;
+                                  parts?: unknown[];
+                                  text?: string;
+                                };
+                                metadata?: {
+                                  model_slug?: string;
+                                  default_model_slug?: string;
+                                  is_visually_hidden_from_conversation?: boolean;
+                                };
+                              } | null;
+                            }
+                          >;
+                        };
+                        const mapping = detail?.mapping ?? {};
+                        const orderedNodes: Array<NonNullable<(typeof mapping)[string]>> = [];
+                        if (detail?.current_node && mapping[detail.current_node]) {
+                          const visited = new Set<string>();
+                          let curr: string | null | undefined = detail.current_node;
+                          while (curr && mapping[curr] && !visited.has(curr)) {
+                            visited.add(curr);
+                            orderedNodes.push(mapping[curr]);
+                            curr = mapping[curr].parent;
+                          }
+                          orderedNodes.reverse();
+                        } else {
+                          orderedNodes.push(...Object.values(mapping));
+                        }
+
+                        let convModel = detail?.default_model_slug;
+                        const turns: Array<{
+                          index: number;
+                          role: string;
+                          content: string;
+                          timestamp?: string;
+                          turnId?: string;
+                        }> = [];
+
+                        for (const node of orderedNodes) {
+                          const msg = node?.message;
+                          if (!msg) continue;
+                          if (msg.metadata?.is_visually_hidden_from_conversation) continue;
+                          const rawRole = msg.author?.role || '';
+                          if (rawRole !== 'user' && rawRole !== 'assistant') continue;
+                          if (msg.metadata?.model_slug) {
+                            convModel = msg.metadata.model_slug;
+                          } else if (!convModel && msg.metadata?.default_model_slug) {
+                            convModel = msg.metadata.default_model_slug;
+                          }
+
+                          let text = '';
+                          if (Array.isArray(msg.content?.parts)) {
+                            const textParts: string[] = [];
+                            for (const part of msg.content.parts) {
+                              if (typeof part === 'string') {
+                                textParts.push(part);
+                              } else if (
+                                part &&
+                                typeof part === 'object' &&
+                                'text' in part &&
+                                typeof (part as { text?: unknown }).text === 'string'
+                              ) {
+                                textParts.push((part as { text: string }).text);
+                              }
+                            }
+                            text = textParts.join('\n').trim();
+                          } else if (typeof msg.content?.text === 'string') {
+                            text = msg.content.text.trim();
+                          }
+                          if (!text) continue;
+
+                          turns.push({
+                            index: turns.length,
+                            role: rawRole,
+                            content: text,
+                            timestamp: toIso(msg.create_time),
+                            turnId: msg.id,
+                          });
+                        }
+
+                        if (turns.length === 0) return null;
+                        return {
+                          id: item.id,
+                          title: (detail?.title || item.title || item.id).trim(),
+                          url: item.url || `https://chatgpt.com/c/${item.id}`,
+                          createdAt: toIso(detail?.create_time) || item.createdAt,
+                          updatedAt: toIso(detail?.update_time) || item.updatedAt,
+                          model: convModel,
+                          workspaceId: item.workspaceId,
+                          turns,
+                        };
+                      } catch {
+                        return null;
+                      }
+                    }),
+                  );
+                  for (const res of chunkResults) {
+                    if (res) extracted.push(res);
+                  }
+                }
+              }
+
+              return { email, discovered, extracted };
+            },
+            { maxItems: maxThreads, skipIds: Array.from(skipSet) },
+          )
+          .catch(() => ({
+            email: undefined,
+            discovered: [] as DiscoveredSummary[],
+            extracted: [] as Array<Omit<ExtractedThread, 'markdown'>>,
+          }));
+
+        if (gptBatch.email) {
+          accountEmail = gptBatch.email;
+        }
+
+        const discoveredMap = new Map<string, DiscoveredSummary>();
+        for (const d of gptBatch.discovered) {
+          discoveredMap.set(d.id, d);
+        }
+
+        const extractedMap = new Map<string, ExtractedThread>();
+        for (const ext of gptBatch.extracted) {
+          extractedMap.set(ext.id, {
+            ...ext,
+            markdown: formatMarkdown(ext.turns),
+          });
+        }
+
+        // Only fall back to slow DOM scraping if the in-page backend-api returned nothing
+        if (gptBatch.discovered.length === 0) {
+          const domList = await adapter.listThreads(frame, { limit: maxThreads }).catch(() => []);
+          for (const domItem of domList) {
+            if (!discoveredMap.has(domItem.id)) {
+              discoveredMap.set(domItem.id, {
+                id: domItem.id,
+                title: domItem.title,
+                url: domItem.url || `https://chatgpt.com/c/${domItem.id}`,
+              });
+            }
+          }
+
+          const remainingTargets = Array.from(discoveredMap.values())
+            .filter(d => !skipSet.has(d.id) && !extractedMap.has(d.id))
+            .slice(0, Math.max(0, maxThreads - extractedMap.size));
+
+          for (const target of remainingTargets) {
+            try {
+              await adapter.openConversation(frame, target.id);
+              await page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => undefined);
+              const md = await adapter.extractConversationMarkdown(frame);
+              const turns = parseMarkdownToTurns(md);
+              if (turns.length > 0) {
+                extractedMap.set(target.id, {
+                  id: target.id,
+                  title: target.title || target.id,
+                  url: target.url || `https://chatgpt.com/c/${target.id}`,
+                  updatedAt: target.updatedAt,
+                  workspaceId: target.workspaceId,
+                  turns,
+                  markdown: md,
+                });
+              }
+            } catch {
+              /* skip individual broken thread */
+            }
+          }
+        }
+
+        return {
+          provider: req.provider,
+          accountEmail,
+          username: authInfo.username,
+          discoveredThreads: Array.from(discoveredMap.values()),
+          threads: Array.from(extractedMap.values()),
+        };
+      }
+
+      // ----------------------------------------------------------------------
+      // 2. Claude Backfill (In-page `/api/organizations` + DOM fallback)
+      // ----------------------------------------------------------------------
+      if (req.provider === 'claude') {
+        const claudeBatch = await frame
+          .evaluate(
+            async ({ maxItems, skipIds }: { maxItems: number; skipIds: string[] }) => {
+              const skip = new Set<string>(skipIds);
+              let email: string | undefined;
+              const discovered: Array<{
+                id: string;
+                title?: string;
+                url?: string;
+                createdAt?: string;
+                updatedAt?: string;
+                model?: string;
+                orgUuid: string;
+              }> = [];
+              const seen = new Set<string>();
+
+              try {
+                const bootResp = await fetch('/api/bootstrap', {
+                  credentials: 'include',
+                  headers: { Accept: 'application/json' },
+                });
+                if (bootResp.ok) {
+                  const boot = (await bootResp.json()) as {
+                    account?: { email_address?: string };
+                  };
+                  if (boot?.account?.email_address) {
+                    email = boot.account.email_address;
+                  }
+                }
+              } catch {
+                /* ignore */
+              }
+
+              try {
+                const orgResp = await fetch('/api/organizations', {
+                  credentials: 'include',
+                  headers: { Accept: 'application/json' },
+                });
+                if (orgResp.ok) {
+                  const orgs = (await orgResp.json()) as Array<{ uuid?: string }>;
+                  if (Array.isArray(orgs)) {
+                    for (const org of orgs) {
+                      if (!org?.uuid) continue;
+                      const listResp = await fetch(
+                        `/api/organizations/${org.uuid}/chat_conversations`,
+                        {
+                          credentials: 'include',
+                          headers: { Accept: 'application/json' },
+                        },
+                      );
+                      if (!listResp.ok) continue;
+                      const list = (await listResp.json()) as Array<{
+                        uuid?: string;
+                        name?: string;
+                        summary?: string;
+                        model?: string;
+                        created_at?: string;
+                        updated_at?: string;
+                      }>;
+                      if (!Array.isArray(list)) continue;
+                      for (const c of list) {
+                        if (!c?.uuid || seen.has(c.uuid)) continue;
+                        seen.add(c.uuid);
+                        discovered.push({
+                          id: c.uuid,
+                          title: (c.name || c.summary || '').trim() || undefined,
+                          url: `https://claude.ai/chat/${c.uuid}`,
+                          createdAt: c.created_at,
+                          updatedAt: c.updated_at,
+                          model: c.model,
+                          orgUuid: org.uuid,
+                        });
+                      }
+                    }
+                  }
+                }
+              } catch {
+                /* ignore */
+              }
+
+              const targets = discovered.filter(d => !skip.has(d.id)).slice(0, maxItems);
+              const extracted: Array<{
+                id: string;
+                title: string;
+                url: string;
+                createdAt?: string;
+                updatedAt?: string;
+                model?: string;
+                workspaceId?: string;
+                turns: Array<{
+                  index: number;
+                  role: string;
+                  content: string;
+                  timestamp?: string;
+                  turnId?: string;
+                }>;
+              }> = [];
+
+              const concurrency = 8;
+              for (let i = 0; i < targets.length; i += concurrency) {
+                const chunk = targets.slice(i, i + concurrency);
+                const chunkRes = await Promise.all(
+                  chunk.map(async item => {
+                    try {
+                      let r = await fetch(
+                        `/api/organizations/${item.orgUuid}/chat_conversations/${item.id}?tree=True&rendering_mode=messages&render_all_tools=true`,
+                        {
+                          credentials: 'include',
+                          headers: { Accept: 'application/json' },
+                          signal: AbortSignal.timeout(10000),
+                        },
+                      );
+                      if (!r.ok) {
+                        r = await fetch(
+                          `/api/organizations/${item.orgUuid}/chat_conversations/${item.id}`,
+                          {
+                            credentials: 'include',
+                            headers: { Accept: 'application/json' },
+                            signal: AbortSignal.timeout(10000),
+                          },
+                        );
+                      }
+                      if (!r.ok) return null;
+                      const detail = (await r.json()) as {
+                        uuid?: string;
+                        name?: string;
+                        model?: string;
+                        created_at?: string;
+                        updated_at?: string;
+                        chat_messages?: Array<{
+                          uuid?: string;
+                          index?: number;
+                          sender?: string;
+                          text?: string;
+                          created_at?: string;
+                          updated_at?: string;
+                          content?: Array<{
+                            type?: string;
+                            text?: string;
+                            thinking?: string;
+                          }>;
+                        }>;
+                      };
+                      const msgs = Array.isArray(detail?.chat_messages)
+                        ? [...detail.chat_messages]
+                        : [];
+                      msgs.sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+                      const turns: Array<{
+                        index: number;
+                        role: string;
+                        content: string;
+                        timestamp?: string;
+                        turnId?: string;
+                      }> = [];
+                      for (const m of msgs) {
+                        const role = m.sender === 'human' ? 'user' : 'assistant';
+                        let text = '';
+                        if (Array.isArray(m.content) && m.content.length > 0) {
+                          const parts: string[] = [];
+                          for (const block of m.content) {
+                            if (block?.type === 'text' && block.text) {
+                              parts.push(block.text);
+                            }
+                          }
+                          text = parts.join('\n\n').trim();
+                        }
+                        if (!text && typeof m.text === 'string') {
+                          text = m.text.trim();
+                        }
+                        if (!text) continue;
+                        turns.push({
+                          index: turns.length,
+                          role,
+                          content: text,
+                          timestamp: m.created_at || m.updated_at,
+                          turnId: m.uuid,
+                        });
+                      }
+                      if (turns.length === 0) return null;
+                      return {
+                        id: item.id,
+                        title: (detail?.name || item.title || item.id).trim(),
+                        url: item.url || `https://claude.ai/chat/${item.id}`,
+                        createdAt: detail?.created_at || item.createdAt,
+                        updatedAt: detail?.updated_at || item.updatedAt,
+                        model: detail?.model || item.model,
+                        workspaceId: item.orgUuid,
+                        turns,
+                      };
+                    } catch {
+                      return null;
+                    }
+                  }),
+                );
+                for (const res of chunkRes) {
+                  if (res) extracted.push(res);
+                }
+              }
+
+              return { email, discovered, extracted };
+            },
+            { maxItems: maxThreads, skipIds: Array.from(skipSet) },
+          )
+          .catch(() => ({
+            email: undefined,
+            discovered: [] as DiscoveredSummary[],
+            extracted: [] as Array<Omit<ExtractedThread, 'markdown'>>,
+          }));
+
+        if (claudeBatch.email) {
+          accountEmail = claudeBatch.email;
+        }
+
+        const discoveredMap = new Map<string, DiscoveredSummary>();
+        for (const d of claudeBatch.discovered) {
+          discoveredMap.set(d.id, d);
+        }
+
+        const extractedMap = new Map<string, ExtractedThread>();
+        for (const ext of claudeBatch.extracted) {
+          extractedMap.set(ext.id, {
+            ...ext,
+            markdown: formatMarkdown(ext.turns),
+          });
+        }
+
+        if (claudeBatch.discovered.length === 0) {
+          const domList = await adapter.listThreads(frame, { limit: maxThreads }).catch(() => []);
+          for (const domItem of domList) {
+            if (!discoveredMap.has(domItem.id)) {
+              discoveredMap.set(domItem.id, {
+                id: domItem.id,
+                title: domItem.title,
+                url: domItem.url || `https://claude.ai/chat/${domItem.id}`,
+              });
+            }
+          }
+
+          const remainingTargets = Array.from(discoveredMap.values())
+            .filter(d => !skipSet.has(d.id) && !extractedMap.has(d.id))
+            .slice(0, Math.max(0, maxThreads - extractedMap.size));
+
+          for (const target of remainingTargets) {
+            try {
+              await adapter.openConversation(frame, target.id);
+              await page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => undefined);
+              const md = await adapter.extractConversationMarkdown(frame);
+              const turns = parseMarkdownToTurns(md);
+              if (turns.length > 0) {
+                extractedMap.set(target.id, {
+                  id: target.id,
+                  title: target.title || target.id,
+                  url: target.url || `https://claude.ai/chat/${target.id}`,
+                  updatedAt: target.updatedAt,
+                  turns,
+                  markdown: md,
+                });
+              }
+            } catch {
+              /* skip */
+            }
+          }
+        }
+
+        return {
+          provider: req.provider,
+          accountEmail,
+          username: authInfo.username,
+          discoveredThreads: Array.from(discoveredMap.values()),
+          threads: Array.from(extractedMap.values()),
+        };
+      }
+
+      // ----------------------------------------------------------------------
+      // 3. Grok Backfill (In-page `/rest/app-chat/conversations` + DOM fallback)
+      // ----------------------------------------------------------------------
+      if (req.provider === 'grok') {
+        const grokBatch = await frame
+          .evaluate(
+            async ({ maxItems, skipIds }: { maxItems: number; skipIds: string[] }) => {
+              const skip = new Set<string>(skipIds);
+              const discovered: Array<{
+                id: string;
+                title?: string;
+                url?: string;
+                createdAt?: string;
+                updatedAt?: string;
+              }> = [];
+              const seen = new Set<string>();
+
+              try {
+                let pageToken: string | undefined;
+                for (let pageIdx = 0; pageIdx < 25 && discovered.length < maxItems; pageIdx++) {
+                  const url = pageToken
+                    ? `/rest/app-chat/conversations?pageSize=100&pageToken=${encodeURIComponent(pageToken)}`
+                    : '/rest/app-chat/conversations?pageSize=100';
+                  const resp = await fetch(url, {
+                    credentials: 'include',
+                    headers: { Accept: 'application/json' },
+                  });
+                  if (!resp.ok) break;
+                  const data = (await resp.json()) as {
+                    conversations?: Array<{
+                      conversationId?: string;
+                      id?: string;
+                      title?: string;
+                      createTime?: string;
+                      modifyTime?: string;
+                    }>;
+                    nextPageToken?: string;
+                  };
+                  const list = Array.isArray(data?.conversations) ? data.conversations : [];
+                  if (list.length === 0) break;
+                  for (const c of list) {
+                    const id = c?.conversationId || c?.id;
+                    if (!id || seen.has(id)) continue;
+                    seen.add(id);
+                    discovered.push({
+                      id,
+                      title: (c.title || '').trim() || undefined,
+                      url: `https://grok.com/chat/${id}`,
+                      createdAt: c.createTime,
+                      updatedAt: c.modifyTime,
+                    });
+                  }
+                  if (!data?.nextPageToken) break;
+                  pageToken = data.nextPageToken;
+                }
+              } catch {
+                /* ignore */
+              }
+
+              const targets = discovered.filter(d => !skip.has(d.id)).slice(0, maxItems);
+              const extracted: Array<{
+                id: string;
+                title: string;
+                url: string;
+                createdAt?: string;
+                updatedAt?: string;
+                model?: string;
+                turns: Array<{
+                  index: number;
+                  role: string;
+                  content: string;
+                  timestamp?: string;
+                  turnId?: string;
+                }>;
+              }> = [];
+
+              for (const item of targets) {
+                try {
+                  const nodeResp = await fetch(
+                    `/rest/app-chat/conversations/${item.id}/response-node?includeThreads=true`,
+                    {
+                      credentials: 'include',
+                      headers: { Accept: 'application/json' },
+                    },
+                  );
+                  if (!nodeResp.ok) continue;
+                  const nodeData = (await nodeResp.json()) as {
+                    responseNodes?: Array<{ responseId?: string }>;
+                  };
+                  const responseIds = (nodeData?.responseNodes ?? [])
+                    .map(n => n.responseId)
+                    .filter((id): id is string => Boolean(id));
+                  if (responseIds.length === 0) continue;
+
+                  const loadResp = await fetch(
+                    `/rest/app-chat/conversations/${item.id}/load-responses`,
+                    {
+                      method: 'POST',
+                      credentials: 'include',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        Accept: 'application/json',
+                      },
+                      body: JSON.stringify({ responseIds }),
+                    },
+                  );
+                  if (!loadResp.ok) continue;
+                  const loadData = (await loadResp.json()) as {
+                    responses?: Array<{
+                      responseId?: string;
+                      message?: string;
+                      sender?: string;
+                      createTime?: string;
+                      model?: string;
+                    }>;
+                  };
+                  const responses = Array.isArray(loadData?.responses) ? loadData.responses : [];
+                  let model: string | undefined;
+                  const turns: Array<{
+                    index: number;
+                    role: string;
+                    content: string;
+                    timestamp?: string;
+                    turnId?: string;
+                  }> = [];
+                  for (const r of responses) {
+                    const text = (r.message || '').trim();
+                    if (!text) continue;
+                    const senderLower = (r.sender || '').toLowerCase();
+                    const role =
+                      senderLower === 'human' || senderLower === 'user' ? 'user' : 'assistant';
+                    if (r.model) model = r.model;
+                    turns.push({
+                      index: turns.length,
+                      role,
+                      content: text,
+                      timestamp: r.createTime,
+                      turnId: r.responseId,
+                    });
+                  }
+                  if (turns.length > 0) {
+                    extracted.push({
+                      id: item.id,
+                      title: item.title || item.id,
+                      url: item.url || `https://grok.com/chat/${item.id}`,
+                      createdAt: item.createdAt,
+                      updatedAt: item.updatedAt,
+                      model,
+                      turns,
+                    });
+                  }
+                } catch {
+                  /* fall through to DOM */
+                }
+              }
+
+              return { discovered, extracted };
+            },
+            { maxItems: maxThreads, skipIds: Array.from(skipSet) },
+          )
+          .catch(() => ({
+            discovered: [] as DiscoveredSummary[],
+            extracted: [] as Array<Omit<ExtractedThread, 'markdown'>>,
+          }));
+
+        const discoveredMap = new Map<string, DiscoveredSummary>();
+        for (const d of grokBatch.discovered) {
+          discoveredMap.set(d.id, d);
+        }
+
+        const extractedMap = new Map<string, ExtractedThread>();
+        for (const ext of grokBatch.extracted) {
+          extractedMap.set(ext.id, {
+            ...ext,
+            markdown: formatMarkdown(ext.turns),
+          });
+        }
+
+        if (grokBatch.discovered.length === 0) {
+          const domList = await adapter.listThreads(frame, { limit: maxThreads }).catch(() => []);
+          for (const domItem of domList) {
+            if (!discoveredMap.has(domItem.id)) {
+              discoveredMap.set(domItem.id, {
+                id: domItem.id,
+                title: domItem.title,
+                url: domItem.url || `https://grok.com/chat/${domItem.id}`,
+              });
+            }
+          }
+
+          const remainingTargets = Array.from(discoveredMap.values())
+            .filter(d => !skipSet.has(d.id) && !extractedMap.has(d.id))
+            .slice(0, Math.max(0, maxThreads - extractedMap.size));
+
+          for (const target of remainingTargets) {
+            try {
+              await adapter.openConversation(frame, target.id);
+              await page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => undefined);
+              const md = await adapter.extractConversationMarkdown(frame);
+              const turns = parseMarkdownToTurns(md);
+              if (turns.length > 0) {
+                extractedMap.set(target.id, {
+                  id: target.id,
+                  title: target.title || target.id,
+                  url: target.url || `https://grok.com/chat/${target.id}`,
+                  updatedAt: target.updatedAt,
+                  turns,
+                  markdown: md,
+                });
+              }
+            } catch {
+              /* skip */
+            }
+          }
+        }
+
+        return {
+          provider: req.provider,
+          accountEmail,
+          username: authInfo.username,
+          discoveredThreads: Array.from(discoveredMap.values()),
+          threads: Array.from(extractedMap.values()),
+        };
+      }
+
+      // ----------------------------------------------------------------------
+      // 4. Gemini (& generic fallback) Backfill inside a single open SPA tab
+      // ----------------------------------------------------------------------
+      if (!accountEmail && req.provider === 'gemini') {
+        accountEmail = await frame
+          .evaluate(() => {
+            const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
+            const candidates = Array.from(
+              document.querySelectorAll(
+                'button[aria-label*="Google Account"], a[aria-label*="Google Account"], [data-email]',
+              ),
+            );
+            for (const el of candidates) {
+              const attr = el.getAttribute('data-email') || el.getAttribute('aria-label') || '';
+              const m = attr.match(emailRegex);
+              if (m) return m[0].toLowerCase();
+            }
+            return undefined;
+          })
+          .catch(() => undefined);
+      }
+
+      const listed = await adapter.listThreads(frame, { limit: maxThreads }).catch(() => []);
+      const discoveredThreads: DiscoveredSummary[] = listed.map(t => ({
+        id: t.id,
+        title: t.title,
+        url: t.url,
+        updatedAt: t.updatedAt ? t.updatedAt.toISOString() : undefined,
+      }));
+
+      const targets = discoveredThreads.filter(t => !skipSet.has(t.id)).slice(0, maxThreads);
+      const extractedThreads: ExtractedThread[] = [];
+
+      for (const target of targets) {
+        try {
+          await adapter.openConversation(frame, target.id);
+          if (req.provider !== 'gemini') {
+            await page.waitForLoadState('networkidle', { timeout: 2500 }).catch(() => undefined);
+          }
+          const md = await adapter.extractConversationMarkdown(frame);
+          const turns = parseMarkdownToTurns(md);
+          if (turns.length === 0) continue;
+
+          let title = target.title;
+          if (!title) {
+            try {
+              const pageTitle = await frame.title();
+              if (pageTitle) {
+                title = pageTitle
+                  .replace(/\s*[|\-–]\s*(ChatGPT|Gemini|Claude|Grok).*$/i, '')
+                  .trim();
+              }
+            } catch {
+              /* ignore */
+            }
+          }
+
+          extractedThreads.push({
+            id: target.id,
+            title: title || target.id,
+            url: target.url || frame.url(),
+            updatedAt: target.updatedAt,
+            turns,
+            markdown: md,
+          });
+        } catch {
+          /* continue to next thread */
+        }
+      }
+
+      return {
+        provider: req.provider,
+        accountEmail,
+        username: authInfo.username,
+        discoveredThreads,
+        threads: extractedThreads,
+      };
+    } finally {
+      await this.closeBrowserInstanceById(instance.id).catch(() => undefined);
+    }
+  }
+
+  private validateBackfillThreadsRequest(params: unknown): {
+    provider: ProviderType;
+    profilePath: string;
+    limit?: number;
+    skipSessionIds?: string[];
+    timeout?: number;
+  } {
+    const base = this.validateThreadsRequest(params, 'backfillThreads', false);
+    const obj = params as Record<string, unknown>;
+    let skipSessionIds: string[] | undefined;
+    if (obj.skipSessionIds !== undefined) {
+      if (
+        !Array.isArray(obj.skipSessionIds) ||
+        !obj.skipSessionIds.every(item => typeof item === 'string')
+      ) {
+        throw new RpcError(
+          JsonRpcErrorCode.InvalidParams,
+          'skipSessionIds must be an array of strings',
+        );
+      }
+      skipSessionIds = obj.skipSessionIds as string[];
+    }
+    return { ...base, skipSessionIds };
   }
 
   /**
@@ -1591,6 +2688,20 @@ export class AutomationRpcServer {
     const profileSession = usesManagedDefaultSession
       ? electronSession.defaultSession
       : electronSession.fromPath(electronSessionProfilePath);
+    const defaultProfilePath = resolveManagedExistingDirectoryChild(
+      chromiumProfilePath,
+      chromiumProfilePath,
+      'Default',
+    );
+    if (
+      defaultProfilePath !== null &&
+      resolve(defaultProfilePath) !== resolve(electronSessionProfilePath)
+    ) {
+      await primeLinuxChromiumCookiesIntoSession(
+        profileSession,
+        resolveManagedChromiumCookieDbPath(defaultProfilePath, chromiumProfilePath),
+      );
+    }
     await primeLinuxChromiumCookiesIntoSession(
       profileSession,
       resolveManagedChromiumCookieDbPath(electronSessionProfilePath, chromiumProfilePath),
@@ -1618,7 +2729,23 @@ export class AutomationRpcServer {
       },
     });
     window.setContentSize(width, height);
-    window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    window.webContents.setWindowOpenHandler(() => ({
+      action: 'allow',
+      overrideBrowserWindowOptions: {
+        show: !headless,
+        width: Math.min(width, 640),
+        height: Math.min(height, 560),
+        useContentSize: true,
+        paintWhenInitiallyHidden: true,
+        webPreferences: {
+          session: profileSession,
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+          offscreen: headless,
+        },
+      },
+    }));
 
     const instance: BrowserAutomationInstance = {
       id: instanceId,
@@ -1626,12 +2753,18 @@ export class AutomationRpcServer {
       chromiumProfilePath,
       electronSession: profileSession,
       window,
+      childWindows: [],
       startedAt: new Date(),
       timeout,
       network: [],
       networkStartedAt: Date.now(),
       pendingRequests: new Map(),
     };
+
+    window.webContents.on('did-create-window', childWindow => {
+      childWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      instance.childWindows.push(childWindow);
+    });
 
     this.browserInstances.set(instanceId, instance);
     this.attachBrowserInstanceObservers(instance);
@@ -1972,6 +3105,7 @@ export class AutomationRpcServer {
             approvedUrl,
             operationTimeout(opts?.timeout),
             'navigation timed out',
+            opts?.waitUntil,
           );
           await this.installBrowserPageEventBridge(instance);
           return { url: webContents.getURL(), status: 200 };
@@ -2057,6 +3191,40 @@ export class AutomationRpcServer {
             ? `(${jsExprOrFn.toString()})(...${JSON.stringify(args)})`
             : String(jsExprOrFn);
         return runInPage<unknown>(`Promise.resolve(${source})`);
+      },
+      popups: async () => {
+        instance.childWindows = instance.childWindows.filter(w => !w.isDestroyed());
+        return instance.childWindows.map((w, index) => ({
+          index,
+          url: w.webContents.getURL(),
+          title: typeof w.getTitle === 'function' ? w.getTitle() : '',
+        }));
+      },
+      evaluatePopup: async (
+        indexOrExpr: number | string | ((...args: unknown[]) => unknown),
+        maybeExpr?: string | ((...args: unknown[]) => unknown),
+        ...args: unknown[]
+      ) => {
+        instance.childWindows = instance.childWindows.filter(w => !w.isDestroyed());
+        const index =
+          typeof indexOrExpr === 'number' ? indexOrExpr : instance.childWindows.length - 1;
+        const expr = typeof indexOrExpr === 'number' ? maybeExpr : indexOrExpr;
+        const popup = instance.childWindows[index];
+        if (!popup || popup.isDestroyed()) {
+          throw browserError('SELECTOR_NOT_FOUND', `popup window not found at index ${index}`);
+        }
+        const source =
+          typeof expr === 'function'
+            ? `(${expr.toString()})(...${JSON.stringify(args)})`
+            : String(expr);
+        try {
+          return await popup.webContents.executeJavaScript(`Promise.resolve(${source})`, true);
+        } catch (error) {
+          throw browserError(
+            errorCodeFromMessage(error, 'EVAL_ERROR'),
+            error instanceof Error ? error.message : String(error),
+          );
+        }
       },
       fetch: async (url: string, init?: RequestInit) => {
         const approvedUrl = validateAutomationFetchUrl(url);
@@ -2241,14 +3409,42 @@ export class AutomationRpcServer {
     url: string,
     timeoutMs: number,
     timeoutMessage: string,
+    waitUntil?: string,
   ): Promise<void> {
+    const webContents = instance.window.webContents;
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    let domReady = false;
+    let resolveEarly: (() => void) | undefined;
+    const waitForDomOnly = waitUntil === 'domcontentloaded' || waitUntil === 'commit';
+    const onDomReady = (): void => {
+      domReady = true;
+      resolveEarly?.();
+    };
+    webContents.on('dom-ready', onDomReady);
     try {
-      await Promise.race([
-        instance.window.loadURL(url),
-        new Promise<never>((_, reject) => {
+      const loadPromise = instance.window.loadURL(url).catch(async (error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        const errno = (error as { errno?: number } | null)?.errno;
+        if (errno === -3 || message.includes('ERR_ABORTED')) {
+          if (domReady) {
+            return;
+          }
+          await new Promise<void>(resolve => {
+            resolveEarly = resolve;
+          });
+          return;
+        }
+        throw error;
+      });
+      const candidates: Promise<void>[] = [
+        loadPromise,
+        new Promise<void>((resolve, reject) => {
           timeoutHandle = setTimeout(
             () => {
+              if (domReady) {
+                resolve();
+                return;
+              }
               if (!instance.window.isDestroyed()) {
                 instance.window.webContents.stop();
               }
@@ -2257,11 +3453,24 @@ export class AutomationRpcServer {
             Math.max(1, timeoutMs),
           );
         }),
-      ]);
+      ];
+      if (waitForDomOnly) {
+        candidates.push(
+          new Promise<void>(resolve => {
+            if (domReady) {
+              resolve();
+              return;
+            }
+            resolveEarly = resolve;
+          }),
+        );
+      }
+      await Promise.race(candidates);
     } finally {
       if (timeoutHandle) {
         clearTimeout(timeoutHandle);
       }
+      webContents.removeListener('dom-ready', onDomReady);
     }
   }
 
@@ -2341,7 +3550,11 @@ export class AutomationRpcServer {
     // via `AH_BROWSER_HEADED=1` to run on the nested display the automation
     // process already inherits (WAYLAND_DISPLAY / XDG_RUNTIME_DIR). Default stays
     // headless so a normal invocation needs no display.
-    const headed = process.env.AH_BROWSER_HEADED === '1';
+    const headed =
+      process.env.AH_BROWSER_HEADED === '1' ||
+      (process.platform === 'linux' &&
+        Boolean(process.env.WAYLAND_DISPLAY) &&
+        process.env.AH_BROWSER_HEADED !== '0');
 
     // `--password-store=basic` matches the login flow so Chromium does not block
     // on a system keyring; the next two suppress first-run/default-browser
@@ -3400,6 +4613,13 @@ export class AutomationRpcServer {
       clearTimeout(instance.timeoutHandle);
     }
 
+    for (const childWindow of instance.childWindows) {
+      if (!childWindow.isDestroyed()) {
+        childWindow.close();
+      }
+    }
+    instance.childWindows = [];
+
     if (!instance.window.isDestroyed()) {
       instance.window.close();
     }
@@ -4099,7 +5319,7 @@ function resolveAgentBrowserProfilePath(profilePath: string): string {
   const baseDir = resolveAgentBrowserProfilesBaseDir();
   const resolvedProfilePath = resolve(profilePath);
   const profileName = assertDirectProfileChild(baseDir, resolvedProfilePath);
-  if (!PROFILE_NAME_PATTERN.test(profileName)) {
+  if (!PROFILE_NAME_PATTERN.test(profileName) || profileName.includes('..')) {
     throw new RpcError(
       JsonRpcErrorCode.InvalidParams,
       'profilePath must resolve to a valid Agent Browser Profile name',
@@ -4207,7 +5427,7 @@ function readSqliteCookieRowCount(cookieDbPath: string): number | null {
 }
 
 function decryptLinuxBasicChromiumCookieValue(encryptedHex: string): string | null {
-  if (!encryptedHex) {
+  if (!encryptedHex || process.platform !== 'linux') {
     return null;
   }
 
@@ -4396,15 +5616,25 @@ async function primeLinuxChromiumCookiesIntoSession(
       continue;
     }
 
-    const sameSite = electronSameSiteFromChromium(row.sameSite);
+    const isHostPrefix = row.name.startsWith('__Host-');
+    const isSecurePrefix = row.name.startsWith('__Secure-');
+    const effectiveSecure = row.isSecure || isHostPrefix || isSecurePrefix;
+    const effectivePath = isHostPrefix ? '/' : row.path || '/';
+    const rawSameSite = electronSameSiteFromChromium(row.sameSite);
+    const sameSite =
+      rawSameSite === 'no_restriction' && !effectiveSecure ? 'unspecified' : rawSameSite;
     await profileSession.cookies
       .set({
-        url: cookieUrlForChromiumRow(row),
+        url: cookieUrlForChromiumRow({
+          ...row,
+          isSecure: effectiveSecure,
+          path: effectivePath,
+        }),
         name: row.name,
         value,
-        domain: row.hostKey.startsWith('.') ? row.hostKey : undefined,
-        path: row.path,
-        secure: row.isSecure,
+        domain: !isHostPrefix && row.hostKey.startsWith('.') ? row.hostKey : undefined,
+        path: effectivePath,
+        secure: effectiveSecure,
         httpOnly: row.isHttpOnly,
         expirationDate: row.hasExpires ? chromiumUtcToUnixSeconds(row.expiresUtc) : undefined,
         ...(sameSite !== undefined ? { sameSite } : {}),
@@ -4435,12 +5665,33 @@ async function primePlaywrightContextCookiesFromManagedProfile(
     join(userDataDir, 'Default', 'Cookies'),
     join(userDataDir, 'Network', 'Cookies'),
     join(userDataDir, 'Cookies'),
-  ];
-  const cookieDbPath = candidatePaths.find(p => existsSync(p));
-  if (!cookieDbPath) {
+  ].filter(p => existsSync(p));
+  if (candidatePaths.length === 0) {
     return;
   }
-  const rows = readLinuxChromiumCookieRows(cookieDbPath);
+  const mergedRows = new Map<string, ChromiumCookieRow>();
+  for (const cookieDbPath of candidatePaths) {
+    for (const rawRow of readLinuxChromiumCookieRows(cookieDbPath)) {
+      let resolvedValue = rawRow.value;
+      if (!resolvedValue && rawRow.encryptedValueHex) {
+        try {
+          resolvedValue = decryptLinuxBasicChromiumCookieValue(rawRow.encryptedValueHex) ?? '';
+        } catch {
+          resolvedValue = '';
+        }
+      }
+      const row: ChromiumCookieRow = { ...rawRow, value: resolvedValue };
+      const key = `${row.hostKey}\0${row.name}\0${row.path}`;
+      const existing = mergedRows.get(key);
+      if (
+        !existing ||
+        (row.value && !existing.value) ||
+        (Boolean(row.value) === Boolean(existing.value) && row.expiresUtc >= existing.expiresUtc)
+      ) {
+        mergedRows.set(key, row);
+      }
+    }
+  }
   const cookiesToAdd: Array<{
     name: string;
     value: string;
@@ -4453,26 +5704,22 @@ async function primePlaywrightContextCookiesFromManagedProfile(
     sameSite?: 'Strict' | 'Lax' | 'None';
   }> = [];
 
-  for (const row of rows) {
+  for (const row of mergedRows.values()) {
     if (row.hasExpires && isExpiredChromiumCookie(row.expiresUtc)) {
       continue;
     }
     if (!isValidChromiumCookieName(row.name) || !isValidChromiumCookieHost(row.hostKey)) {
       continue;
     }
-    let value = row.value;
-    if (!value) {
-      try {
-        value = decryptLinuxBasicChromiumCookieValue(row.encryptedValueHex) ?? '';
-      } catch {
-        continue;
-      }
-    }
+    const value = row.value;
     if (!value || Buffer.byteLength(value, 'utf8') > MAX_CHROMIUM_COOKIE_VALUE_BYTES) {
       continue;
     }
-    const sameSite = playwrightSameSiteFromChromium(row.sameSite);
     const isHostPrefix = row.name.startsWith('__Host-');
+    const isSecurePrefix = row.name.startsWith('__Secure-');
+    const effectiveSecure = row.isSecure || isHostPrefix || isSecurePrefix;
+    const rawSameSite = playwrightSameSiteFromChromium(row.sameSite);
+    const sameSite = rawSameSite === 'None' && !effectiveSecure ? undefined : rawSameSite;
     if (isHostPrefix) {
       cookiesToAdd.push({
         name: row.name,
@@ -4491,18 +5738,24 @@ async function primePlaywrightContextCookiesFromManagedProfile(
         path: row.path || '/',
         expires: row.hasExpires ? chromiumUtcToUnixSeconds(row.expiresUtc) : -1,
         httpOnly: row.isHttpOnly,
-        secure: row.isSecure,
+        secure: effectiveSecure,
         ...(sameSite !== undefined ? { sameSite } : {}),
       });
     }
   }
 
   if (cookiesToAdd.length > 0) {
-    await context.addCookies(cookiesToAdd).catch(error => {
-      writeProtocolSafeDiagnostic(
-        `[AutomationRpcServer] Failed to prime Playwright context cookies: ${formatUnknownError(error)}`,
-      );
-    });
+    try {
+      await context.addCookies(cookiesToAdd);
+    } catch {
+      for (const cookie of cookiesToAdd) {
+        await context.addCookies([cookie]).catch(error => {
+          writeProtocolSafeDiagnostic(
+            `[AutomationRpcServer] Failed to prime Playwright cookie ${cookie.name}: ${formatUnknownError(error)}`,
+          );
+        });
+      }
+    }
   }
 }
 

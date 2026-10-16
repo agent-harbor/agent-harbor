@@ -45,7 +45,7 @@ pub const DEFAULT_PROFILE_NAME: &str = "default";
 /// Metadata file name stored inside each profile directory.
 pub const METADATA_FILE_NAME: &str = "metadata.json";
 
-const PROFILE_NAME_PATTERN: &str = r"^[a-z0-9][a-z0-9-_]{0,62}$";
+const PROFILE_NAME_PATTERN: &str = r"^[a-z0-9][a-z0-9-_@.]{0,62}$";
 
 #[derive(Debug, Error)]
 /// Errors that can occur while resolving or loading agent browser profiles.
@@ -451,6 +451,10 @@ pub fn validate_profile_name(name: &str) -> Result<(), ProfileError> {
         return Ok(());
     }
 
+    if name.contains("..") {
+        return Err(ProfileError::InvalidProfileName(name.to_owned()));
+    }
+
     let re = Regex::new(PROFILE_NAME_PATTERN).expect("regex is valid");
     if !re.is_match(name) {
         return Err(ProfileError::InvalidProfileName(name.to_owned()));
@@ -792,8 +796,11 @@ mod tests {
         let _log_path = write_log("profile_name_validation_enforces_slug_rules");
         assert!(validate_profile_name("default").is_ok());
         assert!(validate_profile_name("profile-1").is_ok());
+        assert!(validate_profile_name("alice@example.com").is_ok());
+        assert!(validate_profile_name("first.last@corp.example.com").is_ok());
         assert!(validate_profile_name("UPPER").is_err());
         assert!(validate_profile_name("has space").is_err());
+        assert!(validate_profile_name("a..b").is_err());
     }
 
     /// Verifies that AH_DEFAULT_PROFILE env var overrides default profile name.

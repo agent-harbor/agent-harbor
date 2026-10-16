@@ -1,0 +1,440 @@
+# Unified Encrypted Session & Chat History Database, `.ahr` Encryption at Rest, Blind-Index Search & Background LLM Backfill
+
+**Status:** Draft / Foundational Implementation  
+**Primary Crates:** `ah-local-db` (`chat_history`), `ah-config-types` (`ask`), `ah-vault-crypto`, `ah-vault`, `ah-rest-server` (`handlers::chat_history`), `ah-cli` (`ask`, `threads`, `cloud_coding`)  
+**Related Specs:** [`Federated-Session-Search.md`](./Federated-Session-Search.md), [`Semantic-Index.md`](./Semantic-Index.md), [`ah-agent-record.md`](./ah-agent-record.md), [`WebUI-PRD.md`](./WebUI-PRD.md), [`Slint-Tier1-Launcher-PRD.md`](./Slint-Tier1-Launcher-PRD.md)
+
+---
+
+## 1. Executive Summary & Goals
+
+Agent Harbor unifies **coding sessions** (`.ahr` terminal/event recordings and supervised task executions) and **chat sessions** (human interactive chats across WebUI/Slint/TUI/CLI, historical web conversations backfilled from authenticated `chatgpt`, `claude`, `gemini`, and `grok` browser profiles, and agent-initiated `ah ask` consultations) into a **single Unified Encrypted Session & Chat History Index**:
+
+1. **Coding Sessions (`session_kind = "coding"`):**
+   - Supervised Agent Harbor coding tasks and `.ahr` session recordings (`events.ahr` / `recording.ahr`).
+   - `.ahr` files are already Brotli-compressed block streams (`AHRC` magic) and are additionally **sealed at rest in an `AHRE` v1 key-committing AEAD envelope** under a domain-separated subkey (`K_ahr` → per-session `K_ahr_dek`), with transparent read-path passthrough for legacy unencrypted `AHRC` files.
+   - Normalized prompts, assistant turns, and command/event summaries extracted from coding sessions are indexed into the exact same encrypted `chat_sessions` + `chat_blind_index` tables with `session_kind = "coding"`.
+2. **Human-facing interactive chat surfaces (`session_kind = "chat"`, `origin_kind = "human"`):**
+   - Native Slint UI (`ah-slint-ui` / desktop launcher chat window)
+   - Terminal UI dashboard (`ah-tui`)
+   - WebUI (`web-ui`)
+   - Direct CLI (`ah ask` invoked outside `IN_AGENT_SHELL`)
+   - Historical web conversations synced from the user's authenticated browser profiles (recording both the browser `profile_name` and `account_email` when multiple accounts exist per provider)
+3. **Agent-initiated consultations (`session_kind = "chat"`, `origin_kind = "agent_ask"`):**
+   - Sub-queries executed via `ah ask` _inside_ an active Agent Harbor session (`IN_AGENT_SHELL=1`)
+
+Unlike ephemeral temp-file logs, users expect both their coding and chat history to be **persistently stored, fast to search (sub-50ms interactive typeahead across `All`, `Coding`, or `Chat`), compact on disk, and encrypted at rest** so that an attacker or rogue process reading `~/.local/share/agent-harbor/` (or SQLite WAL/SHM files) cannot harvest raw conversation transcripts, `.ahr` recordings, or search terms without access to the user's unlocked OS Keychain (or `0600` host master key file on headless nodes).
+
+At the same time, Agent Harbor strictly separates **coding sessions**, **human-typed chat conversations**, and **agent-performed `ah ask` consultations**:
+
+- Every indexed session carries `session_kind: SessionKind` (`Coding` vs `Chat`), enabling instant filtering via `SessionKindFilter` (`All`, `Coding`, `Chat`) in the WebUI, Slint UI, TUI, and CLI.
+- When an agent runs `ah ask` inside `IN_AGENT_SHELL`, `AskArgs::resolve_incognito_with_env` (`crates/ah-cli/src/ask.rs`) defaults to `--incognito=true` so the query runs in an ephemeral/temporary provider session and does not pollute the user's web chat sidebar; its full transcript is already captured in the enclosing agent session's `.ahr` recording (`events.ahr`).
+- Even when an agent explicitly overrides `--incognito=no` inside `IN_AGENT_SHELL`, that conversation is tagged with `origin = "agent_ask"` (`in_agent_shell = true`) so default human-facing chat history views and background backfill never conflate autonomous agent tool calls with human conversations.
+
+---
+
+## 2. Threat Model & Keychain Key Hierarchy
+
+### 2.1 Threat Model
+
+| Threat / Adversary                                                                                                                                                                              | Defended?     | Mechanism                                                                                                                                                                                                                                                                                     |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Offline disk / backup compromise** (stolen laptop disk, Time Machine backup, cloud backup of `~/.local/share/agent-harbor/*.db` or `recordings/*.ahr`, leftover SQLite `-wal` / `-shm` pages) | **Yes**       | Every conversation title, snippet, turn payload, and FTS segment snapshot is `zstd`-compressed and sealed with key-committing AEAD (`AES-256-GCM` or `XChaCha20-Poly1305`), and `.ahr` Brotli archives are sealed in an `AHRE` v1 AEAD envelope using keys derived from a 256-bit Master Key. |
+| **Plaintext leakage via SQLite FTS5 tables** (standard SQLite `USING fts5(...)` writes unencrypted inverted token lists to disk)                                                                | **Yes**       | Unencrypted SQLite `fts5` tables are **prohibited** for chat and coding payloads. On-disk token filtering uses an **HMAC-SHA-256 blind index** keyed with an HKDF subkey (`K_idx`), and full BM25/phrase ranking uses encrypted segment snapshots decrypted only in daemon RAM.               |
+| **Cross-row ciphertext swapping / tampering** (attacker swaps encrypted blobs between session rows or modifies `origin` / `session_kind` metadata in SQLite)                                    | **Yes**       | Every AEAD seal binds canonical metadata (`session_id`, `origin`, `provider`, `schema_version`) into the AEAD Additional Authenticated Data (AAD) and derives a per-session DEK via HKDF salted with `session_id`.                                                                            |
+| **Multi-key / invisible salamander attacks**                                                                                                                                                    | **Yes**       | Reuses `ah_vault_crypto::aead::{seal, open}`, which prepends a 32-byte HKDF key-commitment tag (`INFO_COMMIT = "AH/vault/commit/v1"`) verified in constant time before AEAD decryption.                                                                                                       |
+| **Compromised post-unlock process memory scraping**                                                                                                                                             | **Mitigated** | Master keys, subkeys, and per-session DEKs are wrapped in `ah_vault_crypto::SymmetricKey` (`Zeroize` + `ZeroizeOnDrop`), wiping key bytes immediately on drop or daemon lock.                                                                                                                 |
+| **Frequency / co-occurrence analysis on the blind index** (attacker with full read access to the SQLite file observes how many conversations share an opaque 128-bit blind token)               | **Bounded**   | Tokens are keyed HMAC-SHA-256 (never unkeyed SHA-256), stop-words are stripped, per-session token sets are deduplicated (hiding within-document term frequency), and rare/high-entropy secrets (API keys, hex/base64 blobs) are excluded from blind-index tokenization.                       |
+
+### 2.2 Keychain Integration, Headless `0600` Key Fallback & Key Hierarchy
+
+The key hierarchy builds directly on `ah-vault` (`crates/ah-vault/src/unlock.rs`) and `ah-vault-crypto` (`crates/ah-vault-crypto/src/{aead.rs,hkdf_util.rs,key.rs}`):
+
+```mermaid
+flowchart TD
+    KC["OS Keychain ('agent-harbor.chat-history' / 'master-key-v1')<br/>+ 0600 Key File Mirror (<AH_HOME>/chat-history.master.key)"]
+    MK["ChatHistoryMasterKey (M_chat)<br/>256-bit random secret in SymmetricKey"]
+    KA["Payload Subkey (K_aead)<br/>HKDF-SHA256(ikm=M_chat, salt=db_salt, info='AH/chat-history/payload-aead/v1')"]
+    KI["Blind-Index Subkey (K_idx)<br/>HKDF-SHA256(ikm=M_chat, salt=db_salt, info='AH/chat-history/blind-index/v1')"]
+    KF["FTS Snapshot Subkey (K_fts)<br/>HKDF-SHA256(ikm=M_chat, salt=db_salt, info='AH/chat-history/fts-snapshot/v1')"]
+    KAhr["AHR Archive Subkey (K_ahr)<br/>HKDF-SHA256(ikm=M_chat, salt=db_salt, info='AH/chat-history/ahr-archive/v1')"]
+    KCv["Per-Session Payload DEK (K_conv)<br/>HKDF-SHA256(ikm=K_aead, salt=session_id, info='AH/chat-history/conv-dek/v1')"]
+    KAd["Per-Session .ahr DEK (K_ahr_dek)<br/>HKDF-SHA256(ikm=K_ahr, salt=session_id, info='AH/chat-history/ahr-dek/v1')"]
+
+    KC -->|"load_or_provision_keychain_master_key()"| MK
+    MK --> KA
+    MK --> KI
+    MK --> KF
+    MK --> KAhr
+    KA --> KCv
+    KAhr --> KAd
+```
+
+1. **OS Keychain Storage & Headless `0600` File Mirror (`M_chat`):**
+   - Stored via `keyring_core::Entry::new("agent-harbor.chat-history", "master-key-v1")` (using `apple-native-keyring-store` on macOS Security.framework Login Keychain, `windows-native-keyring-store` on Windows Credential Manager, `keyring` Secret Service on Linux, and `keyring_core::mock::Store` in headless unit tests).
+   - **Headless / SSH Session Synchronization (`<Database::default_base_dir()>/chat-history.master.key` or `$AH_CHAT_HISTORY_KEY_FILE`):** On macOS (`m1-mini`) and Linux headless executors, processes spawned inside non-interactive SSH sessions may receive `errSecInteractionNotAllowed (-25308)` from the GUI Keychain. `load_or_provision_keychain_master_key()` therefore synchronizes the 32-byte master key with a `0600` owner-only key file in `<Database::default_base_dir()>/chat-history.master.key` so interactive GUI daemons (`ah-server`) and headless SSH CLI processes (`ah chat-history backfill`) always share the exact same 256-bit master key.
+   - Held in memory strictly inside `SymmetricKey` (`Zeroize` + `ZeroizeOnDrop`).
+
+2. **Database-Instance Salt (`db_salt`):**
+   - A 32-byte random salt generated once when the SQLite chat history tables are initialized and stored in `chat_history_meta (key = 'db_salt')`.
+
+3. **Domain-Separated HKDF-SHA-256 Subkeys (`ah_vault_crypto::hkdf_util::hkdf_sha256`):**
+   - **Payload Root Subkey (`K_aead`):**
+     `K_aead = HKDF-SHA256(salt = db_salt, ikm = M_chat, info = "AH/chat-history/payload-aead/v1")`
+   - **Per-Session Data Encryption Key (`K_conv`):**
+     `K_conv = HKDF-SHA256(salt = session_id_bytes, ikm = K_aead, info = "AH/chat-history/conv-dek/v1")`
+   - **Blind-Index HMAC Subkey (`K_idx`):**
+     `K_idx = HKDF-SHA256(salt = db_salt, ikm = M_chat, info = "AH/chat-history/blind-index/v1")`
+   - **Encrypted FTS/BM25 Snapshot Subkey (`K_fts`):**
+     `K_fts = HKDF-SHA256(salt = db_salt, ikm = M_chat, info = "AH/chat-history/fts-snapshot/v1")`
+   - **`.ahr` Recording Archive Root Subkey (`K_ahr`) & Per-Session `.ahr` DEK (`K_ahr_dek`):**
+     `K_ahr = HKDF-SHA256(salt = db_salt, ikm = M_chat, info = "AH/chat-history/ahr-archive/v1")`
+     `K_ahr_dek = HKDF-SHA256(salt = session_id_bytes, ikm = K_ahr, info = "AH/chat-history/ahr-dek/v1")`
+
+---
+
+## 3. On-Disk Schema, Compression-before-Encryption & `.ahr` Encryption at Rest
+
+### 3.1 Compression-before-Encryption Envelope (`AHZ1` + `AV\x01`) for Session Payloads
+
+Because encrypted ciphertext has maximum entropy and cannot be compressed _after_ encryption, every chat or coding session transcript payload in SQLite MUST be **compressed first with `zstd`, then encrypted with key-committing AEAD**:
+
+```
+Plaintext JSON (ChatConversationPayload)
+  │
+  ▼  1. Serialize UTF-8 JSON bytes (P, length L_raw <= MAX_UNCOMPRESSED_BYTES)
+  │
+  ▼  2. Compress with zstd (default level 3) -> C_zstd
+  │     Prepend 9-byte inner framing header:
+  │     ┌──────────────┬────────────────────────┬──────────────────────┐
+  │     │ magic: "AHZ1"│ uncompressed_len: u32le│ zstd_frame: [u8; ..] │
+  │     │   (4 bytes)  │       (4 bytes)        │                      │
+  │     └──────────────┴────────────────────────┴──────────────────────┘
+  │
+  ▼  3. Seal with ah_vault_crypto::aead::seal(alg, &K_conv, inner_frame, aad)
+  │     - alg: AeadAlg::Aes256Gcm (0x02) or AeadAlg::XChaCha20Poly1305 (0x01)
+  │     - aad: "AH/chat-history/blob/v1|{session_id}|{origin_kind}|{provider}|{schema_version}"
+  │
+  ▼  4. Resulting on-disk blob (`AV\x01` + alg + nonce + 32B key-commit + ciphertext + 16B Poly1305/GCM tag)
+```
+
+**Decompression Bomb Defense:**
+On `decrypt_and_decompress_payload`:
+
+1. `ah_vault_crypto::aead::open(&K_conv, sealed_blob, aad)` verifies the key-commitment tag and AEAD authentication tag over the header + AAD before emitting a single byte of inner plaintext.
+2. The inner `AHZ1` magic and `uncompressed_len: u32` are validated against `MAX_UNCOMPRESSED_PAYLOAD_BYTES` (default `64 MiB`), and `zstd::bulk::decompress` is bounded to that exact capacity so a malformed frame can never allocate unbounded memory.
+
+### 3.2 `.ahr` Recording Archive Encryption at Rest (`AHRE` v1 Envelope)
+
+Agent Harbor session recordings (`events.ahr`, `recording.ahr`, `<session_id>.ahr`; see [`ah-agent-record.md`](./ah-agent-record.md)) are already compressed on the fly using Brotli into `AHRC` (`0x43524841`) blocks. To protect `.ahr` archives at rest without re-compressing them:
+
+1. **Encryption (`encrypt_ahr_archive` / `EncryptedChatHistoryStore::encrypt_session_ahr`):**
+   - Takes the raw Brotli-compressed `.ahr` stream (`raw_ahr_bytes`), seals it with `ah_vault_crypto::aead::seal(alg, &K_ahr_dek, raw_ahr_bytes, aad)` where `aad = "AH/chat-history/ahr-v1|{session_id}"`, and prepends the 5-byte `AHRE\x01` envelope header:
+     ```
+     ┌──────────────┬────────────┬─────────────────────────────────────────────────────────┐
+     │ magic: "AHRE"│ version: 1 │ AV\x01 key-committing AEAD blob over Brotli AHRC stream │
+     │   (4 bytes)  │  (1 byte)  │                                                         │
+     └──────────────┴────────────┴─────────────────────────────────────────────────────────┘
+     ```
+2. **Decryption & Legacy Passthrough (`decrypt_ahr_archive_or_passthrough` / `EncryptedChatHistoryStore::decrypt_session_ahr_or_passthrough`):**
+   - Inspects the first 4 bytes of the `.ahr` file:
+     - If `magic == "AHRE"`, verifies `version == 1` and opens the inner `AV\x01` ciphertext with `K_ahr_dek` and `aad = "AH/chat-history/ahr-v1|{session_id}"`, returning the original `AHRC` Brotli block stream.
+     - If `magic == "AHRC"` (or an empty stream), transparently returns the bytes as-is so legacy unencrypted `.ahr` recordings continue to replay without migration friction.
+
+### 3.3 SQLite Relational Schema (Unified Coding + Chat Store)
+
+All tables live in the local SQLite database (`ah-local-db`), using non-sensitive routing columns (`session_kind`, `provider`, `profile_name`, `account_email`, `origin_kind`, `task_id`) for fast filtering while keeping all titles, prompts, responses, and turn metadata inside `zstd`+AEAD blobs:
+
+```sql
+-- Per-database cryptographic salt and schema metadata (no secrets stored here).
+CREATE TABLE IF NOT EXISTS chat_history_meta (
+    key         TEXT PRIMARY KEY NOT NULL,
+    value_blob  BLOB NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+-- Unified encrypted coding & chat session catalog.
+-- Note: `encrypted_summary_blob` holds the zstd+AEAD-sealed `ChatSessionSummary`
+-- (title, preview snippet, model name, tags, extra_metadata). Plaintext titles/prompts
+-- NEVER appear in SQLite columns.
+CREATE TABLE IF NOT EXISTS chat_sessions (
+    session_id               TEXT PRIMARY KEY NOT NULL,
+    session_kind             TEXT NOT NULL DEFAULT 'chat', -- 'chat' | 'coding'
+    provider                 TEXT NOT NULL,              -- 'chatgpt' | 'claude' | 'gemini' | 'grok' | 'local' | agent name
+    profile_name             TEXT NOT NULL DEFAULT 'default',
+    account_email            TEXT,                       -- Optional authenticated account email/handle for multi-account disambiguation
+    provider_conversation_id TEXT,                       -- e.g. ChatGPT '/c/<id>' or Claude '/chat/<id>'
+    origin_kind              TEXT NOT NULL,              -- 'human' | 'agent_ask'
+    surface                  TEXT NOT NULL,              -- 'slint-ui' | 'tui' | 'webui' | 'cli' | 'backfill' | 'agent-shell'
+    in_agent_shell           INTEGER NOT NULL DEFAULT 0, -- 0 or 1
+    incognito                INTEGER NOT NULL DEFAULT 0, -- 0 or 1
+    task_id                  TEXT,                       -- Associated Agent Harbor task ID when session_kind = 'coding'
+    ahr_session_id           TEXT,                       -- Enclosing Agent Harbor session ID
+    ahr_path                 TEXT,                       -- Optional path to .ahr recording file
+    turn_count               INTEGER NOT NULL DEFAULT 0,
+    uncompressed_bytes       INTEGER NOT NULL DEFAULT 0,
+    compressed_bytes         INTEGER NOT NULL DEFAULT 0,
+    aead_alg                 TEXT NOT NULL DEFAULT 'aes-256-gcm', -- 'aes-256-gcm' | 'xchacha20-poly1305'
+    schema_version           INTEGER NOT NULL DEFAULT 1,
+    created_at               TEXT NOT NULL,              -- RFC3339 UTC
+    updated_at               TEXT NOT NULL,              -- RFC3339 UTC
+    last_synced_at           TEXT,                       -- RFC3339 UTC (for backfilled/synced threads)
+    content_hash             BLOB NOT NULL,              -- 32-byte keyed HMAC digest of canonical payload for change detection
+    encrypted_summary_blob   BLOB NOT NULL,              -- zstd + AEAD sealed ChatSessionSummary (title, snippet, model)
+    encrypted_payload_blob   BLOB NOT NULL               -- zstd + AEAD sealed ChatConversationPayload (all turns & attachments metadata)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_sessions_provider_conv
+    ON chat_sessions (provider, profile_name, provider_conversation_id)
+    WHERE provider_conversation_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_chat_sessions_origin_updated
+    ON chat_sessions (origin_kind, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_chat_sessions_kind_updated
+    ON chat_sessions (session_kind, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_chat_sessions_provider_updated
+    ON chat_sessions (provider, profile_name, updated_at DESC);
+
+-- HMAC-SHA-256 Blind Index for O(1) cold-start candidate filtering over encrypted coding & chat sessions.
+-- `token_hmac` is the 16-byte (128-bit) truncated HMAC-SHA-256(K_idx, domain_prefix || normalized_token).
+-- Stored as a deduplicated (token_hmac, session_id) pair so within-conversation term frequency is not leaked.
+CREATE TABLE IF NOT EXISTS chat_blind_index (
+    token_hmac   BLOB NOT NULL,    -- 16-byte truncated HMAC-SHA-256 under K_idx
+    token_kind   INTEGER NOT NULL, -- 1 = whole normalized word, 2 = character trigram, 3 = title word
+    session_id   TEXT NOT NULL REFERENCES chat_sessions(session_id) ON DELETE CASCADE,
+    PRIMARY KEY (token_hmac, token_kind, session_id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_chat_blind_index_session
+    ON chat_blind_index (session_id);
+
+-- Encrypted in-memory BM25 / FTS segment snapshots for warm daemon startup.
+CREATE TABLE IF NOT EXISTS chat_fts_snapshots (
+    snapshot_id              TEXT PRIMARY KEY NOT NULL,
+    covered_up_to_updated_at TEXT NOT NULL,
+    session_count            INTEGER NOT NULL,
+    encrypted_snapshot_blob  BLOB NOT NULL,
+    created_at               TEXT NOT NULL
+);
+
+-- Email-client-style incremental background backfill watermarks per (provider, profile_name).
+CREATE TABLE IF NOT EXISTS chat_backfill_cursors (
+    provider                      TEXT NOT NULL,
+    profile_name                  TEXT NOT NULL,
+    high_watermark_conv_id        TEXT,          -- Most recent provider_conversation_id fully synced at head
+    oldest_backfilled_conv_id     TEXT,          -- Deepest historical conversation ID reached during backfill
+    backfill_complete             INTEGER NOT NULL DEFAULT 0, -- 1 once historical tail has been reached
+    total_synced_conversations    INTEGER NOT NULL DEFAULT 0,
+    consecutive_failures          INTEGER NOT NULL DEFAULT 0,
+    last_error                    TEXT,
+    last_sync_started_at          TEXT,
+    last_sync_completed_at        TEXT,
+    next_eligible_sync_at         TEXT,
+    PRIMARY KEY (provider, profile_name)
+);
+```
+
+---
+
+## 4. Search Index Architecture over Encrypted Data
+
+Standard SQLite FTS5 (`CREATE VIRTUAL TABLE ... USING fts5(...)`) stores plaintext terms in its shadow tables (`_data`, `_idx`, `_content`), which violates our encryption-at-rest guarantee. Conversely, brute-force decrypting and decompressing 10,000+ conversations on every keystroke is too slow for a cold CLI invocation or large archive.
+
+Agent Harbor resolves this with a **Two-Tier Hybrid Encrypted Search Architecture**:
+
+```mermaid
+sequenceDiagram
+    participant UI as Slint UI / TUI / CLI (`ah threads search`)
+    participant Idx as Tier 1: SQLite Blind Index (`chat_blind_index`)
+    participant Mem as Tier 2: Daemon In-Memory BM25 + Decryption Verification
+    participant DB as SQLite `chat_sessions` (`zstd` + AEAD Blobs)
+
+    UI->>Idx: 1. Normalize query -> compute HMAC-SHA256(K_idx, token)<br/>for word tokens & 3-grams + filter by `origin_kind` / `provider`
+    Idx-->>Mem: 2. Return candidate `session_id` set (O(1) B-tree intersection)
+    Mem->>DB: 3. Fetch `encrypted_summary_blob` / `encrypted_payload_blob` for candidates
+    DB-->>Mem: 4. Sealed blobs
+    Mem->>Mem: 5. AEAD open (K_conv) + zstd decompress<br/>Verify exact substring/phrase match + compute BM25 score & highlighted snippet
+    Mem-->>UI: 6. Ranked `ChatSearchHit` list (zero plaintext ever written to disk)
+```
+
+### 4.1 Tier 1: Keyed HMAC-SHA-256 Blind Token & Trigram Index (`chat_blind_index`)
+
+When a conversation is inserted or updated:
+
+1. **Tokenization & Normalization:**
+   - Text from the conversation title and turns is Unicode-normalized and lowercased.
+   - Code/secret heuristics skip high-entropy tokens (e.g., tokens $> 48$ chars or hex/base64 strings that look like keys) and common English stop-words (`the`, `and`, `for`, `with`, etc.).
+   - **Whole-Word Tokens (`token_kind = 1`, or `token_kind = 3` if present in title):** Alphanumeric/identifier words of length $2 \dots 48$.
+   - **Character Trigram Tokens (`token_kind = 2`):** Sliding 3-character windows over normalized words of length $\ge 3$ (bounded to a cap per conversation to keep index size $< 8\%$ of compressed payload size). Trigrams enable fast substring/prefix candidate filtering (e.g. searching `"kdf"` matches `"hkdf_sha256"`).
+2. **Keyed Blind Hashing:**
+   - Each unique `(token_kind, token)` in the conversation is hashed with `K_idx`:
+     `token_hmac = Truncate_128(HMAC-SHA256(K_idx, domain_tag(token_kind) || token_utf8))`
+   - The set of `(token_hmac, token_kind)` pairs is **deduplicated per `session_id`** before insertion into `chat_blind_index`.
+3. **Query Execution:**
+   - Given a query string $Q$, the search engine extracts query word tokens $W = \{w_1, \dots, w_k\}$ (and falls back to character trigrams $G = \{g_1, \dots, g_m\}$ for short/partial tokens).
+   - It computes their 16-byte HMACs under `K_idx` and executes a single indexed SQL query intersecting candidate `session_id`s that match the required `origin_kind` (defaulting to `origin_kind = 'human'` unless `include_agent_ask = true` is requested) and `provider` filter.
+
+### 4.2 Tier 2: Post-Decryption Exact Verification, BM25 Ranking & Warm Daemon Snapshot
+
+Once Tier 1 narrows 10,000 conversations down to the matching candidate set (or when the warm in-memory BM25 cache in the daemon is active):
+
+1. Each candidate's `encrypted_payload_blob` (and `encrypted_summary_blob`) is opened with `K_conv` and `zstd`-decompressed in memory.
+2. **False-Positive Elimination & Phrase Verification:**
+   - If the user queried a multi-word phrase or substring, the decrypted turns are checked in memory to ensure all query terms/substrings genuinely appear (eliminating any trigram combinatorial false positives).
+3. **BM25 Scoring (`k1 = 1.2`, `b = 0.75`) + Title Boost + Recency Tie-Breaking:**
+   - Title hits receive a $3.0\times$ weight boost over body turn hits.
+   - Matching turns produce a context-window snippet (`snippet_text`) around the first match offset, returned in `ChatSearchHit`.
+4. **Encrypted FTS Snapshot (`chat_fts_snapshots`) & Semantic Vectors (`ah-semantic-index`):**
+   - The daemon periodically checkpoints its in-memory inverted BM25 statistics (`doc_len`, term frequencies, and summary metadata) into a `zstd`-compressed + `K_fts`-encrypted blob in `chat_fts_snapshots`. On daemon restart, loading this single encrypted snapshot restores warm in-memory ranking in milliseconds.
+   - When semantic search (`specs/Semantic-Index.md`) is enabled, conversation turn chunks are embedded via `ah-semantic-index` (`fastembed` vector index) with the vector shard sealed under `K_fts` at rest.
+
+---
+
+## 5. Distinguishing Human Chats vs. Agent `ah ask` Consultations (`ChatOrigin`)
+
+### 5.1 Origin Taxonomy
+
+Every row in `chat_sessions` carries a first-class, AAD-authenticated `ChatOrigin`:
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChatOrigin {
+    /// A conversation initiated by a human user in an interactive UI, CLI, or synced from web history.
+    Human {
+        surface: ChatSurface,
+    },
+    /// A sub-query executed by an AI agent via `ah ask` inside `IN_AGENT_SHELL`.
+    AgentAsk {
+        /// True when `IN_AGENT_SHELL` was active during the `ah ask` invocation.
+        in_agent_shell: bool,
+        /// Whether `--incognito` was enabled (defaults to `true` inside `IN_AGENT_SHELL`).
+        incognito: bool,
+        /// Optional ID of the enclosing Agent Harbor session that ran `ah ask`.
+        ahr_session_id: Option<String>,
+        /// Optional path to the `.ahr` session recording file (`events.ahr` / `recording.ahr`)
+        /// where the agent's command execution is already captured.
+        ahr_path: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChatSurface {
+    SlintUi,
+    Tui,
+    Webui,
+    Cli,
+    Backfill,
+}
+```
+
+### 5.2 Coupling with `IN_AGENT_SHELL`, `--incognito`, and `.ahr` Recordings
+
+1. **Default Ephemeral Behavior Inside `IN_AGENT_SHELL` (`crates/ah-cli/src/ask.rs`):**
+   - `AskArgs::resolve_incognito_with_env` inspects `IN_AGENT_SHELL`. When an agent invokes `ah ask` inside an Agent Harbor shell without `--no-incognito` / `--incognito=false`, `incognito` resolves to `true`.
+   - Under `incognito = true`, the browser adapter uses an ephemeral/temporary chat mode (e.g., `https://chatgpt.com/?temporary-chat=true` or fresh incognito context), so no persistent thread is created in the user's cloud sidebar.
+   - The consultation is already recorded as part of the enclosing session's `.ahr` archive (`specs/ah-agent-record.md`). If also indexed in `chat_sessions` for cross-session auditability, it is stored with `origin_kind = 'agent_ask'`, `in_agent_shell = 1`, `incognito = 1`, and linked via `ahr_session_id` / `ahr_path`.
+
+2. **Explicit `--incognito=no` Override Inside `IN_AGENT_SHELL`:**
+   - If an agent or tool explicitly passes `ah ask --incognito=false` (or `--no-incognito`) inside `IN_AGENT_SHELL`, the cloud provider creates a remote thread with a `provider_conversation_id`.
+   - Immediately upon completion of `ah ask`, the CLI records `(provider, profile_name, provider_conversation_id)` in `chat_sessions` with **`origin_kind = 'agent_ask'`** and `in_agent_shell = 1`.
+
+3. **Backfill Deduplication & Origin Preservation Rule (Monotonic `agent_ask` Precedence):**
+   - When the background backfill worker later scrapes `listThreads` from the provider sidebar and encounters a `provider_conversation_id` that already exists in `chat_sessions` with `origin_kind = 'agent_ask'`, **upsert MUST preserve `origin_kind = 'agent_ask'`** (along with its `in_agent_shell`, `ahr_session_id`, and `ahr_path` fields) and MUST NEVER overwrite it to `Human { surface: Backfill }`.
+   - Default human-facing search queries (`ChatSearchQuery { origin_filter: Some(ChatOriginFilter::HumanOnly), .. }`) automatically exclude `origin_kind = 'agent_ask'`, keeping the user's personal chat history clean while still allowing explicit filter switches (`All` or `AgentAskOnly`) when debugging agent consultations.
+
+---
+
+## 6. Background LLM Chat History Backfill State Machine
+
+### 6.1 Configuration (`[ask]` in `config.toml`)
+
+Background backfill is **strictly opt-in and disabled by default** (`backfill-history = false`) so Agent Harbor never scrapes browser chat history unless the user explicitly enables it:
+
+```toml
+[ask]
+service-preference = ["chatgpt", "claude", "gemini", "grok"]
+# Enable email-client-style background downloading and indexing of existing
+# web chats from authenticated browser profiles. Defaults to false.
+backfill-history = false
+# Optional interval in seconds between incremental sync sweeps when enabled (default: 900 = 15m).
+backfill-interval-secs = 900
+# Optional maximum number of historical conversations to fetch per sync batch (default: 50).
+backfill-batch-limit = 50
+```
+
+In `crates/ah-config-types/src/ask.rs`:
+
+- `AskConfig::backfill_history: Option<bool>` with `AskConfig::backfill_history_enabled(&self) -> bool` returning `self.backfill_history.unwrap_or(false)`.
+- `AskConfig::backfill_interval_secs: Option<u64>` (`DEFAULT_BACKFILL_INTERVAL_SECS = 900`).
+- `AskConfig::backfill_batch_limit: Option<usize>` (`DEFAULT_BACKFILL_BATCH_LIMIT = 50`).
+
+### 6.2 Reuse of Existing Provider Automation (`listThreads` & `getThread`)
+
+Rather than inventing a parallel scraper, the background sync engine drives the existing Electron JSON-RPC automation methods in `electron-app/src/main/automation-rpc.ts` (`handleListThreads` and `handleGetThread`) via the Rust bridge in `crates/ah-cli/src/cloud_coding.rs` (`list_threads` and `get_thread`):
+
+| Provider (`ResearchService`) | Sidebar Discovery (`listThreads`)                                                                          | Conversation Extraction (`getThread`)                                                                             | Auth Check (`requireAuthenticated`)                                                           |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| **ChatGPT** (`chatgpt`)      | Scrolls `nav[aria-label="Chat history"]` up to 12 passes; extracts `a[href^="/c/"]` (`id`, `title`, `url`) | Navigates to `/c/{id}`, extracts `[data-message-author-role]` turns via `enumerateMessages` + Markdown serializer | Polls `adapter.verifyLogin` (fails fast with `-32003` if logged out; never opens login modal) |
+| **Claude** (`claude`)        | Calls `revealHistorySidebar` + `listChatsFromSidebar` for `/chat/{id}` anchors                             | Navigates to `/chat/{id}`, extracts user/assistant turns via `enumerateMessages`                                  | Non-interactive session check via `verifyLogin`                                               |
+| **Gemini** (`gemini`)        | Clicks side-panel nav button (`revealHistorySidebar`), scrapes `/app/{id}` items                           | Routes via SPA shell (`openConversation`) to `/app/{id}`, walks `<user-query>` & `<model-response>` DOM           | Non-interactive session check via `verifyLogin`                                               |
+| **Grok** (`grok`)            | Reveals sidebar + scrapes `/chat/{id}` and `/i/grok?conversation={id}` links                               | Navigates to conversation URL, extracts `[data-message-role]` turns                                               | Non-interactive session check via `verifyLogin`                                               |
+
+### 6.3 Email-Client-Style Two-Phase Sync State Machine
+
+For each `(provider, profile_name)` pair with an existing browser profile on disk:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle: backfill-history = false
+    Idle --> CheckAuth: backfill-history = true & timer tick
+    CheckAuth --> BackoffAuth: AuthFailed (-32003) / Profile Locked
+    CheckAuth --> IncrementalHeadSync: Authenticated
+    IncrementalHeadSync --> HistoricalTailBackfill: Reached high_watermark_conv_id & backfill_complete == 0
+    IncrementalHeadSync --> SleepUntilNextTick: Reached high_watermark_conv_id & backfill_complete == 1
+    HistoricalTailBackfill --> SleepUntilNextTick: Batch limit reached or listThreads exhausted (backfill_complete = 1)
+    BackoffAuth --> SleepUntilNextTick: Record error, no interactive prompt
+    SleepUntilNextTick --> CheckAuth: backfill_interval_secs elapsed + jitter
+```
+
+1. **Phase A — Incremental Head Sync (New & Updated Chats):**
+   - Call `listThreads(service, profile, limit = backfill_batch_limit, display_session = None)` (headless offscreen window `1600x1000` with `defeatBackgroundThrottling`).
+   - Iterate returned `ThreadSummary` items from newest to oldest:
+     - If `summary.id == cursor.high_watermark_conv_id` and `summary.title` has not changed, stop head scan early (all newer chats are now synced).
+     - Otherwise, call `getThread(service, profile, summary.id)` with polite inter-request pacing (`1.5s–3.5s` randomized jitter via `ah-automation-pacing`).
+     - Parse the extracted turns/markdown into `ChatConversationPayload`, compute `content_hash`, and call `EncryptedChatHistoryStore::upsert_session(...)` with `ChatOrigin::Human { surface: ChatSurface::Backfill }` (which automatically preserves `ChatOrigin::AgentAsk` if that `provider_conversation_id` was previously created by `ah ask` inside `IN_AGENT_SHELL`).
+   - Update `high_watermark_conv_id` to the first (newest) `summary.id` from the batch.
+
+2. **Phase B — Historical Tail Backfill (Older Un-indexed Chats):**
+   - If `cursor.backfill_complete == false`, continue walking past `oldest_backfilled_conv_id` up to `backfill_batch_limit` threads per sweep.
+   - Update `oldest_backfilled_conv_id` after each sealed conversation is committed to SQLite, so an interrupted daemon or sleep cycle resumes from the exact conversation where it left off.
+   - When `listThreads` returns no threads older than `oldest_backfilled_conv_id`, mark `backfill_complete = 1`.
+
+3. **Rate Limiting, Error Handling & Non-Interactivity:**
+   - **Never steal focus or prompt for login:** Backfill runs strictly with `display_session = None` (headless offscreen). If `requireAuthenticated` returns `JsonRpcErrorCode.AuthenticationFailed (-32003)`, the state machine marks `last_error = "unauthenticated"` and skips that provider until the user next logs in interactively.
+   - **Exponential Backoff:** Transient RPC/network errors increment `consecutive_failures` and schedule `next_eligible_sync_at = now + min(3600, 60 * 2^consecutive_failures)` seconds.
+
+---
+
+## 7. REST API & WebUI Unified Session Sidebar + Conversation History View
+
+### 7.1 Local/Server REST API (`crates/ah-rest-server/src/handlers/chat_history.rs`)
+
+- **`GET /api/v1/chat-history/sessions?kind=all|coding|chat&q=<keywords>&provider=<p>&limit=100`:**
+  - Opens `EncryptedChatHistoryStore` against the daemon's SQLite pool (`state.db.pool()`).
+  - When `q` is non-empty, executes `EncryptedChatHistoryStore::search_unified(q, kind_filter, origin_filter, provider, limit)` using the HMAC-SHA-256 blind index (`chat_blind_index`) + BM25 post-decryption ranker (and merges matching active coding tasks/sessions from `SessionStore` / `TaskStore` when `kind` includes `coding`).
+  - When `q` is empty, returns the most recent sessions matching `kind` (`All`, `Coding`, or `Chat`) via `EncryptedChatHistoryStore::list_sessions(kind_filter, origin_filter, provider, limit)`.
+  - Each returned item includes `session_id`, `session_kind` (`"coding"` | `"chat"`), `provider`, `profile_name`, `account_email`, `title`, `preview_snippet`, `model`, `turn_count`, `created_at`, `updated_at`, `task_id`, and `origin`.
+- **`GET /api/v1/chat-history/sessions/{id}`:**
+  - Opens and decrypts the full `DecryptedChatSession` for `id` (`session_id`, `session_kind`, `provider`, `profile_name`, `account_email`, `provider_conversation_id`, `origin`, `summary`, `payload.turns`, `created_at`, `updated_at`, `turn_count`).
+
+### 7.2 WebUI Unified Sidebar & Conversation History Viewer (`webui/app/src/routes/(app)/tasks/[id].tsx`)
+
+- **Unified Left Sidebar (`taskList`):**
+  - Displays a segmented filter toggle (**`All` | `Coding` | `Chat`**) and a live keyword search input (`Search sessions...`) backed by `GET /api/v1/chat-history/sessions`.
+  - Renders both coding tasks/sessions and synced/interactive chat sessions in a single chronological/BM25-ranked list, badging chat entries with their provider (`ChatGPT`, `Claude`, `Gemini`, `Grok`) and account (`account_email` or `profile_name`).
+- **Task Details as Conversation History Viewer:**
+  - Selecting a chat session in the sidebar navigates to `/tasks/{session_id}` and renders the **Conversation History** view inside `TaskDetailsShell`, displaying the conversation title, provider badge, authenticated account/profile, model, turn count, timestamps, and the full multi-turn Markdown transcript.

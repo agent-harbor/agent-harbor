@@ -23,6 +23,7 @@ ah-db-migrations = { workspace = true }
 ah-domain-types = { workspace = true }
 # M8c: envelope-encrypted + key-committing-AEAD-checksummed executor spool
 # segments reuse the vault's AEAD/seal/open layer rather than rolling new crypto.
+ah-vault = { workspace = true }
 ah-vault-crypto = { workspace = true }
 anyhow = { workspace = true }
 # M8b: the SafetyActionStore trait is async; matches the workspace async-trait.
@@ -38,6 +39,7 @@ fs2 = { workspace = true }
 # Fleet Connect M1: renders the policy-decision actor pseudonym and the
 # per-row event hash as hex.
 hex = { workspace = true }
+keyring-core = "1.0"
 # M8.f: RequiredFeature.version_req needs semver for the matcher's
 # version-range checks. Re-uses the same dep ah-domain-types pulls in.
 semver = { version = "1", features = ["serde"] }
@@ -47,6 +49,7 @@ sha2 = { workspace = true }
 # Host-owned Git I/O also supports on-disk SQLite test fixtures.
 tempfile = { workspace = true }
 wait-timeout = { workspace = true }
+zstd = { workspace = true }
 
 # Database abstraction layer with support for both SQLite and PostgreSQL
 sqlx = { version = "0.8", default-features = false, features = [

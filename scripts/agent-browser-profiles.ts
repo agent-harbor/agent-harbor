@@ -204,7 +204,7 @@ export function findProfilesForOrigin(origin: string, username?: string): string
  * @returns True if valid, false otherwise
  */
 export function isValidProfileName(name: string): boolean {
-  return /^[a-z0-9][a-z0-9-_]{0,62}$/.test(name);
+  return /^[a-z0-9][a-z0-9-_@.]{0,62}$/.test(name) && !name.includes('..');
 }
 
 /**

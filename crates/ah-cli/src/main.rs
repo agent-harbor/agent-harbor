@@ -745,6 +745,7 @@ async fn run() -> Result<()> {
             args.run(&config_result.config).await
         }
         Some(Commands::Threads(args)) => args.run().await,
+        Some(Commands::ChatHistory(args)) => args.run(cli.json).await,
         Some(Commands::Research(args)) => args.run(&config_result.config, &ah_lib).await,
         Some(Commands::Spec(args)) => args.run(&config_result.config, &ah_lib, cli.json).await,
         Some(Commands::Plan(args)) => args.run(&config_result.config, &ah_lib, cli.json).await,
