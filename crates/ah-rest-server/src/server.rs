@@ -341,6 +341,13 @@ impl Server {
             dependency_tasks.push(dispatcher.spawn(receiver).abort_handle());
         }
 
+        // Inbound Email M8: a self-hosted deployment's IMAP catch-all
+        // mailbox, polled into the same ingestion and purpose dispatch. A
+        // misconfigured `[inbound-email.imap]` table refuses startup.
+        if let Some(task) = start_imap_inbound_source(&config, &state)? {
+            dependency_tasks.push(task);
+        }
+
         // Email-Channel M3: when an email dispatcher + per-row
         // resolver are wired, spawn the multi-tenant
         // `MailboxPollSupervisor`.  One worker per active install row
@@ -685,8 +692,13 @@ impl Server {
                 tenant_middleware,
             ))
             .layer(from_fn({
-                let rate_limit_state =
-                    std::sync::Arc::new(RateLimitState::new(config.rate_limit.clone()));
+                // Inbound Email: signed mail-adapter requests are limited per
+                // adapter key (inbound-email.adapter-requests-per-minute), not
+                // per client IP.
+                let rate_limit_state = std::sync::Arc::new(
+                    RateLimitState::new(config.rate_limit.clone())
+                        .with_inbound_email(std::sync::Arc::clone(&state.inbound_email)),
+                );
                 move |req, next| {
                     let state = std::sync::Arc::clone(&rate_limit_state);
                     rate_limit_middleware(state, req, next)
@@ -2232,15 +2244,9 @@ impl Server {
                 "/chat/email/relay-webhook/:secret",
                 post(handlers::email_relay::relay_webhook),
             )
-            // Inbound Email M2: the provider-neutral inbound message API.
-            // Adapters authenticate with their own request signature (the
-            // route is tenant-exempt) and the handler enforces its own,
-            // configurable size limit while streaming the body, so axum's
-            // default 2 MiB extractor limit is lifted here.
-            .route(
-                "/inbound-email/messages",
-                post(handlers::inbound_email::receive_message).layer(DefaultBodyLimit::disable()),
-            )
+            // Inbound Email: the inbound message API and the relay webhooks
+            // ([`inbound_email_routes`]).
+            .merge(inbound_email_routes())
             // Email-Channel M3: admin listing of quarantined messages.
             .route(
                 "/chat/email/quarantine",
@@ -3527,6 +3533,56 @@ fn is_real_hosted(config: &ServerConfig) -> bool {
     config.platform.enabled
         && config.deployment_mode == crate::config::DeploymentMode::MultiTenant
         && !config.platform.local_identity_fixtures_enabled
+}
+
+/// Start the `[inbound-email.imap]` source of `config`, if any. A function of
+/// its own so its temporaries stay out of the server start-up future's poll
+/// frame, which debug builds already keep close to a test thread's stack.
+#[inline(never)]
+fn start_imap_inbound_source(
+    config: &ServerConfig,
+    state: &AppState,
+) -> ServerResult<Option<tokio::task::AbortHandle>> {
+    let source = crate::inbound_email::imap::ImapInboundSource::from_config(
+        &config.inbound_email,
+        config.inbound_email_imap_password.as_ref(),
+        std::sync::Arc::clone(&state.inbound_email),
+    )
+    .map_err(|e| ServerError::Internal(format!("inbound email IMAP source: {e}")))?;
+    Ok(source.map(|(source, interval)| std::sync::Arc::new(source).spawn(interval).abort_handle()))
+}
+
+/// The inbound-email routes, relative to `/api/v1`. Built in a function of
+/// their own so their router temporaries do not enlarge `build_app`'s frame,
+/// which debug builds already keep close to a test thread's stack size.
+#[inline(never)]
+fn inbound_email_routes() -> Router<AppState> {
+    Router::new()
+        // Inbound Email M2: the provider-neutral inbound message API.
+        // Adapters authenticate with their own request signature (the
+        // route is tenant-exempt) and the handler enforces its own,
+        // configurable size limit while streaming the body, so axum's
+        // default 2 MiB extractor limit is lifted here.
+        .route(
+            "/inbound-email/messages",
+            post(handlers::inbound_email::receive_message).layer(DefaultBodyLimit::disable()),
+        )
+        // Inbound Email M8: relay-provider webhooks for agent mailboxes.
+        // Authenticated by each provider's own scheme (tenant-exempt);
+        // the handler bounds the payload against inbound-email
+        // max-message-bytes while streaming it.
+        .route(
+            "/inbound-email/relay/mailgun/mime",
+            post(handlers::inbound_email::receive_mailgun).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/inbound-email/relay/sendgrid",
+            post(handlers::inbound_email::receive_sendgrid).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/inbound-email/relay/postmark",
+            post(handlers::inbound_email::receive_postmark).layer(DefaultBodyLimit::disable()),
+        )
 }
 
 fn should_start_unported_global_supervisors(config: &ServerConfig) -> bool {

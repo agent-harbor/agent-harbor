@@ -11264,3 +11264,150 @@ fn r6_pre_agent_failure_has_trusted_provenance() {
         );
     }
 }
+
+/// How the [`VersionProbeAgent`] answers `detect_version`.
+#[derive(Clone, Copy)]
+enum VersionProbeBehaviour {
+    Reports(&'static str),
+    Fails,
+    Hangs,
+}
+
+/// An agent executor whose only behaviour is its version probe, counting
+/// how often it is asked.
+struct VersionProbeAgent {
+    behaviour: VersionProbeBehaviour,
+    probes: std::sync::atomic::AtomicUsize,
+}
+
+impl VersionProbeAgent {
+    fn new(behaviour: VersionProbeBehaviour) -> Self {
+        Self {
+            behaviour,
+            probes: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn probes(&self) -> usize {
+        self.probes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl AgentExecutor for VersionProbeAgent {
+    fn name(&self) -> &'static str {
+        "version-probe-fake"
+    }
+
+    async fn detect_version(&self) -> ah_agents::AgentResult<ah_agents::AgentVersion> {
+        self.probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match self.behaviour {
+            VersionProbeBehaviour::Reports(version) => Ok(ah_agents::AgentVersion {
+                version: version.to_string(),
+                commit: None,
+                release_date: None,
+            }),
+            VersionProbeBehaviour::Fails => Err(ah_agents::AgentError::VersionDetectionFailed(
+                "no banner".to_string(),
+            )),
+            VersionProbeBehaviour::Hangs => std::future::pending().await,
+        }
+    }
+
+    async fn prepare_launch(
+        &self,
+        _config: AgentLaunchConfig,
+    ) -> ah_agents::AgentResult<tokio::process::Command> {
+        Ok(tokio::process::Command::new("true"))
+    }
+
+    async fn get_user_api_key(&self) -> ah_agents::AgentResult<Option<String>> {
+        Ok(None)
+    }
+
+    async fn export_session(&self, home_dir: &Path) -> ah_agents::AgentResult<PathBuf> {
+        Ok(home_dir.to_path_buf())
+    }
+
+    async fn import_session(
+        &self,
+        _session_archive: &Path,
+        _home_dir: &Path,
+    ) -> ah_agents::AgentResult<()> {
+        Ok(())
+    }
+
+    fn parse_output(
+        &self,
+        _raw_output: &[u8],
+    ) -> ah_agents::AgentResult<Vec<ah_agents::AgentEvent>> {
+        Ok(Vec::new())
+    }
+
+    fn config_dir(&self, home: &Path) -> PathBuf {
+        home.to_path_buf()
+    }
+
+    fn credential_paths(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+}
+
+/// The `--version` probe `ah agent start` makes before a Codex or Gemini CLI
+/// launch (agent notification channel M4) is bounded and never fails the
+/// launch: a hung binary is abandoned at the timeout and a failing one is
+/// "unknown", and either way the hook launch carries no version — which the
+/// adapters treat as unverified and degrade.
+#[tokio::test]
+async fn the_agent_version_probe_is_bounded_and_failure_tolerant() {
+    let timeout = std::time::Duration::from_millis(200);
+    let hung = VersionProbeAgent::new(VersionProbeBehaviour::Hangs);
+    let started = std::time::Instant::now();
+    assert_eq!(probe_agent_version(&hung, timeout).await, None);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "the probe must give up at its timeout, took {:?}",
+        started.elapsed()
+    );
+    let failing = VersionProbeAgent::new(VersionProbeBehaviour::Fails);
+    assert_eq!(probe_agent_version(&failing, timeout).await, None);
+    let answering = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.162.1"));
+    assert_eq!(
+        probe_agent_version(&answering, timeout).await.as_deref(),
+        Some("0.162.1")
+    );
+
+    let launch = notification_hook_launch(
+        AgentSoftware::Codex,
+        &failing,
+        Some(PathBuf::from("/opt/ah/bin/ah")),
+    )
+    .await
+    .expect("Codex has a hook contract, so a launch is requested");
+    assert_eq!(launch.agent_version, None);
+}
+
+/// Only agents with a hook contract are probed, and only when there is an
+/// `ah` binary for the hook to run; each request probes the agent once.
+#[tokio::test]
+async fn the_notification_hook_launch_probes_only_hook_agents() {
+    let agent = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.64.0"));
+    let ah = Some(PathBuf::from("/opt/ah/bin/ah"));
+    assert!(
+        notification_hook_launch(AgentSoftware::Claude, &agent, ah.clone())
+            .await
+            .is_none()
+    );
+    assert!(notification_hook_launch(AgentSoftware::Gemini, &agent, None).await.is_none());
+    assert_eq!(
+        agent.probes(),
+        0,
+        "nothing to install, so nothing is probed"
+    );
+    let launch = notification_hook_launch(AgentSoftware::Gemini, &agent, ah)
+        .await
+        .expect("Gemini CLI has a hook contract");
+    assert_eq!(launch.agent_version.as_deref(), Some("0.64.0"));
+    assert_eq!(launch.ah_binary, PathBuf::from("/opt/ah/bin/ah"));
+    assert_eq!(agent.probes(), 1);
+}

@@ -463,10 +463,86 @@
       "additionalProperties": false,
       "description": "Minimal inbound-email section for schema generation (mirrors `ah_config_types::inbound_email::InboundEmailConfig`).",
       "properties": {
+        "adapter-requests-per-minute": {
+          "description": "Front-door rate limit (requests per minute) of one inbound message API adapter key; default 3000.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "address-template": {
           "description": "Self-hosted address template using `{slug}` and `{purpose}`, e.g. `agents+{slug}.{purpose}@example.com`. Mutually exclusive with `mail-domain`.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "imap": {
+          "additionalProperties": false,
+          "description": "A dedicated catch-all mailbox the server polls over IMAP (self-hosted).",
+          "properties": {
+            "host": {
+              "description": "IMAP server host name.",
+              "type": "string"
+            },
+            "mailbox": {
+              "description": "Folder to poll; default INBOX.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "poll-interval-seconds": {
+              "description": "Seconds between polls (5 to 3600); default 30.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "port": {
+              "description": "IMAP server port; default 993 with TLS, 143 without.",
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "recipient-header": {
+              "description": "Header naming the original envelope recipient; default delivered-to.",
+              "enum": [
+                "delivered-to",
+                "x-original-to",
+                "envelope-to",
+                "x-forwarded-to"
+              ],
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tls": {
+              "description": "Implicit TLS (IMAPS); default true.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "username": {
+              "description": "Login user name of the catch-all mailbox (the password is the runtime secret AH_INBOUND_EMAIL_IMAP_PASSWORD).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "username"
+          ],
+          "type": [
+            "object",
             "null"
           ]
         },

@@ -166,6 +166,78 @@ pub(crate) fn local_agent_executor(agent: AgentSoftware) -> Option<Box<dyn Agent
     })
 }
 
+/// The notification-hook launch for `agent` (agent notification channel M4,
+/// `native-hook`; `specs/Agent-Notification-Channel.md` § "Tiers"), or `None`
+/// for an agent `ah agent start` launches without a hook contract.
+///
+/// The hook command runs `ah_binary` (this `ah`); with none there is nothing
+/// to install. The agent's version is detected here because the adapter
+/// installs the hook only for a version the contract was verified against: a
+/// failed or timed-out probe ([`probe_agent_version`]) passes `None`, which
+/// the adapter treats as unverified and degrades rather than assuming the
+/// contract holds. The probed version travels in the launch config
+/// ([`AgentLaunchConfig::notification_hook`]), and the request-capture path
+/// reuses it instead of probing a second time.
+pub(crate) async fn notification_hook_launch(
+    agent: AgentSoftware,
+    executor: &dyn AgentExecutor,
+    ah_binary: Option<PathBuf>,
+) -> Option<ah_agents::notification_capability::NotificationHookLaunch> {
+    if !matches!(agent, AgentSoftware::Codex | AgentSoftware::Gemini) {
+        return None;
+    }
+    let ah_binary = ah_binary?;
+    let version = probe_agent_version(executor, AGENT_VERSION_PROBE_TIMEOUT).await;
+    Some(ah_agents::notification_capability::NotificationHookLaunch::new(ah_binary, version))
+}
+
+/// The longest `ah agent start` waits for an agent's `--version` probe. A
+/// native binary answers in milliseconds and a Node-based one (Gemini CLI) in
+/// one or two seconds on a cold cache; past this bound the binary is treated
+/// as having reported nothing, so a hung wrapper delays the launch by at most
+/// this much instead of blocking it.
+pub(crate) const AGENT_VERSION_PROBE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(15);
+
+/// Ask the agent binary for its version, bounded by `timeout`, and never fail
+/// the launch over it: an error or a timeout is logged and answered with
+/// `None`, which every consumer treats as "unknown" (the notification hook
+/// degrades; request capture stamps no version).
+///
+/// The probe runs `<agent> --version` in the launcher's own environment,
+/// before the session's sandbox or interposition is applied — as `ah health`
+/// does — because it runs before the session exists. The adapters spawn it
+/// with `kill_on_drop`, so a probe abandoned at the timeout does not leave the
+/// binary running.
+pub(crate) async fn probe_agent_version(
+    executor: &dyn AgentExecutor,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    match tokio::time::timeout(timeout, executor.detect_version()).await {
+        Ok(Ok(version)) => Some(version.version),
+        Ok(Err(error)) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "agent_version_probe",
+                agent = executor.name(),
+                "could not detect the agent's version; treating it as unknown: {error}"
+            );
+            None
+        }
+        Err(_) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "agent_version_probe",
+                agent = executor.name(),
+                timeout_secs = timeout.as_secs_f64(),
+                "the agent's --version probe did not answer in time; treating the version as \
+                 unknown"
+            );
+            None
+        }
+    }
+}
+
 /// Every agent `ah agent start` can run locally — for the questions that are
 /// about all of them at once, such as which configuration directories hold
 /// credentials a branch view must leave live
@@ -2892,6 +2964,11 @@ impl AgentStartArgs {
             .session_id
             .clone()
             .unwrap_or_else(|| format!("agent-start-{}", uuid::Uuid::new_v4()));
+        // The version `notification_hook_launch` already probed for this
+        // launch, if it did; request capture reuses it below rather than
+        // running the agent's `--version` a second time.
+        let probed_version =
+            config.notification_hook.as_ref().map(|hook| hook.agent_version.clone());
         let mut prepared = agent.prepare_launch(config).await?;
         if !capture_requested {
             return Ok((prepared, false));
@@ -2936,7 +3013,10 @@ impl AgentStartArgs {
         // `capture-agent-request-fixtures from-log`). Best-effort: a failed or
         // slow probe simply omits the version (recorded as empty) rather than
         // aborting the launch.
-        let agent_version = agent.detect_version().await.ok().map(|v| v.version);
+        let agent_version = match probed_version {
+            Some(version) => version,
+            None => probe_agent_version(agent, AGENT_VERSION_PROBE_TIMEOUT).await,
+        };
         let custom_backend = self.custom_llm_api_capture_backend(agent_software);
         let wrapped = match custom_backend {
             Some(backend) => {
@@ -5706,6 +5786,17 @@ impl AgentStartArgs {
         // selected Claude account can refresh before the proxy captures provider
         // credentials. This is required for local and remote proxy launches.
         let mut config = self.build_agent_config(agent_software, &resolved_credentials).await?;
+
+        // Agent notification channel M4 (`native-hook`): for an agent with a
+        // hook contract, ask its adapter to install the notification hook.
+        // The adapter installs it only for an agent version the contract was
+        // verified against, so the version is detected here and handed over.
+        if let Some(hook) =
+            notification_hook_launch(agent_software, agent.as_ref(), std::env::current_exe().ok())
+                .await
+        {
+            config = config.notification_hook(hook);
+        }
 
         self.apply_reporting_launch_config(&config);
 

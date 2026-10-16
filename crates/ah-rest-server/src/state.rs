@@ -2770,13 +2770,16 @@ pub struct AppState {
 
     /// Inbound Email M2: the provider-neutral inbound message API
     /// (`POST /api/v1/inbound-email/messages`) — adapter keys, replay store,
-    /// sender authentication and the dispatch seam. Always populated; with no
-    /// adapter keys configured every request fails authentication.
+    /// sender authentication and the dispatch seam, shared with the relay
+    /// webhooks and the IMAP source (M8, `InboundEmailApi::ingest`). Always
+    /// populated; with no adapter keys configured every request fails
+    /// authentication.
     pub inbound_email: std::sync::Arc<crate::inbound_email::InboundEmailApi>,
 
     /// Inbound Email M3: the registry of `login-<token>` addresses and the
     /// correlated login mail held for their accounts — the production
-    /// `InboundEmailSource` of the login-link authenticator. Purpose dispatch
+    /// `LoginLinkInbox` of the login-link authenticator, fed by every inbound
+    /// source (API, relay webhooks, IMAP). Purpose dispatch
     /// delivers into it; the credential broker registers addresses, opens
     /// pending logins in its store and drains it. Always populated.
     pub inbound_login_mailboxes: std::sync::Arc<ah_credentials::login_mailboxes::LoginMailboxes>,

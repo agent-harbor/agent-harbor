@@ -63,7 +63,7 @@ use tracing::{debug, info, warn};
 /// recording infrastructure into every process launched inside a session —
 /// the same variable the other in-session `ah agent` commands resolve from
 /// (see [`crate::agent::command`]).
-const ENV_SESSION_ID: &str = "AH_SESSION_ID";
+pub(crate) const ENV_SESSION_ID: &str = "AH_SESSION_ID";
 
 /// Environment variable carrying the organization the session was
 /// bootstrapped for.  Projected by the session bootstrap alongside the rest
@@ -187,7 +187,7 @@ impl AgentMonitorArgs {
 /// Read from the environment the session bootstrap projects, falling back to
 /// the single-user default tenant — the same tenant every other local `ah`
 /// command operates in ([`ah_local_db::DEFAULT_TENANT_ID`]).
-fn authenticated_org() -> String {
+pub(crate) fn authenticated_org() -> String {
     std::env::var(ENV_TENANT_ID)
         .ok()
         .map(|value| value.trim().to_string())
@@ -201,7 +201,7 @@ fn authenticated_org() -> String {
 /// the notification tables against its own database path, so the reader has
 /// to look at the same file: the unified daemon/server database
 /// (`AH_DAEMON_DB_PATH`, or `$AH_HOME/daemon.sqlite`, or the platform default).
-fn session_database_path() -> Result<PathBuf> {
+pub(crate) fn session_database_path() -> Result<PathBuf> {
     ah_local_db::Database::default_daemon_path()
         .context("could not determine the Agent Harbor daemon database path")
 }

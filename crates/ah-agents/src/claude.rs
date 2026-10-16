@@ -2313,6 +2313,7 @@ mod tests {
             skill_files: vec![],
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
         };
 
         // This should fail because no credentials are available
@@ -2374,6 +2375,7 @@ mod tests {
             skill_files: vec![],
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2500,6 +2502,7 @@ mod tests {
                 skill_files: vec![],
                 system_prompt: None,
                 compaction: None,
+                notification_hook: None,
             })
             .await
             .unwrap();
@@ -2675,6 +2678,7 @@ mod tests {
             skill_files: vec![],
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2740,6 +2744,7 @@ mod tests {
                 skill_files: vec![],
                 system_prompt: None,
                 compaction: None,
+                notification_hook: None,
             };
             let inherited_config = config.clone();
             let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2820,6 +2825,7 @@ mod tests {
             skill_files: vec![],
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2890,6 +2896,7 @@ mod tests {
             skill_files: vec![],
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2956,6 +2963,7 @@ mod tests {
             skill_files: vec![],
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
         };
 
         let _cmd = agent.prepare_launch(config).await.unwrap();
@@ -2997,6 +3005,7 @@ mod tests {
             skill_files: vec![],
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
         }
     }
 
@@ -3750,6 +3759,7 @@ mod tests {
             skill_files: vec![],
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -3824,6 +3834,7 @@ mod tests {
             skill_files: vec![],
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -3887,6 +3898,7 @@ mod tests {
             skill_files: vec![],
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -3959,6 +3971,7 @@ mod tests {
             skill_files: vec![],
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4048,6 +4061,7 @@ mod tests {
             skill_files: vec![],
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4101,6 +4115,7 @@ mod tests {
             skill_files: vec![],
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4273,6 +4288,7 @@ mod tests {
                 skill_files: vec![],
                 system_prompt: None,
                 compaction: None,
+                notification_hook: None,
             })
             .await
             .expect("prepare_launch");

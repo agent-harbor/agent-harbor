@@ -3,8 +3,8 @@
 
 //! The seam between inbound-mail ingestion and purpose dispatch.
 //!
-//! Ingestion (the inbound message API, and later the relay and IMAP sources)
-//! authenticates the request, verifies DKIM / DMARC alignment and routes the
+//! Ingestion (the inbound message API, the relay webhooks and the IMAP
+//! source) authenticates the request or source, verifies DKIM / DMARC alignment and routes the
 //! envelope recipients through the address model, then hands one
 //! [`AcceptedInboundMessage`] to an [`InboundMessageSink`]. Purpose dispatch —
 //! `login-<token>` to the `email_link` correlation engine, feedback replies
@@ -46,9 +46,11 @@ pub struct AcceptedInboundMessage {
     pub envelope_from: Option<String>,
     /// When the adapter's provider received the message.
     pub received_at: DateTime<Utc>,
-    /// The key id of the adapter that delivered the message.
+    /// The key id of the adapter that delivered the message; for the relay
+    /// webhooks and the IMAP source, the source (`relay:<provider>`, `imap`).
     pub adapter_key_id: String,
-    /// The delivery nonce (unique per adapter key).
+    /// The delivery nonce (unique per adapter key); for the other sources,
+    /// their delivery id.
     pub nonce: String,
     /// The sender-authentication result (DKIM / DMARC alignment).
     pub authentication: MailAuthentication,

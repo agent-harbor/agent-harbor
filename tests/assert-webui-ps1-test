@@ -141,4 +141,19 @@ run_case serves-fallback 60
 [ "$case_status" -ne 0 ] || fail "serves-fallback: expected FAIL, got PASS"
 expect_in_output serves-fallback "CSR bundle was NOT embedded"
 
-echo "assert-webui ps1 regression passed (4 cases); log: ${log_file}"
+# 5. The installed-package check passes its own -MaxWaitSecs to this script,
+#    so its default must not be shorter than this script's: at 30 against 120
+#    the v0.6.11 release failed the installed check on a server that was still
+#    starting, after the same binary had passed the direct check.
+default_wait() {
+  sed -nE 's/^[[:space:]]*\[int\]\$MaxWaitSecs = ([0-9]+).*/\1/p' "$1" | head -1
+}
+installed_script="${ASSERT_WEBUI_INSTALLED_PS1:-${root}/scripts/assert-ah-webui-installed-windows.ps1}"
+embedded_wait="$(default_wait "$script")"
+installed_wait="$(default_wait "$installed_script")"
+[ -n "$embedded_wait" ] && [ -n "$installed_wait" ] ||
+  fail "could not read the MaxWaitSecs defaults (embedded '${embedded_wait}', installed '${installed_wait}')"
+[ "$installed_wait" -ge "$embedded_wait" ] ||
+  fail "assert-ah-webui-installed-windows.ps1 waits ${installed_wait}s, less than the ${embedded_wait}s the direct check allows"
+
+echo "assert-webui ps1 regression passed (5 cases); log: ${log_file}"

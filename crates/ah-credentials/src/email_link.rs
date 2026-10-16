@@ -34,10 +34,15 @@
 //! - **Audit (metadata only)** — every consumed link emits an
 //!   [`EmailLinkAuditEvent`] that structurally cannot carry the link/code.
 
+#[cfg(any(test, feature = "test-support"))]
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::PoisonError;
 
-use chrono::{DateTime, Duration, Utc};
+#[cfg(any(test, feature = "test-support"))]
+use chrono::Duration;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroize;
@@ -221,24 +226,27 @@ impl std::fmt::Debug for InboundEmail {
     }
 }
 
-/// A brokered inbound surface delivering one account's forwarded mail; it
-/// runs outside the LLM agent's reach. [`crate::email_imap_source`] polls an
-/// IMAP mailbox; tests use [`RecordingInboundSource`]. Wrapped in a
-/// [`PolledLinkInbox`] it feeds an [`EmailLinkAuthenticator`]. (The server's
-/// login mailboxes, fed by the inbound message API's purpose dispatch, are a
-/// [`LoginLinkInbox`] of their own: [`crate::login_mailboxes::LoginMailboxes`].)
+/// A brokered inbound surface delivering one account's forwarded mail, polled
+/// in memory. Test support only (feature `test-support`): wrapped in a
+/// [`PolledLinkInbox`] it feeds an [`EmailLinkAuthenticator`] without a
+/// database. Production login mail — from the inbound message API, the relay
+/// webhooks and the IMAP source alike — reaches the database-backed
+/// [`crate::login_mailboxes::LoginMailboxes`] through purpose dispatch.
+#[cfg(any(test, feature = "test-support"))]
 pub trait InboundEmailSource: Send + Sync {
     /// Take the next delivered inbound message for the bound address, if any.
     fn poll(&self) -> Option<InboundEmail>;
 }
 
-/// An in-memory inbound source for tests (and a local broker): forwarded emails
-/// are pushed in and drained FIFO.
+/// An in-memory inbound source for tests: forwarded emails are pushed in and
+/// drained FIFO.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default)]
 pub struct RecordingInboundSource {
     queue: Mutex<VecDeque<InboundEmail>>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl RecordingInboundSource {
     /// A fresh empty source.
     pub fn new() -> Self {
@@ -251,6 +259,7 @@ impl RecordingInboundSource {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl InboundEmailSource for RecordingInboundSource {
     fn poll(&self) -> Option<InboundEmail> {
         self.queue.lock().expect("inbound source poisoned").pop_front()
@@ -335,15 +344,18 @@ pub struct ResolvedLink {
 /// correlation. Consuming a request atomically moves it to the consumed set so a
 /// replay is refused.
 ///
-/// The store lives in the memory of one process: it serves the opt-in IMAP
-/// source and tests. The server keeps its pending logins in its database
-/// instead ([`crate::login_mailboxes::LoginMailboxes`]), so every replica
-/// sees them and a restart keeps them.
+/// The store lives in the memory of one process and is test support only
+/// (feature `test-support`). The server keeps its pending logins in its
+/// database instead ([`crate::login_mailboxes::LoginMailboxes`]), so every
+/// replica sees them, a restart keeps them, and every inbound source (the
+/// inbound message API, the relay webhooks, the IMAP source) feeds them.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default)]
 pub struct PendingLinkStore {
     open: Mutex<HashMap<Uuid, PendingLinkRequest>>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl PendingLinkStore {
     /// A fresh empty store.
     pub fn new() -> Self {
@@ -555,9 +567,9 @@ pub enum InboxError {
 /// material extracted.
 ///
 /// In production this is [`crate::login_mailboxes::LoginMailboxes`], shared by
-/// every server replica through the server database. [`PolledLinkInbox`]
-/// combines an [`InboundEmailSource`] with the in-memory [`PendingLinkStore`]
-/// (the opt-in IMAP source, tests).
+/// every server replica through the server database. The test-support
+/// `PolledLinkInbox` combines an in-memory `InboundEmailSource` with the
+/// in-memory `PendingLinkStore`.
 #[async_trait::async_trait]
 pub trait LoginLinkInbox: Send + Sync {
     /// Take the next login link of `account` at `now`.
@@ -571,11 +583,14 @@ pub trait LoginLinkInbox: Send + Sync {
 /// A [`LoginLinkInbox`] over an [`InboundEmailSource`] and an in-memory
 /// [`PendingLinkStore`]: polls one message and consumes the account's
 /// request it correlates to ([`PendingLinkStore::consume_matching_for_account`]).
+/// Test support only (feature `test-support`).
+#[cfg(any(test, feature = "test-support"))]
 pub struct PolledLinkInbox<'a, S: InboundEmailSource> {
     source: &'a S,
     store: &'a PendingLinkStore,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl<'a, S: InboundEmailSource> PolledLinkInbox<'a, S> {
     /// An inbox polling `source` and correlating against `store`.
     pub fn new(source: &'a S, store: &'a PendingLinkStore) -> Self {
@@ -583,6 +598,7 @@ impl<'a, S: InboundEmailSource> PolledLinkInbox<'a, S> {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[async_trait::async_trait]
 impl<S: InboundEmailSource> LoginLinkInbox for PolledLinkInbox<'_, S> {
     async fn take_link(

@@ -90,6 +90,9 @@ use utoipa::OpenApi;
         crate::handlers::execution_profiles::get_task_execution_contract,
         crate::handlers::execution_profiles::get_session_execution_contract,
         crate::handlers::inbound_email::receive_message,
+        crate::handlers::inbound_email::receive_mailgun,
+        crate::handlers::inbound_email::receive_sendgrid,
+        crate::handlers::inbound_email::receive_postmark,
     ),
     components(
         schemas(

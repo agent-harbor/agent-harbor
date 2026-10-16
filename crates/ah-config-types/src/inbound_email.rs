@@ -27,6 +27,15 @@
 //! * `inbound-email.signature-window-seconds` — how far a request's signature
 //!   timestamp may be from the server clock (default
 //!   [`DEFAULT_SIGNATURE_WINDOW_SECONDS`], five minutes).
+//! * `inbound-email.adapter-requests-per-minute` — the front-door rate limit of
+//!   one adapter key on that endpoint (default
+//!   [`DEFAULT_ADAPTER_REQUESTS_PER_MINUTE`]); requests without a usable
+//!   signature header keep the per-client-IP limit.
+//!
+//! Self-hosted deployments may instead (or also) have the server poll a
+//! dedicated catch-all mailbox over IMAP: the `[inbound-email.imap]` table
+//! ([`InboundEmailImapConfig`]). Its password is a runtime secret
+//! (`AH_INBOUND_EMAIL_IMAP_PASSWORD`), never a configuration key.
 //!
 //! This crate only carries the raw values so the schema can validate the
 //! section's *shape*; the template grammar is parsed and enforced by
@@ -57,6 +66,175 @@ pub const MIN_SIGNATURE_WINDOW_SECONDS: u64 = 30;
 
 /// Largest accepted `inbound-email.signature-window-seconds` (one hour).
 pub const MAX_SIGNATURE_WINDOW_SECONDS: u64 = 3600;
+
+/// Default of `inbound-email.adapter-requests-per-minute`: 3000 requests a
+/// minute (50 a second) per adapter key. An Email Worker sends one request per
+/// recipient and its subrequests share egress addresses with every other
+/// Worker, so a per-key budget far above the per-IP default is needed.
+pub const DEFAULT_ADAPTER_REQUESTS_PER_MINUTE: u32 = 3000;
+
+/// Smallest accepted `inbound-email.adapter-requests-per-minute`.
+pub const MIN_ADAPTER_REQUESTS_PER_MINUTE: u32 = 1;
+
+/// Largest accepted `inbound-email.adapter-requests-per-minute`.
+pub const MAX_ADAPTER_REQUESTS_PER_MINUTE: u32 = 1_000_000;
+
+/// Default of `inbound-email.imap.poll-interval-seconds`.
+pub const DEFAULT_IMAP_POLL_INTERVAL_SECONDS: u64 = 30;
+
+/// Smallest accepted `inbound-email.imap.poll-interval-seconds`.
+pub const MIN_IMAP_POLL_INTERVAL_SECONDS: u64 = 5;
+
+/// Largest accepted `inbound-email.imap.poll-interval-seconds` (one hour).
+pub const MAX_IMAP_POLL_INTERVAL_SECONDS: u64 = 3600;
+
+/// The header of a message fetched from the IMAP catch-all mailbox that names
+/// its original envelope recipient: the routing key of the IMAP source
+/// (`Communication-Channels.md` §"Inbound email: agent mailboxes", "IMAP
+/// source"). Only the topmost occurrence — the one the receiving provider's
+/// final delivery agent prepended last — is read; `To:` and `Cc:` are never
+/// used.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+// reason: the variants are header names (Delivered-To, X-Original-To, …),
+// which all end in "To"; the suffix is the meaning, not noise.
+#[allow(clippy::enum_variant_names)]
+pub enum ImapRecipientHeader {
+    /// `Delivered-To:` (RFC 9228), stamped by Gmail / Google Workspace and by
+    /// most local delivery agents. The default.
+    #[default]
+    DeliveredTo,
+    /// `X-Original-To:`, stamped by Postfix with the recipient before alias or
+    /// catch-all rewriting (use it when `Delivered-To` names the catch-all
+    /// mailbox itself).
+    XOriginalTo,
+    /// `Envelope-To:`, stamped by Exim.
+    EnvelopeTo,
+    /// `X-Forwarded-To:`, stamped by some forwarding services.
+    XForwardedTo,
+}
+
+impl ImapRecipientHeader {
+    /// The header field name, in its conventional spelling.
+    pub fn field_name(self) -> &'static str {
+        match self {
+            Self::DeliveredTo => "Delivered-To",
+            Self::XOriginalTo => "X-Original-To",
+            Self::EnvelopeTo => "Envelope-To",
+            Self::XForwardedTo => "X-Forwarded-To",
+        }
+    }
+}
+
+/// The `[inbound-email.imap]` table: a dedicated catch-all mailbox on the
+/// deployment's mail domain that the server polls over IMAP and feeds through
+/// the same sender verification and purpose dispatch as the inbound message
+/// API.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct InboundEmailImapConfig {
+    /// The IMAP server host name.
+    ///
+    /// Key: `inbound-email.imap.host`
+    pub host: String,
+
+    /// The IMAP server port; defaults to 993 with TLS and 143 without.
+    ///
+    /// Key: `inbound-email.imap.port`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+
+    /// Connect with implicit TLS (IMAPS); defaults to `true`. Plaintext is for
+    /// a server on the same host or a TLS-terminating local proxy only: the
+    /// password and every message cross the connection.
+    ///
+    /// Key: `inbound-email.imap.tls`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls: Option<bool>,
+
+    /// The login user name of the catch-all mailbox.
+    ///
+    /// Key: `inbound-email.imap.username`
+    pub username: String,
+
+    /// The folder to poll; defaults to `INBOX`.
+    ///
+    /// Key: `inbound-email.imap.mailbox`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mailbox: Option<String>,
+
+    /// The header naming each message's original envelope recipient; defaults
+    /// to `delivered-to`.
+    ///
+    /// Key: `inbound-email.imap.recipient-header`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient_header: Option<ImapRecipientHeader>,
+
+    /// Seconds between polls; between [`MIN_IMAP_POLL_INTERVAL_SECONDS`] and
+    /// [`MAX_IMAP_POLL_INTERVAL_SECONDS`], default
+    /// [`DEFAULT_IMAP_POLL_INTERVAL_SECONDS`].
+    ///
+    /// Key: `inbound-email.imap.poll-interval-seconds`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poll_interval_seconds: Option<u64>,
+}
+
+impl InboundEmailImapConfig {
+    /// Whether the connection uses implicit TLS.
+    pub fn effective_tls(&self) -> bool {
+        self.tls.unwrap_or(true)
+    }
+
+    /// The effective port.
+    pub fn effective_port(&self) -> u16 {
+        self.port.unwrap_or(if self.effective_tls() { 993 } else { 143 })
+    }
+
+    /// The effective folder.
+    pub fn effective_mailbox(&self) -> &str {
+        self.mailbox
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("INBOX")
+    }
+
+    /// The effective recipient header.
+    pub fn effective_recipient_header(&self) -> ImapRecipientHeader {
+        self.recipient_header.unwrap_or_default()
+    }
+
+    /// The effective poll interval, validated against its bounds.
+    pub fn effective_poll_interval_seconds(&self) -> Result<u64, String> {
+        let value = self.poll_interval_seconds.unwrap_or(DEFAULT_IMAP_POLL_INTERVAL_SECONDS);
+        if (MIN_IMAP_POLL_INTERVAL_SECONDS..=MAX_IMAP_POLL_INTERVAL_SECONDS).contains(&value) {
+            Ok(value)
+        } else {
+            Err(format!(
+                "inbound-email.imap.poll-interval-seconds must be between \
+                 {MIN_IMAP_POLL_INTERVAL_SECONDS} and {MAX_IMAP_POLL_INTERVAL_SECONDS}, got {value}"
+            ))
+        }
+    }
+
+    /// Validate the table: a host and a user name are required.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.host.trim().is_empty() {
+            return Err("inbound-email.imap.host must not be empty".to_string());
+        }
+        if self.username.trim().is_empty() {
+            return Err("inbound-email.imap.username must not be empty".to_string());
+        }
+        if self.port == Some(0) {
+            return Err("inbound-email.imap.port must not be 0".to_string());
+        }
+        self.effective_poll_interval_seconds().map(|_| ())
+    }
+}
 
 /// The `[inbound-email]` configuration section.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -97,9 +275,41 @@ pub struct InboundEmailConfig {
     /// Key: `inbound-email.signature-window-seconds`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature_window_seconds: Option<u64>,
+
+    /// Requests a minute the front door admits to the inbound message API per
+    /// adapter key (identified by a signature header naming a configured,
+    /// unrevoked key with a fresh timestamp). Between
+    /// [`MIN_ADAPTER_REQUESTS_PER_MINUTE`] and
+    /// [`MAX_ADAPTER_REQUESTS_PER_MINUTE`]; defaults to
+    /// [`DEFAULT_ADAPTER_REQUESTS_PER_MINUTE`].
+    ///
+    /// Key: `inbound-email.adapter-requests-per-minute`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_requests_per_minute: Option<u32>,
+
+    /// A catch-all mailbox the server polls over IMAP (self-hosted). Boxed:
+    /// the section travels by value inside the server configuration.
+    ///
+    /// Key: `inbound-email.imap`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imap: Option<Box<InboundEmailImapConfig>>,
 }
 
 impl InboundEmailConfig {
+    /// The effective `adapter-requests-per-minute`, validated against its
+    /// bounds.
+    pub fn effective_adapter_requests_per_minute(&self) -> Result<u32, String> {
+        let value = self.adapter_requests_per_minute.unwrap_or(DEFAULT_ADAPTER_REQUESTS_PER_MINUTE);
+        if (MIN_ADAPTER_REQUESTS_PER_MINUTE..=MAX_ADAPTER_REQUESTS_PER_MINUTE).contains(&value) {
+            Ok(value)
+        } else {
+            Err(format!(
+                "inbound-email.adapter-requests-per-minute must be between \
+                 {MIN_ADAPTER_REQUESTS_PER_MINUTE} and {MAX_ADAPTER_REQUESTS_PER_MINUTE}, got {value}"
+            ))
+        }
+    }
+
     /// The effective `max-message-bytes`, validated against its bounds.
     pub fn effective_max_message_bytes(&self) -> Result<u64, String> {
         let value = self.max_message_bytes.unwrap_or(DEFAULT_MAX_MESSAGE_BYTES);
@@ -179,6 +389,60 @@ mod tests {
         .expect("kebab-case keys parse");
         assert_eq!(cfg.effective_max_message_bytes(), Ok(1_048_576));
         assert_eq!(cfg.effective_signature_window_seconds(), Ok(60));
+    }
+
+    #[test]
+    fn inbound_email_adapter_rate_and_imap_table() {
+        let cfg: InboundEmailConfig = serde_json::from_value(serde_json::json!({
+            "adapter-requests-per-minute": 120,
+            "imap": {
+                "host": "imap.example.com",
+                "username": "catchall@example.com",
+                "recipient-header": "x-original-to",
+            },
+        }))
+        .expect("kebab-case keys parse");
+        assert_eq!(cfg.effective_adapter_requests_per_minute(), Ok(120));
+        let imap = cfg.imap.expect("imap table");
+        assert_eq!(imap.validate(), Ok(()));
+        assert!(imap.effective_tls());
+        assert_eq!(imap.effective_port(), 993);
+        assert_eq!(imap.effective_mailbox(), "INBOX");
+        assert_eq!(
+            imap.effective_recipient_header(),
+            ImapRecipientHeader::XOriginalTo
+        );
+        assert_eq!(
+            imap.effective_poll_interval_seconds(),
+            Ok(DEFAULT_IMAP_POLL_INTERVAL_SECONDS)
+        );
+
+        let plain = InboundEmailImapConfig {
+            host: "127.0.0.1".to_string(),
+            username: "u".to_string(),
+            tls: Some(false),
+            poll_interval_seconds: Some(1),
+            ..InboundEmailImapConfig::default()
+        };
+        assert_eq!(plain.effective_port(), 143);
+        assert!(plain.validate().is_err(), "a 1 s poll interval is refused");
+        assert!(InboundEmailImapConfig::default().validate().is_err());
+        assert_eq!(
+            InboundEmailConfig::default().effective_adapter_requests_per_minute(),
+            Ok(DEFAULT_ADAPTER_REQUESTS_PER_MINUTE)
+        );
+        let cfg = InboundEmailConfig {
+            adapter_requests_per_minute: Some(0),
+            ..InboundEmailConfig::default()
+        };
+        assert!(cfg.effective_adapter_requests_per_minute().is_err());
+        assert!(
+            serde_json::from_value::<InboundEmailConfig>(serde_json::json!({
+                "imap": { "host": "h", "username": "u", "recipient-header": "to" },
+            }))
+            .is_err(),
+            "To: is never a routing header"
+        );
     }
 
     #[test]

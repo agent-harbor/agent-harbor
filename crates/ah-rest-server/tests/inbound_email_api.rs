@@ -884,11 +884,11 @@ fn test_inbound_message_api_signing_string_vector() {
 async fn test_inbound_message_api_config_from_env() {
     let mut log = TestLog::new("config_from_env");
     let config = ServerConfig {
-        inbound_email: InboundEmailConfig {
+        inbound_email: Box::new(InboundEmailConfig {
             mail_domain: Some(MAIL_DOMAIN.to_string()),
             max_message_bytes: Some(64 * 1024),
             ..InboundEmailConfig::default()
-        },
+        }),
         ..base_config()
     }
     .with_inbound_email_env(

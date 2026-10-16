@@ -554,6 +554,142 @@ impl AgentEventQueue {
             superseded,
         })
     }
+
+    /// Hand `reader` the events in `session_id`'s queue it has not been
+    /// handed before — at most `max_events` of them, oldest first — and
+    /// record that it now has them.
+    ///
+    /// This is the read a **hook-mediated** reader needs
+    /// (`specs/Agent-Notification-Channel.md` § "The primitive: a
+    /// session-scoped queue", milestone M4). `ah agent monitor` keeps its
+    /// position in its own memory because it is one long-lived process; a
+    /// hook is a fresh process on every tool call or model step, so its
+    /// position lives in `agent_session_reader_cursors` (migration 0004)
+    /// instead, keyed by `(org_id, session_id, reader)`.
+    ///
+    /// ## Never twice
+    ///
+    /// The cursor is read, the events after it are selected and the cursor is
+    /// advanced past them **in one transaction whose first statement is a
+    /// write**. SQLite admits one writer at a time, so two concurrent drains
+    /// of the same reader — an agent running tool calls in parallel, each
+    /// running the hook — are serialized: the second sees the cursor the
+    /// first left and is handed only what arrived after. (A deferred
+    /// transaction that read first would open a snapshot both drains share,
+    /// and both would deliver the same events; see the same reasoning on
+    /// [`Self::retract`].)
+    ///
+    /// The cost of that guarantee is at-most-once: an event is considered
+    /// delivered once the transaction commits, so a hook process killed
+    /// between the commit and writing its output loses that batch rather than
+    /// delivering it twice. The milestone's contract is "drained events are
+    /// not delivered twice", and a duplicate is worse here than a miss — it
+    /// would make the agent act twice on one event — so the order is
+    /// deliberate.
+    ///
+    /// ## What a batch contains
+    ///
+    /// Exactly what [`Self::read_from`] would return from the reader's
+    /// position, so the hook reader and the stream reader agree about the
+    /// queue: retracted entries are included and marked, and a retraction
+    /// event is an ordinary row. `max_events` bounds how much one tool call
+    /// adds to the agent's context; [`Drained::remaining`] says how many more
+    /// are waiting, and the next drain hands them over. `max_events == 0`
+    /// returns nothing and advances nothing.
+    ///
+    /// `org_id` scopes the cursor exactly as it scopes the queue: a reader of
+    /// one organization's session cannot read, or advance the position of, a
+    /// reader of another organization's session of the same id.
+    pub async fn drain_for_reader(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        reader: &str,
+        max_events: usize,
+    ) -> Result<Drained, QueueError> {
+        let mut tx = self.pool.begin().await?;
+        let now = Utc::now().to_rfc3339();
+
+        // Writer lock first, and the cursor row created if this reader has
+        // never drained. A no-op on an existing row, so it changes nothing
+        // but the lock it takes through the busy handler.
+        sqlx::query(
+            "INSERT INTO agent_session_reader_cursors \
+             (org_id, session_id, reader, last_id, updated_at) VALUES (?, ?, ?, 0, ?) \
+             ON CONFLICT (org_id, session_id, reader) DO UPDATE SET last_id = last_id",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(reader)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+
+        let cursor: i64 = sqlx::query_scalar(
+            "SELECT last_id FROM agent_session_reader_cursors \
+             WHERE org_id = ? AND session_id = ? AND reader = ?",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(reader)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM agent_session_events \
+             WHERE org_id = ? AND session_id = ? AND id > ?",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(cursor)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let limit = i64::try_from(max_events).unwrap_or(i64::MAX);
+        let rows = sqlx::query(
+            "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
+                    correlation_id, retracted, supersedes \
+             FROM agent_session_events \
+             WHERE org_id = ? AND session_id = ? AND id > ? \
+             ORDER BY id ASC LIMIT ?",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(cursor)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+        let events = rows.iter().map(row_to_event).collect::<Result<Vec<_>, _>>()?;
+
+        if let Some(last) = events.last() {
+            sqlx::query(
+                "UPDATE agent_session_reader_cursors SET last_id = ?, updated_at = ? \
+                 WHERE org_id = ? AND session_id = ? AND reader = ?",
+            )
+            .bind(last.id as i64)
+            .bind(&now)
+            .bind(org_id)
+            .bind(session_id)
+            .bind(reader)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+
+        let remaining = usize::try_from(pending).unwrap_or(0).saturating_sub(events.len());
+        Ok(Drained { events, remaining })
+    }
+}
+
+/// What [`AgentEventQueue::drain_for_reader`] handed a reader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Drained {
+    /// The events, oldest first. The reader's position now stands at the
+    /// last one's id.
+    pub events: Vec<NotificationEvent>,
+    /// How many further events were already waiting beyond this batch's
+    /// bound; the next drain hands them over.
+    pub remaining: usize,
 }
 
 fn row_to_event(row: &sqlx::sqlite::SqliteRow) -> Result<NotificationEvent, QueueError> {

@@ -1,194 +1,214 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! IMAP ingress bridge for the scoped email one-time-link channel
-//! (Credential-Automation **CM4 / M23**).
+//! The provider-neutral half of the IMAP inbound source
+//! (`specs/Communication-Channels.md` §"Inbound email: agent mailboxes",
+//! "IMAP source"; Inbound Email M8).
 //!
-//! [`crate::email_link`] owns the correlation engine (DKIM/SPF allowlist, subject
-//! shape, timing, single-use) but ships only the in-memory
-//! [`RecordingInboundSource`](crate::email_link::RecordingInboundSource) test
-//! double. This module adds the *real* ingress: an [`InboundEmailSource`] that
-//! pulls raw RFC 5322 messages off a mailbox over IMAP (unseen / IDLE), parses
-//! each into the [`InboundEmail`] shape `consume_matching` expects
-//! (`authenticated_domain` / `from` / `subject` / `body`), and buffers them for
-//! the authenticator to drain.
+//! A self-hosted deployment can receive its agent mailboxes through one
+//! **dedicated catch-all mailbox** on its mail domain that the server polls
+//! over IMAP. Every message fetched from it goes through the same path as a
+//! message posted to the inbound message API: Agent Harbor verifies DKIM and
+//! DMARC alignment itself, routes the message by its envelope recipient
+//! through the address model, and hands it to purpose dispatch (login mail
+//! into the database-backed login mailboxes, named purposes into the Email
+//! Channel). This module holds the parts that need no IMAP client and no
+//! server:
 //!
-//! ## Dependency boundary — why a local trait and not an `ah-bot-manager` dep
+//! * [`RawMailboxReader`] — the mailbox seam: fetch the unseen raw messages,
+//!   mark one seen. The IMAP implementation lives with the async IMAP client in
+//!   `ah-bot-manager`, wired by the server (`ah_rest_server::inbound_email::imap`).
+//! * [`original_recipient`] — the routing key of a message in the catch-all
+//!   mailbox (below).
+//! * [`parse_inbound_email`] — the `InboundEmail` shape the login correlation
+//!   engine consumes, extracted from an authenticated raw message.
 //!
-//! The only real async IMAP client in the workspace lives in
-//! `ah-bot-manager::adapters::email::imap` (`fetch_unseen_uids`, `fetch_uid`,
-//! `mark_uid_seen`, `imap_idle_wait`). `ah-credentials` is the *library-first*
-//! credential-storage crate; depending on `ah-bot-manager` would drag its whole
-//! stack (`ah-local-db`, `sqlx`, `lettre`, `cfdkim`, `trust-dns-resolver`, the
-//! conversational-channel machinery) into every consumer of this crate. There is
-//! no cycle (`ah-bot-manager` does not depend on `ah-credentials`), so the edge is
-//! *possible* — but it is the wrong altitude.
+//! ## The original recipient of a catch-all message
 //!
-//! Instead the ingress is defined against a **local** [`RawMailboxReader`] trait:
-//! this crate owns the parse + correlate + buffer logic and stays
-//! unit-testable with a canned fake, while the IMAP-backed implementation of
-//! [`RawMailboxReader`] belongs in a crate that already carries the IMAP stack —
-//! `ah-bot-manager` (which owns the `imap` module) or a thin top-level wiring
-//! crate that depends on both. That adapter is ~20 lines: it calls
-//! `fetch_unseen_uids` and `fetch_uid` for the raw bytes, runs `verify_dkim` to
-//! fill [`RawInboundMessage::authenticated_domain`], and runs `mark_uid_seen` on
-//! success. It is intentionally **not** in this crate so the dependency edge
-//! stays out.
+//! IMAP has no envelope: a message in a mailbox carries only its header
+//! section. A catch-all mailbox receives mail for every address of the domain,
+//! so the address a message was delivered *to* must come from a trace header
+//! that the receiving provider's final delivery agent stamps when it files the
+//! message — `Delivered-To:` (RFC 9228; Gmail, Google Workspace, most local
+//! delivery agents), `X-Original-To:` (Postfix, the recipient before alias or
+//! catch-all rewriting), `Envelope-To:` (Exim) or `X-Forwarded-To:`. The
+//! deployment configures which one its provider stamps
+//! (`inbound-email.imap.recipient-header`, default `Delivered-To`).
 //!
-//! ## Sender authentication contract
+//! The rule is precise because these headers are also something a sender can
+//! write: anyone can put `Delivered-To: alice.manager@…` into a message they
+//! send. Trace headers are *prepended* (RFC 5321 §4.4, RFC 9228 §4), so the
+//! field the final delivery agent added is the **topmost** one, above anything
+//! the sender or an intermediate forwarder wrote. Therefore:
 //!
-//! Exactly as [`InboundEmail::authenticated_domain`] specifies, this bridge does
-//! **not** re-implement DKIM/SPF. The [`RawMailboxReader`] layer (the real IMAP +
-//! `cfdkim` reader in `ah-bot-manager`) performs verification and reports the
-//! cryptographically-authenticated sending domain per message; the parser copies
-//! that field through verbatim. Messages that failed authentication arrive with
-//! `authenticated_domain = None` and are refused downstream by
-//! [`PendingLinkStore::consume_matching`](crate::email_link::PendingLinkStore::consume_matching).
+//! 1. only the **topmost** occurrence of the configured header is read; a
+//!    deeper one is never used, whatever it says;
+//! 2. there is **no fallback** to another header name: a header the provider
+//!    does not stamp is entirely sender-controlled, so falling back to it would
+//!    let a sender choose the route whenever the configured one is absent;
+//! 3. `To:` and `Cc:` are **never** read — they name the user's own address on
+//!    forwarded mail, and are freely forgeable;
+//! 4. a message without the header, or whose topmost field is not exactly one
+//!    address, has no original recipient and is dropped (audited) by the
+//!    caller.
 //!
-//! ## NEXT (CM5): Gmail one-click forwarding automation
+//! This is safe only on a **dedicated** catch-all mailbox whose provider stamps
+//! the configured header on every delivery. On a shared or personal mailbox,
+//! mail that reached it any other way (a direct send to the mailbox, a
+//! forward by a filter the provider does not stamp) would carry only
+//! sender-written headers. The routed address must still be a mailbox of the
+//! deployment's address template (the caller routes it), and every purpose
+//! still requires a DKIM-authenticated sender, so a forged recipient header can
+//! at most address mail to a mailbox the sender could have mailed directly.
 //!
-//! The ingress above still assumes the user *manually* forwards each login email
-//! to their secret [`InboundAddress`](crate::email_link::InboundAddress). CM5
-//! removes that step by provisioning the forward automatically through the Gmail
-//! API:
+//! ## History
 //!
-//! 1. `users.settings.forwardingAddresses.create` — register the per-account AH
-//!    inbound address as a Gmail forwarding target. Gmail emails a confirmation
-//!    link to that address; because the address is AH-owned, AH **auto-confirms**
-//!    by consuming the confirmation mail through this very IMAP ingress (the
-//!    correlation engine treats it as a one-shot Gmail-domain link).
-//! 2. `users.settings.filters.create` — create a filter
-//!    `from:mail.anthropic.com` (and the other allow-listed login senders) with
-//!    action `forward: <inbound address>`, so only login/verify mail is ever
-//!    forwarded — never the user's whole inbox.
-//!
-//! This requires a **Google OAuth app** holding the `gmail.settings.sharing`
-//! scope (forwarding-address + filter management), plus `gmail.settings.basic`.
-//! Live Google OAuth is **out of scope here** and is deliberately not implemented
-//! in this module — CM5 lands the OAuth client and the two REST calls above in the
-//! wiring crate, reusing this ingress only for the auto-confirm step.
-
-use std::collections::VecDeque;
-use std::sync::Mutex;
+//! Before Inbound Email M8 this module buffered parsed messages in memory for
+//! an in-process `PendingLinkStore` correlation (`ImapInboundSource`), with
+//! the reader supplying its own DKIM verdict. IMAP login mail now goes through
+//! the shared verifier and the database-backed
+//! [`crate::login_mailboxes::LoginMailboxes`] like every other source, so that
+//! buffer is gone.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-use crate::email_link::{InboundEmail, InboundEmailSource};
+use ah_config_types::inbound_email::ImapRecipientHeader;
 
-/// A raw message pulled off the mailbox by a [`RawMailboxReader`], carrying the
-/// full RFC 5322 blob plus the sender-authentication verdict the mailbox layer
-/// already computed.
+use crate::email_link::InboundEmail;
+
+/// A raw message pulled off the mailbox by a [`RawMailboxReader`].
 ///
-/// `authenticated_domain` mirrors the contract of
-/// [`InboundEmail::authenticated_domain`]: it is the DKIM/SPF-verified sending
-/// domain as determined by the reader (the real IMAP + `cfdkim` reader in
-/// `ah-bot-manager`), or `None` when authentication failed. This module trusts it
-/// verbatim and never re-derives it from the `From:` header.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `Debug` prints the size only: the message can carry a one-time login link.
+#[derive(Clone, PartialEq, Eq)]
 pub struct RawInboundMessage {
-    /// Mailbox-side id (IMAP UID) — used to mark the message seen after ingest.
+    /// Mailbox-side id (IMAP UID), used to mark the message seen.
     pub uid: u32,
-    /// The full RFC 5322 MIME blob.
+    /// The full RFC 5322 message, byte-for-byte as stored.
     pub raw: Vec<u8>,
-    /// The DKIM/SPF-authenticated sending domain, or `None` on auth failure.
-    pub authenticated_domain: Option<String>,
+}
+
+impl std::fmt::Debug for RawInboundMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawInboundMessage")
+            .field("uid", &self.uid)
+            .field("raw_len", &self.raw.len())
+            .finish()
+    }
 }
 
 /// A mailbox read failure surfaced by a [`RawMailboxReader`].
 #[derive(Debug, thiserror::Error)]
 pub enum MailboxError {
-    /// The underlying transport (IMAP / relay) failed.
+    /// The underlying transport (connection, login, protocol) failed. The text
+    /// never carries the password or message content.
     #[error("mailbox transport error: {0}")]
     Transport(String),
 }
 
-/// The brokered raw-mailbox read seam. In production this is an IMAP-backed
-/// reader living in a crate that already carries the async IMAP client
-/// (`ah-bot-manager`): it runs `UID SEARCH UNSEEN` + `UID FETCH BODY[]`, verifies
-/// DKIM/SPF to fill [`RawInboundMessage::authenticated_domain`], and
-/// `UID STORE +FLAGS \Seen` on `mark_seen`. Unit tests supply a canned fake so no
-/// live IMAP server is needed.
+/// The raw-mailbox read seam. In production an IMAP-backed reader (TLS by
+/// default) runs `UID SEARCH UNSEEN` + `UID FETCH BODY.PEEK[]` and
+/// `UID STORE +FLAGS (\Seen)`; tests substitute a fake IMAP server.
 #[async_trait]
 pub trait RawMailboxReader: Send + Sync {
-    /// Fetch the currently-unseen raw messages for the bound inbound address.
+    /// Fetch the currently unseen raw messages, without marking them seen.
     async fn fetch_unseen(&self) -> Result<Vec<RawInboundMessage>, MailboxError>;
 
-    /// Mark a message consumed (IMAP `\Seen`) so a later poll does not re-deliver
-    /// it. Idempotent.
+    /// Mark a message consumed (IMAP `\Seen`) so a later poll does not deliver
+    /// it again. Idempotent.
     async fn mark_seen(&self, uid: u32) -> Result<(), MailboxError>;
 }
 
-/// An [`InboundEmailSource`] fed by a [`RawMailboxReader`].
-///
-/// [`Self::ingest_once`] drives one poll cycle: pull unseen raw messages, parse
-/// each into an [`InboundEmail`], buffer the parsed messages FIFO, and mark the
-/// source UIDs seen so the mailbox never re-delivers them. The buffered messages
-/// are then drained one at a time through the synchronous
-/// [`InboundEmailSource::poll`] that the correlation engine / authenticator call.
-///
-/// Splitting the async IMAP work ([`Self::ingest_once`]) from the synchronous
-/// drain ([`InboundEmailSource::poll`]) keeps this type a drop-in replacement for
-/// [`RecordingInboundSource`](crate::email_link::RecordingInboundSource): a
-/// production supervisor runs `ingest_once` on an IDLE-driven tick while the
-/// authenticator keeps polling the in-memory queue.
-#[derive(Debug)]
-pub struct ImapInboundSource<R: RawMailboxReader> {
-    reader: R,
-    queue: Mutex<VecDeque<InboundEmail>>,
+/// The original envelope recipient of a message in a catch-all mailbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OriginalRecipient {
+    /// The topmost `header` field holds exactly this one address (trimmed,
+    /// angle brackets removed; not yet routed through the address model).
+    Address(String),
+    /// The message has no `header` field.
+    Missing,
+    /// The topmost `header` field is not exactly one address (empty, a list, a
+    /// group, junk). Deeper fields are not consulted.
+    Malformed,
 }
 
-impl<R: RawMailboxReader> ImapInboundSource<R> {
-    /// Build an ingress over `reader` with an empty buffer.
-    pub fn new(reader: R) -> Self {
-        Self {
-            reader,
-            queue: Mutex::new(VecDeque::new()),
-        }
-    }
+/// The original envelope recipient of `raw` per the configured `header`: the
+/// value of its **topmost** occurrence only (module documentation). Never reads
+/// `To:` or `Cc:`.
+pub fn original_recipient(raw: &[u8], header: ImapRecipientHeader) -> OriginalRecipient {
+    let name = header.field_name();
+    let Some(value) = header_fields(raw).find_map(|(field, value)| {
+        field.trim_end_matches([' ', '\t']).eq_ignore_ascii_case(name).then_some(value)
+    }) else {
+        return OriginalRecipient::Missing;
+    };
+    single_address(&value).map_or(OriginalRecipient::Malformed, OriginalRecipient::Address)
+}
 
-    /// Run one poll cycle at logical time `now`: fetch unseen raw messages, parse
-    /// each into an [`InboundEmail`] (stamping `received_at = now`), buffer the
-    /// parsed messages, and mark every fetched UID seen. Returns how many
-    /// messages were buffered.
-    ///
-    /// Unparseable blobs are skipped (but still marked seen so they are not
-    /// re-fetched forever). Messages missing an authenticated domain are still
-    /// buffered — the correlation engine refuses them as `Unauthenticated`, which
-    /// keeps the auth decision in one place.
-    pub async fn ingest_once(&self, now: DateTime<Utc>) -> Result<usize, MailboxError> {
-        let raw_messages = self.reader.fetch_unseen().await?;
-        let mut buffered = 0usize;
-        for raw in &raw_messages {
-            if let Some(email) =
-                parse_inbound_email(&raw.raw, raw.authenticated_domain.clone(), now)
-            {
-                self.queue.lock().expect("inbound queue poisoned").push_back(email);
-                buffered += 1;
+/// The header fields of `raw` in order, top to bottom, unfolded
+/// (RFC 5322 §2.2.3), as `(name, value)`. Stops at the empty line that ends the
+/// header section; lines that are neither fields nor continuations end it too,
+/// as a parser would treat them as the body.
+fn header_fields(raw: &[u8]) -> impl Iterator<Item = (String, String)> + '_ {
+    let mut lines = raw
+        .split(|&b| b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .peekable();
+    std::iter::from_fn(move || {
+        let line = lines.next()?;
+        if line.is_empty() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(line);
+        let (name, first) = text.split_once(':')?;
+        if name.is_empty() || name.starts_with([' ', '\t']) {
+            return None;
+        }
+        let mut value = first.to_string();
+        while let Some(next) = lines.peek() {
+            if next.starts_with(b" ") || next.starts_with(b"\t") {
+                value.push_str(&String::from_utf8_lossy(next));
+                lines.next();
+            } else {
+                break;
             }
-            // Mark seen regardless of parse outcome: a blob we cannot parse must
-            // not wedge the poll loop by reappearing on every cycle.
-            self.reader.mark_seen(raw.uid).await?;
         }
-        Ok(buffered)
-    }
+        Some((name.to_string(), value))
+    })
 }
 
-impl<R: RawMailboxReader> InboundEmailSource for ImapInboundSource<R> {
-    fn poll(&self) -> Option<InboundEmail> {
-        self.queue.lock().expect("inbound queue poisoned").pop_front()
-    }
+/// The one address in a trace-header value: `local@domain`, `<local@domain>`
+/// or `Name <local@domain>`, or `None` for anything else (a list, a group, an
+/// empty value, whitespace or control characters inside the address).
+fn single_address(value: &str) -> Option<String> {
+    let value = value.trim();
+    let address = match (value.find('<'), value.rfind('>')) {
+        (Some(open), Some(close)) if open < close && close == value.len() - 1 => {
+            &value[open + 1..close]
+        }
+        (None, None) => value,
+        _ => return None,
+    };
+    let address = address.trim();
+    let well_formed = !address.is_empty()
+        && address.matches('@').count() == 1
+        && !address.starts_with('@')
+        && !address.ends_with('@')
+        && !address.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, ',' | ';' | '<' | '>' | '"')
+        });
+    well_formed.then(|| address.to_string())
 }
 
 /// Parse a raw RFC 5322 blob into the [`InboundEmail`] shape the correlation
 /// engine consumes.
 ///
-/// Extracts the `From:` display address, the `Subject:`, and a body. The body is
-/// the `text/plain` part when present (where magic-link / code emails keep the
+/// Extracts the `From:` address, the `Subject:`, and a body. The body is the
+/// `text/plain` part when present (where magic-link / code emails keep the
 /// clean, un-obfuscated link); it falls back to the `text/html` part otherwise.
-/// `authenticated_domain` is passed through from the mailbox layer verbatim — this
-/// function never re-derives it from headers. Returns `None` only when
-/// `mail-parser` rejects the blob entirely.
+/// `authenticated_domain` is passed through from the caller's sender
+/// verification verbatim — this function never derives it from headers.
+/// Returns `None` only when `mail-parser` rejects the blob entirely.
 pub fn parse_inbound_email(
     raw: &[u8],
     authenticated_domain: Option<String>,
@@ -236,45 +256,6 @@ fn first_address(addr: &mail_parser::Address<'_>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::email_link::{EmailLinkError, PendingLinkStore};
-    use chrono::Duration;
-
-    /// A canned-message fake reader: holds raw messages, returns the unseen ones,
-    /// and records `mark_seen` so a second `fetch_unseen` yields nothing — the
-    /// mailbox-level single-use that complements the correlation engine's own.
-    struct FakeMailbox {
-        messages: Mutex<Vec<RawInboundMessage>>,
-        seen: Mutex<Vec<u32>>,
-    }
-
-    impl FakeMailbox {
-        fn new(messages: Vec<RawInboundMessage>) -> Self {
-            Self {
-                messages: Mutex::new(messages),
-                seen: Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    #[async_trait]
-    impl RawMailboxReader for FakeMailbox {
-        async fn fetch_unseen(&self) -> Result<Vec<RawInboundMessage>, MailboxError> {
-            let seen = self.seen.lock().unwrap();
-            Ok(self
-                .messages
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|m| !seen.contains(&m.uid))
-                .cloned()
-                .collect())
-        }
-
-        async fn mark_seen(&self, uid: u32) -> Result<(), MailboxError> {
-            self.seen.lock().unwrap().push(uid);
-            Ok(())
-        }
-    }
 
     const CLAUDE_MAGIC_LINK: &[u8] = b"From: Anthropic <no-reply@mail.anthropic.com>\r\n\
 To: alice.login-0123456789abcdefghijklmno0@mail.agent-harbor.test\r\n\
@@ -287,21 +268,6 @@ Click the link below to finish signing in to Claude:\r\n\
 https://claude.ai/magic-link?token=abc123XYZ-one-time\r\n\
 \r\n\
 This link expires in 10 minutes. If you did not request it, ignore this email.\r\n";
-
-    const CLAUDE_CODE_EMAIL: &[u8] = b"From: Anthropic <no-reply@mail.anthropic.com>\r\n\
-To: alice.login-0123456789abcdefghijklmno0@mail.agent-harbor.test\r\n\
-Subject: Your Claude verification code\r\n\
-Content-Type: text/plain; charset=utf-8\r\n\
-\r\n\
-Your Claude verification code is 483920. It expires in 10 minutes.\r\n";
-
-    fn claude_msg(raw: &[u8], uid: u32) -> RawInboundMessage {
-        RawInboundMessage {
-            uid,
-            raw: raw.to_vec(),
-            authenticated_domain: Some("mail.anthropic.com".to_string()),
-        }
-    }
 
     #[test]
     fn parses_claude_magic_link_into_inbound_email_shape() {
@@ -321,98 +287,78 @@ Your Claude verification code is 483920. It expires in 10 minutes.\r\n";
         );
         assert!(
             email.body.contains("https://claude.ai/magic-link?token=abc123XYZ-one-time"),
-            "body carries the one-time link: {:?}",
-            email.body
+            "body carries the one-time link"
         );
         assert_eq!(email.received_at, now);
     }
 
-    #[tokio::test]
-    async fn ingests_and_extracts_link_then_consumes_single_use() {
-        let now = Utc::now();
-        let source =
-            ImapInboundSource::new(FakeMailbox::new(vec![claude_msg(CLAUDE_MAGIC_LINK, 1)]));
-
-        // One poll cycle buffers the parsed message.
-        assert_eq!(source.ingest_once(now).await.unwrap(), 1);
-
-        // Open a pending request correlating Anthropic's login email.
-        let store = PendingLinkStore::new();
-        let _nonce = store.open(
-            "claude-acct",
-            vec!["mail.anthropic.com".to_string()],
-            Some("Sign in".to_string()),
-            Duration::minutes(10),
-            now,
-        );
-
-        // Drain the ingress and feed the correlation engine.
-        let email = source.poll().expect("one message buffered");
-        let resolved = store.consume_matching(&email, now).expect("link is correlated + extracted");
+    /// The topmost occurrence wins; deeper (sender-written) ones, `To:` and
+    /// other header names are never consulted.
+    #[test]
+    fn only_the_topmost_configured_header_names_the_recipient() {
+        let raw = b"Delivered-To: alice.manager@ah.example.com\r\n\
+X-Original-To: bob.manager@ah.example.com\r\n\
+Received: from mx by mailstore\r\n\
+Delivered-To: alice.login-0123456789abcdefghijklmnoo@ah.example.com\r\n\
+To: alice@gmail.com\r\n\
+Subject: hi\r\n\
+\r\n\
+Delivered-To: in-the-body@ah.example.com\r\n";
         assert_eq!(
-            resolved.url.as_deref(),
-            Some("https://claude.ai/magic-link?token=abc123XYZ-one-time")
+            original_recipient(raw, ImapRecipientHeader::DeliveredTo),
+            OriginalRecipient::Address("alice.manager@ah.example.com".to_string())
         );
-        assert_eq!(resolved.sender_domain, "mail.anthropic.com");
-        assert!(resolved.code.is_none());
-
-        // Single-use at the correlation layer: replay of the same email is refused.
         assert_eq!(
-            store.consume_matching(&email, now),
-            Err(EmailLinkError::Uncorrelated)
+            original_recipient(raw, ImapRecipientHeader::XOriginalTo),
+            OriginalRecipient::Address("bob.manager@ah.example.com".to_string())
         );
-
-        // Single-use at the mailbox layer: the UID was marked seen, so a second
-        // ingest finds nothing and the queue stays empty.
-        assert_eq!(source.ingest_once(now).await.unwrap(), 0);
-        assert!(source.poll().is_none());
+        // No Envelope-To field in the header section: missing, with no
+        // fallback to Delivered-To or To:, and the body is not headers.
+        assert_eq!(
+            original_recipient(raw, ImapRecipientHeader::EnvelopeTo),
+            OriginalRecipient::Missing
+        );
     }
 
-    #[tokio::test]
-    async fn extracts_cross_device_code_shape() {
-        let now = Utc::now();
-        let source =
-            ImapInboundSource::new(FakeMailbox::new(vec![claude_msg(CLAUDE_CODE_EMAIL, 7)]));
-        assert_eq!(source.ingest_once(now).await.unwrap(), 1);
-
-        let store = PendingLinkStore::new();
-        store.open(
-            "claude-acct",
-            vec!["mail.anthropic.com".to_string()],
-            None,
-            Duration::minutes(10),
-            now,
-        );
-        let email = source.poll().unwrap();
-        let resolved = store.consume_matching(&email, now).unwrap();
-        assert_eq!(resolved.code.as_deref(), Some("483920"));
-    }
-
-    #[tokio::test]
-    async fn unauthenticated_message_is_refused_by_the_engine() {
-        let now = Utc::now();
-        // Reader reports no authenticated domain (DKIM/SPF failed upstream).
-        let msg = RawInboundMessage {
-            uid: 3,
-            raw: CLAUDE_MAGIC_LINK.to_vec(),
-            authenticated_domain: None,
+    #[test]
+    fn recipient_header_forms() {
+        let check = |field: &str| {
+            let raw = format!("{field}\r\nFrom: a@b.example\r\n\r\nbody\r\n");
+            original_recipient(raw.as_bytes(), ImapRecipientHeader::DeliveredTo)
         };
-        let source = ImapInboundSource::new(FakeMailbox::new(vec![msg]));
-        source.ingest_once(now).await.unwrap();
-
-        let store = PendingLinkStore::new();
-        store.open(
-            "claude-acct",
-            vec!["mail.anthropic.com".to_string()],
-            None,
-            Duration::minutes(10),
-            now,
-        );
-        let email = source.poll().unwrap();
-        assert_eq!(email.authenticated_domain, None);
+        let alice = OriginalRecipient::Address("alice.manager@ah.example.com".to_string());
+        assert_eq!(check("Delivered-To: alice.manager@ah.example.com"), alice);
+        assert_eq!(check("delivered-to:<alice.manager@ah.example.com>"), alice);
         assert_eq!(
-            store.consume_matching(&email, now),
-            Err(EmailLinkError::Unauthenticated)
+            check("DELIVERED-TO: Alice <alice.manager@ah.example.com>"),
+            alice
+        );
+        // Folded onto a continuation line (RFC 5322 §2.2.3).
+        assert_eq!(
+            check("Delivered-To:\r\n <alice.manager@ah.example.com>"),
+            alice
+        );
+        for malformed in [
+            "Delivered-To:",
+            "Delivered-To: a@x.example, b@x.example",
+            "Delivered-To: not-an-address",
+            "Delivered-To: <a@x.example> trailing",
+            "Delivered-To: a b@x.example",
+            "Delivered-To: undisclosed:;",
+        ] {
+            assert_eq!(
+                check(malformed),
+                OriginalRecipient::Malformed,
+                "{malformed}"
+            );
+        }
+        assert_eq!(
+            original_recipient(
+                b"\r\nDelivered-To: a@x.example\r\n",
+                ImapRecipientHeader::DeliveredTo
+            ),
+            OriginalRecipient::Missing,
+            "a field after the end of the header section is body"
         );
     }
 }

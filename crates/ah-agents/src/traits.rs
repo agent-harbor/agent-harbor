@@ -129,6 +129,19 @@ pub struct AgentLaunchConfig {
     /// out before launching whether an agent can be observed and its
     /// instructions carried.
     pub compaction: Option<crate::agent_compaction::CompactionLaunch>,
+
+    /// Install the agent notification channel's hook, which drains the
+    /// session's notification queue into the agent's context at each tool
+    /// call or model step (`specs/Agent-Notification-Channel.md` § "Tiers",
+    /// `native-hook`; [`crate::notification_capability::hook`]).
+    ///
+    /// Codex and Gemini CLI install it **only when** the reported agent
+    /// version is inside the range their hook contract was verified for
+    /// ([`crate::notification_capability::notification_capability`]); any
+    /// other version degrades — nothing is installed, and the session falls
+    /// back to the next tier — rather than assuming the contract holds. Every
+    /// other adapter **ignores this field**.
+    pub notification_hook: Option<crate::notification_capability::NotificationHookLaunch>,
 }
 
 /// A system prompt and the channel it travels on.
@@ -608,6 +621,7 @@ impl AgentLaunchConfig {
             skill_files: Vec::new(),
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
         }
     }
 
@@ -615,6 +629,16 @@ impl AgentLaunchConfig {
     /// instructions) as `launch` says.
     pub fn compaction(mut self, launch: crate::agent_compaction::CompactionLaunch) -> Self {
         self.compaction = Some(launch);
+        self
+    }
+
+    /// Install the notification hook as `launch` says (see
+    /// [`Self::notification_hook`]).
+    pub fn notification_hook(
+        mut self,
+        launch: crate::notification_capability::NotificationHookLaunch,
+    ) -> Self {
+        self.notification_hook = Some(launch);
         self
     }
 

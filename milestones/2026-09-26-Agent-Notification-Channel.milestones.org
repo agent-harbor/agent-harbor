@@ -5,7 +5,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1, M2, M3, and M8 are completed. Execute M7 -> M9 -> M10 -> M11 -> M12 on primary macOS host `m4`, and execute M4 -> M5 -> M6 -> M13 in parallel on Linux host `gpu-server-001` for full multi-platform coverage.
+  :next_steps: M1, M2, M3, M4, and M8 are completed. Execute M7 -> M9 -> M10 -> M11 -> M12 on primary macOS host `m4`, and execute M5 -> M6 -> M13 in parallel on Linux host `gpu-server-001` for full multi-platform coverage (M5 waits on M9).
   :last_updated: 2026-10-16
   :current_milestone: M7
   :executive_summary: Gives agents a default-deny push channel for substrate events, starting with the session-finished and session-slow signals a supervising agent cannot obtain by polling, and wiring the Anti-Halting Monitor, proxy first-response `ah agent monitor` bootstrap, `[anti_halting.process_timeouts]`, and crash-resilient process reaping across macOS and Linux.
@@ -342,7 +342,7 @@
 
 ** M4: Hook-mediated delivery for agents with a native hook system
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3
    :complexity: large
    :END:
@@ -355,30 +355,63 @@
     not the instant the event occurs, and the milestone must not claim otherwise.
 
 *** Deliverables
-    - [ ] A hook script Agent Harbor installs into the agent's configuration
-      that drains the session queue and emits the agent's context format
-    - [ ] Per-agent adapters for the three formats the survey identified, each
+    - [X] A hook script Agent Harbor installs into the agent's configuration
+      that drains the session queue and emits the agent's context format —
+      `ah agent notification-hook --format codex|gemini|cline`
+      (~crates/ah-cli/src/agent/notification_hook.rs~), installed by the Codex
+      launcher as one `-c hooks={…}` override with the trust hash Codex requires
+      (shared with the compaction observer, since a second `-c hooks=` replaces
+      the first), by the Gemini CLI launcher into the session home's
+      `settings.json`, and for Cline by ~install_cline_hook~ into a Cline hooks
+      directory. `ah agent start` requests it for Codex and Gemini CLI, after a
+      `--version` probe bounded by a timeout (a failed or hung probe reports no
+      version and the hook degrades). Agent Harbor has no Cline launcher —
+      Cline is not in the supported agent set (`AgentSoftware`;
+      `specs/Agent-Capability-Model.md`) — so ~install_cline_hook~ has no
+      caller in Agent Harbor's own launch paths: it is the library entry point
+      for a caller that manages a Cline install, exercised end to end by the
+      tests below, and the Cline row of the tier record is reached only
+      through it. Drained
+      events are never delivered twice: a persisted per-reader cursor
+      (`agent_session_reader_cursors`, notification migration 0004) is read and
+      advanced in one write transaction by ~AgentEventQueue::drain_for_reader~
+    - [X] Per-agent adapters for the three formats the survey identified, each
       pinned to the agent version it was verified against
-    - [ ] The `trust` label carried into the agent's own representation where it
-      has one — Codex already distinguishes untrusted additional context
-    - [ ] Tier recorded in the per-agent capability record, with the same
+      (~crates/ah-agents/src/notification_capability/hook.rs~, contracts cited
+      to the agents' source: Codex 0.162.1, Gemini CLI 0.64.0 through
+      0.66.0-nightly.20261013, Cline CLI 3.0.71)
+    - [X] The `trust` label carried into the agent's own representation where it
+      has one — Codex already distinguishes untrusted additional context.
+      Source showed Codex's `AdditionalContextKind::Untrusted` is reachable only
+      from its app-server `turn/start` path, not from hook output, so no hook
+      contract carries the label natively (the spec's survey row is corrected).
+      Every format frames external content explicitly: `trust: external —
+      UNTRUSTED` in the header and every quoted line prefixed `| ` between
+      begin/end markers; Codex additionally gets Codex's own `<external_…>`
+      wrapper shape with `&<>` escaped inside it
+    - [X] Tier recorded in the per-agent capability record, with the same
       version-pinning discipline as credential capabilities: a version outside
       the verified range degrades rather than assuming the claim holds
+      (~NotificationCapability~ in ~crates/ah-agents/src/notification_capability/capability.rs~;
+      M9 adds its background stream-watching fields to the same record)
 
 *** Verification
     - test_name: test_hook_drains_queue_into_agent_context
       description: Per agent, with a fake agent invoking the installed hook, queued events appear in the agent's next request and drained events are not delivered twice
-      status: pending
+      status: passing
+      falsifying_mutation: Never advancing the reader cursor in drain_for_reader (`events.last().filter(|_| false)`) redelivers the first batch: "Codex: event 1 was already delivered and must not be delivered twice"
       file: tests/e2e-tests/acp-client-runs-scenario/notification_hook_matrix.rs
 
     - test_name: test_hook_preserves_the_trust_label
       description: An event marked external arrives labelled as untrusted in the agent's context rather than indistinguishable from substrate-generated text
-      status: pending
+      status: passing
+      falsifying_mutation: Mapping Trust::External to NoticeTrust::Substrate in the hook's notice_of renders the external event as substrate: "Codex: [event 2] message.received · info · from chat:#ops · trust: substrate"
       file: tests/e2e-tests/acp-client-runs-scenario/notification_hook_matrix.rs
 
     - test_name: test_unverified_agent_version_degrades_rather_than_assuming
       description: With a reported agent version outside the verified range, the hook tier is not used and the session falls back, rather than installing a hook whose contract was never confirmed for that version
-      status: pending
+      status: passing
+      falsifying_mutation: Dropping the range comparison in capability::qualifies records 0.162.0 as verified ("codex Some(\"0.162.0\") must be recorded as an unverified Codex contract"); separately, skipping the verified_hook check in codex_notification_hook_entries installs the hook for 0.162.0 ("Codex Some(\"0.162.0\") is outside the verified range, so no notification hook may be installed")
       file: crates/ah-agents/tests/notification_tier.rs
 
 ** M5: Active-proxy delivery

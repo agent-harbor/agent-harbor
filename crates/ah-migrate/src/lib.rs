@@ -2497,6 +2497,13 @@ const SERVING_ALLOWED: &[&str] = &[
     // inbound message API").
     "AH_INBOUND_EMAIL_KEYS",
     "AH_INBOUND_EMAIL_REVOKED_KEY_IDS",
+    // Self-hosted inbound backends (Communication-Channels.md "IMAP source",
+    // "Relay webhooks"): the catch-all mailbox password and the relay
+    // providers' webhook secrets (SendGrid's is a signature public key).
+    "AH_INBOUND_EMAIL_IMAP_PASSWORD",
+    "AH_INBOUND_EMAIL_MAILGUN_SIGNING_KEY",
+    "AH_INBOUND_EMAIL_POSTMARK_BASIC_AUTH",
+    "AH_INBOUND_EMAIL_SENDGRID_VERIFICATION_KEY",
     // Seals login mail held for a pending login in the serving database
     // (Communication-Channels.md "Held mail is encrypted"); every replica
     // holds the same key.

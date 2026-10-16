@@ -1658,21 +1658,52 @@ address-template = "agents+{slug}.{purpose}@example.com"
   the domain is a plain DNS name without placeholders. Templates are case-insensitive and
   normalised to lowercase. Anything else is refused when the template is parsed.
 
-Two further keys tune the server's provider-neutral inbound message API
+Three further keys tune the server's provider-neutral inbound message API
 (`POST /api/v1/inbound-email/messages`, [Communication-Channels.md §"The inbound
 message API"](Communication-Channels.md#inbound-email-agent-mailboxes)). The server
 reads the whole section from its own TOML file (`ah-rest-server --config`) and refuses
 to start when a value is out of range:
 
-| Key                                      | Type    | Purpose                                                                                       | Default           |
-| ---------------------------------------- | ------- | --------------------------------------------------------------------------------------------- | ----------------- |
-| `inbound-email.max-message-bytes`        | integer | Largest raw message the API accepts; larger requests are answered `413`. 65536 to 104857600.  | 26214400 (25 MiB) |
-| `inbound-email.signature-window-seconds` | integer | How far a request's signature timestamp may be from the server clock, either way. 30 to 3600. | 300               |
+| Key                                         | Type    | Purpose                                                                                                                                                                              | Default           |
+| ------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------- |
+| `inbound-email.max-message-bytes`           | integer | Largest raw message the API accepts; larger requests are answered `413`. 65536 to 104857600.                                                                                         | 26214400 (25 MiB) |
+| `inbound-email.signature-window-seconds`    | integer | How far a request's signature timestamp may be from the server clock, either way. 30 to 3600.                                                                                        | 300               |
+| `inbound-email.adapter-requests-per-minute` | integer | Front-door rate limit of one adapter key on the API (requests naming a configured, unrevoked key with a fresh timestamp); other requests keep the per-client-IP limit. 1 to 1000000. | 3000              |
 
-The adapter keys that sign requests to the API, and the key that encrypts login mail
-held for a pending login, are secrets and are **not** configuration keys: the server
-reads them from its runtime-secret environment (`AH_INBOUND_EMAIL_KEYS`,
-`AH_INBOUND_EMAIL_REVOKED_KEY_IDS`, `AH_INBOUND_LOGIN_MAIL_KEY`; see Communication-Channels.md).
+A self-hosted deployment may also have the server poll a dedicated catch-all mailbox
+of its mail domain over IMAP ([Communication-Channels.md §"IMAP source"](Communication-Channels.md#inbound-email-agent-mailboxes);
+setup in [docs/operations/inbound-email-self-hosted.md](../docs/operations/inbound-email-self-hosted.md)).
+The `[inbound-email.imap]` table (`InboundEmailImapConfig`; `deny_unknown_fields`)
+needs an address template, and the server refuses to start when it is invalid:
+
+| Key                                        | Type    | Purpose                                                                                                                                         | Default                   |
+| ------------------------------------------ | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
+| `inbound-email.imap.host`                  | string  | IMAP server host name (required)                                                                                                                | none                      |
+| `inbound-email.imap.username`              | string  | Login of the catch-all mailbox (required)                                                                                                       | none                      |
+| `inbound-email.imap.port`                  | integer | IMAP port                                                                                                                                       | 993 with TLS, 143 without |
+| `inbound-email.imap.tls`                   | boolean | Implicit TLS (IMAPS), verified against the system trust store; `false` only for a local server or TLS proxy                                     | `true`                    |
+| `inbound-email.imap.mailbox`               | string  | Folder to poll                                                                                                                                  | `INBOX`                   |
+| `inbound-email.imap.recipient-header`      | string  | Trace header naming the original envelope recipient (topmost occurrence only): `delivered-to`, `x-original-to`, `envelope-to`, `x-forwarded-to` | `delivered-to`            |
+| `inbound-email.imap.poll-interval-seconds` | integer | Seconds between polls. 5 to 3600.                                                                                                               | 30                        |
+
+```toml
+[inbound-email]
+address-template = "{slug}.{purpose}@ah.example.com"
+
+[inbound-email.imap]
+host = "imap.gmail.com"
+username = "catchall@mailhost.example.com"
+```
+
+The adapter keys that sign requests to the API, the key that encrypts login mail
+held for a pending login, the IMAP mailbox password and the relay providers' webhook
+secrets are secrets and are **not** configuration keys: the server reads them from its
+runtime-secret environment (`AH_INBOUND_EMAIL_KEYS`, `AH_INBOUND_EMAIL_REVOKED_KEY_IDS`,
+`AH_INBOUND_LOGIN_MAIL_KEY`, `AH_INBOUND_EMAIL_IMAP_PASSWORD`,
+`AH_INBOUND_EMAIL_MAILGUN_SIGNING_KEY`, `AH_INBOUND_EMAIL_SENDGRID_VERIFICATION_KEY`
+(a signature public key, configured with the secrets),
+`AH_INBOUND_EMAIL_POSTMARK_BASIC_AUTH`; see Communication-Channels.md). A relay
+provider's endpoint is enabled by its secret.
 
 ### `[general]` / TUI keys and `[keymap]`
 

@@ -562,11 +562,12 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =d3411f17bc40b443af3f0ce1a9fe96c5f3a4e02c=.
-      (2026-10-16: the gitlink moves to =d3411f1=, platform M26 unit 6 on top
-      of =fe204ea=. The lock and the three contract oracles moved with it in
-      =ba86d7e6a=, which left this record at =fe204ea=; the record now
-      follows them.)
+      reviewed platform commit =b6346c1068d70cc6dec7f7b80fa53c8aa9bd5cf7=.
+      (2026-10-16: the gitlink moves to =b6346c1=, the platform lock refresh
+      for the 0.6.12 version bump, on top of =d3411f1= (M26 unit 6); the
+      lock, the three contract oracles and this record move with it.)
+      (2026-10-16: the gitlink had moved through =d3411f1= with the lock and
+      the three contract oracles, while this record still named =fe204ea=.)
       (2026-10-16: the gitlink had moved to =fe204ea=, which merges =d2a63d6=
       with platform agents at =8ad881e=, the pin of origin/agents; the
       lock, the three contract oracles and this record move with it.)
@@ -722,7 +723,7 @@
       The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-shtsHzJrfxQghclStEiE7TZR8MznUYcQ+3tHjambM1c== with lastModified =1792130839=.
+      reviewed platform lock NAR =sha256-Jm6AYk8Q792AY7fYFp245erAiOSa6qdbuiljMdY7BaI== with lastModified =1792138699=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).

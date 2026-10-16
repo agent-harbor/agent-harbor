@@ -4054,15 +4054,14 @@ impl DefaultServerDependencies {
         // the serving database (like the enrollment JTI store), so replicas
         // sharing it share replay protection. A malformed `[inbound-email]`
         // section refuses startup rather than running with surprising limits.
-        let inbound_email = Arc::new(
-            crate::inbound_email::InboundEmailApi::from_config(
-                &config.inbound_email,
-                config.inbound_email_keys.clone(),
-                Arc::clone(&db),
-            )
-            .map_err(anyhow::Error::msg)
-            .context("configuring the inbound message API")?,
-        );
+        let inbound_email = crate::inbound_email::InboundEmailApi::from_config(
+            &config.inbound_email,
+            config.inbound_email_keys.clone(),
+            config.inbound_email_relay.clone(),
+            Arc::clone(&db),
+        )
+        .map_err(anyhow::Error::msg)
+        .context("configuring the inbound message API")?;
         // Inbound Email M3: the login mailboxes keep their registry, pending
         // logins and (sealed) held login mail in the serving database, so
         // every replica sharing it receives mail for logins any replica

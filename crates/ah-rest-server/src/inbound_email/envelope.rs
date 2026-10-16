@@ -174,6 +174,10 @@ pub enum RecipientRoute {
     ForeignDomain,
     /// The deployment has no inbound mailboxes configured.
     Unconfigured,
+    /// The source could not name an original recipient: a message in the IMAP
+    /// catch-all mailbox without the configured recipient header, or whose
+    /// topmost one is not a single address. Never routed anywhere else.
+    Missing,
 }
 
 impl EnvelopeRecipient {
@@ -194,6 +198,26 @@ impl EnvelopeRecipient {
             route,
         }
     }
+
+    /// A recipient the source could not determine ([`RecipientRoute::Missing`]);
+    /// it is dropped and audited by purpose dispatch.
+    pub fn missing() -> Self {
+        Self {
+            address: String::new(),
+            route: RecipientRoute::Missing,
+        }
+    }
+}
+
+/// Check a recipient a source reported (a relay provider's envelope field) the
+/// way `X-AH-Envelope-To` values are checked: a single plausible
+/// `local@domain` of at most [`MAX_ENVELOPE_ADDRESS_LEN`] octets without
+/// whitespace or control characters.
+pub fn check_source_recipient(address: &str) -> Result<(), &'static str> {
+    if address.chars().any(char::is_control) {
+        return Err("contains control characters");
+    }
+    validate_address(address)
 }
 
 /// The header value as text: valid UTF-8 with no control characters, minus
