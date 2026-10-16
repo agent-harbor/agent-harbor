@@ -58,7 +58,12 @@ impl Drop for TestLog {
     fn drop(&mut self) {
         if std::thread::panicking() {
             let size = self.file.metadata().map(|m| m.len()).unwrap_or(0);
-            eprintln!("test log: {} ({size} bytes)", self.path.display());
+            // A failing test names its log on stderr, the one place nextest
+            // shows; the logging guideline's ban is for product code.
+            #[allow(clippy::disallowed_methods)]
+            {
+                eprintln!("test log: {} ({size} bytes)", self.path.display());
+            }
         }
     }
 }
