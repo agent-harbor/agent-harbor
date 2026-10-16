@@ -313,6 +313,7 @@ impl AgentStartArgs {
             role_without_extras: Vec::new(),
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: vec![],
+            monitor_bootstrap: None,
             no_record: true,
             no_monitoring: false,
             no_viewer: true,

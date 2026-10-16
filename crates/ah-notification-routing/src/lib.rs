@@ -33,6 +33,7 @@ pub mod agent_event_pointer;
 pub mod agent_event_queue;
 pub mod agent_session_anti_halting;
 pub mod agent_session_inbound;
+pub mod agent_session_presence;
 pub mod agent_session_producers;
 pub mod agent_session_records;
 pub mod agent_session_workflow;
@@ -71,6 +72,9 @@ pub use agent_session_inbound::{
     notification_reply_command, notification_responded_event, notification_responded_kind,
     publish_response_to_raising_session, raising_session, register_inbound_message_producers,
     session_delivery_command,
+};
+pub use agent_session_presence::{
+    MONITOR_PRESENCE_HEARTBEAT, MONITOR_PRESENCE_TTL, MONITOR_READER, MonitorPresence,
 };
 pub use agent_session_producers::{
     AgentSessionProgress, ArtifactName, ArtifactNameError, ConfirmationClaim, ConfirmationRefusal,

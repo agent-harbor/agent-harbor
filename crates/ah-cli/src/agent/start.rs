@@ -382,6 +382,91 @@ pub(crate) async fn probe_agent_version(
     }
 }
 
+/// The capability-record agent type of `agent`, for the agents that have one.
+fn notification_agent_type(agent: AgentSoftware) -> Option<ah_core::AgentType> {
+    use ah_core::AgentType;
+    Some(match agent {
+        AgentSoftware::Claude => AgentType::ClaudeCode,
+        AgentSoftware::Codex | AgentSoftware::CloudCodex => AgentType::Codex,
+        AgentSoftware::Gemini => AgentType::Gemini,
+        AgentSoftware::Qwen => AgentType::Qwen,
+        AgentSoftware::Opencode => AgentType::OpenCode,
+        AgentSoftware::Goose => AgentType::Goose,
+        AgentSoftware::Grok => AgentType::Grok,
+        AgentSoftware::Copilot => AgentType::Copilot,
+        AgentSoftware::AntiGravity => AgentType::AntiGravity,
+        _ => return None,
+    })
+}
+
+/// The first-response `ah agent monitor` bootstrap for this launch (Agent
+/// Notification Channel M9, `native-stream`;
+/// `specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
+/// bootstrap"), or `None` when the session will not get one.
+///
+/// It needs all of: an LLM API proxy in the session's path (`proxied` — the
+/// bootstrap is the proxy's), an agent whose capability record verifies a
+/// background stream-watching tool for the version it reports, the session
+/// binding (`binding`, from [`notification_hook_binding`]: the session id and
+/// the absolute daemon database, which the environment scrub would otherwise
+/// hide from the monitor), and this `ah` (`ah_binary`) for the command.
+///
+/// The agent's `--version` is probed only for an agent that has a verified
+/// row at all and only when proxied, so a launch the bootstrap cannot apply to
+/// pays nothing. A failed or timed-out probe reports no version, and an
+/// unreported version degrades — logged with the record's reason — rather than
+/// assuming the contract holds. `probed_version` lets a caller that already
+/// probed (the notification hook) skip the second run.
+pub(crate) async fn monitor_bootstrap_for_launch(
+    agent: AgentSoftware,
+    executor: &dyn AgentExecutor,
+    ah_binary: Option<PathBuf>,
+    binding: Option<&ah_agents::notification_capability::HookBinding>,
+    proxied: bool,
+    probed_version: Option<Option<String>>,
+) -> Option<ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec> {
+    use ah_agents::notification_capability::{
+        VERIFIED_STREAM_WATCH_TOOLS, monitor_bootstrap_spec, notification_capability,
+    };
+    if !proxied {
+        return None;
+    }
+    let agent_type = notification_agent_type(agent)?;
+    let key = ah_agents::agent_compaction::capability::agent_key(&agent_type);
+    if !VERIFIED_STREAM_WATCH_TOOLS.iter().any(|row| row.agent == key) {
+        return None;
+    }
+    let (Some(binding), Some(ah_binary)) = (binding, ah_binary) else {
+        tracing::info!(
+            component = "ah-cli",
+            operation = "monitor_bootstrap",
+            agent = executor.name(),
+            "no session binding or ah binary for the ah agent monitor bootstrap; the session \
+             is not bootstrapped"
+        );
+        return None;
+    };
+    let version = match probed_version {
+        Some(version) => version,
+        None => probe_agent_version(executor, AGENT_VERSION_PROBE_TIMEOUT).await,
+    };
+    let capability = notification_capability(&agent_type, version.as_deref());
+    let ledger = crate::agent_launchers::request_capture_out_dir(agent, binding.session_id())
+        .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE);
+    let spec = monitor_bootstrap_spec(&capability, &ah_binary, binding, Some(ledger));
+    if spec.is_none() {
+        tracing::info!(
+            component = "ah-cli",
+            operation = "monitor_bootstrap",
+            agent = executor.name(),
+            reason = capability.stream_degradation().unwrap_or_default(),
+            "the agent's background stream-watching tool is not verified for this version; \
+             the session is not bootstrapped"
+        );
+    }
+    spec
+}
+
 /// Every agent `ah agent start` can run locally — for the questions that are
 /// about all of them at once, such as which configuration directories hold
 /// credentials a branch view must leave live
@@ -2343,6 +2428,15 @@ pub struct AgentStartArgs {
     #[arg(skip)]
     pub extra_mcp_servers: Vec<ah_domain_types::mcp::McpServerConfig>,
 
+    /// The first-response `ah agent monitor` bootstrap resolved for this
+    /// launch (Agent Notification Channel M9; [`monitor_bootstrap_for_launch`]),
+    /// handed to the LLM API proxy the session's traffic passes: the
+    /// transparent-capture wrapper's `--monitor-bootstrap`, or a managed proxy
+    /// session's `monitor_bootstrap`. Resolved by `run` before the environment
+    /// scrub, not a flag.
+    #[arg(skip)]
+    pub monitor_bootstrap: Option<ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec>,
+
     /// Disable AHR session recording (recording is ON by default for launcher commands).
     ///
     /// When set, the agent runs directly without being wrapped in an `ah agent record`
@@ -3138,8 +3232,13 @@ impl AgentStartArgs {
         // The version `notification_hook_launch` already probed for this
         // launch, if it did; request capture reuses it below rather than
         // running the agent's `--version` a second time.
-        let probed_version =
-            config.notification_hook.as_ref().map(|hook| hook.agent_version.clone());
+        let probed_version = config
+            .notification_hook
+            .as_ref()
+            .map(|hook| hook.agent_version.clone())
+            .or_else(|| {
+                self.monitor_bootstrap.as_ref().map(|spec| Some(spec.agent_version.clone()))
+            });
         let mut prepared = agent.prepare_launch(config).await?;
         if !capture_requested {
             return Ok((prepared, false));
@@ -3214,6 +3313,12 @@ impl AgentStartArgs {
                 "Request capture was requested but no transparent capture wrapper was available"
             );
             return Ok((prepared, false));
+        };
+        // Agent Notification Channel M9: the wrapper's MITM is the proxy this
+        // session's traffic passes, so it carries the monitor bootstrap.
+        let proxy_args = match &self.monitor_bootstrap {
+            Some(spec) => crate::agent_launchers::with_monitor_bootstrap_args(proxy_args, spec),
+            None => proxy_args,
         };
 
         let mut wrapper = tokio::process::Command::new(proxy_program);
@@ -5958,20 +6063,21 @@ impl AgentStartArgs {
         // credentials. This is required for local and remote proxy launches.
         let mut config = self.build_agent_config(agent_software, &resolved_credentials).await?;
 
+        // The session's notification readers are bound to it here, while
+        // `AH_HOME` and `AH_DAEMON_DB_PATH` still name its database: the scrub
+        // below removes them from the agent, so a reader that looked for them
+        // would find nothing on most launch paths.
+        let session_binding = self.bind_launch_session(
+            &config,
+            super::monitor::session_database_path(),
+            &super::monitor::authenticated_org(),
+        );
+
         // Agent notification channel M4 (`native-hook`): for an agent with a
         // hook contract, ask its adapter to install the notification hook.
         // The adapter installs it only for an agent version the contract was
         // verified against, so the version is detected here and handed over.
         //
-        // The hook is bound to this session here, while `AH_HOME` and
-        // `AH_DAEMON_DB_PATH` still name its database: the scrub below removes
-        // them from the agent, so a hook that looked for them would find
-        // nothing on most launch paths.
-        let hook_binding = notification_hook_binding(
-            self.session_id.as_deref(),
-            super::monitor::session_database_path(),
-            &super::monitor::authenticated_org(),
-        );
         // The hook's drain advances a cursor in the daemon database, a write a
         // sandbox may deny the agent (the static Linux posture always does).
         // So a launch that builds a Linux local sandbox — and spawns and
@@ -5993,37 +6099,52 @@ impl AgentStartArgs {
         // over binding one here (`crate::notification_drain`, "Hosted by the
         // launcher that builds the sandbox"). Read before the scrub below
         // removes the hand-off names from the agent.
-        let inherited_drain_socket = hook_binding.as_ref().and_then(|binding| {
+        let inherited_drain_socket = session_binding.as_ref().and_then(|binding| {
             crate::notification_drain::inherited_endpoint(binding.session_id(), |name| {
                 std::env::var(name).ok()
             })
         });
-        let hook_binding = match inherited_drain_socket.as_deref() {
-            Some(socket) => reuse_inherited_drain_endpoint(hook_binding, socket),
-            None => hook_binding,
+        let session_binding = match inherited_drain_socket.as_deref() {
+            Some(socket) => reuse_inherited_drain_endpoint(session_binding, socket),
+            None => session_binding,
         };
         #[cfg(target_os = "linux")]
-        let (hook_binding, notification_drain_endpoint) = if inherited_drain_socket.is_none()
+        let (session_binding, notification_drain_endpoint) = if inherited_drain_socket.is_none()
             && self.sandbox
             && self.sandbox_type == "local"
             && matches!(agent_software, AgentSoftware::Codex | AgentSoftware::Gemini)
         {
-            bind_notification_drain_endpoint(hook_binding)
+            bind_notification_drain_endpoint(session_binding)
         } else {
-            (hook_binding, None)
+            (session_binding, None)
         };
         if let Some(hook) = notification_hook_launch(
             agent_software,
             agent.as_ref(),
             std::env::current_exe().ok(),
-            hook_binding,
+            session_binding.clone(),
         )
         .await
         {
             config = config.notification_hook(hook);
         }
 
-        self.apply_reporting_launch_config(&config);
+        // Agent notification channel M9 (`native-stream`): for an agent whose
+        // background stream-watching tool is verified, the LLM API proxy the
+        // session passes starts `ah agent monitor` under that tool on the
+        // first request. Resolved here, while the binding is at hand; handed
+        // to the proxy below (managed proxy) or by the capture wrapper.
+        let proxied = self.llm_api_proxy_url.is_some()
+            || self.request_capture_should_wrap_agent(agent_software);
+        self.monitor_bootstrap = monitor_bootstrap_for_launch(
+            agent_software,
+            agent.as_ref(),
+            std::env::current_exe().ok(),
+            session_binding.as_ref(),
+            proxied,
+            config.notification_hook.as_ref().map(|hook| hook.agent_version.clone()),
+        )
+        .await;
 
         // Handle LLM API proxy configuration.
         if let Some(proxy_url) = &self.llm_api_proxy_url {
@@ -6672,7 +6793,7 @@ impl AgentStartArgs {
                     ipc_endpoint_dirs.push(endpoint.socket_dir().to_path_buf());
                 }
                 // The notification hook's drain endpoint, bound before the
-                // hook was installed (see where `hook_binding` is computed).
+                // hook was installed (see where `session_binding` is computed).
                 // Without its directory the hook inside cannot connect, falls
                 // back to the database, and in a static posture that write is
                 // denied.
@@ -7445,7 +7566,10 @@ impl AgentStartArgs {
             ],
             "model_mappings": model_mappings,
             "default_provider": provider_name,
-            "auto_switch_enabled": auto_switch_enabled
+            "auto_switch_enabled": auto_switch_enabled,
+            // Agent Notification Channel M9: the proxy bootstraps `ah agent
+            // monitor` on this session's first request (`null`: it does not).
+            "monitor_bootstrap": self.monitor_bootstrap
         });
 
         let response = client
@@ -9038,6 +9162,25 @@ impl AgentStartArgs {
     /// diverge between the launch path and the management commands.
     fn extras_store_roots(&self) -> Vec<PathBuf> {
         crate::extras::extras_store_roots()
+    }
+
+    /// Adopt the session this launch runs as, then bind the session's
+    /// notification readers (the M4 hook, the M9 monitor bootstrap) to it
+    /// ([`notification_hook_binding`]).
+    ///
+    /// The order is the point. Sub-session reporting may have minted this
+    /// launch a session of its own — a nested launch that inherited its
+    /// parent's `AH_SESSION_ID` gets a new id in `config` — and a binding made
+    /// before adopting it would name the parent: the child agent's hook would
+    /// drain, and its monitor would stream, the parent's queue.
+    fn bind_launch_session(
+        &mut self,
+        config: &AgentLaunchConfig,
+        database: anyhow::Result<PathBuf>,
+        tenant: &str,
+    ) -> Option<ah_agents::notification_capability::HookBinding> {
+        self.apply_reporting_launch_config(config);
+        notification_hook_binding(self.session_id.as_deref(), database, tenant)
     }
 
     /// Bind the durable artifact subtree on every sandbox path before entry.

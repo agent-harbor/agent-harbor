@@ -5,9 +5,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1, M2, M3, M4, M7, and M8 are completed. Execute M9 -> M10 -> M11 -> M12 on primary macOS host `m4` (M10 instantiates the Anti-Halting Monitor and attaches M7's `LadderEventForwarder` / `AntiHaltingChannel`; M11 sets each conclusion's `StallDelivery` from `[anti_halting.process_timeouts]`), and execute M5 -> M6 -> M13 in parallel on Linux host `gpu-server-001` for full multi-platform coverage (M5 waits on M9).
+  :next_steps: M1, M2, M3, M4, M7, M8, and M9 are completed. Execute M10 -> M11 -> M12 on primary macOS host `m4` (M10 instantiates the Anti-Halting Monitor and attaches M7's `LadderEventForwarder` / `AntiHaltingChannel`; M11 sets each conclusion's `StallDelivery` from `[anti_halting.process_timeouts]`, resolving `mode = "auto"` against M9's `NotificationCapability::acts_during_foreground_command`), and execute M5 -> M6 -> M13 in parallel on Linux host `gpu-server-001` for full multi-platform coverage (M5's proxy note composes with M9's fold of synthesized turns in `crates/llm-api-proxy/src/monitor_bootstrap.rs`).
   :last_updated: 2026-10-16
-  :current_milestone: M9
+  :current_milestone: M10
   :executive_summary: Gives agents a default-deny push channel for substrate events, starting with the session-finished and session-slow signals a supervising agent cannot obtain by polling, and wiring the Anti-Halting Monitor, proxy first-response `ah agent monitor` bootstrap, `[anti_halting.process_timeouts]`, and crash-resilient process reaping across macOS and Linux.
   :END:
 
@@ -835,7 +835,7 @@
 
 ** M9: Proxy first-response `ah agent monitor` bootstrap and notification capability model
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :complexity: medium
    :END:
@@ -847,31 +847,156 @@
     declares a background stream-watching tool.
 
 *** Deliverables
-    - [ ] Per-agent version-pinned capability record (`NotificationCapability` in
+    - [X] Per-agent version-pinned capability record (`NotificationCapability` in
       `crates/ah-agents/`, following `agent_compaction::capability`) declaring:
       (a) the agent harness's background stream-watching tool schema (e.g. Claude
       Code `Bash` with `run_in_background: true`), and (b) whether the agent can
       receive and act on `ah agent monitor` output while a foreground command is
-      in flight
-    - [ ] Proxy first-response monitor bootstrap in `crates/llm-api-proxy/`:
+      in flight. M4's record was extended rather than duplicated: `StreamTier`
+      (`Verified` / `Unverified` / `Absent`) beside `HookTier`, from
+      `VERIFIED_STREAM_WATCH_TOOLS` (`crates/ah-agents/src/notification_capability/capability.rs`),
+      with `NotificationCapability::verified_stream_tool`, `stream_degradation`,
+      `acts_during_foreground_command` (field (b), what M11's `mode = "auto"`
+      resolves against) and `delivery_tier` preferring `native-stream` ahead of
+      `native-hook` for a proxied session. Survey (evidence strings in the table):
+      `Bash run_in_background` does **not** qualify — claude-code 2.1.272 notifies
+      only when the command exits, interim output must be polled — so the verified
+      facility is Claude Code's `Monitor` tool, read from the embedded JS of the
+      claude-code 2.1.272 binary the dev shell pins (each stdout line becomes a
+      `<task-notification>` folded in after the running tool batch, at turn start,
+      or by starting a turn when idle; input `description`, `command`,
+      `timeout_ms` ≤ 3600000, `persistent` in the session-length variant;
+      defaulted fields emitted as required), its contract strings scanned present
+      in all 115 claude-code builds 2.1.140–2.1.300 in the Nix store; verified
+      range 2.1.140..=2.1.300; (b) is `false` (events have priority `next`, only
+      `now` interrupts a turn). Codex (poll-only unified exec), Gemini CLI
+      (polling `read_background_output`), Qwen Code (`monitor` stops after ≤ 10
+      minutes of silence, turns stderr into events), opencode (no background tool)
+      and Copilot CLI (completion-only async bash) are recorded in
+      `UNQUALIFIED_STREAM_WATCH_TOOLS` with the reason, which the degradation log
+      prints. Version parsing and range checks moved to
+      `ah_domain_types::agent_version` so the launcher (`--version`) and the proxy
+      (`User-Agent`) compare versions identically; the bound command and the
+      per-session `MonitorBootstrapSpec` are built by
+      `crates/ah-agents/src/notification_capability/stream.rs`
+    - [X] Proxy first-response monitor bootstrap in `crates/llm-api-proxy/`:
       intercepts the initial LLM request of a session when no monitor is
       attached, synthesizes the assistant response (`"I'm working in Agent Harbor, so I must launch the event notification monitor."`
       plus the background tool call for `ah agent monitor`), lets the agent
       harness start the monitor and return `tool_result`, and forwards the next
       request to the upstream provider
-    - [ ] Audit ledger recording of the synthetic bootstrap turn per
-      `Active-Proxy.md`
+      (`crates/llm-api-proxy/src/monitor_bootstrap.rs`). Anthropic Messages SSE
+      (provider event grammar, tool input as `input_json_delta`) and JSON; no
+      capable agent uses the OpenAI wire formats (Qwen's `monitor` does not
+      qualify), so none is synthesized there. Wired into every production proxy
+      path: the transparent-capture MITM over HTTP/1.1 and HTTP/2
+      (`mitm.rs::apply_monitor_bootstrap`; `raw-tls-mitm-launch
+      --monitor-bootstrap`, with `--ah-session-id` now passed explicitly) and the
+      managed proxy (`LlmApiProxy::proxy_request`, `/prepare-session`
+      `monitor_bootstrap`, whose network-supplied ledger path is confined to an
+      absolute `synthesized-turns.jsonl` by
+      `monitor_bootstrap::check_requested_ledger_path`); the in-VM capture
+      listener only folds, because the in-VM executor binds no notification
+      queue to its agent (no `AH_SESSION_ID`, no daemon database), which the
+      spec's § "Proxy first-response monitor bootstrap" states as the
+      mechanism's scope together with unproxied sessions; `ah agent start`
+      resolves the spec from the record, probing `--version` only when a proxy is in the path and the agent has a
+      verified row (`start.rs::monitor_bootstrap_for_launch`). Request
+      qualification: `User-Agent` re-checked against the verified range per
+      request; the tool declared with a schema the contract fills and not
+      deferred; `tool_choice` permits it; no structured-output constraint;
+      conversation ends with a user turn — so Claude Code's tool-less title and
+      quota side requests pass untouched. At most once per session (atomic latch).
+      "No monitor attached" is a real signal: a session's **own** `ah agent
+      monitor` (its `AH_SESSION_ID` names the session it reads; the bound command
+      sets it) heartbeats its presence in `agent_session_reader_cursors` under
+      reader `monitor` (`ah_notification_routing::MonitorPresence`, 5 s heartbeat,
+      30 s TTL, withdrawn on exit), and the proxy reads it read-only; a
+      supervisor's monitor watching a child records nothing. The command is bound
+      to the session and database resolved before `ah agent start`'s scrub; the
+      binding is now computed after sub-session reporting adopts a minted child
+      session (`bind_launch_session`), which also fixes the M4 hook binding of a
+      nested launch to its parent's session. The synthesized turn is **folded**
+      out of every request sent upstream (removed, its tool result replaced by an
+      `[Agent Harbor]` note in the user turn) — required because a thinking-enabled
+      provider rejects or de-thinks an assistant tool turn without a signed
+      thinking block, and so the model is never shown Agent Harbor text as its own;
+      the fold is deterministic and keyed by the reserved id prefix, so every proxy
+      (including one without a bootstrap) sends the same append-only history
+    - [X] Audit ledger recording of the synthetic bootstrap turn per
+      `Active-Proxy.md` (`SynthesizedTurnLedger`:
+      `<capture dir>/synthesized-turns.jsonl`, `agent-harbor.synthesized-turn.v1`
+      records, `origin: agent_harbor_synthesized`, `provider_original: null`, the
+      exact delivered bytes and SHA-256, ids and tool input; one record for the
+      first fold of each turn; written before delivery — a turn that cannot be
+      recorded is not delivered; the response carries
+      `x-agent-harbor-synthesized: monitor-bootstrap` and the turn is never
+      emitted as an `LlmApiCall` or as expected tool use; `Active-Proxy.md`
+      § "Synthesized turns")
 
 *** Verification
     - test_name: test_proxy_first_response_bootstraps_ah_agent_monitor
-      description: On a session's first LLM request for a capable agent, the proxy short-circuits the upstream call, returns the synthetic assistant tool call to launch `ah agent monitor` in the background, and forwards the second request (carrying the tool_result) to the upstream provider
-      status: pending
+      description: On a session's first LLM request for a capable agent, the proxy short-circuits the upstream call, returns the synthetic assistant tool call to launch `ah agent monitor` in the background, and forwards the second request (carrying the tool_result) to the upstream provider. Through the real MITM against a fake upstream that records every request, with the spec resolved from the real capability record, for SSE over HTTP/1.1 and HTTP/2 and JSON: the upstream receives no request #1, the response parses under the provider's SSE grammar (or as a JSON message) into a complete Anthropic message (every response field, token usage) holding the bootstrap text plus a `Monitor` call whose input satisfies the declared schema, and the upstream receives exactly the folded request #2: every top-level field as sent, one user turn holding the prompt, the `[Agent Harbor]` note (command, harness answer, data-not-instructions, no second monitor, `--since` re-arm) and the harness's own text block, in that order
+      status: passing
+      falsifying_mutation: Forwarding instead of answering (`Interception::Respond(_response) => BootstrapStage::Forward(body)` in `apply_monitor_bootstrap`): "sse over HTTP/1.1: the synthesized response is marked as Agent Harbor's" left None right Some("monitor-bootstrap"); separately, putting the tool input in `content_block_start` instead of an `input_json_delta`: "sse over HTTP/1.1: invalid Anthropic SSE: a tool_use block must start with an empty input"; separately, merging the folded turns in the wrong order (`blocks.splice(0..0, moved)` instead of `blocks.extend(moved)` in `fold_synthesized_turns`): "sse over HTTP/1.1: the note must say \"[Agent Harbor] Agent Harbor started its event notification monitor\": <system-reminder>…"
       file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
 
     - test_name: test_unverified_or_non_streaming_agent_skips_bootstrap_cleanly
-      description: When the agent version is outside VERIFIED_VERSIONS or lacks a background stream-watching tool in its capability record, Request #1 is forwarded directly to the upstream provider without synthesizing a tool call
-      status: pending
+      description: When the agent version is outside VERIFIED_VERSIONS or lacks a background stream-watching tool in its capability record, Request #1 is forwarded directly to the upstream provider without synthesizing a tool call. Also when the requesting agent's User-Agent reports a version outside the range, when the request does not declare the tool, and when the tool is deferred behind tool search; request #1 reaches the upstream byte-for-byte and the ledger stays empty
+      status: passing
+      falsifying_mutation: Ignoring the per-request User-Agent check (`let _ = self.spec.requesting_agent_qualifies(user_agent);` in `MonitorBootstrap::plan`): "the requesting agent reports a version outside the range: nothing may be synthesized"; separately, dropping the range comparison in the record's `qualifies_range`: "claude-code 2.1.139 is below the verified range"
       file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+
+    - test_name: test_bootstrap_fires_at_most_once_per_session
+      description: Six concurrent qualifying first requests over a real daemon database (each awaits the presence query before the latch) yield exactly one synthesized turn and five forwarded requests; a later qualifying request is forwarded
+      status: passing
+      falsifying_mutation: Replacing the latch's compare-exchange with an unconditional store (`{ self.fired.store(true, Ordering::SeqCst); false }`): "exactly one concurrent first request is answered" left 4 right 1
+      file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+
+    - test_name: test_side_requests_are_not_hijacked
+      description: Claude Code's session-title and quota-probe side requests, concurrent with the first turn, reach the provider untouched; the main-loop request is the one bootstrapped
+      status: passing
+      file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+
+    - test_name: test_attached_monitor_suppresses_the_bootstrap
+      description: A fresh presence heartbeat from the session's own monitor means request #1 is forwarded; a stale one (older than the TTL), another session's, or another organization's does not suppress the bootstrap
+      status: passing
+      falsifying_mutation: Never consulting the database (`self.spec.database.as_deref().filter(|_| false)` in `monitor_attached`): "a fresh heartbeat: the bootstrap fires only when no monitor is attached" left true right false
+      file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+
+    - test_name: test_synthesized_turn_is_recorded_in_the_audit_ledger
+      description: The ledger holds one Agent Harbor-synthesized record with no provider original, byte-identical to the delivered body, then one fold record; the synthesized turn is never reported as an LLM API call while forwarded requests are
+      status: passing
+      falsifying_mutation: Skipping the ledger append in `MonitorBootstrap::fire`: "one record for the delivered turn" left 0 right 1
+      file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+
+    - test_name: test_a_proxy_without_a_bootstrap_still_folds_the_synthesized_turn
+      description: A proxy handed no bootstrap (restarted mid-session, resumed conversation) sends the provider byte-identically the same folded request as the proxy that synthesized the turn
+      status: passing
+      file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+
+    - test_name: test_managed_proxy_session_is_bootstrapped
+      description: The managed-proxy path (`LlmApiProxy::proxy_request` for a prepared session with a registered bootstrap) answers request #1 with valid SSE without contacting the provider and routes request #2 folded
+      status: passing
+      file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+
+    - test_name: test_harness_runs_the_synthesized_call_and_ah_agent_monitor_delivers_events
+      description: Higher layer. A fake Claude Code harness runs the synthesized `Monitor` call through a shell in the environment `ah agent start` leaves an agent (no AH_HOME, AH_DAEMON_DB_PATH or AH_SESSION_ID; database under a custom AH_HOME); the real `ah agent monitor` records presence, a restarted proxy therefore does not bootstrap again, request #2 goes upstream folded, a queued event reaches the harness as one stdout line, and the monitor exits cleanly and withdraws its presence when the session ends
+      status: passing
+      falsifying_mutation: Dropping the `AH_SESSION_ID=` prefix from `monitor_command` (the scrubbed monitor is then not the session's own reader): "the session's own monitor records its presence"
+      file: crates/ah-cli/tests/monitor_bootstrap_harness.rs
+
+    - test_name: test_only_a_sessions_own_monitor_records_its_presence
+      description: The real `ah agent monitor` streaming the session it runs inside records presence and withdraws it on exit; a supervisor's monitor following a launched session streams its events and records nothing
+      status: passing
+      falsifying_mutation: Recording presence for every monitor (`.or_else(|| Some(String::new()))` instead of the enclosing-session filter): "a supervisor watching a session it launched is not that session's monitor"
+      file: crates/ah-cli/tests/agent_monitor.rs
+
+    - test_name: a_nested_launch_binds_its_notification_readers_to_its_own_session
+      description: A nested launch minted its own session by sub-session reporting binds the hook and the monitor bootstrap to that session, not to the inherited parent
+      status: passing
+      falsifying_mutation: Binding before adopting the minted session in `bind_launch_session`: left "ses_parent" right "ses_child"
+      file: crates/ah-cli/src/agent/start_tests.rs
 
 ** M10: Wire `ah-hang-diag`, `ah-proc-inspect`, `ah-output-guard`, and `StallIncident` into `AntiHaltingMonitor` and `CommandTraceBridge`
    :PROPERTIES:

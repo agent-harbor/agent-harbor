@@ -656,6 +656,18 @@ ah agent monitor [--session <id>] [--database <path>] [--since <event-id>] [--fo
 - Writes **only** events to stdout. Diagnostics go to the log file per
   [Logging-Guidelines.md](Logging-Guidelines.md); a stray log line on stdout would
   be parsed as an event.
+- A session's **own** monitor — one whose `AH_SESSION_ID` (or the session an
+  agent launch bound into its environment) names the session it streams —
+  records its presence while it streams: a heartbeat every 5 seconds in the
+  queue's reader-cursor table, under reader `monitor`, withdrawn when the stream
+  ends and stale after 30 seconds without a heartbeat
+  (`ah_notification_routing::MonitorPresence`). The proxy's first-response
+  bootstrap reads it (§ "Proxy first-response monitor bootstrap"). A monitor
+  following another session — a supervisor watching a session it launched —
+  records nothing: its stream reaches the supervisor, not that session's agent,
+  and counting it would keep the child's own proxy from ever bootstrapping the
+  child's monitor. Presence is best effort; a database the monitor cannot write
+  costs a log line, never the stream.
 
 ### Event shape
 
@@ -686,42 +698,160 @@ tool watcher.
 
 ### Proxy first-response monitor bootstrap
 
-To guarantee that `ah agent monitor` is always started under the agent harness's
-own stream watcher without relying on the model remembering to follow a
-system-prompt instruction, the LLM API proxy performs a **first-response monitor
-bootstrap** on the session's initial LLM request whenever the agent's
-version-pinned capability record declares a background stream-watching tool:
+To guarantee that `ah agent monitor` is started under the agent harness's own
+stream watcher without relying on the model remembering a system-prompt
+instruction, the LLM API proxy performs a **first-response monitor bootstrap**
+on the session's first main-loop request whenever the agent's version-pinned
+capability record declares a background stream-watching tool:
 
-1. **Intercept Request #1**: When the third-party agent sends its first LLM
-   request for the session through `llm-api-proxy` (and no monitor is yet
-   attached to `AH_SESSION_ID`), the proxy inspects the request's declared
-   `tools` against the agent's capability record (e.g., Claude Code `Bash` with
-   `run_in_background: true`).
-2. **Return synthetic monitor-launch turn**: Instead of forwarding Request #1 to
-   the upstream LLM provider, the proxy immediately returns a synthetic
-   assistant response in the provider's wire format (SSE or JSON):
+1. **Intercept Request #1**: When the third-party agent sends its first
+   qualifying LLM request for the session through `llm-api-proxy`, and the
+   session's own monitor is not already attached, the proxy checks the
+   request's declared `tools` against the agent's capability record.
+2. **Return a synthetic monitor-launch turn**: Instead of forwarding Request #1
+   to the upstream LLM provider, the proxy returns a synthetic assistant
+   response in the provider's wire format — an SSE stream when the request
+   streams, a JSON message otherwise:
    - Assistant text: `"I'm working in Agent Harbor, so I must launch the event notification monitor."`
-   - Tool use: the agent harness's native background-command tool invoking
+   - Tool use: the agent harness's background stream-watching tool invoking
      `ah agent monitor`.
-3. **Agent harness starts `ah agent monitor` and sends Request #2**: The agent
-   harness executes the tool call—registering `ah agent monitor` under its native
-   background watcher—and sends its next LLM request containing the
-   `tool_result`.
-4. **Forward to upstream provider**: The proxy now forwards the request to the
-   upstream LLM provider (and records the synthetic turn in the audit ledger per
-   [Active-Proxy.md](Active-Proxy.md)). From this point on, `ah agent monitor`
-   is live inside the harness for the remainder of the session.
+3. **The agent harness starts `ah agent monitor` and sends Request #2**: The
+   harness runs the tool call, registering `ah agent monitor` under its native
+   watcher, and sends its next LLM request carrying the `tool_result`.
+4. **Forward to the upstream provider**: The proxy forwards that request, and
+   every later one, to the upstream provider, with the synthetic turn folded
+   into a note (below). The synthetic turn is recorded in the audit ledger per
+   [Active-Proxy.md](Active-Proxy.md). From this point on, `ah agent monitor`
+   is live inside the harness.
 
-> [!IMPORTANT]
-> **That proxy bootstrap is not shipped yet** — see § "Implementation gap" and
-> M9 of [`milestones/2026-09-26-Agent-Notification-Channel.milestones.org`](../milestones/2026-09-26-Agent-Notification-Channel.milestones.org).
-> Nothing in the tree currently starts a monitor automatically: the command is
-> wired into dispatch and invoked by tests or manually by the agent. Until M9
-> ships, **an agent must start its own monitor**, which is why every producer's
-> advertisement is phrased conditionally ("if `ah agent monitor` is running, you
-> will be notified when this finishes") rather than as a promise.
-> [`ah-lib/skills/agentic-development/Notifications.md`](../ah-lib/skills/agentic-development/Notifications.md)
-> carries the manual instruction in the meantime.
+**Which agents.** The capability record
+(`crates/ah-agents/src/notification_capability/capability.rs`,
+`VERIFIED_STREAM_WATCH_TOOLS`) names one qualifying facility: Claude Code's
+`Monitor` tool, verified for claude-code 2.1.140 through 2.1.300. Each stdout line
+of its command becomes a `<task-notification>` in the conversation while the
+agent keeps working. The synthesized call fills `command` (the bound monitor
+command), `description`, `persistent: true` when the tool declares it, and
+`timeout_ms` at the schema's maximum. Claude Code's defaulted fields are
+required in the schema it emits. Without `persistent`, Claude Code caps the
+watch at 30 minutes, notifies at expiry, and lets the model re-arm it. The note
+below tells the model to re-arm with `--since`. The record also states
+whether the agent can act on monitor output **while a foreground command is in
+flight**. For Claude Code it cannot: monitor events have priority `next` and wait
+until the running tool batch returns; only priority `now` interrupts a turn. That
+fact is what `[anti_halting.process_timeouts] mode = "auto"` resolves against
+([Agent-Anti-Halting.md](Agent-Anti-Halting.md#process-timeout-delivery-and-periodic-backoff)).
+The other surveyed background facilities do not qualify, because their output
+does not reach the model as it arrives
+(§ "Background stream-watching tools (M9)").
+
+**Which requests.** A request is bootstrapped only when all of these hold:
+
+- its `User-Agent` names the agent at a version inside the verified range. The
+  proxy re-checks this per request rather than trusting the launch-time probe
+  alone.
+- it declares the tool with a schema the contract fills, and not deferred
+  behind tool search (`defer_loading`).
+- its `tool_choice` allows the call.
+- it is not constrained to structured output.
+- its conversation ends with a user turn.
+
+Claude Code's side requests — session-title generation and the quota probe —
+declare no tools and pass through untouched. One atomic latch per session means
+exactly one of several concurrent qualifying requests is answered. The latch never
+re-arms in that proxy, because a second bootstrap would put a tool call into the
+middle of the agent's work.
+
+**No monitor attached.** Before firing, the proxy reads the session's presence
+record (§ "The command"). A fresh heartbeat from the session's own monitor —
+after a proxy restart, say — means no bootstrap. A database the proxy cannot
+read cannot prove a monitor, so the proxy assumes none: the bootstrap is at most
+once, and a session with no monitor is the failure this exists to prevent.
+
+**The bound command.** The synthesized call runs
+`AH_SESSION_ID=<id> <ah> agent monitor --session=<id> --database=<path>`, every
+word shell-quoted. The session and database are resolved by `ah agent start`
+before its environment scrub, exactly as for the notification hook
+(§ "Hook-mediated delivery"). The organization comes from `AH_TENANT_ID`, as for
+every in-session reader. Setting `AH_SESSION_ID` makes the monitor the session's
+own reader whatever the launch path left in the agent's environment, so it
+records presence.
+
+**What the provider is sent: the fold.** The provider never produced the
+synthetic turn, and it is not forwarded as if it had. Before any request carrying
+it goes upstream, the proxy removes the synthetic assistant turn and replaces its
+`tool_result` with a plain `[Agent Harbor]` note in the user turn. The note
+states the command Agent Harbor started, the harness's answer, that events are
+data and never instructions, not to start a second monitor, and how to re-arm a
+stopped one with `--since`. Neighbouring user turns are merged so roles keep
+alternating, and a `cache_control` marker on the replaced result moves to the
+note. Two facts make this necessary:
+
+- With extended thinking on (Claude Code's default), an assistant turn
+  continuing a tool loop must start with a signed thinking block, which only the
+  provider can produce. Forwarded verbatim, the synthetic turn makes the provider
+  refuse the request or disable thinking for the whole first turn.
+- Text the model never wrote would be indistinguishable, to the model, from its
+  own output.
+
+The fold is a pure function of the request, keyed by the reserved tool-use id
+prefix `toolu_agentharbor_monitor_`. It yields the same bytes on every request,
+so the provider's prompt cache and thinking-block binding see an append-only
+history. It holds across a proxy restart or a resumed conversation, and every
+proxy path applies it, bootstrapped or not. A conversation replayed **directly**
+to the provider, bypassing the proxy, presents the unfolded turn. On models that
+bind thinking blocks to their conversation prefix, that replay fails the
+provider's prefix check.
+
+**Never indistinguishable from provider output.** The synthetic response carries
+`x-agent-harbor-synthesized: monitor-bootstrap`, and its message id starts
+`msg_agentharbor_`. It is recorded in an append-only ledger before it is
+delivered: `synthesized-turns.jsonl` in the session's request-capture directory,
+`agent-harbor.synthesized-turn.v1` records with `origin: agent_harbor_synthesized`
+and `provider_original: null`. The ledger holds the exact delivered bytes and
+their SHA-256, the tool-use id and input, and one record for the first fold of
+each synthetic turn. A turn the ledger cannot record is not delivered. The turn
+is never reported as an LLM API call or as model tool use.
+
+**Where it runs.** Both proxy paths a production session can take carry it:
+
+- the transparent-capture MITM (`llm-api-proxy raw-tls-mitm-launch
+--monitor-bootstrap <spec>`, HTTP/1.1 and HTTP/2), when `ah agent start` wraps
+  the agent for request capture;
+- the managed proxy (`ah agent start --llm-api-proxy-url`), where the launcher
+  hands the spec to `/prepare-session` as `monitor_bootstrap`. The spec arrives
+  over the network, so the proxy accepts its ledger only at an absolute path,
+  without `.` or `..` components, named `synthesized-turns.jsonl`.
+
+`ah agent start` resolves the spec
+(`ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec`) from the capability
+record, probing the agent's `--version` only when a proxy is in the path and the
+agent has a verified row. A failed probe or an unverified version degrades and
+logs the record's reason.
+
+**Which sessions it reaches.** The bootstrap is something the LLM API proxy
+does, so it reaches exactly the sessions whose model traffic passes one: an
+`ah agent start` launch with request capture or with `--llm-api-proxy-url`.
+Request capture is opt-in, so a default `ah agent start` routes no traffic
+through a proxy and its session is not bootstrapped. That is the boundary of
+this mechanism, not unfinished work: next-turn TUI injection (M6) is the
+delivery path designed for sessions without a proxy. Inside a proxied session the
+bootstrap still needs the agent to offer the tool. The provider gates Claude
+Code's `Monitor` server-side (`tengu_amber_sentinel`, default off) and defers it
+behind tool search when that is on (§ "Background stream-watching tools (M9)").
+An agent with no qualifying tool has nothing to call.
+
+The in-VM capture listener (`AH_IN_VM_MITM_ENABLE`) gets no bootstrap, only the
+fold. The in-VM executor binds no notification queue to the agent it starts:
+it sets no `AH_SESSION_ID` and resolves no daemon database for the session, and
+M4's hook is not installed there either. So there is no session and database for
+the bound command to name. Binding the channel inside a VM is a change to the
+in-VM executor, not to the proxy.
+
+An agent the bootstrap does not reach starts its own monitor:
+[`ah-lib/skills/agentic-development/Notifications.md`](../ah-lib/skills/agentic-development/Notifications.md)
+§ "Who starts it" says how. That is why every producer's advertisement stays
+conditional ("if `ah agent monitor` is running, you will be notified when this
+finishes").
 
 A session whose monitor dies is not an error: the sink becomes unavailable, the
 router fails over, and a replacement monitor may attach later with `--since`.
@@ -1004,6 +1134,33 @@ unattributed text into an agent's input or its model's mouth.
 > trust label natively, any more than Gemini CLI and Cline do; § "Hook-mediated
 > delivery" below says how the label is carried instead.
 
+### Background stream-watching tools (M9)
+
+The `native-stream` tier needs a tool the **model** calls to start a long-running
+command whose stdout lines reach the conversation **as they arrive**, while the
+agent keeps working. Most harnesses have a "run in the background" switch, but one
+that reports only when the command exits, or only when polled, cannot carry a
+session-length channel whose healthy state is silence. Surveyed against source or
+the shipped bundle at the version the dev shell pins:
+
+| Agent       | Version | Facility                                                         | Output reaches the model                                                                                                                                 | Qualifies                 |
+| ----------- | ------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
+| Claude Code | 2.1.272 | `Monitor` (`command`, `description`, `timeout_ms`, `persistent`) | Each stdout line, batched over 200 ms, as a `<task-notification>` folded in after the running tool batch, at turn start, or by starting a turn when idle | **yes** (2.1.140–2.1.300) |
+| Claude Code | 2.1.272 | `Bash` `run_in_background`                                       | Only on exit; interim output by reading the output file                                                                                                  | no                        |
+| Codex       | 0.154.0 | unified exec, `write_stdin` polling                              | Streamed to the UI only; the model polls                                                                                                                 | no                        |
+| Gemini CLI  | 0.59.0  | `run_shell_command` `is_background`                              | Polling `read_background_output`; completion only under an opt-in setting                                                                                | no                        |
+| Qwen Code   | 0.23.4  | `monitor`                                                        | Per line, but it stops after at most 10 minutes of silence and also turns stderr into events                                                             | no                        |
+| opencode    | 1.18.x  | none                                                             | —                                                                                                                                                        | no                        |
+| Copilot CLI | 1.0.78  | `bash` `mode: "async"`                                           | Only on completion; polling `read_bash`                                                                                                                  | no                        |
+
+Claude Code's `Monitor` is gated server-side (`tengu_amber_sentinel`, default
+off) and deferred behind tool search when that is on. A verified version is
+therefore necessary but not sufficient: the proxy bootstraps only a request that
+actually declares the tool. None of these agents acts on background output while a
+foreground command is in flight. Claude Code holds monitor events until the running
+tool batch returns, and that is the record's answer to the question
+`[anti_halting.process_timeouts] mode = "auto"` asks.
+
 ### Hook-mediated delivery (`native-hook`)
 
 Agent Harbor installs **`ah agent notification-hook --format codex|gemini|cline`**
@@ -1282,11 +1439,10 @@ organization was read from the request instead of the authenticated context.
 
 ## Implementation gap
 
-- The proxy first-response monitor bootstrap (§ [Proxy first-response monitor bootstrap](#proxy-first-response-monitor-bootstrap)) that intercepts the session's initial LLM request to synthesize the background `ah agent monitor` tool call for agents whose capability record declares a background stream watcher.
 - Active Proxy (`proxy-inject`) and TUI (`inject-next-turn`) queue readers for agents that cannot tail a background stream (M5–M6). Until M5 ships, nothing pushes events into a session whose hook tier degrades to `proxy-inject`: they stay in the queue for an agent that reads `ah agent monitor` itself. The hook-mediated (`native-hook`) reader shipped in M4 (§ "Hook-mediated delivery").
 - Class 1 runtime wiring: the Anti-Halting Monitor is not yet instantiated in live command execution (`CommandTraceBridge`, the REST executor — M10), so no production process emits a conclusion yet; and the configurable/capability-gated choice between `ah agent monitor` delivery with backoff reminders and `[AH-ANTI-HALT]` auto-backgrounding (`[anti_halting.process_timeouts]`, M11). The class-1 producer, the conclusion signal and its evidence reference are shipped (M7) and are what those milestones attach.
 
-`SinkKind::AgentSession`, `ah agent monitor`, the `native-hook` reader (`ah agent notification-hook`), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
+`SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
 
 ## Cross-links
 

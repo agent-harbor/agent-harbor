@@ -1267,7 +1267,9 @@ show_alternatives = true
 
 ### Process Timeout Delivery and Periodic Backoff
 
-Agent Harbor always bootstraps `ah agent monitor` at session start via the proxy's first-response synthetic tool call (see [Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)) whenever the third-party agent's capability record supports a background stream-watching tool. Because `ah agent monitor` is the general-purpose session notification bus, it is always present.
+Agent Harbor bootstraps `ah agent monitor` at session start via the proxy's first-response synthetic tool call (see [Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)) whenever the session's traffic passes the LLM API proxy and the third-party agent's capability record verifies a background stream-watching tool (Claude Code's `Monitor`, claude-code 2.1.140–2.1.300). Because `ah agent monitor` is the general-purpose session notification bus, it is started in every such session whose agent actually offers that tool on its first request (the provider can withhold or defer Claude Code's `Monitor`); elsewhere the agent starts it itself.
+
+The same capability record (`NotificationCapability::acts_during_foreground_command`, `crates/ah-agents/src/notification_capability/capability.rs`) states whether the agent can receive and act on `ah agent monitor` output **while a foreground command is in flight**. For Claude Code it cannot: monitor events wait until the running tool batch returns. So `mode = "auto"` resolves a hung foreground command in a Claude Code session to `auto_background`. An agent with no verified stream tool is treated the same way.
 
 What is configurable under `[anti_halting.process_timeouts]`—and gated by the third-party agent's version-pinned capability model—is **how a non-terminating or stalled process timeout notification is delivered** to the agent:
 

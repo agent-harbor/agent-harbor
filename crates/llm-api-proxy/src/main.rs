@@ -783,6 +783,17 @@ enum Commands {
         #[arg(long = "cache-affinity-ledger")]
         cache_affinity_ledger: bool,
 
+        /// The session's first-response `ah agent monitor` bootstrap (Agent
+        /// Notification Channel M9), as the JSON of a
+        /// `MonitorBootstrapSpec` the launcher resolved from the agent's
+        /// capability record. The session's first qualifying Anthropic Messages
+        /// request is then answered with the synthesized monitor-launch turn,
+        /// recorded in the spec's ledger (default
+        /// `<out-dir>/synthesized-turns.jsonl`). A spec that does not parse or
+        /// validate is logged and ignored: the session runs unbootstrapped.
+        #[arg(long = "monitor-bootstrap", value_name = "JSON")]
+        monitor_bootstrap: Option<String>,
+
         /// Child command and arguments. Use `--` before the child command.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -1014,6 +1025,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             active_account,
             active_account_file,
             cache_affinity_ledger,
+            monitor_bootstrap,
             command,
         } => {
             let exit_code = run_raw_tls_mitm_launch(
@@ -1061,6 +1073,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     active_account_file,
                     cache_affinity_ledger,
                 },
+                monitor_bootstrap,
                 command,
             )
             .await?;
@@ -1399,6 +1412,48 @@ fn build_shielding_components(
     })
 }
 
+/// The session's monitor bootstrap from `--monitor-bootstrap` (Agent
+/// Notification Channel M9), its ledger defaulting into the capture directory
+/// `out_dir`. `None` — logged — when the spec does not parse, does not
+/// validate, or its ledger cannot be opened: the session then runs
+/// unbootstrapped rather than failing to launch, since the monitor is a
+/// notification channel and not a precondition of the agent's work.
+fn build_monitor_bootstrap(
+    json: &str,
+    out_dir: &FsPath,
+) -> Option<std::sync::Arc<llm_api_proxy::monitor_bootstrap::MonitorBootstrap>> {
+    let mut spec: ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec =
+        match serde_json::from_str(json) {
+            Ok(spec) => spec,
+            Err(error) => {
+                tracing::warn!(
+                    component = "llm-api-proxy",
+                    operation = "monitor_bootstrap",
+                    "ignoring a --monitor-bootstrap spec that does not parse: {error}"
+                );
+                return None;
+            }
+        };
+    if spec.ledger.is_none() {
+        spec.ledger =
+            Some(out_dir.join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE));
+    }
+    match llm_api_proxy::monitor_bootstrap::MonitorBootstrap::new(
+        spec,
+        llm_api_proxy::monitor_bootstrap::org_from_env(),
+    ) {
+        Ok(bootstrap) => Some(std::sync::Arc::new(bootstrap)),
+        Err(error) => {
+            tracing::warn!(
+                component = "llm-api-proxy",
+                operation = "monitor_bootstrap",
+                "not bootstrapping ah agent monitor for this session: {error:#}"
+            );
+            None
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_raw_tls_mitm_launch(
     origins: Vec<SocketAddr>,
@@ -1425,6 +1480,7 @@ async fn run_raw_tls_mitm_launch(
     data_handling: DataHandlingCliArgs,
     capture_attribution: llm_api_proxy::mitm::CaptureAttribution,
     account_cache_args: AccountCacheCliArgs,
+    monitor_bootstrap_json: Option<String>,
     command: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     // ---- THE SESSION TRUST CLASS IS RESOLVED FIRST, BEFORE ANY SIDE EFFECT ----
@@ -1876,6 +1932,10 @@ async fn run_raw_tls_mitm_launch(
         .as_ref()
         .map(|resolved| resolved.dir().display().to_string());
 
+    let monitor_bootstrap = monitor_bootstrap_json
+        .as_deref()
+        .and_then(|json| build_monitor_bootstrap(json, &out_dir));
+
     let proxy = TlsMitmProxy::bind(TlsMitmConfig {
         listen_addr: SocketAddr::new(bind_host, 0),
         ca_cert_path: ca_cert_path.clone(),
@@ -1895,6 +1955,7 @@ async fn run_raw_tls_mitm_launch(
         request_record_tee,
         capture_attribution,
         account_cache,
+        monitor_bootstrap: monitor_bootstrap.clone(),
         task_tracker: Some(mitm_connection_tracker.clone()),
     })
     .await?;
@@ -2656,6 +2717,7 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         request_record_tee: None,
         capture_attribution: Default::default(),
         account_cache: Default::default(),
+        monitor_bootstrap: None,
         task_tracker: None,
     })
     .await?;
@@ -3605,13 +3667,20 @@ fn proxy_response_to_axum_response(response: ProxyResponse) -> Response {
         });
         let body = Body::from_stream(rx);
 
-        return Response::builder()
+        let mut builder = Response::builder()
             .status(StatusCode::from_u16(response.status).unwrap_or(StatusCode::OK))
             .header(header::CONTENT_TYPE, "text/event-stream")
             .header(header::CACHE_CONTROL, "no-cache")
-            .header(header::CONNECTION, "keep-alive")
-            .body(body)
-            .unwrap();
+            .header(header::CONNECTION, "keep-alive");
+        // Agent Harbor's own markers (`x-agent-harbor-synthesized` on a
+        // synthesized turn) travel with the stream; other captured headers keep
+        // the stream-specific set above.
+        for (name, value) in &headers {
+            if name.as_str().starts_with("x-agent-harbor-") {
+                builder = builder.header(name, value);
+            }
+        }
+        return builder.body(body).unwrap();
     }
 
     // Regular JSON response. Honor the ProxyResponse's status and headers
@@ -6258,7 +6327,7 @@ async fn handle_prepare_session(
     // Prepare the session
     match proxy_guard
         .prepare_session_extended(
-            api_key,
+            api_key.clone(),
             providers,
             model_mappings,
             default_provider,
@@ -6268,10 +6337,42 @@ async fn handle_prepare_session(
     {
         Ok(session_id) => {
             let expires_at = chrono::Utc::now() + chrono::Duration::days(3);
+            // Agent Notification Channel M9: the session's first-response
+            // `ah agent monitor` bootstrap, when the launcher resolved one. It
+            // never fails the session: a session without its monitor still does
+            // its work, so a refused bootstrap is reported and logged instead.
+            let monitor_bootstrap = match body.get("monitor_bootstrap") {
+                None | Some(serde_json::Value::Null) => "absent".to_string(),
+                Some(spec) => match serde_json::from_value::<
+                    ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec,
+                >(spec.clone())
+                {
+                    Ok(spec) => match proxy_guard.register_monitor_bootstrap(api_key, spec).await {
+                        Ok(()) => "enabled".to_string(),
+                        Err(error) => {
+                            tracing::warn!(
+                                component = "llm-api-proxy",
+                                operation = "monitor_bootstrap",
+                                "not bootstrapping ah agent monitor for this session: {error:#}"
+                            );
+                            format!("disabled: {error:#}")
+                        }
+                    },
+                    Err(error) => {
+                        tracing::warn!(
+                            component = "llm-api-proxy",
+                            operation = "monitor_bootstrap",
+                            "ignoring a monitor_bootstrap spec that does not parse: {error}"
+                        );
+                        format!("disabled: {error}")
+                    }
+                },
+            };
             axum::response::Json(serde_json::json!({
                 "status": "success",
                 "session_id": session_id,
-                "expires_at": expires_at.to_rfc3339()
+                "expires_at": expires_at.to_rfc3339(),
+                "monitor_bootstrap": monitor_bootstrap
             }))
         }
         Err(e) => {
@@ -7286,10 +7387,16 @@ async fn handle_anthropic_messages(
     // Process the request through the proxy
     match proxy_guard.proxy_request(proxy_request).await {
         Ok(response) => {
+            // A turn Agent Harbor synthesized (the M9 monitor bootstrap) is not
+            // provider output: it is recorded in the bootstrap's audit ledger and
+            // never reported as an LLM API call or as model tool use.
+            let synthesized = response
+                .headers
+                .contains_key(ah_domain_types::monitor_bootstrap::SYNTHESIZED_RESPONSE_HEADER);
             // Extract and broadcast expected events from the response.
             // For streaming responses, SSE data contains the events; for non-streaming,
             // the payload contains the complete message with tool_use blocks.
-            if let Some(tx) = &event_tx {
+            if let Some(tx) = event_tx.as_ref().filter(|_| !synthesized) {
                 if let Some(sse_data) = &response.sse_data {
                     extract_and_broadcast_anthropic_sse_events(sse_data, &request_id, tx);
                 } else {
@@ -9383,6 +9490,62 @@ timeline:
             Commands::RawTlsMitmLaunch { disable_http2, .. } => assert!(disable_http2),
             _ => panic!("expected raw-tls-mitm-launch command"),
         }
+    }
+
+    /// Agent Notification Channel M9: `--monitor-bootstrap` carries the
+    /// launcher's spec; a spec without a ledger records into the capture
+    /// directory, and a spec that does not parse or validate leaves the
+    /// session unbootstrapped instead of failing the launch.
+    #[test]
+    fn raw_mitm_launch_builds_the_monitor_bootstrap_from_its_flag() {
+        let out_dir = tempfile::tempdir().expect("tempdir");
+        let spec = serde_json::json!({
+            "agent": "claude_code", "agent_version": "2.1.272",
+            "verified_first": "2.1.140", "verified_last": "2.1.300",
+            "user_agent_product": "claude-cli",
+            "tool": {"name": "Monitor", "command_field": "command",
+                     "description_field": "description", "persistent_field": "persistent",
+                     "deadline_field": "timeout_ms", "deadline_max_ms": 3600000},
+            "session_id": "ses-flag", "database": null,
+            "command": "AH_SESSION_ID=ses-flag ah agent monitor --session=ses-flag",
+            "ledger": null
+        })
+        .to_string();
+        let cli = Cli::try_parse_from([
+            "llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--origin",
+            "93.184.216.34:443",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--monitor-bootstrap",
+            &spec,
+            "--",
+            "claude",
+        ])
+        .expect("raw-tls-mitm-launch should accept --monitor-bootstrap");
+        let Commands::RawTlsMitmLaunch {
+            monitor_bootstrap, ..
+        } = cli.command
+        else {
+            panic!("expected raw-tls-mitm-launch command");
+        };
+        assert_eq!(monitor_bootstrap.as_deref(), Some(spec.as_str()));
+
+        let bootstrap = build_monitor_bootstrap(&spec, out_dir.path()).expect("a valid spec");
+        assert_eq!(
+            bootstrap.ledger().path(),
+            out_dir
+                .path()
+                .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE)
+        );
+        assert_eq!(bootstrap.spec().session_id, "ses-flag");
+        assert!(build_monitor_bootstrap("{not json", out_dir.path()).is_none());
+        let blank_command = spec.replace(
+            "AH_SESSION_ID=ses-flag ah agent monitor --session=ses-flag",
+            "",
+        );
+        assert!(build_monitor_bootstrap(&blank_command, out_dir.path()).is_none());
     }
 
     /// The real config path activates the shielding transform only when

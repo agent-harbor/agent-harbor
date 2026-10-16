@@ -1186,14 +1186,20 @@ reader of one session's notification queue, and the counterpart to the `ah agent
 verbs above. Like them it is agent-invoked during the agent's own session, and it resolves
 the session it belongs to from the environment its launch gave it.
 
-**Nothing starts it.** `specs/Agent-Notification-Channel.md` § Lifecycle assigns that to the
-session bootstrap and the same document's § "Implementation gap" still lists the hook as
-unshipped, so an agent that wants the channel runs this command itself, once, at session
-start — see [Notifications.md](../../ah-lib/skills/agentic-development/Notifications.md)
-§ "Run it under a stream-watching facility" for the shape of facility to run it under. A command that spawns work
-therefore advertises the channel **conditionally** (`if ah agent monitor is running, you
+**Who starts it.** For a Claude Code session whose traffic passes the LLM API proxy, the
+proxy starts it: the session's first request is answered with a synthesized `Monitor` call on
+`ah agent monitor`, bound to the session (`specs/Agent-Notification-Channel.md` § "Proxy
+first-response monitor bootstrap"). Any other agent that wants the channel runs this command
+itself, once, at session start — see
+[Notifications.md](../../ah-lib/skills/agentic-development/Notifications.md) § "Run it under a
+stream-watching facility" for the shape of facility to run it under. A command that spawns
+work therefore advertises the channel **conditionally** (`if ah agent monitor is running, you
 will be notified when this finishes`): a caller with no reader attached must not be told to
 wait for a message that will never arrive.
+
+A monitor streaming the session it runs inside (its `AH_SESSION_ID` names the session it
+reads) records its presence while it streams, so the proxy does not start a second one; a
+monitor following another session records nothing.
 
 ```text
 ah agent monitor [OPTIONS]

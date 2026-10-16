@@ -6708,6 +6708,7 @@ async fn test_mcp_config_tilde_expansion() {
         role_without_extras: Vec::new(),
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
+        monitor_bootstrap: None,
         no_record: true,
         no_monitoring: false,
         no_viewer: false,
@@ -6828,6 +6829,7 @@ async fn test_mcp_config_absolute_path() {
         role_without_extras: Vec::new(),
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
+        monitor_bootstrap: None,
         no_record: true,
         no_monitoring: false,
         no_viewer: false,
@@ -9661,6 +9663,7 @@ fn vm_orch_test_args(
         role_without_extras: Vec::new(),
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
+        monitor_bootstrap: None,
         no_record: true,
         no_monitoring: false,
         no_viewer: false,
@@ -11442,6 +11445,162 @@ async fn the_notification_hook_launch_probes_only_hook_agents() {
         "the session binding reaches the adapter"
     );
     assert_eq!(agent.probes(), 1);
+}
+
+/// A nested launch that inherited its parent's `AH_SESSION_ID` and was minted
+/// a session of its own by sub-session reporting binds its notification
+/// readers to its **own** session: binding before adopting the minted id would
+/// have the child's hook drain, and its monitor stream, the parent's queue.
+#[test]
+fn a_nested_launch_binds_its_notification_readers_to_its_own_session() {
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let mut args =
+        Wrapper::parse_from(["cmd", "--agent", "codex", "--session-id", "ses_parent"]).args;
+    let config = AgentLaunchConfig::new("/home/agent").env("AH_SESSION_ID", "ses_child");
+    let binding = args
+        .bind_launch_session(
+            &config,
+            Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
+            "org_a",
+        )
+        .expect("bindable");
+    assert_eq!(binding.session_id(), "ses_child");
+    assert_eq!(args.session_id.as_deref(), Some("ses_child"));
+
+    let mut top_level =
+        Wrapper::parse_from(["cmd", "--agent", "codex", "--session-id", "ses_top"]).args;
+    let binding = top_level
+        .bind_launch_session(
+            &AgentLaunchConfig::new("/home/agent"),
+            Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
+            "org_a",
+        )
+        .expect("bindable");
+    assert_eq!(
+        binding.session_id(),
+        "ses_top",
+        "a top-level launch keeps its own id"
+    );
+}
+
+/// Agent notification channel M9: the first-response `ah agent monitor`
+/// bootstrap is resolved only for a session whose traffic passes an LLM API
+/// proxy and whose agent's background stream-watching tool the capability
+/// record verifies for the version it reports. Nothing else is probed: an
+/// unproxied launch, or an agent with no verified stream tool, costs no
+/// `--version` run. The spec carries the session binding, the bound command and
+/// a ledger in the session's capture directory, and a version the hook probe
+/// already read is reused rather than probed again.
+#[tokio::test]
+async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_agent() {
+    use ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE;
+    let ah = Some(PathBuf::from("/opt/ah/bin/ah"));
+    let binding = notification_hook_binding(
+        Some("ses_m9"),
+        Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
+        "org_a",
+    )
+    .expect("bindable");
+    let claude = VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.272"));
+
+    for (agent, proxied) in [(AgentSoftware::Claude, false), (AgentSoftware::Codex, true)] {
+        assert!(
+            monitor_bootstrap_for_launch(agent, &claude, ah.clone(), Some(&binding), proxied, None)
+                .await
+                .is_none(),
+            "{agent:?} proxied={proxied} gets no bootstrap"
+        );
+    }
+    assert_eq!(
+        claude.probes(),
+        0,
+        "a launch the bootstrap cannot apply to probes nothing"
+    );
+
+    let spec = monitor_bootstrap_for_launch(
+        AgentSoftware::Claude,
+        &claude,
+        ah.clone(),
+        Some(&binding),
+        true,
+        None,
+    )
+    .await
+    .expect("claude-code 2.1.272 behind a proxy is bootstrapped");
+    assert_eq!(claude.probes(), 1);
+    assert_eq!(spec.validate(), Ok(()));
+    assert_eq!(spec.agent, "claude_code");
+    assert_eq!(spec.agent_version, "2.1.272");
+    assert_eq!(spec.session_id, "ses_m9");
+    assert_eq!(spec.tool.name, "Monitor");
+    assert_eq!(
+        spec.database,
+        Some(PathBuf::from("/var/lib/ah/daemon.sqlite"))
+    );
+    assert!(
+        spec.command.contains("--session=ses_m9")
+            && spec.command.contains("--database=/var/lib/ah/daemon.sqlite")
+            && spec.command.starts_with("AH_SESSION_ID=ses_m9 /opt/ah/bin/ah agent monitor"),
+        "{}",
+        spec.command
+    );
+    let ledger = spec.ledger.as_ref().expect("a ledger");
+    assert!(
+        ledger.ends_with(SYNTHESIZED_TURN_LEDGER_FILE),
+        "{}",
+        ledger.display()
+    );
+    assert_eq!(
+        ledger.parent(),
+        Some(
+            crate::agent_launchers::request_capture_out_dir(AgentSoftware::Claude, "ses_m9")
+                .as_path()
+        ),
+        "the ledger sits in the session's capture directory, beside its other capture records"
+    );
+
+    let reused = monitor_bootstrap_for_launch(
+        AgentSoftware::Claude,
+        &claude,
+        ah.clone(),
+        Some(&binding),
+        true,
+        Some(Some("2.1.272".to_string())),
+    )
+    .await;
+    assert!(reused.is_some());
+    assert_eq!(claude.probes(), 1, "an already-probed version is reused");
+
+    for behaviour in [
+        VersionProbeBehaviour::Reports("2.1.139"),
+        VersionProbeBehaviour::Reports("2.1.301"),
+        VersionProbeBehaviour::Fails,
+    ] {
+        let agent = VersionProbeAgent::new(behaviour);
+        assert!(
+            monitor_bootstrap_for_launch(
+                AgentSoftware::Claude,
+                &agent,
+                ah.clone(),
+                Some(&binding),
+                true,
+                None
+            )
+            .await
+            .is_none(),
+            "a version outside the verified range, or none, degrades"
+        );
+    }
+    assert!(
+        monitor_bootstrap_for_launch(AgentSoftware::Claude, &claude, ah, None, true, None)
+            .await
+            .is_none(),
+        "without a session binding the command could not name its session"
+    );
 }
 
 /// The hook is bound to the launch's session and to the daemon database

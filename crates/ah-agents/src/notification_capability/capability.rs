@@ -18,14 +18,34 @@
 //! rejects the whole hook output on one unknown field; Gemini CLI treats
 //! unparseable output as a `systemMessage` or a block decision).
 //!
-//! ## What this record holds, and what it will hold
+//! ## What this record holds
 //!
-//! Milestone M4 adds the `native-hook` tier ([`HookTier`]). Milestone M9 adds
-//! the agent's background stream-watching tool (the `native-stream` tier the
-//! proxy's first-response monitor bootstrap needs) as further fields of
-//! [`NotificationCapability`], and [`NotificationCapability::delivery_tier`]
-//! gains that tier ahead of `native-hook`; nothing here needs restructuring
-//! for it. Agents are keyed by [`AgentType`]'s snake-case name, the same key
+//! - The `native-hook` tier ([`HookTier`], milestone M4): the hook contract
+//!   Agent Harbor installs into the agent, per [`VERIFIED_VERSIONS`].
+//! - The `native-stream` tier ([`StreamTier`], milestone M9): the agent
+//!   harness's **background stream-watching tool** — a tool the model calls
+//!   to start a long-running command whose stdout lines reach the
+//!   conversation *as they arrive* while the agent keeps working — per
+//!   [`VERIFIED_STREAM_WATCH_TOOLS`]. It is what the LLM API proxy's
+//!   first-response monitor bootstrap calls `ah agent monitor` under
+//!   (`specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
+//!   bootstrap"), and each verified row also records **whether the agent can
+//!   receive and act on that output while a foreground command is in
+//!   flight** — the fact `[anti_halting.process_timeouts] mode = "auto"`
+//!   resolves against (`specs/Agent-Anti-Halting.md` § "Process Timeout
+//!   Delivery and Periodic Backoff").
+//!   [`NotificationCapability::delivery_tier`] prefers it ahead of
+//!   `native-hook`.
+//!
+//! A background facility qualifies only when its output reaches the model
+//! as it arrives. Most harnesses have a "run in the background" switch that
+//! notifies only when the command **exits**, or not at all, leaving interim
+//! output to polling — useless for a session-length channel whose healthy
+//! state is silence. [`UNQUALIFIED_STREAM_WATCH_TOOLS`] records each surveyed
+//! facility that fails that test and why, so a reader of the degradation log
+//! sees the reason rather than "unknown".
+//!
+//! Agents are keyed by [`AgentType`]'s snake-case name, the same key
 //! [`crate::agent_compaction::capability::agent_key`] produces, so the two
 //! records agree about which agent a row describes.
 
@@ -34,6 +54,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use ah_core::AgentType;
+use ah_domain_types::agent_version::{check_version_in_range, parse_agent_version};
+use ah_domain_types::monitor_bootstrap::StreamWatchToolContract;
 
 use super::hook::HookFormat;
 
@@ -98,6 +120,138 @@ pub const VERIFIED_VERSIONS: &[VerifiedHookContract] = &[
                    sdk/packages/agents/src/agent-runtime.ts (<hook_context> injection) at \
                    @cline/cli 3.0.71 (commit 23791b9323)",
     },
+];
+
+/// A background stream-watching tool as the agent declares it: which tool,
+/// and which of its input fields a call fills (the owned, wire form is
+/// [`StreamWatchToolContract`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamWatchTool {
+    /// The tool's name in the request's `tools`.
+    pub name: &'static str,
+    /// The string field carrying the shell command.
+    pub command_field: &'static str,
+    /// The string field carrying the human-readable description.
+    pub description_field: &'static str,
+    /// The boolean field that keeps the watch alive for the whole session, in
+    /// the versions that declare it.
+    pub persistent_field: Option<&'static str>,
+    /// The numeric deadline field, in milliseconds.
+    pub deadline_field: Option<&'static str>,
+    /// The longest deadline the contract was verified to accept.
+    pub deadline_max_ms: u64,
+}
+
+impl StreamWatchTool {
+    /// The wire form handed to the LLM API proxy.
+    pub fn contract(&self) -> StreamWatchToolContract {
+        StreamWatchToolContract {
+            name: self.name.to_string(),
+            command_field: self.command_field.to_string(),
+            description_field: self.description_field.to_string(),
+            persistent_field: self.persistent_field.map(str::to_string),
+            deadline_field: self.deadline_field.map(str::to_string),
+            deadline_max_ms: self.deadline_max_ms,
+        }
+    }
+}
+
+/// One agent's background stream-watching tool and the version range it was
+/// verified against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedStreamWatchContract {
+    /// The agent key ([`AgentType`]'s snake-case name).
+    pub agent: &'static str,
+    /// The tool.
+    pub tool: StreamWatchTool,
+    /// The `User-Agent` product token naming the agent and its version on its
+    /// LLM requests, which the proxy re-checks per request.
+    pub user_agent_product: &'static str,
+    /// The lowest verified version, inclusive.
+    pub first: &'static str,
+    /// The highest verified version, inclusive.
+    pub last: &'static str,
+    /// Whether the agent receives and can act on the tool's output **while a
+    /// foreground command is in flight**. `false` means output that arrives
+    /// during a foreground tool call waits until that call returns.
+    pub acts_during_foreground_command: bool,
+    /// What the claim was checked against.
+    pub evidence: &'static str,
+}
+
+/// The background stream-watching tools that qualify for the `native-stream`
+/// tier, each with the versions it was verified against.
+///
+/// Claude Code's `Monitor` is the only surveyed facility whose output reaches
+/// the model line by line as it arrives. It is gated server-side
+/// (`tengu_amber_sentinel`) and deferred behind tool search when that is on,
+/// so a verified version does not guarantee the tool is offered: the proxy
+/// synthesizes the call only when the request actually declares the tool,
+/// with a schema the contract fills.
+pub const VERIFIED_STREAM_WATCH_TOOLS: &[VerifiedStreamWatchContract] =
+    &[VerifiedStreamWatchContract {
+        agent: "claude_code",
+        tool: StreamWatchTool {
+            name: "Monitor",
+            command_field: "command",
+            description_field: "description",
+            persistent_field: Some("persistent"),
+            deadline_field: Some("timeout_ms"),
+            deadline_max_ms: 3_600_000,
+        },
+        user_agent_product: "claude-cli",
+        first: "2.1.140",
+        last: "2.1.300",
+        acts_during_foreground_command: false,
+        evidence: "the Monitor tool module of the claude-code 2.1.272 binary the dev shell pins \
+                   (nix/agent-versions.nix claude-code-default), read from its embedded JS: \
+                   name \"Monitor\"; input `description` (string, required), `command` \
+                   (string: \"Each stdout line is an event; exit ends the watch.\"), \
+                   `timeout_ms` (number, 1000..=3600000, default 300000, required in the \
+                   emitted JSON schema because it has a default) and, when the \
+                   tengu_breezy_crescent flag is off, `persistent` (boolean: \"Run for the \
+                   lifetime of the session\"); permission is the Bash rule for `command`; \
+                   each stdout line (200 ms batches) is queued as a <task-notification> \
+                   with priority \"next\", folded into the conversation after the current \
+                   tool batch (PostToolBatch) or at turn start, or starting a turn when \
+                   idle — only priority \"now\" interrupts a turn, so output arriving \
+                   during a foreground tool call waits for it (also read at 2.1.300); the \
+                   five contract strings are present in every claude-code build \
+                   2.1.140..=2.1.300 in the Nix store (115 builds scanned)",
+    }];
+
+/// Surveyed background facilities that do **not** qualify for the
+/// `native-stream` tier, with why — the reason a degraded session logs.
+pub const UNQUALIFIED_STREAM_WATCH_TOOLS: &[(&str, &str)] = &[
+    (
+        "codex",
+        "Codex (0.154.0, codex-rs at 6b991972) has no stream-watching tool: unified exec \
+         streams background output to the UI only (core/src/unified_exec/async_watcher.rs), \
+         and the model sees it only by polling write_stdin",
+    ),
+    (
+        "gemini",
+        "Gemini CLI (v0.59.0) run_shell_command is_background output is read only by polling \
+         read_background_output; completion is injected only under the opt-in \
+         tools.shell.backgroundCompletionBehavior setting (packages/core/src/tools/shell.ts, \
+         shellBackgroundTools.ts)",
+    ),
+    (
+        "qwen",
+        "Qwen Code's monitor tool (0.23.4, packages/core/src/tools/monitor.ts) stops after at \
+         most 600000 ms of silence (idle_timeout_ms), so it cannot carry a session-length \
+         monitor whose healthy state is silence, and it turns stderr into events as well",
+    ),
+    (
+        "opencode",
+        "opencode (1.18.x) bash takes command, timeout and workdir only; there is no \
+         background tool",
+    ),
+    (
+        "copilot",
+        "Copilot CLI (1.0.78) bash mode \"async\" notifies only on completion; interim output \
+         is read by polling read_bash",
+    ),
 ];
 
 /// The delivery tiers of `specs/Agent-Notification-Channel.md` § "Tiers", in
@@ -173,6 +327,46 @@ pub enum HookTier {
     Absent,
 }
 
+/// Whether, and how, the `native-stream` tier applies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StreamTier {
+    /// The agent's reported version is inside the verified range of its
+    /// background stream-watching tool.
+    Verified {
+        /// The tool, in the form the proxy is handed.
+        tool: StreamWatchToolContract,
+        /// The `User-Agent` product token naming the agent.
+        user_agent_product: String,
+        /// The verified range, inclusive.
+        verified_first: String,
+        /// The verified range, inclusive.
+        verified_last: String,
+        /// Whether output reaches the agent while a foreground command runs.
+        acts_during_foreground_command: bool,
+    },
+    /// The agent has a verified tool contract, but the reported version is
+    /// not one it was verified for. The tier is **not** used.
+    Unverified {
+        /// The tool verified for other versions.
+        tool: String,
+        /// What the agent reported, verbatim.
+        reported_version: Option<String>,
+        /// The verified range, inclusive.
+        verified_first: String,
+        /// The verified range, inclusive.
+        verified_last: String,
+        /// Why the reported version does not qualify.
+        reason: String,
+    },
+    /// No qualifying tool is known for this agent.
+    Absent {
+        /// Why: the surveyed facility that does not qualify, or that none
+        /// was surveyed.
+        reason: String,
+    },
+}
+
 /// The notification capability of one agent at one reported version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationCapability {
@@ -182,6 +376,8 @@ pub struct NotificationCapability {
     pub reported_version: Option<String>,
     /// The `native-hook` tier.
     pub hook: HookTier,
+    /// The `native-stream` tier.
+    pub stream: StreamTier,
 }
 
 impl NotificationCapability {
@@ -203,14 +399,68 @@ impl NotificationCapability {
         }
     }
 
+    /// The background stream-watching tool, only when it was verified for
+    /// this version.
+    pub fn verified_stream_tool(&self) -> Option<&StreamWatchToolContract> {
+        match &self.stream {
+            StreamTier::Verified { tool, .. } => Some(tool),
+            _ => None,
+        }
+    }
+
+    /// Why the `native-stream` tier is not used, for a log line; `None` when
+    /// it is.
+    pub fn stream_degradation(&self) -> Option<String> {
+        match &self.stream {
+            StreamTier::Verified { .. } => None,
+            StreamTier::Unverified { reason, .. } | StreamTier::Absent { reason } => {
+                Some(reason.clone())
+            }
+        }
+    }
+
+    /// Whether the agent receives and can act on `ah agent monitor` output
+    /// while a foreground command is in flight. `false` unless a verified
+    /// stream contract says so: an agent whose tool was not verified for
+    /// this version, or that has none, is assumed to be blocked by a
+    /// foreground command — the safe answer for
+    /// `[anti_halting.process_timeouts] mode = "auto"`, which then takes the
+    /// in-band `auto_background` path rather than waiting on a notification
+    /// the agent cannot read.
+    pub fn acts_during_foreground_command(&self) -> bool {
+        matches!(
+            self.stream,
+            StreamTier::Verified {
+                acts_during_foreground_command: true,
+                ..
+            }
+        )
+    }
+
     /// The tier a session of this agent is delivered through.
+    ///
+    /// A verified background stream-watching tool is `native-stream` when the
+    /// agent's traffic passes the LLM API proxy: the proxy's first-response
+    /// bootstrap starts `ah agent monitor` under that tool. Unproxied, nothing
+    /// starts the monitor for the agent, and the tier falls through to the
+    /// rest of the chain.
+    ///
+    /// This is the tier the launch plans for, decided before any request is
+    /// seen. The bootstrap itself fires only on a request that offers the
+    /// tool, and the provider can withhold it (Claude Code's `Monitor` is
+    /// gated server-side and deferred behind tool search). Whether a monitor
+    /// actually attached is a runtime fact: the session's presence record
+    /// (`ah_notification_routing::MonitorPresence`). A reader that must not
+    /// leave events undelivered should consult that rather than this answer.
     ///
     /// A verified hook is `native-hook`. Otherwise the spec's fallback
     /// applies (§ "Survey results"): `proxy-inject` when the agent's traffic
     /// passes the Active Proxy, and `none` — human sinks only — when it does
     /// not.
     pub fn delivery_tier(&self, proxied: bool) -> NotificationTier {
-        if self.verified_hook().is_some() {
+        if proxied && self.verified_stream_tool().is_some() {
+            NotificationTier::NativeStream
+        } else if self.verified_hook().is_some() {
             NotificationTier::NativeHook
         } else if proxied {
             NotificationTier::ProxyInject
@@ -258,59 +508,81 @@ pub fn notification_capability_for_key(
         agent: agent.to_string(),
         reported_version: reported_version.map(str::to_string),
         hook,
+        stream: stream_tier(agent, reported_version),
+    }
+}
+
+/// The `native-stream` tier of `agent` at `reported_version`.
+fn stream_tier(agent: &str, reported_version: Option<&str>) -> StreamTier {
+    let Some(row) = VERIFIED_STREAM_WATCH_TOOLS.iter().find(|row| row.agent == agent) else {
+        let reason = UNQUALIFIED_STREAM_WATCH_TOOLS
+            .iter()
+            .find(|(unqualified, _)| *unqualified == agent)
+            .map(|(_, reason)| (*reason).to_string())
+            .unwrap_or_else(|| format!("no background stream-watching tool is known for {agent}"));
+        return StreamTier::Absent { reason };
+    };
+    match qualifies_range(
+        row.agent,
+        &format!("{} stream-watching tool", row.tool.name),
+        row.first,
+        row.last,
+        reported_version,
+    ) {
+        Ok(()) => StreamTier::Verified {
+            tool: row.tool.contract(),
+            user_agent_product: row.user_agent_product.to_string(),
+            verified_first: row.first.to_string(),
+            verified_last: row.last.to_string(),
+            acts_during_foreground_command: row.acts_during_foreground_command,
+        },
+        Err(reason) => StreamTier::Unverified {
+            tool: row.tool.name.to_string(),
+            reported_version: reported_version.map(str::to_string),
+            verified_first: row.first.to_string(),
+            verified_last: row.last.to_string(),
+            reason,
+        },
     }
 }
 
 /// Whether `reported` lies inside `row`'s verified range; the error is a
 /// sentence saying why not.
 fn qualifies(row: &VerifiedHookContract, reported: Option<&str>) -> Result<(), String> {
-    let range = format!("{}..={}", row.first, row.last);
+    qualifies_range(
+        row.agent,
+        &format!("{} hook contract", row.format.as_str()),
+        row.first,
+        row.last,
+        reported,
+    )
+}
+
+/// Whether `reported` lies inside `first..=last`, the range `contract` of
+/// `agent` was verified for; the error is a sentence saying why not. Shared by
+/// every version-pinned row of this record, so a hook contract and a stream
+/// tool degrade for exactly the same reasons.
+fn qualifies_range(
+    agent: &str,
+    contract: &str,
+    first: &str,
+    last: &str,
+    reported: Option<&str>,
+) -> Result<(), String> {
+    let range = format!("{first}..={last}");
     let Some(raw) = reported else {
         return Err(format!(
-            "{} reported no version, and its {} hook contract is verified only for {range}",
-            row.agent,
-            row.format.as_str()
+            "{agent} reported no version, and its {contract} is verified only for {range}"
         ));
     };
     let Some(version) = parse_agent_version(raw) else {
         return Err(format!(
-            "{} reported version {raw:?}, which is not a version this record can compare \
-             against the verified range {range}",
-            row.agent
+            "{agent} reported version {raw:?}, which is not a version this record can compare \
+             against the verified range {range}"
         ));
     };
-    let (Some(first), Some(last)) = (
-        parse_agent_version(row.first),
-        parse_agent_version(row.last),
-    ) else {
-        // A malformed table row is a bug in this file; refusing is the safe
-        // answer, and the unit tests below parse every row.
-        return Err(format!(
-            "the verified range {range} for {} does not parse",
-            row.agent
-        ));
-    };
-    if version < first || version > last {
-        return Err(format!(
-            "{} {version} is outside the verified range {range} of its {} hook contract",
-            row.agent,
-            row.format.as_str()
-        ));
-    }
-    Ok(())
-}
-
-/// Parse an agent's reported version: the first whitespace-separated token
-/// that is a SemVer version once a leading `v` is dropped (`codex-cli 0.162.1`,
-/// `v3.0.71`, `0.66.0-nightly.20261013.g204db94ae`). Build metadata is
-/// ignored, as SemVer precedence ignores it.
-pub(crate) fn parse_agent_version(raw: &str) -> Option<semver::Version> {
-    raw.split_whitespace().find_map(|token| {
-        let token = token.trim_start_matches('v');
-        let mut version = semver::Version::parse(token).ok()?;
-        version.build = semver::BuildMetadata::EMPTY;
-        Some(version)
-    })
+    check_version_in_range(&version, first, last)
+        .map_err(|reason| format!("{agent} {reason} of its {contract}"))
 }
 
 #[cfg(test)]
@@ -356,9 +628,77 @@ mod tests {
     fn agents_without_a_contract_have_no_hook_tier() {
         let claude = notification_capability(&AgentType::ClaudeCode, Some("2.1.272"));
         assert_eq!(claude.hook, HookTier::Absent);
+        // Claude Code has no hook contract, but its Monitor tool is the
+        // `native-stream` tier once the proxy can bootstrap it (M9).
         assert_eq!(claude.delivery_tier(false), NotificationTier::None);
-        assert_eq!(claude.delivery_tier(true), NotificationTier::ProxyInject);
+        assert_eq!(claude.delivery_tier(true), NotificationTier::NativeStream);
+        let goose = notification_capability(&AgentType::Goose, Some("1.46.0"));
+        assert_eq!(goose.hook, HookTier::Absent);
+        assert_eq!(goose.delivery_tier(false), NotificationTier::None);
+        assert_eq!(goose.delivery_tier(true), NotificationTier::ProxyInject);
         let cline = notification_capability(&AgentType::Unknown("cline".into()), Some("3.0.71"));
         assert_eq!(cline.verified_hook(), Some(HookFormat::Cline));
+    }
+
+    #[test]
+    fn every_verified_stream_range_parses_and_is_ordered() {
+        for row in VERIFIED_STREAM_WATCH_TOOLS {
+            let first = parse_agent_version(row.first).expect("first parses");
+            let last = parse_agent_version(row.last).expect("last parses");
+            assert!(first <= last, "{}: {} > {}", row.agent, row.first, row.last);
+            assert!(
+                row.tool.persistent_field.is_some() || row.tool.deadline_field.is_some(),
+                "{}: a stream tool the bootstrap cannot keep alive is not a session monitor",
+                row.agent
+            );
+            assert!(
+                !UNQUALIFIED_STREAM_WATCH_TOOLS.iter().any(|(agent, _)| *agent == row.agent),
+                "{} is recorded both as verified and as not qualifying",
+                row.agent
+            );
+        }
+    }
+
+    #[test]
+    fn a_stream_tool_degrades_outside_its_verified_range() {
+        let verified =
+            notification_capability(&AgentType::ClaudeCode, Some("2.1.272 (Claude Code)"));
+        let tool = verified.verified_stream_tool().expect("2.1.272 is verified");
+        assert_eq!(tool.name, "Monitor");
+        assert_eq!(verified.stream_degradation(), None);
+        assert!(!verified.acts_during_foreground_command());
+
+        for reported in [
+            Some("2.1.139"),
+            Some("2.1.301"),
+            Some("not a version"),
+            None,
+        ] {
+            let degraded = notification_capability(&AgentType::ClaudeCode, reported);
+            assert!(
+                matches!(degraded.stream, StreamTier::Unverified { .. }),
+                "{reported:?}: {degraded:?}"
+            );
+            assert_eq!(degraded.verified_stream_tool(), None);
+            assert!(degraded.stream_degradation().is_some());
+            assert_eq!(degraded.delivery_tier(true), NotificationTier::ProxyInject);
+        }
+    }
+
+    #[test]
+    fn surveyed_facilities_that_do_not_qualify_say_why() {
+        let codex = notification_capability(&AgentType::Codex, Some("0.162.1"));
+        assert!(matches!(codex.stream, StreamTier::Absent { .. }));
+        assert!(
+            codex.stream_degradation().is_some_and(|reason| reason.contains("polling")),
+            "{codex:?}"
+        );
+        // The hook tier still applies where the stream tier does not.
+        assert_eq!(codex.delivery_tier(true), NotificationTier::NativeHook);
+        let unknown = notification_capability(&AgentType::Unknown("frobnicator".into()), None);
+        assert_eq!(
+            unknown.stream_degradation().as_deref(),
+            Some("no background stream-watching tool is known for frobnicator")
+        );
     }
 }

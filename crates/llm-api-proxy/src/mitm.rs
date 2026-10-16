@@ -59,11 +59,13 @@ use tokio_tungstenite::{
 use tokio_util::task::TaskTracker;
 
 use ah_config_types::secret_shielding::SecretShieldMode;
+use ah_domain_types::monitor_bootstrap::SYNTHETIC_TOOL_USE_ID_PREFIX;
 
 use crate::account_cache::{
     AccountCacheLedger, AccountCredentialRewriter, ActiveAccountCredential, ObservedExchange,
     ResolvedCredential, RewrittenHeaders,
 };
+use crate::monitor_bootstrap::{self, Interception, MonitorBootstrap, SyntheticResponse};
 use crate::notification_socket::{
     ExpectedEventData, ExpectedEventRequest, LlmApiCallCache, LlmApiCallData,
 };
@@ -332,6 +334,13 @@ pub struct TlsMitmConfig {
     /// ledger (RAR1). `Default` forwards the agent's headers and records
     /// nothing.
     pub account_cache: AccountCacheCapture,
+    /// The session's first-response `ah agent monitor` bootstrap (Agent
+    /// Notification Channel M9; [`crate::monitor_bootstrap`]). When set, the
+    /// session's first qualifying Anthropic Messages request is answered with
+    /// the synthesized monitor-launch turn instead of being forwarded. Every
+    /// MITM folds an already-synthesized turn out of the requests it
+    /// forwards, set or not.
+    pub monitor_bootstrap: Option<Arc<MonitorBootstrap>>,
     /// Optional task tracker that owns the per-connection MITM handler
     /// tasks. The caller can `tracker.close()` + `tracker.wait()` after
     /// aborting the accept loop to drain any in-flight TLS exchanges,
@@ -513,6 +522,7 @@ pub struct TlsMitmProxy {
     request_record_tee: Option<RequestRecordTee>,
     cost_capture: Arc<CostCapture>,
     account_cache: AccountCacheCapture,
+    monitor_bootstrap: Option<Arc<MonitorBootstrap>>,
     task_tracker: Option<TaskTracker>,
 }
 
@@ -601,6 +611,7 @@ impl TlsMitmProxy {
             request_record_tee: config.request_record_tee,
             cost_capture: Arc::new(CostCapture::new(config.capture_attribution)),
             account_cache: config.account_cache,
+            monitor_bootstrap: config.monitor_bootstrap,
             task_tracker: config.task_tracker,
         })
     }
@@ -635,6 +646,7 @@ impl TlsMitmProxy {
                 request_record_tee: self.request_record_tee.clone(),
                 cost_capture: self.cost_capture.clone(),
                 account_cache: self.account_cache.clone(),
+                monitor_bootstrap: self.monitor_bootstrap.clone(),
             };
 
             let connection_task = async move {
@@ -865,6 +877,7 @@ struct MitmProxyContext {
     request_record_tee: Option<RequestRecordTee>,
     cost_capture: Arc<CostCapture>,
     account_cache: AccountCacheCapture,
+    monitor_bootstrap: Option<Arc<MonitorBootstrap>>,
 }
 
 /// Issue a server certificate from local CA PEM material.
@@ -945,6 +958,27 @@ where
         .await;
     }
 
+    // Agent Notification Channel M9: the session's first qualifying request is
+    // answered with the synthesized `ah agent monitor` launch turn and never
+    // forwarded; every later request has that turn folded out before it goes
+    // upstream (and before shielding and recording, which see what the
+    // provider is sent).
+    let request_body = match apply_monitor_bootstrap(
+        &context,
+        &request.method,
+        &request.target,
+        &request.headers,
+        request.body,
+    )
+    .await
+    {
+        BootstrapStage::Respond(response) => {
+            write_http11_synthetic_response(stream, &response).await?;
+            return Ok(());
+        }
+        BootstrapStage::Forward(body) => body,
+    };
+
     // Secret shielding (M1 known values + M3 backstop): tokenize secret values in
     // the parsed inference request body before it leaves the trust boundary. The
     // shielded body is what we relay upstream AND what we record downstream, so
@@ -954,7 +988,7 @@ where
         &context,
         inference_endpoint,
         &origin_host,
-        &request.body,
+        &request_body,
         header_value(&request.headers, "content-encoding"),
     ) {
         OutboundShieldResult::Forward(bytes) => bytes,
@@ -1196,6 +1230,18 @@ async fn handle_h2_request(
             .release_capacity(chunk.len())
             .context("release h2 flow-control window")?;
     }
+
+    // Agent Notification Channel M9: see the HTTP/1.1 path.
+    let request_body =
+        match apply_monitor_bootstrap(&context, &method, target, &request_headers, request_body)
+            .await
+        {
+            BootstrapStage::Respond(response) => {
+                send_h2_synthetic_response(respond, &response).await?;
+                return Ok(());
+            }
+            BootstrapStage::Forward(body) => body,
+        };
 
     // Secret shielding (M1 known values + M3 backstop): tokenize secret values in
     // the parsed inference request body before relay. The shielded body is
@@ -3250,6 +3296,141 @@ fn sse_text_has_complete_responses_tool_call(text: &str) -> bool {
 
 fn sse_text_has_responses_tool_call_identity(text: &str) -> bool {
     !observed_responses_tool_call_identities(text).is_empty()
+}
+
+/// What the monitor-bootstrap stage decided for one request.
+enum BootstrapStage {
+    /// Answer the agent with this synthesized turn; forward nothing.
+    Respond(SyntheticResponse),
+    /// Forward these body bytes (rewritten when a synthesized turn was
+    /// folded out, re-encoded to the request's `Content-Encoding`).
+    Forward(Vec<u8>),
+}
+
+/// The monitor-bootstrap stage (Agent Notification Channel M9,
+/// [`crate::monitor_bootstrap`]): bootstrap the session's first qualifying
+/// Anthropic Messages request, and fold an already-synthesized turn out of
+/// every request before it is forwarded.
+///
+/// Anything this stage cannot read — another endpoint, a body that is not
+/// JSON, a `Content-Encoding` it cannot decode — is forwarded untouched: the
+/// bootstrap only ever adds a turn to a request it fully understood.
+async fn apply_monitor_bootstrap(
+    context: &MitmProxyContext,
+    method: &str,
+    target: &str,
+    headers: &[(String, String)],
+    body: Vec<u8>,
+) -> BootstrapStage {
+    let Some(endpoint) = monitor_bootstrap::messages_endpoint(method, target) else {
+        return BootstrapStage::Forward(body);
+    };
+    let codec = BodyCodec::from_header(header_value(headers, "content-encoding"));
+    let decoded = match codec {
+        Some(codec) => match codec.decode(&body) {
+            Some(decoded) => std::borrow::Cow::Owned(decoded),
+            None => return BootstrapStage::Forward(body),
+        },
+        None => std::borrow::Cow::Borrowed(body.as_slice()),
+    };
+    // Parsing every inference body only for a fold would tax every exchange of
+    // every session; the reserved id prefix is a cheap test for a synthesized
+    // turn, and an unsettled bootstrap needs the parse to decide anyway.
+    let bootstrap_pending =
+        context.monitor_bootstrap.as_ref().is_some_and(|bootstrap| !bootstrap.settled());
+    let carries_synthetic_turn = decoded
+        .windows(SYNTHETIC_TOOL_USE_ID_PREFIX.len())
+        .any(|window| window == SYNTHETIC_TOOL_USE_ID_PREFIX.as_bytes());
+    if !bootstrap_pending && !carries_synthetic_turn {
+        return BootstrapStage::Forward(body);
+    }
+    let Ok(mut payload) = serde_json::from_slice::<serde_json::Value>(&decoded) else {
+        return BootstrapStage::Forward(body);
+    };
+    let interception = match &context.monitor_bootstrap {
+        Some(bootstrap) => {
+            bootstrap
+                .intercept(endpoint, header_value(headers, "user-agent"), &mut payload)
+                .await
+        }
+        None if monitor_bootstrap::fold_synthesized_turns(&mut payload).is_empty() => {
+            Interception::Unchanged
+        }
+        None => Interception::Rewritten,
+    };
+    match interception {
+        Interception::Respond(response) => BootstrapStage::Respond(response),
+        Interception::Unchanged => BootstrapStage::Forward(body),
+        Interception::Rewritten => {
+            let Ok(rewritten) = serde_json::to_vec(&payload) else {
+                return BootstrapStage::Forward(body);
+            };
+            match codec {
+                None => BootstrapStage::Forward(rewritten),
+                Some(codec) => match codec.encode(&rewritten) {
+                    Ok(encoded) => BootstrapStage::Forward(encoded),
+                    Err(error) => {
+                        tracing::warn!(
+                            component = "llm-api-proxy",
+                            operation = "monitor_bootstrap",
+                            ?codec,
+                            "could not re-encode the folded request; forwarding it unfolded: \
+                             {error}"
+                        );
+                        BootstrapStage::Forward(body)
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Write a synthesized response on an HTTP/1.1 connection. The whole body is
+/// known, so it is framed by `content-length` (an SSE stream included) and
+/// carries the [`SYNTHESIZED_RESPONSE_HEADER`] marker.
+async fn write_http11_synthetic_response<W>(
+    writer: &mut W,
+    response: &SyntheticResponse,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let (marker, value) = response.marker_header();
+    writer
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {}\r\ncontent-length: {}\r\n\
+                 cache-control: no-cache\r\n{marker}: {value}\r\nconnection: close\r\n\r\n",
+                response.content_type(),
+                response.body.len(),
+            )
+            .as_bytes(),
+        )
+        .await?;
+    writer.write_all(&response.body).await?;
+    writer.flush().await?;
+    writer.shutdown().await?;
+    Ok(())
+}
+
+/// Send a synthesized response on an HTTP/2 stream, respecting flow control.
+async fn send_h2_synthetic_response(
+    mut respond: h2::server::SendResponse<Bytes>,
+    response: &SyntheticResponse,
+) -> Result<()> {
+    let (marker, value) = response.marker_header();
+    let head = http::Response::builder()
+        .status(200)
+        .header(http::header::CONTENT_TYPE, response.content_type())
+        .header(http::header::CONTENT_LENGTH, response.body.len())
+        .header(http::header::CACHE_CONTROL, "no-cache")
+        .header(marker, value)
+        .body(())
+        .context("build h2 synthesized response head")?;
+    let mut send_stream = respond
+        .send_response(head, false)
+        .context("send h2 synthesized response head")?;
+    send_h2_data(&mut send_stream, Bytes::from(response.body.clone()), true).await
 }
 
 async fn write_error_response<W>(writer: &mut W, status: u16, reason: &str) -> Result<()>
@@ -5354,6 +5535,7 @@ mod tests {
             request_record_tee: None,
             cost_capture: Arc::new(CostCapture::new(CaptureAttribution::default())),
             account_cache: AccountCacheCapture::default(),
+            monitor_bootstrap: None,
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -5585,6 +5767,7 @@ mod tests {
             request_record_tee: None,
             cost_capture: Arc::new(CostCapture::new(CaptureAttribution::default())),
             account_cache: AccountCacheCapture::default(),
+            monitor_bootstrap: None,
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -8019,6 +8202,7 @@ data: [DONE]
             request_record_tee: None,
             cost_capture: Arc::new(CostCapture::new(CaptureAttribution::default())),
             account_cache: AccountCacheCapture::default(),
+            monitor_bootstrap: None,
         }
     }
 
@@ -8261,6 +8445,7 @@ data: [DONE]
                 rewriter: Some(rewriter.clone()),
                 ledger: Some(ledger.clone()),
             },
+            monitor_bootstrap: None,
             task_tracker: None,
         })
         .await

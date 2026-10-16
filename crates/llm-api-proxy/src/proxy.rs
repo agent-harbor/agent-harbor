@@ -1691,6 +1691,12 @@ pub struct LlmApiProxy {
     browser_backend_pool: Arc<BrowserBackendPool>,
     /// Optional local backend router (health checks + session affinity).
     backend_router: Option<Arc<crate::backends::BackendRouter>>,
+    /// Agent Notification Channel M9: each prepared session's first-response
+    /// `ah agent monitor` bootstrap, keyed by the session's API key. Kept
+    /// apart from [`SessionConfig`], which identical routing configurations
+    /// share: the bootstrap's at-most-once latch belongs to one session.
+    monitor_bootstraps:
+        Arc<RwLock<HashMap<String, Arc<crate::monitor_bootstrap::MonitorBootstrap>>>>,
 }
 
 impl LlmApiProxy {
@@ -1753,6 +1759,7 @@ impl LlmApiProxy {
             http_client,
             browser_backend_pool,
             backend_router,
+            monitor_bootstraps: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
@@ -1809,7 +1816,78 @@ impl LlmApiProxy {
 
     /// End a session explicitly
     pub async fn end_session(&self, api_key: &str) -> Result<()> {
+        self.monitor_bootstraps.write().await.remove(api_key);
         self.session_manager.end_session(api_key).await
+    }
+
+    /// Bootstrap `ah agent monitor` on the first qualifying request of the
+    /// session whose API key is `api_key` (Agent Notification Channel M9,
+    /// [`crate::monitor_bootstrap`]). The spec's ledger must be writable by
+    /// this proxy; a bootstrap that cannot be audited is refused. The spec
+    /// arrives over the network, so its ledger path is confined
+    /// ([`crate::monitor_bootstrap::check_requested_ledger_path`]) before the
+    /// proxy creates anything there.
+    pub async fn register_monitor_bootstrap(
+        &self,
+        api_key: String,
+        spec: ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec,
+    ) -> anyhow::Result<()> {
+        if let Some(ledger) = spec.ledger.as_deref() {
+            crate::monitor_bootstrap::check_requested_ledger_path(ledger)?;
+        }
+        let bootstrap = crate::monitor_bootstrap::MonitorBootstrap::new(
+            spec,
+            crate::monitor_bootstrap::org_from_env(),
+        )?;
+        self.monitor_bootstraps.write().await.insert(api_key, Arc::new(bootstrap));
+        Ok(())
+    }
+
+    /// The monitor-bootstrap stage of [`Self::proxy_request`] for an
+    /// Anthropic Messages request: `Some` answer when the request is the
+    /// session's bootstrap turn; otherwise any synthesized turn is folded out
+    /// of `request.payload` before it is routed (`None`).
+    async fn monitor_bootstrap_stage(&self, request: &mut ProxyRequest) -> Option<ProxyResponse> {
+        use crate::monitor_bootstrap::{Interception, MessagesEndpoint, fold_synthesized_turns};
+        if request.client_format != ApiFormat::Anthropic {
+            return None;
+        }
+        let bootstrap = match Self::extract_api_key_from_headers(&request.headers) {
+            Some(api_key) => self.monitor_bootstraps.read().await.get(&api_key).cloned(),
+            None => None,
+        };
+        let Some(bootstrap) = bootstrap else {
+            fold_synthesized_turns(&mut request.payload);
+            return None;
+        };
+        let user_agent = request.headers.get("user-agent").cloned();
+        match bootstrap
+            .intercept(
+                MessagesEndpoint::Messages,
+                user_agent.as_deref(),
+                &mut request.payload,
+            )
+            .await
+        {
+            Interception::Respond(response) => {
+                let (marker, value) = response.marker_header();
+                let headers = HashMap::from([
+                    (
+                        "content-type".to_string(),
+                        response.content_type().to_string(),
+                    ),
+                    (marker.to_string(), value.to_string()),
+                ]);
+                let sse_data = response.streaming.then(|| response.body_text());
+                Some(ProxyResponse::with_defaults(
+                    200,
+                    response.message,
+                    headers,
+                    sse_data,
+                ))
+            }
+            Interception::Rewritten | Interception::Unchanged => None,
+        }
     }
 
     /// Get session configuration for an API key
@@ -1828,7 +1906,14 @@ impl LlmApiProxy {
     }
 
     /// Process an API request through the proxy
-    pub async fn proxy_request(&self, request: ProxyRequest) -> Result<ProxyResponse> {
+    pub async fn proxy_request(&self, mut request: ProxyRequest) -> Result<ProxyResponse> {
+        // Agent Notification Channel M9. A synthesized bootstrap turn never
+        // reached a provider, so it is answered before the request metrics:
+        // it is not a provider request and must not be counted as one.
+        if let Some(response) = self.monitor_bootstrap_stage(&mut request).await {
+            return Ok(response);
+        }
+
         let start_time = std::time::Instant::now();
 
         // Record request metrics

@@ -11922,6 +11922,7 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 name = "llm-api-proxy"
 version = "0.6.12"
 dependencies = [
+ "ah-agents",
  "ah-cmdtrace-allowlist",
  "ah-command-trace-proto",
  "ah-command-trace-server",
@@ -11932,6 +11933,8 @@ dependencies = [
  "ah-domain-types",
  "ah-ipc",
  "ah-llm-cost",
+ "ah-local-db",
+ "ah-notification-routing",
  "ah-rest-api-contract",
  "ah-scenario-format",
  "ah-static-inject",

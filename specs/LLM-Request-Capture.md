@@ -169,6 +169,14 @@ The production-grade path is transparent capture:
    provider host by default.
 7. Provider parsers emit semantic request, token, tool-use, and tool-result
    notifications over the recorder notification socket.
+8. For a session whose agent has a verified background stream-watching tool,
+   the launcher passes `--monitor-bootstrap <spec>` (and `--ah-session-id`
+   explicitly), and the MITM answers the session's first qualifying Anthropic
+   Messages request with the Agent Harbor-synthesized `ah agent monitor` launch
+   turn instead of forwarding it. The turn is recorded in
+   `<out-dir>/synthesized-turns.jsonl`, is not emitted as an LLM API call, and
+   is folded out of every later request before it is forwarded
+   ([Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)).
 
 #### Egress capture guard
 

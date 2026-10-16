@@ -33,6 +33,21 @@
 //!     to a file when `--log-dir` / `--log-file` is given), because a stray
 //!     log line on stdout would be parsed as an event by every reader.
 //!
+//! ## Presence: a session's own monitor says it is attached
+//!
+//! A monitor that streams the queue of the session it runs inside — its
+//! `AH_SESSION_ID` (or the session an agent launch bound into its
+//! environment) names the session it reads — is that session's own reader,
+//! and records its presence while it streams
+//! ([`ah_notification_routing::MonitorPresence`]): a heartbeat every
+//! [`MONITOR_PRESENCE_HEARTBEAT`], withdrawn when the stream ends. The LLM API
+//! proxy reads it before its first-response bootstrap, so a session whose own
+//! monitor is already running is not given a second one (milestone M9). A
+//! monitor watching another session — a supervisor following a session it
+//! launched — records nothing: its stream reaches the supervisor, not that
+//! session's agent. Presence is best effort: a database the reader cannot
+//! write (a statically sandboxed session) costs a log line, never the stream.
+//!
 //! ## Tenancy
 //!
 //! `--session <id>` is a **request**, not an authorization.  The id is
@@ -52,8 +67,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ah_notification_routing::{
-    AdmissionAllowlist, AgentEventQueue, AgentSessionRecords, EventId, NO_EVENT_SEEN,
-    ResolvedAgentSession, SessionLifecycle, SqliteAgentSessionRecords,
+    AdmissionAllowlist, AgentEventQueue, AgentSessionRecords, EventId, MONITOR_PRESENCE_HEARTBEAT,
+    MonitorPresence, NO_EVENT_SEEN, ResolvedAgentSession, SessionLifecycle,
+    SqliteAgentSessionRecords,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
@@ -170,11 +186,28 @@ impl AgentMonitorArgs {
         // The reader gets an allowlist that admits nothing.  It never
         // appends, and an empty allowlist makes that structural rather than
         // a matter of which methods this file happens to call.
-        let queue = AgentEventQueue::new(pool, AdmissionAllowlist::new());
+        let queue = AgentEventQueue::new(pool.clone(), AdmissionAllowlist::new());
+
+        let presence = enclosing_session_from(|name| std::env::var(name).ok())
+            .filter(|enclosing| *enclosing == target.session_id)
+            .map(|_| OwnReaderPresence::new(MonitorPresence::new(pool), &target));
 
         let since = self.since.unwrap_or(NO_EVENT_SEEN);
         let mut stdout = std::io::stdout().lock();
-        stream_events(&queue, &records, &target, since, &mut stdout, POLL_INTERVAL).await
+        let streamed = stream_events_with_presence(
+            &queue,
+            &records,
+            &target,
+            since,
+            &mut stdout,
+            POLL_INTERVAL,
+            presence.as_ref(),
+        )
+        .await;
+        if let Some(presence) = &presence {
+            presence.withdraw().await;
+        }
+        streamed
     }
 
     /// The session to stream and, when something names them, the database
@@ -197,6 +230,81 @@ impl AgentMonitorArgs {
             )
         })?;
         Ok((session_id, location.database, location.tenant))
+    }
+}
+
+/// The session this process runs inside, as an agent launch told it: the
+/// session bound into the agent's environment
+/// ([`BOUND_SESSION_ENV`](ah_agents::notification_capability::BOUND_SESSION_ENV)),
+/// else `AH_SESSION_ID`. A monitor reading this session's queue is the
+/// session's own reader (module docs, "Presence").
+fn enclosing_session_from(variable: impl Fn(&str) -> Option<String>) -> Option<String> {
+    use ah_agents::notification_capability::BOUND_SESSION_ENV;
+    [BOUND_SESSION_ENV, ENV_SESSION_ID].into_iter().find_map(|name| {
+        variable(name)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    })
+}
+
+/// The presence record of a session's own monitor (module docs, "Presence").
+pub struct OwnReaderPresence {
+    presence: MonitorPresence,
+    org_id: String,
+    session_id: String,
+    warned: std::sync::atomic::AtomicBool,
+}
+
+impl OwnReaderPresence {
+    /// Presence for the monitor streaming `target`, recorded through
+    /// `presence`.
+    pub fn new(presence: MonitorPresence, target: &ResolvedAgentSession) -> Self {
+        Self {
+            presence,
+            org_id: target.org_id.clone(),
+            session_id: target.session_id.clone(),
+            warned: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Refresh the heartbeat, at stream position `position`. A failure is
+    /// logged once as a warning and afterwards at debug: the stream matters
+    /// more than the record.
+    async fn heartbeat(&self, position: EventId) {
+        if let Err(error) = self
+            .presence
+            .heartbeat(&self.org_id, &self.session_id, position, chrono::Utc::now())
+            .await
+        {
+            if self.warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                debug!(
+                    component = "ah-cli",
+                    operation = "agent_monitor",
+                    session_id = %self.session_id,
+                    "could not refresh this monitor's presence: {error}"
+                );
+            } else {
+                warn!(
+                    component = "ah-cli",
+                    operation = "agent_monitor",
+                    session_id = %self.session_id,
+                    "could not record this monitor's presence; the stream continues, but the \
+                     session's proxy cannot see that a monitor is attached: {error}"
+                );
+            }
+        }
+    }
+
+    /// Withdraw the presence when the stream ends.
+    pub async fn withdraw(&self) {
+        if let Err(error) = self.presence.withdraw(&self.org_id, &self.session_id).await {
+            debug!(
+                component = "ah-cli",
+                operation = "agent_monitor",
+                session_id = %self.session_id,
+                "could not withdraw this monitor's presence; it expires on its own: {error}"
+            );
+        }
     }
 }
 
@@ -426,8 +534,30 @@ pub async fn stream_events<W: Write>(
     out: &mut W,
     poll_interval: Duration,
 ) -> Result<()> {
+    stream_events_with_presence(queue, records, target, since, out, poll_interval, None).await
+}
+
+/// [`stream_events`] for a session's own monitor, which also keeps its
+/// presence record fresh (module docs, "Presence"): a heartbeat when the
+/// stream starts and every [`MONITOR_PRESENCE_HEARTBEAT`] after.
+pub async fn stream_events_with_presence<W: Write>(
+    queue: &AgentEventQueue,
+    records: &dyn AgentSessionRecords,
+    target: &ResolvedAgentSession,
+    since: EventId,
+    out: &mut W,
+    poll_interval: Duration,
+    presence: Option<&OwnReaderPresence>,
+) -> Result<()> {
     let mut cursor = since;
+    let mut last_heartbeat: Option<std::time::Instant> = None;
     loop {
+        if let Some(presence) = presence {
+            if last_heartbeat.is_none_or(|at| at.elapsed() >= MONITOR_PRESENCE_HEARTBEAT) {
+                presence.heartbeat(cursor).await;
+                last_heartbeat = Some(std::time::Instant::now());
+            }
+        }
         let lifecycle = match records
             .resolve_within_org(&target.org_id, &target.session_id)
             .await

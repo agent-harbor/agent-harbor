@@ -14,6 +14,11 @@
 //!   verified. A reported version outside the verified range **degrades**
 //!   (the tier is not used and the session falls back) rather than assuming
 //!   the contract holds.
+//! - [`stream`] — the `native-stream` tier (milestone M9): the agent's
+//!   background stream-watching tool, the bound `ah agent monitor` command,
+//!   and the [`MonitorBootstrapSpec`](ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec)
+//!   the launcher hands the LLM API proxy so it can start the monitor under
+//!   that tool on the session's first request.
 //! - [`hook`] — the `native-hook` tier (milestone M4): the per-agent hook
 //!   contracts for Codex (`additionalContext`), Gemini CLI (`AfterTool`
 //!   output appended to the tool result) and Cline (`hook_context`), how the
@@ -27,10 +32,13 @@
 
 pub mod capability;
 pub mod hook;
+pub mod stream;
 
 pub use capability::{
-    CLINE_AGENT_KEY, HookTier, NotificationCapability, NotificationTier, VERIFIED_VERSIONS,
-    VerifiedHookContract, notification_capability, notification_capability_for_key,
+    CLINE_AGENT_KEY, HookTier, NotificationCapability, NotificationTier, StreamTier,
+    StreamWatchTool, UNQUALIFIED_STREAM_WATCH_TOOLS, VERIFIED_STREAM_WATCH_TOOLS,
+    VERIFIED_VERSIONS, VerifiedHookContract, VerifiedStreamWatchContract, notification_capability,
+    notification_capability_for_key,
 };
 pub use hook::{
     BOUND_DATABASE_ENV, BOUND_ENDPOINT_ENV, BOUND_SESSION_ENV, BOUND_TENANT_ENV, HOOK_READER,
@@ -38,3 +46,4 @@ pub use hook::{
     MAX_EVENTS_PER_DELIVERY, NOOP_OUTPUT, NoticeTrust, NotificationHookLaunch,
     UnsupportedHookEvent,
 };
+pub use stream::{monitor_bootstrap_spec, monitor_command};

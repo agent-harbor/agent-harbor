@@ -12,6 +12,7 @@
 
 pub mod active_proxy;
 pub mod agent;
+pub mod agent_version;
 pub mod browser_profile;
 pub mod canonical_json;
 pub mod cli;
@@ -31,6 +32,7 @@ pub mod fs_snapshots;
 pub mod login_surface;
 pub mod mcp;
 pub mod model_defaults;
+pub mod monitor_bootstrap;
 pub mod multi_os;
 pub mod remote_view;
 pub mod repository;

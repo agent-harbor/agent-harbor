@@ -765,6 +765,7 @@ impl CommonAgentFlags {
             role_without_extras: self.role_without_extras,
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: mcp_servers,
+            monitor_bootstrap: None,
             no_record: self.no_record,
             no_monitoring: self.no_monitoring,
             no_viewer: self.no_viewer,
