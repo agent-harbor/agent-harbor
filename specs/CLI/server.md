@@ -1228,6 +1228,13 @@ OPTIONS
                            than guessing, naming both. Accepts a unique prefix of
                            the id (session.md § "Session id prefixes"), resolved
                            among the authenticated organization's sessions only.
+  --database <PATH>        The daemon database holding the session's queue. Defaults to
+                           the database bound into the agent's environment when that is
+                           where the session came from, else `AH_DAEMON_DB_PATH`,
+                           `$AH_HOME/daemon.sqlite` or the platform default. `ah agent
+                           start` scrubs `AH_HOME` and `AH_DAEMON_DB_PATH` from the agent,
+                           so inside a session launched with a custom `AH_HOME` this is
+                           the way to name it.
   --since <EVENT_ID>       Resume AFTER this event id, replaying everything the reader has
                            not seen. Event ids are monotonic per session for exactly this:
                            a reader that restarts passes the last id it processed and
