@@ -422,6 +422,14 @@ async fn deliver(
             let class = match err.code.as_str() {
                 "not_implemented" | "bad_request" | "not_found" => ErrorClass::Terminal,
                 code if code == CREDENTIALS_REFUSED_CODE => ErrorClass::Terminal,
+                // A hosted workspace operation's refusals are its answer: the
+                // same request is refused the same way again.
+                code if code == ah_executor_control_proto::workspace::PATH_REFUSED_CODE
+                    || code == ah_executor_control_proto::workspace::PRECONDITION_FAILED_CODE
+                    || code == ah_executor_control_proto::workspace::TOO_LARGE_CODE =>
+                {
+                    ErrorClass::Terminal
+                }
                 _ => ErrorClass::Retryable,
             };
             let st = store

@@ -35,6 +35,12 @@
 
 use std::{fmt, io, sync::Arc, time::Duration};
 
+pub mod workspace;
+pub use workspace::{
+    MaterializePurpose, WorkspaceEntry, WorkspaceEntryKind, WorkspaceExpectation,
+    WorkspaceInspection, WorkspaceOp, WorkspaceResult, WorkspaceScope,
+};
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -373,6 +379,21 @@ pub enum PullRpcRequest {
         /// exactly one run on exactly one executor.
         session_id: String,
     },
+
+    /// A hosted workspace operation ([`workspace`]): read or write the task's
+    /// `.ah/` state, inspect, snapshot, seek or fork the workspace of
+    /// `session_id`, which lives at `root` on this executor. The server sends
+    /// it instead of touching its own disk
+    /// (`specs/Hosted-Tenant-Isolation.md` §"The server's own filesystem").
+    Workspace {
+        /// The session the operation acts for: the placement the server routed
+        /// it by (`hosted_executor_assignments.executor_session_id`).
+        session_id: String,
+        /// The workspace's absolute path on this executor, from the server's
+        /// durable record of the task or session.
+        root: String,
+        op: WorkspaceOp,
+    },
 }
 
 /// **Canonical identity tuple carried on every executor RPC**
@@ -446,6 +467,20 @@ impl PullRpcRequest {
             PullRpcRequest::Goodbye { .. } => "goodbye",
             PullRpcRequest::ExecuteAgent { .. } => "execute_agent",
             PullRpcRequest::AwaitAgentResult { .. } => "await_agent_result",
+            PullRpcRequest::Workspace { .. } => "workspace",
+        }
+    }
+
+    /// Whether delivering the request twice has the effect of delivering it
+    /// once. The executor runs a request that is not behind its command
+    /// journal, so a redelivery after a gateway crash returns the first
+    /// delivery's result instead of repeating its side effect
+    /// (`specs/Durable-Execution-State-and-HA.md` §4).
+    pub fn is_idempotent(&self) -> bool {
+        match self {
+            PullRpcRequest::ExecuteAgent { .. } => false,
+            PullRpcRequest::Workspace { op, .. } => op.is_idempotent(),
+            _ => true,
         }
     }
 }
@@ -490,6 +525,12 @@ pub enum PullRpcResponse {
         /// Optional human-readable detail for operators.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+    },
+    /// The result of a [`PullRpcRequest::Workspace`] operation. A field, not a
+    /// newtype: the result's own entries carry a `kind`, as this envelope's
+    /// tag is named.
+    Workspace {
+        result: WorkspaceResult,
     },
     /// Acknowledgement for `Heartbeat` and `Goodbye`. No body.
     Ack,
@@ -696,6 +737,32 @@ impl PullRpcError {
     pub fn bad_request(detail: impl Into<String>) -> Self {
         Self {
             code: "bad_request".to_string(),
+            message: detail.into(),
+        }
+    }
+
+    /// A workspace path the executor refused to resolve
+    /// ([`workspace::PATH_REFUSED_CODE`]).
+    pub fn path_refused(detail: impl Into<String>) -> Self {
+        Self {
+            code: workspace::PATH_REFUSED_CODE.to_string(),
+            message: detail.into(),
+        }
+    }
+
+    /// A workspace write whose expectation did not hold
+    /// ([`workspace::PRECONDITION_FAILED_CODE`]).
+    pub fn precondition_failed(detail: impl Into<String>) -> Self {
+        Self {
+            code: workspace::PRECONDITION_FAILED_CODE.to_string(),
+            message: detail.into(),
+        }
+    }
+
+    /// A workspace body or file over its limit ([`workspace::TOO_LARGE_CODE`]).
+    pub fn too_large(detail: impl Into<String>) -> Self {
+        Self {
+            code: workspace::TOO_LARGE_CODE.to_string(),
             message: detail.into(),
         }
     }
@@ -988,6 +1055,80 @@ mod tests {
         );
         assert!(!bundle.is_empty());
         assert!(CredentialBundle::default().is_empty());
+    }
+
+    /// The workspace verb travels with its address and operation, and only
+    /// the operations with side effects run behind the executor's journal.
+    #[test]
+    fn workspace_requests_round_trip_and_declare_their_idempotency() {
+        let read = PullRpcRequest::Workspace {
+            session_id: "s-1".into(),
+            root: "/workspace/task".into(),
+            op: WorkspaceOp::Read {
+                scope: WorkspaceScope::TaskState,
+                path: ".ah/memory/notes.md".into(),
+                max_bytes: 1024,
+            },
+        };
+        let json = serde_json::to_string(&read).expect("serialize");
+        assert!(json.contains(r#""method":"workspace""#), "{json}");
+        assert_eq!(
+            serde_json::from_str::<PullRpcRequest>(&json).expect("decode"),
+            read
+        );
+        assert_eq!(read.method_name(), "workspace");
+        assert!(read.is_idempotent());
+        let write = PullRpcRequest::Workspace {
+            session_id: "s-1".into(),
+            root: "/workspace/task".into(),
+            op: WorkspaceOp::Write {
+                path: ".ah/memory/notes.md".into(),
+                bytes_b64: "eA==".into(),
+                append: true,
+                expect: None,
+                max_bytes: 1024,
+            },
+        };
+        assert!(!write.is_idempotent());
+        assert!(
+            !PullRpcRequest::ExecuteAgent {
+                session_id: None,
+                agent: "codex".into(),
+                prompt: None,
+                cwd: None,
+                model: None,
+                acp_agent_cmd: None,
+                non_interactive: true,
+                fs_snapshots: None,
+                credential_files: Vec::new(),
+                credential_env: Vec::new(),
+                credential_reference: None,
+                output_files: Vec::new(),
+            }
+            .is_idempotent()
+        );
+        assert!(
+            PullRpcRequest::GetSessionDiff {
+                session_id: "s".into()
+            }
+            .is_idempotent()
+        );
+        // Both the response and an entry name a `kind`; the result nests so
+        // neither shadows the other.
+        let result = PullRpcResponse::Workspace {
+            result: WorkspaceResult::Entry(WorkspaceEntry {
+                path: ".ah/memory/notes.md".into(),
+                kind: WorkspaceEntryKind::File,
+                size: 3,
+                modified_unix_nanos: Some(1),
+                blake3: None,
+            }),
+        };
+        let json = serde_json::to_string(&result).expect("serialize");
+        assert_eq!(
+            serde_json::from_str::<PullRpcResponse>(&json).expect("decode"),
+            result
+        );
     }
 
     #[test]

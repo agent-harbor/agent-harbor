@@ -10817,6 +10817,27 @@ impl ByoCell {
         (claimed, request)
     }
 
+    /// Take the tenant's executor offline: its gateway lease is released, as a
+    /// clean disconnect releases it. A hosted workspace route then answers
+    /// `503 executor_unavailable` at once, before anything is enqueued
+    /// (`hosted_workspace::require_live_executor`), and never falls back to the
+    /// server's own disk. This cell's executor is played by the test, which
+    /// answers no workspace command, so a route that reached it would only
+    /// wait out the command timeout; the executor-backed answers themselves are
+    /// `crates/ah-cli/tests/hosted_executor_workspace.rs`'s, over a real gateway.
+    async fn take_offline(&self, tenant: &ByoTenant) {
+        sqlx::query(
+            "UPDATE public.executor_gateways SET owner_node = NULL, lease_deadline = NULL \
+             WHERE executor_id = $1 AND CAST(org_id AS TEXT) = $2",
+        )
+        .bind(&tenant.executor_id)
+        .bind(&tenant.org_id)
+        .execute(&self.admin)
+        .await
+        .expect("release the tenant executor's gateway lease");
+        self.record(format!("executor {} taken offline", tenant.executor_id));
+    }
+
     /// Whether the tenant's executor has any command waiting for it.
     async fn has_pending_command(&self, tenant: &ByoTenant) -> bool {
         let count: i64 = sqlx::query_scalar(
@@ -11149,10 +11170,13 @@ async fn hosted_byo_post_sessions_runs_on_the_orgs_executor_never_locally() {
 
 /// SDK sub-sessions (P1, path 2): placed on the parent task's executor fleet
 /// and run there, and a sub-session's outcome does not finalize the parent
-/// task while the task's own session still runs. Task-graph nodes (path 3)
-/// are refused with the hosted task graph (Batch P1 review).
+/// task while the task's own session still runs. The task graph (path 3) is
+/// task state on the task's executor (Batch E1): with that executor offline it
+/// answers `503 executor_unavailable` and starts no node, never reading the
+/// server's disk.
 #[tokio::test(flavor = "multi_thread")]
-async fn hosted_byo_sub_sessions_run_on_the_tasks_fleet_and_the_graph_is_refused() {
+async fn hosted_byo_sub_sessions_run_on_the_tasks_fleet_and_the_graph_never_falls_back_to_the_server()
+ {
     let cell = ByoCell::new("p1-sub-sessions", false).await;
     let (task_id, root_id) = cell.create_task(&cell.a, "P1: the parent task").await;
     let (root_command, _) = cell.claim(&cell.a).await;
@@ -11202,11 +11226,13 @@ async fn hosted_byo_sub_sessions_run_on_the_tasks_fleet_and_the_graph_is_refused
         "a sub-session's outcome finalized its parent task while the task's own session ran"
     );
 
-    // A task graph is refused in a hosted deployment, after authorization:
-    // its document is task state the server kept at the task's workspace path
-    // (`.ah/graph/graph.json`), and graph-node admission reads and writes it.
-    // A node would be placed through the same sub-session creation as above;
-    // until the graph is served from the session's executor, no node starts.
+    // A hosted task graph is task state in the task's workspace on its
+    // executor (`.ah/graph/graph.json`; Batch E1), and graph-node admission
+    // reads and writes it there. With that executor offline the graph answers
+    // `503 executor_unavailable`, never the server's own disk, and no node
+    // starts. (Served and placed over a real gateway:
+    // `hosted_task_graph_nodes_are_placed_and_the_graph_lives_on_the_executor`.)
+    cell.take_offline(&cell.a).await;
     let sessions_before = cell.session_count().await;
     let (status, body) = cell
         .send(
@@ -11220,13 +11246,14 @@ async fn hosted_byo_sub_sessions_run_on_the_tasks_fleet_and_the_graph_is_refused
         .await;
     assert_eq!(
         status,
-        StatusCode::NOT_IMPLEMENTED,
-        "a hosted task graph must be refused: {body}"
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a hosted task graph needs its executor: {body}"
     );
+    assert_eq!(body["code"], "executor_unavailable", "{body}");
     assert_eq!(
         cell.session_count().await,
         sessions_before,
-        "a refused hosted task graph started a node session"
+        "a hosted task graph without its executor started a node session"
     );
     assert_eq!(cell.task_status(&task_id).await, "running");
 
@@ -11249,8 +11276,9 @@ async fn hosted_byo_sub_sessions_run_on_the_tasks_fleet_and_the_graph_is_refused
 
 /// `409 no_matching_executor` (P1, path 2): a sub-session whose requirements
 /// nothing in the task's fleet satisfies, or that has no executor at all, is
-/// refused before any session exists. (A hosted task graph is refused outright;
-/// see `hosted_byo_sub_sessions_run_on_the_tasks_fleet_and_the_graph_is_refused`.)
+/// refused before any session exists. (A hosted task graph's nodes are placed
+/// the same way, from the graph on the task's executor; see
+/// `hosted_task_graph_nodes_are_placed_and_the_graph_lives_on_the_executor`.)
 /// Nothing is left to run anywhere.
 #[tokio::test(flavor = "multi_thread")]
 async fn hosted_byo_sub_session_without_a_qualifying_executor_is_409() {
@@ -13008,11 +13036,12 @@ async fn hosted_byo_manager_harness_spawns_a_placed_sub_session_through_the_sdk_
     assert!(!other_org_received, "another org's executor received work");
 }
 
-/// Session branches (P1): a hosted branch never materializes its parent's
-/// snapshot on the hosted server and never creates a session the server could
-/// run. Until the executor protocol can fork a workspace on the parent's
-/// executor it is refused, after the parent is authorized (another org still
-/// gets `404`).
+/// Session branches (P1, Batch E1): a hosted branch never materializes its
+/// parent's snapshot on the hosted server and never creates a session the
+/// server could run. Its snapshot is resolved against the parent's timeline
+/// (the registry of the snapshots the parent's executor holds), after the
+/// parent is authorized (another org gets `404`): a snapshot that is not there
+/// is `404` before anything is forked or placed.
 #[tokio::test(flavor = "multi_thread")]
 async fn hosted_byo_session_branch_never_runs_or_materializes_on_the_server() {
     let cell = ByoCell::new("p1-session-branch", false).await;
@@ -13039,8 +13068,14 @@ async fn hosted_byo_session_branch_never_runs_or_materializes_on_the_server() {
                 serde_json::json!({"momentId": "p1-moment", "snapshotId": "p1-snapshot"}),
             )
             .await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "hosted {path}: {body}");
-        assert!(body.to_string().contains("executor"), "{body}");
+        // A hosted branch resolves its snapshot against the parent's timeline
+        // (the registry of the snapshots its executor holds) and forks it on
+        // that executor; this parent has none, so nothing is materialized or
+        // placed anywhere (Batch E1). A branch that forks and runs on the
+        // parent's executor over a real gateway:
+        // `hosted_snapshots_seek_and_branches_run_on_the_parents_executor`.
+        assert_eq!(status, StatusCode::NOT_FOUND, "hosted {path}: {body}");
+        assert!(body.to_string().contains("snapshot"), "{body}");
     }
     assert_eq!(
         cell.session_count().await,
@@ -13107,13 +13142,16 @@ async fn hosted_byo_failed_assignment_leaves_no_session() {
     cell.finish().await;
 }
 
-/// A hosted server never reads or writes its own filesystem for a tenant (P1):
-/// a hosted session's workspace path names a directory on its executor, so the
-/// server-side snapshot, moment, checkpoint and seek routes and
-/// `POST /api/v1/snapshots` refuse with `501` after authorizing the caller.
-/// Before this, a member of any organization could name a server directory as
-/// a task's workspace and read it back through the snapshot's manifest and
-/// blobs, and write next to it through a seek.
+/// A hosted server never reads or writes its own filesystem for a tenant (P1,
+/// Batch E1): a hosted session's workspace path names a directory on its
+/// executor, so the snapshot, moment, checkpoint and seek routes and
+/// `POST /api/v1/snapshots` are served by that executor, after authorizing the
+/// caller, and with the executor offline answer `503 executor_unavailable`
+/// (a seek, which resolves against the session's timeline first, `404`), never
+/// falling back to the server's disk. Before P1, a member of any organization
+/// could name a server directory as a task's workspace and read it back
+/// through the snapshot's manifest and blobs, and write next to it through a
+/// seek.
 #[tokio::test(flavor = "multi_thread")]
 async fn hosted_byo_session_snapshots_never_touch_the_servers_filesystem() {
     let cell = ByoCell::new("p1-server-filesystem", false).await;
@@ -13182,11 +13220,21 @@ async fn hosted_byo_session_snapshots_never_touch_the_servers_filesystem() {
         StatusCode::NOT_FOUND,
         "a hosted session's path became a server workspace a tenant can snapshot: {body}"
     );
+    // A hosted session's snapshots are taken on its executor (Batch E1); with
+    // the executor offline the routes answer 503 and never fall back to the
+    // server's own disk. A seek resolves against the session's timeline first,
+    // which holds no snapshot. (Taken, read, seeked and branched over a real
+    // gateway: `hosted_snapshots_seek_and_branches_run_on_the_parents_executor`.)
+    cell.take_offline(&cell.a).await;
     for (uri, request) in &routes {
         let (status, body) = cell.post(uri, ByoAuth::Member(&cell.a), request.clone()).await;
+        let expected = if uri.ends_with("/seek") {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
         assert_eq!(
-            status,
-            StatusCode::NOT_IMPLEMENTED,
+            status, expected,
             "{uri} must not touch the hosted server's filesystem: {body}"
         );
         if uri.starts_with("/api/v1/sessions/") {
@@ -13351,121 +13399,14 @@ async fn hosted_byo_workspace_routes_never_touch_the_servers_filesystem() {
     .await
     .expect("seed an unrouted session of org a");
 
-    let refused = [
-        (
-            reqwest::Method::GET,
-            format!("/api/v1/tasks/{task_id}/diff"),
-            None,
-        ),
-        (
-            reqwest::Method::GET,
-            format!("/api/v1/tasks/{task_id}/milestones"),
-            None,
-        ),
-        (
-            reqwest::Method::POST,
-            format!("/api/v1/sessions/{session_id}/resolve-path"),
-            Some(serde_json::json!({"token": "server-secret.txt"})),
-        ),
-        (
-            reqwest::Method::GET,
-            format!("/api/v1/sessions/{unrouted}/diff"),
-            None,
-        ),
-        (
-            reqwest::Method::GET,
-            format!("/api/v1/sessions/{unrouted}/files"),
-            None,
-        ),
-        (
-            reqwest::Method::GET,
-            format!("/api/v1/sessions/{unrouted}/files/content/server-secret.txt"),
-            None,
-        ),
-        (
-            reqwest::Method::GET,
-            format!("/api/v1/snapshots?workspacePath={encoded_path}"),
-            None,
-        ),
-        (
-            reqwest::Method::GET,
-            format!("/api/v1/branches?workspacePath={encoded_path}"),
-            None,
-        ),
-        (
-            reqwest::Method::POST,
-            format!("/api/v1/sessions/{session_id}/stash?path=notes.txt&editor_pid=4242"),
-            Some(serde_json::json!("p1 stash")),
-        ),
-    ];
-    // Every route is exercised before anything is asserted, so a failure names
-    // every route that still reaches the server's filesystem, not the first.
-    let mut violations = Vec::new();
-    for (method, uri, request) in &refused {
-        let (status, body) = cell
-            .send(
-                method.clone(),
-                uri,
-                ByoAuth::Member(&cell.a),
-                request.clone(),
-            )
-            .await;
-        if status != StatusCode::NOT_IMPLEMENTED || leaked(&body) {
-            violations.push(format!("{method} {uri} -> {status} {body}"));
-        }
-    }
-
-    // A session's workspace path is not an index the tenant may open.
-    let (status, body) = cell
-        .get(
-            &format!("/api/v1/semantic-search/status?workspace_path={encoded_path}"),
-            ByoAuth::Member(&cell.a),
-        )
-        .await;
-    if status != StatusCode::NOT_FOUND {
-        violations.push(format!("semantic-search status -> {status} {body}"));
-    }
-
-    // A sub-session's named worktree is not checked with git on the server.
-    let token = cell.sdk_token(&cell.a, &task_id);
-    let (status, body) = cell
-        .post(
-            &format!("/api/v1/tasks/{task_id}/sub-sessions"),
-            ByoAuth::Sdk(&token),
-            serde_json::json!({
-                "role": "implementation",
-                "prompt": "P1 review: a named worktree",
-                "workspace": {"path": server_path}
-            }),
-        )
-        .await;
-    if status != StatusCode::NOT_IMPLEMENTED {
-        violations.push(format!("sub-session workspace path -> {status} {body}"));
-    }
-
-    // Feedback content is never written under the task's workspace path.
-    let feedback_id: i64 = sqlx::query_scalar(
-        "INSERT INTO feedback_requests (task_id, feedback_type, question, status, org_id) \
-         VALUES ($1, 'question', 'P1 review?', 'pending', $2::uuid) RETURNING id::bigint",
-    )
-    .bind(&task_id)
-    .bind(&cell.a.org_id)
-    .fetch_one(&cell.admin)
-    .await
-    .expect("seed a feedback request of the hosted task");
-    let (status, body) = cell
-        .send(
-            reqwest::Method::PUT,
-            &format!("/api/v1/tasks/{task_id}/feedback/{feedback_id}/content/note.txt"),
-            ByoAuth::Member(&cell.a),
-            Some(serde_json::json!("p1 feedback")),
-        )
-        .await;
-    cell.record(format!("feedback content PUT -> {status} {body}"));
-
-    // Hosted task state: org A writes through a hosted task whose workspace
-    // names a server path, org B reads through its own task naming the SAME
-    // path. Both are refused; the server path is never created.
+    // Batch E1: the routes that read or write a task's or session's workspace
+    // are served by its executor. Every task this test needs is created first,
+    // then org A's executor goes offline: each such route answers
+    // `503 executor_unavailable` and never falls back to the server's disk.
+    // (Their executor-backed answers, over a real gateway:
+    // `crates/ah-cli/tests/hosted_executor_workspace.rs`.) The routes that
+    // still have no executor to ask (an unplaced session's git fallback, the
+    // `workspacePath` filters) keep answering `501`.
     let shared_root = tempfile::tempdir().expect("a server directory");
     let shared_path = shared_root.path().join("p1-shared-task-state");
     let shared = shared_path.display().to_string();
@@ -13494,137 +13435,6 @@ async fn hosted_byo_workspace_routes_never_touch_the_servers_filesystem() {
         assert_eq!(status, StatusCode::CREATED, "{body}");
         shared_tasks.push(body["task_id"].as_str().expect("task id").to_string());
     }
-    let token_a = cell.sdk_token(&cell.a, &shared_tasks[0]);
-    let token_b = cell.sdk_token(&cell.b, &shared_tasks[1]);
-    let (task_a, task_b) = (&shared_tasks[0], &shared_tasks[1]);
-    let writes = [
-        (
-            reqwest::Method::PUT,
-            format!("/api/v1/tasks/{task_a}/memory/notes.md"),
-            serde_json::json!({"content": "p1-org-a-private-memory"}),
-        ),
-        (
-            reqwest::Method::PUT,
-            format!("/api/v1/tasks/{task_a}/loop-state"),
-            serde_json::json!({"note": "p1-org-a-private-loop-state"}),
-        ),
-        (
-            reqwest::Method::PUT,
-            format!("/api/v1/tasks/{task_a}/graph"),
-            serde_json::json!({"nodes": [{"id": "p1-node", "role": "implementation", "prompt": "p1"}]}),
-        ),
-        (
-            reqwest::Method::POST,
-            format!("/api/v1/tasks/{task_a}/milestones/append"),
-            serde_json::json!({"type": "manager_note", "milestoneId": "M1", "payload": {"text": "p1-org-a-private-milestone"}}),
-        ),
-    ];
-    for (method, uri, body) in &writes {
-        let (status, response) = cell
-            .send(
-                method.clone(),
-                uri,
-                ByoAuth::Sdk(&token_a),
-                Some(body.clone()),
-            )
-            .await;
-        if status != StatusCode::NOT_IMPLEMENTED {
-            violations.push(format!("org a {method} {uri} -> {status} {response}"));
-        }
-    }
-    let reads = [
-        format!("/api/v1/tasks/{task_b}/memory/notes.md"),
-        format!("/api/v1/tasks/{task_b}/loop-state"),
-        format!("/api/v1/tasks/{task_b}/graph"),
-    ];
-    for uri in &reads {
-        let (status, response) = cell.get(uri, ByoAuth::Sdk(&token_b)).await;
-        if status != StatusCode::NOT_IMPLEMENTED || response.to_string().contains("p1-org-a") {
-            violations.push(format!("org b GET {uri} -> {status} {response}"));
-        }
-    }
-    for (tenant, task) in [(&cell.a, task_a), (&cell.b, task_b)] {
-        let (status, response) = cell
-            .get(
-                &format!("/api/v1/tasks/{task}/context-files"),
-                ByoAuth::Member(tenant),
-            )
-            .await;
-        if status != StatusCode::NOT_IMPLEMENTED {
-            violations.push(format!("context files of {task} -> {status} {response}"));
-        }
-    }
-    // A thinking assistant that persists its reports into the task's files.
-    let (status, spawned) = cell
-        .post(
-            "/api/v1/manager/thinking-assistants",
-            ByoAuth::Member(&cell.a),
-            serde_json::json!({
-                "callId": "p1-review-call",
-                "taskId": task_a,
-                "objective": "P1 review: persist a report",
-                "contextFileName": "p1-thinking",
-                "memoryFilename": "p1-thinking.md",
-                "readOnly": false
-            }),
-        )
-        .await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "spawn a thinking assistant: {spawned}"
-    );
-    let assistant = spawned["assistantId"].as_str().expect("assistant id");
-    let (status, response) = cell
-        .post(
-            &format!("/api/v1/manager/thinking-assistants/{assistant}/reports"),
-            ByoAuth::Member(&cell.a),
-            serde_json::json!({
-                "status": "running",
-                "summary": "p1-org-a-private-report",
-                "rankedFindings": [],
-                "blockers": [],
-                "nextActions": []
-            }),
-        )
-        .await;
-    if status != StatusCode::NOT_IMPLEMENTED {
-        violations.push(format!("thinking report -> {status} {response}"));
-    }
-    if shared_path.exists() {
-        violations.push(format!(
-            "hosted task state created the tenant-chosen server path {shared}"
-        ));
-    }
-
-    // Registered context files are refused at task creation.
-    let (status, response) = cell
-        .post(
-            "/api/v1/tasks",
-            ByoAuth::Member(&cell.a),
-            serde_json::json!({
-                "prompt": "P1 review: registered context files",
-                "repo": {"mode": "none"},
-                "runtime": {"type": "local"},
-                "workspace_path": shared,
-                "output": {"format": "text", "flavor": "native"},
-                "agents": [{
-                    "agent": {"software": "Codex", "version": "latest"},
-                    "model": "p1-model",
-                    "count": 1,
-                    "settings": {}
-                }],
-                "taskExecutor": {"engine": "native"},
-                "taskContextFiles": [{"name": "notes", "path": ".ah/notes.md"}]
-            }),
-        )
-        .await;
-    if status != StatusCode::NOT_IMPLEMENTED {
-        violations.push(format!(
-            "taskContextFiles at creation -> {status} {response}"
-        ));
-    }
-
     // The loop-state projections of the task routes are absent, never read
     // from whatever this server holds at the task's path.
     let planted = tempfile::tempdir().expect("a server directory with loop state");
@@ -13662,6 +13472,276 @@ async fn hosted_byo_workspace_routes_never_touch_the_servers_filesystem() {
         .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let planted_task = body["task_id"].as_str().expect("task id").to_string();
+    cell.take_offline(&cell.a).await;
+    cell.take_offline(&cell.b).await;
+    let offline = [
+        (
+            reqwest::Method::GET,
+            format!("/api/v1/tasks/{task_id}/diff"),
+            None,
+        ),
+        (
+            reqwest::Method::GET,
+            format!("/api/v1/tasks/{task_id}/milestones"),
+            None,
+        ),
+        (
+            reqwest::Method::POST,
+            format!("/api/v1/sessions/{session_id}/resolve-path"),
+            Some(serde_json::json!({"token": "server-secret.txt"})),
+        ),
+        (
+            reqwest::Method::POST,
+            format!("/api/v1/sessions/{session_id}/stash?path=notes.txt&editor_pid=4242"),
+            Some(serde_json::json!("p1 stash")),
+        ),
+    ];
+    let mut violations = Vec::new();
+    for (method, uri, request) in &offline {
+        let (status, body) = cell
+            .send(
+                method.clone(),
+                uri,
+                ByoAuth::Member(&cell.a),
+                request.clone(),
+            )
+            .await;
+        if status != StatusCode::SERVICE_UNAVAILABLE
+            || body["code"] != "executor_unavailable"
+            || leaked(&body)
+        {
+            violations.push(format!("{method} {uri} -> {status} {body}"));
+        }
+    }
+    let refused = [
+        (
+            reqwest::Method::GET,
+            format!("/api/v1/sessions/{unrouted}/diff"),
+            None,
+        ),
+        (
+            reqwest::Method::GET,
+            format!("/api/v1/sessions/{unrouted}/files"),
+            None,
+        ),
+        (
+            reqwest::Method::GET,
+            format!("/api/v1/sessions/{unrouted}/files/content/server-secret.txt"),
+            None,
+        ),
+        (
+            reqwest::Method::GET,
+            format!("/api/v1/snapshots?workspacePath={encoded_path}"),
+            None,
+        ),
+        (
+            reqwest::Method::GET,
+            format!("/api/v1/branches?workspacePath={encoded_path}"),
+            None,
+        ),
+    ];
+    // Every route is exercised before anything is asserted, so a failure names
+    // every route that still reaches the server's filesystem, not the first.
+    for (method, uri, request) in &refused {
+        let (status, body) = cell
+            .send(
+                method.clone(),
+                uri,
+                ByoAuth::Member(&cell.a),
+                request.clone(),
+            )
+            .await;
+        if status != StatusCode::NOT_IMPLEMENTED || leaked(&body) {
+            violations.push(format!("{method} {uri} -> {status} {body}"));
+        }
+    }
+
+    // A session's workspace path is not an index the tenant may open.
+    let (status, body) = cell
+        .get(
+            &format!("/api/v1/semantic-search/status?workspace_path={encoded_path}"),
+            ByoAuth::Member(&cell.a),
+        )
+        .await;
+    if status != StatusCode::NOT_FOUND {
+        violations.push(format!("semantic-search status -> {status} {body}"));
+    }
+
+    // A sub-session's named worktree is checked with git on the task's
+    // executor, never on the server: offline, 503.
+    let token = cell.sdk_token(&cell.a, &task_id);
+    let (status, body) = cell
+        .post(
+            &format!("/api/v1/tasks/{task_id}/sub-sessions"),
+            ByoAuth::Sdk(&token),
+            serde_json::json!({
+                "role": "implementation",
+                "prompt": "P1 review: a named worktree",
+                "workspace": {"path": server_path}
+            }),
+        )
+        .await;
+    if status != StatusCode::SERVICE_UNAVAILABLE || body["code"] != "executor_unavailable" {
+        violations.push(format!("sub-session workspace path -> {status} {body}"));
+    }
+
+    // Feedback content is never written under the task's workspace path.
+    let feedback_id: i64 = sqlx::query_scalar(
+        "INSERT INTO feedback_requests (task_id, feedback_type, question, status, org_id) \
+         VALUES ($1, 'question', 'P1 review?', 'pending', $2::uuid) RETURNING id::bigint",
+    )
+    .bind(&task_id)
+    .bind(&cell.a.org_id)
+    .fetch_one(&cell.admin)
+    .await
+    .expect("seed a feedback request of the hosted task");
+    let (status, body) = cell
+        .send(
+            reqwest::Method::PUT,
+            &format!("/api/v1/tasks/{task_id}/feedback/{feedback_id}/content/note.txt"),
+            ByoAuth::Member(&cell.a),
+            Some(serde_json::json!("p1 feedback")),
+        )
+        .await;
+    cell.record(format!("feedback content PUT -> {status} {body}"));
+
+    // Hosted task state: org A writes through a hosted task whose workspace
+    // names a server path, org B reads through its own task naming the SAME
+    // path. Each is its task's executor's (offline here: 503); the server path
+    // is never created.
+    let token_a = cell.sdk_token(&cell.a, &shared_tasks[0]);
+    let token_b = cell.sdk_token(&cell.b, &shared_tasks[1]);
+    let (task_a, task_b) = (&shared_tasks[0], &shared_tasks[1]);
+    let writes = [
+        (
+            reqwest::Method::PUT,
+            format!("/api/v1/tasks/{task_a}/memory/notes.md"),
+            serde_json::json!({"content": "p1-org-a-private-memory"}),
+        ),
+        (
+            reqwest::Method::PUT,
+            format!("/api/v1/tasks/{task_a}/loop-state"),
+            serde_json::json!({"note": "p1-org-a-private-loop-state"}),
+        ),
+        (
+            reqwest::Method::PUT,
+            format!("/api/v1/tasks/{task_a}/graph"),
+            serde_json::json!({"nodes": [{"id": "p1-node", "role": "implementation", "prompt": "p1"}]}),
+        ),
+        (
+            reqwest::Method::POST,
+            format!("/api/v1/tasks/{task_a}/milestones/append"),
+            serde_json::json!({"type": "manager_note", "milestoneId": "M1", "payload": {"text": "p1-org-a-private-milestone"}}),
+        ),
+    ];
+    for (method, uri, body) in &writes {
+        let (status, response) = cell
+            .send(
+                method.clone(),
+                uri,
+                ByoAuth::Sdk(&token_a),
+                Some(body.clone()),
+            )
+            .await;
+        if status != StatusCode::SERVICE_UNAVAILABLE || response["code"] != "executor_unavailable" {
+            violations.push(format!("org a {method} {uri} -> {status} {response}"));
+        }
+    }
+    let reads = [
+        format!("/api/v1/tasks/{task_b}/memory/notes.md"),
+        format!("/api/v1/tasks/{task_b}/loop-state"),
+        format!("/api/v1/tasks/{task_b}/graph"),
+    ];
+    for uri in &reads {
+        let (status, response) = cell.get(uri, ByoAuth::Sdk(&token_b)).await;
+        if status != StatusCode::SERVICE_UNAVAILABLE || response.to_string().contains("p1-org-a") {
+            violations.push(format!("org b GET {uri} -> {status} {response}"));
+        }
+    }
+    for (tenant, task) in [(&cell.a, task_a), (&cell.b, task_b)] {
+        let (status, response) = cell
+            .get(
+                &format!("/api/v1/tasks/{task}/context-files"),
+                ByoAuth::Member(tenant),
+            )
+            .await;
+        if status != StatusCode::SERVICE_UNAVAILABLE {
+            violations.push(format!("context files of {task} -> {status} {response}"));
+        }
+    }
+    // A thinking assistant that persists its reports into the task's files.
+    let (status, spawned) = cell
+        .post(
+            "/api/v1/manager/thinking-assistants",
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({
+                "callId": "p1-review-call",
+                "taskId": task_a,
+                "objective": "P1 review: persist a report",
+                "contextFileName": "p1-thinking",
+                "memoryFilename": "p1-thinking.md",
+                "readOnly": false
+            }),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "spawn a thinking assistant: {spawned}"
+    );
+    let assistant = spawned["assistantId"].as_str().expect("assistant id");
+    let (status, response) = cell
+        .post(
+            &format!("/api/v1/manager/thinking-assistants/{assistant}/reports"),
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({
+                "status": "running",
+                "summary": "p1-org-a-private-report",
+                "rankedFindings": [],
+                "blockers": [],
+                "nextActions": []
+            }),
+        )
+        .await;
+    if status != StatusCode::SERVICE_UNAVAILABLE {
+        violations.push(format!("thinking report -> {status} {response}"));
+    }
+    if shared_path.exists() {
+        violations.push(format!(
+            "hosted task state created the tenant-chosen server path {shared}"
+        ));
+    }
+
+    // A registered context file is checked lexically against the task's
+    // workspace path at task creation (never resolved on the server): a
+    // relative path is refused before any record exists.
+    let (status, response) = cell
+        .post(
+            "/api/v1/tasks",
+            ByoAuth::Member(&cell.a),
+            serde_json::json!({
+                "prompt": "P1 review: registered context files",
+                "repo": {"mode": "none"},
+                "runtime": {"type": "local"},
+                "workspace_path": shared,
+                "output": {"format": "text", "flavor": "native"},
+                "agents": [{
+                    "agent": {"software": "Codex", "version": "latest"},
+                    "model": "p1-model",
+                    "count": 1,
+                    "settings": {}
+                }],
+                "taskExecutor": {"engine": "native"},
+                "taskContextFiles": [{"name": "notes", "path": ".ah/notes.md"}]
+            }),
+        )
+        .await;
+    if status != StatusCode::BAD_REQUEST {
+        violations.push(format!(
+            "taskContextFiles at creation -> {status} {response}"
+        ));
+    }
+
     for uri in [
         "/api/v1/tasks".to_string(),
         format!("/api/v1/tasks/{planted_task}"),

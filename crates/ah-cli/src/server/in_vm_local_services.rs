@@ -263,6 +263,11 @@ pub struct InVmLocalServices {
     /// environment (`AH_REST_TOKEN` / `AH_REST_BEARER`).
     pub recording_credentials:
         Option<crate::server::recording_credentials::FleetRecordingCredentials>,
+    /// The hosted workspace verb's state: per-file write locks and this
+    /// executor's AgentHarborFS snapshot service
+    /// ([`crate::server::executor_workspace`]). Shared by every clone, so the
+    /// compare-and-set of a write holds across the connection's streams.
+    pub workspace: Arc<crate::server::executor_workspace::ExecutorWorkspaceState>,
 }
 
 impl std::fmt::Debug for InVmLocalServices {
@@ -379,6 +384,15 @@ impl InVmLocalServices {
 
     pub fn with_default_cwd(mut self, cwd: PathBuf) -> Self {
         self.default_cwd = Some(cwd);
+        self
+    }
+
+    /// Share `state` (the process's hosted-workspace state) with this instance.
+    pub fn with_workspace_state(
+        mut self,
+        state: Arc<crate::server::executor_workspace::ExecutorWorkspaceState>,
+    ) -> Self {
+        self.workspace = state;
         self
     }
 
@@ -1095,6 +1109,122 @@ fn unix_drop_target_for(cwd: Option<&Path>) -> Option<AgentPrivilegeWrapper> {
     }
     let configured = session_identity::configured_agent_session_user(cwd);
     should_drop_to_agent(configured.as_deref())
+}
+
+/// The `ah` program an internal helper (`ah server workspace-op`, …) runs as.
+pub(crate) fn internal_helper_program() -> PathBuf {
+    locate_ah_binary()
+}
+
+/// The `--log-file` an internal helper is started with: the null device, so
+/// a helper run as the session identity writes no log of its own.
+pub(crate) fn internal_helper_log_file() -> &'static str {
+    INTERNAL_HELPER_LOG_FILE
+}
+
+/// The default directories a session workspace may be in
+/// ([`crate::server::executor_workspace::production_policy`]), and whether
+/// sessions run as an identity other than the daemon's.
+///
+/// - Unix, when the daemon drops to another account ([`should_drop_to_agent`]
+///   for the host's `agent-session-user`): the directory holding that
+///   account's home (`/home` for `/home/agent`).
+/// - Windows, when the daemon is a service account (sessions run through
+///   `run-as-user` as the resolved user): the user-profiles directory.
+/// - Otherwise sessions run as the daemon: the daemon's own home.
+pub(crate) fn default_session_workspace_roots() -> (Vec<PathBuf>, bool) {
+    let configured = session_identity::configured_agent_session_user(None);
+    if let Some(target) = should_drop_to_agent(configured.as_deref()) {
+        let home = match target {
+            AgentPrivilegeWrapper::DirectDrop { home, .. }
+            | AgentPrivilegeWrapper::SudoDrop { home, .. } => home,
+        };
+        let homes = home.parent().map(Path::to_path_buf).unwrap_or(home);
+        return (vec![homes], true);
+    }
+    #[cfg(windows)]
+    if ah_core::session_identity::service_account_kind().is_service() {
+        return (
+            windows_user_profiles_directory().into_iter().collect(),
+            true,
+        );
+    }
+    (dirs::home_dir().into_iter().collect(), false)
+}
+
+/// The directory that holds Windows user profiles: the parent of the public
+/// profile (`%PUBLIC%`, `C:\Users\Public`), else `%SystemDrive%\Users`.
+#[cfg(windows)]
+fn windows_user_profiles_directory() -> Option<PathBuf> {
+    if let Some(public) = std::env::var_os("PUBLIC").map(PathBuf::from) {
+        if let Some(parent) = public.parent().filter(|parent| parent.is_absolute()) {
+            return Some(parent.to_path_buf());
+        }
+    }
+    let drive = std::env::var("SystemDrive").ok()?;
+    Some(PathBuf::from(format!("{drive}\\Users")))
+}
+
+/// Wrap `child_command` so it runs as the identity this executor runs an
+/// agent session in `workspace` as, decided exactly as `execute_agent`
+/// decides it: `agent-session-user` at the workspace's configuration scope,
+/// then the request origin (`session_identity::resolve_for_agent_spawn`).
+///
+/// - Unix: through `ah server drop-privs-exec` (directly, or through the
+///   `sudo` bridge for the `ah-enroll` service user) when the daemon drops to
+///   another account ([`should_drop_to_agent`]).
+/// - Windows: through `ah server run-as-user` when the identity resolves to a
+///   user other than the daemon's own token (a service-hosted daemon).
+///
+/// `Ok(None)`: the agent runs as the daemon's own identity, so the command
+/// runs in-process with exactly the agent's privilege. An identity that cannot
+/// be resolved, or a configured account that does not exist, is a refusal:
+/// nothing runs as the daemon in its place.
+pub(crate) fn as_session_identity(
+    workspace: &Path,
+    origin: &RequestOrigin,
+    child_command: Vec<String>,
+) -> Result<Option<(String, Vec<String>)>, PullRpcError> {
+    let configured = session_identity::configured_agent_session_user(Some(workspace));
+    let spawn_identity =
+        session_identity::resolve_for_agent_spawn(&session_identity::IdentityResolutionInput {
+            configured: configured.as_deref(),
+            origin,
+            workspace: Some(workspace),
+        })
+        .map_err(|err| {
+            PullRpcError::path_refused(format!(
+                "the identity this executor runs the session in '{}' as cannot be                  resolved, so no workspace operation runs there: {err}",
+                workspace.display()
+            ))
+        })?;
+    if let Some(user) = configured.as_deref() {
+        if !unix_account_is_resolvable(user) {
+            return Err(PullRpcError::path_refused(format!(
+                "`agent-session-user` is set to '{user}' for '{}' but no such account exists                  on this host; no workspace operation runs as the daemon in its place",
+                workspace.display()
+            )));
+        }
+    }
+    if let Some(target) = should_drop_to_agent(configured.as_deref()) {
+        return Ok(Some(drop_privs_command_for(&target, child_command)));
+    }
+    #[cfg(windows)]
+    if let Some(identity) = spawn_identity.resolved() {
+        let mut wrapped = crate::server::run_as_user::run_as_user_command_args(
+            &locate_ah_binary(),
+            identity.user(),
+            identity.source().tag(),
+            Some(workspace),
+            Some(workspace),
+        );
+        wrapped.extend(child_command);
+        let program = wrapped.remove(0);
+        return Ok(Some((program, wrapped)));
+    }
+    #[cfg(not(windows))]
+    let _ = spawn_identity;
+    Ok(None)
 }
 
 fn agent_home_for_credentials(drop_target: Option<&AgentPrivilegeWrapper>) -> PathBuf {
@@ -4222,6 +4352,25 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
 
 #[async_trait]
 impl LocalServices for InVmLocalServices {
+    /// Hosted workspace operations: a hosted task's `.ah/` state and a hosted
+    /// session's workspace, confined below the root the server names
+    /// ([`crate::server::executor_workspace`]).
+    async fn workspace(
+        &self,
+        session_id: &str,
+        root: &str,
+        op: ah_executor_control_proto::WorkspaceOp,
+    ) -> Result<ah_executor_control_proto::WorkspaceResult, PullRpcError> {
+        crate::server::executor_workspace::serve_from(
+            &self.workspace,
+            &self.request_origin,
+            session_id,
+            root,
+            op,
+        )
+        .await
+    }
+
     async fn get_session_diff(&self, session_id: &str) -> Result<SessionDiffPayload, PullRpcError> {
         // SC9: resolve the session's working directory. The map is
         // populated by `execute_agent`; sessions that never invoked
@@ -4806,6 +4955,14 @@ impl LocalServices for InVmLocalServices {
             "SC8: execute_agent — spawning agent under PassthroughRecorder"
         );
 
+        // A `cwd` the server names is checked like a hosted workspace root
+        // before anything is prepared or spawned in it: never one of this
+        // daemon's own directories, always inside the roots it serves
+        // (`specs/Executor-Enrollment.md` §6.9). The configured default is the
+        // daemon's own choice.
+        if let Some(cwd) = request.cwd {
+            self.workspace.check_agent_cwd(cwd)?;
+        }
         let raw_cwd = request.cwd.map(PathBuf::from).or_else(|| self.default_cwd.clone());
 
         // SC31: when the host's launch request asked for an AgentHarborFS-
@@ -10295,6 +10452,91 @@ mod tests {
         assert!(
             result.stderr.contains("remote failure diagnostic"),
             "stderr should include the captured PTY tail; result={result:?}; diagnostic log: {}",
+            log_path.display()
+        );
+    }
+
+    /// An `ExecuteAgent` whose `cwd` is one of the daemon's own directories,
+    /// a link to one, or a directory outside the roots this executor serves
+    /// is refused before anything is prepared or spawned in it.
+    #[tokio::test]
+    async fn execute_agent_refuses_a_cwd_the_executor_does_not_serve() {
+        let log_path = create_test_log("execute-agent-refuses-unserved-cwd");
+        let outer = tempfile::tempdir().expect("outer");
+        let base = dunce::canonicalize(outer.path()).expect("canonical outer");
+        let served = base.join("served");
+        let daemon = served.join("daemon-state");
+        let unserved = base.join("unserved");
+        for dir in [&daemon, &unserved, &served.join("workspace")] {
+            std::fs::create_dir_all(dir).expect("dir");
+        }
+        let link = served.join("link-to-daemon-state");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&daemon, &link).expect("link");
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&daemon)
+                .output()
+                .expect("run mklink");
+            assert!(made.status.success(), "mklink /J failed");
+        }
+        let marker = base.join("agent-ran");
+        let script = base.join("agent.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh
+touch '{}'
+",
+                marker.display()
+            ),
+        )
+        .expect("agent script");
+        let script_arg = script.display().to_string();
+        let policy = crate::server::executor_workspace::WorkspaceRootPolicy::new(
+            [served.clone()],
+            [daemon.clone()],
+        );
+        let svc = InVmLocalServices::new().with_workspace_state(Arc::new(
+            crate::server::executor_workspace::ExecutorWorkspaceState::new(policy),
+        ));
+        for cwd in [&daemon, &link, &unserved] {
+            let cwd_text = cwd.display().to_string();
+            let req = ExecuteAgentRequest {
+                session_id: Some("execute-agent-refuses-unserved-cwd"),
+                agent: "sh",
+                prompt: Some(&script_arg),
+                cwd: Some(&cwd_text),
+                model: None,
+                acp_agent_cmd: None,
+                non_interactive: true,
+                fs_snapshots: None,
+                credential_files: &[],
+                credential_env: &[],
+                output_files: &[],
+            };
+            let refused = svc.execute_agent(req).await.expect_err("an unserved cwd is refused");
+            std::fs::write(
+                &log_path,
+                format!(
+                    "{cwd_text}: {refused:?}
+"
+                ),
+            )
+            .expect("test log should be updated");
+            assert_eq!(
+                refused.code,
+                "path_refused",
+                "{cwd_text}: {refused:?}; diagnostic log: {}",
+                log_path.display()
+            );
+        }
+        assert!(
+            !marker.exists(),
+            "an agent ran; diagnostic log: {}",
             log_path.display()
         );
     }

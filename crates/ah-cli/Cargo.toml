@@ -475,7 +475,10 @@ anyhow = { workspace = true }
 async-trait = "0.1"
 atty = "0.2"
 base64 = { workspace = true }
+blake3 = "1.8"
 browser-credentials-migration = { workspace = true }
+cap-fs-ext = { workspace = true }
+cap-std = { workspace = true }
 
 # Time handling
 chrono = { workspace = true }

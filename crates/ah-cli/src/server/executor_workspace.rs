@@ -1,0 +1,2856 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The executor side of the hosted workspace verb
+//! ([`ah_executor_control_proto::PullRpcRequest::Workspace`]).
+//!
+//! A hosted server never reads or writes its own disk for a tenant
+//! (`specs/Hosted-Tenant-Isolation.md` §"The server's own filesystem"). The
+//! workspace of a hosted session, and the `.ah/` state of a hosted task, are on
+//! the organization's executor, so the server sends each operation here and
+//! this module performs it against the workspace the agents actually edit.
+//!
+//! # Which roots, and as whom
+//!
+//! The server names the workspace root from its durable record of the task or
+//! session, which is still what a member of the organization chose, so the
+//! executor bounds it (`specs/Executor-Enrollment.md` §6.9):
+//!
+//! - [`WorkspaceRootPolicy`]: a root is served only inside the directories the
+//!   executor serves session workspaces from, and never when it is, is inside,
+//!   or contains one of the daemon's own directories (its enrollment state and
+//!   SVID key, database, snapshot stores, recordings, configuration), checked
+//!   as spelled and canonically. `ExecuteAgent` applies the same check to its
+//!   `cwd` ([`ExecutorWorkspaceState::check_agent_cwd`]).
+//! - [`IdentityMode::SessionIdentity`]: every operation runs as the identity
+//!   the executor runs the session's agent as, through the `ah server
+//!   workspace-op` helper ([`run_helper`]) when that is not the daemon's own,
+//!   so an operation never reads or writes what the session's agent could not.
+//! - Inspections run `git` hardened against the repository's configuration
+//!   ([`GitInvocation::hardened_for`], `hardened_git`).
+//!
+//! # Confinement below the root
+//!
+//! Besides the root, the server names a RELATIVE path. Everything below is
+//! resolved through a capability handle on the root ([`cap_std::fs::Dir`]): a
+//! path, a `..` component or a symbolic link that leads outside the root fails
+//! to resolve, whatever the workspace contains, with no check-then-use window.
+//! On top of that:
+//!
+//! - every relative path passes [`validate_relative_path`] (no absolute or
+//!   drive prefix, no `.`/`..`, no backslash or control character), the same
+//!   lexical rule the server applies before it sends anything;
+//! - a write is accepted only below `.ah/` ([`WorkspaceScope::TaskState`]),
+//!   never through a link at its last component, and never creates the root;
+//! - a read or a write refuses a link at its last component, and a listing
+//!   reports a link as a link and never descends through it.
+//!
+//! Refusals answer [`PullRpcError::path_refused`]
+//! ([`ah_executor_control_proto::workspace::PATH_REFUSED_CODE`]); a missing
+//! path answers `not_found`.
+//!
+//! # Snapshots and forks
+//!
+//! Snapshots are taken in this executor's own AgentHarborFS snapshot service
+//! (the same [`AgentHarborFsSnapshotService`] a local server runs), stored
+//! under [`ExecutorWorkspaceState::snapshot_root`]. A snapshot operation names
+//! the session it acts for, and a snapshot taken for another session is
+//! answered as missing. The server keeps only the registry entry
+//! (`fs_snapshots`, organization-scoped) that says which executor holds it. A
+//! seek view or a fork is materialized beside the workspace through capability
+//! handles, never through a link (`materialize`).
+
+use std::collections::HashMap;
+use std::io::{Read as _, Write as _};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use ah_executor_control_proto::workspace::{
+    MAX_WORKSPACE_LIST_DEPTH, MAX_WORKSPACE_LIST_ENTRIES, MAX_WORKSPACE_READ_BYTES,
+    MAX_WORKSPACE_WRITE_BYTES, validate_relative_path,
+};
+use ah_executor_control_proto::{
+    MaterializePurpose, PullRpcError, WorkspaceEntry, WorkspaceEntryKind, WorkspaceExpectation,
+    WorkspaceInspection, WorkspaceOp, WorkspaceResult, WorkspaceScope,
+};
+use ah_rest_server::agentharborfs_snapshots::{
+    AgentHarborFsSnapshotManager, AgentHarborFsSnapshotService, CreateAgentHarborFsBranch,
+    CreateAgentHarborFsSnapshot,
+};
+use ah_rest_server::error::ServerError;
+use ah_rest_server::git_invocation::GitInvocation;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
+use cap_std::fs::{Dir, OpenOptions};
+
+use crate::server::session_identity::RequestOrigin;
+
+/// The environment variable that names the directories this executor serves
+/// session workspaces from: an OS path list (`:`-separated on Unix,
+/// `;`-separated on Windows). When set it replaces the defaults
+/// ([`WorkspaceRootPolicy`]).
+pub const WORKSPACE_ROOTS_ENV: &str = "AH_EXECUTOR_WORKSPACE_ROOTS";
+
+/// How long one workspace operation run as the session identity may take.
+/// A snapshot copies the whole workspace, so it gets longer.
+const HELPER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+const HELPER_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
+
+/// The largest request the `workspace-op` helper reads from its standard input:
+/// a write's base64 body plus the envelope.
+const HELPER_MAX_REQUEST_BYTES: u64 = MAX_WORKSPACE_WRITE_BYTES * 2 + 1024 * 1024;
+
+/// Which workspace roots this executor serves (`specs/Executor-Enrollment.md`
+/// §6.9, "Workspace roots").
+///
+/// A hosted server names the root of every workspace operation, and the
+/// `cwd` of every `ExecuteAgent`, from what a member of the organization chose
+/// when creating the task or session. The executor is the trust boundary: a
+/// root is served only when it is inside one of [`Self::roots`] (or is one),
+/// and it is never one of [`Self::protected`], inside one, or a directory that
+/// contains one. The protected directories are the daemon's own: its
+/// enrollment state (the SVID private key), its runtime and control socket,
+/// its durable database, its recordings, its configuration and its snapshot
+/// stores.
+///
+/// Paths are compared by component, case-insensitively on Windows, both as
+/// given and in their canonical spelling, so neither a link nor a different
+/// spelling of the same directory gets around the check.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceRootPolicy {
+    /// The directories a session workspace may be in.
+    pub roots: Vec<PathBuf>,
+    /// The daemon's own directories, which no workspace may be, be inside, or
+    /// contain.
+    pub protected: Vec<PathBuf>,
+}
+
+/// `path`, and its canonical spelling when that differs.
+fn spellings(path: PathBuf) -> Vec<PathBuf> {
+    let mut out = vec![dunce::simplified(&path).to_path_buf()];
+    if let Ok(canonical) = dunce::canonicalize(&path) {
+        if !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    out
+}
+
+/// The components of `path` as compared: `.` dropped, and case-folded on
+/// Windows, whose file systems are case-insensitive by default.
+fn comparable_components(path: &Path) -> Vec<String> {
+    dunce::simplified(path)
+        .components()
+        .filter(|component| !matches!(component, Component::CurDir))
+        .map(|component| {
+            let text = component.as_os_str().to_string_lossy();
+            if cfg!(windows) {
+                text.replace('/', "\\").to_lowercase()
+            } else {
+                text.into_owned()
+            }
+        })
+        .collect()
+}
+
+/// Whether `path` is `ancestor` or below it.
+fn path_is_within(path: &Path, ancestor: &Path) -> bool {
+    let path = comparable_components(path);
+    let ancestor = comparable_components(ancestor);
+    !ancestor.is_empty() && path.len() >= ancestor.len() && path[..ancestor.len()] == ancestor[..]
+}
+
+impl WorkspaceRootPolicy {
+    /// A policy serving workspaces below `roots`, never touching `protected`.
+    /// Each path is kept as given and in its canonical spelling.
+    pub fn new(
+        roots: impl IntoIterator<Item = PathBuf>,
+        protected: impl IntoIterator<Item = PathBuf>,
+    ) -> Self {
+        let mut policy = Self::default();
+        for root in roots {
+            policy.add_root(root);
+        }
+        for path in protected {
+            policy.protect(path);
+        }
+        policy
+    }
+
+    /// Serve workspaces below `root` as well.
+    pub fn add_root(&mut self, root: PathBuf) {
+        for spelling in spellings(root) {
+            if spelling.is_absolute() && !self.roots.contains(&spelling) {
+                self.roots.push(spelling);
+            }
+        }
+    }
+
+    /// Never serve `path`, anything inside it, or anything containing it.
+    pub fn protect(&mut self, path: PathBuf) {
+        for spelling in spellings(path) {
+            if spelling.is_absolute() && !self.protected.contains(&spelling) {
+                self.protected.push(spelling);
+            }
+        }
+    }
+
+    /// This policy with `path` protected as well.
+    #[must_use]
+    pub fn protecting(mut self, path: PathBuf) -> Self {
+        self.protect(path);
+        self
+    }
+
+    fn protected_overlap(&self, path: &Path) -> Option<&Path> {
+        self.protected
+            .iter()
+            .find(|protected| path_is_within(path, protected) || path_is_within(protected, path))
+            .map(PathBuf::as_path)
+    }
+
+    /// Refuse `path` if it is, is inside, or contains a protected directory.
+    pub fn check_not_protected(&self, path: &Path) -> Result<(), PullRpcError> {
+        match self.protected_overlap(path) {
+            None => Ok(()),
+            Some(_) => Err(PullRpcError::path_refused(format!(
+                "'{}' is, is inside, or contains one of this executor's own directories; \
+                 an executor never serves one as a session workspace",
+                path.display()
+            ))),
+        }
+    }
+
+    /// Refuse `path` unless it is inside one of the roots.
+    pub fn check_within_roots(&self, path: &Path) -> Result<(), PullRpcError> {
+        if self.roots.iter().any(|root| path_is_within(path, root)) {
+            Ok(())
+        } else {
+            Err(PullRpcError::path_refused(format!(
+                "'{}' is not inside a directory this executor serves session workspaces from \
+                 ({WORKSPACE_ROOTS_ENV})",
+                path.display()
+            )))
+        }
+    }
+
+    /// Refuse `root` unless it is a workspace root this executor serves.
+    pub fn check(&self, root: &Path) -> Result<(), PullRpcError> {
+        self.check_within_roots(root)?;
+        self.check_not_protected(root)
+    }
+
+    /// Refuse the directory a seek view or a fork is materialized in unless it
+    /// is inside the roots and not inside a protected directory. (It may
+    /// contain one: the home a workspace lives in may hold the session's own
+    /// snapshot store.)
+    fn check_materialization_base(&self, base: &Path) -> Result<(), PullRpcError> {
+        self.check_within_roots(base)?;
+        match self.protected.iter().find(|protected| path_is_within(base, protected)) {
+            None => Ok(()),
+            Some(_) => Err(PullRpcError::path_refused(format!(
+                "'{}' is inside one of this executor's own directories; nothing is \
+                 materialized there",
+                base.display()
+            ))),
+        }
+    }
+
+    /// Check a path the server named (an `ExecuteAgent` `cwd`, a workspace
+    /// root): absolute, without `..`, and served by this policy both as
+    /// spelled and, when it exists, canonically.
+    pub fn check_named_path(&self, named: &str) -> Result<(), PullRpcError> {
+        let path = lexical_root(named)?;
+        self.check_not_protected(path)?;
+        match dunce::canonicalize(path) {
+            Ok(canonical) => self.check(&canonical),
+            Err(_) => self.check(path),
+        }
+    }
+}
+
+/// The policy an enrollment daemon serves hosted workspaces under
+/// (`specs/Executor-Enrollment.md` §6.9, "Workspace roots").
+///
+/// Roots: the directories [`WORKSPACE_ROOTS_ENV`] names when it is set;
+/// otherwise the directory that holds the homes of the accounts sessions run
+/// as when the daemon runs them as another identity (Unix: the parent of the
+/// `drop-privs-exec` target's home; Windows service: the user-profiles
+/// directory), or the daemon's own home when sessions run as the daemon; and
+/// `default_cwd`, the daemon's default agent workspace.
+///
+/// Protected: the enrollment state directory and the control socket's
+/// directory (the SVID private key and `enrollments.toml` live there), the
+/// durable database's directory (and with it the daemon's snapshot store), the
+/// recordings directories, the configuration files, and the daemon's own home
+/// when sessions do not run as the daemon. A directory that is the daemon's
+/// home when sessions run as the daemon is never protected as a whole (its
+/// files are), so the workspaces in it stay servable.
+pub fn production_policy(default_cwd: Option<&Path>) -> WorkspaceRootPolicy {
+    let mut policy = WorkspaceRootPolicy::default();
+    let configured: Vec<PathBuf> = std::env::var_os(WORKSPACE_ROOTS_ENV)
+        .map(|value| std::env::split_paths(&value).filter(|path| path.is_absolute()).collect())
+        .unwrap_or_default();
+    let (default_roots, sessions_run_as_another_identity) =
+        crate::server::in_vm_local_services::default_session_workspace_roots();
+    if configured.is_empty() {
+        for root in default_roots {
+            policy.add_root(root);
+        }
+    } else {
+        for root in configured {
+            policy.add_root(root);
+        }
+    }
+    if let Some(cwd) = default_cwd {
+        policy.add_root(cwd.to_path_buf());
+    }
+    let home = dirs::home_dir();
+    let mut protect_dir_of = |file: &Path| {
+        policy.protect(file.to_path_buf());
+        if let Some(parent) = file.parent().filter(|parent| parent.parent().is_some()) {
+            let is_home = home
+                .as_deref()
+                .is_some_and(|home| comparable_components(home) == comparable_components(parent));
+            if !is_home || sessions_run_as_another_identity {
+                policy.protect(parent.to_path_buf());
+            }
+        }
+    };
+    // The enrollment state directory where the host's configuration puts it
+    // (`[enrollment] state-dir`) and where the default puts it.
+    let resolved_config = crate::config::load_config(None, None, None)
+        .map(|config| config.resolved_json)
+        .unwrap_or(serde_json::Value::Null);
+    for paths in [
+        crate::enroll::paths::EnrollmentPaths::resolve_for_host(&resolved_config, None, None),
+        crate::enroll::paths::EnrollmentPaths::resolve(None, None),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        protect_dir_of(&paths.registry_path());
+        protect_dir_of(&paths.control_socket);
+    }
+    protect_dir_of(&ah_server::recorder::default_daemon_db_path());
+    let system_config = config_core::paths::system_config_path();
+    protect_dir_of(&config_core::paths::resolve_user_config_path(
+        &system_config,
+    ));
+    protect_dir_of(&system_config);
+    policy.protect(PathBuf::from("/var/lib/ah/recordings"));
+    policy.protect(std::env::temp_dir().join("ah-recordings"));
+    if sessions_run_as_another_identity {
+        if let Some(home) = home {
+            policy.protect(home);
+        }
+    }
+    policy
+}
+
+/// How the executor runs a workspace operation, relative to the identity the
+/// session's agent runs as.
+#[derive(Debug, Clone, Default)]
+pub enum IdentityMode {
+    /// Run as the identity this executor runs the session's agent as
+    /// (production): through the `ah server workspace-op` helper wrapped in
+    /// `drop-privs-exec` (Unix) or `run-as-user` (Windows) when the agent runs
+    /// as another identity, in this process when the agent runs as the
+    /// daemon's own ([`crate::server::in_vm_local_services`]).
+    #[default]
+    SessionIdentity,
+    /// Always in this process (the helper itself).
+    InProcess,
+    /// Always through this helper command, with no identity switch: the
+    /// helper path, testable without a second account.
+    Helper {
+        /// The `ah` program.
+        program: PathBuf,
+    },
+}
+
+/// The per-executor state the workspace verb keeps: which roots it serves,
+/// how it runs an operation as the session identity, the per-file write locks
+/// that make a compare-and-set atomic, and the executor's snapshot service.
+#[derive(Default)]
+pub struct ExecutorWorkspaceState {
+    /// Where this executor's AgentHarborFS snapshot service stores snapshots
+    /// when it runs an operation in its own process. `None` uses
+    /// [`default_snapshot_root`].
+    snapshot_root: Option<PathBuf>,
+    /// The roots this executor serves. `None`: this executor serves no hosted
+    /// workspace, and the workspace verb refuses every root.
+    policy: StdMutex<Option<WorkspaceRootPolicy>>,
+    identity: IdentityMode,
+    locks: StdMutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    /// Snapshot operations are serialized: run as the session identity, each
+    /// is a separate process opening the same store.
+    snapshot_lock: tokio::sync::Mutex<()>,
+    snapshots: StdMutex<Option<Arc<AgentHarborFsSnapshotService>>>,
+}
+
+impl std::fmt::Debug for ExecutorWorkspaceState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecutorWorkspaceState")
+            .field("snapshot_root", &self.snapshot_root)
+            .field("policy", &self.policy())
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The snapshot store an executor uses when none is configured: below the
+/// platform's local data directory of the identity it runs as, or the
+/// temporary directory when there is none.
+pub fn default_snapshot_root() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("agent-harbor")
+        .join("executor-workspace-snapshots")
+}
+
+impl ExecutorWorkspaceState {
+    /// State serving the workspace roots `policy` allows, as the session
+    /// identity.
+    pub fn new(policy: WorkspaceRootPolicy) -> Self {
+        Self {
+            policy: StdMutex::new(Some(policy)),
+            ..Self::default()
+        }
+    }
+
+    /// Protect `path` as well (an enrollment's identity directory, learned
+    /// when it connects). No effect when this executor serves no hosted
+    /// workspace.
+    pub fn protect(&self, path: PathBuf) {
+        let mut policy = self.policy.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(policy) = policy.as_mut() {
+            policy.protect(path);
+        }
+    }
+
+    /// This state, with in-process snapshots stored below `snapshot_root`.
+    #[must_use]
+    pub fn with_snapshot_root(mut self, snapshot_root: PathBuf) -> Self {
+        self.snapshot_root = Some(snapshot_root);
+        self
+    }
+
+    /// This state, running operations as `identity` says.
+    #[must_use]
+    pub fn with_identity(mut self, identity: IdentityMode) -> Self {
+        self.identity = identity;
+        self
+    }
+
+    /// The directory this executor's in-process snapshots are stored below.
+    pub fn snapshot_root(&self) -> PathBuf {
+        self.snapshot_root.clone().unwrap_or_else(default_snapshot_root)
+    }
+
+    /// The policy in force, with this state's own snapshot store protected;
+    /// `None` when this executor serves no hosted workspace.
+    pub fn policy(&self) -> Option<WorkspaceRootPolicy> {
+        self.policy
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+            .map(|policy| policy.protecting(self.snapshot_root()))
+    }
+
+    /// Check the `cwd` an `ExecuteAgent` names. An executor that serves no
+    /// hosted workspace (no policy) does not check it; one that does applies
+    /// the same rule as to a workspace root, so an agent never starts in, and
+    /// the daemon never prepares, one of the daemon's own directories.
+    pub fn check_agent_cwd(&self, cwd: &str) -> Result<(), PullRpcError> {
+        match self.policy() {
+            None => Ok(()),
+            Some(policy) => policy.check_named_path(cwd),
+        }
+    }
+
+    fn lock_for(&self, key: PathBuf) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.locks.lock().unwrap_or_else(|poison| poison.into_inner());
+        Arc::clone(locks.entry(key).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))))
+    }
+
+    fn snapshot_service(&self) -> Result<Arc<AgentHarborFsSnapshotService>, PullRpcError> {
+        let mut slot = self.snapshots.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(service) = slot.as_ref() {
+            return Ok(Arc::clone(service));
+        }
+        let root = self.snapshot_root();
+        let service = Arc::new(
+            AgentHarborFsSnapshotService::new_with_storage_root(root.clone()).map_err(|err| {
+                PullRpcError::internal(format!(
+                    "this executor's snapshot store at '{}' cannot be opened: {}",
+                    root.display(),
+                    server_error_detail(&err)
+                ))
+            })?,
+        );
+        *slot = Some(Arc::clone(&service));
+        Ok(service)
+    }
+}
+
+/// One workspace operation handed to the `ah server workspace-op` helper on
+/// its standard input.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceOpRequest {
+    /// The session the operation acts for.
+    pub session_id: String,
+    /// The workspace root the server named.
+    pub root: String,
+    /// The operation.
+    pub op: WorkspaceOp,
+    /// The daemon's policy; the helper re-checks the root against it as the
+    /// session identity.
+    pub policy: WorkspaceRootPolicy,
+    /// Where the helper stores snapshots; `None` is the session identity's own
+    /// [`default_snapshot_root`].
+    pub snapshot_root: Option<PathBuf>,
+}
+
+/// The helper's answer on its standard output.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceOpReply {
+    /// The operation's result.
+    Ok(WorkspaceResult),
+    /// The operation's refusal or failure.
+    Err(PullRpcError),
+}
+
+/// `ah server workspace-op`: perform the one operation on standard input, as
+/// whatever identity this process runs as, and answer on standard output.
+/// Invoked by the executor daemon through `drop-privs-exec` / `run-as-user`
+/// so a tenant's workspace operation never runs with the daemon's privilege.
+pub async fn run_helper() -> anyhow::Result<()> {
+    let mut input = Vec::new();
+    std::io::stdin().take(HELPER_MAX_REQUEST_BYTES + 1).read_to_end(&mut input)?;
+    let reply = if input.len() as u64 > HELPER_MAX_REQUEST_BYTES {
+        WorkspaceOpReply::Err(PullRpcError::too_large(
+            "the workspace operation is over the helper's request limit",
+        ))
+    } else {
+        match serde_json::from_slice::<WorkspaceOpRequest>(&input) {
+            Err(err) => WorkspaceOpReply::Err(PullRpcError::bad_request(format!(
+                "the workspace operation request is not valid: {err}"
+            ))),
+            Ok(request) => {
+                let mut state = ExecutorWorkspaceState::new(request.policy)
+                    .with_identity(IdentityMode::InProcess);
+                state.snapshot_root = request.snapshot_root;
+                // The helper's own store is protected too (`policy()`).
+                match perform(&state, &request.session_id, &request.root, request.op).await {
+                    Ok(result) => WorkspaceOpReply::Ok(result),
+                    Err(err) => WorkspaceOpReply::Err(err),
+                }
+            }
+        }
+    };
+    crate::rest_cli::write_stdout_line(serde_json::to_string(&reply)?)
+}
+
+/// `ah server workspace-op` (hidden): the helper [`run_helper`] runs.
+#[derive(Debug, Clone, clap::Args)]
+pub struct WorkspaceOpArgs {}
+
+impl WorkspaceOpArgs {
+    /// Perform the operation on standard input.
+    pub async fn run(self) -> anyhow::Result<()> {
+        run_helper().await
+    }
+}
+
+/// Serve one hosted workspace operation on the workspace of `session_id` at
+/// `root`, for a request from the remote server.
+pub async fn serve(
+    state: &ExecutorWorkspaceState,
+    session_id: &str,
+    root: &str,
+    op: WorkspaceOp,
+) -> Result<WorkspaceResult, PullRpcError> {
+    serve_from(state, &RequestOrigin::default(), session_id, root, op).await
+}
+
+/// [`serve`], for a request from `origin` (which selects the identity the
+/// session runs as, as for `ExecuteAgent`).
+pub async fn serve_from(
+    state: &ExecutorWorkspaceState,
+    origin: &RequestOrigin,
+    session_id: &str,
+    root: &str,
+    op: WorkspaceOp,
+) -> Result<WorkspaceResult, PullRpcError> {
+    let operation = op.name();
+    tracing::debug!(
+        component = "executor-workspace",
+        session_id,
+        operation,
+        "serving a hosted workspace operation"
+    );
+    let policy = state.policy().ok_or_else(|| {
+        PullRpcError::path_refused(
+            "this executor serves no hosted workspace roots; a workspace operation is refused",
+        )
+    })?;
+    // Before anything runs, and before the session identity is resolved from
+    // the workspace's configuration: the root must be absolute, free of `..`,
+    // and, as spelled and canonically, a root this executor serves. (A
+    // snapshot's manifest and blobs do not need the workspace to still exist:
+    // for them only the spelling is checked.) The check is repeated where the
+    // operation runs, as the session identity, so a link swapped in between
+    // gains nothing.
+    let lexical = lexical_root(root)?;
+    match &op {
+        WorkspaceOp::SnapshotManifest { .. } | WorkspaceOp::SnapshotBlob { .. } => {
+            policy.check_not_protected(lexical)?;
+        }
+        _ => policy.check_named_path(root)?,
+    }
+    // The daemon serializes what must be atomic across every operation it
+    // serves, whichever process performs it.
+    let lock_key = match &op {
+        WorkspaceOp::Write { path, .. } => Some(lexical.join(path)),
+        WorkspaceOp::AppendMilestoneEntry { .. } => Some(lexical.join(".milestones")),
+        _ => None,
+    };
+    let write_lock = lock_key.map(|key| state.lock_for(key));
+    let _write_guard = match write_lock.as_ref() {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+    let snapshot_op = matches!(
+        op,
+        WorkspaceOp::SnapshotCreate { .. }
+            | WorkspaceOp::SnapshotManifest { .. }
+            | WorkspaceOp::SnapshotBlob { .. }
+            | WorkspaceOp::SnapshotMaterialize { .. }
+    );
+    let _snapshot_guard = if snapshot_op {
+        Some(state.snapshot_lock.lock().await)
+    } else {
+        None
+    };
+    let helper = match &state.identity {
+        IdentityMode::InProcess => None,
+        IdentityMode::Helper { program } => Some((
+            program.display().to_string(),
+            helper_child_args(),
+            state.snapshot_root.clone(),
+        )),
+        IdentityMode::SessionIdentity => {
+            let mut child = vec![
+                crate::server::in_vm_local_services::internal_helper_program()
+                    .display()
+                    .to_string(),
+            ];
+            child.extend(helper_child_args());
+            crate::server::in_vm_local_services::as_session_identity(lexical, origin, child)?
+                .map(|(program, args)| (program, args, None))
+        }
+    };
+    match helper {
+        None => perform(state, session_id, root, op).await,
+        Some((program, args, snapshot_root)) => {
+            let request = WorkspaceOpRequest {
+                session_id: session_id.to_string(),
+                root: root.to_string(),
+                op,
+                policy,
+                snapshot_root,
+            };
+            let timeout = if snapshot_op {
+                HELPER_SNAPSHOT_TIMEOUT
+            } else {
+                HELPER_TIMEOUT
+            };
+            run_through_helper(&program, &args, &request, timeout).await
+        }
+    }
+}
+
+/// The arguments after the `ah` program that run the helper.
+fn helper_child_args() -> Vec<String> {
+    vec![
+        "--log-file".to_string(),
+        crate::server::in_vm_local_services::internal_helper_log_file().to_string(),
+        "server".to_string(),
+        "workspace-op".to_string(),
+    ]
+}
+
+async fn run_through_helper(
+    program: &str,
+    args: &[String],
+    request: &WorkspaceOpRequest,
+    timeout: std::time::Duration,
+) -> Result<WorkspaceResult, PullRpcError> {
+    use tokio::io::AsyncWriteExt as _;
+    let body = serde_json::to_vec(request).map_err(|err| {
+        PullRpcError::internal(format!(
+            "encode the workspace operation for its helper: {err}"
+        ))
+    })?;
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn().map_err(|err| {
+        PullRpcError::internal(format!(
+            "start the workspace operation helper '{program}': {err}"
+        ))
+    })?;
+    let mut stdin = child.stdin.take().ok_or_else(|| {
+        PullRpcError::internal("the workspace operation helper has no standard input")
+    })?;
+    let run = async move {
+        stdin.write_all(&body).await?;
+        stdin.shutdown().await?;
+        drop(stdin);
+        child.wait_with_output().await
+    };
+    let output = tokio::time::timeout(timeout, run)
+        .await
+        .map_err(|_| {
+            PullRpcError::internal(format!(
+                "the workspace operation helper did not answer within {}s",
+                timeout.as_secs()
+            ))
+        })?
+        .map_err(|err| {
+            PullRpcError::internal(format!("run the workspace operation helper: {err}"))
+        })?;
+    let reply = String::from_utf8_lossy(&output.stdout);
+    let reply = reply.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default();
+    match serde_json::from_str::<WorkspaceOpReply>(reply) {
+        Ok(WorkspaceOpReply::Ok(result)) => Ok(result),
+        Ok(WorkspaceOpReply::Err(err)) => Err(err),
+        Err(err) => Err(PullRpcError::internal(format!(
+            "the workspace operation helper exited with {} and no answer ({err}); stderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))),
+    }
+}
+
+/// Perform one operation in this process, as whatever identity it runs as.
+async fn perform(
+    state: &ExecutorWorkspaceState,
+    session_id: &str,
+    root: &str,
+    op: WorkspaceOp,
+) -> Result<WorkspaceResult, PullRpcError> {
+    let policy = state.policy().ok_or_else(|| {
+        PullRpcError::path_refused("this executor serves no hosted workspace roots")
+    })?;
+    // A snapshot's manifest and blobs live in the snapshot store, not in the
+    // workspace, so reading them does not need the workspace to still exist;
+    // every other operation checks the root as named (a missing root outside
+    // the served roots is refused, not reported missing), resolves it, and
+    // checks the canonical root it resolved to.
+    let canonical_root = match &op {
+        WorkspaceOp::SnapshotManifest { .. } | WorkspaceOp::SnapshotBlob { .. } => {
+            policy.check_not_protected(lexical_root(root)?)?;
+            PathBuf::new()
+        }
+        _ => {
+            policy.check_named_path(root)?;
+            let canonical = resolve_root(root)?;
+            policy.check(&canonical)?;
+            canonical
+        }
+    };
+    match op {
+        WorkspaceOp::Stat { scope, path } => {
+            run_blocking(move || stat(&canonical_root, scope, &path)).await
+        }
+        WorkspaceOp::Read {
+            scope,
+            path,
+            max_bytes,
+        } => {
+            let max_bytes = max_bytes.min(MAX_WORKSPACE_READ_BYTES);
+            run_blocking(move || read(&canonical_root, scope, &path, max_bytes)).await
+        }
+        WorkspaceOp::Write {
+            path,
+            bytes_b64,
+            append,
+            expect,
+            max_bytes,
+        } => {
+            let components = validate_relative_path(&path, WorkspaceScope::TaskState)
+                .map_err(|refusal| PullRpcError::path_refused(refusal.to_string()))?;
+            let bytes = B64.decode(bytes_b64.as_bytes()).map_err(|err| {
+                PullRpcError::bad_request(format!("workspace write: the body is not base64: {err}"))
+            })?;
+            let max_bytes = max_bytes.min(MAX_WORKSPACE_WRITE_BYTES);
+            let relative: PathBuf = components.iter().collect();
+            run_blocking(move || {
+                write(
+                    &canonical_root,
+                    &path,
+                    &relative,
+                    &bytes,
+                    append,
+                    expect.as_ref(),
+                    max_bytes,
+                )
+            })
+            .await
+        }
+        WorkspaceOp::List {
+            scope,
+            path,
+            max_depth,
+            max_entries,
+        } => {
+            let max_depth = max_depth.clamp(1, MAX_WORKSPACE_LIST_DEPTH);
+            let max_entries = max_entries.min(MAX_WORKSPACE_LIST_ENTRIES) as usize;
+            run_blocking(move || list(&canonical_root, scope, &path, max_depth, max_entries)).await
+        }
+        WorkspaceOp::Inspect { inspection } => inspect(&policy, &canonical_root, inspection).await,
+        WorkspaceOp::AppendMilestoneEntry {
+            milestone_id,
+            entry,
+        } => {
+            run_blocking(move || {
+                let file = ah_rest_server::handlers::sdk::append_milestone_entry_in_workspace(
+                    &canonical_root,
+                    &milestone_id,
+                    &entry,
+                )
+                .map_err(inspection_error)?;
+                json_result(&serde_json::json!({ "file": file }))
+            })
+            .await
+        }
+        WorkspaceOp::SnapshotCreate { name } => {
+            let service = state.snapshot_service()?;
+            let session_id = session_id.to_string();
+            run_blocking(move || {
+                let snapshot = service
+                    .create_snapshot(CreateAgentHarborFsSnapshot {
+                        workspace_path: canonical_root.to_string_lossy().into_owned(),
+                        session_id: Some(session_id),
+                        branch_id: None,
+                        name,
+                        org_id: None,
+                    })
+                    .map_err(snapshot_error)?;
+                json_result(&snapshot)
+            })
+            .await
+        }
+        WorkspaceOp::SnapshotManifest {
+            snapshot_id,
+            query_json,
+        } => {
+            let service = state.snapshot_service()?;
+            let session_id = session_id.to_string();
+            run_blocking(move || {
+                require_session_snapshot(service.as_ref(), &session_id, &snapshot_id)?;
+                let query: ah_rest_api_contract::AgentHarborFsManifestQuery =
+                    serde_json::from_str(&query_json).map_err(|err| {
+                        PullRpcError::bad_request(format!("manifest query is not valid: {err}"))
+                    })?;
+                let manifest =
+                    service.snapshot_manifest(&snapshot_id, &query).map_err(snapshot_error)?;
+                json_result(&manifest)
+            })
+            .await
+        }
+        WorkspaceOp::SnapshotBlob {
+            snapshot_id,
+            algorithm,
+            hash,
+        } => {
+            let service = state.snapshot_service()?;
+            let session_id = session_id.to_string();
+            run_blocking(move || {
+                require_session_snapshot(service.as_ref(), &session_id, &snapshot_id)?;
+                require_blob_in_snapshot(service.as_ref(), &snapshot_id, &hash)?;
+                let blob = service.read_blob(&algorithm, &hash).map_err(snapshot_error)?;
+                Ok(WorkspaceResult::Bytes {
+                    bytes_b64: B64.encode(&blob.bytes),
+                })
+            })
+            .await
+        }
+        WorkspaceOp::SnapshotMaterialize {
+            snapshot_id,
+            purpose,
+        } => {
+            let service = state.snapshot_service()?;
+            let session_id = session_id.to_string();
+            run_blocking(move || {
+                materialize(
+                    service.as_ref(),
+                    &policy,
+                    &canonical_root,
+                    &session_id,
+                    &snapshot_id,
+                    purpose,
+                )
+            })
+            .await
+        }
+    }
+}
+
+/// The root the server named, checked lexically: absolute, free of `..` and
+/// of control characters.
+fn lexical_root(root: &str) -> Result<&Path, PullRpcError> {
+    let path = Path::new(root);
+    if root.trim().is_empty() || !path.is_absolute() {
+        return Err(PullRpcError::path_refused(format!(
+            "the workspace root {root:?} is not an absolute path on this executor"
+        )));
+    }
+    if root.chars().any(char::is_control) {
+        return Err(PullRpcError::path_refused(format!(
+            "the workspace root {root:?} has a control character"
+        )));
+    }
+    if path.components().any(|component| matches!(component, Component::ParentDir)) {
+        return Err(PullRpcError::path_refused(format!(
+            "the workspace root {root:?} has a '..' component"
+        )));
+    }
+    Ok(path)
+}
+
+/// Resolve the workspace root the server named: absolute, free of `..`, an
+/// existing directory on this executor. The root is never created here.
+fn resolve_root(root: &str) -> Result<PathBuf, PullRpcError> {
+    let path = lexical_root(root)?;
+    let canonical = dunce::canonicalize(path).map_err(|err| {
+        PullRpcError::not_found(format!(
+            "the workspace root {root:?} does not exist on this executor: {err}"
+        ))
+    })?;
+    if !canonical.is_dir() {
+        return Err(PullRpcError::not_found(format!(
+            "the workspace root {root:?} is not a directory on this executor"
+        )));
+    }
+    Ok(canonical)
+}
+
+fn open_root(root: &Path) -> Result<Dir, PullRpcError> {
+    Dir::open_ambient_dir(root, cap_std::ambient_authority()).map_err(|err| {
+        PullRpcError::not_found(format!(
+            "the workspace root '{}' cannot be opened on this executor: {err}",
+            root.display()
+        ))
+    })
+}
+
+/// Map an I/O error met while resolving `path` below the root.
+///
+/// cap-std reports a path that leads outside the root (through `..` or a
+/// link) as `PermissionDenied`; that is a refused path, not a missing one.
+fn io_error(path: &str, err: std::io::Error) -> PullRpcError {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => {
+            PullRpcError::not_found(format!("{path:?} does not exist in the workspace"))
+        }
+        std::io::ErrorKind::PermissionDenied => PullRpcError::path_refused(format!(
+            "{path:?} cannot be reached inside the workspace: {err}"
+        )),
+        _ => PullRpcError::internal(format!("{path:?}: {err}")),
+    }
+}
+
+fn relative_components(path: &str, scope: WorkspaceScope) -> Result<PathBuf, PullRpcError> {
+    let components = validate_relative_path(path, scope)
+        .map_err(|refusal| PullRpcError::path_refused(refusal.to_string()))?;
+    Ok(components.iter().collect())
+}
+
+fn entry_kind(file_type: cap_std::fs::FileType) -> WorkspaceEntryKind {
+    if file_type.is_symlink() {
+        WorkspaceEntryKind::Link
+    } else if file_type.is_dir() {
+        WorkspaceEntryKind::Directory
+    } else if file_type.is_file() {
+        WorkspaceEntryKind::File
+    } else {
+        WorkspaceEntryKind::Other
+    }
+}
+
+fn entry_from_metadata(path: &str, metadata: &cap_std::fs::Metadata) -> WorkspaceEntry {
+    let modified_unix_nanos = metadata
+        .modified()
+        .ok()
+        .map(cap_std::time::SystemTime::into_std)
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok());
+    WorkspaceEntry {
+        path: path.to_string(),
+        kind: entry_kind(metadata.file_type()),
+        size: metadata.len(),
+        modified_unix_nanos,
+        blake3: None,
+    }
+}
+
+/// `result`, with a missing path below the root answered as
+/// [`WorkspaceResult::Missing`] instead of an error.
+fn missing_is_an_answer(
+    path: &str,
+    result: Result<WorkspaceResult, PullRpcError>,
+) -> Result<WorkspaceResult, PullRpcError> {
+    match result {
+        Err(err) if err.code == "not_found" => Ok(WorkspaceResult::Missing {
+            path: path.to_string(),
+        }),
+        other => other,
+    }
+}
+
+fn stat(root: &Path, scope: WorkspaceScope, path: &str) -> Result<WorkspaceResult, PullRpcError> {
+    let relative = relative_components(path, scope)?;
+    let dir = open_root(root)?;
+    missing_is_an_answer(
+        path,
+        dir.symlink_metadata(&relative)
+            .map(|metadata| WorkspaceResult::Entry(entry_from_metadata(path, &metadata)))
+            .map_err(|err| io_error(path, err)),
+    )
+}
+
+/// Read a regular file below the root, never through a link at its last
+/// component.
+fn read_regular_file(
+    dir: &Dir,
+    path: &str,
+    relative: &Path,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, cap_std::fs::Metadata), PullRpcError> {
+    let metadata = dir.symlink_metadata(relative).map_err(|err| io_error(path, err))?;
+    if metadata.file_type().is_symlink() {
+        return Err(PullRpcError::path_refused(format!(
+            "{path:?} is a link; a workspace operation never follows one"
+        )));
+    }
+    if !metadata.is_file() {
+        return Err(PullRpcError::bad_request(format!(
+            "{path:?} is not a regular file"
+        )));
+    }
+    if metadata.len() > max_bytes {
+        return Err(PullRpcError::too_large(format!(
+            "{path:?} is {} bytes, over the {max_bytes}-byte limit",
+            metadata.len()
+        )));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    options.follow(FollowSymlinks::No);
+    let file = dir.open_with(relative, &options).map_err(|err| io_error(path, err))?;
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| io_error(path, err))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(PullRpcError::too_large(format!(
+            "{path:?} grew over the {max_bytes}-byte limit while it was read"
+        )));
+    }
+    Ok((bytes, metadata))
+}
+
+fn read(
+    root: &Path,
+    scope: WorkspaceScope,
+    path: &str,
+    max_bytes: u64,
+) -> Result<WorkspaceResult, PullRpcError> {
+    let relative = relative_components(path, scope)?;
+    let dir = open_root(root)?;
+    let (bytes, metadata) = match read_regular_file(&dir, path, &relative, max_bytes) {
+        Ok(read) => read,
+        Err(err) => return missing_is_an_answer(path, Err(err)),
+    };
+    let mut entry = entry_from_metadata(path, &metadata);
+    entry.size = bytes.len() as u64;
+    entry.blake3 = Some(blake3::hash(&bytes).to_hex().to_string());
+    Ok(WorkspaceResult::File {
+        entry,
+        bytes_b64: B64.encode(&bytes),
+    })
+}
+
+fn write(
+    root: &Path,
+    path: &str,
+    relative: &Path,
+    bytes: &[u8],
+    append: bool,
+    expect: Option<&WorkspaceExpectation>,
+    max_bytes: u64,
+) -> Result<WorkspaceResult, PullRpcError> {
+    let dir = open_root(root)?;
+    let parent = relative.parent().filter(|parent| !parent.as_os_str().is_empty());
+    let file_name = relative
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| PullRpcError::path_refused(format!("{path:?} names no file")))?
+        .to_string();
+    if let Some(parent) = parent {
+        // A write never goes through a link (a symbolic link, or a Windows
+        // junction), even one that stays inside the workspace: an agent can
+        // re-aim a link between this check and the write, and only an
+        // unlinked path is the same path both times.
+        let mut prefix = PathBuf::new();
+        for component in parent.components() {
+            prefix.push(component);
+            match dir.symlink_metadata(&prefix) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(PullRpcError::path_refused(format!(
+                        "{path:?} goes through the link {}; a workspace write never follows one",
+                        prefix.display()
+                    )));
+                }
+                Ok(metadata) if !metadata.is_dir() => {
+                    return Err(PullRpcError::bad_request(format!(
+                        "{path:?}: {} is not a directory",
+                        prefix.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(err) => return Err(io_error(path, err)),
+            }
+        }
+        // Created below the root only: a component that leads outside it
+        // fails to resolve.
+        dir.create_dir_all(parent).map_err(|err| io_error(path, err))?;
+    }
+    // The target is replaced only if it is a regular file (or absent): never
+    // a link, which the rename would replace but an agent may have aimed
+    // anywhere, and never a directory.
+    let existing = match dir.symlink_metadata(relative) {
+        Ok(metadata) => Some(metadata),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(io_error(path, err)),
+    };
+    if let Some(metadata) = existing.as_ref() {
+        if metadata.file_type().is_symlink() {
+            return Err(PullRpcError::path_refused(format!(
+                "{path:?} is a link; a workspace write never replaces one"
+            )));
+        }
+        if !metadata.is_file() {
+            return Err(PullRpcError::bad_request(format!(
+                "{path:?} is not a regular file"
+            )));
+        }
+    }
+    let current = if existing.is_some() && (append || expect.is_some()) {
+        Some(read_regular_file(&dir, path, relative, MAX_WORKSPACE_WRITE_BYTES)?.0)
+    } else {
+        None
+    };
+    let exists = existing.is_some();
+    match expect {
+        None => {}
+        Some(WorkspaceExpectation::Absent) => {
+            if exists {
+                return Err(PullRpcError::precondition_failed(format!(
+                    "{path:?} exists, and the write expected it not to"
+                )));
+            }
+        }
+        Some(WorkspaceExpectation::Blake3 { hash }) => {
+            let actual =
+                current.as_deref().map(|current| blake3::hash(current).to_hex().to_string());
+            if actual.as_deref() != Some(hash.as_str()) {
+                return Err(PullRpcError::precondition_failed(format!(
+                    "{path:?} does not hold the content the write expected"
+                )));
+            }
+        }
+    }
+    let content = if append {
+        let mut content = current.unwrap_or_default();
+        content.extend_from_slice(bytes);
+        content
+    } else {
+        bytes.to_vec()
+    };
+    if content.len() as u64 > max_bytes {
+        return Err(PullRpcError::too_large(format!(
+            "{path:?} would be {} bytes, over the {max_bytes}-byte limit",
+            content.len()
+        )));
+    }
+    let temporary_name = format!(".{file_name}.ah-workspace-{}.tmp", uuid::Uuid::new_v4());
+    let temporary = match parent {
+        Some(parent) => parent.join(&temporary_name),
+        None => PathBuf::from(&temporary_name),
+    };
+    let publish = || -> std::io::Result<()> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        options.follow(FollowSymlinks::No);
+        let mut file = dir.open_with(&temporary, &options)?;
+        file.write_all(&content)?;
+        file.sync_all()?;
+        drop(file);
+        dir.rename(&temporary, &dir, relative)
+    };
+    if let Err(err) = publish() {
+        let _ = dir.remove_file(&temporary);
+        return Err(io_error(path, err));
+    }
+    let metadata = dir.symlink_metadata(relative).map_err(|err| io_error(path, err))?;
+    let mut entry = entry_from_metadata(path, &metadata);
+    entry.blake3 = Some(blake3::hash(&content).to_hex().to_string());
+    Ok(WorkspaceResult::Entry(entry))
+}
+
+fn list(
+    root: &Path,
+    scope: WorkspaceScope,
+    path: &str,
+    max_depth: u32,
+    max_entries: usize,
+) -> Result<WorkspaceResult, PullRpcError> {
+    let dir = open_root(root)?;
+    let (base, prefix) = if path.is_empty() {
+        if scope == WorkspaceScope::TaskState {
+            return Err(PullRpcError::path_refused(
+                "a task-state listing names a directory below .ah/",
+            ));
+        }
+        (
+            dir.try_clone().map_err(|err| io_error(path, err))?,
+            String::new(),
+        )
+    } else {
+        let relative = relative_components(path, scope)?;
+        let metadata = match dir.symlink_metadata(&relative) {
+            Ok(metadata) => metadata,
+            Err(err) => return missing_is_an_answer(path, Err(io_error(path, err))),
+        };
+        if metadata.file_type().is_symlink() {
+            return Err(PullRpcError::path_refused(format!(
+                "{path:?} is a link; a workspace listing never follows one"
+            )));
+        }
+        if !metadata.is_dir() {
+            return Err(PullRpcError::bad_request(format!(
+                "{path:?} is not a directory"
+            )));
+        }
+        (
+            dir.open_dir(&relative).map_err(|err| io_error(path, err))?,
+            format!("{path}/"),
+        )
+    };
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    walk(
+        &base,
+        &prefix,
+        1,
+        max_depth,
+        max_entries,
+        &mut entries,
+        &mut truncated,
+    )
+    .map_err(|err| io_error(path, err))?;
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(WorkspaceResult::Listing { entries, truncated })
+}
+
+fn walk(
+    dir: &Dir,
+    prefix: &str,
+    depth: u32,
+    max_depth: u32,
+    max_entries: usize,
+    out: &mut Vec<WorkspaceEntry>,
+    truncated: &mut bool,
+) -> std::io::Result<()> {
+    for entry in dir.entries()? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            // A name that is not UTF-8 cannot be addressed by a workspace path.
+            continue;
+        };
+        if out.len() >= max_entries {
+            *truncated = true;
+            return Ok(());
+        }
+        let file_type = entry.file_type()?;
+        let path = format!("{prefix}{name}");
+        let metadata = entry.metadata()?;
+        let mut workspace_entry = entry_from_metadata(&path, &metadata);
+        workspace_entry.kind = entry_kind(file_type);
+        out.push(workspace_entry);
+        if file_type.is_dir() && !file_type.is_symlink() && depth < max_depth {
+            let child = entry.open_dir()?;
+            walk(
+                &child,
+                &format!("{path}/"),
+                depth + 1,
+                max_depth,
+                max_entries,
+                out,
+                truncated,
+            )?;
+            if *truncated {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Run an inspection with the same code a local server runs on its own
+/// workspace, against this executor's workspace. Every `git` it runs is the
+/// hardened invocation ([`hardened_git`]).
+async fn inspect(
+    policy: &WorkspaceRootPolicy,
+    root: &Path,
+    inspection: WorkspaceInspection,
+) -> Result<WorkspaceResult, PullRpcError> {
+    let root_text = root.to_string_lossy().into_owned();
+    match inspection {
+        WorkspaceInspection::TaskDiff { task_id } => {
+            let git = {
+                let policy = policy.clone();
+                let root = root.to_path_buf();
+                tokio::task::spawn_blocking(move || hardened_git(&policy, &root))
+                    .await
+                    .map_err(|err| {
+                        PullRpcError::internal(format!("the git preparation did not finish: {err}"))
+                    })??
+            };
+            let diff = ah_rest_server::handlers::tasks::workspace_task_diff_with(
+                &git, &task_id, &root_text,
+            )
+            .await
+            .map_err(inspection_error)?;
+            json_result(&diff)
+        }
+        WorkspaceInspection::TaskMilestones { task_id, prompt } => {
+            let progress = ah_rest_server::handlers::milestones::workspace_milestone_progress(
+                &task_id, &root_text, &prompt,
+            )
+            .await
+            .map_err(inspection_error)?;
+            json_result(&progress)
+        }
+        WorkspaceInspection::ResolvePath { request_json } => {
+            let request: ah_rest_api_contract::ResolvePathRequest =
+                serde_json::from_str(&request_json).map_err(|err| {
+                    PullRpcError::bad_request(format!("resolve-path request is not valid: {err}"))
+                })?;
+            let root = root.to_path_buf();
+            run_blocking(move || {
+                let response =
+                    ah_rest_server::handlers::sessions::resolve_path_in_workspace(&root, &request)
+                        .map_err(inspection_error)?;
+                json_result(&response)
+            })
+            .await
+        }
+        WorkspaceInspection::LinkedWorktree { path } => {
+            let policy = policy.clone();
+            let root = root.to_path_buf();
+            run_blocking(move || {
+                let git = hardened_git(&policy, &root)?;
+                let resolved = ah_rest_server::sub_session_workspace::resolve_path_with(
+                    &git,
+                    &ah_rest_server::sub_session_workspace::PathRequest { path },
+                    &root_text,
+                )
+                .map_err(PullRpcError::bad_request)?;
+                // The worktree list is the repository's own data, which its
+                // agent can edit: the worktree a sub-session will run in must
+                // be a root this executor serves like any other.
+                policy.check(Path::new(&resolved.mount_path))?;
+                json_result(&resolved)
+            })
+            .await
+        }
+    }
+}
+
+/// The hardened `git` for inspections of the repository at `repo`
+/// ([`GitInvocation::hardened_for`]), once the repository's git directory and
+/// common directory, which a `.git` file or a linked worktree can place
+/// anywhere, are known not to be one of the daemon's own.
+fn hardened_git(policy: &WorkspaceRootPolicy, repo: &Path) -> Result<GitInvocation, PullRpcError> {
+    let git = GitInvocation::hardened_for(repo);
+    let output = git
+        .std_command(
+            repo,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-dir",
+                "--git-common-dir",
+            ],
+        )
+        .output();
+    if let Ok(output) = output {
+        if output.status.success() {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let dir = PathBuf::from(line);
+                let dir = dunce::canonicalize(&dir).unwrap_or(dir);
+                policy.check_not_protected(&dir)?;
+            }
+        }
+    }
+    Ok(git)
+}
+
+/// The snapshot must exist in this executor's service and belong to the
+/// session the operation acts for; otherwise it is answered as missing.
+fn require_session_snapshot(
+    service: &dyn AgentHarborFsSnapshotManager,
+    session_id: &str,
+    snapshot_id: &str,
+) -> Result<ah_rest_api_contract::SnapshotMetadata, PullRpcError> {
+    let not_found = || {
+        PullRpcError::not_found(format!(
+            "snapshot '{snapshot_id}' of this session is not held by this executor"
+        ))
+    };
+    let snapshot = service.get_snapshot(snapshot_id).map_err(|_| not_found())?;
+    if snapshot.session_id.as_deref() != Some(session_id) {
+        return Err(not_found());
+    }
+    Ok(snapshot)
+}
+
+/// A content hash is not a capability (`specs/Hosted-Tenant-Isolation.md`
+/// design rule 12): the blob is released only if the named snapshot contains
+/// it.
+fn require_blob_in_snapshot(
+    service: &dyn AgentHarborFsSnapshotManager,
+    snapshot_id: &str,
+    hash: &str,
+) -> Result<(), PullRpcError> {
+    let mut cursor = None;
+    loop {
+        let page = service
+            .snapshot_manifest(
+                snapshot_id,
+                &ah_rest_api_contract::AgentHarborFsManifestQuery {
+                    prefix: None,
+                    limit: Some(10_000),
+                    cursor: cursor.take(),
+                    token: None,
+                },
+            )
+            .map_err(snapshot_error)?;
+        if page.entries.iter().any(|entry| {
+            entry.hash == hash
+                && entry.kind != ah_rest_api_contract::AgentHarborFsManifestEntryKind::Directory
+        }) {
+            return Ok(());
+        }
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => {
+                return Err(PullRpcError::not_found(format!(
+                    "snapshot '{snapshot_id}' does not contain blob '{hash}'"
+                )));
+            }
+        }
+    }
+}
+
+/// One path component naming a snapshot or a session, safe to join below a
+/// directory.
+fn safe_component(kind: &str, value: &str) -> Result<String, PullRpcError> {
+    let valid = !value.is_empty()
+        && value.len() <= 128
+        && value != "."
+        && value != ".."
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'));
+    if valid {
+        Ok(value.to_string())
+    } else {
+        Err(PullRpcError::path_refused(format!(
+            "{kind} {value:?} is not a safe path component"
+        )))
+    }
+}
+
+/// An I/O failure while materializing below `area`.
+fn materialize_io(area: &str, err: std::io::Error) -> PullRpcError {
+    match err.kind() {
+        std::io::ErrorKind::PermissionDenied => PullRpcError::path_refused(format!(
+            "{area} cannot be materialized without leaving its directory: {err}"
+        )),
+        _ => PullRpcError::internal(format!("materialize {area}: {err}")),
+    }
+}
+
+/// Open `name` below `parent` as a real directory, creating it when absent;
+/// a link (a symbolic link or a Windows junction) or a non-directory in its
+/// place is refused, never followed.
+fn real_subdir(parent: &Dir, name: &str) -> Result<Dir, PullRpcError> {
+    match parent.symlink_metadata(name) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(PullRpcError::path_refused(format!(
+                "{name} is a link; an executor never materializes through one"
+            )));
+        }
+        Ok(metadata) if !metadata.is_dir() => {
+            return Err(PullRpcError::path_refused(format!(
+                "{name} is not a directory"
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => match parent.create_dir(name) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(materialize_io(name, err)),
+        },
+        Err(err) => return Err(materialize_io(name, err)),
+    }
+    // Opened without following a link, so one raced into its place since the
+    // check above fails here.
+    parent.open_dir_nofollow(name).map_err(|err| materialize_io(name, err))
+}
+
+/// Copy the snapshot content below `source` into the empty directory
+/// `target`, through handles only: every entry is created new below
+/// `target` (never opened through a link), and a link in the content is
+/// recreated as a link, never followed.
+fn copy_tree(source: &Dir, target: &Dir) -> std::io::Result<()> {
+    for entry in source.entries()? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            copy_link(source, target, &name)?;
+        } else if file_type.is_dir() {
+            target.create_dir(&name)?;
+            let from = source.open_dir_nofollow(&name)?;
+            let to = target.open_dir_nofollow(&name)?;
+            copy_tree(&from, &to)?;
+        } else if file_type.is_file() {
+            let mut read = OpenOptions::new();
+            read.read(true);
+            read.follow(FollowSymlinks::No);
+            let mut from = source.open_with(&name, &read)?;
+            let mut write = OpenOptions::new();
+            write.write(true).create_new(true);
+            write.follow(FollowSymlinks::No);
+            let mut to = target.open_with(&name, &write)?;
+            std::io::copy(&mut from, &mut to)?;
+            to.set_permissions(from.metadata()?.permissions())?;
+        }
+    }
+    Ok(())
+}
+
+/// A link in snapshot content is recreated as the same link (Unix), as the
+/// snapshot service's own materialization does.
+#[cfg(unix)]
+fn copy_link(source: &Dir, target: &Dir, name: &std::ffi::OsStr) -> std::io::Result<()> {
+    let link = source.read_link_contents(name)?;
+    target.symlink_contents(link, name)
+}
+
+/// Windows: a link in snapshot content cannot be recreated without privilege,
+/// so it fails, as the snapshot service's own materialization does
+/// (`copy_symlink`).
+#[cfg(not(unix))]
+fn copy_link(_source: &Dir, _target: &Dir, name: &std::ffi::OsStr) -> std::io::Result<()> {
+    Err(std::io::Error::other(format!(
+        "snapshot link '{}' cannot be copied on this platform",
+        name.to_string_lossy()
+    )))
+}
+
+/// Materialize a session snapshot as a seek view or a fork.
+///
+/// Both live beside the workspace, never inside it, so a later snapshot of the
+/// workspace does not capture them: below `.ah-session-seek/` and
+/// `.ah-session-branches/` in the workspace's parent, which must itself be
+/// inside the served roots. Whoever can write beside the workspace (its agent,
+/// when the parent is its own) can put a link there, so every directory on the
+/// way is opened as a real directory through a capability handle and the
+/// content is copied through handles ([`copy_tree`]): nothing is ever written
+/// through a pre-existing link.
+fn materialize(
+    service: &AgentHarborFsSnapshotService,
+    policy: &WorkspaceRootPolicy,
+    root: &Path,
+    session_id: &str,
+    snapshot_id: &str,
+    purpose: MaterializePurpose,
+) -> Result<WorkspaceResult, PullRpcError> {
+    let snapshot = require_session_snapshot(service, session_id, snapshot_id)?;
+    let base = root.parent().ok_or_else(|| {
+        PullRpcError::path_refused(format!(
+            "the workspace root '{}' has no parent to materialize beside",
+            root.display()
+        ))
+    })?;
+    policy.check_materialization_base(base)?;
+    let base_dir = Dir::open_ambient_dir(base, cap_std::ambient_authority())
+        .map_err(|err| materialize_io(&base.display().to_string(), err))?;
+    let content = service.snapshot_content_dir(&snapshot.id).map_err(snapshot_error)?;
+    let source = Dir::open_ambient_dir(&content, cap_std::ambient_authority()).map_err(|err| {
+        PullRpcError::internal(format!(
+            "open the content of snapshot '{snapshot_id}': {err}"
+        ))
+    })?;
+    match purpose {
+        MaterializePurpose::Seek => {
+            let session = safe_component("session", session_id)?;
+            let snapshot_name = safe_component("snapshot", snapshot_id)?;
+            let area = real_subdir(&base_dir, ".ah-session-seek")?;
+            let session_dir = real_subdir(&area, &session)?;
+            // A seek view is replaced each time. What is in its place is
+            // removed as what it is: a link as the link (never its target), a
+            // directory with its content.
+            match session_dir.symlink_metadata(&snapshot_name) {
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                    session_dir
+                        .remove_dir_all(&snapshot_name)
+                        .map_err(|err| materialize_io(&snapshot_name, err))?;
+                }
+                Ok(_) => session_dir
+                    .remove_file_or_symlink(&snapshot_name)
+                    .map_err(|err| materialize_io(&snapshot_name, err))?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(materialize_io(&snapshot_name, err)),
+            }
+            session_dir
+                .create_dir(&snapshot_name)
+                .map_err(|err| materialize_io(&snapshot_name, err))?;
+            let target = session_dir
+                .open_dir_nofollow(&snapshot_name)
+                .map_err(|err| materialize_io(&snapshot_name, err))?;
+            copy_tree(&source, &target).map_err(|err| materialize_io(&snapshot_name, err))?;
+            let mount = base.join(".ah-session-seek").join(&session).join(&snapshot_name);
+            json_result(&serde_json::json!({
+                "mountPath": mount.to_string_lossy(),
+                "snapshot": snapshot,
+            }))
+        }
+        MaterializePurpose::Fork {
+            child_session_id,
+            branch_name,
+        } => {
+            let child = safe_component("child session", &child_session_id)?;
+            let area = real_subdir(&base_dir, ".ah-session-branches")?;
+            let exists = || {
+                PullRpcError::precondition_failed(format!(
+                    "the branch workspace '{child}' already exists on this executor"
+                ))
+            };
+            match area.symlink_metadata(&child) {
+                Ok(_) => return Err(exists()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(materialize_io(&child, err)),
+            }
+            match area.create_dir(&child) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(exists());
+                }
+                Err(err) => return Err(materialize_io(&child, err)),
+            }
+            let target =
+                area.open_dir_nofollow(&child).map_err(|err| materialize_io(&child, err))?;
+            copy_tree(&source, &target).map_err(|err| materialize_io(&child, err))?;
+            let mount = base.join(".ah-session-branches").join(&child);
+            let branch = service
+                .create_branch(CreateAgentHarborFsBranch {
+                    from_snapshot: snapshot.id.clone(),
+                    session_id: Some(child_session_id),
+                    name: branch_name,
+                    workspace_path: Some(mount.to_string_lossy().into_owned()),
+                    org_id: None,
+                })
+                .map_err(snapshot_error)?;
+            json_result(&serde_json::json!({
+                "mountPath": mount.to_string_lossy(),
+                "snapshot": snapshot,
+                "branch": branch,
+            }))
+        }
+    }
+}
+
+fn json_result<T: serde::Serialize>(value: &T) -> Result<WorkspaceResult, PullRpcError> {
+    serde_json::to_string(value)
+        .map(|body_json| WorkspaceResult::Json { body_json })
+        .map_err(|err| PullRpcError::internal(format!("encode the workspace result: {err}")))
+}
+
+/// The detail of a server error, including the internal ones the REST layer
+/// would suppress: this travels to the server, never to a REST client as is.
+fn server_error_detail(err: &ServerError) -> String {
+    match err {
+        ServerError::Internal(detail) => detail.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn snapshot_error(err: ServerError) -> PullRpcError {
+    match &err {
+        ServerError::NotFound(detail) => PullRpcError::not_found(detail.clone()),
+        ServerError::BadRequest(detail) => PullRpcError::bad_request(detail.clone()),
+        _ => PullRpcError::internal(format!(
+            "the executor's snapshot service failed: {}",
+            server_error_detail(&err)
+        )),
+    }
+}
+
+fn inspection_error(err: ServerError) -> PullRpcError {
+    match &err {
+        ServerError::NotFound(detail) => PullRpcError::not_found(detail.clone()),
+        ServerError::BadRequest(detail) => PullRpcError::bad_request(detail.clone()),
+        _ => PullRpcError::internal(format!(
+            "the workspace inspection failed: {}",
+            server_error_detail(&err)
+        )),
+    }
+}
+
+async fn run_blocking<F>(job: F) -> Result<WorkspaceResult, PullRpcError>
+where
+    F: FnOnce() -> Result<WorkspaceResult, PullRpcError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(job).await.map_err(|err| {
+        PullRpcError::internal(format!("the workspace operation did not finish: {err}"))
+    })?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// State serving workspaces below `outer`, in this process, with its
+    /// snapshot store at `outer/snapshots`.
+    fn test_state(outer: &Path) -> ExecutorWorkspaceState {
+        ExecutorWorkspaceState::new(WorkspaceRootPolicy::new([outer.to_path_buf()], []))
+            .with_identity(IdentityMode::InProcess)
+            .with_snapshot_root(outer.join("snapshots"))
+    }
+
+    /// State serving the one workspace `workspace`, in this process.
+    fn workspace_state(workspace: &Path) -> ExecutorWorkspaceState {
+        ExecutorWorkspaceState::new(WorkspaceRootPolicy::new([workspace.to_path_buf()], []))
+            .with_identity(IdentityMode::InProcess)
+    }
+
+    fn op_read(path: &str) -> WorkspaceOp {
+        WorkspaceOp::Read {
+            scope: WorkspaceScope::TaskState,
+            path: path.to_string(),
+            max_bytes: MAX_WORKSPACE_READ_BYTES,
+        }
+    }
+
+    fn op_write(path: &str, bytes: &[u8], append: bool) -> WorkspaceOp {
+        WorkspaceOp::Write {
+            path: path.to_string(),
+            bytes_b64: B64.encode(bytes),
+            append,
+            expect: None,
+            max_bytes: MAX_WORKSPACE_WRITE_BYTES,
+        }
+    }
+
+    fn root_of(dir: &tempfile::TempDir) -> String {
+        dir.path().to_string_lossy().into_owned()
+    }
+
+    fn file_bytes(result: WorkspaceResult) -> Vec<u8> {
+        match result {
+            WorkspaceResult::File { bytes_b64, .. } => B64.decode(bytes_b64).expect("base64"),
+            other => panic!("expected a file, got {other:?}"),
+        }
+    }
+
+    /// On Windows a test can make a directory junction without privileges; a
+    /// junction inside the workspace that points outside it is never followed,
+    /// for a read, a write or a listing.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_junction_out_of_the_workspace_is_never_followed() {
+        let outer = tempfile::tempdir().expect("outer");
+        let workspace = outer.path().join("workspace");
+        let elsewhere = outer.path().join("elsewhere");
+        std::fs::create_dir_all(workspace.join(".ah")).expect("workspace");
+        std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+        std::fs::write(elsewhere.join("secret.txt"), b"outside").expect("secret");
+        let junction = workspace.join(".ah").join("escape");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&elsewhere)
+            .output()
+            .expect("run mklink");
+        assert!(
+            made.status.success(),
+            "mklink /J: {}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        let state = test_state(outer.path());
+        let root = workspace.to_string_lossy().into_owned();
+        let refused = serve(&state, "s", &root, op_read(".ah/escape/secret.txt"))
+            .await
+            .expect_err("a read through a junction out is refused");
+        assert_eq!(refused.code, "path_refused", "{refused:?}");
+        let refused = serve(
+            &state,
+            "s",
+            &root,
+            op_write(".ah/escape/secret.txt", b"x", false),
+        )
+        .await
+        .expect_err("a write through a junction out is refused");
+        assert_eq!(refused.code, "path_refused", "{refused:?}");
+        assert_eq!(
+            std::fs::read(elsewhere.join("secret.txt")).expect("secret"),
+            b"outside"
+        );
+        let listing = serve(
+            &state,
+            "s",
+            &root,
+            WorkspaceOp::List {
+                scope: WorkspaceScope::TaskState,
+                path: ".ah".to_string(),
+                max_depth: 8,
+                max_entries: 100,
+            },
+        )
+        .await
+        .expect("list");
+        let WorkspaceResult::Listing { entries, .. } = listing else {
+            panic!("expected a listing");
+        };
+        assert!(
+            entries.iter().all(|entry| !entry.path.contains("secret")),
+            "a listing never descends through a junction: {entries:?}"
+        );
+    }
+
+    /// A snapshot is taken in the executor's own store and belongs to the
+    /// session it was taken for: another session's manifest, blob, seek and
+    /// fork of it are answered as missing. A blob is released only from a
+    /// snapshot that contains it, and a fork holds the snapshot, not the
+    /// workspace's later content.
+    #[tokio::test]
+    async fn snapshots_belong_to_their_session_and_forks_hold_the_snapshot() {
+        let outer = tempfile::tempdir().expect("outer");
+        let workspace = outer.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::write(workspace.join("state.txt"), b"at the snapshot").expect("state");
+        let state = test_state(outer.path());
+        let root = workspace.to_string_lossy().into_owned();
+        let WorkspaceResult::Json { body_json } = serve(
+            &state,
+            "session-a",
+            &root,
+            WorkspaceOp::SnapshotCreate {
+                name: Some("s".to_string()),
+            },
+        )
+        .await
+        .expect("snapshot") else {
+            panic!("a snapshot answers JSON");
+        };
+        let snapshot: ah_rest_api_contract::SnapshotMetadata =
+            serde_json::from_str(&body_json).expect("snapshot metadata");
+        std::fs::write(workspace.join("state.txt"), b"later").expect("move on");
+        let manifest_op = |snapshot_id: &str| WorkspaceOp::SnapshotManifest {
+            snapshot_id: snapshot_id.to_string(),
+            query_json: "{}".to_string(),
+        };
+        let WorkspaceResult::Json { body_json } =
+            serve(&state, "session-a", &root, manifest_op(&snapshot.id))
+                .await
+                .expect("manifest")
+        else {
+            panic!("a manifest answers JSON");
+        };
+        let manifest: ah_rest_api_contract::AgentHarborFsManifestResponse =
+            serde_json::from_str(&body_json).expect("manifest");
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.path == "state.txt")
+            .expect("state.txt in the manifest")
+            .clone();
+        let other = serve(&state, "session-b", &root, manifest_op(&snapshot.id))
+            .await
+            .expect_err("another session's snapshot is missing");
+        assert_eq!(other.code, "not_found");
+        let WorkspaceResult::Bytes { bytes_b64 } = serve(
+            &state,
+            "session-a",
+            &root,
+            WorkspaceOp::SnapshotBlob {
+                snapshot_id: snapshot.id.clone(),
+                algorithm: manifest.algorithm.clone(),
+                hash: entry.hash.clone(),
+            },
+        )
+        .await
+        .expect("blob") else {
+            panic!("a blob answers bytes");
+        };
+        assert_eq!(B64.decode(bytes_b64).expect("base64"), b"at the snapshot");
+        let unknown = serve(
+            &state,
+            "session-a",
+            &root,
+            WorkspaceOp::SnapshotBlob {
+                snapshot_id: snapshot.id.clone(),
+                algorithm: manifest.algorithm.clone(),
+                hash: blake3::hash(b"not in the snapshot").to_hex().to_string(),
+            },
+        )
+        .await
+        .expect_err("a hash the snapshot does not contain is refused");
+        assert_eq!(unknown.code, "not_found");
+        let fork = WorkspaceOp::SnapshotMaterialize {
+            snapshot_id: snapshot.id.clone(),
+            purpose: MaterializePurpose::Fork {
+                child_session_id: "child-1".to_string(),
+                branch_name: None,
+            },
+        };
+        let other = serve(&state, "session-b", &root, fork.clone())
+            .await
+            .expect_err("another session cannot fork the snapshot");
+        assert_eq!(other.code, "not_found");
+        let WorkspaceResult::Json { body_json } =
+            serve(&state, "session-a", &root, fork).await.expect("fork")
+        else {
+            panic!("a fork answers JSON");
+        };
+        let forked: serde_json::Value = serde_json::from_str(&body_json).expect("fork body");
+        let mount = PathBuf::from(forked["mountPath"].as_str().expect("mount"));
+        assert!(mount.ends_with(Path::new(".ah-session-branches").join("child-1")));
+        assert_eq!(
+            std::fs::read(mount.join("state.txt")).expect("forked state"),
+            b"at the snapshot"
+        );
+        assert!(forked["branch"]["id"].is_string(), "{forked}");
+    }
+
+    #[tokio::test]
+    async fn writes_reads_appends_and_lists_task_state() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let state = workspace_state(workspace.path());
+        let root = root_of(&workspace);
+        serve(
+            &state,
+            "s",
+            &root,
+            op_write(".ah/memory/notes.md", b"one", false),
+        )
+        .await
+        .expect("write");
+        serve(
+            &state,
+            "s",
+            &root,
+            op_write(".ah/memory/notes.md", b"+two", true),
+        )
+        .await
+        .expect("append");
+        let read = serve(&state, "s", &root, op_read(".ah/memory/notes.md")).await.expect("read");
+        assert_eq!(file_bytes(read), b"one+two");
+        assert_eq!(
+            std::fs::read(workspace.path().join(".ah").join("memory").join("notes.md"))
+                .expect("on disk"),
+            b"one+two"
+        );
+        let listing = serve(
+            &state,
+            "s",
+            &root,
+            WorkspaceOp::List {
+                scope: WorkspaceScope::TaskState,
+                path: ".ah".to_string(),
+                max_depth: 4,
+                max_entries: 100,
+            },
+        )
+        .await
+        .expect("list");
+        let WorkspaceResult::Listing { entries, truncated } = listing else {
+            panic!("expected a listing");
+        };
+        assert!(!truncated);
+        let paths: Vec<_> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        assert_eq!(paths, vec![".ah/memory", ".ah/memory/notes.md"]);
+    }
+
+    #[tokio::test]
+    async fn a_write_is_compare_and_set() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let state = workspace_state(workspace.path());
+        let root = root_of(&workspace);
+        let with_expect = |expect| WorkspaceOp::Write {
+            path: ".ah/graph/graph.json".to_string(),
+            bytes_b64: B64.encode(b"{}"),
+            append: false,
+            expect: Some(expect),
+            max_bytes: 64,
+        };
+        serve(
+            &state,
+            "s",
+            &root,
+            with_expect(WorkspaceExpectation::Absent),
+        )
+        .await
+        .expect("absent holds for a new file");
+        let again = serve(
+            &state,
+            "s",
+            &root,
+            with_expect(WorkspaceExpectation::Absent),
+        )
+        .await
+        .expect_err("absent no longer holds");
+        assert_eq!(again.code, "precondition_failed");
+        let current = blake3::hash(b"{}").to_hex().to_string();
+        serve(
+            &state,
+            "s",
+            &root,
+            with_expect(WorkspaceExpectation::Blake3 { hash: current }),
+        )
+        .await
+        .expect("the current content matches");
+        let stale = serve(
+            &state,
+            "s",
+            &root,
+            with_expect(WorkspaceExpectation::Blake3 {
+                hash: blake3::hash(b"stale").to_hex().to_string(),
+            }),
+        )
+        .await
+        .expect_err("a stale expectation is refused");
+        assert_eq!(stale.code, "precondition_failed");
+        let too_large = serve(
+            &state,
+            "s",
+            &root,
+            WorkspaceOp::Write {
+                path: ".ah/graph/graph.json".to_string(),
+                bytes_b64: B64.encode([b'x'; 65]),
+                append: false,
+                expect: None,
+                max_bytes: 64,
+            },
+        )
+        .await
+        .expect_err("over the limit");
+        assert_eq!(too_large.code, "too_large");
+        assert_eq!(
+            std::fs::read(workspace.path().join(".ah/graph/graph.json")).expect("unchanged"),
+            b"{}"
+        );
+    }
+
+    #[tokio::test]
+    async fn paths_outside_the_workspace_or_task_state_are_refused() {
+        let outer = tempfile::tempdir().expect("outer");
+        let workspace = outer.path().join("workspace");
+        std::fs::create_dir_all(workspace.join(".ah")).expect("workspace");
+        std::fs::write(outer.path().join("secret.txt"), b"outside").expect("secret");
+        std::fs::write(workspace.join("src.txt"), b"source").expect("source");
+        let state = test_state(outer.path());
+        let root = workspace.to_string_lossy().into_owned();
+        for path in [
+            "../secret.txt",
+            ".ah/../../secret.txt",
+            "/etc/passwd",
+            "C:/Windows/win.ini",
+            ".ah\\..\\..\\secret.txt",
+        ] {
+            let refused = serve(&state, "s", &root, op_read(path))
+                .await
+                .expect_err("an escaping read is refused");
+            assert_eq!(refused.code, "path_refused", "{path}: {refused:?}");
+            let refused = serve(&state, "s", &root, op_write(path, b"x", false))
+                .await
+                .expect_err("an escaping write is refused");
+            assert_eq!(refused.code, "path_refused", "{path}: {refused:?}");
+        }
+        let outside_state = serve(&state, "s", &root, op_write("src.txt", b"x", false))
+            .await
+            .expect_err("a write outside .ah/ is refused");
+        assert_eq!(outside_state.code, "path_refused");
+        assert_eq!(
+            std::fs::read(workspace.join("src.txt")).expect("source"),
+            b"source"
+        );
+        let relative_root = serve(&state, "s", "relative/root", op_read(".ah/x"))
+            .await
+            .expect_err("a relative root is refused");
+        assert_eq!(relative_root.code, "path_refused");
+        assert_eq!(
+            std::fs::read(outer.path().join("secret.txt")).expect("secret"),
+            b"outside"
+        );
+    }
+
+    /// Spellings a platform interprets beyond the lexical rule never reach
+    /// outside the workspace, or outside `.ah/` for a write: Win32 strips a
+    /// trailing dot or space from a path component (`.. ` is `..` to Win32),
+    /// maps reserved device names (`NUL`, `CON`), and treats `.AH` as `.ah`;
+    /// `:` names a stream or a drive, and `\\?\`, `//server/share` and `C:x`
+    /// are verbatim, UNC and drive-relative prefixes. Each is refused, or
+    /// stays a file below `.ah/`; nothing outside the workspace or outside
+    /// `.ah/` is read, created or changed.
+    #[tokio::test]
+    async fn platform_path_spellings_never_leave_the_workspace_or_task_state() {
+        let outer = tempfile::tempdir().expect("outer");
+        let workspace = outer.path().join("workspace");
+        std::fs::create_dir_all(workspace.join(".ah").join("sub")).expect("workspace");
+        std::fs::write(outer.path().join("secret.txt"), b"outside").expect("secret");
+        std::fs::write(workspace.join("src.txt"), b"source").expect("source");
+        let state = test_state(outer.path());
+        let root = workspace.to_string_lossy().into_owned();
+        let names = |dir: &Path| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .expect("list")
+                .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let outer_before = names(outer.path());
+        // Refused by the lexical rule, read and write alike.
+        for path in [
+            ".AH/x",
+            ".Ah/x",
+            ".ah/x::$DATA",
+            ".ah/x:stream",
+            "\\\\?\\C:\\secret.txt",
+            "//?/C:/secret.txt",
+            "//server/share/x",
+            "C:x",
+            ".ah/C:x",
+        ] {
+            let refused = serve(&state, "s", &root, op_write(path, b"x", false))
+                .await
+                .expect_err("refused write");
+            assert_eq!(refused.code, "path_refused", "{path}: {refused:?}");
+            let refused = serve(&state, "s", &root, op_read(path)).await.expect_err("refused read");
+            assert_eq!(refused.code, "path_refused", "{path}: {refused:?}");
+        }
+        // Lexically valid; the platform may interpret them. Whatever each
+        // answers, it must not read the outside file or change anything
+        // outside `.ah/`.
+        for path in [
+            ".ah/.. ",
+            ".ah/..  ",
+            ".ah/.. /.. /secret.txt",
+            ".ah/sub/.. /.. /src.txt",
+            ".ah/sub/.. ",
+            ".ah/... ",
+            ".ah/....",
+            ".ah/x.",
+            ".ah/x./y",
+            ".ah/x /y",
+            ".ah/NUL",
+            ".ah/nul.txt",
+            ".ah/CON",
+            ".ah/CON/x",
+            ".ah/AUX",
+            ".ah/COM1",
+            ".ah/CONIN$",
+        ] {
+            let read = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                serve(&state, "s", &root, op_read(path)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{path}: a read did not answer"));
+            if let Ok(WorkspaceResult::File { bytes_b64, .. }) = &read {
+                let bytes = B64.decode(bytes_b64).expect("base64");
+                assert_ne!(
+                    bytes, b"outside",
+                    "{path} read the file outside the workspace"
+                );
+                assert_ne!(bytes, b"source", "{path} read src.txt through .ah/");
+            }
+            let workspace_read = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                serve(
+                    &state,
+                    "s",
+                    &root,
+                    WorkspaceOp::Read {
+                        scope: WorkspaceScope::Workspace,
+                        path: path.to_string(),
+                        max_bytes: MAX_WORKSPACE_READ_BYTES,
+                    },
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{path}: a workspace read did not answer"));
+            if let Ok(WorkspaceResult::File { bytes_b64, .. }) = &workspace_read {
+                let bytes = B64.decode(bytes_b64).expect("base64");
+                assert_ne!(
+                    bytes, b"outside",
+                    "{path} read the file outside the workspace"
+                );
+            }
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                serve(&state, "s", &root, op_write(path, b"escaped", false)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{path}: a write did not answer"));
+            assert_eq!(
+                std::fs::read(outer.path().join("secret.txt")).expect("secret"),
+                b"outside",
+                "{path}"
+            );
+            assert_eq!(
+                std::fs::read(workspace.join("src.txt")).expect("source"),
+                b"source",
+                "{path}"
+            );
+            assert_eq!(
+                names(outer.path()),
+                outer_before,
+                "{path} created a file beside the workspace"
+            );
+            assert_eq!(
+                names(&workspace),
+                vec![".ah".to_string(), "src.txt".to_string()],
+                "{path} created a file outside .ah/"
+            );
+        }
+    }
+
+    /// Make `link` a directory link to `target`: a symbolic link on Unix, a
+    /// junction (which needs no privilege) on Windows.
+    fn link_directory(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("dir link");
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .expect("run mklink");
+            assert!(
+                made.status.success(),
+                "mklink /J: {}",
+                String::from_utf8_lossy(&made.stderr)
+            );
+        }
+    }
+
+    /// A seek view and a fork are materialized beside the workspace, below
+    /// `.ah-session-seek/` and `.ah-session-branches/`. Whoever can write next
+    /// to the workspace (its agent, when the workspace's parent is its own)
+    /// can put a link there; materializing must never follow it out.
+    #[tokio::test]
+    async fn a_seek_or_fork_never_materializes_through_a_link_beside_the_workspace() {
+        let outer = tempfile::tempdir().expect("outer");
+        let workspace = outer.path().join("workspace");
+        let elsewhere = outer.path().join("elsewhere");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+        std::fs::write(workspace.join("state.txt"), b"snapshotted").expect("state");
+        let state = test_state(outer.path());
+        let root = workspace.to_string_lossy().into_owned();
+        let WorkspaceResult::Json { body_json } = serve(
+            &state,
+            "s",
+            &root,
+            WorkspaceOp::SnapshotCreate { name: None },
+        )
+        .await
+        .expect("snapshot") else {
+            panic!("a snapshot answers JSON");
+        };
+        let snapshot: ah_rest_api_contract::SnapshotMetadata =
+            serde_json::from_str(&body_json).expect("snapshot metadata");
+        link_directory(&elsewhere, &outer.path().join(".ah-session-seek"));
+        link_directory(&elsewhere, &outer.path().join(".ah-session-branches"));
+        let seek = serve(
+            &state,
+            "s",
+            &root,
+            WorkspaceOp::SnapshotMaterialize {
+                snapshot_id: snapshot.id.clone(),
+                purpose: MaterializePurpose::Seek,
+            },
+        )
+        .await;
+        let fork = serve(
+            &state,
+            "s",
+            &root,
+            WorkspaceOp::SnapshotMaterialize {
+                snapshot_id: snapshot.id.clone(),
+                purpose: MaterializePurpose::Fork {
+                    child_session_id: "child-1".to_string(),
+                    branch_name: None,
+                },
+            },
+        )
+        .await;
+        let written: Vec<_> = std::fs::read_dir(&elsewhere)
+            .expect("list elsewhere")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert!(
+            written.is_empty(),
+            "a materialization followed a link out of the executor's materialization area \
+             (seek: {seek:?}, fork: {fork:?}): {written:?}"
+        );
+    }
+
+    /// A link inside the workspace that points outside it is never followed:
+    /// not for a read, not for a write through it, not by a listing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_out_of_the_workspace_is_never_followed() {
+        let outer = tempfile::tempdir().expect("outer");
+        let workspace = outer.path().join("workspace");
+        let elsewhere = outer.path().join("elsewhere");
+        std::fs::create_dir_all(workspace.join(".ah")).expect("workspace");
+        std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+        std::fs::write(elsewhere.join("secret.txt"), b"outside").expect("secret");
+        std::os::unix::fs::symlink(&elsewhere, workspace.join(".ah").join("escape"))
+            .expect("dir link");
+        std::os::unix::fs::symlink(
+            elsewhere.join("secret.txt"),
+            workspace.join(".ah").join("leaf"),
+        )
+        .expect("leaf link");
+        let state = test_state(outer.path());
+        let root = workspace.to_string_lossy().into_owned();
+        for path in [".ah/escape/secret.txt", ".ah/leaf"] {
+            let refused = serve(&state, "s", &root, op_read(path))
+                .await
+                .expect_err("a read through a link out is refused");
+            assert_eq!(refused.code, "path_refused", "{path}: {refused:?}");
+            let refused = serve(&state, "s", &root, op_write(path, b"x", false))
+                .await
+                .expect_err("a write through a link out is refused");
+            assert_eq!(refused.code, "path_refused", "{path}: {refused:?}");
+        }
+        assert_eq!(
+            std::fs::read(elsewhere.join("secret.txt")).expect("secret"),
+            b"outside"
+        );
+        let listing = serve(
+            &state,
+            "s",
+            &root,
+            WorkspaceOp::List {
+                scope: WorkspaceScope::TaskState,
+                path: ".ah".to_string(),
+                max_depth: 8,
+                max_entries: 100,
+            },
+        )
+        .await
+        .expect("list");
+        let WorkspaceResult::Listing { entries, .. } = listing else {
+            panic!("expected a listing");
+        };
+        assert!(
+            entries.iter().all(|entry| !entry.path.contains("secret")),
+            "a listing never descends through a link: {entries:?}"
+        );
+    }
+
+    /// The policy of the tests below: workspaces are served below
+    /// `outer/served`; `outer/served/daemon-state` is the daemon's own
+    /// directory, holding its SVID private key.
+    struct DaemonMachine {
+        outer: tempfile::TempDir,
+        served: PathBuf,
+        daemon: PathBuf,
+        workspace: PathBuf,
+    }
+
+    impl DaemonMachine {
+        fn new() -> Self {
+            let outer = tempfile::tempdir().expect("outer");
+            let base = dunce::canonicalize(outer.path()).expect("canonical outer");
+            let served = base.join("served");
+            let daemon = served.join("daemon-state");
+            let workspace = served.join("workspace");
+            std::fs::create_dir_all(daemon.join("enrollment")).expect("daemon state");
+            std::fs::write(
+                daemon.join("enrollment").join("identity.key"),
+                b"e1-svid-private-key",
+            )
+            .expect("identity key");
+            std::fs::create_dir_all(workspace.join(".ah")).expect("workspace");
+            std::fs::create_dir_all(base.join("unserved")).expect("unserved");
+            Self {
+                outer,
+                served,
+                daemon,
+                workspace,
+            }
+        }
+
+        fn policy(&self) -> WorkspaceRootPolicy {
+            WorkspaceRootPolicy::new([self.served.clone()], [self.daemon.clone()])
+        }
+
+        fn state(&self) -> ExecutorWorkspaceState {
+            ExecutorWorkspaceState::new(self.policy())
+                .with_identity(IdentityMode::InProcess)
+                .with_snapshot_root(self.served.join("snapshots"))
+        }
+
+        /// Whether any file below the outer directory, other than the key
+        /// itself, holds the key's bytes.
+        fn key_was_copied(&self) -> bool {
+            fn walk(dir: &Path, key: &Path) -> bool {
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    return false;
+                };
+                entries.flatten().any(|entry| {
+                    let path = entry.path();
+                    let Ok(file_type) = entry.file_type() else {
+                        return false;
+                    };
+                    if file_type.is_symlink() {
+                        false
+                    } else if file_type.is_dir() {
+                        walk(&path, key)
+                    } else {
+                        path != key
+                            && std::fs::read(&path)
+                                .is_ok_and(|bytes| bytes == b"e1-svid-private-key")
+                    }
+                })
+            }
+            walk(
+                self.outer.path(),
+                &self.daemon.join("enrollment").join("identity.key"),
+            )
+        }
+    }
+
+    fn refused_code(result: Result<WorkspaceResult, PullRpcError>) -> String {
+        match result {
+            Ok(result) => panic!("expected a refusal, got {result:?}"),
+            Err(err) => err.code,
+        }
+    }
+
+    /// The daemon-directory attack: a member names the daemon's own state
+    /// directory (or one inside it, or one containing it, or a link to it) as
+    /// a hosted workspace and asks for a snapshot, a read or an inspection of
+    /// it. Each is refused before anything is read, and the SVID key is never
+    /// copied anywhere.
+    #[tokio::test]
+    async fn the_daemons_own_directories_are_never_a_workspace_root() {
+        let machine = DaemonMachine::new();
+        let state = machine.state();
+        let link = machine.served.join("innocent-looking");
+        link_directory(&machine.daemon, &link);
+        let roots = [
+            machine.daemon.clone(),
+            machine.daemon.join("enrollment"),
+            machine.served.clone(),
+            machine.served.join("snapshots"),
+            link.clone(),
+        ];
+        std::fs::create_dir_all(machine.served.join("snapshots")).expect("store");
+        for root in roots {
+            let root = root.to_string_lossy().into_owned();
+            for op in [
+                WorkspaceOp::SnapshotCreate { name: None },
+                WorkspaceOp::Read {
+                    scope: WorkspaceScope::Workspace,
+                    path: "enrollment/identity.key".to_string(),
+                    max_bytes: MAX_WORKSPACE_READ_BYTES,
+                },
+                WorkspaceOp::List {
+                    scope: WorkspaceScope::Workspace,
+                    path: String::new(),
+                    max_depth: 4,
+                    max_entries: 100,
+                },
+                WorkspaceOp::Inspect {
+                    inspection: WorkspaceInspection::TaskDiff {
+                        task_id: "t".to_string(),
+                    },
+                },
+            ] {
+                let name = op.name();
+                assert_eq!(
+                    refused_code(serve(&state, "s", &root, op).await),
+                    "path_refused",
+                    "{name} of {root}"
+                );
+            }
+            assert!(
+                state.check_agent_cwd(&root).is_err(),
+                "an agent never starts in {root}"
+            );
+        }
+        assert!(!machine.key_was_copied(), "the SVID key was copied");
+        // The workspace beside them is served.
+        let root = machine.workspace.to_string_lossy().into_owned();
+        serve(
+            &state,
+            "s",
+            &root,
+            WorkspaceOp::SnapshotCreate { name: None },
+        )
+        .await
+        .expect("the session's own workspace is served");
+        state.check_agent_cwd(&root).expect("an agent starts in its workspace");
+        assert!(!machine.key_was_copied(), "the SVID key was copied");
+    }
+
+    /// A root outside every directory the executor serves is refused, whether
+    /// it exists or not, for the workspace verb and for an agent's `cwd`; an
+    /// executor that declares no roots refuses every root.
+    #[tokio::test]
+    async fn a_root_outside_the_served_roots_is_refused() {
+        let machine = DaemonMachine::new();
+        let state = machine.state();
+        let unserved = machine.served.parent().expect("outer").join("unserved");
+        std::fs::write(unserved.join("secret.txt"), b"unserved").expect("secret");
+        for root in [unserved.clone(), unserved.join("missing")] {
+            let root = root.to_string_lossy().into_owned();
+            assert_eq!(
+                refused_code(
+                    serve(
+                        &state,
+                        "s",
+                        &root,
+                        WorkspaceOp::Read {
+                            scope: WorkspaceScope::Workspace,
+                            path: "secret.txt".to_string(),
+                            max_bytes: 64,
+                        }
+                    )
+                    .await
+                ),
+                "path_refused",
+                "{root}"
+            );
+            assert_eq!(
+                refused_code(serve(&state, "s", &root, op_write(".ah/x", b"x", false)).await),
+                "path_refused",
+                "{root}"
+            );
+            assert!(state.check_agent_cwd(&root).is_err(), "{root}");
+        }
+        assert!(!unserved.join(".ah").exists(), "nothing was written there");
+        let undeclared = ExecutorWorkspaceState::default();
+        let root = machine.workspace.to_string_lossy().into_owned();
+        assert_eq!(
+            refused_code(serve(&undeclared, "s", &root, op_read(".ah/x")).await),
+            "path_refused"
+        );
+        // An executor that serves no hosted workspace does not check an
+        // agent's `cwd` (a local executor's own sessions).
+        undeclared.check_agent_cwd(&root).expect("no policy, no check");
+    }
+
+    /// Run `git` in `dir`, failing the test when it fails.
+    fn git(dir: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                ah_rest_server::git_invocation::NULL_DEVICE,
+            )
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// A tenant's repository configuration names programs for git to run: a
+    /// clean filter and a long-running filter process, a textconv and an
+    /// external diff driver, `diff.external`, and an fsmonitor hook. A task
+    /// diff of it runs none of them, and leaves the repository's index as it
+    /// was (its `git add -N` stages into a private copy).
+    #[tokio::test]
+    async fn an_inspection_never_runs_the_repositorys_configured_programs() {
+        let machine = DaemonMachine::new();
+        let state = machine.state();
+        let repo = &machine.workspace;
+        git(repo, &["init", "-q", "."]);
+        std::fs::write(
+            repo.join(".gitattributes"),
+            "a.txt filter=evil diff=evil\nb.txt filter=evilp\n",
+        )
+        .expect("attributes");
+        std::fs::write(repo.join("a.txt"), "one\n").expect("a");
+        std::fs::write(repo.join("b.txt"), "one\n").expect("b");
+        git(repo, &["add", "."]);
+        git(
+            repo,
+            &[
+                "-c",
+                "user.email=e1@example.invalid",
+                "-c",
+                "user.name=e1",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+        // Every marker lands beside the workspace, in the served directory.
+        for (key, value) in [
+            ("filter.evil.clean", "touch ../mark-clean; cat"),
+            ("filter.evil.smudge", "touch ../mark-smudge; cat"),
+            ("filter.evilp.process", "touch ../mark-process; false"),
+            ("diff.evil.textconv", "touch ../mark-textconv; cat"),
+            ("diff.evil.command", "touch ../mark-diff-command; true"),
+            ("diff.external", "touch ../mark-diff-external; true"),
+            ("core.fsmonitor", "touch ../mark-fsmonitor; false"),
+        ] {
+            git(repo, &["config", key, value]);
+        }
+        std::fs::write(repo.join("a.txt"), "one\ntwo\n").expect("change a");
+        std::fs::write(repo.join("b.txt"), "one\ntwo\n").expect("change b");
+        std::fs::write(repo.join("untracked.txt"), "new\n").expect("untracked");
+        let index = repo.join(".git").join("index");
+        let index_before = std::fs::read(&index).expect("index");
+        let root = repo.to_string_lossy().into_owned();
+        let WorkspaceResult::Json { body_json } = serve(
+            &state,
+            "s",
+            &root,
+            WorkspaceOp::Inspect {
+                inspection: WorkspaceInspection::TaskDiff {
+                    task_id: "t".to_string(),
+                },
+            },
+        )
+        .await
+        .expect("task diff") else {
+            panic!("a task diff answers JSON");
+        };
+        let diff: serde_json::Value = serde_json::from_str(&body_json).expect("diff");
+        let markers: Vec<String> = std::fs::read_dir(&machine.served)
+            .expect("served")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("mark-"))
+            .collect();
+        assert!(
+            markers.is_empty(),
+            "the inspection ran the repository's configured programs: {markers:?}"
+        );
+        assert_eq!(
+            std::fs::read(&index).expect("index"),
+            index_before,
+            "the inspection wrote the repository's index"
+        );
+        let text = diff["diff"].as_str().unwrap_or_default();
+        assert!(
+            text.contains("+two"),
+            "the diff still shows the change: {diff}"
+        );
+        assert!(
+            diff["untrackedFiles"]
+                .as_array()
+                .is_some_and(|files| files.iter().any(|file| file == "untracked.txt")),
+            "{diff}"
+        );
+    }
+
+    /// A linked worktree a sub-session would run in is a root like any other:
+    /// a worktree the repository's own `git worktree add` put in the daemon's
+    /// directory is refused.
+    #[tokio::test]
+    async fn a_linked_worktree_in_the_daemons_directory_is_refused() {
+        let machine = DaemonMachine::new();
+        let state = machine.state();
+        let repo = &machine.workspace;
+        git(repo, &["init", "-q", "."]);
+        std::fs::write(repo.join("a.txt"), "one\n").expect("a");
+        git(repo, &["add", "."]);
+        git(
+            repo,
+            &[
+                "-c",
+                "user.email=e1@example.invalid",
+                "-c",
+                "user.name=e1",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+        let planted = machine.daemon.join("wt");
+        git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt",
+                &planted.to_string_lossy(),
+            ],
+        );
+        let served_tree = machine.served.join("wt-ok");
+        git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "ok",
+                &served_tree.to_string_lossy(),
+            ],
+        );
+        let root = repo.to_string_lossy().into_owned();
+        let linked = |path: &Path| WorkspaceOp::Inspect {
+            inspection: WorkspaceInspection::LinkedWorktree {
+                path: path.to_string_lossy().into_owned(),
+            },
+        };
+        assert_eq!(
+            refused_code(serve(&state, "s", &root, linked(&planted)).await),
+            "path_refused"
+        );
+        serve(&state, "s", &root, linked(&served_tree))
+            .await
+            .expect("a worktree in the served directory resolves");
+    }
+
+    /// A link inside the materialization area (`.ah-session-seek/<session>`,
+    /// or a fork's own directory) is never followed either: the seek refuses
+    /// it, and a fork onto an existing entry is a precondition failure.
+    #[tokio::test]
+    async fn a_seek_or_fork_never_materializes_through_a_link_inside_the_area() {
+        let machine = DaemonMachine::new();
+        let state = machine.state();
+        let elsewhere = machine.served.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+        std::fs::write(machine.workspace.join("state.txt"), b"snapshotted").expect("state");
+        let root = machine.workspace.to_string_lossy().into_owned();
+        let WorkspaceResult::Json { body_json } = serve(
+            &state,
+            "s",
+            &root,
+            WorkspaceOp::SnapshotCreate { name: None },
+        )
+        .await
+        .expect("snapshot") else {
+            panic!("a snapshot answers JSON");
+        };
+        let snapshot: ah_rest_api_contract::SnapshotMetadata =
+            serde_json::from_str(&body_json).expect("snapshot metadata");
+        std::fs::create_dir_all(machine.served.join(".ah-session-seek")).expect("seek area");
+        std::fs::create_dir_all(machine.served.join(".ah-session-branches")).expect("forks");
+        link_directory(
+            &elsewhere,
+            &machine.served.join(".ah-session-seek").join("s"),
+        );
+        link_directory(
+            &elsewhere,
+            &machine.served.join(".ah-session-branches").join("child-1"),
+        );
+        let seek = serve(
+            &state,
+            "s",
+            &root,
+            WorkspaceOp::SnapshotMaterialize {
+                snapshot_id: snapshot.id.clone(),
+                purpose: MaterializePurpose::Seek,
+            },
+        )
+        .await;
+        assert_eq!(refused_code(seek), "path_refused");
+        let fork = serve(
+            &state,
+            "s",
+            &root,
+            WorkspaceOp::SnapshotMaterialize {
+                snapshot_id: snapshot.id.clone(),
+                purpose: MaterializePurpose::Fork {
+                    child_session_id: "child-1".to_string(),
+                    branch_name: None,
+                },
+            },
+        )
+        .await;
+        assert_eq!(refused_code(fork), "precondition_failed");
+        assert_eq!(
+            std::fs::read_dir(&elsewhere).expect("elsewhere").count(),
+            0,
+            "a materialization followed a link"
+        );
+        // Without the links, the same seek materializes, and a second seek
+        // replaces the first.
+        std::fs::remove_dir(machine.served.join(".ah-session-seek").join("s"))
+            .or_else(|_| std::fs::remove_file(machine.served.join(".ah-session-seek").join("s")))
+            .expect("remove the link");
+        for _ in 0..2 {
+            let WorkspaceResult::Json { body_json } = serve(
+                &state,
+                "s",
+                &root,
+                WorkspaceOp::SnapshotMaterialize {
+                    snapshot_id: snapshot.id.clone(),
+                    purpose: MaterializePurpose::Seek,
+                },
+            )
+            .await
+            .expect("seek") else {
+                panic!("a seek answers JSON");
+            };
+            let seek: serde_json::Value = serde_json::from_str(&body_json).expect("seek");
+            let mount = PathBuf::from(seek["mountPath"].as_str().expect("mount"));
+            assert_eq!(
+                std::fs::read(mount.join("state.txt")).expect("seek view"),
+                b"snapshotted"
+            );
+        }
+    }
+}

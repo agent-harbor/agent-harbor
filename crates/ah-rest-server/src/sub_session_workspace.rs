@@ -51,7 +51,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use ah_rest_api_contract::SubSessionLaunchEnvelope;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Prefix of every label this module owns.
 pub const WORKSPACE_LABEL_PREFIX: &str = "ah.workspace.";
@@ -196,7 +196,11 @@ pub struct PathRequest {
 }
 
 /// What a resolved workspace request puts on the new session.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Serializable because a hosted executor resolves a sub-session's
+/// `workspace: { path }` against the task's workspace on its own disk and
+/// returns this ([`ah_executor_control_proto::WorkspaceInspection::LinkedWorktree`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedWorkspace {
     /// `WorkspaceInfo::snapshot_provider` — the executor's provisioning mode.
     pub snapshot_provider: String,
@@ -333,11 +337,12 @@ pub fn resolve_same_as(
 /// `git worktree list --porcelain` reports them, canonicalized: the main
 /// worktree first (`None` for a bare repository), then every linked worktree
 /// that still exists on disk.
-fn worktree_roots(dir: &Path) -> Option<(Option<PathBuf>, Vec<PathBuf>)> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["worktree", "list", "--porcelain", "-z"])
+fn worktree_roots(
+    git_invocation: &crate::git_invocation::GitInvocation,
+    dir: &Path,
+) -> Option<(Option<PathBuf>, Vec<PathBuf>)> {
+    let output = git_invocation
+        .std_command(dir, &["worktree", "list", "--porcelain", "-z"])
         .output()
         .ok()?;
     if !output.status.success() {
@@ -387,6 +392,20 @@ pub fn resolve_path(
     request: &PathRequest,
     task_workspace: &str,
 ) -> Result<ResolvedWorkspace, String> {
+    resolve_path_with(
+        &crate::git_invocation::GitInvocation::plain(),
+        request,
+        task_workspace,
+    )
+}
+
+/// [`resolve_path`] with `git` invoked as `git_invocation` says: the hardened
+/// invocation a hosted executor uses in a tenant's repository.
+pub fn resolve_path_with(
+    git_invocation: &crate::git_invocation::GitInvocation,
+    request: &PathRequest,
+    task_workspace: &str,
+) -> Result<ResolvedWorkspace, String> {
     let requested = PathBuf::from(&request.path);
     if !requested.is_absolute() || request.path.chars().any(char::is_control) {
         return Err(format!(
@@ -406,12 +425,13 @@ pub fn resolve_path(
             request.path
         ));
     }
-    let (_main, linked) = worktree_roots(Path::new(task_workspace)).ok_or_else(|| {
-        format!(
-            "the task's workspace {task_workspace:?} is not a git checkout, so no path is a \
+    let (_main, linked) =
+        worktree_roots(git_invocation, Path::new(task_workspace)).ok_or_else(|| {
+            format!(
+                "the task's workspace {task_workspace:?} is not a git checkout, so no path is a \
              worktree of it"
-        )
-    })?;
+            )
+        })?;
     if !linked.contains(&canonical) {
         return Err(format!(
             "workspace.path {:?} is not a linked git worktree of the task's repository; a \
