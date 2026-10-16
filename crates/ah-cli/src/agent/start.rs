@@ -249,6 +249,92 @@ pub(crate) fn notification_hook_binding(
     }
 }
 
+/// Bind the hook to the drain endpoint an enclosing launcher hosts for its
+/// session (`socket`, from [`crate::notification_drain::inherited_endpoint`],
+/// which already checked the session matches). A socket the binding cannot
+/// carry is logged and leaves the binding as it was.
+pub(crate) fn reuse_inherited_drain_endpoint(
+    binding: Option<ah_agents::notification_capability::HookBinding>,
+    socket: &Path,
+) -> Option<ah_agents::notification_capability::HookBinding> {
+    let binding = binding?;
+    match binding.clone().with_endpoint(socket) {
+        Ok(bound) => {
+            tracing::info!(
+                component = "ah-cli",
+                operation = "notification_hook_install",
+                session_id = binding.session_id(),
+                socket = %socket.display(),
+                "binding the notification hook to the drain endpoint its enclosing launcher hosts"
+            );
+            Some(bound)
+        }
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "notification_hook_install",
+                session_id = binding.session_id(),
+                "not reusing the inherited drain endpoint; the hook keeps the database route: \
+                 {error}"
+            );
+            Some(binding)
+        }
+    }
+}
+
+/// Bind the session-scoped notification drain endpoint for `binding`'s
+/// session (`crate::notification_drain`) and add its socket to the binding.
+///
+/// The endpoint's scope is taken from the binding itself — its session, its
+/// organization (else [`super::monitor::authenticated_org`]) and its database —
+/// so the hook and its endpoint cannot disagree about which queue they drain.
+/// A failure to bind is logged and leaves the binding as it was: the hook then
+/// keeps the direct database route, and the launch proceeds, because the
+/// agent's work is not the notification.
+#[cfg(target_os = "linux")]
+pub(crate) fn bind_notification_drain_endpoint(
+    binding: Option<ah_agents::notification_capability::HookBinding>,
+) -> (
+    Option<ah_agents::notification_capability::HookBinding>,
+    Option<crate::notification_drain::NotificationDrainEndpoint>,
+) {
+    use crate::notification_drain::{NotificationDrainEndpoint, NotificationDrainScope};
+
+    let Some(binding) = binding else {
+        return (None, None);
+    };
+    let scope = NotificationDrainScope {
+        session_id: binding.session_id().to_string(),
+        org_id: binding.tenant().map_or_else(super::monitor::authenticated_org, str::to_string),
+        database: binding.database().to_path_buf(),
+    };
+    let endpoint = match NotificationDrainEndpoint::bind(scope) {
+        Ok(endpoint) => endpoint,
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "notification_hook_install",
+                session_id = binding.session_id(),
+                "could not bind the notification drain endpoint; the hook keeps the database \
+                 route, which a static sandbox denies: {error:#}"
+            );
+            return (Some(binding), None);
+        }
+    };
+    match binding.clone().with_endpoint(endpoint.socket_path()) {
+        Ok(bound) => (Some(bound), Some(endpoint)),
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "notification_hook_install",
+                session_id = binding.session_id(),
+                "not binding the hook to its drain endpoint; it keeps the database route: {error}"
+            );
+            (Some(binding), None)
+        }
+    }
+}
+
 /// The longest `ah agent start` waits for an agent's `--version` probe. A
 /// native binary answers in milliseconds and a Node-based one (Gemini CLI) in
 /// one or two seconds on a cold cache; past this bound the binary is treated
@@ -2382,6 +2468,19 @@ const INTERNAL_ENV_VARS: &[&str] = &[
     ah_agents::notification_capability::BOUND_SESSION_ENV,
     ah_agents::notification_capability::BOUND_DATABASE_ENV,
     ah_agents::notification_capability::BOUND_TENANT_ENV,
+    // An inherited drain endpoint is scoped to the enclosing session; the
+    // hook honours it only with the bound session above, which is scrubbed
+    // too, but a stale name must not reach a nested agent at all.
+    ah_agents::notification_capability::BOUND_ENDPOINT_ENV,
+    // The drain endpoint an enclosing `ah sandbox` hands this launch. It is
+    // read (and reused for a matching session) before the scrub; the agent
+    // reaches it only through its hook binding.
+    crate::notification_drain::ENV_NOTIFICATION_DRAIN_SOCKET,
+    crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
+    // A session declaration for `ah sandbox`: inherited by the agent, it would
+    // make every `ah sandbox` the agent runs host a drain endpoint for that
+    // session without the agent having declared one.
+    crate::notification_drain::ENV_SANDBOX_SESSION_ID,
 ];
 
 /// Scrub AH-internal env vars so they don't leak to agent-spawned child processes.
@@ -5873,6 +5972,46 @@ impl AgentStartArgs {
             super::monitor::session_database_path(),
             &super::monitor::authenticated_org(),
         );
+        // The hook's drain advances a cursor in the daemon database, a write a
+        // sandbox may deny the agent (the static Linux posture always does).
+        // So a launch that builds a Linux local sandbox — and spawns and
+        // waits on the agent, which keeps this process alive for the whole
+        // session — serves a drain endpoint scoped to exactly this session
+        // from outside the sandbox and binds the hook to it
+        // (`crate::notification_drain`). It is bound here, before the hook is
+        // installed, because its path is part of the install-time binding; the
+        // sandbox arm below carries its directory in, and it is dropped — the
+        // socket and its directory removed — when `run` returns. Every other
+        // arm `exec`s or does not sandbox, so its hook keeps the database
+        // route the agent's own privileges allow.
+        //
+        // An enclosing launcher may already host one: `ah sandbox` binds a
+        // drain endpoint outside the sandbox it builds (the static posture's
+        // only launcher), and this process — inside that sandbox — could not
+        // serve the drain itself, because its own write is denied too. So an
+        // endpoint handed down for exactly this session is reused, and wins
+        // over binding one here (`crate::notification_drain`, "Hosted by the
+        // launcher that builds the sandbox"). Read before the scrub below
+        // removes the hand-off names from the agent.
+        let inherited_drain_socket = hook_binding.as_ref().and_then(|binding| {
+            crate::notification_drain::inherited_endpoint(binding.session_id(), |name| {
+                std::env::var(name).ok()
+            })
+        });
+        let hook_binding = match inherited_drain_socket.as_deref() {
+            Some(socket) => reuse_inherited_drain_endpoint(hook_binding, socket),
+            None => hook_binding,
+        };
+        #[cfg(target_os = "linux")]
+        let (hook_binding, notification_drain_endpoint) = if inherited_drain_socket.is_none()
+            && self.sandbox
+            && self.sandbox_type == "local"
+            && matches!(agent_software, AgentSoftware::Codex | AgentSoftware::Gemini)
+        {
+            bind_notification_drain_endpoint(hook_binding)
+        } else {
+            (hook_binding, None)
+        };
         if let Some(hook) = notification_hook_launch(
             agent_software,
             agent.as_ref(),
@@ -6531,6 +6670,28 @@ impl AgentStartArgs {
                          directory read-only"
                     );
                     ipc_endpoint_dirs.push(endpoint.socket_dir().to_path_buf());
+                }
+                // The notification hook's drain endpoint, bound before the
+                // hook was installed (see where `hook_binding` is computed).
+                // Without its directory the hook inside cannot connect, falls
+                // back to the database, and in a static posture that write is
+                // denied.
+                let drain_dir = notification_drain_endpoint
+                    .as_ref()
+                    .map(|endpoint| endpoint.socket_dir().to_path_buf())
+                    .or_else(|| {
+                        inherited_drain_socket
+                            .as_deref()
+                            .and_then(Path::parent)
+                            .map(Path::to_path_buf)
+                    });
+                if let Some(drain_dir) = drain_dir {
+                    tracing::info!(
+                        socket_dir = %drain_dir.display(),
+                        "Linux sandbox: carrying the notification drain endpoint's directory \
+                         read-only"
+                    );
+                    ipc_endpoint_dirs.push(drain_dir);
                 }
                 if let Some(socket) = session_fork_socket.as_ref() {
                     if let Some(dir) = socket.parent() {

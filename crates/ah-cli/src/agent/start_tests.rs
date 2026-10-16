@@ -7409,6 +7409,14 @@ fn agent_start_removes_internal_env_vars() {
         ah_agents::notification_capability::BOUND_SESSION_ENV,
         ah_agents::notification_capability::BOUND_DATABASE_ENV,
         ah_agents::notification_capability::BOUND_TENANT_ENV,
+        ah_agents::notification_capability::BOUND_ENDPOINT_ENV,
+        // A drain endpoint handed down by an enclosing `ah sandbox` is read
+        // before the scrub and reaches the agent only through its hook
+        // binding; a session declaration must not make the agent's own `ah
+        // sandbox` runs host endpoints implicitly.
+        crate::notification_drain::ENV_NOTIFICATION_DRAIN_SOCKET,
+        crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
+        crate::notification_drain::ENV_SANDBOX_SESSION_ID,
     ];
     for var in &expected {
         assert!(
@@ -11489,6 +11497,52 @@ fn the_notification_hook_binding_names_the_session_and_an_absolute_database() {
     );
 }
 
+/// A sandboxed launch binds the hook to a live drain endpoint scoped to the
+/// binding's own session and organization: the socket the binding names
+/// exists and answers for exactly that session, and the endpoint is gone once
+/// the launch drops it. No binding, no endpoint.
+///
+/// Fails if `bind_notification_drain_endpoint` stops adding the socket to the
+/// binding (the statically sandboxed hook falls back to the denied database
+/// write) or scopes the endpoint to anything but the binding's session.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag unit
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_sandboxed_launch_binds_the_hook_to_a_session_scoped_drain_endpoint() {
+    use crate::notification_drain::{DrainResponse, request_drain};
+
+    assert!(matches!(
+        bind_notification_drain_endpoint(None),
+        (None, None)
+    ));
+
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let binding = notification_hook_binding(
+        Some("ses_01"),
+        Ok(scratch.path().join("absent-daemon.sqlite")),
+        "org_a",
+    );
+    let (bound, endpoint) = bind_notification_drain_endpoint(binding);
+    let bound = bound.expect("the binding survives");
+    let endpoint = endpoint.expect("an endpoint is bound");
+    assert_eq!(bound.endpoint(), Some(endpoint.socket_path()));
+    assert_eq!(bound.session_id(), "ses_01");
+    // The database does not exist, so the endpoint — reached through the path
+    // the binding names — refuses, naming the database it is scoped to.
+    match request_drain(bound.endpoint().expect("endpoint")).await {
+        Ok(DrainResponse::Refused { reason }) => {
+            assert!(reason.contains("absent-daemon.sqlite"), "{reason}");
+        }
+        other => panic!("the bound endpoint must answer for its own scope: {other:?}"),
+    }
+    let dir = endpoint.socket_dir().to_path_buf();
+    drop(endpoint);
+    assert!(!dir.exists(), "the endpoint is torn down with the launch");
+}
+
 /// The sandbox environment keeps the session's tenant — the notification
 /// queue's in-session readers resolve the session within it — and admits a
 /// notification-hook binding only as an explicit entry from the adapter,
@@ -11497,7 +11551,7 @@ fn the_notification_hook_binding_names_the_session_and_an_absolute_database() {
 #[test]
 fn the_sandbox_env_keeps_the_tenant_and_only_this_launchs_hook_binding() {
     use ah_agents::notification_capability::{
-        BOUND_DATABASE_ENV, BOUND_SESSION_ENV, BOUND_TENANT_ENV,
+        BOUND_DATABASE_ENV, BOUND_ENDPOINT_ENV, BOUND_SESSION_ENV, BOUND_TENANT_ENV,
     };
     let parent = vec![
         ("AH_TENANT_ID".to_string(), "org_b".to_string()),
@@ -11506,6 +11560,10 @@ fn the_sandbox_env_keeps_the_tenant_and_only_this_launchs_hook_binding() {
         (
             BOUND_DATABASE_ENV.to_string(),
             "/parent/daemon.sqlite".to_string(),
+        ),
+        (
+            BOUND_ENDPOINT_ENV.to_string(),
+            "/run/parent/drain.sock".to_string(),
         ),
     ];
     let inherited: BTreeMap<_, _> =
@@ -11519,6 +11577,7 @@ fn the_sandbox_env_keeps_the_tenant_and_only_this_launchs_hook_binding() {
     assert!(!inherited.contains_key(BOUND_SESSION_ENV), "{inherited:?}");
     assert!(!inherited.contains_key(BOUND_DATABASE_ENV), "{inherited:?}");
     assert!(!inherited.contains_key(BOUND_TENANT_ENV), "{inherited:?}");
+    assert!(!inherited.contains_key(BOUND_ENDPOINT_ENV), "{inherited:?}");
 
     let explicit: BTreeMap<_, _> = build_sandbox_process_environment(
         parent,
@@ -11527,6 +11586,10 @@ fn the_sandbox_env_keeps_the_tenant_and_only_this_launchs_hook_binding() {
             (
                 BOUND_DATABASE_ENV.to_string(),
                 Some("/child/daemon.sqlite".to_string()),
+            ),
+            (
+                BOUND_ENDPOINT_ENV.to_string(),
+                Some("/run/child/drain.sock".to_string()),
             ),
         ],
     )
@@ -11539,5 +11602,9 @@ fn the_sandbox_env_keeps_the_tenant_and_only_this_launchs_hook_binding() {
     assert_eq!(
         explicit.get(BOUND_DATABASE_ENV).map(String::as_str),
         Some("/child/daemon.sqlite")
+    );
+    assert_eq!(
+        explicit.get(BOUND_ENDPOINT_ENV).map(String::as_str),
+        Some("/run/child/drain.sock")
     );
 }

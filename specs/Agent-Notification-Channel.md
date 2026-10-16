@@ -1081,14 +1081,11 @@ event is produced.
   hook runs inside the agent's sandbox with the agent's privileges, so the agent
   can open any database the hook can drain. Unsandboxed, in the dynamic Linux
   posture, and in the macOS and Windows arms, that file is open to the agent
-  anyway, and keeping its name from the agent is not access control. In the static Linux posture
-  writes are default-denied outside the workspace and `mount_rw`. There the
-  hook's drain, which is a write, fails, and the hook answers `{}`. A statically
-  sandboxed session therefore gets no hook delivery (§ "Implementation gap"). The
-  supervisor channel solves the same problem with an append-only endpoint
-  (§ "A sandboxed sub-session cannot be handed a path, so it is handed a
-  capability"). A drain endpoint of the same shape is the corresponding design
-  for the hook.
+  anyway, and keeping its name from the agent is not access control. The
+  database is the hook's **fallback** route. Where the launch builds a Linux
+  local sandbox, the hook drains through a session-scoped endpoint instead
+  (§ "The drain endpoint"), so it never writes the ledger from inside the
+  sandbox.
 
 - **Bounded.** One run delivers at most eight events and says how many more wait
   for the next tool call.
@@ -1125,6 +1122,138 @@ path installs the Cline hook. `install_cline_hook` is the library entry point fo
 caller that manages a Cline install: it writes the script only for a verified Cline
 version and refuses to overwrite a `PostToolUse` hook it did not write.
 
+#### The drain endpoint
+
+Draining advances the hook's cursor in the daemon database, which is a **write**.
+The hook runs inside the agent's sandbox with the agent's privileges, and the
+static Linux posture denies every write outside the workspace and `mount_rw`
+([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+§ 5.4.1). A hook that wrote the database itself therefore answered `{}` on every
+tool call of a statically sandboxed session. Making the database writable to the
+agent is not the remedy: a database path is a read-write handle to every
+session's ledger, so the agent could drain, rewind or rewrite another session's
+queue.
+
+So a **drain endpoint** is bound outside the sandbox, shaped like the supervisor
+channel's append-only endpoint (§ "A sandboxed sub-session cannot be handed a
+path, so it is handed a capability"). Both are served by one shared
+implementation of the capability-endpoint transport. The endpoint is a Unix
+socket in a private directory under the socket directory (`XDG_RUNTIME_DIR` by
+default). Its path is part of the hook's install-time binding:
+`--endpoint=<socket>` for Codex and Cline, `GEMINI_CLI_AH_NOTIFICATION_ENDPOINT`
+for Gemini CLI. Like the database, it is honoured only when paired with the
+session from the same source. The sandbox carries the socket's directory in
+**read-only**, as it does the supervisor endpoint's, so the agent can connect
+but cannot bind a listener in its place.
+
+**Who hosts it.** The host has to be outside the sandbox whose policy denies the
+write, and it has to outlive the agent. That is whichever process builds the
+sandbox:
+
+- **`ah sandbox`** hosts it in the static posture, the posture's only launcher.
+  Neither `ah codex` nor `ah gemini` can start inside a static sandbox: their
+  recorder cannot allocate its socket on the sealed filesystem. So a statically
+  sandboxed Codex or Gemini CLI session is `ah sandbox --mode static -- ah agent
+start --agent codex|gemini`, with the agent's home under `$AH_HOME/agents`
+  made writable (`--mount-rw`) and the daemon database left read-only.
+  `ah sandbox --session-id <ID>` declares the session the workload runs as. It
+  binds the endpoint for that session before starting the workload, carries the
+  directory in, and exports the session to the workload as `AH_SESSION_ID`. It
+  hands the endpoint down as `AH_NOTIFICATION_DRAIN_SOCKET` and
+  `AH_NOTIFICATION_DRAIN_SESSION_ID`. The nested `ah agent start` is itself
+  inside the sandbox, so an endpoint of its own would be denied the same write.
+  It binds the hook to the handed-down endpoint when that is scoped to its own
+  session, and scrubs both names, and `AH_SANDBOX_SESSION_ID`, from the agent.
+- **`ah agent start`'s Linux local-sandbox arm** binds its own endpoint before
+  installing the hook, when no enclosing launcher handed it one.
+
+The endpoint is dropped, closing the socket and removing its directory, when
+its host's launch returns.
+
+**Only a declared session gets an endpoint.** An agent session's bootstrap
+exports `AH_SESSION_ID` into everything it runs, so in `ah sandbox`'s
+environment that variable names the **enclosing** agent. Hosting an endpoint for
+it would hand every command that agent sandboxes a capability to drain the
+agent's own queue. So `ah sandbox` never takes the session from `AH_SESSION_ID`.
+It takes it only from `--session-id`, or from `AH_SANDBOX_SESSION_ID`, the
+flag's environment form, which nothing exports ambiently. Without a declaration
+no endpoint is bound, and the workload's hook keeps the database route.
+
+**Sandbox jobs.** The daemon's sandbox jobs re-enter `ah sandbox`
+([REST-Service/Direct-Sandbox-Launch.md](REST-Service/Direct-Sandbox-Launch.md)),
+and a job's launcher environment is the REST caller's request. A job declares
+its session with `AH_SANDBOX_SESSION_ID` in its request, which
+`ah sandbox --via-daemon --session-id` sets. The organization and the database
+are **never** read from that environment. The daemon writes them into the
+launcher's argv from the authenticated job: the job's tenant and the daemon's
+own database (`--notification-drain-org`, `--notification-drain-database`). A
+job without them binds no endpoint. A request therefore cannot reach another
+tenant's session, or point the endpoint at a file of its choosing. The boundary
+is the tenant, not the session: a job may declare any session of its own
+tenant, so a principal allowed to create sandbox jobs for a tenant can take the
+hook batches of that tenant's sessions.
+
+**Trust boundary.** Everything the endpoint acts on is fixed at bind time, on the
+trusted side, and cannot be named in a request:
+
+- the **session** is the one the launch was given, or the one `ah sandbox` was
+  told to run its workload as;
+- the **organization** is the launch's, or for a sandbox job the authenticated
+  tenant, and the session is resolved within it, so a session id from another
+  organization drains nothing;
+- the **database** is the one the host resolved outside the sandbox (before
+  `ah agent start` scrubs `AH_HOME` and `AH_DAEMON_DB_PATH`, or the daemon's own
+  for a sandbox job);
+- the **reader** (`native-hook`) and the batch bound (eight) are the hook's.
+
+A request is `{"protocol":1}` and nothing else. An unknown key, such as a session,
+organization, database, reader or limit, is refused rather than ignored, and the
+refusal drains nothing. A holder of the endpoint can take the next batch of
+**its own** session's events. It cannot read another queue, see an event twice,
+append, retract or rewind. The peer is the untrusted agent, so a request is
+limited to 4 KiB. A connection that sends nothing is dropped after 10 seconds, on
+its own task so it never holds the endpoint. One request is answered per
+connection.
+
+**At most once, still.** The endpoint drains through the same transactional
+cursor as the database route, and it serializes its answers. Parallel tool calls
+take consecutive batches. Because the two routes share one cursor, a run that
+falls back cannot redeliver what the endpoint handed out. A batch is marked
+delivered when the endpoint answers; a hook that dies before printing it loses it
+rather than delivering it twice.
+
+**Which route the hook takes.** It prefers a bound endpoint. It falls back to the
+database **only** when the endpoint is unreachable, meaning the connect failed and
+nothing was drained. A refusal, a failed exchange, or no answer within 10
+seconds delivers nothing in that run and is logged, so a tool call is never
+stalled on a wedged endpoint and an endpoint fault is never masked by a second
+route. Every outcome still answers the agent with its output format and exit
+status 0.
+
+**In both postures.** `ah agent start`'s own sandbox uses the dynamic posture,
+where the agent could write the database. The endpoint is used there too: one
+route keeps delivery independent of the posture, and the hook never needs a
+write to the ledger from inside any sandbox. A launch that builds no Linux
+sandbox and is handed no endpoint binds none: unsandboxed, a container or VM
+sandbox, or the macOS and Windows arms. Its arm `exec`s the agent or does not
+outlive it. Its hook keeps the database route, which those configurations
+already grant the agent.
+
+**Logging** follows [Logging-Guidelines.md](Logging-Guidelines.md), with
+`component = "ah-cli"`. The host logs under `operation = "notification_drain"`.
+Bind and teardown are `debug`, with the socket, session, organization and
+database. Each served batch is `debug`, with the delivered ids and the remaining
+count. Each refusal is `warn`, with its reason. `ah sandbox` logs that it hosts
+an endpoint (`info`, with the session and the carried directory). It logs that
+it hosts none because no session was declared (`debug`), and a failed bind
+(`warn`). `ah agent start` logs under `operation = "notification_hook_install"`:
+reusing a handed-down endpoint is `info`, and a failed bind is `warn`. The hook logs under
+`operation = "agent_notification_hook"`, to its log file and never to the stdout
+or stderr the agent parses. A delivery is `info` and names the `route`
+(`endpoint` or `database`) that served it. A refusal, a failed exchange or a
+fallback is `warn`. Event text is never logged: the hook logs ids, the host logs
+ids and counts.
+
 ## Security
 
 This channel writes text into an agent's context, which makes it a
@@ -1155,7 +1284,6 @@ organization was read from the request instead of the authenticated context.
 
 - The proxy first-response monitor bootstrap (§ [Proxy first-response monitor bootstrap](#proxy-first-response-monitor-bootstrap)) that intercepts the session's initial LLM request to synthesize the background `ah agent monitor` tool call for agents whose capability record declares a background stream watcher.
 - Active Proxy (`proxy-inject`) and TUI (`inject-next-turn`) queue readers for agents that cannot tail a background stream (M5–M6). Until M5 ships, nothing pushes events into a session whose hook tier degrades to `proxy-inject`: they stay in the queue for an agent that reads `ah agent monitor` itself. The hook-mediated (`native-hook`) reader shipped in M4 (§ "Hook-mediated delivery").
-- The hook drains the queue by writing the daemon database from inside the agent's sandbox. In the static Linux sandbox posture that write is default-denied, so a statically sandboxed Codex or Gemini CLI session gets no hook delivery: every run answers `{}` and logs the failure. Its events wait for an `ah agent monitor` reader. A drain endpoint bound outside the sandbox, shaped like the supervisor channel's append-only endpoint, would close this gap.
 - Class 1 runtime wiring: the Anti-Halting Monitor is not yet instantiated in live command execution (`CommandTraceBridge`, the REST executor — M10), so no production process emits a conclusion yet; and the configurable/capability-gated choice between `ah agent monitor` delivery with backoff reminders and `[AH-ANTI-HALT]` auto-backgrounding (`[anti_halting.process_timeouts]`, M11). The class-1 producer, the conclusion signal and its evidence reference are shipped (M7) and are what those milestones attach.
 
 `SinkKind::AgentSession`, `ah agent monitor`, the `native-hook` reader (`ah agent notification-hook`), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.

@@ -212,6 +212,11 @@ pub(crate) struct SessionLocation {
     /// The organization the launch bound, when the session came from the
     /// launch-bound environment; `None` means [`authenticated_org`].
     pub tenant: Option<String>,
+    /// The drain endpoint the launch bound, when the session came from the
+    /// launch-bound environment
+    /// ([`BOUND_ENDPOINT_ENV`](ah_agents::notification_capability::BOUND_ENDPOINT_ENV)).
+    /// Only `ah agent notification-hook` uses it.
+    pub endpoint: Option<PathBuf>,
 }
 
 /// Resolve the session and its database **as a pair**, from the first source
@@ -246,27 +251,29 @@ pub(crate) fn locate_session(
     variable: impl Fn(&str) -> Option<String>,
 ) -> SessionLocation {
     use ah_agents::notification_capability::{
-        BOUND_DATABASE_ENV, BOUND_SESSION_ENV, BOUND_TENANT_ENV,
+        BOUND_DATABASE_ENV, BOUND_ENDPOINT_ENV, BOUND_SESSION_ENV, BOUND_TENANT_ENV,
     };
     let non_empty = |value: Option<String>| {
         value.map(|value| value.trim().to_string()).filter(|value| !value.is_empty())
     };
-    let (session_id, bound_database, tenant) =
+    let (session_id, bound_database, tenant, endpoint) =
         if let Some(session) = non_empty(session_flag.map(str::to_string)) {
-            (Some(session), None, None)
+            (Some(session), None, None, None)
         } else if let Some(session) = non_empty(variable(BOUND_SESSION_ENV)) {
             (
                 Some(session),
                 non_empty(variable(BOUND_DATABASE_ENV)).map(PathBuf::from),
                 non_empty(variable(BOUND_TENANT_ENV)),
+                non_empty(variable(BOUND_ENDPOINT_ENV)).map(PathBuf::from),
             )
         } else {
-            (non_empty(variable(ENV_SESSION_ID)), None, None)
+            (non_empty(variable(ENV_SESSION_ID)), None, None, None)
         };
     SessionLocation {
         session_id,
         database: database_flag.map(Path::to_path_buf).or(bound_database),
         tenant,
+        endpoint,
     }
 }
 

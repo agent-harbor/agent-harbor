@@ -533,159 +533,86 @@ impl SupervisorNotifyScope {
     }
 }
 
-#[cfg(unix)]
-mod listener {
-    use super::{MAX_REQUEST_BYTES, SupervisorNotifyScope};
+/// The supervisor endpoint's behaviour on the shared capability-endpoint
+/// server ([`crate::line_endpoint`]), which owns the private directory, the
+/// size and time bounds, and the one-request-per-connection rule.
+impl crate::line_endpoint::LineAnswerer for SupervisorNotifyScope {
+    type Response = SupervisorNotifyResponse;
 
-    use std::path::Path;
-
-    use anyhow::{Context, Result};
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::{UnixListener, UnixStream};
-    use tracing::{debug, warn};
-
-    /// A bound, serving endpoint. Dropping it stops serving and removes the
-    /// socket together with its private directory.
-    ///
-    /// The scoped path is held rather than a bare socket file because the
-    /// sandbox bind-mounts the **directory**: a shared directory would expose
-    /// every other endpoint in it to the launch.
-    #[must_use = "dropping the endpoint closes the channel it was bound for"]
-    pub struct SupervisorNotifyEndpoint {
-        scoped: ah_core::task_manager_wire::ScopedSocketPath,
-        serving: tokio::task::JoinHandle<()>,
-    }
-
-    impl SupervisorNotifyEndpoint {
-        /// Bind an endpoint for `scope` and start serving it.
-        ///
-        /// # Errors
-        ///
-        /// Returns an error when the private directory cannot be allocated or
-        /// the socket cannot be bound. A caller treats that as "no channel",
-        /// not as a failed launch: the agent's work is not the notification.
-        pub fn bind(scope: SupervisorNotifyScope) -> Result<Self> {
-            let scoped = ah_core::task_manager_wire::ScopedSocketPath::new("sup-", "events.sock")
-                .context("allocate the supervisor notification endpoint's directory")?;
-            let listener = UnixListener::bind(scoped.path())
-                .with_context(|| format!("bind {}", scoped.path().display()))?;
-            debug!(
-                component = "ah-cli",
-                operation = "supervisor_notify",
-                socket = %scoped.path().display(),
-                recipient_session = %scope.recipient_session,
-                confirming_session = %scope.confirming_session,
-                database = %scope.database.display(),
-                workspace_root = %scope.workspace_root.display(),
-                "bound the append-only supervisor notification endpoint"
-            );
-            let serving = tokio::spawn(serve(listener, scope));
-            Ok(Self { scoped, serving })
-        }
-
-        /// The path a holder connects to.
-        #[must_use]
-        pub fn socket_path(&self) -> &Path {
-            self.scoped.path()
-        }
-
-        /// The private directory the sandbox has to bind-mount for the socket
-        /// to be reachable inside it.
-        #[must_use]
-        pub fn socket_dir(&self) -> &Path {
-            self.scoped.path().parent().unwrap_or_else(|| Path::new("/"))
-        }
-    }
-
-    impl Drop for SupervisorNotifyEndpoint {
-        fn drop(&mut self) {
-            self.serving.abort();
-        }
-    }
-
-    async fn serve(listener: UnixListener, scope: SupervisorNotifyScope) {
-        // A peer is **read** on a task of its own and **answered** one at a
-        // time. The two are separated deliberately, because they are bounded by
-        // different things. Answering is serialized so the coalescing a
-        // re-confirmation relies on is decided by the store rather than by a
-        // race between two handlers — the load is one or two requests per
-        // sub-session, so nothing is lost by it. Reading is not, because a peer
-        // that connects and sends nothing is within every size bound there is,
-        // and with the read on the accept loop it held the whole channel for
-        // the rest of the launch: measured, and the holder of this endpoint is
-        // the untrusted agent.
-        let scope = std::sync::Arc::new(scope);
-        let answering = std::sync::Arc::new(tokio::sync::Mutex::new(()));
-        loop {
-            match listener.accept().await {
-                Ok((stream, _)) => {
-                    let scope = std::sync::Arc::clone(&scope);
-                    let answering = std::sync::Arc::clone(&answering);
-                    tokio::spawn(async move {
-                        if let Err(error) = answer_one(stream, &scope, &answering).await {
-                            warn!(
-                                component = "ah-cli",
-                                operation = "supervisor_notify",
-                                "a supervisor notification request could not be served: {error:#}"
-                            );
-                        }
-                    });
-                }
-                Err(error) => {
-                    warn!(
-                        component = "ah-cli",
-                        operation = "supervisor_notify",
-                        "the supervisor notification endpoint stopped accepting: {error:#}"
-                    );
-                    return;
-                }
-            }
-        }
-    }
-
-    /// One request, one response, one connection.
-    ///
-    /// Bounded three ways, because an untrusted peer holds the other end: at
-    /// most [`MAX_REQUEST_BYTES`] are read, at most [`REQUEST_READ_DEADLINE`]
-    /// is spent waiting for them, and exactly **one** line is served however
-    /// many arrive — a second request on one connection is not answered and
-    /// cannot publish. `answering` serializes the answers alone; see
-    /// [`serve`].
-    async fn answer_one(
-        stream: UnixStream,
-        scope: &SupervisorNotifyScope,
-        answering: &tokio::sync::Mutex<()>,
-    ) -> Result<()> {
-        let (reader, mut writer) = stream.into_split();
-        let mut reader = BufReader::new(reader.take(MAX_REQUEST_BYTES));
-        let mut line = String::new();
-        match tokio::time::timeout(super::REQUEST_READ_DEADLINE, reader.read_line(&mut line)).await
-        {
-            Ok(read) => {
-                read.context("read the request line")?;
-            }
-            Err(_) => {
-                anyhow::bail!(
-                    "a peer connected and sent no request within {:?}; the connection was \
-                     dropped",
-                    super::REQUEST_READ_DEADLINE
-                );
-            }
-        }
-        let response = {
-            let _serialized = answering.lock().await;
-            scope.answer(&line).await
-        };
-        let mut encoded = serde_json::to_string(&response).context("encode the response")?;
-        encoded.push('\n');
-        writer.write_all(encoded.as_bytes()).await.context("write the response")?;
-        writer.flush().await.context("flush the response")?;
-        Ok(())
+    fn answer<'a>(
+        &'a self,
+        line: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Self::Response> + Send + 'a>> {
+        Box::pin(SupervisorNotifyScope::answer(self, line))
     }
 }
 
+/// A bound, serving supervisor endpoint. Dropping it stops serving and removes
+/// the socket together with its private directory.
+///
+/// Answers are serialized by the shared server, so the coalescing a
+/// re-confirmation relies on is decided by the store rather than by a race
+/// between two handlers; reads are not, because a peer that connects and sends
+/// nothing must never hold the channel (measured, and the holder of this
+/// endpoint is the untrusted agent).
 #[cfg(unix)]
-pub use listener::SupervisorNotifyEndpoint;
+#[must_use = "dropping the endpoint closes the channel it was bound for"]
+pub struct SupervisorNotifyEndpoint {
+    inner: crate::line_endpoint::LineEndpoint,
+}
+
+#[cfg(unix)]
+impl SupervisorNotifyEndpoint {
+    /// Bind an endpoint for `scope` and start serving it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the private directory cannot be allocated or the
+    /// socket cannot be bound. A caller treats that as "no channel", not as a
+    /// failed launch: the agent's work is not the notification.
+    pub fn bind(scope: SupervisorNotifyScope) -> anyhow::Result<Self> {
+        let recipient_session = scope.recipient_session.clone();
+        let confirming_session = scope.confirming_session.clone();
+        let database = scope.database.clone();
+        let workspace_root = scope.workspace_root.clone();
+        let inner = crate::line_endpoint::LineEndpoint::bind(
+            crate::line_endpoint::LineEndpointNames {
+                operation: "supervisor_notify",
+                directory_prefix: "sup-",
+                socket_file: "events.sock",
+            },
+            crate::line_endpoint::LineLimits {
+                max_request_bytes: MAX_REQUEST_BYTES,
+                read_deadline: REQUEST_READ_DEADLINE,
+            },
+            scope,
+        )?;
+        tracing::debug!(
+            component = "ah-cli",
+            operation = "supervisor_notify",
+            socket = %inner.socket_path().display(),
+            recipient_session = %recipient_session,
+            confirming_session = %confirming_session,
+            database = %database.display(),
+            workspace_root = %workspace_root.display(),
+            "bound the append-only supervisor notification endpoint"
+        );
+        Ok(Self { inner })
+    }
+
+    /// The path a holder connects to.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        self.inner.socket_path()
+    }
+
+    /// The private directory the sandbox has to bind-mount for the socket to
+    /// be reachable inside it.
+    #[must_use]
+    pub fn socket_dir(&self) -> &Path {
+        self.inner.socket_dir()
+    }
+}
 
 /// Send one request to the endpoint at `socket` and read its answer.
 ///

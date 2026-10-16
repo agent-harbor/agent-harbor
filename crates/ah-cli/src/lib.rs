@@ -56,6 +56,8 @@ pub mod grants;
 pub(crate) mod headless_sway;
 pub mod health;
 pub mod implement;
+/// The serving half shared by the capability endpoints handed into sandboxes.
+pub mod line_endpoint;
 pub mod lint;
 pub mod login;
 pub mod login_acquisition;
@@ -64,6 +66,8 @@ pub mod manager;
 pub mod messages;
 pub mod milestone;
 pub(crate) mod mount_info;
+/// The session-scoped drain endpoint a sandboxed notification hook drains through.
+pub mod notification_drain;
 pub mod onboard;
 pub mod open;
 pub(crate) mod parallel_query;

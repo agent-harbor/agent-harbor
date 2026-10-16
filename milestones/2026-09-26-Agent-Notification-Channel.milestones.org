@@ -399,9 +399,57 @@
       session. `ah agent monitor` had the same database problem: it shares the
       hook's session/database/organization resolution and gained `--database`.
       The spec records that the binding names the database to the agent
-      (widening nothing the hook's own access does not), and that the static
-      Linux sandbox posture denies the hook's drain write, so a statically
-      sandboxed session gets no hook delivery (spec § "Implementation gap")
+      (widening nothing the hook's own access does not). The static Linux
+      sandbox posture denies the hook's drain write; the next deliverable
+      closes that
+    - [X] A **session-scoped drain endpoint** for sandboxed hooks
+      (~crates/ah-cli/src/notification_drain.rs~). Follow-up fix: the hook
+      drained by writing its cursor into the daemon database from inside the
+      agent's sandbox, which the static Linux posture denies, so a statically
+      sandboxed Codex or Gemini CLI session got `{}` on every tool call.
+      Granting the agent database write access would let it drain or rewrite
+      other sessions' queues, so instead `ah agent start`'s Linux local-sandbox
+      arm binds a Unix socket outside the sandbox (modelled on the supervisor
+      channel's append-only endpoint), before installing the hook. Its session,
+      organization, database, reader and the eight-event bound are fixed at
+      bind time. A request is `{"protocol":1}` with `deny_unknown_fields`, so
+      it cannot choose a queue. The drain runs on the trusted side through the
+      same transactional cursor, with answers serialized; the request is bounded
+      in size and read deadline, and one request is served per connection. The
+      socket's directory is carried into the sandbox read-only, and the
+      endpoint is dropped with the launch. The binding names it as
+      `--endpoint=<socket>` (Codex, Cline) or
+      `GEMINI_CLI_AH_NOTIFICATION_ENDPOINT` (Gemini CLI, scrubbed from nested
+      launches), paired with its session like the database. The hook prefers
+      it, falls back to the database only when it is unreachable, and never
+      breaks the tool call (a 10 s client deadline). It is used in the dynamic
+      posture as well, so delivery does not depend on the posture. The
+      database-route drain is shared (~drain_session_queue~), so the two
+      routes cannot diverge. Second follow-up: `ah agent start` never builds a
+      static sandbox, and `ah codex`/`ah gemini` cannot start inside one (their
+      recorder cannot allocate its socket on the sealed filesystem), so the
+      production static posture is `ah sandbox --mode static -- ah agent start
+      --agent codex|gemini`, where an endpoint bound by the nested launcher
+      would be denied the same write. So `ah sandbox --session-id <ID>`
+      (`AH_SANDBOX_SESSION_ID`) hosts the endpoint outside the sandbox. It
+      carries the directory in read-only, exports the session as
+      `AH_SESSION_ID`, and hands the endpoint down
+      (`AH_NOTIFICATION_DRAIN_SOCKET`/`_SESSION_ID`, scrubbed from the agent),
+      and the nested `ah agent start` reuses it for a matching session. An
+      ambient `AH_SESSION_ID` (the enclosing agent's) never gets an endpoint, so
+      no sandboxed workload can drain its parent's queue. For a daemon sandbox
+      job, whose launcher environment is the REST caller's, the organization and
+      database come only from argv the server writes from the authenticated job
+      (`--notification-drain-org`/`--notification-drain-database`, refused
+      from a caller with `--via-daemon`). `ah agent start` scrubs
+      `AH_SANDBOX_SESSION_ID` and the hand-off names from its agent. The
+      capability-endpoint transport (private directory, size/deadline bounds,
+      serialized answers, one request per connection) is factored into
+      ~crates/ah-cli/src/line_endpoint.rs~ and shared by the supervisor
+      endpoint and the drain endpoint. Spec § "The drain endpoint" states the
+      hosting, the trust boundary and the logging (CLI/sandbox.md and
+      REST-Service/Direct-Sandbox-Launch.md updated); the "Implementation gap"
+      entry is removed
     - [X] Per-agent adapters for the three formats the survey identified, each
       pinned to the agent version it was verified against
       (~crates/ah-agents/src/notification_capability/hook.rs~, contracts cited
@@ -458,6 +506,42 @@
       status: passing
       falsifying_mutation: Dropping the range comparison in capability::qualifies records 0.162.0 as verified ("codex Some(\"0.162.0\") must be recorded as an unverified Codex contract"); separately, skipping the verified_hook check in codex_notification_hook_entries installs the hook for 0.162.0 ("Codex Some(\"0.162.0\") is outside the verified range, so no notification hook may be installed")
       file: crates/ah-agents/tests/notification_tier.rs
+
+    - test_name: test_statically_sandboxed_hook_delivers_through_the_drain_endpoint
+      description: The real `ah agent notification-hook`, run inside a real `ah sandbox --mode static --no-escape` against a daemon database the sandbox sees read-only, delivers the queued event through a drain endpoint bound outside the sandbox, and the event is not delivered again afterwards. A control run with the same binding and no endpoint, in the same static sandbox, answers `{}` (SQLite "attempt to write a readonly database"), so the posture really denies the database route
+      status: passing
+      falsifying_mutation: Making the hook ignore its bound endpoint (`environment.endpoint.as_deref().filter(|_| false)` in `notification_hook::drain`, the pre-fix behaviour) sends it down the database route, whose cursor write the static sandbox denies: "a statically sandboxed hook must deliver the queued event through its drain endpoint: {}"
+      file: crates/ah-cli/tests/notification_drain_endpoint.rs
+
+    - test_name: test_agent_start_in_a_static_sandbox_delivers_through_the_launchers_endpoint
+      description: End to end on the production path. The real `ah sandbox --mode static --no-escape --session-id <S> --mount-rw $AH_HOME/agents -- ah agent start --agent codex` launches a stand-in Codex 0.162.1. The stand-in runs the installed PostToolUse hook from its `-c hooks=` override, and the queued event reaches the agent's context through the endpoint `ah sandbox` hosts under the session runtime directory, and is not redelivered. Nothing points at the endpoint by hand. The control declares no session and sets only an ambient `AH_SESSION_ID` (as an enclosing agent's bootstrap does). No endpoint is hosted, and the hook answers `{}` (SQLite "attempt to write a readonly database"), which proves the opt-in and that the ledger is really read-only
+      status: passing
+      falsifying_mutation: Making `bind_sandbox_drain_endpoint` return `None` (the launcher hosts nothing, the pre-fix behaviour) fails with "the hook inside a statically sandboxed `ah agent start` must deliver the queued event: {}"; separately, making `ah agent start` ignore the handed-down endpoint (`hook_binding.as_ref().filter(|_| false)` when computing `inherited_drain_socket`) fails the same way; and honouring an ambient session (`sandbox_drain_scope` falling back to `AH_SESSION_ID`) fails the control: "control: an ambient AH_SESSION_ID must host no endpoint, …"
+      file: crates/ah-cli/tests/notification_drain_endpoint.rs
+
+    - test_name: a_sandbox_job_never_takes_its_drain_scope_from_the_request_environment
+      description: `sandbox_drain_scope` binds an endpoint only for a declared session; an ambient `AH_SESSION_ID` is never one, interactively or in a job. Interactively it uses the caller's own organization and database. For a daemon sandbox job it uses only the organization and database the server writes into argv, never the request's environment; without them, or with a relative database, there is no endpoint
+      status: passing
+      falsifying_mutation: Treating a job as interactive (`… .is_some() && false` for the job check) lets the request's environment choose the scope: "a sandbox job must not fall back to its request environment for the scope"
+      file: crates/ah-cli/src/notification_drain.rs
+
+    - test_name: test_drain_endpoint_cannot_reach_another_sessions_queue
+      description: Over the real socket, requests naming another session, organization, database, reader or batch size (and a wrong protocol or non-JSON) are refused and drain nothing. An honest request drains only the bound session's event, leaving a sibling session's and another organization's queues intact, and an endpoint bound for a session id that exists only in another organization drains nothing
+      status: passing
+      falsifying_mutation: Removing `#[serde(deny_unknown_fields)]` from `DrainRequest` serves the forged request: "a forged request must be refused, not served: {\"protocol\":1,\"session_id\":\"ses-b\"} -> Drained { session_id: \"ses-a\", ... }"
+      file: crates/ah-cli/tests/notification_drain_endpoint.rs
+
+    - test_name: test_concurrent_drains_never_duplicate_an_event
+      description: Twelve parallel hook requests against one endpoint over forty queued events each receive at most eight, no event reaches two requests, and together they cover all forty
+      status: passing
+      falsifying_mutation: Never advancing the reader cursor in drain_for_reader (`events.last().filter(|_| false)`) hands the same batch to several requests: "event 1 was delivered to two hook runs"
+      file: crates/ah-cli/tests/notification_drain_endpoint.rs
+
+    - test_name: test_drain_endpoint_is_torn_down_with_its_launch
+      description: Dropping the endpoint, which happens when `ah agent start` returns, removes its private socket directory, and the path becomes unreachable, which sends a hook to its fallback
+      status: passing
+      falsifying_mutation: Leaking the endpoint's scoped directory guard (`scoped: Box::leak(Box::new(scoped))` in `NotificationDrainEndpoint::bind`) leaves the socket directory behind after the endpoint is dropped: "the endpoint's private directory must be removed with it"
+      file: crates/ah-cli/tests/notification_drain_endpoint.rs
 
 ** M5: Active-proxy delivery
    :PROPERTIES:
