@@ -92,6 +92,30 @@
   =agentharborfs-*=, =ah-domain-types= -- are not obviously of that family and need their own
   look.
 
+** Corrected: it is 8 of 23, not most of them
+
+  The guess above ("one portability fix cover most of the list") is *wrong*, and reading each
+  failing test's body settles it. Classifying all twenty-three by whether the test reaches
+  =/proc= directly or through a reader:
+
+  | group                                     | count | examples                                        |
+  |-------------------------------------------+-------+-------------------------------------------------|
+  | reaches =/proc=                           |     8 | =the_uid_reader_agrees_with_an_independent_source=, =t_the_broker_dumpable_reader_is_about_the_named_pid= |
+  | Windows filesystem semantics, run on macOS |     4 | =a_junction_is_a_link_node_and_never_a_reparse_point_in_the_backstore=, =a_deferred_delete_reads_as_delete_pending_until_the_kernel_deletes_the_object= |
+  | neither -- logic or configuration         |    11 | =test_list_models_for_grok=, =default_model_ids_have_one_source_of_truth=, =unit_request_openai_to_anthropic_simple= |
+
+  So there are at least three families here, not one. The =agentharborfs-*= four are about
+  junctions, reparse points and delete-pending -- Windows semantics asserted on a macOS host,
+  a different mistake from reading Linux's =/proc=. The eleven in the last group assert
+  neither, and at least one is already tracked on its own:
+  =test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_precedence= has
+  =issues/2026-10-15-codex-stored-account-precedence-test-fails-on-agents.org=.
+
+  That matters for sequencing: gating the eight =/proc= tests to Linux would leave fifteen
+  failures and a still-red shard, so it buys nothing on its own. The three families want
+  three separate decisions, and the eleven-test group needs reading before anyone can say
+  whether those are platform mistakes or real defects that only macOS exposes.
+
 * Measured: these are Linux-oriented crates with almost no platform gating
 
   Counting =/proc/= references against =cfg(target_os)= guards in each crate's =src/=:
@@ -112,6 +136,34 @@
   implementation of the readers it needs? Gating a few of the twenty-three to make a number
   go down would leave the crates in a less coherent state than one deliberate call does,
   which is why none is changed here.
+
+** Corrected again: the =agentharborfs-*= four are real defects, not misplaced assertions
+
+  Calling them "Windows semantics asserted on a macOS host" was wrong too. =mod
+  windows_links= is *not* =cfg=-gated, and its own header says what it is for:
+
+  #+begin_quote
+  These tests pin that on =FsCore= directly, through the same entry points the Windows
+  interpose daemon calls (=fd_open_windows_resolve_target=, =create_link=, =link_query=,
+  =stat=, =lstat=, =mkdir=, =rmdir=).
+  #+end_quote
+
+  They exercise =FsCore='s own modelling of links in the branch -- cross-platform logic that
+  is meant to run everywhere, not a Windows kernel feature. And the failure is behavioural,
+  not a missing facility:
+
+  #+begin_example
+  windows_links.rs:297: called `Result::unwrap()` on an `Err` value: NotFound
+      assert_eq!(s.read(&s.ws("l_junc").join("inner.txt")).unwrap(), "INNER");
+  #+end_example
+
+  Reading *through* a junction returns =NotFound= on macOS. So these four are defects in
+  =FsCore= on this platform, and gating them away would hide a real one. They belong with
+  the product, not with the platform-assumption group.
+
+  Which leaves the layer as: *8* platform assumptions about =/proc= (gate or implement), *4*
+  real =FsCore= defects on macOS, and *11* unexamined -- one of them already tracked. Three
+  different owners, most likely.
 
 * Expected
 

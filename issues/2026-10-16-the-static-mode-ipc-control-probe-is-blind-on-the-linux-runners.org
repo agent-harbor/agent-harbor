@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open -- cause determined; the fix is a test-design call
   :recorded: 2026-10-16
   :observed_in: promotion PR #658, run 38822104550, Sandbox isolation | x86_64-linux
   :area: tests/sandbox-integration/main.rs (~line 494), sandbox-core static mode
@@ -44,20 +44,39 @@
   reached only through the macOS =probe=, and =MAX_LIST_GROWTHS= is
   =#[cfg(target_os = "macos")]=; neither is compiled into a Linux build.
 
-* Worth checking first
+* DETERMINED (2026-10-16): static mode cannot hide it, and nothing binds it
 
-  These runners mount =/proc= with =hidepid=invisible= (measured on
-  =gpu-server-001-agent-harbor-002=; see
-  =issues/2026-10-15-the-linux-reaper-reports-a-dead-tree-as-unconfirmed.org=), and that
-  single fact already explained six unrelated-looking failures in this same promotion. If the
-  probe reaches the socket by way of =/proc= -- a path through =/proc/<pid>/root=, or a
-  listing it cannot complete -- the control is blind for the same reason, and the fix belongs
-  with the other =hidepid= work rather than in static mode. If it reaches the socket purely
-  through the mount namespace and the filesystem, the cause is elsewhere and this note should
-  not send anyone down that path.
+  The =hidepid= lead this note first offered is *wrong*, and the note said how to tell: the
+  probe never touches =/proc=. It is a filesystem test,
+
+  #+begin_src sh
+  if [ -S /run/user/<uid>/ah-sbx-ipc-<pid>.sock ]; then echo visible; else echo hidden; fi
+  #+end_src
+
+  so =hidepid= cannot reach it. Two things decide the outcome instead, both read from the
+  source:
+
+  1. *=static_mode= governs writability, not visibility.* In =sandbox-fs=, =true= calls
+     =make_filesystem_readonly()= and =false= makes only the listed =readonly_paths=
+     read-only (empty here). Neither removes a path from the mount namespace, and =[ -S ]=
+     is a read. So static mode could never have hidden this socket.
+  2. *Nothing binds the runtime directory.* =fs_with_out= passes
+     =bind_mounts: vec![(out, out)]=, =ipc_endpoint_dirs: vec![]= and
+     =session_state_dir: None=. =/run/user/<uid>= is not bound in either configuration.
+
+  So the socket is unreachable in *both* runs, and the two halves agree for one reason that
+  has nothing to do with the feature: =inside= reports ="hidden"= and passes, =control=
+  reports ="hidden"= and fails. The control is not broken -- it is doing precisely its job,
+  reporting that the passing half proves nothing on this host.
 
 * Expected
 
-  The control probe reports ="visible"= where nothing hides the socket, so the hiding
-  assertion means something; or, if these runners genuinely cannot host the control, the test
-  says so rather than reporting a hide it did not prove.
+  Give the control something to see -- bind the runtime directory, or populate
+  =ipc_endpoint_dirs= -- so that ="visible"= is reachable and the hiding assertion carries
+  weight. Until then the first assertion is vacuous whether or not static mode works, which
+  is the more serious half of this: a feature test that passes without exercising its
+  feature.
+
+  Alternatively, if the sandbox is meant to hide the session IPC by *not binding* it rather
+  than by static mode, then =static_mode= is not the axis this test should vary, and the test
+  should say what it actually distinguishes.
