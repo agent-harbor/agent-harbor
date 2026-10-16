@@ -115,7 +115,11 @@ jobs:
     # After a version bump nothing is cached and the job builds every package
     # format plus the Electron app: the 0.6.2 dry run (37703648951) ran out of
     # its 240 minutes on the last Nix-bundled .deb, every earlier step green.
-    timeout-minutes: 360
+    # 600, not 360: on a loaded runner this job hit 360 minutes twice while
+    # still making progress -- in v0.6.10 two minutes into its last check,
+    # with every package built. A timeout costs a full release cycle; the
+    # higher limit costs nothing when the job runs fast.
+    timeout-minutes: 600
 
     steps:
       # The `platform` workspace (required by `yarn install --immutable`, which the
@@ -506,7 +510,9 @@ jobs:
     # a version bump neither is in any cache. The 0.6.2 dry run spent 35 min on
     # the first and 73 min on the second, and hit the old 120-minute limit
     # four minutes into electron-builder.
-    timeout-minutes: 240
+    # 480, not 240: it hit 240 minutes on slow runners in v0.6.10 and
+    # v0.6.11 while still building (see build-linux's limit).
+    timeout-minutes: 480
 
     steps:
       # `yarn install` needs the internal `platform` submodule workspace; mint a
