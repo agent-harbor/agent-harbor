@@ -12,9 +12,10 @@ use ah_local_db::chat_history::{
     BackfillSyncPlanner, ChatAeadCipher, ChatConversationPayload, ChatOrigin, ChatOriginFilter,
     ChatRole, ChatSearchQuery, ChatSurface, ChatTurn, DecryptedChatSession,
     EncryptedChatHistoryStore, ProviderThreadSummary, SessionKindFilter, UpsertChatSessionRequest,
+    format_chat_timestamp, normalize_chat_timestamp, parse_chat_timestamp,
 };
 use anyhow::{Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand};
 use serde::Serialize;
 
@@ -412,6 +413,102 @@ fn profile_has_provider_cookies(profile_path: &Path, provider: &str) -> bool {
     false
 }
 
+/// Metadata key recording where a backfilled session's timestamps came from.
+const TIMESTAMP_SOURCE_KEY: &str = "timestamp_source";
+
+/// Where a backfilled session's `created_at`/`updated_at` came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimestampSource {
+    /// Reported by the provider (conversation or per-turn times).
+    Provider,
+    /// Synthesized from the provider sidebar's recency order; the relative
+    /// order is right but the absolute times are not.
+    SidebarRank,
+    /// The provider reported nothing; the times already stored were kept.
+    Existing,
+    /// Nothing known at all; the time of the backfill run.
+    BackfillTime,
+}
+
+impl TimestampSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Provider => "provider",
+            Self::SidebarRank => "sidebar_rank",
+            Self::Existing => "existing",
+            Self::BackfillTime => "backfill_time",
+        }
+    }
+}
+
+/// Resolved, canonical session times for one backfilled conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionTimes {
+    created_at: String,
+    updated_at: String,
+    source: TimestampSource,
+}
+
+/// Decide a backfilled conversation's `created_at`/`updated_at`.
+///
+/// The provider's own times win: the conversation-level times from the
+/// listing/detail API, widened by any per-turn times (the earliest turn bounds
+/// creation, the latest bounds last activity). Approximate sidebar-rank times
+/// are used only for a conversation that has no row yet, because a stored row
+/// may already hold real times from an earlier sync. With no time at all the
+/// stored row's times are kept, and only a brand-new row falls back to the
+/// time of the backfill run.
+fn resolve_session_times(
+    extracted: &cloud_coding::BackfillExtractedThread,
+    existing: Option<&DecryptedChatSession>,
+    backfill_time: DateTime<Utc>,
+) -> SessionTimes {
+    let parse = |raw: Option<&str>| raw.and_then(parse_chat_timestamp);
+    let turn_times: Vec<DateTime<Utc>> =
+        extracted.turns.iter().filter_map(|t| parse(t.time())).collect();
+
+    let thread_created = parse(extracted.created_at.as_deref());
+    let thread_updated = parse(extracted.updated_at.as_deref());
+    let earliest = thread_created.into_iter().chain(turn_times.iter().copied()).min();
+    let latest = thread_updated.into_iter().chain(turn_times.iter().copied()).max();
+
+    let approximate = extracted
+        .timestamp_source
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case(TimestampSource::SidebarRank.as_str()));
+
+    let existing_times = existing.and_then(|s| {
+        Some((
+            parse_chat_timestamp(&s.created_at)?,
+            parse_chat_timestamp(&s.updated_at)?,
+        ))
+    });
+
+    let (created, updated, source) = match (earliest.or(latest), latest.or(earliest)) {
+        (Some(created), Some(updated)) if !approximate || existing_times.is_none() => {
+            let source = if approximate {
+                TimestampSource::SidebarRank
+            } else {
+                TimestampSource::Provider
+            };
+            (created, updated, source)
+        }
+        _ => match existing_times {
+            Some((created, updated)) => (created, updated, TimestampSource::Existing),
+            None => (backfill_time, backfill_time, TimestampSource::BackfillTime),
+        },
+    };
+
+    // A conversation cannot start after its last activity; clamp rather than
+    // store an inverted pair if a provider reports inconsistent times.
+    let created = created.min(updated);
+    SessionTimes {
+        created_at: format_chat_timestamp(created),
+        updated_at: format_chat_timestamp(updated),
+        source,
+    }
+}
+
 /// Convert extracted turns (or fallback Markdown) into [`ChatTurn`] items.
 fn build_chat_turns(
     extracted_turns: &[cloud_coding::BackfillExtractedTurn],
@@ -432,7 +529,7 @@ fn build_chat_turns(
                     turn_index: idx as u32,
                     role,
                     content: t.content.clone(),
-                    created_at: t.created_at.clone(),
+                    created_at: t.time().map(normalize_chat_timestamp),
                     model: None,
                 }
             })
@@ -521,16 +618,13 @@ pub async fn execute_backfill(args: ChatHistoryBackfillArgs) -> Result<()> {
         .await
         .context("Failed to open encrypted chat history store")?;
 
-    // Preload existing sessions so we can skip already-downloaded conversation IDs
-    // unless `--force` is set.
-    let existing_sessions = if args.force {
-        Vec::new()
-    } else {
-        store
-            .list_sessions(SessionKindFilter::Chat, ChatOriginFilter::All, None, 10_000)
-            .await
-            .unwrap_or_default()
-    };
+    // Preload existing sessions so we can skip already-downloaded conversation
+    // IDs unless `--force` is set, and so a re-sync that learns no provider
+    // time for a conversation keeps the times already stored for it.
+    let existing_sessions = store
+        .list_sessions(SessionKindFilter::Chat, ChatOriginFilter::All, None, 10_000)
+        .await
+        .unwrap_or_default();
 
     let mut reports: Vec<ProfileSweepReport> = Vec::new();
     let mut total_synced = 0usize;
@@ -614,7 +708,7 @@ pub async fn execute_backfill(args: ChatHistoryBackfillArgs) -> Result<()> {
                     total_discovered += discovered_count;
 
                     let mut synced_in_batch = 0usize;
-                    let now_iso = Utc::now().to_rfc3339();
+                    let backfill_time = Utc::now();
 
                     for extracted in &resp.threads {
                         let turns = build_chat_turns(&extracted.turns, &extracted.markdown);
@@ -629,21 +723,21 @@ pub async fn execute_backfill(args: ChatHistoryBackfillArgs) -> Result<()> {
                             .unwrap_or("(untitled)")
                             .to_string();
 
-                        let updated_at = extracted
-                            .updated_at
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(&now_iso)
-                            .to_string();
-
-                        let created_at = turns
-                            .first()
-                            .and_then(|t| t.created_at.clone())
-                            .unwrap_or_else(|| updated_at.clone());
+                        let existing = existing_sessions.iter().find(|s| {
+                            s.provider == provider
+                                && s.profile_name == *profile_name
+                                && s.provider_conversation_id.as_deref()
+                                    == Some(extracted.id.as_str())
+                        });
+                        let times = resolve_session_times(extracted, existing, backfill_time);
 
                         let mut extra_metadata = BTreeMap::new();
                         extra_metadata.insert("session_kind".to_string(), "chat".to_string());
                         extra_metadata.insert("profile_name".to_string(), profile_name.clone());
+                        extra_metadata.insert(
+                            TIMESTAMP_SOURCE_KEY.to_string(),
+                            times.source.as_str().to_string(),
+                        );
                         if let Some(ref email) = effective_email {
                             extra_metadata.insert("account_email".to_string(), email.clone());
                         }
@@ -658,8 +752,8 @@ pub async fn execute_backfill(args: ChatHistoryBackfillArgs) -> Result<()> {
                                 surface: ChatSurface::Backfill,
                             },
                             cipher: ChatAeadCipher::Aes256Gcm,
-                            created_at,
-                            updated_at,
+                            created_at: times.created_at,
+                            updated_at: times.updated_at,
                             payload: ChatConversationPayload {
                                 title,
                                 provider_url: extracted.url.clone(),
@@ -1137,4 +1231,201 @@ async fn execute_status(args: ChatHistoryStatusArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cloud_coding::{BackfillExtractedThread, BackfillExtractedTurn};
+
+    fn thread(
+        created_at: Option<&str>,
+        updated_at: Option<&str>,
+        turn_times: &[Option<&str>],
+        timestamp_source: Option<&str>,
+    ) -> BackfillExtractedThread {
+        BackfillExtractedThread {
+            id: "conv-1".to_string(),
+            title: Some("A conversation".to_string()),
+            created_at: created_at.map(str::to_string),
+            updated_at: updated_at.map(str::to_string),
+            timestamp_source: timestamp_source.map(str::to_string),
+            url: None,
+            turns: turn_times
+                .iter()
+                .enumerate()
+                .map(|(i, t)| BackfillExtractedTurn {
+                    role: if i % 2 == 0 { "user" } else { "assistant" }.to_string(),
+                    content: format!("turn {i}"),
+                    created_at: None,
+                    // The Electron handler sends per-turn times as `timestamp`.
+                    timestamp: t.map(str::to_string),
+                })
+                .collect(),
+            markdown: String::new(),
+        }
+    }
+
+    fn existing(created_at: &str, updated_at: &str) -> DecryptedChatSession {
+        use ah_local_db::chat_history::ChatSessionSummary;
+        DecryptedChatSession {
+            session_id: "gemini:work:conv-1".to_string(),
+            provider: "gemini".to_string(),
+            profile_name: "work".to_string(),
+            provider_conversation_id: Some("conv-1".to_string()),
+            origin: ChatOrigin::Human {
+                surface: ChatSurface::Backfill,
+            },
+            cipher: ChatAeadCipher::Aes256Gcm,
+            turn_count: 0,
+            uncompressed_bytes: 0,
+            compressed_bytes: 0,
+            created_at: created_at.to_string(),
+            updated_at: updated_at.to_string(),
+            summary: ChatSessionSummary {
+                title: String::new(),
+                preview_snippet: String::new(),
+                model: None,
+                tags: Vec::new(),
+            },
+            payload: ChatConversationPayload {
+                title: String::new(),
+                provider_url: None,
+                model: None,
+                turns: Vec::new(),
+                extra_metadata: BTreeMap::new(),
+            },
+        }
+    }
+
+    fn now() -> DateTime<Utc> {
+        parse_chat_timestamp("2026-10-16T12:00:00Z").unwrap()
+    }
+
+    #[test]
+    fn provider_conversation_times_are_used_and_canonicalized() {
+        let t = thread(
+            Some("2025-06-01T10:00:00.123456Z"),
+            Some("2025-06-02T08:30:00+02:00"),
+            &[],
+            None,
+        );
+        let times = resolve_session_times(&t, None, now());
+        assert_eq!(times.created_at, "2025-06-01T10:00:00.123Z");
+        assert_eq!(times.updated_at, "2025-06-02T06:30:00.000Z");
+        assert_eq!(times.source, TimestampSource::Provider);
+    }
+
+    #[test]
+    fn turn_times_widen_the_conversation_range() {
+        // Only per-turn times (as sent under the `timestamp` key).
+        let t = thread(
+            None,
+            None,
+            &[
+                Some("2025-03-01T09:00:00Z"),
+                None,
+                Some("2025-03-04T09:00:00Z"),
+            ],
+            None,
+        );
+        let times = resolve_session_times(&t, None, now());
+        assert_eq!(times.created_at, "2025-03-01T09:00:00.000Z");
+        assert_eq!(times.updated_at, "2025-03-04T09:00:00.000Z");
+        assert_eq!(times.source, TimestampSource::Provider);
+
+        // A listing time older than the newest turn is widened by the turn.
+        let t = thread(
+            Some("2025-03-02T00:00:00Z"),
+            Some("2025-03-03T00:00:00Z"),
+            &[Some("2025-03-01T00:00:00Z"), Some("2025-03-05T00:00:00Z")],
+            None,
+        );
+        let times = resolve_session_times(&t, None, now());
+        assert_eq!(times.created_at, "2025-03-01T00:00:00.000Z");
+        assert_eq!(times.updated_at, "2025-03-05T00:00:00.000Z");
+    }
+
+    #[test]
+    fn only_one_provider_time_fills_both_fields() {
+        let t = thread(None, Some("2025-05-05T05:05:05Z"), &[], None);
+        let times = resolve_session_times(&t, None, now());
+        assert_eq!(times.created_at, "2025-05-05T05:05:05.000Z");
+        assert_eq!(times.updated_at, "2025-05-05T05:05:05.000Z");
+
+        let t = thread(Some("2025-05-05T05:05:05Z"), None, &[], None);
+        let times = resolve_session_times(&t, None, now());
+        assert_eq!(times.updated_at, "2025-05-05T05:05:05.000Z");
+    }
+
+    #[test]
+    fn inverted_provider_times_are_clamped() {
+        let t = thread(
+            Some("2025-05-06T00:00:00Z"),
+            Some("2025-05-05T00:00:00Z"),
+            &[],
+            None,
+        );
+        let times = resolve_session_times(&t, None, now());
+        assert_eq!(times.created_at, "2025-05-05T00:00:00.000Z");
+        assert_eq!(times.updated_at, "2025-05-05T00:00:00.000Z");
+    }
+
+    #[test]
+    fn missing_times_keep_the_stored_row_and_new_rows_use_backfill_time() {
+        let t = thread(None, None, &[None], None);
+        let stored = existing("2024-01-01T00:00:00Z", "2024-02-01T00:00:00Z");
+        let times = resolve_session_times(&t, Some(&stored), now());
+        assert_eq!(times.created_at, "2024-01-01T00:00:00.000Z");
+        assert_eq!(times.updated_at, "2024-02-01T00:00:00.000Z");
+        assert_eq!(times.source, TimestampSource::Existing);
+
+        let times = resolve_session_times(&t, None, now());
+        assert_eq!(times.updated_at, "2026-10-16T12:00:00.000Z");
+        assert_eq!(times.source, TimestampSource::BackfillTime);
+
+        // Unparseable provider strings count as missing.
+        let t = thread(Some("n/a"), Some(""), &[], None);
+        let times = resolve_session_times(&t, Some(&stored), now());
+        assert_eq!(times.source, TimestampSource::Existing);
+    }
+
+    #[test]
+    fn approximate_sidebar_times_never_overwrite_a_stored_row() {
+        let t = thread(
+            None,
+            Some("2026-10-16T11:59:00Z"),
+            &[],
+            Some("sidebar_rank"),
+        );
+        let stored = existing("2024-01-01T00:00:00Z", "2024-02-01T00:00:00Z");
+        let times = resolve_session_times(&t, Some(&stored), now());
+        assert_eq!(times.updated_at, "2024-02-01T00:00:00.000Z");
+        assert_eq!(times.source, TimestampSource::Existing);
+
+        let times = resolve_session_times(&t, None, now());
+        assert_eq!(times.updated_at, "2026-10-16T11:59:00.000Z");
+        assert_eq!(times.source, TimestampSource::SidebarRank);
+    }
+
+    #[test]
+    fn turn_timestamp_key_deserializes_and_reaches_chat_turns() {
+        let raw = r#"{
+            "id": "abc",
+            "createdAt": "2025-01-01T00:00:00.000Z",
+            "updatedAt": "2025-01-02T00:00:00.000Z",
+            "turns": [
+                {"index": 0, "role": "user", "content": "hi", "timestamp": "2025-01-01T00:00:00.000Z"},
+                {"index": 1, "role": "assistant", "content": "hello", "timestamp": "2025-01-01T00:00:05+00:00"}
+            ],
+            "markdown": ""
+        }"#;
+        let t: BackfillExtractedThread = serde_json::from_str(raw).unwrap();
+        assert_eq!(t.created_at.as_deref(), Some("2025-01-01T00:00:00.000Z"));
+        let turns = build_chat_turns(&t.turns, &t.markdown);
+        assert_eq!(
+            turns[1].created_at.as_deref(),
+            Some("2025-01-01T00:00:05.000Z")
+        );
+    }
 }

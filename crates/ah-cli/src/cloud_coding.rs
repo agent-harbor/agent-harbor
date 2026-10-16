@@ -1336,6 +1336,22 @@ pub(crate) struct BackfillExtractedTurn {
     pub(crate) content: String,
     #[serde(default)]
     pub(crate) created_at: Option<String>,
+    /// The turn time as the Electron handler actually sends it (ISO 8601).
+    /// Kept separate from `created_at` rather than as a serde alias so a
+    /// payload carrying both keys does not fail with a duplicate-field error.
+    #[serde(default)]
+    pub(crate) timestamp: Option<String>,
+}
+
+impl BackfillExtractedTurn {
+    /// The provider's time for this turn, whichever key carried it.
+    pub(crate) fn time(&self) -> Option<&str> {
+        self.created_at
+            .as_deref()
+            .or(self.timestamp.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 /// One extracted thread from the `backfillThreads` RPC.
@@ -1345,8 +1361,18 @@ pub(crate) struct BackfillExtractedThread {
     pub(crate) id: String,
     #[serde(default)]
     pub(crate) title: Option<String>,
+    /// When the provider says the conversation started (ISO 8601).
+    #[serde(default)]
+    pub(crate) created_at: Option<String>,
+    /// The provider's last-activity time for the conversation (ISO 8601).
     #[serde(default)]
     pub(crate) updated_at: Option<String>,
+    /// Where `created_at`/`updated_at` came from: absent or `"provider"` for
+    /// times reported by the provider, `"sidebar_rank"` for approximate times
+    /// synthesized from the provider sidebar's recency order when the
+    /// provider exposed none.
+    #[serde(default)]
+    pub(crate) timestamp_source: Option<String>,
     #[serde(default)]
     pub(crate) url: Option<String>,
     #[serde(default)]

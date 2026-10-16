@@ -1090,6 +1090,39 @@ pub struct ChatConversationPayload {
     pub extra_metadata: BTreeMap<String, String>,
 }
 
+/// Parse a stored or provider-supplied timestamp into UTC.
+///
+/// Accepts RFC 3339 with any offset (`Z`, `+00:00`, `-05:00`) and any
+/// fractional-second precision, which covers every format the chat-history
+/// writers produce: JavaScript `Date.toISOString()` (ChatGPT, Grok, Gemini),
+/// Python-style microsecond ISO strings (Claude), and chrono's
+/// `to_rfc3339()` (coding sessions). See <https://www.rfc-editor.org/rfc/rfc3339>.
+pub fn parse_chat_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    DateTime::parse_from_rfc3339(trimmed).ok().map(|dt| dt.with_timezone(&Utc))
+}
+
+/// Format a UTC instant in the canonical stored form
+/// (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+///
+/// The form is fixed-width and always UTC, so lexicographic order on the
+/// `created_at` / `updated_at` columns equals chronological order. That is
+/// what lets `ORDER BY updated_at` stay a plain, backend-portable text sort.
+pub fn format_chat_timestamp(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// Rewrite `raw` into the canonical stored form when it parses; otherwise
+/// return it unchanged so an unexpected format is preserved rather than lost.
+pub fn normalize_chat_timestamp(raw: &str) -> String {
+    parse_chat_timestamp(raw)
+        .map(format_chat_timestamp)
+        .unwrap_or_else(|| raw.to_string())
+}
+
 /// Input parameters for inserting or updating an encrypted chat session.
 #[derive(Debug, Clone)]
 pub struct UpsertChatSessionRequest {
@@ -1678,6 +1711,13 @@ impl EncryptedChatHistoryStore {
     /// `ahr_session_id`, and `ahr_path`) and `session_id` are preserved so
     /// background backfill never reclassifies an agent's `ah ask` consultation
     /// as a human chat.
+    ///
+    /// **Timestamps:** `created_at` and `updated_at` are normalized to the
+    /// canonical UTC form (see [`format_chat_timestamp`]) and both overwrite
+    /// the stored values on conflict. Callers pass the provider's own
+    /// conversation times, so a forced re-backfill repairs rows that were
+    /// first written with the wrong times. Callers that have no authoritative
+    /// time must pass the row's existing values instead of "now".
     pub async fn upsert_session(
         &self,
         req: &UpsertChatSessionRequest,
@@ -1822,7 +1862,12 @@ impl EncryptedChatHistoryStore {
             compress_and_encrypt_bytes(req.cipher, &dek, &payload_json, &payload_aad)?;
 
         let content_hash = hmac_sha256(self.keys.payload_aead_key().as_bytes(), &payload_json);
-        let now_str = Utc::now().to_rfc3339();
+        let now_str = format_chat_timestamp(Utc::now());
+        // Store timestamps canonically so the text ordering used by list and
+        // search queries is chronological across providers (see
+        // `format_chat_timestamp`).
+        let created_at = normalize_chat_timestamp(&req.created_at);
+        let updated_at = normalize_chat_timestamp(&req.updated_at);
 
         sqlx::query(
             r#"
@@ -1849,6 +1894,7 @@ impl EncryptedChatHistoryStore {
                 uncompressed_bytes       = excluded.uncompressed_bytes,
                 compressed_bytes         = excluded.compressed_bytes,
                 aead_alg                 = excluded.aead_alg,
+                created_at               = excluded.created_at,
                 updated_at               = excluded.updated_at,
                 last_synced_at           = excluded.last_synced_at,
                 content_hash             = excluded.content_hash,
@@ -1874,8 +1920,8 @@ impl EncryptedChatHistoryStore {
         .bind(compressed_bytes as i64)
         .bind(req.cipher.as_str())
         .bind(schema_version as i64)
-        .bind(&req.created_at)
-        .bind(&req.updated_at)
+        .bind(&created_at)
+        .bind(&updated_at)
         .bind(&now_str)
         .bind(&content_hash[..])
         .bind(&encrypted_summary_blob)
@@ -2016,10 +2062,9 @@ impl EncryptedChatHistoryStore {
                 }
             }
             out.push(session);
-            if out.len() >= limit.max(1) {
-                break;
-            }
         }
+        sort_sessions_newest_first(&mut out);
+        out.truncate(limit.max(1));
         Ok(out)
     }
 
@@ -2733,10 +2778,31 @@ fn rank_decrypted_candidates(
         b.bm25_score
             .partial_cmp(&a.bm25_score)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| {
+                parse_chat_timestamp(&b.updated_at).cmp(&parse_chat_timestamp(&a.updated_at))
+            })
     });
     hits.truncate(limit.max(1));
     hits
+}
+
+/// Order sessions by last activity, newest first.
+///
+/// Rows written before timestamps were stored canonically can mix `Z`,
+/// `+00:00` and different fractional precisions, so this compares parsed
+/// instants rather than strings. Rows whose `updated_at` does not parse sort
+/// last; ties fall back to `created_at` and then `session_id` so the order is
+/// deterministic.
+pub fn sort_sessions_newest_first(sessions: &mut [DecryptedChatSession]) {
+    sessions.sort_by(|a, b| {
+        let key = |s: &DecryptedChatSession| {
+            (
+                parse_chat_timestamp(&s.updated_at),
+                parse_chat_timestamp(&s.created_at),
+            )
+        };
+        key(b).cmp(&key(a)).then_with(|| a.session_id.cmp(&b.session_id))
+    });
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -3364,5 +3430,184 @@ mod tests {
             failed.last_error.as_deref(),
             Some("unauthenticated (-32003)")
         );
+    }
+
+    fn backfill_request(
+        conv_id: &str,
+        created_at: &str,
+        updated_at: &str,
+    ) -> UpsertChatSessionRequest {
+        UpsertChatSessionRequest {
+            session_id: format!("gemini:work:{conv_id}"),
+            provider: "gemini".to_string(),
+            profile_name: "work".to_string(),
+            provider_conversation_id: Some(conv_id.to_string()),
+            origin: ChatOrigin::Human {
+                surface: ChatSurface::Backfill,
+            },
+            cipher: ChatAeadCipher::Aes256Gcm,
+            created_at: created_at.to_string(),
+            updated_at: updated_at.to_string(),
+            payload: ChatConversationPayload {
+                title: format!("Conversation {conv_id}"),
+                provider_url: None,
+                model: None,
+                turns: sample_turns(),
+                extra_metadata: BTreeMap::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn test_chat_timestamp_normalization() {
+        assert_eq!(
+            normalize_chat_timestamp("2026-10-16T03:58:07.752867+00:00"),
+            "2026-10-16T03:58:07.752Z"
+        );
+        assert_eq!(
+            normalize_chat_timestamp("2025-01-31T00:59:08.001781Z"),
+            "2025-01-31T00:59:08.001Z"
+        );
+        assert_eq!(
+            normalize_chat_timestamp("2026-10-16T05:00:00+02:00"),
+            "2026-10-16T03:00:00.000Z"
+        );
+        // Unparseable input is preserved rather than dropped.
+        assert_eq!(normalize_chat_timestamp("yesterday"), "yesterday");
+        assert!(parse_chat_timestamp("").is_none());
+    }
+
+    /// A forced re-backfill must replace wrong (backfill-time) timestamps with
+    /// the provider's, keep an `AgentAsk` origin, and every list must come
+    /// back newest-first by real last activity even when stored strings mix
+    /// offsets and precisions.
+    #[tokio::test]
+    async fn test_upsert_repairs_timestamps_and_lists_newest_first() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::generate(),
+        )
+        .await
+        .unwrap();
+
+        // First backfill wrote the time the backfill ran for every row.
+        let backfill_time = "2026-10-16T03:58:07.752867+00:00";
+        for conv in ["c_old", "c_mid", "c_new"] {
+            store
+                .upsert_session(&backfill_request(conv, backfill_time, backfill_time))
+                .await
+                .unwrap();
+        }
+        // An agent consultation of the same provider conversation `c_mid`.
+        sqlx::query("UPDATE chat_sessions SET origin_kind = 'agent_ask' WHERE session_id = ?")
+            .bind("gemini:work:c_mid")
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        // Forced re-backfill with the provider's real times, in mixed formats.
+        store
+            .upsert_session(&backfill_request(
+                "c_old",
+                "2025-01-02T10:00:00.000001Z",
+                "2025-01-03T10:00:00.5Z",
+            ))
+            .await
+            .unwrap();
+        store
+            .upsert_session(&backfill_request(
+                "c_mid",
+                "2026-03-01T09:00:00+00:00",
+                "2026-03-01T12:00:00+02:00",
+            ))
+            .await
+            .unwrap();
+        store
+            .upsert_session(&backfill_request(
+                "c_new",
+                "2026-09-30T08:00:00Z",
+                "2026-10-01T08:00:00Z",
+            ))
+            .await
+            .unwrap();
+
+        let old = store.get_session("gemini:work:c_old").await.unwrap().unwrap();
+        assert_eq!(old.created_at, "2025-01-02T10:00:00.000Z");
+        assert_eq!(old.updated_at, "2025-01-03T10:00:00.500Z");
+
+        let mid = store.get_session("gemini:work:c_mid").await.unwrap().unwrap();
+        assert_eq!(mid.created_at, "2026-03-01T09:00:00.000Z");
+        assert_eq!(mid.updated_at, "2026-03-01T10:00:00.000Z");
+        assert!(
+            matches!(mid.origin, ChatOrigin::AgentAsk { .. }),
+            "backfill must not reclassify an agent_ask session: {:?}",
+            mid.origin
+        );
+
+        let listed = store
+            .list_sessions(SessionKindFilter::All, ChatOriginFilter::All, None, 10)
+            .await
+            .unwrap();
+        let order: Vec<&str> = listed.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(
+            order,
+            vec![
+                "gemini:work:c_new",
+                "gemini:work:c_mid",
+                "gemini:work:c_old"
+            ]
+        );
+
+        // Truncation keeps the newest rows, not the first rows scanned.
+        let top = store
+            .list_sessions(SessionKindFilter::All, ChatOriginFilter::All, None, 1)
+            .await
+            .unwrap();
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].session_id, "gemini:work:c_new");
+    }
+
+    #[test]
+    fn test_sort_sessions_newest_first_handles_mixed_formats() {
+        let make = |id: &str, updated_at: &str| DecryptedChatSession {
+            session_id: id.to_string(),
+            provider: "claude".to_string(),
+            profile_name: "default".to_string(),
+            provider_conversation_id: None,
+            origin: ChatOrigin::Human {
+                surface: ChatSurface::Backfill,
+            },
+            cipher: ChatAeadCipher::Aes256Gcm,
+            turn_count: 0,
+            uncompressed_bytes: 0,
+            compressed_bytes: 0,
+            created_at: updated_at.to_string(),
+            updated_at: updated_at.to_string(),
+            summary: ChatSessionSummary {
+                title: String::new(),
+                preview_snippet: String::new(),
+                model: None,
+                tags: Vec::new(),
+            },
+            payload: ChatConversationPayload {
+                title: String::new(),
+                provider_url: None,
+                model: None,
+                turns: Vec::new(),
+                extra_metadata: BTreeMap::new(),
+            },
+        };
+        // Text order would put "+00:00" after "Z" within the same second and
+        // rank "2026-10-16T03:00:00+02:00" (01:00 UTC) above 02:00 UTC.
+        let mut sessions = vec![
+            make("a", "2026-10-16T03:00:00+02:00"),
+            make("b", "2026-10-16T02:00:00.000Z"),
+            make("c", "not a date"),
+            make("d", "2026-10-16T02:00:00.500000+00:00"),
+        ];
+        sort_sessions_newest_first(&mut sessions);
+        let order: Vec<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(order, vec!["d", "b", "a", "c"]);
     }
 }

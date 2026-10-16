@@ -88,6 +88,11 @@ import {
   detectAutomationBrowserRuntime,
   isSupportedAutomationBrowserRuntime,
 } from './browser-automation/adapters';
+import {
+  assignExchangeTimesToTurns,
+  fetchGeminiExchangeTimes,
+} from './browser-automation/adapters/gemini/history-rpc';
+import { applySidebarRankTimes } from './browser-automation/backfill-times';
 
 // ============================================================================
 // JSON-RPC 2.0 Types
@@ -1593,6 +1598,7 @@ export class AutomationRpcServer {
       url: string;
       createdAt?: string;
       updatedAt?: string;
+      timestampSource?: 'sidebar_rank';
       model?: string;
       workspaceId?: string;
       turns: Array<{
@@ -1643,6 +1649,8 @@ export class AutomationRpcServer {
         url: string;
         createdAt?: string;
         updatedAt?: string;
+        /** Set when the times are approximate (see `applySidebarRankTimes`). */
+        timestampSource?: 'sidebar_rank';
         model?: string;
         workspaceId?: string;
         turns: ExtractedTurn[];
@@ -2578,6 +2586,11 @@ export class AutomationRpcServer {
         updatedAt: t.updatedAt ? t.updatedAt.toISOString() : undefined,
       }));
 
+      // When the provider exposed no times at all, keep the sidebar's recency
+      // order (newest first) as approximate times one second apart below the
+      // sync time, flagged so the store never lets them overwrite real times.
+      const approximateTimes = applySidebarRankTimes(discoveredThreads, new Date());
+
       const targets = discoveredThreads.filter(t => !skipSet.has(t.id)).slice(0, maxThreads);
       const extractedThreads: ExtractedThread[] = [];
 
@@ -2605,11 +2618,37 @@ export class AutomationRpcServer {
             }
           }
 
+          let createdAt: string | undefined;
+          let updatedAt = target.updatedAt;
+          if (req.provider === 'gemini') {
+            // Gemini's page has no visible dates; its read RPC has one time per
+            // exchange. The oldest is the creation time, and per-turn times are
+            // attached when the extracted turns line up with the exchanges.
+            const exchangeTimes = await fetchGeminiExchangeTimes(frame, target.id).catch(
+              () => [] as (Date | undefined)[],
+            );
+            const known = exchangeTimes.filter((d): d is Date => d !== undefined);
+            if (known.length > 0) {
+              createdAt = new Date(Math.min(...known.map(d => d.getTime()))).toISOString();
+              const newest = new Date(Math.max(...known.map(d => d.getTime()))).toISOString();
+              if (approximateTimes || !updatedAt || newest > updatedAt) updatedAt = newest;
+            }
+            const perTurn = assignExchangeTimesToTurns(
+              turns.map(t => t.role),
+              exchangeTimes,
+            );
+            perTurn?.forEach((ts, i) => {
+              if (ts) turns[i].timestamp = ts;
+            });
+          }
+
           extractedThreads.push({
             id: target.id,
             title: title || target.id,
             url: target.url || frame.url(),
-            updatedAt: target.updatedAt,
+            createdAt,
+            updatedAt,
+            timestampSource: approximateTimes && !createdAt ? 'sidebar_rank' : undefined,
             turns,
             markdown: md,
           });

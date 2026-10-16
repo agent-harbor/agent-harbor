@@ -33,6 +33,7 @@
  */
 
 import type { Frame } from 'playwright';
+import { listGeminiConversations, mergeGeminiConversationTimes } from './history-rpc.js';
 import { ChatServiceAdapter, MessageRole, ChatSession } from '../base-adapter.js';
 import type { Selector, SelectorBuilder } from '../selector.js';
 import {
@@ -1340,6 +1341,14 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
       return out;
     });
 
+    // The sidebar shows no dates; the web app's own listing RPC has each
+    // conversation's last-activity time (see ./history-rpc.ts).
+    const rpcListed = await listGeminiConversations(frame, targetLimit).catch(() => []);
+
+    if (scraped.length === 0 && rpcListed.length > 0) {
+      return mergeGeminiConversationTimes([], rpcListed, options?.limit);
+    }
+
     if (scraped.length === 0) {
       const diag = await frame
         .evaluate(() => {
@@ -1397,7 +1406,11 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
       );
     }
 
-    return this.finalizeThreadSummaries(scraped, options);
+    return mergeGeminiConversationTimes(
+      this.finalizeThreadSummaries(scraped, options),
+      rpcListed,
+      options?.limit,
+    );
   }
 
   /**

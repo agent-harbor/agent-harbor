@@ -36,6 +36,7 @@
  */
 
 import { answerOwnedQuestion } from '../../../lib/answer-owned-question';
+import { formatLastActivity, sortByLastActivity } from '../../../lib/chat-history-time';
 import {
   Show,
   For,
@@ -1290,7 +1291,10 @@ function TaskDetailsPageInner() {
 
   const sidebarChatHistoryItems = createMemo((): ChatHistorySessionItemDto[] => {
     if (sidebarKindFilter() === 'coding') return [];
-    return unifiedSidebarSessions().filter(item => item.sessionKind === 'chat');
+    const chats = unifiedSidebarSessions().filter(item => item.sessionKind === 'chat');
+    // Browse newest conversation first by its real last activity; a keyword
+    // search keeps the server's relevance order.
+    return sidebarSearchQuery().trim().length > 0 ? chats : sortByLastActivity(chats);
   });
 
   const diffTarget = createMemo(() => {
@@ -2571,6 +2575,18 @@ function TaskDetailsPageInner() {
                           >
                             {chatItem.provider}
                           </span>
+                          <Show when={formatLastActivity(chatItem.updatedAt)}>
+                            {label => (
+                              <time
+                                class="ml-auto flex-shrink-0 font-mono text-[10px] text-muted"
+                                dateTime={chatItem.updatedAt}
+                                title={`Last activity ${new Date(chatItem.updatedAt).toLocaleString()}`}
+                                data-testid={`chat-history-sidebar-updated-${chatItem.id}`}
+                              >
+                                {label()}
+                              </time>
+                            )}
+                          </Show>
                         </div>
                         <Show when={accountLabel()}>
                           <div
