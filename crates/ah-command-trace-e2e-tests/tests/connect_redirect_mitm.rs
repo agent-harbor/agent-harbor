@@ -96,6 +96,7 @@ async fn shim_redirects_https_child_to_raw_tls_mitm_and_local_upstream() {
         credential_broker: None,
         request_record_tee: None,
         capture_attribution: Default::default(),
+        account_cache: Default::default(),
         task_tracker: None,
     })
     .await

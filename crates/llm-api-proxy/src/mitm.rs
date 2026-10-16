@@ -60,6 +60,10 @@ use tokio_util::task::TaskTracker;
 
 use ah_config_types::secret_shielding::SecretShieldMode;
 
+use crate::account_cache::{
+    AccountCacheLedger, AccountCredentialRewriter, ActiveAccountCredential, ObservedExchange,
+    ResolvedCredential, RewrittenHeaders,
+};
 use crate::notification_socket::{
     ExpectedEventData, ExpectedEventRequest, LlmApiCallCache, LlmApiCallData,
 };
@@ -116,6 +120,74 @@ impl CaptureAttribution {
             task_id: read("AH_TASK_ID"),
             credential_account: read("AH_CREDENTIAL_ACCOUNT"),
         }
+    }
+}
+
+/// Account-bound credential rewriting and the account-attributed prompt-cache
+/// ledger (RAR1; see [`crate::account_cache`]). `Default` does neither: the
+/// agent's own headers are forwarded and nothing is recorded.
+#[derive(Debug, Clone, Default)]
+pub struct AccountCacheCapture {
+    /// Replaces the account-bound headers of every forwarded request with the
+    /// active credential profile's.
+    pub rewriter: Option<Arc<AccountCredentialRewriter>>,
+    /// Appends one record per inference exchange, attributed to the
+    /// credential that served it.
+    pub ledger: Option<Arc<AccountCacheLedger>>,
+}
+
+impl AccountCacheCapture {
+    /// The headers to forward upstream and the credential they carry.
+    fn rewrite(&self, headers: &[(String, String)]) -> Result<RewrittenHeaders> {
+        match &self.rewriter {
+            Some(rewriter) => rewriter.rewrite(headers),
+            None => Ok((headers.to_vec(), None)),
+        }
+    }
+}
+
+/// One finished inference exchange, for [`record_account_cache_exchange`].
+struct AccountCacheExchange<'a> {
+    capture: &'a MitmCapture,
+    active: Option<&'a ActiveAccountCredential>,
+    forwarded_headers: &'a [(String, String)],
+    request_body: &'a [u8],
+    response_body: &'a [u8],
+    retry_after: Option<&'a str>,
+}
+
+/// Append an inference exchange to the account cache ledger, when one is
+/// configured. The credential is the rewriter's active profile, else the
+/// launcher's account, else a redacted fingerprint of the headers that were
+/// actually forwarded.
+fn record_account_cache_exchange(
+    context: &MitmProxyContext,
+    inference_endpoint: bool,
+    exchange: AccountCacheExchange<'_>,
+) {
+    let Some(ledger) = context.account_cache.ledger.as_ref().filter(|_| inference_endpoint) else {
+        return;
+    };
+    let attribution = &context.cost_capture.attribution;
+    let credential = ResolvedCredential::resolve(
+        exchange.active,
+        attribution.credential_account.as_deref(),
+        exchange.forwarded_headers,
+    );
+    let session_id = attribution.ah_session_id.as_deref().unwrap_or("mitm-capture");
+    if let Err(error) = ledger.record(ObservedExchange {
+        session_id,
+        credential: &credential,
+        origin_host: &exchange.capture.origin_host,
+        method: &exchange.capture.method,
+        path: &exchange.capture.path,
+        status: exchange.capture.status,
+        request_body: exchange.request_body,
+        response_body: exchange.response_body,
+        retry_after: exchange.retry_after,
+        latency_ms: exchange.capture.timing.latency_ms,
+    }) {
+        tracing::warn!(%error, "failed to append the account cache affinity ledger");
     }
 }
 
@@ -256,6 +328,10 @@ pub struct TlsMitmConfig {
     /// session, task and credentials account stamped on every `LlmApiCall`.
     /// `Default` attributes nothing, which is what in-process tests want.
     pub capture_attribution: CaptureAttribution,
+    /// Account-bound credential rewriting and the account cache-affinity
+    /// ledger (RAR1). `Default` forwards the agent's headers and records
+    /// nothing.
+    pub account_cache: AccountCacheCapture,
     /// Optional task tracker that owns the per-connection MITM handler
     /// tasks. The caller can `tracker.close()` + `tracker.wait()` after
     /// aborting the accept loop to drain any in-flight TLS exchanges,
@@ -436,6 +512,7 @@ pub struct TlsMitmProxy {
     credential_broker: Option<CredentialBrokerRelay>,
     request_record_tee: Option<RequestRecordTee>,
     cost_capture: Arc<CostCapture>,
+    account_cache: AccountCacheCapture,
     task_tracker: Option<TaskTracker>,
 }
 
@@ -523,6 +600,7 @@ impl TlsMitmProxy {
             credential_broker: config.credential_broker,
             request_record_tee: config.request_record_tee,
             cost_capture: Arc::new(CostCapture::new(config.capture_attribution)),
+            account_cache: config.account_cache,
             task_tracker: config.task_tracker,
         })
     }
@@ -556,6 +634,7 @@ impl TlsMitmProxy {
                 credential_broker: self.credential_broker,
                 request_record_tee: self.request_record_tee.clone(),
                 cost_capture: self.cost_capture.clone(),
+                account_cache: self.account_cache.clone(),
             };
 
             let connection_task = async move {
@@ -785,6 +864,7 @@ struct MitmProxyContext {
     credential_broker: Option<CredentialBrokerRelay>,
     request_record_tee: Option<RequestRecordTee>,
     cost_capture: Arc<CostCapture>,
+    account_cache: AccountCacheCapture,
 }
 
 /// Issue a server certificate from local CA PEM material.
@@ -885,11 +965,28 @@ where
         }
     };
 
+    // RAR1: present the active account's credential material in place of the
+    // agent's account-bound headers. A rewrite that cannot be applied (an
+    // active-account file naming an unknown profile) fails the request closed
+    // rather than forwarding the agent's own credential.
+    let (forwarded_headers, active_credential) =
+        match context.account_cache.rewrite(&request.headers) {
+            Ok(rewritten) => rewritten,
+            Err(error) => {
+                write_error_response(
+                    stream,
+                    502,
+                    &format!("Account Credential Rewrite Failed: {error}"),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
     let mut builder = upstream_request_builder(
         &context.http_client,
         &request.method,
         upstream_url.clone(),
-        request.headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
+        forwarded_headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
         context.credential_broker.as_ref(),
     )?;
     if !request_body.is_empty() {
@@ -945,6 +1042,7 @@ where
     }
     let status = response.status();
     let headers = response.headers().clone();
+    let retry_after = retry_after_header(&headers);
     let mut plaintext_response_body = match &plaintext_exchange {
         Some(exchange) => Some(
             exchange
@@ -1001,6 +1099,18 @@ where
             Some(&context.cost_capture),
         );
     }
+    record_account_cache_exchange(
+        &context,
+        inference_endpoint,
+        AccountCacheExchange {
+            capture: &capture,
+            active: active_credential.as_ref(),
+            forwarded_headers: &forwarded_headers,
+            request_body: &request_body,
+            response_body: &response_summary,
+            retry_after: retry_after.as_deref(),
+        },
+    );
 
     // Tee the shielded request into the single consolidated RequestRecorder so
     // this transparent path refreshes the same corpus the mock path does.
@@ -1117,11 +1227,31 @@ async fn handle_h2_request(
         }
     };
 
+    // RAR1: see the HTTP/1.1 path.
+    let (forwarded_headers, active_credential) =
+        match context.account_cache.rewrite(&request_headers) {
+            Ok(rewritten) => rewritten,
+            Err(error) => {
+                let body = format!("Account Credential Rewrite Failed: {error}");
+                let response_head = http::Response::builder()
+                    .status(502)
+                    .header(http::header::CONTENT_LENGTH, body.len())
+                    .body(())
+                    .context("build h2 rewrite-failure response head")?;
+                let mut send_stream = respond
+                    .send_response(response_head, false)
+                    .context("send h2 rewrite-failure response head")?;
+                send_stream
+                    .send_data(Bytes::from(body.into_bytes()), true)
+                    .context("send h2 rewrite-failure response body")?;
+                return Ok(());
+            }
+        };
     let mut builder = upstream_request_builder(
         &context.http_client,
         &method,
         upstream_url.clone(),
-        request_headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
+        forwarded_headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
         context.credential_broker.as_ref(),
     )?;
     if !request_body.is_empty() {
@@ -1174,6 +1304,7 @@ async fn handle_h2_request(
     }
     let status = response.status();
     let headers = response.headers().clone();
+    let retry_after = retry_after_header(&headers);
     let mut response_builder = http::Response::builder().status(status.as_u16());
     for (name, value) in &headers {
         if should_forward_response_header(name.as_str()) {
@@ -1235,6 +1366,18 @@ async fn handle_h2_request(
             Some(&context.cost_capture),
         );
     }
+    record_account_cache_exchange(
+        &context,
+        inference_endpoint,
+        AccountCacheExchange {
+            capture: &capture,
+            active: active_credential.as_ref(),
+            forwarded_headers: &forwarded_headers,
+            request_body: &request_body,
+            response_body: &response_summary,
+            retry_after: retry_after.as_deref(),
+        },
+    );
 
     // Tee the shielded request into the single consolidated RequestRecorder. This
     // handler runs in a per-stream task; the recorder's internal write-lock
@@ -1322,7 +1465,22 @@ where
 {
     let path = request.target.clone();
     let ws_url = websocket_url_for_upstream(upstream_url.clone())?;
-    let client_request = upstream_websocket_request(&ws_url, &request.headers)?;
+    // RAR1: the upgrade request carries the account identity for the whole
+    // socket, so the rewrite applies here exactly as on the HTTP paths.
+    let (forwarded_headers, active_credential) =
+        match context.account_cache.rewrite(&request.headers) {
+            Ok(rewritten) => rewritten,
+            Err(error) => {
+                write_error_response(
+                    stream,
+                    502,
+                    &format!("Account Credential Rewrite Failed: {error}"),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+    let client_request = upstream_websocket_request(&ws_url, &forwarded_headers)?;
     ensure_rustls_crypto_provider();
     let (mut upstream_ws, _upstream_response) =
         connect_async(client_request).await.context("connect upstream websocket")?;
@@ -1451,6 +1609,11 @@ where
                     );
                     if websocket_response_completed(&message) {
                         let completed_payload = websocket_payload_bytes(&message);
+                        let turn_request = if latest_request_payload.is_empty() {
+                            &request_summary
+                        } else {
+                            &latest_request_payload
+                        };
                         emit_websocket_llm_api_call(
                             context.event_tx.as_ref(),
                             &origin_host,
@@ -1458,13 +1621,32 @@ where
                             &path,
                             request_body_bytes,
                             response_body_bytes,
-                            if latest_request_payload.is_empty() {
-                                &request_summary
-                            } else {
-                                &latest_request_payload
-                            },
+                            turn_request,
                             &completed_payload,
                             Some(&context.cost_capture),
+                        );
+                        // One `response.completed` is one served turn: ledger
+                        // it as a 200 exchange of this socket.
+                        record_account_cache_exchange(
+                            &context,
+                            inference_endpoint,
+                            AccountCacheExchange {
+                                capture: &MitmCapture {
+                                    origin_host: origin_host.clone(),
+                                    upstream_url: ws_url.clone(),
+                                    method: request.method.clone(),
+                                    path: path.clone(),
+                                    status: reqwest::StatusCode::OK.as_u16(),
+                                    request_body_bytes: turn_request.len(),
+                                    response_body_bytes: completed_payload.len(),
+                                    timing: RequestTiming::default(),
+                                },
+                                active: active_credential.as_ref(),
+                                forwarded_headers: &forwarded_headers,
+                                request_body: turn_request,
+                                response_body: &completed_payload,
+                                retry_after: None,
+                            },
                         );
                     }
                 }
@@ -2229,6 +2411,14 @@ fn should_forward_response_header(name: &str) -> bool {
             | "transfer-encoding"
             | "upgrade"
     )
+}
+
+/// `Retry-After` of an upstream response, for the account cache ledger.
+fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned)
 }
 
 fn response_is_event_stream(headers: &reqwest::header::HeaderMap) -> bool {
@@ -5163,6 +5353,7 @@ mod tests {
             credential_broker: None,
             request_record_tee: None,
             cost_capture: Arc::new(CostCapture::new(CaptureAttribution::default())),
+            account_cache: AccountCacheCapture::default(),
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -5393,6 +5584,7 @@ mod tests {
             credential_broker: None,
             request_record_tee: None,
             cost_capture: Arc::new(CostCapture::new(CaptureAttribution::default())),
+            account_cache: AccountCacheCapture::default(),
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -7826,6 +8018,7 @@ data: [DONE]
             credential_broker: None,
             request_record_tee: None,
             cost_capture: Arc::new(CostCapture::new(CaptureAttribution::default())),
+            account_cache: AccountCacheCapture::default(),
         }
     }
 
@@ -7915,6 +8108,400 @@ data: [DONE]
                 panic!("strict mode must block an undecompressible gzip body");
             }
         }
+    }
+
+    /// RAR1: the raw TLS MITM, forwarding real HTTP over loopback to the
+    /// multi-account provider simulator, measures prompt-cache account
+    /// affinity end to end — A -> A control, A -> B cross-account switch by
+    /// header rewriting (and the refused Authorization-only rewrite), the
+    /// same-organization shared cache, and A -> (429, wait) -> A with TTL
+    /// expiry — and its ledger and summary attribute every turn to the
+    /// credential that was active for it.
+    #[tokio::test]
+    async fn test_mitm_two_account_cache_isolation_probe_end_to_end() {
+        use crate::account_cache::{
+            AccountCacheLedgerEntry, AccountCacheSummary, AccountCredentialProfile,
+            CredentialSource,
+        };
+        use crate::account_cache_simulator::{
+            FAULT_HEADER, RESET_SECONDS_HEADER, SimulatedCredential, SimulatorConfig,
+        };
+
+        let mut log = TestLog::new("mitm_two_account_cache_isolation_probe");
+        const PREFIX_TOKENS: u64 = 4096;
+        // The Codex subscription host: `/backend-api/codex/responses` is an inference
+        // endpoint only there (`is_known_llm_inference_endpoint`). The client resolves
+        // it to the loopback MITM, so nothing leaves the machine.
+        const HOST: &str = "chatgpt.com";
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        // The provider: four credentials in three cache partitions. Two
+        // ChatGPT subscription accounts (each its own partition, each bound to
+        // its `chatgpt-account-id`) and two API keys of ONE organization.
+        let credential =
+            |token: &str, account: &str, org: Option<&str>, partition: &str| SimulatedCredential {
+                token: token.to_string(),
+                account_id: account.to_string(),
+                organization: org.map(ToOwned::to_owned),
+                cache_partition: partition.to_string(),
+                require_account_header: org.is_none(),
+            };
+        let simulator = crate::account_cache_simulator::spawn(
+            SimulatorConfig {
+                ttl_seconds: 300,
+                min_cacheable_tokens: 1024,
+                time_scale: 0.0,
+                credentials: vec![
+                    credential("tok-a", "acct-a", None, "chatgpt:acct-a"),
+                    credential("tok-b", "acct-b", None, "chatgpt:acct-b"),
+                    credential("sk-org1-key1", "org1-key1", Some("org-1"), "org:org-1"),
+                    credential("sk-org1-key2", "org1-key2", Some("org-1"), "org:org-1"),
+                ],
+            },
+            "127.0.0.1:0".parse().expect("simulator addr"),
+        )
+        .await
+        .expect("spawn simulator");
+        log.record("simulator", &simulator.base_url());
+
+        // The credential profiles the MITM can switch between.
+        let profile =
+            |id: &str, fingerprint: &str, headers: &[(&str, &str)]| AccountCredentialProfile {
+                id: id.to_string(),
+                upstream_account_fingerprint: fingerprint.to_string(),
+                headers: headers.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect(),
+                rewrite_only: None,
+            };
+        let mut authorization_only = profile(
+            "codex-b-authorization-only",
+            "chatgpt:acct-b",
+            &[
+                ("authorization", "Bearer tok-b"),
+                ("chatgpt-account-id", "acct-b"),
+            ],
+        );
+        authorization_only.rewrite_only = Some(vec!["authorization".to_string()]);
+        let rewriter = Arc::new(
+            AccountCredentialRewriter::new(
+                vec![
+                    profile(
+                        "codex-a",
+                        "chatgpt:acct-a",
+                        &[
+                            ("authorization", "Bearer tok-a"),
+                            ("chatgpt-account-id", "acct-a"),
+                        ],
+                    ),
+                    profile(
+                        "codex-b",
+                        "chatgpt:acct-b",
+                        &[
+                            ("authorization", "Bearer tok-b"),
+                            ("chatgpt-account-id", "acct-b"),
+                        ],
+                    ),
+                    authorization_only,
+                    profile(
+                        "api-org1-key1",
+                        "org:org-1",
+                        &[
+                            ("authorization", "Bearer sk-org1-key1"),
+                            ("openai-organization", "org-1"),
+                        ],
+                    ),
+                    profile(
+                        "api-org1-key2",
+                        "org:org-1",
+                        &[
+                            ("authorization", "Bearer sk-org1-key2"),
+                            ("openai-organization", "org-1"),
+                        ],
+                    ),
+                ],
+                Some("codex-a".to_string()),
+                None,
+            )
+            .expect("rewriter"),
+        );
+        let ledger_path = temp.path().join("cache-affinity-ledger.jsonl");
+        let ledger = Arc::new(AccountCacheLedger::create(&ledger_path).expect("ledger"));
+
+        // The MITM: real TLS on a loopback port, routed to the simulator.
+        let mitm_ca = generate_ca("rar1-mitm-test-ca").expect("generate ca");
+        let (ca_cert_path, ca_key_path) = write_ca_to_dir(&mitm_ca, temp.path()).expect("write ca");
+        let (capture_tx, mut capture_rx) = broadcast::channel(32);
+        let mitm = TlsMitmProxy::bind(TlsMitmConfig {
+            listen_addr: "127.0.0.1:0".parse().expect("listen addr"),
+            ca_cert_path,
+            ca_key_path,
+            routes: HashMap::from([(
+                HOST.to_string(),
+                MitmRoute {
+                    upstream_base_url: simulator.base_url(),
+                    custom_backend_base_url: None,
+                },
+            )]),
+            upstream_ca_cert_path: None,
+            enable_http2: false,
+            capture_tx: Some(capture_tx),
+            event_tx: None,
+            request_shield_runtime: None,
+            response_rehydrator: None,
+            shield_event_tx: None,
+            pattern_event_tx: None,
+            allowlist: None,
+            plaintext_artifacts: None,
+            credential_broker: None,
+            request_record_tee: None,
+            capture_attribution: CaptureAttribution {
+                ah_session_id: Some("rar1-session".to_string()),
+                ..CaptureAttribution::default()
+            },
+            account_cache: AccountCacheCapture {
+                rewriter: Some(rewriter.clone()),
+                ledger: Some(ledger.clone()),
+            },
+            task_tracker: None,
+        })
+        .await
+        .expect("bind mitm");
+        let mitm_addr = mitm.local_addr().expect("mitm addr");
+        let mitm_task = tokio::spawn(mitm.run());
+        let client = reqwest::Client::builder()
+            .use_rustls_tls()
+            .http1_only()
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(
+                reqwest::Certificate::from_pem(mitm_ca.cert_pem.as_bytes()).expect("ca"),
+            )
+            .resolve(HOST, mitm_addr)
+            .build()
+            .expect("client");
+
+        // The agent is logged in as account A and replays one byte-identical
+        // 4096-token prefix every turn; only the question changes.
+        let prefix = (0..PREFIX_TOKENS).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ");
+        let mut turn_number = 0;
+        let mut turn = |fault: Option<&str>| {
+            turn_number += 1;
+            let mut request = client
+                .post(format!("https://{HOST}/backend-api/codex/responses"))
+                .header("authorization", "Bearer tok-a")
+                .header("chatgpt-account-id", "acct-a")
+                .json(&serde_json::json!({
+                    "model": "gpt-sim",
+                    "prompt_cache_key": "rar1-session",
+                    "input": [
+                        {"role": "developer", "content": prefix.clone()},
+                        {"role": "user", "content": format!("question {turn_number}")},
+                    ],
+                }));
+            if let Some(fault) = fault {
+                request = request.header(FAULT_HEADER, fault).header(RESET_SECONDS_HEADER, "120");
+            }
+            request.send()
+        };
+        let status = |response: reqwest::Result<reqwest::Response>| {
+            response.expect("send through mitm").status().as_u16()
+        };
+
+        // 1-2. A -> A control: cold write, then a read of the whole prefix.
+        assert_eq!(status(turn(None).await), 200);
+        assert_eq!(status(turn(None).await), 200);
+        // 3. Negative control: rewriting only Authorization leaves account A's
+        // chatgpt-account-id on account B's bearer, and the provider refuses it.
+        rewriter.switch_to(Some("codex-b-authorization-only")).expect("switch");
+        assert_eq!(status(turn(None).await), 403);
+        // 4. A -> B with every account-bound header rewritten: served, cold.
+        rewriter.switch_to(Some("codex-b")).expect("switch");
+        assert_eq!(status(turn(None).await), 200);
+        // 5-6. Two keys of one organization share the organization's cache.
+        rewriter.switch_to(Some("api-org1-key1")).expect("switch");
+        assert_eq!(status(turn(None).await), 200);
+        rewriter.switch_to(Some("api-org1-key2")).expect("switch");
+        assert_eq!(status(turn(None).await), 200);
+        // 7-8. Back on A: a 429, a 120-second wait-out, and A's prefix is still
+        // warm (TTL 300s, last used at turn 2 + 0s virtual).
+        rewriter.switch_to(Some("codex-a")).expect("switch");
+        assert_eq!(status(turn(Some("rate_limit")).await), 429);
+        simulator.advance_clock(120);
+        assert_eq!(status(turn(None).await), 200);
+        // 9. Past the lifetime the same account writes the prefix again.
+        simulator.advance_clock(301);
+        assert_eq!(status(turn(None).await), 200);
+
+        // Real HTTP over loopback: every exchange reached the simulator through
+        // the MITM.
+        let mut captures = Vec::new();
+        while let Ok(capture) = capture_rx.try_recv() {
+            captures.push(capture);
+        }
+        log.record("captures", &captures);
+        assert_eq!(captures.len(), 9, "{captures:#?}");
+        assert!(captures.iter().all(|c| c.upstream_url.starts_with(&simulator.base_url())));
+        let served = simulator.exchanges();
+        log.record("simulator_exchanges", &served);
+        assert_eq!(served.len(), 9);
+        let served_accounts: Vec<_> = served.iter().map(|e| e.account_id.as_deref()).collect();
+        assert_eq!(
+            served_accounts,
+            [
+                Some("acct-a"),
+                Some("acct-a"),
+                Some("acct-b"),
+                Some("acct-b"),
+                Some("org1-key1"),
+                Some("org1-key2"),
+                Some("acct-a"),
+                Some("acct-a"),
+                Some("acct-a"),
+            ]
+        );
+        assert_eq!(served[2].error.as_deref(), Some("AccountMismatch"));
+
+        // The ledger: one JSONL record per request/response pair.
+        let lines = std::fs::read_to_string(&ledger_path).expect("read ledger");
+        let entries: Vec<AccountCacheLedgerEntry> = lines
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("ledger line"))
+            .collect();
+        log.record("ledger", &entries);
+        assert!(entries.len() >= 8);
+        assert_eq!(entries.len(), 9);
+        assert_eq!(entries, ledger.entries());
+        let column =
+            |f: fn(&AccountCacheLedgerEntry) -> u64| entries.iter().map(f).collect::<Vec<_>>();
+        assert_eq!(
+            column(|e| u64::from(e.status)),
+            [200, 200, 403, 200, 200, 200, 429, 200, 200]
+        );
+        assert_eq!(
+            column(|e| e.cache_read_tokens),
+            [
+                0,
+                PREFIX_TOKENS,
+                0,
+                0,
+                0,
+                PREFIX_TOKENS,
+                0,
+                PREFIX_TOKENS,
+                0
+            ]
+        );
+        assert_eq!(
+            column(|e| e.cache_creation_tokens),
+            [
+                PREFIX_TOKENS,
+                0,
+                0,
+                PREFIX_TOKENS,
+                PREFIX_TOKENS,
+                0,
+                0,
+                0,
+                PREFIX_TOKENS
+            ]
+        );
+        // A -> A turn 2 read the prefix; cross-account A -> B turn 2 wrote it.
+        assert_eq!(entries[1].cache_read_tokens, 4096);
+        assert_eq!(entries[3].cache_read_tokens, 0);
+        assert_eq!(entries[3].cache_creation_tokens, 4096);
+        assert_eq!(entries[2].error_type.as_deref(), Some("AccountMismatch"));
+        assert_eq!(entries[2].rewritten_headers, ["authorization"]);
+        assert_eq!(
+            entries[3].rewritten_headers,
+            ["authorization", "chatgpt-account-id"]
+        );
+        assert_eq!(
+            entries[6].error_type.as_deref(),
+            Some("rate_limit_exceeded")
+        );
+        assert_eq!(entries[6].retry_after.as_deref(), Some("120"));
+        assert!(entries.iter().all(|e| e.session_id == "rar1-session"));
+        assert!(entries.iter().all(|e| e.credential_source == CredentialSource::Rewrite));
+        // Every turn replayed one identical cacheable prefix.
+        let prefix_fingerprint = entries[0].prefix_fingerprint.clone().expect("fingerprint");
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.prefix_fingerprint.as_ref() == Some(&prefix_fingerprint))
+        );
+
+        // Account attribution: the switch to B and to the organization are
+        // cold resets; the same-organization key switch and the return to A
+        // (whose partition is still warm) are switches without a reset.
+        let switched = entries.iter().map(|e| e.account.account_switched).collect::<Vec<_>>();
+        let cold = entries
+            .iter()
+            .map(|e| e.account.cross_account_cache_cold_reset)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            switched,
+            [false, false, true, true, true, true, true, true, false]
+        );
+        assert_eq!(
+            cold,
+            [false, false, false, true, true, false, false, false, false]
+        );
+        assert_eq!(
+            entries[3].account.previous_account_id.as_deref(),
+            Some("codex-a")
+        );
+        assert_eq!(
+            entries[3].account.abandoned_warm_prefix_tokens,
+            PREFIX_TOKENS
+        );
+        assert_eq!(
+            entries[5].account.previous_account_id.as_deref(),
+            Some("api-org1-key1")
+        );
+        assert_eq!(
+            entries[7].account.expected_warm_prefix_tokens,
+            PREFIX_TOKENS
+        );
+
+        // The summary attributes each turn to the credential active for it.
+        let summary_path = temp.path().join("cache-affinity-summary.json");
+        let written = ledger.write_summary(&summary_path).expect("write summary");
+        let summary: AccountCacheSummary =
+            serde_json::from_slice(&std::fs::read(&summary_path).expect("read summary"))
+                .expect("parse summary");
+        assert_eq!(summary, written);
+        log.record("summary", &summary);
+        let credential_ids =
+            summary.turns.iter().map(|t| t.credential_id.as_str()).collect::<Vec<_>>();
+        assert_eq!(
+            credential_ids,
+            [
+                "codex-a",
+                "codex-a",
+                "codex-b-authorization-only",
+                "codex-b",
+                "api-org1-key1",
+                "api-org1-key2",
+                "codex-a",
+                "codex-a",
+                "codex-a",
+            ]
+        );
+        let codex_a = &summary.credentials["codex-a"];
+        assert_eq!((codex_a.turns, codex_a.successful_turns), (5, 4));
+        assert_eq!(codex_a.cache_read_tokens, 2 * PREFIX_TOKENS);
+        assert_eq!(codex_a.cache_creation_tokens, 2 * PREFIX_TOKENS);
+        assert_eq!(codex_a.statuses.get(&429), Some(&1));
+        assert_eq!(
+            summary.credentials["codex-b-authorization-only"].statuses.get(&403),
+            Some(&1)
+        );
+        assert_eq!(
+            summary.credentials["api-org1-key2"].cache_read_tokens,
+            PREFIX_TOKENS
+        );
+        assert_eq!(summary.account_switches, 4);
+        assert_eq!(summary.cross_account_cold_resets, 2);
+
+        mitm_task.abort();
     }
 }
 

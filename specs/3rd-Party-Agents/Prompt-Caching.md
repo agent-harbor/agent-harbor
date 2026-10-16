@@ -92,6 +92,18 @@ Sources: <https://ai.google.dev/gemini-api/docs/caching>,
   `expireTime`
   (<https://ai.google.dev/gemini-api/docs/generate-content/caching>).
 
+### xAI
+
+Sources: <https://docs.x.ai/developers/advanced-api-usage/prompt-caching/>,
+<https://docs.x.ai/developers/pricing> (both 2026-10-16).
+
+- Automatic prefix caching, "stored per-server": `x-grok-conv-id` (Chat) or
+  `prompt_cache_key` (Responses) routes one conversation to one server. No TTL is
+  stated; entries "can be evicted at any time".
+- Usage: `usage.prompt_tokens_details.cached_tokens` (Chat),
+  `usage.input_tokens_details.cached_tokens` (Responses); no write field, no write
+  surcharge. Cached input has its own per-model price (0.15–0.25× input).
+
 ## Cache Lifetime by Surface
 
 What a session pays for its next turn depends on whether its cached prefix is still
@@ -294,11 +306,14 @@ thread ID does not change the request prefix, but no fork keeps the parent's cac
 key on that version. Item 3 (whether a fork taken on a later day re-emits the
 date) is not exercised by the fork tests, which run within one day.
 
-## Per-Account Prompt-Cache Isolation and Empirical MITM Research Protocol ☐
+## Per-Account Prompt-Cache Isolation and Empirical MITM Research Protocol
 
-> **Status:** ☐ Planned (`RAR1` in
-> [`2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org`](../../milestones/2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org)).
-> Serves: [`RAR-AREQ6`](../Credentials-Management.md#authoritative-requirements).
+> **Status:** Implemented (`RAR1` in
+> [`2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org`](../../milestones/2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org)):
+> documentation audit 2026-10-16, probe and telemetry landed, simulator findings
+> recorded below; real-account measurements pending accounts (see
+> [Empirical Findings](#empirical-findings-2026-10-16)).
+> Serves: [`RAR-AREQ6`, `RAR-AREQ7`](../Credentials-Management.md#authoritative-requirements).
 
 When an operator has multiple accounts for the same provider (for example, two
 Claude Pro/Max subscription accounts, two ChatGPT Plus/Pro accounts on
@@ -310,69 +325,169 @@ the prompt cache and incurs a full cold-cache write penalty.
 
 ### Upstream Documentation Baseline vs. Subscription Reality
 
-| Provider / Surface                                             | Upstream documented cache isolation boundary                                                                                                     | Subscription / OAuth empirical question to verify via MITM                                                                                                                                                                               |
-| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Anthropic Messages API (`api.anthropic.com`)                   | Per workspace on the Claude API; never shared across organizations. Write: 1.25× (5m) / 2× (1h); Read: 0.1×.                                     | Confirm two API keys in different workspaces isolate caches (`cache_creation_input_tokens > 0`, `cache_read_input_tokens == 0` on key $B$), while two keys in the same workspace share.                                                  |
-| Claude Code Subscription (`claudeAiOauth`)                     | Claude Code docs state subscriptions use the same prompt cache and return `cache_creation_input_tokens` / `cache_read_input_tokens`.             | Verify whether two individual Claude Pro/Max accounts (or two seats in the same Team/Enterprise org) isolate or share prompt caches when replaying a byte-identical prefix through `raw-tls-mitm-launch`.                                |
-| OpenAI API (`api.openai.com/v1/responses`)                     | Per organization; never shared across organizations. Automatic ≥1,024 tokens; `prompt_cache_key` routing hint. Write: 1.25× or free; Read: 0.1×. | Confirm whether switching between keys in different orgs drops `usage.input_tokens_details.cached_tokens` to `0` on the second request, while two keys in the same org share.                                                            |
-| Codex ChatGPT Plan (`chatgpt.com/backend-api/codex/responses`) | Plan-side cache retention and cross-account isolation are undocumented upstream; responses include `cached_tokens`.                              | Verify via MITM whether replaying an identical conversation prefix + `prompt_cache_key` across two ChatGPT accounts (`chatgpt-account-id` + bearer $A \to B$) produces `cached_tokens == 0` on account $B$ vs. a cache hit on $A \to A$. |
-| Google Gemini (`generativelanguage` / `cloudcode-pa`)          | Implicit caching ≥2,048–4,096 tokens (`cachedContentTokenCount`); explicit `CachedContent` resource is project/account-scoped.                   | Verify whether two Gemini API keys or two `oauth-personal` accounts share or isolate implicit prefix caches.                                                                                                                             |
-| xAI / Grok (`api.x.ai` / `cli-chat-proxy.grok.com`)            | OpenAI-compatible `cached_tokens` reporting on supported models.                                                                                 | Verify via MITM whether `cached_tokens` is isolated per xAI account / OAuth bearer.                                                                                                                                                      |
+Audited 2026-10-16 against each provider's own documentation (every page below
+was fetched and read on that date). Quotes are verbatim; "not documented" means
+the page set was read and says nothing on the point.
+
+| Provider / Surface                                                                                | Documented cache isolation boundary                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | TTL / lifetime                                                                                                                                                                                                                              | Minimum prefix                                                                                                                                                                                                     | Cache usage fields                                                                                                                                                                                 | Price vs. base input                                                                                                                       | Left open by the docs (probe question)                                                                                                                                                                     |
+| ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Anthropic Messages API (`api.anthropic.com`)                                                      | "Caches are isolated per workspace, ensuring data separation between workspaces within the same organization" (Claude API, Claude Platform on AWS, Microsoft Foundry); "Bedrock and Google Cloud maintain organization-level cache isolation"; "Different organizations never share caches, even if they use identical prompts." [1] The workspace a key resolved to is returned in the `anthropic-workspace-id` response header [2]. The date isolation moved from organization to workspace is not on the page or in the release notes. | 5 min default, "refreshed for no additional cost each time the cached content is used"; `"ttl": "1h"` optional (no beta header needed [2]); measured "from the start of the request that writes or reads the cache entry" [1]               | 512 (Fable/Mythos 5.x, Opus 5/5.5, Sonnet 5.5, Haiku 5.5); 1,024 (Opus 4.8, Sonnet 5, Sonnet 4.x, Opus 4/4.1); 2,048 (Opus 4.7, Haiku 3.5); 4,096 (Opus 4.5/4.6, Haiku 4.5); shorter prompts silently uncached [1] | `cache_creation_input_tokens`, `cache_read_input_tokens`, `cache_creation.ephemeral_5m_input_tokens` / `ephemeral_1h_input_tokens` (their sum equals `cache_creation_input_tokens`) [1]            | write 1.25× (5 min) / 2× (1 h); read 0.1× (0.05× Opus 5.5 / Sonnet 5.5; 0.025× Fable 5.1 / Mythos 5.1) [1]                                 | Two keys in one workspace share; two workspaces do not — documented. Probe: confirm both on the wire.                                                                                                      |
+| Claude Code subscription (`claudeAiOauth`)                                                        | "Caches are isolated between organizations, and on some providers, between workspaces within an organization. Within those boundaries, any two requests with the same model and prefix read the same cache"; for API key or subscription "the cache lives in Anthropic's infrastructure" [3]                                                                                                                                                                                                                                              | Claude Code "requests the one-hour TTL only on a Claude subscription within your plan's included usage"; 5 min once usage credits apply, for API keys, and for subagents [3]                                                                | as API                                                                                                                                                                                                             | as API                                                                                                                                                                                             | as API (subscription traffic is plan quota, priced here as API-equivalent)                                                                 | Which organization/workspace an individual Pro/Max seat maps to is **not documented**: whether two personal subscriptions, or two seats of one Team/Enterprise org, share a cache is the probe's question. |
+| OpenAI API (`api.openai.com/v1/responses`, `/v1/chat/completions`)                                | "Caches are not shared across organizations and cannot be reused across regional processing boundaries"; within an organization routing depends on load, a prefix hash and `prompt_cache_key` [4]. Sharing across **projects or API keys of one organization is not documented**.                                                                                                                                                                                                                                                         | GPT-5.6+: `prompt_cache_options.ttl`, only value `30m` (default), refreshed on reuse; earlier models: `prompt_cache_retention` `in_memory` ("around 5 to 10 minutes of inactivity, up to one hour") or `24h` (default for non-ZDR orgs) [4] | 1,024 tokens (GPT-5.6+); earlier models round `cached_tokens` down to multiples of 128 [4]                                                                                                                         | Responses `usage.input_tokens_details.cached_tokens` and `cache_write_tokens` [4]; Chat Completions `usage.prompt_tokens_details.cached_tokens` [5] and `cache_write_tokens` (openai-python types) | write 1.25× on GPT-5.6+, no write charge before; reads "discounted up to 95%" (model table) [4]                                            | Probe: same-org keys/projects share? (expected yes, undocumented); cross-org isolated (documented).                                                                                                        |
+| Codex ChatGPT plan (`chatgpt.com/backend-api/codex/responses`)                                    | **Not documented** (isolation and TTL); Codex credit billing lists "Cached input tokens" rates and "has no separate cache-write charge" [6]                                                                                                                                                                                                                                                                                                                                                                                               | not documented                                                                                                                                                                                                                              | not documented                                                                                                                                                                                                     | `cached_tokens` (Responses shape)                                                                                                                                                                  | credits table [6]                                                                                                                          | Probe: replay one prefix + `prompt_cache_key` across two ChatGPT accounts (`chatgpt-account-id` + bearer) — `cached_tokens == 0` on $B$?                                                                   |
+| Google Gemini API (`generativelanguage.googleapis.com`) / Vertex AI / Gemini CLI (`cloudcode-pa`) | Gemini API: **not documented**. Vertex: "Google Cloud uses your project number to isolate cached data, and cached content is never shared across projects" [7]                                                                                                                                                                                                                                                                                                                                                                            | explicit caches: "If not set, the TTL defaults to 1 hour", no bounds [8]; Vertex implicit prefixes "Up to 24 hours" [7]                                                                                                                     | 4,096 (Gemini 4 Argon, 3.8/3.6 Flash, 3.1 Pro Preview), 2,048 (2.5 Flash/Pro) [8]; Vertex lists 6,144 for some 3.x models [7]                                                                                      | `usageMetadata.cachedContentTokenCount` [9] (Interactions API: `usage.total_cached_tokens` [10])                                                                                                   | cached input 10% of input; explicit storage 1.00–4.50 USD per 1M tokens per hour [11]; Vertex implicit "90% discount", no storage cost [7] | Probe: two API keys / two `oauth-personal` accounts on one project vs two projects.                                                                                                                        |
+| xAI Grok (`api.x.ai`, `cli-chat-proxy.grok.com`)                                                  | **Not documented** by team or key; "Since cache entries are stored per-server", `x-grok-conv-id` (Responses: `prompt_cache_key`) routes a conversation to one server [12]                                                                                                                                                                                                                                                                                                                                                                 | not specified: "Cache entries can be evicted at any time due to server load or restarts" [12]                                                                                                                                               | not documented                                                                                                                                                                                                     | `usage.prompt_tokens_details.cached_tokens` (Chat), `usage.input_tokens_details.cached_tokens` (Responses), `usage.cached_prompt_text_tokens` (gRPC); no write field [12]                          | per-model cached price, e.g. grok-4.7 2.00 → 0.50 USD per 1M (0.25×); no write surcharge documented [13]                                   | Probe: isolated per team / OAuth bearer?                                                                                                                                                                   |
+
+Sources (all accessed 2026-10-16):
+[1] <https://platform.claude.com/docs/en/build-with-claude/prompt-caching>;
+[2] <https://platform.claude.com/docs/en/release-notes/overview>;
+[3] <https://code.claude.com/docs/en/prompt-caching>;
+[4] <https://developers.openai.com/api/docs/guides/prompt-caching>;
+[5] <https://developers.openai.com/cookbook/examples/prompt_caching101>;
+[6] <https://developers.openai.com/codex/pricing.md>;
+[7] <https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/context-cache/context-cache-overview>
+(redirect target of <https://cloud.google.com/vertex-ai/generative-ai/docs/context-cache/context-cache-overview>);
+[8] <https://ai.google.dev/gemini-api/docs/generate-content/caching>;
+[9] <https://ai.google.dev/api/generate-content>;
+[10] <https://ai.google.dev/gemini-api/docs/caching>;
+[11] <https://ai.google.dev/gemini-api/docs/pricing>;
+[12] <https://docs.x.ai/developers/advanced-api-usage/prompt-caching/> (and its
+`how-it-works`, `usage-and-pricing` child pages);
+[13] <https://docs.x.ai/developers/pricing>.
+
+What the audit settles for `upstream_account_fingerprint`
+([Credentials Management → Session-to-Account Affinity](../Credentials-Management.md#session-to-account-affinity-and-persistence)):
+Anthropic API keys group by **workspace** (`anthropic-workspace-id`), OpenAI API
+keys by **organization** (`OpenAI-Organization`), Vertex by **project**. For every
+subscription/OAuth surface (Claude Pro/Max, ChatGPT plans, Gemini CLI personal,
+xAI) the docs name no boundary, so the fingerprint defaults to the **account**
+(e.g. `chatgpt-account-id`) until a real two-account probe shows sharing.
 
 ### Empirical MITM Probe Protocol (`probe_account_cache_affinity.py`)
 
-To measure per-account prompt-cache boundaries empirically without modifying
-agent binaries or bypassing subscription endpoints, Agent Harbor uses its
-transparent MITM capture harness (`llm-api-proxy raw-tls-mitm-launch` +
-`ah_llm_cost::normalize_usage` / `CacheObservation` in
-`crates/ah-llm-cost/src/observation.rs:48`; see
-[LLM Request Capture](../LLM-Request-Capture.md)):
+`just probe-account-cache-affinity` (`scripts/probe_account_cache_affinity.py`)
+measures per-account cache boundaries without modifying agent binaries. Each
+scenario is one `llm-api-proxy raw-tls-mitm-launch` session whose child is the
+probe's own driver (or, for the native scenario, a real agent command), with:
 
-1. **Prefix construction**: Run a real or recorded agent turn under account $A$
-   with a deterministic prompt prefix exceeding the provider's minimum cacheable
-   length ($\ge 4,096$ tokens, so every provider's threshold is met) and record
-   the canonical request payload and `CacheObservation` (turn 1: cold write on
-   account $A$).
-2. **Same-account control ($A \to A$)**: Immediately send turn 2 (appending a
-   short follow-up turn to the exact prefix from turn 1) using the **same**
-   account $A$ (`--credential-account <A>`). Verify positive cache read
-   (`cache_read_input_tokens > 0` / `cached_tokens > 0` /
-   `cachedContentTokenCount > 0`). If the control misses, the harness aborts as
-   inconclusive (prefix divergence or below minimum token threshold).
-3. **Cross-account test ($A \to B$, both same-org and cross-org/subscription)**:
-   Within the cache TTL window, execute turn 2 under account $B$
-   (`--credential-account <B>`). Because subscription transports bind identity in
-   multiple fields beyond `Authorization: Bearer` — e.g. Codex sends
-   `chatgpt-account-id` and thread-derived `prompt_cache_key`, and Claude Code
-   OAuth includes subscription metadata — the probe MUST test both:
-   - **Native agent resume/fork under Account $B$** (launching the real agent binary
-     with Account $B$'s credential home projected on the resumed session), and
-   - **Proxy-side credential switch ($A \to B$)** where `llm-api-proxy` rewrites all
-     account-bound headers (`Authorization`, `x-api-key`, `chatgpt-account-id`,
-     `OpenAI-Organization`) to Account $B$'s credential material while keeping the
-     prompt prefix identical.
-     Furthermore, where available, the probe tests both **(a) two keys/seats within the
-     same organization/workspace** and **(b) two distinct personal/company accounts**,
-     recording `CacheObservation` for each:
-   - If `cache_read_input_tokens == 0` (and `cache_write_input_tokens > 0` where
-     reported), the provider **isolates** prompt caches between $A$ and $B$.
-   - If `cache_read_input_tokens > 0` matching the prefix length, $A$ and $B$
-     share a cache namespace (confirming `upstream_account_fingerprint` should group
-     by organization/workspace ID where exposed, and by account name otherwise).
-4. **Wait-out TTL and rate-limit survival check ($A \xrightarrow{\Delta t} A$)**:
-   Replay turn 2 on account $A$ after a controlled delay $\Delta t$ (e.g. $4\text{m}$
-   vs. $6\text{m}$ for 5-minute ephemeral caches, or within 1h for subscription 1h
-   TTL) — including after an intervening HTTP 429 rate-limit response — to confirm:
-   - whether a rate-limited request evicts or preserves the account's warm cache, and
-   - the maximum `wait-out-session-limit-up-to` window ($N$ minutes) that still
-     preserves a warm cache on the same account without a re-write.
+- `--account-credential ID=PROFILE.json` (repeatable) and `--active-account-file`:
+  the MITM replaces every **account-bound** request header — `Authorization`,
+  `x-api-key`, `chatgpt-account-id`, `OpenAI-Organization`
+  (`ACCOUNT_BOUND_HEADERS` in `crates/llm-api-proxy/src/account_cache.rs`) — with
+  the active profile's, re-reading the file on every request so the driver
+  switches $A \to B$ between turns while the prefix stays byte-identical. A
+  profile with `rewrite_only` narrows the rewrite on purpose (the
+  Authorization-only negative control). Profiles are refused under a
+  third-party grant (`account_credential_rewrite_forbidden`).
+- `--cache-affinity-ledger`: one JSONL record per inference request/response pair
+  in `<out-dir>/cache-affinity-ledger.jsonl` — credential id and source, the
+  credential's `upstream_account_fingerprint`, rewritten header names (never
+  values), status, provider error type, `Retry-After`, the request's prefix
+  fingerprint, `cache_read_tokens` / `cache_creation_tokens` through the shared
+  `ah_llm_cost` normalizer, and the turn's `AccountCacheAttribution`
+  (`account_switched`, `previous_account_id`,
+  `cross_account_cache_cold_reset`, expected/abandoned warm-prefix tokens) from
+  `ah_llm_cost::AccountCacheTracker`, which keys warm-prefix state by
+  `(session_id, upstream_account_fingerprint)`. On exit the launcher writes
+  `<out-dir>/cache-affinity-summary.json`: every turn attributed to the credential
+  active for it, plus per-credential totals.
 
-All observations (date, agent binary version, redacted account fingerprints,
-same-org vs. cross-account relationship, provider, auth mode, model, prefix
-SHA-256, `cache_read_input_tokens`, `cache_write_input_tokens`, and measured TTL)
-must be committed back to the provider table in this specification as part of `RAR1`
-and used to calibrate default `wait-out-session-limit-up-to` and
-`SelectionStrategy::Auto` weights.
+Scenarios (each with its own deterministic prefix of 4,096 words — at least 4,096
+tokens, so every provider's documented minimum is met):
+
+1. **`control` ($A \to A$)**: warm-up, then a replay on $A$. A replay without a
+   cache read marks the run inconclusive (prefix divergence or below minimum).
+2. **`cross-account` ($A \to B$)**: warm-up on $A$, then the replay with every
+   account-bound header rewritten to $B$. `cache_read == 0` with a write means the
+   provider isolates $A$ and $B$; a read of the prefix means they share a cache
+   namespace (so `upstream_account_fingerprint` must group them).
+3. **`cross-account-authorization-only`**: the same switch rewriting only
+   `Authorization` (generated when $B$'s profile carries more than one header):
+   does the provider refuse a bearer paired with another account's
+   `chatgpt-account-id` / organization?
+4. **`same-org` ($A \to A_2$)**: two keys/seats of one organization or workspace.
+5. **`wait-out` ($A \xrightarrow{\Delta t} A$)** for each `--wait-seconds`
+   (default 120 s and 360 s, either side of a 5-minute TTL).
+6. **`after-429`**: warm-up, a throttled request, $\Delta t$, replay — does a 429
+   evict the warm prefix?
+7. **`f8`** (F8 in [Fault Injection](Fault-Injection-and-Credential-Switching.md#experiment-matrix)):
+   the response is held in flight for $\Delta t \in \{60, 180, 600, 900\}$ s
+   against a client timeout (`--client-timeout-seconds`, default 300 s): does the
+   client survive, and is $A$'s prefix still warm for the next turn?
+8. **`native`**: `--native-command-a` / `--native-command-b` run a real agent under
+   its own $A$ login and then resume it under $B$, attributed by the redacted
+   credential each presented (no rewrite).
+
+`--mode simulator` (the default, and the CI step in `.github/workflows/ci.yml`)
+runs every scenario against `llm-api-proxy account-cache-simulator`
+(`crates/llm-api-proxy/src/account_cache_simulator.rs`): per-credential cache
+partitions modelled on the documented boundaries above, `403 AccountMismatch`
+for account headers that do not belong to the bearer, TTL expiry on a virtual
+clock, scripted 429s and holds (scaled by `--time-scale`). Its outcomes are known
+in advance, so a mismatch fails the run: simulator rows validate the probe and
+the telemetry, they are not provider measurements. `--mode real --provider
+anthropic|openai --model M --account ID=PROFILE.json --account-a ID
+[--account-b ID] [--same-org-account ID] --confirm-real-spend` runs the same
+scenarios (except the scripted `after-429` and `f8`, which a real provider cannot
+be made to produce) against the provider.
+
+The ledger rows (date, redacted fingerprints, relationship, provider, model, prefix
+SHA-256, cache reads/writes, TTL outcome) are recorded below and calibrate the
+default `wait-out-session-limit-up-to` (`RAR5`) and `SelectionStrategy::Auto`
+weights.
+
+### Empirical Findings (2026-10-16)
+
+**Real provider accounts: not measured.** On the `m3` workstation on 2026-10-16
+there were no provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+`GEMINI_API_KEY` / `GOOGLE_API_KEY`, `XAI_API_KEY` all unset), the Agent Harbor
+credential registry had no `accounts.toml`, and the only provider logins were one
+Claude Code subscription (`claudeAiOauth`) and one Codex ChatGPT sign-in. With one
+account per provider none of the account-boundary questions (scenarios 2–4) can
+be asked, and subscription OAuth tokens were deliberately not replayed by the
+probe's own client outside the agent that owns them. The provider table's
+"left open" column therefore stands as the measurement backlog (owned by `RAR5`);
+the probe's real mode runs it unchanged once two credential profiles per provider
+exist. (Two files in the macOS Agent Harbor credential store, `keys/api-key/grok.json`
+and `keys/work/codex.json`, are test fixtures, not accounts.)
+
+**Simulator (CI mode), run `20261015T231317Z`** (`just
+probe-account-cache-affinity`, 2026-10-16 local time), `llm-api-proxy` from this
+change, model `sim-model`, TTL 300 virtual seconds, 4,096-token prefix, F8 holds
+at `--time-scale 0.005` against a 300 s client timeout. Every row matched the
+simulator's model (credential ids carry a `sim-` prefix in the ledger):
+
+| Scenario                         | Credentials (ledger order)             | HTTP                           | `cache_read`  | `cache_write` | `cross_account_cache_cold_reset` |
+| -------------------------------- | -------------------------------------- | ------------------------------ | ------------- | ------------- | -------------------------------- |
+| control                          | codex-a → codex-a                      | 200, 200                       | 0, 4096       | 4096, 0       | no, no                           |
+| cross-account                    | codex-a → codex-b                      | 200, 200                       | 0, 0          | 4096, 4096    | no, **yes**                      |
+| cross-account-authorization-only | codex-a → codex-b (Authorization only) | 200, **403** `AccountMismatch` | 0, 0          | 4096, 0       | no, no                           |
+| same-org                         | org1-key1 → org1-key2                  | 200, 200                       | 0, 4096       | 4096, 0       | no, no                           |
+| wait-out 120 s                   | codex-a → codex-a                      | 200, 200                       | 0, 4096       | 4096, 0       | no, no                           |
+| wait-out 360 s                   | codex-a → codex-a                      | 200, 200                       | 0, 0          | 4096, 4096    | no, no                           |
+| after-429, 120 s                 | codex-a ×3                             | 200, 429, 200                  | 0, 0, 4096    | 4096, 0, 0    | no                               |
+| after-429, 360 s                 | codex-a ×3                             | 200, 429, 200                  | 0, 0, 0       | 4096, 0, 4096 | no                               |
+| F8 hold 60 s / 180 s             | codex-a ×3                             | 200, 200, 200                  | 0, 4096, 4096 | 4096, 0, 0    | no                               |
+| F8 hold 600 s / 900 s            | codex-a → codex-a                      | 200, client timeout, 200       | 0, 0          | 4096, 4096    | no                               |
+
+What these rows establish, and what they do not:
+
+- The pipeline separates the two outcomes that matter: a cross-partition switch
+  is recorded as a cold reset priced at a full prefix write, a same-partition key
+  switch as a switch without one, and an Authorization-only rewrite of a
+  subscription credential is refused rather than silently attributed to $A$. The
+  same sequence (nine exchanges on one session) is the regression test
+  `test_mitm_two_account_cache_isolation_probe_end_to_end` in
+  `crates/llm-api-proxy/src/mitm.rs`.
+- A rewrite must replace **all** account-bound headers. That is a property of
+  Codex's wire format (bearer plus `chatgpt-account-id`) whichever way a real
+  provider partitions its cache, so `RAR5`'s runtime switcher rewrites the full
+  set (`AccountCredentialRewriter`'s default).
+- The TTL, 429 and F8 rows exercise the simulator's 5-minute model; whether a real
+  provider's 429 preserves the entry, and each agent's real
+  $T_{\text{client\_max}}$, are open until the real-mode and per-agent runs, which
+  the `RAR5` deliverable "Real-Provider Cache/Timeout Calibration Carried From
+  `RAR1`" owns, together with the real two-account rows above.
 
 ## Keeping This Current
 

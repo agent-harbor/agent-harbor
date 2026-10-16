@@ -418,6 +418,14 @@ jobs:
         if: matrix.shard == 1
         run: just check
 
+      # RAR1: the prompt-cache account-affinity probe end to end (raw TLS MITM
+      # launcher + account header rewrite + ledger) against the deterministic
+      # multi-tenant simulator. No network, no provider spend; a mismatch with
+      # the simulator's documented-boundary model fails the step.
+      - name: Prompt-cache account-affinity probe (simulator)
+        if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
+        run: just probe-account-cache-affinity
+
       - name: Build sandbox helper binary (Linux)
         if: matrix.name == 'x86_64-linux'
         run: just build-sbx-helper-release

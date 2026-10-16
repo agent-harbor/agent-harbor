@@ -2,11 +2,11 @@
 
 * Document
 :PROPERTIES:
-:status: planned
-:last_updated: 2026-10-15
-:current_milestone: RAR1
+:status: in_progress
+:last_updated: 2026-10-16
+:current_milestone: RAR2
 :executive_summary: Repository-scoped LLM provider and account routing across Manager-reduced workspaces (with cumulative history taint), durable session-to-account affinity across fork/crash/migration for prompt-cache preservation, and configurable 5-hour session limit wait-out before runtime credential switching.
-:next_steps: Execute RAR1 (provider prompt-caching account-boundary research & MITM probe) and RAR2 (per-repository LLM policy schema & intersection resolver) in parallel, then proceed to RAR3, RAR4, RAR5, and RAR6.
+:next_steps: RAR1 is completed (simulator findings recorded; real two-account measurements, per-agent client timeouts and real-provider 429 cache survival are carried as a RAR5 deliverable, run with `just probe-account-cache-affinity --mode real ...`). Execute RAR2 (per-repository LLM policy schema & intersection resolver), then RAR3, RAR4, RAR5, and RAR6.
 :END:
 
 * Introduction
@@ -49,7 +49,7 @@ This campaign delivers end-to-end repository-scoped provider and account governa
 
 ** RAR1: Provider Prompt-Caching Account-Boundary Research (Upstream Docs + Empirical MITM)
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: none
 :complexity: medium
 :END:
@@ -58,17 +58,17 @@ Conduct the upstream documentation review and empirical MITM research required t
 
 *** Deliverables
 
-- [ ] **Upstream Provider Documentation Audit**: Review and cite official prompt-caching documentation for Anthropic (Claude Messages API / Claude Code OAuth & API keys, =cache_control= 5m and 1h TTLs, organization/workspace isolation), OpenAI (Responses API / Chat Completions =prompt_cache_key=, =cached_tokens=, organization/project scoping), Google (Gemini implicit and explicit context caching =cachedContentTokenCount=), and xAI (Grok prefix caching), and update the provider table in =specs/3rd-Party-Agents/Prompt-Caching.md= (§ Per-Account Prompt-Cache Isolation and Empirical MITM Research Protocol).
-- [ ] **MITM Empirical Probe Script (=scripts/probe_account_cache_affinity.py=) and Justfile Target**: Implement =scripts/probe_account_cache_affinity.py= (and =just probe-account-cache-affinity=) that orchestrates =llm-api-proxy raw-tls-mitm-launch= across an identical $\ge 4{,}096$-token prefix for: (1) same-account control ($A \to A$), (2) cross-account switch ($A \to B$, testing both native agent resume/fork under Account $B$ and proxy header/body credential rewriting for =Authorization=, =x-api-key=, =chatgpt-account-id=, and =OpenAI-Organization=, across both same-org keys and distinct subscription/org accounts), and (3) same-account wait-out (=A -> (wait Δt) -> A=, including after an intervening 429 response) plus scenario =F8= client HTTP timeout survival ($\Delta t \in \{60\text{s}, 180\text{s}, 600\text{s}, 900\text{s}\}$).
-- [ ] **Account-Attributed Cache Telemetry in =ah-llm-cost= & =llm-api-proxy=**: Extend =CacheObservation= in =crates/ah-llm-cost/src/observation.rs= to key expected warm-cache prefix state by =(session_id, upstream_account_fingerprint)= and record =account_id=, =previous_account_id=, =account_switched: bool=, and =cross_account_cache_cold_reset: bool= when an account transition occurs mid-session.
-- [ ] **Empirical Findings Recorded in Spec**: Execute the probe against real configured provider accounts (when credentials are present on the fleet/workstation) and against deterministic multi-tenant upstream provider simulators in CI, and commit the dated empirical measurement results into =specs/3rd-Party-Agents/Prompt-Caching.md= and =specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md= before closing =RAR1=.
+- [x] **Upstream Provider Documentation Audit**: Review and cite official prompt-caching documentation for Anthropic (Claude Messages API / Claude Code OAuth & API keys, =cache_control= 5m and 1h TTLs, organization/workspace isolation), OpenAI (Responses API / Chat Completions =prompt_cache_key=, =cached_tokens=, organization/project scoping), Google (Gemini implicit and explicit context caching =cachedContentTokenCount=), and xAI (Grok prefix caching), and update the provider table in =specs/3rd-Party-Agents/Prompt-Caching.md= (§ Per-Account Prompt-Cache Isolation and Empirical MITM Research Protocol).
+- [x] **MITM Empirical Probe Script (=scripts/probe_account_cache_affinity.py=) and Justfile Target**: Implement =scripts/probe_account_cache_affinity.py= (and =just probe-account-cache-affinity=) that orchestrates =llm-api-proxy raw-tls-mitm-launch= across an identical $\ge 4{,}096$-token prefix for: (1) same-account control ($A \to A$), (2) cross-account switch ($A \to B$, testing both native agent resume/fork under Account $B$ and proxy header/body credential rewriting for =Authorization=, =x-api-key=, =chatgpt-account-id=, and =OpenAI-Organization=, across both same-org keys and distinct subscription/org accounts), and (3) same-account wait-out (=A -> (wait Δt) -> A=, including after an intervening 429 response) plus scenario =F8= client HTTP timeout survival ($\Delta t \in \{60\text{s}, 180\text{s}, 600\text{s}, 900\text{s}\}$).
+- [x] **Account-Attributed Cache Telemetry in =ah-llm-cost= & =llm-api-proxy=**: Extend =CacheObservation= in =crates/ah-llm-cost/src/observation.rs= to key expected warm-cache prefix state by =(session_id, upstream_account_fingerprint)= and record =account_id=, =previous_account_id=, =account_switched: bool=, and =cross_account_cache_cold_reset: bool= when an account transition occurs mid-session.
+- [x] **Empirical Findings Recorded in Spec**: Execute the probe against real configured provider accounts (when credentials are present on the fleet/workstation) and against deterministic multi-tenant upstream provider simulators in CI, and commit the dated empirical measurement results into =specs/3rd-Party-Agents/Prompt-Caching.md= and =specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md= before closing =RAR1=.
 
 *** Verification
 
 - test_name: test_cross_account_cache_transition_telemetry_and_cold_reset_detection
   file: crates/ah-llm-cost/src/observation.rs
   description: Unit test verifying that keying CacheObservation state by (session_id, upstream_account_fingerprint) across sequential Turn 1 (Account A, cache_creation_tokens=4200, cache_read_tokens=0) -> Turn 2 (Account A, cache_read_tokens=4200) vs Turn 2 (Account B, cache_creation_tokens=4200, cache_read_tokens=0) accurately computes cache_hit_ratio, sets cross_account_cache_cold_reset=true on the A->B transition, and calculates the exact token-cost delta between preserving Account A vs switching to Account B.
-  status: pending
+  status: passing 2026-10-16
   vacuity_guard: Asserts concrete non-zero token counts (4200 creation tokens on Turn 1 and A->B Turn 2; 4200 read tokens on A->A Turn 2) and verifies that cost_delta_usd > 0 with exact numeric bounds.
   negative_control: Verifies that when Turn 2 remains on Account A with cache_read_tokens=4200 (or switches between two keys sharing the same upstream_account_fingerprint / organization ID with cache_read_tokens=4200), cross_account_cache_cold_reset is false.
   falsifying_mutation: Keying cache state only by session_id without upstream_account_fingerprint or ignoring previous_account_id causes cross_account_cache_cold_reset to remain false on the A->B cold turn.
@@ -77,7 +77,7 @@ Conduct the upstream documentation review and empirical MITM research required t
 - test_name: test_mitm_two_account_cache_isolation_probe_end_to_end
   file: crates/llm-api-proxy/src/mitm.rs
   description: Integration test launching llm-api-proxy against a local multi-account provider simulator that partitions prompt caches by (Authorization bearer, chatgpt-account-id, OpenAI-Organization) and enforces a configurable TTL, exercising the A->A control, A->B cross-account switch (including header rewriting), A->B same-org shared cache, and A->(429 wait)->A sequences and verifying the captured JSONL ledger and summary report.
-  status: pending
+  status: passing 2026-10-16
   vacuity_guard: Asserts that the proxy forwards real HTTP requests over loopback, captures >= 8 request/response pairs in the MITM ledger, records cache_read_tokens == 4096 on A->A Turn 2, and records cache_read_tokens == 0 with cache_creation_tokens == 4096 on cross-account A->B Turn 2.
   negative_control: Asserts that failing to rewrite chatgpt-account-id on a Codex subscription switch is rejected by the simulator with 403 AccountMismatch, whereas rewriting both Authorization and chatgpt-account-id succeeds with a cold cache write.
   falsifying_mutation: Rewriting only Authorization without updating account-bound headers or failing to attribute turns to their active credential ID in the MITM summary causes the test to fail.
@@ -91,6 +91,29 @@ Conduct the upstream documentation review and empirical MITM research required t
 - =crates/llm-api-proxy/src/proxy.rs=: =SessionManager=, =ProviderCredentialState=
 - =specs/3rd-Party-Agents/Prompt-Caching.md=
 - =specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md=
+
+*** Implementation Details
+
+- *Documentation audit (2026-10-16).* The provider table in =specs/3rd-Party-Agents/Prompt-Caching.md= (§ Upstream Documentation Baseline vs. Subscription Reality) now cites, per provider, the documented isolation boundary, TTL, minimum prefix, usage fields and price multipliers with access-dated URLs: Anthropic isolates per workspace (organization on Bedrock/Google Cloud), OpenAI per organization and processing region, Vertex per project; the Gemini Developer API, xAI, ChatGPT-plan Codex and every subscription seat leave the boundary undocumented, so =upstream_account_fingerprint= defaults to the account for those surfaces. The Providers section gained an xAI subsection and lost two =(unverified)= marks that the audit confirmed.
+- *Account-attributed telemetry (=ah-llm-cost=).* =AccountCacheTracker= keys expected warm-prefix state by =AccountCacheKey { session_id, upstream_account_fingerprint }= and yields an =AccountCacheAttribution= per turn (=account_id=, =previous_account_id=, =account_switched=, =cross_account_cache_cold_reset=, expected/abandoned warm-prefix tokens); a cold reset is a partition change away from a warm partition into a cold one, so two keys of one organization are a switch without a reset. =CacheObservation= carries the attribution as an optional =account= field (schema version unchanged, old observations still parse); =account_switch_cost_delta= prices the reset from the versioned price table. TTL expiry stays with =CacheClassifier=.
+- *MITM rewriting and ledger (=llm-api-proxy=).* =AccountCredentialRewriter= drops every account-bound header (=Authorization=, =x-api-key=, =chatgpt-account-id=, =OpenAI-Organization=) and presents the active profile's material on the HTTP/1.1, HTTP/2 and WebSocket paths; the active profile switches in process or through a re-read file, an unknown profile fails the request closed (502), and =rewrite_only= reproduces a partial rewrite for the negative control. =AccountCacheLedger= appends one JSONL record per inference exchange attributed to its credential (rewrite profile, launcher account, or a redacted SHA-256 of the presented credential), with cache tokens via the shared normaliser and the tracker's attribution; refused/throttled exchanges are attributed but move no state. =AccountCacheSummary= folds it into per-turn and per-credential totals. =raw-tls-mitm-launch= exposes =--account-credential=, =--active-account=, =--active-account-file= and =--cache-affinity-ledger= (summary written at exit) and refuses credential profiles under a third-party grant.
+- *Simulator and probe.* =account_cache_simulator= (axum, also served by =llm-api-proxy account-cache-simulator=) partitions caches per credential, answers =403 AccountMismatch= for account headers that do not belong to the bearer, expires entries on an advanceable virtual clock and scripts 429s and in-flight holds. =scripts/probe_account_cache_affinity.py= (=just probe-account-cache-affinity=) drives control, cross-account, Authorization-only, same-org, wait-out, after-429, F8 hold (60/180/600/900 s) and native-resume scenarios through =raw-tls-mitm-launch=; simulator mode checks every outcome against the model and runs as a CI step on the x86_64-linux test shard.
+- *Findings.* Simulator run =20261015T231317Z= matched the model for every scenario (recorded in both specs). Real-account probing was not possible on =m3= on 2026-10-16: no provider API keys were configured and only one subscription login per provider existed (Claude Code, Codex ChatGPT), so no two-account pair could be formed; subscription OAuth tokens were deliberately not replayed outside their own agents. This is recorded, dated, in =specs/3rd-Party-Agents/Prompt-Caching.md= § Empirical Findings and in the F8/F9 findings of =specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md=. The real-account rows, each agent's real $T_{\text{client\_max}}$ and real-provider 429 cache survival are not residuals of this milestone: they are the =RAR5= deliverable "Real-Provider Cache/Timeout Calibration Carried From =RAR1=". (The only other credential files on =m3=, =keys/api-key/grok.json= and =keys/work/codex.json= in the macOS Agent Harbor credential store, are test fixtures: an =xai-store…= key and an =acct-work= token expiring in 2100.)
+- *Mutation checks.* Keying warm state by session only, or ignoring the previous account, turns =test_cross_account_cache_transition_telemetry_and_cold_reset_detection= red; defaulting the rewrite to =Authorization= only, or attributing ledger turns without the active credential, turns =test_mitm_two_account_cache_isolation_probe_end_to_end= red.
+
+*** Key Source Files
+
+- crates/ah-llm-cost/src/observation.rs - =AccountCacheTracker=, =AccountCacheKey=, =AccountCacheAttribution=, =AccountCacheTurn=, =account_switch_cost_delta=, =CacheObservation.account=
+- crates/ah-llm-cost/src/lib.rs - re-exports of the account telemetry types
+- crates/llm-api-proxy/src/account_cache.rs - =AccountCredentialRewriter=, =AccountCredentialProfile=, =ResolvedCredential=, =AccountCacheLedger=, =AccountCacheSummary=
+- crates/llm-api-proxy/src/account_cache_simulator.rs - deterministic multi-tenant prompt-cache provider simulator
+- crates/llm-api-proxy/src/mitm.rs - =AccountCacheCapture= wiring on the HTTP/1.1, HTTP/2 and WebSocket paths; =test_mitm_two_account_cache_isolation_probe_end_to_end=
+- crates/llm-api-proxy/src/main.rs - =raw-tls-mitm-launch= account flags and the =account-cache-simulator= subcommand
+- scripts/probe_account_cache_affinity.py - the probe (simulator and real modes)
+- Justfile - =probe-account-cache-affinity=
+- .github/workflows/ci.yml - simulator-mode probe step
+- specs/3rd-Party-Agents/Prompt-Caching.md - audited provider table, probe protocol, empirical findings
+- specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md - F8/F9 findings
 
 ** RAR2: Per-Repository LLM Provider & Account Policy Schema and Intersection Resolver
 :PROPERTIES:
@@ -267,6 +290,7 @@ Implement configurable rate/usage-limit wait-out (=wait-out-session-limit-up-to 
 - [ ] **Unified Reset-Timestamp Extraction Across Session (5h) and Weekly (7d) Limits (=crates/llm-api-proxy= & =crates/ah-credentials=)**: Parse rate/usage-limit reset timestamps from provider HTTP 429 headers/bodies (Anthropic =anthropic-ratelimit-unified-5h-reset= and =-7d-reset= for whichever window(s) are =rejected=, OpenAI/Codex primary 5h and secondary 7d reset timestamps in =RateLimitInfo=, =Retry-After=, and =resets_at= / =resets_in_seconds=) to compute $\Delta t = t_{\text{reset}} - t_{\text{now}}$ uniformly regardless of whether the exhausted limit is a 5-hour session limit or a 7-day weekly limit (taking the maximum $t_{\text{reset}}$ when multiple windows are simultaneously exhausted), while distinguishing time-bounded rate/usage limits from 529 overload backoffs and 401/403 auth failures.
 - [ ] **Configurable Wait-Out up to $N$ Minutes & Client Timeout Dormant Fallback (=wait-out-session-limit-up-to=)**: Wire =[credentials.switching] wait-out-session-limit-up-to = N= (plus =--wait-out-session-limit-up-to= and =AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO=) into =SessionConfig= and =SessionManager= so any session or weekly limit reset with $\Delta t \le N$ minutes (or when no permitted alternate account exists) emits =SessionWaitingForRateLimitReset=, pauses anti-halting/slow-session watchdogs, holds in-flight when $\Delta t \le T_{\text{client\_max}}(\text{agent})$ or parks the session =Dormant= with a scheduled wake-up at $t_{\text{reset}}$ when $\Delta t > T_{\text{client\_max}}(\text{agent})$, and emits =SessionRateLimitWaitCompleted= upon resumption.
 - [ ] **Policy-Filtered Runtime Account Switching & Association Update**: When $\Delta t > N$ minutes (or $N == 0$, or the fault has no reset time such as a 401/403 auth failure) and a permitted alternate exists, filter alternate credentials in =DynamicCredentialSource::load_alternate_credentials= and =SessionManager::switch_to_next_credential= strictly by $\text{AllowedProviders}(S) \cap \text{AllowedAccounts}(S)$ (ranked by =preferred-accounts=), reject disallowed ambient disk credentials, rewrite all account-bound upstream headers, atomically update =SessionRecord.associated_account=, and emit =SessionAccountSwitched=.
+- [ ] **Real-Provider Cache/Timeout Calibration Carried From =RAR1= (=just probe-account-cache-affinity --mode real=)**: =RAR1= validated the probe only against the simulator, because =m3= had one account per provider on 2026-10-16. Before the hold-vs-park thresholds above are fixed, measure and record (dated, in =specs/3rd-Party-Agents/Prompt-Caching.md= § Empirical Findings and the F8/F9 findings of =specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md=): (1) each supported agent's real client HTTP timeout $T_{\text{client\_max}}(\text{agent})$, by holding the real agent binary's in-flight request for $\Delta t \in \{60\text{s}, 180\text{s}, 600\text{s}, 900\text{s}\}$ through =raw-tls-mitm-launch= (scenario F8), and use the measured values, not assumed defaults, as the per-agent hold limits; (2) whether a real provider's 429 preserves the account's warm prompt-cache entry; and (3) the two-account isolation rows (=cross-account=, =cross-account-authorization-only=, =same-org=, =native=) for every provider where two credential profiles are configured on the fleet. A provider still lacking a second account is recorded as not measured, with the date and host, rather than silently skipped.
 
 *** Verification
 
