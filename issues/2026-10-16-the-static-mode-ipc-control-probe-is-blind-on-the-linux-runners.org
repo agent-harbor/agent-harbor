@@ -1,0 +1,63 @@
+#+TITLE: =test_static_mode_hides_session_ipc='s control probe is blind on the Linux runners, so the test cannot distinguish hiding from nothing
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-16
+  :observed_in: promotion PR #658, run 38822104550, Sandbox isolation | x86_64-linux
+  :area: tests/sandbox-integration/main.rs (~line 494), sandbox-core static mode
+  :END:
+
+* Observed
+
+  =Sandbox isolation= -- one of the three jobs the =Rust tests= gate needs -- now reaches
+  =just test-sandbox-isolation= and fails there, =243 tests run: 242 passed, 1 failed=:
+
+  #+begin_example
+  FAIL [0.037s] (234/243) sandbox-integration test_static_mode_hides_session_ipc
+
+  panicked at tests/sandbox-integration/main.rs:494:5:
+  assertion `left == right` failed: control probe blind
+  left: "hidden"
+  right: "visible"
+  #+end_example
+
+  The test runs one script twice, differing only in whether the session IPC is hidden:
+
+  - =inside=: =fs_with_out(out.path(), true)= -- expects ="hidden"=. This assertion *passes*,
+    so static mode does hide the host session socket.
+  - =control=: =fs_with_out(out.path(), false)= -- expects ="visible"=. It reports ="hidden"=.
+
+  So the control case, which exists to prove the probe can see the socket when nothing hides
+  it, cannot see it either. That makes the passing half vacuous: a probe blind in both
+  configurations would satisfy the first assertion for the wrong reason, which is precisely
+  what the control is there to rule out.
+
+* Why it appears only now
+
+  Not a regression. Every earlier run of this job died in the step before it --
+  =just test-plugin-host-namespaces=, on the PID-1 anchor fixed in 30a8ba2c1 -- and exited
+  100 before =test-sandbox-isolation= ran at all. The same pattern has held through this
+  promotion: each fixed failure uncovers the next one behind it.
+
+  Nor is it caused by the =ah-proc-contain= changes in this promotion. =decide_probe= is
+  reached only through the macOS =probe=, and =MAX_LIST_GROWTHS= is
+  =#[cfg(target_os = "macos")]=; neither is compiled into a Linux build.
+
+* Worth checking first
+
+  These runners mount =/proc= with =hidepid=invisible= (measured on
+  =gpu-server-001-agent-harbor-002=; see
+  =issues/2026-10-15-the-linux-reaper-reports-a-dead-tree-as-unconfirmed.org=), and that
+  single fact already explained six unrelated-looking failures in this same promotion. If the
+  probe reaches the socket by way of =/proc= -- a path through =/proc/<pid>/root=, or a
+  listing it cannot complete -- the control is blind for the same reason, and the fix belongs
+  with the other =hidepid= work rather than in static mode. If it reaches the socket purely
+  through the mount namespace and the filesystem, the cause is elsewhere and this note should
+  not send anyone down that path.
+
+* Expected
+
+  The control probe reports ="visible"= where nothing hides the socket, so the hiding
+  assertion means something; or, if these runners genuinely cannot host the control, the test
+  says so rather than reporting a hide it did not prove.

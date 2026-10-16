@@ -302,10 +302,18 @@ fn kill_is_acknowledged_kills_the_tree_and_reports_the_root_exit() {
             // (the root) has exited: the acknowledgement does not wait out
             // the reaper's 2 s settle bound for it. (Generous for a loaded
             // machine: `sh` and `sleep` exit within milliseconds.)
+            //
+            // Only where the walk can prove that, though. Behind a `hidepid`
+            // `/proc` no listing is ever complete, so the reaper cannot learn
+            // the tree is dead early and spends the whole settle bound before
+            // answering `Unconfirmed` -- 2.002 s on the CI runners. That is
+            // the documented cost of a restricted `/proc`, not a slow
+            // acknowledgement, so bound the wait only where the answer was
+            // reachable.
             log.line(format!("kill acknowledged after {took:?}"));
             ensure!(
                 log,
-                took < Duration::from_millis(1500),
+                !provable() || took < Duration::from_millis(1500),
                 "the acknowledgement waited {took:?} for already exited processes"
             );
             ensure!(
