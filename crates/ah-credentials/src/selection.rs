@@ -53,6 +53,68 @@ pub struct AccountCandidate {
     pub concurrent_sessions: u32,
 }
 
+/// Live per-account session counts, keyed by account name: how many
+/// AH-managed sessions currently run (or are launching / resuming) on each
+/// account. Sourced from the durable session registry
+/// (`ah_local_db::SessionStore::live_account_session_counts`); an account
+/// absent from the map has no live session.
+pub type LiveSessionCounts = std::collections::HashMap<String, u32>;
+
+/// Pair each account with its live session count from `live`, producing the
+/// [`AccountCandidate`]s the policy scores. This is the one place launch-time
+/// selection turns registry accounts into candidates, so the rolling-cap risk
+/// term and the per-account concurrency cap see the real load instead of a
+/// hard-coded zero.
+pub fn candidates_with_live_counts(
+    accounts: &[Account],
+    live: &LiveSessionCounts,
+) -> Vec<AccountCandidate> {
+    accounts
+        .iter()
+        .map(|account| AccountCandidate {
+            account: account.clone(),
+            concurrent_sessions: live.get(&account.name).copied().unwrap_or(0),
+        })
+        .collect()
+}
+
+/// Pick the account a session falls back to when its persisted
+/// `associated_account` can no longer be bound (deleted, deactivated or no
+/// longer permitted) — the crash-restore / resume fallback of
+/// `specs/Credentials-Management.md` § Durable Persistence and Lifecycle
+/// Preservation, item 2.
+///
+/// Only `permitted` account names are considered (the caller has already
+/// applied the session's persisted repository LLM policy); among them the
+/// scored policy decides with the live per-account load. Returns `None` when
+/// no permitted account is eligible.
+pub fn select_permitted_fallback(
+    accounts: &[Account],
+    permitted: &[String],
+    live: &LiveSessionCounts,
+    rotation: &RotationState,
+    agent: &AgentSoftware,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let eligible: Vec<Account> = accounts
+        .iter()
+        .filter(|account| permitted.iter().any(|name| name == &account.name))
+        .cloned()
+        .collect();
+    let candidates = candidates_with_live_counts(&eligible, live);
+    select_assignments(
+        &candidates,
+        1,
+        &PolicyWeights::default(),
+        rotation,
+        agent,
+        now,
+    )
+    .into_iter()
+    .next()
+    .map(|assignment| assignment.account_name)
+}
+
 /// Tunable weights for the scoring formula. Defaults are the agent-agnostic
 /// fallback used when no per-agent override has been configured in
 /// `accounts.toml`. The exact numbers are part of the policy and are

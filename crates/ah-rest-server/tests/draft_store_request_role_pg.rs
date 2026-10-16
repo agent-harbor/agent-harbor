@@ -3349,7 +3349,12 @@ async fn hosted_request_store_mirrors_session_lifecycle_into_workspace_feed() {
     store
         .add_session_event(
             &session_id,
-            SessionEvent::SessionStarted(SessionStartedEvent { timestamp: 1 }),
+            SessionEvent::SessionStarted(SessionStartedEvent {
+                associated_account: None,
+                associated_provider: None,
+                llm_policy: None,
+                timestamp: 1,
+            }),
         )
         .await
         .expect("push the lifecycle event through the request store");

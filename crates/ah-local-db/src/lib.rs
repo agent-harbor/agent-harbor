@@ -377,7 +377,9 @@ pub use session_fence::{
 /// (re-adopt within the window) vs recover (the §8 fence → STONITH → resume
 /// path); [`shard_owner_lease_expired`] is the DB-time expiry check.
 pub use crash_recovery::{
-    HandoffKind, SalvageDisposition, TakeoverOutcome, classify_handoff, classify_salvage,
+    DORMANT_SESSION_STATUSES, DynamicCredentialSeed, HandoffKind, ResumeAccountCandidate,
+    ResumeAccountError, ResumedAccountBinding, SalvageDisposition, TakeoverOutcome,
+    classify_handoff, classify_salvage, mark_resumed_session_live, resume_session_account_affinity,
     shard_owner_lease_expired, take_over_crashed_shard,
 };
 
@@ -437,7 +439,9 @@ pub use command_journal::{
 /// Durable session-event cursor (Durable-Execution-State-and-HA M5 §4): the
 /// shared-DB event log + per-consumer cursor an SSE/WebSocket consumer resumes
 /// from on reconnect to ANY replica.
-pub use session_events::{SessionEvent, SessionEventError, SessionEventResult, SessionEventStore};
+pub use session_events::{
+    ACCOUNT_EVENT_KINDS, SessionEvent, SessionEventError, SessionEventResult, SessionEventStore,
+};
 
 /// Executor event-spool + append-ack contract + data-class drop policy
 /// (Durable-Execution-State-and-HA M8 §4, chunk M8c): the frame-identity tuple,
@@ -548,6 +552,7 @@ pub use models::{
     FsSnapshotRecord,
     FsSnapshotStore,
     KvStore,
+    LIVE_ACCOUNT_SESSION_STATUSES,
     LoginRequestFilter,
     LoginRequestId,
     LoginRequestRecord,
@@ -778,6 +783,12 @@ mod integration_tests {
             starting_point_selection_kind: None,
             starting_point_artifact_identity: None,
             starting_point_fallback_reason: None,
+            associated_account: None,
+            associated_provider: None,
+            account_lineage: Vec::new(),
+            effective_allowed_providers: None,
+            effective_allowed_accounts: None,
+            history_exposed_repositories: Vec::new(),
         };
         session_store.insert(&session).await.unwrap();
 

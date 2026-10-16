@@ -4,9 +4,9 @@
 :PROPERTIES:
 :status: in_progress
 :last_updated: 2026-10-16
-:current_milestone: RAR4
+:current_milestone: RAR5
 :executive_summary: Repository-scoped LLM provider and account routing across Manager-reduced workspaces (with cumulative history taint), durable session-to-account affinity across fork/crash/migration for prompt-cache preservation, and configurable 5-hour session limit wait-out before runtime credential switching.
-:next_steps: RAR1, RAR2 and RAR3 are completed. Execute RAR4: persist the contract's associated_account / history_exposed_repositories (ResolvedExecutionContract, ah_execution_profiles::SessionLlmPolicy) on SessionRecord, feed live concurrent_sessions into AccountCandidate, and seed forks/resumes with RepoLlmPolicyInputs.history_exposed; then RAR5 (the proxy's wait-out/switch decision on top of DynamicCredentialSource::permitted_accounts, which also consumes [credentials.switching] wait-out-session-limit-up-to and carries the real-provider calibration from RAR1), and RAR6 (surfacing, including the server-side preview's LLM policy).
+:next_steps: RAR1-RAR4 are completed. Execute RAR5: the proxy's wait-out/switch decision on top of DynamicCredentialSource::permitted_accounts (seeded at launch and on resume with the session's persisted policy), consuming [credentials.switching] wait-out-session-limit-up-to and carrying the real-provider calibration from RAR1; on a switch call ah_local_db::SessionStore::record_account_switch and emit the SessionAccountSwitched / SessionWaitingForRateLimitReset / SessionRateLimitWaitCompleted contract variants RAR4 synchronized. Then RAR6 (surfacing the persisted affinity, lineage and wait-out state, and the server-side preview's LLM policy).
 :END:
 
 * Introduction
@@ -174,12 +174,16 @@ Define the configuration schema for per-repository LLM provider and account rest
 - crates/ah-config-types/src/llm_policy.rs - routing, switching and manager policy types, =UpstreamLlmProvider=, =WaitOutThreshold=, =workspace_repository_llm_policy=
 - crates/ah-config-types/src/credential_storage.rs - =CredentialsConfig::routing= / =switching=
 - crates/ah-config-types/src/policy_floor.rs - the five keys, =Monotonicity::Intersection= / =TrustedScopesOnly=, =PolicyFloorViolation=; =test_repo_llm_policy_security_monotonic_narrowing_and_pins=
-- crates/config-core/src/schema.rs, crates/config-core/build.rs, specs/config.schema.expected.json - schema root and the checked-in schema
+- crates/config-core/src/schema.rs - schema root and the checked-in schema
+- crates/config-core/build.rs - schema root and the checked-in schema
+- specs/config.schema.expected.json - schema root and the checked-in schema
 - crates/ah-credentials/src/routing.rs - =GovernedRepo=, =RoutingLayer=, =ConfiguredAccount=, =provider_for_agent=, =rule_matches=, =remote_owner=, layer extraction from =config_core::Resolved=
 - crates/ah-credentials/src/config.rs - =resolve_effective_repo_llm_policy=, =EffectiveRepoLlmPolicy=, =RepoConstraintOrigin=, =DisjointRepoPolicyError=; =test_effective_repo_llm_policy_intersection_rule_precedence_and_disjoint_rejection=
 - crates/ah-git-materializer/src/membership.rs - =RepositoryEntry::llm_policy=
-- crates/ah-cli/src/security_floor.rs, crates/ah-cli/src/config_commands.rs - explain notes for the new constraints; =test_explain_reports_repo_llm_policy_floor_provenance=
-- specs/Configuration.md, specs/Credentials-Management.md
+- crates/ah-cli/src/security_floor.rs - explain notes for the new constraints; =test_explain_reports_repo_llm_policy_floor_provenance=
+- crates/ah-cli/src/config_commands.rs - explain notes for the new constraints; =test_explain_reports_repo_llm_policy_floor_provenance=
+- specs/Configuration.md
+- specs/Credentials-Management.md
 
 ** RAR3: Manager-to-Implementer Workspace Repository Reduction & Launch Credential Selection
 :PROPERTIES:
@@ -250,16 +254,23 @@ Connect workspace repository reduction (by a Manager session, =--repo= session v
 - crates/ah-cli/src/agent/repo_llm_policy.rs - governed repositories of a CLI launch (membership ids), =resolve_launch_repo_policy=, =preview_policy_inputs=, =resolve_manager_launch=, =prepare_manifest_only_triage_root=
 - crates/ah-cli/src/manager.rs - =ah manager run= launches its Manager through =resolve_manager_launch= (=ManagerRunArgs::manager_agent_command=)
 - crates/ah-cli/src/agent/start.rs - launch wiring, custom =--llm-api= refusal, proxy provider check, alternates and =permitted_accounts=
-- crates/ah-cli/src/review/invocation.rs, crates/ah-cli/src/review/dispatch.rs - =ah review= account fan-out and =--account= under the policy
+- crates/ah-cli/src/review/invocation.rs - =ah review= account fan-out and =--account= under the policy
+- crates/ah-cli/src/review/dispatch.rs - =ah review= account fan-out and =--account= under the policy
 - crates/ah-cli/src/cloud_coding.rs - =check_ask_expert_repo_policy=
 - crates/ah-cli/src/execution_profile_cmd.rs - local preview resolves the policy
 - crates/llm-api-proxy/src/proxy.rs - =DynamicCredentialSource::permitted_accounts=
-- crates/ah-rest-api-contract/src/execution_profiles.rs, public-repo/api/openapi.json, js-libs/rest-client/src/types.ts - =disjoint-repository-llm-policy= diagnostic code
-- specs/Credentials-Management.md, specs/Execution-Profiles.md, specs/Manager-Agent.md, specs/Workspace-Repositories.md, specs/Configuration.md
+- crates/ah-rest-api-contract/src/execution_profiles.rs - =disjoint-repository-llm-policy= diagnostic code
+- public-repo/api/openapi.json - =disjoint-repository-llm-policy= diagnostic code
+- js-libs/rest-client/src/types.ts - =disjoint-repository-llm-policy= diagnostic code
+- specs/Credentials-Management.md
+- specs/Execution-Profiles.md
+- specs/Manager-Agent.md
+- specs/Workspace-Repositories.md
+- specs/Configuration.md
 
 ** RAR4: Durable Session-to-Account Affinity Across Fork, Crash Restore, and Executor Migration
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: RAR1, RAR3
 :complexity: large
 :END:
@@ -268,17 +279,17 @@ Persist the session-to-account association (=associated_account=, =associated_pr
 
 *** Deliverables
 
-- [ ] **Durable =SessionRecord= Schema & Live =concurrent_sessions= Accounting (=crates/ah-local-db= & =crates/ah-credentials=)**: Add =associated_account=, =associated_provider=, =account_lineage=, =effective_allowed_providers=, =effective_allowed_accounts=, and =history_exposed_repositories= to =SessionRecord= in =crates/ah-local-db/src/models.rs= (with SQLite/PostgreSQL migration and =SessionStore::validate_list_schema= update) and synchronize =SessionEvent= variants across =crates/ah-domain-types=, =crates/ah-rest-api-contract=, and =crates/ah-acp-bridge=; query live active session counts per account to populate =AccountCandidate.concurrent_sessions=.
-- [ ] **Fork Affinity & Cumulative History-Taint Preservation (=crates/ah-core/src/session_forker.rs=)**: Update =SessionForker::fork_session=, =SessionForker::fork_session_in_place=, ACP =session/fork=, =--btw=, and =--seed-from= so child sessions inherit the parent's cumulative =history_exposed_repositories= ($\text{GovernedRepos}(S_{\text{child}}) = \text{RemainingRepos}(S_{\text{child}}) \cup \text{GovernedRepos}(S_{\text{parent}})$) and inherit the parent's =associated_account= when permitted by $\text{GovernedRepos}(S_{\text{child}})$.
-- [ ] **Crash Restore Affinity Preservation (=crates/ah-local-db/src/crash_recovery.rs= & =crates/ah-core=)**: Re-bind =SessionRecord.associated_account= when transitioning a =Dormant= session through =Resuming= $\to$ =Live= after a daemon/host crash, =Session::deliver=, or =ai-restore-sessions=.
-- [ ] **Cross-Executor Leadership Migration (=switch-os=) Affinity & Portability (=crates/ah-rest-api-contract/src/switch_os.rs=)**: Include =associated_account=, =associated_provider=, =effective_allowed_accounts=, and =history_exposed_repositories= in the =switch-os= handoff contract, materialize the account on the target executor via the =Credential-Automation.md= portability model (=Migratable= =SessionBundle= / =LongLivedIssuedToken= / target executor lineage), and fail closed before step 3 if the target executor lacks =associated_account= unless =--allow-account-switch= is passed.
+- [x] **Durable =SessionRecord= Schema & Live =concurrent_sessions= Accounting (=crates/ah-local-db= & =crates/ah-credentials=)**: Add =associated_account=, =associated_provider=, =account_lineage=, =effective_allowed_providers=, =effective_allowed_accounts=, and =history_exposed_repositories= to =SessionRecord= in =crates/ah-local-db/src/models.rs= (with SQLite/PostgreSQL migration and =SessionStore::validate_list_schema= update) and synchronize =SessionEvent= variants across =crates/ah-domain-types=, =crates/ah-rest-api-contract=, and =crates/ah-acp-bridge=; query live active session counts per account to populate =AccountCandidate.concurrent_sessions=.
+- [x] **Fork Affinity & Cumulative History-Taint Preservation (=crates/ah-core/src/session_forker.rs=)**: Update =SessionForker::fork_session=, =SessionForker::fork_session_in_place=, ACP =session/fork=, =--btw=, and =--seed-from= so child sessions inherit the parent's cumulative =history_exposed_repositories= ($\text{GovernedRepos}(S_{\text{child}}) = \text{RemainingRepos}(S_{\text{child}}) \cup \text{GovernedRepos}(S_{\text{parent}})$) and inherit the parent's =associated_account= when permitted by $\text{GovernedRepos}(S_{\text{child}})$. (ACP =session/fork=, =ah session prompt --btw= and =ah session new --seed-from= do not exist as surfaces yet — =specs/Persistent-Agents.md= plans them on the fork primitives — so the inheritance lives in those primitives; see Implementation Details.)
+- [x] **Crash Restore Affinity Preservation (=crates/ah-local-db/src/crash_recovery.rs= & =crates/ah-core=)**: Re-bind =SessionRecord.associated_account= when transitioning a =Dormant= session through =Resuming= $\to$ =Live= after a daemon/host crash, =Session::deliver=, or =ai-restore-sessions=. (=ai-restore-sessions= is a dotfiles script outside this repository that resumes native agents directly, without Agent Harbor accounts; see Implementation Details.)
+- [x] **Cross-Executor Leadership Migration (=switch-os=) Affinity & Portability (=crates/ah-rest-api-contract/src/switch_os.rs=)**: Include =associated_account=, =associated_provider=, =effective_allowed_accounts=, and =history_exposed_repositories= in the =switch-os= handoff contract, materialize the account on the target executor via the =Credential-Automation.md= portability model (=Migratable= =SessionBundle= / =LongLivedIssuedToken= / target executor lineage), and fail closed before step 3 if the target executor lacks =associated_account= unless =--allow-account-switch= is passed.
 
 *** Verification
 
 - test_name: test_session_record_persists_associated_account_and_computes_concurrent_sessions
   file: crates/ah-local-db/src/models.rs
   description: Database integration test verifying that SessionRecord persists associated_account, associated_provider, account_lineage, effective_allowed_accounts, and history_exposed_repositories across create, update, list, and validate_list_schema, and that querying active sessions returns accurate per-account concurrent_sessions counts that penalize overloaded accounts in select_assignments.
-  status: pending
+  status: passing 2026-10-16
   vacuity_guard: Creates 3 Live sessions on "corp-account-1" and 0 on "corp-account-2", queries live counts from SQLite, feeds them into select_assignments, and asserts "corp-account-2" wins selection.
   negative_control: Marks the 3 sessions on "corp-account-1" as Completed and verifies its concurrent_sessions count drops to 0.
   falsifying_mutation: Omitting associated_account from the SELECT column list in SessionStore or hardcoding concurrent_sessions = 0 breaks both schema validation and concurrency-weighted selection.
@@ -287,7 +298,7 @@ Persist the session-to-account association (=associated_account=, =associated_pr
 - test_name: test_session_fork_inherits_associated_account_and_enforces_history_exposed_repo_taint
   file: crates/ah-core/src/session_forker.rs
   description: Unit/integration test verifying that forking a session bound to "corp-account-a" with history_exposed_repositories=["repo-company-a"] (1) binds the child session to "corp-account-a" even when "corp-account-b" has higher unused quota, and (2) propagates history_exposed_repositories=["repo-company-a"] to the child so that even if repo-company-a was parked before the fork, the child cannot switch to a personal account forbidden by repo-company-a.
-  status: pending
+  status: passing 2026-10-16
   vacuity_guard: Asserts parent.associated_account == Some("corp-account-a"), forked_child.associated_account == Some("corp-account-a"), and forked_child.history_exposed_repositories.contains("repo-company-a").
   negative_control: Verifies that attempting to fork/seed into a target repository whose policy requires "personal-account" (disjoint from parent's history_exposed_repositories=["repo-company-a"]) fails closed with DisjointRepositoryLlmPolicy rather than leaking repo-company-a transcript context to "personal-account".
   falsifying_mutation: Dropping history_exposed_repositories on fork or re-running unconstrained account selection causes the child session to either lose prompt-cache affinity or leak parent transcript history to an unauthorized account.
@@ -296,7 +307,7 @@ Persist the session-to-account association (=associated_account=, =associated_pr
 - test_name: test_crash_restore_dormant_to_live_rebinds_persisted_associated_account
   file: crates/ah-local-db/src/crash_recovery.rs
   description: Integration test verifying that when a Live session bound to "corp-account-a" crashes and transitions Dormant -> Resuming -> Live, crash recovery re-binds "corp-account-a" and seeds DynamicCredentialSource with the session's persisted EffectiveRepoLlmPolicy rather than re-running stateless Auto selection.
-  status: pending
+  status: passing 2026-10-16
   vacuity_guard: Configures "corp-account-b" with higher health/quota than "corp-account-a" at resume time and asserts the resumed session still binds "corp-account-a".
   negative_control: Verifies that if "corp-account-a" was permanently deleted from the registry while Dormant, resume falls back to permitted "corp-account-b" and emits SessionAccountSwitched(reason = "resume_account_unavailable").
   falsifying_mutation: Calling stateless select_assignments on resume instead of checking SessionRecord.associated_account causes the resumed session to switch to "corp-account-b" on a healthy account.
@@ -305,7 +316,7 @@ Persist the session-to-account association (=associated_account=, =associated_pr
 - test_name: test_switch_os_leadership_migration_preserves_associated_account_and_portability
   file: crates/ah-rest-api-contract/src/switch_os.rs
   description: Contract and handoff test verifying that ah agent command switch-os carries associated_account, associated_provider, effective_allowed_accounts, and history_exposed_repositories to the target executor, succeeds when the target executor can materialize associated_account via a Migratable credential/lineage, and fails closed prior to source exit when the credential is HostBound unless --allow-account-switch is set.
-  status: pending
+  status: passing 2026-10-16
   vacuity_guard: Asserts that migrating with a Migratable credential preserves associated_account == "corp-account-a" on the target lease and that migrating a HostBound credential without --allow-account-switch returns Err before step 3.
   negative_control: Verifies that passing --allow-account-switch when "corp-account-a" is HostBound selects permitted "corp-account-b" on the target executor and records SessionAccountSwitched(reason = "executor_migration").
   falsifying_mutation: Allowing switch-os to proceed when the target executor lacks associated_account and --allow-account-switch is false causes silent mid-session account drift or target launch failure after source exit.
@@ -314,7 +325,7 @@ Persist the session-to-account association (=associated_account=, =associated_pr
 - test_name: test_ahr_stream_records_and_reconstructs_account_lineage_events
   file: crates/ah-local-db/src/session_events.rs
   description: Unit test verifying that SessionStarted, SessionResumed, SessionWaitingForRateLimitReset, SessionRateLimitWaitCompleted, and SessionAccountSwitched serialize into session events / .ahr frames and deterministically reconstruct the session's current associated_account and account_lineage on replay.
-  status: pending
+  status: passing 2026-10-16
   vacuity_guard: Replays a 4-event sequence (SessionStarted("acct-1") -> SessionWaitingForRateLimitReset("acct-1", 300s) -> SessionRateLimitWaitCompleted("acct-1") -> SessionAccountSwitched("acct-1" -> "acct-2")) and asserts final associated_account == "acct-2" and account_lineage.len() == 2.
   negative_control: Verifies that a stream with only SessionStarted("acct-1") and wait-out events keeps account_lineage.len() == 1 and associated_account == "acct-1".
   falsifying_mutation: Failing to persist SessionAccountSwitched in session_events causes replay reconstruction to report stale "acct-1".
@@ -328,6 +339,50 @@ Persist the session-to-account association (=associated_account=, =associated_pr
 - =crates/ah-rest-api-contract/src/switch_os.rs= & =crates/ah-rest-api-contract/src/types.rs=
 - =specs/Session-Lifecycle.md= (§ Resume / Continuation and Account Affinity)
 - =specs/Session-Leadership-Migration.md= (§ Migration Flow)
+
+*** Implementation Details
+
+- *Vocabulary (=ah_domain_types::session_account=).* =SessionAccountAffinity= is the persisted state (account, provider, lineage of =AccountLineageEntry { account, provider, reason, at_ms }=, the two nullable allow-lists, =history_exposed_repositories=; =permits=, =bind=/=switch_to= (idempotent for the bound account), =inherited_by_fork=). =AccountLineageReason= spells =initial=, =fork_inherited=, =rate_limit=, =auth_failure=, =resume_account_unavailable=, =executor_migration=. =SessionAccountEvent= mirrors the five account-bearing lifecycle events and =AccountLineageReplay= is their deterministic fold (a wait-out never changes the account; only =SessionStarted=, =SessionAccountSwitched= and a =SessionResumed= naming another account extend the lineage).
+- *Schema and store (=ah-local-db=).* Migration =20261016000101_session_account_affinity= (SQLite and PostgreSQL, pinned in the checksum manifest) adds the six =sessions= columns (lists as JSON text) and an =(org_id, associated_account, status)= index. Every =SessionRecord= SELECT, the upsert and =validate_list_schema= name them. Lifecycle writes cannot erase a binding: =SessionStore::update= does not write the columns and an upsert without an account keeps the stored ones; they change through =record_account_affinity= and the row-locked =record_account_switch=. =live_account_session_counts= counts =provisioning= / =running= / =resuming= rows per account (=LIVE_ACCOUNT_SESSION_STATUSES=); =compare_and_set_status= makes the =Dormant= → =Resuming= claim atomic. =SessionRecord::new= builds an empty row. The durable log stores the canonical contract JSON: =ah-local-db= takes an =ah_domain_types::DurableAccountEventCodec= (=SessionEventStore::append_account_event= / =replay_account_lineage=, =resume_session_account_affinity=) whose canonical implementation is =ah_rest_api_contract::DURABLE_ACCOUNT_EVENT_CODEC=, built on =ah_rest_api_contract::durable_session_event=, which the REST server's durable sink uses too. =ah-local-db= therefore depends on the contract crate only as a dev-dependency (its tests use the real codec), so the =platform= workspace, which resolves =ah-local-db= by path, keeps its =Cargo.lock= unchanged.
+- *Events.* =SessionStartedEvent= gained =associatedAccount=, =associatedProvider= and =llmPolicy= (JSON bytes of =SessionLlmPolicySummary=), =SessionResumedEvent= and =SessionLeadershipMigratedEvent= gained =associatedAccount=, and =SessionWaitingForRateLimitReset=, =SessionRateLimitWaitCompleted= and =SessionAccountSwitched= were appended to the SSZ union (all optional fields default, so older JSON still parses). =SessionEvent::account_event= / =from_account_event= convert to and from the domain event; =ah-core= projects them to the new core =SessionEvent::SessionAccount= (=rest_task_manager=, =local_task_manager=); the ACP bridge carries their contract JSON as notification metadata (round-trip tested) and the TUI forwards them (header rendering is =RAR6=). The REST server stamps a =SessionStarted= / =SessionResumed= / =SessionLeadershipMigrated= produced without an account with the session's persisted binding (=DatabaseSessionStore::with_session_account=). =public-repo/api/openapi.json= was regenerated and =js-libs/rest-client/src/types.ts= gained the three event types.
+- *Live load in selection.* =ah_credentials::selection::{LiveSessionCounts, candidates_with_live_counts}= turn registry accounts into candidates with their live count. =ah agent start= resolves the daemon registry path before the workload environment is scrubbed, reads the counts (minus the launching session's own slot) and passes them through =AccountResolutionConfig::live_session_counts= to =select_credential_with_load=, so =SelectionStrategy::Auto= scores the real load (=concurrent_sessions= is no longer hard-coded to 0).
+- *Fork (=ah-core=, now depending on =ah-execution-profiles=).* =resolve_fork_account_affinity= resolves the child over its remaining repositories plus the parent's =history_exposed_repositories= (=resolve_session_llm_policy=), narrows by the parent's persisted allow-lists (which also encode parent repositories the child's workspace no longer lists), binds the parent's account as =fork_inherited= when permitted and available (else the child's best permitted account) and fails closed with =ContractError::DisjointRepositoryLlmPolicy= (=ForkError::RepositoryLlmPolicy=). =SessionForker::fork_session_with_affinity= / =fork_session_in_place_with_affinity= run it before any workspace or session file exists and return the affinity on =ForkedSession= / =ReconstructedFork=. Wired entry points: the REST timeline branch (=create_session_branch_from_request= persists the inherited affinity on the child row), which also serves =ah session branch= and =ah agent command fork=; the short-lived fork row builder (=short_lived_fork_record=, which has no production caller yet — the persistent-agent forks that will use it are planned) inherits the parent's affinity. The REST resume path (=resume_machinery= → =fork_session_with_messages=) continues the same session id rather than forking, so its account is re-bound by the continuation's =ah agent start= (below). =ah_agents::agent_fork= (native Codex / ACP-host fork mechanisms) is exercised only by the =acp-client-runs-scenario= e2e harness and has no production surface. ACP =session/fork=, =ah session prompt --btw= and =ah session new --seed-from= are not implemented surfaces in this repository (=specs/Glossary.md= lists them as planned; =specs/Persistent-Agents.md= builds them on these primitives), so they have no call site to wire.
+- *Crash restore and resume.* =ah_local_db::resume_session_account_affinity= claims =Dormant= (=paused=, or =stopped= after a daemon/host crash — the daemon's startup reconciliation) → =Resuming=, keeps the persisted account whenever the registry holds it as usable and the persisted policy permits it, otherwise asks the fallback selector (=ah_credentials::select_permitted_fallback=, the scored policy over permitted accounts with live load) and records =SessionAccountSwitched(reason = "resume_account_unavailable")= on the row and in the durable log; with no permitted account the session returns to =Dormant=. It returns the =DynamicCredentialSeed= (primary account plus the persisted permitted labels). =mark_resumed_session_live= completes =Resuming= → =Live=. =ah agent start= (=agent::session_affinity::LaunchAccountAffinity=) runs both for every continuation it launches — the REST resume of =Session::deliver= (the =BridgeLauncher= relaunch), a crash-restored session and a =switch-os= target — resolves the re-bound account as if passed with =--account=, narrows resolution, the proxy's =permitted_accounts= and its alternates by the persisted (cumulative) policy, and records a first launch's binding (and a continuation's cumulative history/policy) on the row. =ai-restore-sessions= (=~/dotfiles/bin/ai-restore-sessions=) recreates tmux windows running =claude --resume= / =codex resume= directly, never through =ah= or its account registry, so it has no Agent Harbor account to re-bind; sessions launched through =ah= re-bind through =ah agent start=.
+- *switch-os.* The contract carries =SwitchOsRequest::{allow_account_switch, account_handoff}= and =SwitchOsResponse::target_account=; =plan_switch_os_account= (pure, in =switch_os.rs=) preserves an associated account the target can materialize, refuses a =HostBound= / missing / unhealthy one at step 2 unless =--allow-account-switch=, then binds the first permitted alternate the target can materialize, and refuses a handoff that contradicts the server's record. =AccountPortability= is the =Credential-Automation.md= model (=static_key=, =long_lived_issued_token=, =migratable_session_bundle=, =target_executor_lineage=, =host_bound=). =SwitchOsOrchestrator= plans before confirmation from the durable record through the =TargetAccountPortability= seam (=RegistryAccountPortability=: shared kinds sync, a =RotatingToken= continues only through the pinned executor's own scoped lineage file, a browser session is =HostBound=), stamps the plan on the target lease attributes, persists an authorized switch with =record_account_switch= + =SessionAccountSwitched(executor_migration)= and names the bound account on =SessionLeadershipMigrated=; =ah agent command switch-os --allow-account-switch= sends the flag. The verification test in =switch_os.rs= proves the contract and the plan (including that a refusal is classified at step 2, before =SwitchOsStep::ConfirmAndExitSource=); the orchestration ordering itself is proven by =e2e_switch_os_carries_associated_account_and_fails_closed_before_confirmation= (the real =SwitchOsOrchestrator= over SQLite and an on-disk registry: the refused request provisions nothing and leaves the session =running=).
+- *Mutation checks (applied temporarily, then reverted).* Hard-coding =concurrent_sessions= to 0 in =candidates_with_live_counts=, or dropping =associated_account= from =SessionStore::get='s SELECT, turns =test_session_record_persists_associated_account_and_computes_concurrent_sessions= red. Dropping the parent's =history_exposed_repositories= on fork (from both the child's policy inputs and its persisted history; either one alone is redundant with the other for the persisted history), dropping it from the policy inputs together with the parent allow-list narrowing, or ignoring the parent's account in favour of another permitted one, turns =test_session_fork_inherits_associated_account_and_enforces_history_exposed_repo_taint= red. Skipping the persisted-account check on resume (stateless selection) binds =corp-account-b= and turns =test_crash_restore_dormant_to_live_rebinds_persisted_associated_account= red. Letting a =HostBound= account migrate without the flag turns =test_switch_os_leadership_migration_preserves_associated_account_and_portability= red. Not replaying =session_account_switched= rows leaves the durable replay on =acct-1= and turns =test_ahr_stream_records_and_reconstructs_account_lineage_events= red.
+- *Additional coverage.* =session_account_affinity_roundtrips_on_real_postgres= (=crates/ah-local-db/tests/test_postgres.rs=, ephemeral PostgreSQL), =e2e_switch_os_carries_associated_account_and_fails_closed_before_confirmation= (=crates/ah-rest-server/tests/switch_os_handoff.rs=, real registry on disk), =branch_child_inherits_the_parents_account_affinity= (=crates/ah-rest-server/tests/complete_rest_m10_session_branching.rs=), =a_short_lived_fork_inherits_its_parents_account_affinity= (=fork_sessions.rs=), =account_events_round_trip_through_acp_notifications= (=ah-acp-bridge=).
+- *Failures not caused by RAR4 (reproduced at =45c4d25ef0= in a baseline worktree, or recorded by RAR2/RAR3).* =ah-domain-types= =model_defaults::tests::default_model_ids_have_one_source_of_truth= (a scattered =gpt-4o= in =llm-api-proxy/src/scenario/mod.rs=); eleven =ah-tui= tests (=arena_opponent_defaults_tests= ×3, =dashboard_defaults_tests::test_default_fallback_labels_include_claude_opus=, =event_loop_harness_tests::ds030_claude_opus_in_model_list=, =model_viewmodel_tests= ×2, =prd_input_tests::mouse::deselect_agent_enter_preserves_remaining_selection=, =snapshot_indicator_integration= goose and the two cursor request-capture tests); =ah-credentials= =config_precedence_integration= ×3 and =ah-cli= =account_selection_integration::agent_start_account_not_found_error= (both recorded in RAR2/RAR3); =ah-cli= =run_sessions::tests::test_the_review_registrar_delegates_to_the_shared_spawn_path=, =task::tests::integration_test_codex_sandbox= and =task::tests::integration_test_dirty_starting_point_preserves_staged_changes=; =ah-rest-server= =rest_sessions_legacy_metadata::rest_list_uses_batched_agent_config_provenance_for_recording_reconciliation=. All of these fail identically in a baseline worktree at =45c4d25ef0= (re-verified by the RAR4 review). =snapshot_indicator_integration::snapshot_indicator_cursor_tui= failed once (real Cursor CLI, "Connection lost" to its backend) and passed on re-run. Clippy reports two =disallowed_methods= in the untouched =crates/ah-rest-server/tests/workspace_feed_credentials.rs= (from =ddeda67cb6=).
+
+*** Key Source Files
+
+- crates/ah-domain-types/src/session_account.rs - =SessionAccountAffinity=, =AccountLineageEntry=, =AccountLineageReason=, =SessionAccountEvent=, =AccountLineageReplay=
+- crates/ah-domain-types/src/session_event.rs - core =SessionEvent::SessionAccount=
+- crates/ah-rest-api-contract/src/types.rs - extended =SessionStarted= / =SessionResumed= / =SessionLeadershipMigrated=, the three new event variants, =account_event= / =from_account_event=, =replay_account_lineage=
+- crates/ah-rest-api-contract/src/switch_os.rs - =SwitchOsAccountHandoff=, =AccountPortability=, =plan_switch_os_account=, =SwitchOsTargetAccount=; =test_switch_os_leadership_migration_preserves_associated_account_and_portability=
+- crates/ah-local-db/migrations/20261016000101_session_account_affinity.up.sql - the SQLite schema change
+- crates/ah-local-db/migrations/postgres/20261016000101_session_account_affinity.up.sql - the PostgreSQL schema change
+- crates/ah-local-db/src/models.rs - =SessionRecord= affinity fields, =live_account_session_counts=, =record_account_affinity=, =record_account_switch=, =compare_and_set_status=; =test_session_record_persists_associated_account_and_computes_concurrent_sessions=
+- crates/ah-local-db/src/crash_recovery.rs - =resume_session_account_affinity=, =mark_resumed_session_live=, =DynamicCredentialSeed=; =test_crash_restore_dormant_to_live_rebinds_persisted_associated_account=
+- crates/ah-local-db/src/session_events.rs - =durable_session_event=, =append_contract_event=, =replay_account_lineage=; =test_ahr_stream_records_and_reconstructs_account_lineage_events=
+- crates/ah-local-db/src/fork_sessions.rs - short-lived fork rows inherit the parent's affinity
+- crates/ah-credentials/src/selection.rs - =LiveSessionCounts=, =candidates_with_live_counts=, =select_permitted_fallback=
+- crates/ah-core/src/session_forker.rs - =resolve_fork_account_affinity=, =fork_session_with_affinity=, =fork_session_in_place_with_affinity=; =test_session_fork_inherits_associated_account_and_enforces_history_exposed_repo_taint=
+- crates/ah-cli/src/agent/session_affinity.rs - =LaunchAccountAffinity= (live counts, continuation re-bind, launch binding, Resuming → Live)
+- crates/ah-cli/src/agent/start.rs - launch wiring (=LaunchAffinityState=, =prepare_launch_affinity=, proxy permitted accounts and alternates)
+- crates/ah-cli/src/agent/account_resolution.rs - persisted-policy narrowing and live counts in =AccountResolutionConfig=
+- crates/ah-cli/src/agent/credential_selection.rs - =select_credential_with_load=
+- crates/ah-cli/src/agent/command.rs - =switch-os --allow-account-switch=
+- crates/ah-rest-server/src/switch_os.rs - pre-confirmation account plan, =TargetAccountPortability= / =RegistryAccountPortability=
+- crates/ah-rest-server/src/handlers/switch_os.rs - request/response account fields
+- crates/ah-rest-server/src/switch_os_wiring.rs - =SwitchOsWiring::account_portability=
+- crates/ah-rest-server/src/handlers/sessions.rs - timeline-branch inheritance
+- crates/ah-rest-server/src/models.rs - lifecycle-event account stamping, shared durable event form
+- crates/ah-acp-bridge/src/lib.rs - account events over ACP
+- public-repo/api/openapi.json - regenerated OpenAPI golden
+- js-libs/rest-client/src/types.ts - TypeScript event types
+- specs/Credentials-Management.md - Durable Persistence and Lifecycle Preservation status
+- specs/Session-Lifecycle.md - resume affinity and lifecycle events
+- specs/Session-Leadership-Migration.md - =--allow-account-switch= and step 6
 
 ** RAR5: Automated Credential Switcher Limit Wait-Out & Policy-Filtered Runtime Switching
 :PROPERTIES:

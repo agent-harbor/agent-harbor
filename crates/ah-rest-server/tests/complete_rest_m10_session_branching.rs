@@ -584,3 +584,89 @@ async fn branch_child_launch_record_stores_a_redacted_repo_url() -> anyhow::Resu
     );
     Ok(())
 }
+
+/// RAR4: a timeline branch carries its parent's transcript over the parent's
+/// repositories, so the child row inherits the parent's associated account,
+/// repository LLM policy and cumulative history exposure.
+#[tokio::test]
+async fn branch_child_inherits_the_parents_account_affinity() -> anyhow::Result<()> {
+    use ah_domain_types::{AccountLineageReason, SessionAccountAffinity};
+    let mut log = TestLog::new("branch-inherits-account-affinity");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("story.txt"), "base\n")?;
+
+    let server = create_m10_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = client
+        .create_task(&sample_task_request(&workspace, "branch with affinity"))
+        .await?;
+    let parent_session_id = task.session_ids.first().expect("session id").clone();
+
+    // The parent's launch bound it to corp-account-a.
+    let db = ah_local_db::Database::open_sqlite_path(
+        &temp.path().join("rest.sqlite"),
+        &ah_local_db::PoolConfig::default(),
+    )
+    .await?;
+    let tenant = ah_local_db::TenantContext::default();
+    let sessions = ah_local_db::SessionStore::new(db.pool(), &tenant);
+    let mut parent_affinity = SessionAccountAffinity {
+        effective_allowed_accounts: Some(vec!["corp-account-a".to_string()]),
+        history_exposed_repositories: vec!["repo-company-a".to_string()],
+        ..Default::default()
+    };
+    parent_affinity.bind(
+        "corp-account-a",
+        Some("anthropic".to_string()),
+        AccountLineageReason::Initial,
+        1,
+    );
+    assert!(sessions.record_account_affinity(&parent_session_id, &parent_affinity).await?);
+
+    client
+        .create_snapshot(&CreateSnapshotRequest {
+            workspace_path: None,
+            session_id: Some(parent_session_id.clone()),
+            branch_id: None,
+            name: Some("moment-one".to_string()),
+        })
+        .await?;
+    let branch = client
+        .branch_session(
+            &parent_session_id,
+            &SessionBranchRequest {
+                moment_id: Some("moment-one".to_string()),
+                name: Some("affinity-child".to_string()),
+                ..SessionBranchRequest::default()
+            },
+        )
+        .await?;
+    server.stop().await;
+
+    let child = sessions.get(&branch.id).await?.expect("child row");
+    log.record(format!(
+        "child {} account {:?} lineage {:?}",
+        branch.id, child.associated_account, child.account_lineage
+    ));
+    assert_eq!(
+        child.associated_account.as_deref(),
+        Some("corp-account-a"),
+        "log={}",
+        log.path.display()
+    );
+    assert_eq!(
+        child.effective_allowed_accounts,
+        Some(vec!["corp-account-a".to_string()])
+    );
+    assert_eq!(
+        child.history_exposed_repositories,
+        vec!["repo-company-a".to_string()]
+    );
+    assert_eq!(
+        child.account_lineage.first().map(|entry| entry.reason),
+        Some(AccountLineageReason::ForkInherited)
+    );
+    Ok(())
+}

@@ -14,9 +14,10 @@
 
 use ah_credentials::config::{ConfiguredAccount, EffectiveRepoLlmPolicy};
 use ah_credentials::{
-    Account, AccountCandidate, AccountRegistry, AgentSoftware, CredentialsConfig, PolicyWeights,
-    RateLimitInfo, SelectionStrategy, advance_and_save, filter_candidates_by_repo_policy,
-    load_rotation_state, select_assignments, select_assignments_with_repo_policy,
+    Account, AccountCandidate, AccountRegistry, AgentSoftware, CredentialsConfig,
+    LiveSessionCounts, PolicyWeights, RateLimitInfo, SelectionStrategy, advance_and_save,
+    candidates_with_live_counts, filter_candidates_by_repo_policy, load_rotation_state,
+    select_assignments, select_assignments_with_repo_policy,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -138,6 +139,28 @@ pub async fn select_credential_with_repo_policy(
     active_accounts: &[Account],
     repo_policy: Option<&EffectiveRepoLlmPolicy>,
 ) -> Result<SelectedCredential> {
+    select_credential_with_load(
+        config,
+        agent,
+        active_accounts,
+        repo_policy,
+        &LiveSessionCounts::new(),
+    )
+    .await
+}
+
+/// [`select_credential_with_repo_policy`] with the live per-account session
+/// counts of the daemon session registry (`RAR4`): the scored strategy
+/// (`SelectionStrategy::Auto`) weighs each candidate by its real load — the
+/// rolling-cap risk term and the per-account concurrency cap — instead of
+/// assuming no other session runs on it.
+pub async fn select_credential_with_load(
+    config: &CredentialsConfig,
+    agent: &AgentSoftware,
+    active_accounts: &[Account],
+    repo_policy: Option<&EffectiveRepoLlmPolicy>,
+    live_session_counts: &LiveSessionCounts,
+) -> Result<SelectedCredential> {
     if active_accounts.is_empty() {
         anyhow::bail!("No active accounts available for {:?}", agent);
     }
@@ -182,7 +205,9 @@ pub async fn select_credential_with_repo_policy(
     // permitted account (it ranks preferred tiers itself); the others run over
     // the best preferred tier present.
     match config.selection_strategy {
-        SelectionStrategy::Auto => select_via_policy(config, agent, &permitted, repo_policy).await,
+        SelectionStrategy::Auto => {
+            select_via_policy(config, agent, &permitted, repo_policy, live_session_counts).await
+        }
         strategy => {
             let tier = best_preferred_tier(&permitted, repo_policy);
             match strategy {
@@ -219,29 +244,22 @@ fn best_preferred_tier(
 /// `select_assignments_with_repo_policy`, whose `preferred-accounts` tiers
 /// outrank scores.
 ///
-/// `concurrent_sessions` is set to `0` for every candidate because the
-/// per-account concurrent-session count requires daemon visibility that
-/// doesn't yet exist for the single-account `select_credential` path. As
-/// soon as the daemon starts reporting session→account ownership the
-/// caller can populate the real value and the rolling-cap risk term
-/// becomes meaningful.
+/// Each candidate's `concurrent_sessions` is its live session count from the
+/// daemon session registry (`live_session_counts`, empty when no registry is
+/// reachable — a lone launcher then knows its own session is the only one).
 async fn select_via_policy(
     config: &CredentialsConfig,
     agent: &AgentSoftware,
     active_accounts: &[Account],
     repo_policy: Option<&EffectiveRepoLlmPolicy>,
+    live_session_counts: &LiveSessionCounts,
 ) -> Result<SelectedCredential> {
     let weights = PolicyWeights::default();
     let rotation = load_rotation_state(config)
         .await
         .context("Failed to load rotation state for scored-policy selection")?;
-    let candidates: Vec<AccountCandidate> = active_accounts
-        .iter()
-        .map(|account| AccountCandidate {
-            account: account.clone(),
-            concurrent_sessions: 0,
-        })
-        .collect();
+    let candidates: Vec<AccountCandidate> =
+        candidates_with_live_counts(active_accounts, live_session_counts);
     let now = Utc::now();
     let assignments = match repo_policy {
         Some(policy) => select_assignments_with_repo_policy(
@@ -1066,6 +1084,8 @@ mod tests {
                 allow_interactive: false,
                 task_account_hint: None,
                 repo_policy: Some(policy.clone()),
+                live_session_counts: Default::default(),
+                persisted_affinity: None,
             }
         }
 

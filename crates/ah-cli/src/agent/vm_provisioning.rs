@@ -314,6 +314,7 @@ impl AgentStartArgs {
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: vec![],
             monitor_bootstrap: None,
+            launch_affinity: Default::default(),
             no_record: true,
             no_monitoring: false,
             no_viewer: true,

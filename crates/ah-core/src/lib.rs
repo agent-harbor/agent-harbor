@@ -259,8 +259,9 @@ pub use filtered_snapshot_policy::{
 /// restoring filesystem state, generating trimmed session files, injecting user messages,
 /// and preparing launch configurations.
 pub use session_forker::{
-    AgentLaunchConfig, ForkError, ForkedSession, InPlaceForkTarget, ReconstructedFork,
-    SessionForker, in_place_fork_unsupported_reason, prepare_gemini_session_path,
+    AgentLaunchConfig, ForkAccountAffinityRequest, ForkChildPolicy, ForkError, ForkedSession,
+    InPlaceForkTarget, ReconstructedFork, SessionForker, in_place_fork_unsupported_reason,
+    prepare_gemini_session_path, resolve_fork_account_affinity,
 };
 
 /// Audit management for sandbox filesystem access logging.

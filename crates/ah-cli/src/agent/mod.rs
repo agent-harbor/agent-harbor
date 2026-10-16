@@ -39,6 +39,7 @@ pub mod repo_llm_policy;
 #[cfg(unix)]
 pub mod request_domain;
 pub mod request_sudo;
+pub mod session_affinity;
 pub mod session_isolation;
 pub mod session_restart;
 pub mod start;

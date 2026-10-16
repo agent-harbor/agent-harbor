@@ -2025,6 +2025,21 @@ impl HomeIsolationMode {
     }
 }
 
+/// What a launch knows about its session's durable account affinity
+/// (`RAR4`; see [`crate::agent::session_affinity`]).
+#[derive(Clone, Debug, Default)]
+pub struct LaunchAffinityState {
+    /// Live AH-managed sessions per account, for scored selection.
+    pub live_session_counts: ah_credentials::LiveSessionCounts,
+    /// A continuation's persisted affinity: its cumulative repository LLM
+    /// policy narrows the account resolution, the proxy's permitted accounts
+    /// and its switching alternates.
+    pub persisted: Option<ah_domain_types::SessionAccountAffinity>,
+    /// The account a continuation re-bound (its persisted account, or the
+    /// permitted fallback), resolved as if passed with `--account`.
+    pub rebound_account: Option<String>,
+}
+
 /// Agent start command arguments
 #[derive(Args, Clone)]
 pub struct AgentStartArgs {
@@ -2436,6 +2451,12 @@ pub struct AgentStartArgs {
     /// scrub, not a flag.
     #[arg(skip)]
     pub monitor_bootstrap: Option<ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec>,
+
+    /// The launch's durable account affinity (`RAR4`), filled by `run` from the
+    /// daemon session registry before credentials are resolved (not a CLI
+    /// flag).
+    #[arg(skip)]
+    pub launch_affinity: LaunchAffinityState,
 
     /// Disable AHR session recording (recording is ON by default for launcher commands).
     ///
@@ -5772,6 +5793,10 @@ impl AgentStartArgs {
         // Capture once: the workload environment deliberately loses AH_HOME and
         // AH_DAEMON_DB_PATH before sandbox construction and lifecycle callbacks.
         let report_store = crate::session_report::launch_reports_dir();
+        // RAR4: the daemon session registry this launch reads its account
+        // affinity and the live per-account load from.
+        let daemon_db_path =
+            crate::agent::session_affinity::LaunchAccountAffinity::daemon_db_path();
         let mut launch_preparation = crate::session_settle::LaunchPreparation::new(
             report_store.clone(),
             self.session_id.clone(),
@@ -5864,8 +5889,32 @@ impl AgentStartArgs {
         // proxy's provider and its switching alternates — stays inside it.
         let repo_llm_policy = self.resolve_repo_llm_policy().await?;
 
+        // RAR4: durable session-to-account affinity. A continuation (a resume
+        // after `Session::deliver` or a daemon/host crash, a `switch-os`
+        // target) re-binds its persisted account instead of re-running
+        // selection; every launch scores accounts by their live load.
+        let launch_affinity = crate::agent::session_affinity::LaunchAccountAffinity::open(
+            daemon_db_path.as_deref(),
+            self.session_id.as_deref(),
+        )
+        .await;
+        let session_record = launch_affinity.record().await;
+        self.prepare_launch_affinity(&launch_affinity, session_record.as_ref()).await?;
+
         // Resolve credentials account if --account specified or defaults available
         let resolved_credentials = self.resolve_credentials(repo_llm_policy.as_ref()).await?;
+        if let (Some(record), ResolvedCredentials::Account(account)) =
+            (session_record.as_ref(), &resolved_credentials)
+        {
+            if let Err(error) =
+                launch_affinity.record_launch(record, account, repo_llm_policy.as_ref()).await
+            {
+                tracing::warn!(
+                    session_id = %record.id,
+                    "Could not record the session's account binding: {error:#}"
+                );
+            }
+        }
 
         // Determine effective agent: account's agent type takes precedence if specified
         let agent_software = effective_agent_for_account(self.agent, &resolved_credentials);
@@ -6167,6 +6216,14 @@ impl AgentStartArgs {
             .await?;
             config = config.api_server(proxy_url.clone());
             config = config.api_key(session_api_key);
+        }
+
+        // RAR4: a resumed session's credentials (and its proxy, seeded with
+        // the persisted policy) are in place — Resuming -> Live.
+        if self.launch_affinity.rebound_account.is_some() {
+            if let Some(record) = session_record.as_ref() {
+                launch_affinity.mark_live(&record.id).await;
+            }
         }
 
         // Request broker (M3 sudo + EG0/EG2a domain): the ONE guest↔host request
@@ -7698,23 +7755,49 @@ impl AgentStartArgs {
             "auth_mode": Self::proxy_auth_mode_str(auth_mode),
             "credentials_storage_path": credentials_storage_path,
             "primary_credential_path": primary_credential_path,
-            "permitted_accounts": Self::proxy_permitted_accounts(primary_account, repo_llm_policy),
+            "permitted_accounts": Self::proxy_permitted_accounts(
+                primary_account,
+                repo_llm_policy,
+                self.launch_affinity.persisted.as_ref(),
+            ),
         }))
     }
 
     /// The account labels of `primary_account`'s agent that the repository
     /// policy permits, for the proxy's dynamic credential reload; `None`
-    /// (unrestricted) without a policy.
+    /// (unrestricted) without a policy. A continuation's persisted
+    /// (cumulative) policy narrows it further (`RAR4`): the resumed proxy is
+    /// seeded with the session's persisted `EffectiveRepoLlmPolicy`.
     fn proxy_permitted_accounts(
         primary_account: &ah_credentials::Account,
         repo_llm_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
+        persisted: Option<&ah_domain_types::SessionAccountAffinity>,
     ) -> Option<Vec<String>> {
-        repo_llm_policy.map(|policy| {
+        let from_policy: Option<Vec<String>> = repo_llm_policy.map(|policy| {
             policy
                 .permitted_for_agent(primary_account.agent.cli_arg())
                 .map(|account| account.name.clone())
                 .collect()
-        })
+        });
+        let persisted_accounts = persisted.and_then(|affinity| {
+            affinity.effective_allowed_accounts.as_ref().map(|allowed| {
+                let mut labels: Vec<String> = Vec::new();
+                for token in allowed {
+                    let label = ah_domain_types::account_label(token).to_string();
+                    if !labels.contains(&label) {
+                        labels.push(label);
+                    }
+                }
+                labels
+            })
+        });
+        match (from_policy, persisted_accounts) {
+            (Some(policy), Some(persisted)) => {
+                Some(policy.into_iter().filter(|name| persisted.contains(name)).collect())
+            }
+            (Some(policy), None) => Some(policy),
+            (None, persisted) => persisted,
+        }
     }
 
     async fn proxy_alternate_credentials(
@@ -7738,7 +7821,12 @@ impl AgentStartArgs {
             }
             // A switching alternate receives the same repository content as the
             // primary, so it must be permitted by the governed repositories.
-            if repo_llm_policy.is_some_and(|policy| !policy.permits_account(&account)) {
+            if repo_llm_policy.is_some_and(|policy| !policy.permits_account(&account))
+                || !crate::agent::session_affinity::persisted_permits(
+                    self.launch_affinity.persisted.as_ref(),
+                    &account,
+                )
+            {
                 tracing::info!(
                     account = %account.name,
                     agent = ?account.agent,
@@ -9731,10 +9819,54 @@ impl AgentStartArgs {
         })
     }
 
+    /// Fill [`Self::launch_affinity`] from the daemon session registry
+    /// (`RAR4`): the live per-account load, and for a continuation its
+    /// persisted policy and the account
+    /// [`crate::agent::session_affinity::LaunchAccountAffinity::rebind_continuation`]
+    /// re-binds (moving a `Dormant` session to `Resuming`). An explicit
+    /// `--account`, or a custom `--llm-api` endpoint, is the caller's choice
+    /// and is not overridden; the persisted policy still constrains it.
+    async fn prepare_launch_affinity(
+        &mut self,
+        launch_affinity: &crate::agent::session_affinity::LaunchAccountAffinity,
+        session_record: Option<&ah_local_db::SessionRecord>,
+    ) -> anyhow::Result<()> {
+        self.launch_affinity.live_session_counts =
+            launch_affinity.live_session_counts(session_record).await;
+        let Some(record) = session_record else {
+            return Ok(());
+        };
+        let persisted = record.account_affinity();
+        if persisted.associated_account.is_some()
+            || persisted.effective_allowed_accounts.is_some()
+            || persisted.effective_allowed_providers.is_some()
+        {
+            self.launch_affinity.persisted = Some(persisted);
+        }
+        if self.account.is_some() || self.should_skip_stored_credentials_for_custom_llm_api() {
+            return Ok(());
+        }
+        let credentials_config = self.load_credentials_config()?;
+        if let Some(binding) = launch_affinity
+            .rebind_continuation(
+                record,
+                &credentials_config,
+                &self.agent,
+                &self.launch_affinity.live_session_counts,
+            )
+            .await?
+        {
+            self.launch_affinity.persisted = Some(binding.affinity.clone());
+            self.launch_affinity.rebound_account = Some(binding.account);
+        }
+        Ok(())
+    }
+
     /// Resolve credentials using the M5 priority chain.
     ///
     /// This method implements the account resolution priority:
-    /// 1. Explicit CLI flag (`--account <name>`)
+    /// 1. Explicit CLI flag (`--account <name>`), else the account a
+    ///    continuation re-bound ([`Self::prepare_launch_affinity`])
     /// 2. Config defaults (`credentials.defaults.<agent>`)
     /// 3. Most-recent active account for agent type
     /// 4. Interactive prompt (if multiple accounts, no default)
@@ -9780,12 +9912,19 @@ impl AgentStartArgs {
         }
 
         let resolution_config = AccountResolutionConfig {
-            explicit_account: self.account.clone(),
+            // An explicit `--account` wins; a continuation otherwise resolves
+            // the account its persisted affinity re-bound.
+            explicit_account: self
+                .account
+                .clone()
+                .or_else(|| self.launch_affinity.rebound_account.clone()),
             agent: self.agent,
             // Allow interactive prompts in interactive (non-batch) mode
             allow_interactive: !self.non_interactive,
             task_account_hint: None, // Task metadata would be passed here if available
             repo_policy: repo_llm_policy.cloned(),
+            live_session_counts: self.launch_affinity.live_session_counts.clone(),
+            persisted_affinity: self.launch_affinity.persisted.clone(),
         };
 
         resolve_account(&credentials_config, &resolution_config)
@@ -14211,6 +14350,9 @@ fn task_event_to_session_event(
             options,
             ts.timestamp_millis() as u64,
         )),
+        CoreSessionEvent::SessionAccount { event, ts } => Some(
+            ApiSessionEvent::from_account_event(event, ts.timestamp_millis() as u64),
+        ),
     }
 }
 

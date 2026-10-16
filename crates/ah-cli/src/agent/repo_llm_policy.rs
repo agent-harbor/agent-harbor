@@ -668,6 +668,8 @@ mod tests {
             allow_interactive: false,
             task_account_hint: None,
             repo_policy: Some(resolved.policy().clone()),
+            live_session_counts: Default::default(),
+            persisted_affinity: None,
         };
         match resolve_account(&credentials, &resolution).await.expect("resolves") {
             ResolvedCredentials::Account(account) => assert_eq!(account.name, "company-a-claude"),

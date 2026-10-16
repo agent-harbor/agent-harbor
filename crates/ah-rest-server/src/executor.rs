@@ -965,6 +965,9 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::ContextInjection(_) => "context_injection",
         SessionEvent::LoginRequired(_) => "login_required",
         SessionEvent::LinkSpans(_) => "link_spans",
+        SessionEvent::SessionWaitingForRateLimitReset(_) => "session_waiting_for_rate_limit_reset",
+        SessionEvent::SessionRateLimitWaitCompleted(_) => "session_rate_limit_wait_completed",
+        SessionEvent::SessionAccountSwitched(_) => "session_account_switched",
     }
 }
 
@@ -9654,6 +9657,12 @@ mod tests {
             starting_point_selection_kind: None,
             starting_point_artifact_identity: None,
             starting_point_fallback_reason: None,
+            associated_account: None,
+            associated_provider: None,
+            account_lineage: Vec::new(),
+            effective_allowed_providers: None,
+            effective_allowed_accounts: None,
+            history_exposed_repositories: Vec::new(),
         }
     }
 

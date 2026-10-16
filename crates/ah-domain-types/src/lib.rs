@@ -39,6 +39,7 @@ pub mod repository;
 pub mod sandbox;
 pub mod scheduled_task;
 pub mod session;
+pub mod session_account;
 pub mod session_event;
 pub mod session_spec;
 pub mod session_supervision;
@@ -70,6 +71,12 @@ pub use mcp::{McpServerConfig, McpServerConfigEntry, McpServersConfig, McpTransp
 pub use multi_os::*;
 pub use repository::*;
 pub use session::{AgentActivitySink, AgentActivitySource, SessionLiveness, SessionState};
+pub use session_account::{
+    AccountLineageEntry, AccountLineageReason, AccountLineageReplay, ActiveRateLimitWait,
+    DecodedAccountEvent, DurableAccountEvent, DurableAccountEventCodec, RateLimitWaitMode,
+    RateLimitWaitOutcome, SessionAccountAffinity, SessionAccountEvent, SessionLlmPolicySummary,
+    account_label,
+};
 pub use session_event::{
     DelegationKind, ModalityTokenUsage, OrchestrationKind, OutputStats, PipelineSegmentStatus,
     PlanEntry, PlanEntryStatus, SessionAgentQuestionKind, SessionAgentQuestionOption, SessionEvent,

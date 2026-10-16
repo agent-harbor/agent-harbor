@@ -59,7 +59,10 @@ pub fn classify(event: &SessionEvent) -> DataClass {
         | SessionEvent::SessionAwaitingInput(_)
         | SessionEvent::SessionResumed(_)
         | SessionEvent::SessionEnded(_)
-        | SessionEvent::SessionLeadershipMigrated(_) => DataClass::Lifecycle,
+        | SessionEvent::SessionLeadershipMigrated(_)
+        | SessionEvent::SessionWaitingForRateLimitReset(_)
+        | SessionEvent::SessionRateLimitWaitCompleted(_)
+        | SessionEvent::SessionAccountSwitched(_) => DataClass::Lifecycle,
         // Command/tool outcomes + errors — never dropped (audit/command-outcome).
         SessionEvent::ToolResult(_) | SessionEvent::Error(_) | SessionEvent::TurnComplete(_) => {
             DataClass::CommandOutcome
@@ -350,5 +353,8 @@ pub fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::ContextInjection(_) => "context_injection",
         SessionEvent::LoginRequired(_) => "login_required",
         SessionEvent::LinkSpans(_) => "link_spans",
+        SessionEvent::SessionWaitingForRateLimitReset(_) => "session_waiting_for_rate_limit_reset",
+        SessionEvent::SessionRateLimitWaitCompleted(_) => "session_rate_limit_wait_completed",
+        SessionEvent::SessionAccountSwitched(_) => "session_account_switched",
     }
 }

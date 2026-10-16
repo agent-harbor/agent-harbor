@@ -511,7 +511,10 @@ fn session_event_kind_tag(event: &SessionEvent) -> u8 {
         | SessionEvent::AgentQuestion(_)
         | SessionEvent::Participant(_)
         | SessionEvent::ContextInjection(_)
-        | SessionEvent::LoginRequired(_) => EVENT_TAG_SESSION_INFO,
+        | SessionEvent::LoginRequired(_)
+        | SessionEvent::SessionWaitingForRateLimitReset(_)
+        | SessionEvent::SessionRateLimitWaitCompleted(_)
+        | SessionEvent::SessionAccountSwitched(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
     }
 }

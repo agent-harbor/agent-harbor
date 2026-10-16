@@ -1120,7 +1120,7 @@ where repository content reaches an LLM:
      defaulting to the session's current `associated_account` so auxiliary calls also benefit from
      and preserve account affinity.
 
-## Session-to-Account Affinity and Persistence ☐
+## Session-to-Account Affinity and Persistence ✓
 
 _Serves: `RAR-AREQ6`, `RAR-AREQ7`_
 
@@ -1150,9 +1150,65 @@ per-provider map `associated_accounts_by_provider` for multi-provider sessions).
 labels share the same `upstream_account_fingerprint`, the affinity scorer recognizes them as
 cache-compatible.
 
-### Durable Persistence and Lifecycle Preservation ☐
+### Durable Persistence and Lifecycle Preservation ✓
 
 _Serves: `RAR-AREQ3`, `RAR-AREQ6`_
+
+> **Status (`RAR4`):** implemented.
+>
+> - **Persistence.** `SessionRecord` (`crates/ah-local-db/src/models.rs`)
+>   carries `associated_account`, `associated_provider`, `account_lineage`,
+>   `effective_allowed_providers`, `effective_allowed_accounts` and
+>   `history_exposed_repositories` (SQLite and PostgreSQL migration
+>   `20261016000101_session_account_affinity`). The shared vocabulary is
+>   `ah_domain_types::SessionAccountAffinity`; lifecycle writes never touch
+>   the binding (`SessionStore::update` leaves the columns alone and an
+>   account-less upsert keeps them), which changes only through
+>   `record_account_affinity` and the atomic `record_account_switch`.
+> - **Live load.** `SessionStore::live_account_session_counts` counts the
+>   `provisioning` / `running` / `resuming` sessions per account;
+>   `ah agent start` reads it from the daemon registry and
+>   `ah_credentials::selection::candidates_with_live_counts` feeds it into
+>   `AccountCandidate.concurrent_sessions` for scored selection.
+> - **Events.** `SessionStarted` (account, provider, `llmPolicy`) and
+>   `SessionResumed` (account) carry the binding; `SessionWaitingForRateLimitReset`,
+>   `SessionRateLimitWaitCompleted` and `SessionAccountSwitched` are contract
+>   variants mirrored by `ah_domain_types::SessionAccountEvent`, the ACP bridge
+>   and the TUI. The durable `session_events` log and the `.ahr` stream store
+>   the same contract JSON, and `ah_rest_api_contract::replay_account_lineage`
+>   / `SessionEventStore::replay_account_lineage` (decoding through
+>   `ah_rest_api_contract::DURABLE_ACCOUNT_EVENT_CODEC`) reconstruct the
+>   current account and lineage from either. The REST server stamps a
+>   `SessionStarted` / `SessionResumed` / `SessionLeadershipMigrated` produced
+>   without an account with the session's persisted one.
+> - **Fork (item 1).** `SessionForker::fork_session_with_affinity` /
+>   `fork_session_in_place_with_affinity` resolve the child's affinity
+>   (`resolve_fork_account_affinity`) before any workspace or session file
+>   exists: over $\text{RemainingRepos}(S_{\text{child}}) \cup
+>   \text{GovernedRepos}(S_{\text{parent}})$, narrowed by the parent's
+>   persisted allow-lists, failing closed with `DisjointRepositoryLlmPolicy`.
+>   The REST timeline branch (`POST /api/v1/sessions/{id}/branch`, also behind
+>   `ah session branch` and `ah agent command fork`) persists the inherited
+>   affinity on the child row, and the short-lived fork row builder
+>   (`ah_local_db::fork_sessions::short_lived_fork_record`, for the planned
+>   persistent-agent forks) inherits the parent's affinity. The CLI surfaces `ah session prompt --btw`,
+>   `ah session new --seed-from` and ACP `session/fork` are not implemented
+>   yet ([Persistent-Agents.md](Persistent-Agents.md) plans them on these
+>   primitives), so they have no call site of their own.
+> - **Resume (item 2).** `ah_local_db::resume_session_account_affinity` moves
+>   a `Dormant` session (`paused`, or `stopped` after a daemon/host crash) to
+>   `Resuming`, re-binds its persisted account whenever the registry still
+>   holds it and the persisted policy permits it, and otherwise falls back
+>   through `ah_credentials::select_permitted_fallback` strictly inside the
+>   persisted policy, recording
+>   `SessionAccountSwitched(reason = "resume_account_unavailable")`;
+>   `mark_resumed_session_live` completes `Resuming` → `Live`. `ah agent start`
+>   runs it for every continuation it launches (the REST resume of
+>   `Session::deliver`, a crash-restored session, a `switch-os` target) and
+>   seeds the proxy's `DynamicCredentialSource.permitted_accounts` with the
+>   persisted policy.
+> - **Migration (item 3).** See
+>   [Session-Leadership-Migration.md](Session-Leadership-Migration.md) step 6.
 
 A session's account association is persisted in:
 

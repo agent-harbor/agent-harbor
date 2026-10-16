@@ -341,6 +341,14 @@ pub struct SwitchOsArgs {
     /// letting the server provision/select one.
     #[arg(long = "executor", value_name = "EXECUTOR_ID")]
     pub executor: Option<String>,
+
+    /// Authorize binding a policy-permitted alternate LLM account on the
+    /// target executor when the session's associated account cannot be
+    /// materialized there (`HostBound`), accepting a cold prompt-cache rebuild.
+    /// Without it such a migration is refused before the session leaves this
+    /// executor. See `specs/Session-Leadership-Migration.md`.
+    #[arg(long = "allow-account-switch")]
+    pub allow_account_switch: bool,
 }
 
 /// The active in-session context an agent-invoked command resolves from its
@@ -669,6 +677,10 @@ impl SwitchOsArgs {
             flushed_seq,
             fenced_snapshot_id: None,
             fence,
+            allow_account_switch: self.allow_account_switch,
+            // The server's durable record of the session's account affinity is
+            // authoritative; the in-session agent does not restate it.
+            account_handoff: None,
         };
         let response = handoff.request_handoff(ctx, &request).await.with_context(|| {
             format!(
@@ -683,6 +695,11 @@ impl SwitchOsArgs {
             session_id = %ctx.session_id,
             target_executor = %response.target_executor,
             continued = response.continued,
+            target_account = ?response.target_account.as_ref().map(|t| &t.account),
+            account_switched_from = ?response
+                .target_account
+                .as_ref()
+                .and_then(|t| t.switched_from.as_ref()),
             "switch-os: leadership handed to the target executor"
         );
 
@@ -1064,6 +1081,7 @@ mod tests {
                 published_blobs: 0,
                 materialization: None,
                 continued: true,
+                target_account: None,
             })
         }
     }
@@ -1079,10 +1097,12 @@ mod tests {
         let cli = TestCli::parse_from(["test", "windows", "--executor", "win-builder-3"]);
         assert_eq!(cli.args.os, OperatingSystem::Windows);
         assert_eq!(cli.args.executor.as_deref(), Some("win-builder-3"));
+        assert!(!cli.args.allow_account_switch);
 
-        let cli = TestCli::parse_from(["test", "linux"]);
+        let cli = TestCli::parse_from(["test", "linux", "--allow-account-switch"]);
         assert_eq!(cli.args.os, OperatingSystem::Linux);
         assert!(cli.args.executor.is_none());
+        assert!(cli.args.allow_account_switch);
     }
 
     /// In-memory dispatcher double that records the requests it is handed and
@@ -1185,6 +1205,7 @@ mod tests {
         let args = SwitchOsArgs {
             os: OperatingSystem::Macos,
             executor: None,
+            allow_account_switch: true,
         };
         let flusher = RecordingFlusher::acking(17);
         let handoff = RecordingHandoff::default();
@@ -1202,6 +1223,10 @@ mod tests {
         let seen = handoff.seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "exactly one handoff request");
         assert_eq!(seen[0].flushed_seq, 17);
+        assert!(
+            seen[0].allow_account_switch,
+            "--allow-account-switch is sent"
+        );
         assert_eq!(seen[0].target_os, OperatingSystem::Macos);
         assert_eq!(seen[0].source_executor.as_deref(), Some("linux-exec-1"));
         assert_eq!(outcome.handoff.target_executor, "macos-exec-9");
@@ -1217,6 +1242,7 @@ mod tests {
         let args = SwitchOsArgs {
             os: OperatingSystem::Windows,
             executor: Some("win-builder-3".to_string()),
+            allow_account_switch: false,
         };
         let flusher = RecordingFlusher::failing();
         let handoff = RecordingHandoff::default();

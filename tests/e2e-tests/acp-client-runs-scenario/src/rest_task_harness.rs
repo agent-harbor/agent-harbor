@@ -1646,6 +1646,8 @@ impl RestTaskHarness {
             // Blocking-question timeline event (Agent-Question-Automation M7):
             // not surfaced as a TestEvent here.
             SessionEvent::AgentQuestion { .. } => None,
+            // Account-affinity lifecycle events carry no scenario-visible output.
+            SessionEvent::SessionAccount { .. } => None,
         }
     }
 }

@@ -4114,7 +4114,10 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::AgentQuestion(_)
         | RestSessionEvent::Participant(_)
         | RestSessionEvent::ContextInjection(_)
-        | RestSessionEvent::LoginRequired(_) => EVENT_TAG_SESSION_INFO,
+        | RestSessionEvent::LoginRequired(_)
+        | RestSessionEvent::SessionWaitingForRateLimitReset(_)
+        | RestSessionEvent::SessionRateLimitWaitCompleted(_)
+        | RestSessionEvent::SessionAccountSwitched(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
         RestSessionEvent::SubAgent(_) | RestSessionEvent::Delegation(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::Log(_)

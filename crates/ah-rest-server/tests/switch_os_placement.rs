@@ -490,6 +490,8 @@ async fn e2e_switch_os_skips_transfer_when_snapshot_present() {
             pinned_executor: None,
             flushed_seq: 3,
             fenced_snapshot_id: Some(snapshot_id.clone()),
+            allow_account_switch: false,
+            account_handoff: None,
         })
         .await
         .expect("handoff succeeds");

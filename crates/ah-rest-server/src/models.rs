@@ -64,13 +64,10 @@ fn write_event_to_ahr(
 }
 
 fn durable_session_event_kind(event: &SessionEvent) -> anyhow::Result<(String, String)> {
-    let value = serde_json::to_value(event)?;
-    let kind = value
-        .get("type")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown")
-        .to_string();
-    Ok((kind, serde_json::to_string(&value)?))
+    // One canonical durable form, shared with `ah-local-db`'s own appends
+    // (crash-restore account switches) and its account-lineage replay through
+    // `DURABLE_ACCOUNT_EVENT_CODEC`.
+    Ok(ah_rest_api_contract::durable_session_event(event)?)
 }
 
 /// Derive a bounded identity for one parent projection of a finalized child
@@ -2047,6 +2044,12 @@ impl DatabaseSessionStore {
             starting_point_selection_kind,
             starting_point_artifact_identity,
             starting_point_fallback_reason,
+            associated_account: None,
+            associated_provider: None,
+            account_lineage: Vec::new(),
+            effective_allowed_providers: None,
+            effective_allowed_accounts: None,
+            history_exposed_repositories: Vec::new(),
         })
     }
 
@@ -2463,6 +2466,66 @@ impl DatabaseSessionStore {
                 Self::tenant_context_for_optional_tenant_id(org_id.as_deref())
             }
         }
+    }
+
+    /// Stamp a `SessionStarted` / `SessionResumed` / `SessionLeadershipMigrated`
+    /// produced without an account (the lifecycle state machine does not know
+    /// the session's credentials) with the session's persisted
+    /// `associated_account` (`RAR-AREQ6`), so the durable log and the `.ahr`
+    /// stream record the binding each transition happened on and a replay
+    /// reconstructs the lineage. A session with no recorded binding, or whose
+    /// row this store cannot read, keeps the event as produced.
+    async fn with_session_account(
+        &self,
+        session_id: &str,
+        mut event: SessionEvent,
+    ) -> SessionEvent {
+        let slot = match &mut event {
+            SessionEvent::SessionStarted(started) => Some(&mut started.associated_account),
+            SessionEvent::SessionResumed(resumed) => Some(&mut resumed.associated_account),
+            SessionEvent::SessionLeadershipMigrated(migrated) => {
+                Some(&mut migrated.associated_account)
+            }
+            _ => None,
+        };
+        let Some(slot) = slot.filter(|slot| slot.is_none()) else {
+            return event;
+        };
+        let cached = self.sessions.read().await.get(session_id).cloned();
+        let Ok(tenant) = self.tenant_context_for_session_record(session_id, cached.as_ref()).await
+        else {
+            return event;
+        };
+        match DbSessionStore::for_database(&self.db, &tenant)
+            .account_affinity(session_id)
+            .await
+        {
+            Ok(Some(affinity)) => {
+                *slot = affinity.associated_account.map(String::into_bytes);
+                if let SessionEvent::SessionStarted(started) = &mut event {
+                    if started.associated_account.is_some() {
+                        started.associated_provider =
+                            affinity.associated_provider.map(String::into_bytes);
+                        let policy = ah_domain_types::SessionLlmPolicySummary {
+                            allowed_providers: affinity.effective_allowed_providers,
+                            allowed_accounts: affinity.effective_allowed_accounts,
+                            history_exposed_repositories: affinity.history_exposed_repositories,
+                        };
+                        if let SessionEvent::SessionStarted(bound) =
+                            SessionEvent::session_started_bound(None, None, Some(&policy), 0)
+                        {
+                            started.llm_policy = bound.llm_policy;
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => warn!(
+                session_id,
+                "could not read the session's account affinity for its lifecycle event: {error}"
+            ),
+        }
+        event
     }
 
     async fn event_append_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -3232,6 +3295,12 @@ impl SessionStore for DatabaseSessionStore {
                             .map(|_| "filesystem".to_string()),
                         starting_point_artifact_identity: None,
                         starting_point_fallback_reason: None,
+                        associated_account: None,
+                        associated_provider: None,
+                        account_lineage: Vec::new(),
+                        effective_allowed_providers: None,
+                        effective_allowed_accounts: None,
+                        history_exposed_repositories: Vec::new(),
                     };
                     session_store.insert(&session_record).await?;
                     self.record_session_git(&internal_session.session).await;
@@ -4029,6 +4098,7 @@ impl SessionStore for DatabaseSessionStore {
     }
 
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
+        let event = self.with_session_account(session_id, event).await;
         self.push_event(session_id, event.clone()).await?;
 
         // Spawn auto_snapshot in the background so it doesn't block the socket handler
