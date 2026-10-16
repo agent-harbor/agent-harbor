@@ -44,8 +44,8 @@ pub use crypto::{
     encrypt_credential_data, generate_salt, rotate_account_key,
 };
 pub use email_imap_source::{
-    MailboxError, OriginalRecipient, RawInboundMessage, RawMailboxReader, original_recipient,
-    parse_inbound_email,
+    MailboxError, OriginalRecipient, RawInboundMessage, RawMailboxReader, RawMailboxSession,
+    original_recipient, parse_inbound_email,
 };
 pub use email_link::{
     EmailLinkAuditEvent, EmailLinkAuditSink, EmailLinkAuthenticator, EmailLinkError,

@@ -133,10 +133,15 @@ the same host or a local TLS-terminating proxy only.
 
 ### 2.4 Operation
 
-Each poll fetches up to 100 unseen messages **without** marking them, hands
-each to sender verification and dispatch, and marks it `\Seen` once that
-decided. A temporary failure (DNS, a full dispatch queue) leaves the message
-unseen for the next poll. A crash between dispatch and marking delivers a
+Each poll logs in once and does all its work on that one connection: it
+fetches up to 100 unseen messages **without** marking them, hands each to
+sender verification and dispatch, and marks it `\Seen` once that decided.
+Polling therefore costs one login per poll interval however much mail
+arrives, which keeps the catch-all clear of providers' login throttling. A
+temporary failure (DNS, a full dispatch queue) leaves the message, and every
+message after it, unseen for the next poll. If the connection drops during a
+poll, the poll stops without reconnecting; messages it had not yet marked are
+fetched again by the next poll. A crash between dispatch and marking delivers a
 message twice at most: login mail is single-use and the Email Channel
 deduplicates by `Message-ID`. Processed messages stay in the mailbox (seen);
 expire them with a provider retention rule — they may contain login links.

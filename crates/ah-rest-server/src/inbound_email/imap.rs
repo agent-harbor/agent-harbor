@@ -8,7 +8,8 @@
 //! A self-hosted deployment can receive its agent mailboxes through a
 //! **dedicated catch-all mailbox** on its mail domain that the server polls
 //! (`[inbound-email.imap]`, password in `AH_INBOUND_EMAIL_IMAP_PASSWORD`).
-//! Every poll fetches the unseen messages without marking them, and for each:
+//! Every poll logs in **once** and uses that one session for the whole cycle:
+//! it fetches the unseen messages (by UID) without marking them, and for each:
 //!
 //! 1. takes its original envelope recipient from the **topmost** occurrence of
 //!    the configured trace header (`Delivered-To` by default), and nothing
@@ -25,6 +26,12 @@
 //!    as permanently unusable). A transient failure (DNS, a full dispatch
 //!    queue) leaves it unseen and ends the poll, so the next poll retries it.
 //!
+//! Providers (Gmail / Google Workspace, Fastmail) throttle or lock out an
+//! account that logs in repeatedly, so marking never opens a connection of its
+//! own. If the session fails mid-cycle (a dropped connection, a timeout), the
+//! cycle ends there without reconnecting: the messages not yet marked stay
+//! unseen, and the next poll logs in afresh.
+//!
 //! Mail is marked seen only after dispatch has it, so a crash between the two
 //! delivers a message twice at most; login mail is single-use (the second copy
 //! is a `duplicate`) and the Email Channel deduplicates by `Message-ID`.
@@ -38,10 +45,13 @@ use chrono::Utc;
 use zeroize::Zeroizing;
 
 use ah_bot_manager::adapters::email::EmailError;
-use ah_bot_manager::adapters::email::imap::{ImapEndpoint, ImapTls, ImapTransport};
+use ah_bot_manager::adapters::email::imap::{
+    ImapEndpoint, ImapMailboxSession, ImapTls, ImapTransport,
+};
 use ah_config_types::inbound_email::{ImapRecipientHeader, InboundEmailConfig};
 use ah_credentials::email_imap_source::{
-    MailboxError, OriginalRecipient, RawInboundMessage, RawMailboxReader, original_recipient,
+    MailboxError, OriginalRecipient, RawInboundMessage, RawMailboxReader, RawMailboxSession,
+    original_recipient,
 };
 
 use super::envelope::EnvelopeRecipient;
@@ -96,9 +106,25 @@ impl ImapMailboxReader {
 
 #[async_trait]
 impl RawMailboxReader for ImapMailboxReader {
-    async fn fetch_unseen(&self) -> Result<Vec<RawInboundMessage>, MailboxError> {
-        let messages = self
+    async fn open(&self) -> Result<Box<dyn RawMailboxSession>, MailboxError> {
+        let session = self
             .endpoint
+            .connect()
+            .await
+            .map_err(|e| MailboxError::Transport(e.to_string()))?;
+        Ok(Box::new(ImapReaderSession(session)))
+    }
+}
+
+/// One poll cycle's IMAP session (one connection, one login).
+#[derive(Debug)]
+struct ImapReaderSession(ImapMailboxSession);
+
+#[async_trait]
+impl RawMailboxSession for ImapReaderSession {
+    async fn fetch_unseen(&mut self) -> Result<Vec<RawInboundMessage>, MailboxError> {
+        let messages = self
+            .0
             .fetch_unseen(MAX_MESSAGES_PER_POLL)
             .await
             .map_err(|e| MailboxError::Transport(e.to_string()))?;
@@ -111,11 +137,12 @@ impl RawMailboxReader for ImapMailboxReader {
             .collect())
     }
 
-    async fn mark_seen(&self, uid: u32) -> Result<(), MailboxError> {
-        self.endpoint
-            .mark_seen(uid)
-            .await
-            .map_err(|e| MailboxError::Transport(e.to_string()))
+    async fn mark_seen(&mut self, uid: u32) -> Result<(), MailboxError> {
+        self.0.mark_seen(uid).await.map_err(|e| MailboxError::Transport(e.to_string()))
+    }
+
+    async fn close(self: Box<Self>) {
+        self.0.logout().await;
     }
 }
 
@@ -209,9 +236,24 @@ impl ImapInboundSource {
         )))
     }
 
-    /// Poll the mailbox once (module documentation).
+    /// Poll the mailbox once (module documentation): one session, closed at
+    /// the end of the cycle whatever its outcome.
     pub async fn poll_once(&self) -> Result<PollReport, MailboxError> {
-        let messages = self.reader.fetch_unseen().await?;
+        let mut session = self.reader.open().await?;
+        let result = self.poll_session(session.as_mut()).await;
+        session.close().await;
+        result
+    }
+
+    /// Fetch and process the unseen messages on `session`. A session error
+    /// (the connection dropped, a command timed out) ends the cycle at once:
+    /// it is never retried on a new connection here, and every message not yet
+    /// marked stays unseen for the next poll.
+    async fn poll_session(
+        &self,
+        session: &mut dyn RawMailboxSession,
+    ) -> Result<PollReport, MailboxError> {
+        let messages = session.fetch_unseen().await?;
         let mut report = PollReport {
             fetched: messages.len(),
             ..PollReport::default()
@@ -248,7 +290,11 @@ impl ImapInboundSource {
                     report.refused += 1;
                 }
             }
-            self.reader.mark_seen(uid).await?;
+            // Marked as soon as ingestion decided, on the same session, so a
+            // dropped connection later in the cycle loses no decided message
+            // (a decided but unmarked one is redelivered at most once; see
+            // the module documentation).
+            session.mark_seen(uid).await?;
         }
         Ok(report)
     }

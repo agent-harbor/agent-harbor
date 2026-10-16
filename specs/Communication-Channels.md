@@ -737,10 +737,15 @@ This is safe only on a dedicated catch-all whose provider stamps the header on
 every delivery; on a shared or personal mailbox, mail that arrived another way
 carries only sender-written headers. A routed address must still be a mailbox
 of the template, and every purpose still requires a DKIM-authenticated sender.
-Each poll fetches up to 100 unseen messages without marking them
-(`BODY.PEEK[]`), passes each through `InboundEmailApi::ingest` and marks it
-`\Seen` once ingestion decided (accepted, DMARC-dropped, or permanently
-unusable); a transient failure leaves it and the rest unseen for the next poll.
+Each poll opens one authenticated IMAP session and uses it for the whole
+cycle — providers throttle or lock out accounts that log in repeatedly. It
+fetches up to 100 unseen messages without marking them
+(`UID FETCH BODY.PEEK[]`), passes each through `InboundEmailApi::ingest` and marks it
+`\Seen` (`UID STORE`, on the same session) once ingestion decided (accepted,
+DMARC-dropped, or permanently unusable); a transient failure leaves it and the
+rest unseen for the next poll. A session failure mid-cycle (dropped
+connection, timeout) ends the cycle without reconnecting, leaving every
+message not yet marked unseen.
 A crash between dispatch and marking delivers a message twice at most. Audit
 records carry `adapter_key_id` `imap` and `nonce` `uid-<IMAP UID>`. The server
 refuses to start with an invalid `imap` table, without an address template or
