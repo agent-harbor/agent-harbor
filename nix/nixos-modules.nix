@@ -9,6 +9,8 @@
 # - darwinModules.agent-harbor: nix-darwin service module for Agent Harbor
 # - checks.ah-admin-api-test: NixOS VM test for the Admin API service
 # - checks.ah-access-point-test: NixOS VM test for the access point service
+# - checks.ah-access-point-inbound-email-eval-test: evaluation test of the
+#   access point `[inbound-email]` options
 # - checks.ah-observability-test: NixOS VM test for observability services
 
 { inputs, ... }:
@@ -69,6 +71,14 @@
           ah-rest-server = self'.packages.ah-rest-server or null;
           ah-migrate = self'.packages.ah-migrate or null;
         };
+
+        # Evaluation test (no VM) of the access point's `[inbound-email]`
+        # options: rendering, evaluation-time refusals and secret handling.
+        ah-access-point-inbound-email-eval-test =
+          import ./nixos-modules/tests/ah-access-point-inbound-email-eval-test.nix
+            {
+              inherit pkgs system;
+            };
 
         # Test the PostgreSQL service module
         ah-postgresql-test = import ./nixos-modules/tests/ah-postgresql-test.nix {
