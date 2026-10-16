@@ -103,8 +103,10 @@ pub fn session_slow_kind() -> EventKind {
 /// accumulation the allowlist exists to make visible.
 ///
 /// `workflow.milestone_landed` is in the spec's class-2 table and is
-/// deliberately **not** registered: its detector is `ah implement`'s milestone
-/// boundary, which is a later milestone's work.
+/// deliberately **not** registered here: its detector is the milestone
+/// integrity gate, and it is armed by its own registrar,
+/// [`register_workflow_milestone_producer`](crate::agent_session_workflow::register_workflow_milestone_producer),
+/// in the processes that run that gate.
 pub fn register_m3_producers(allowlist: &mut AdmissionAllowlist) {
     allowlist.register(
         session_finished_kind(),
@@ -775,6 +777,12 @@ impl AgentSessionProgress {
     /// The queue this publisher appends to.
     pub fn queue(&self) -> &AgentEventQueue {
         &self.queue
+    }
+
+    /// The observation point every event this publisher composes names in
+    /// `source`.
+    pub fn source(&self) -> &str {
+        &self.source
     }
 
     /// Publish **one** `session.finished` for `run` into `recipient_session`'s
@@ -1921,8 +1929,8 @@ mod tests {
         );
         assert!(allowlist.kinds_in(AdmissionClass::HaltingAndStalls).is_empty());
         assert!(allowlist.kinds_in(AdmissionClass::MessagesAddressedToThisAgent).is_empty());
-        // The spec's third class-2 kind has no detector in M3, so registering
-        // it would admit a kind nothing can publish.
+        // The spec's third class-2 kind has its own detector (the milestone
+        // integrity gate) and its own registrar, so M3's does not admit it.
         assert!(
             !allowlist.is_admitted(&EventKind::new("workflow.milestone_landed").expect("kind")),
         );

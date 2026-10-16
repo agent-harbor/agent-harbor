@@ -94,6 +94,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionDeliveryReconciliationOutcome,
             SessionDeliveryReconciliationRequest,
             SessionDeliveryReconciliationResponse,
+            SessionDeliveryOperationResponse,
             CreateTaskResponse,
             TaskLinks,
             Session,

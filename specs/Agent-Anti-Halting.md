@@ -1303,6 +1303,25 @@ backoff_multiplier = 2.0
 max_notification_interval = "30m"
 ```
 
+#### The conclusion, and what reaches the agent's queue
+
+The ladder's end is a **conclusion**: `AntiHaltingMonitor::conclude_stall(bundle)` (called by
+the diagnostic engine when it has classified the hang, and by the monitor itself when its
+deadline extensions are exhausted) redacts the `HangEvidenceBundle`, persists it under the
+monitor's `evidence_dir` (default `.ah/diagnostics`, recorded as an absolute path), and emits
+`StallConcluded` carrying a `StallConclusion` — a reference to the bundle plus its
+substrate-classified fields, never its prose. A command is concluded at most once; a bundle
+that cannot be persisted does not suppress the conclusion (Safety Invariant 3), it is reported
+without a reference. Everything before the conclusion — `TimeoutExtended`,
+`DiagnosticStarted`, `DiagnosticComplete` — is an escalation step, and the agent notification
+channel publishes nothing for it; the conclusion becomes exactly one class-1
+`stall.concluded` event whose `follow_up` is `ah agent evidence show <bundle>`, and the
+monitor's `ProgressMonitoringStopped` for the command retracts it
+([Agent-Notification-Channel.md § 1](Agent-Notification-Channel.md#1-halting-and-stall-detection)).
+Each conclusion records its delivery (`StallDelivery::Monitor` or `InBand`) so the
+`[anti_halting.process_timeouts]` mode selection below decides, per command, whether the
+conclusion goes to the queue or rode the `[AH-ANTI-HALT]` tool result instead.
+
 ### Mitigation Actions
 
 Once a halt is diagnosed, the system takes action based on the classification and resolved `[anti_halting.process_timeouts]` delivery mode:

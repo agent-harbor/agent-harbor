@@ -292,6 +292,8 @@ endpoints:
   - endpoint: POST /api/v1/sessions/{id}/prompt
     scenarios:
       [complete-rest-m1-task-details-prompt-and-stop, complete-rest-m18-cli-blackbox-against-server]
+  - endpoint: GET /api/v1/sessions/{param}/delivery-operations/{param}
+    scenarios: [test_a_manager_correction_publishes_a_pointer_that_resolves]
   - endpoint: POST /api/v1/sessions/{param}/delivery-operations/{param}/reconcile
     scenarios:
       [

@@ -603,6 +603,13 @@ EXAMPLES
   ah review milestone M4 milestones/Adaptive-Execution-Loops.milestones.org
 ```
 
+On pass it also announces the boundary on the agent notification channel: one
+`workflow.milestone_landed` into the queue of the session that launched the workflow, with
+`ah milestone status <plan>` as its `follow_up`; a refused review publishes nothing (see
+[`ah milestone complete`](milestone.md#ah-milestone-complete) and
+[Agent-Notification-Channel.md](../Agent-Notification-Channel.md) § "2. Progress from sessions
+this agent spawned").
+
 ---
 
 [← Back to CLI Overview](README.md)

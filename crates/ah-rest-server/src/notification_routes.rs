@@ -18,7 +18,10 @@
 //! present.
 
 use crate::config::ServerConfig;
-use crate::middleware::tenant::{TenantMiddlewareConfig, create_tenant_layer, tenant_middleware};
+use crate::middleware::tenant::{
+    AuthenticatedTenantPrincipal, RequestPrincipal, TenantMiddlewareConfig, create_tenant_layer,
+    tenant_middleware,
+};
 use crate::state::AppState;
 use ah_local_db::TenantContext;
 use ah_notification_routing::{
@@ -126,13 +129,15 @@ pub fn build_nested_router(
 /// [`TenantId`] so the notification-routing handlers can extract it
 /// without taking a build-time dep on `ah-local-db`.
 ///
-/// Also injects a best-effort [`CallingUser`].  In single-user mode the
-/// rest-server doesn't yet carry an explicit user-id extension separate
-/// from the tenant context, so A.2's inbox endpoints accept an
+/// Also injects the [`CallingUser`]: the authenticated user the tenant
+/// middleware resolved ([`AuthenticatedTenantPrincipal::user_id`], else the
+/// verified JWT subject in [`RequestPrincipal`]), the same precedence the
+/// feedback endpoint uses to record who answered. `None` in single-user mode,
+/// where nothing authenticates the caller — and that absence is reported as
+/// such downstream rather than replaced by a guess. The `/respond` handler
+/// names this user as the responder of a `notification.responded` pointer
+/// (Agent Notification Channel M7); A.2's inbox endpoints still accept an
 /// explicit `?recipient_user=` query parameter as the recipient id.
-/// When the rest-server gains an explicit user-id extension this
-/// middleware should be extended to forward it via
-/// [`CallingUser::user_id`].
 async fn inject_tenant_id(mut req: Request<Body>, next: Next) -> axum::response::Response {
     let Some(ctx) = req.extensions().get::<TenantContext>().cloned() else {
         // No tenant context means the request bypassed our middleware
@@ -140,7 +145,50 @@ async fn inject_tenant_id(mut req: Request<Body>, next: Next) -> axum::response:
         return (StatusCode::INTERNAL_SERVER_ERROR, "missing tenant context").into_response();
     };
     let org_id = TenantId(ctx.org_id().as_str().to_string());
+    let user_id = calling_user_id(
+        req.extensions().get::<AuthenticatedTenantPrincipal>(),
+        req.extensions().get::<RequestPrincipal>(),
+    );
     req.extensions_mut().insert(org_id);
-    req.extensions_mut().insert(CallingUser::default());
+    req.extensions_mut().insert(CallingUser { user_id });
     next.run(req).await
+}
+
+/// The authenticated caller's user id, as the tenant middleware resolved it.
+fn calling_user_id(
+    authenticated: Option<&AuthenticatedTenantPrincipal>,
+    principal: Option<&RequestPrincipal>,
+) -> Option<String> {
+    authenticated.and_then(|principal| principal.user_id.clone()).or_else(|| {
+        principal
+            .and_then(|RequestPrincipal(claims)| claims.as_ref().map(|claims| claims.sub.clone()))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The responder a `/respond` names is the authenticated user, and is
+    /// absent — not invented — when nothing authenticated the caller.
+    #[test]
+    fn the_calling_user_is_the_authenticated_principal_or_nobody() {
+        let authenticated = AuthenticatedTenantPrincipal {
+            user_id: Some("alice@acme.dev".to_string()),
+            role: None,
+        };
+        assert_eq!(
+            calling_user_id(Some(&authenticated), Some(&RequestPrincipal(None))),
+            Some("alice@acme.dev".to_string())
+        );
+        assert_eq!(
+            calling_user_id(
+                Some(&AuthenticatedTenantPrincipal::default()),
+                Some(&RequestPrincipal(None))
+            ),
+            None,
+            "single-user mode authenticates nobody"
+        );
+        assert_eq!(calling_user_id(None, None), None);
+    }
 }

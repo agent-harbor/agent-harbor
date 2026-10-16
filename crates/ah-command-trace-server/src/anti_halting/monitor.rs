@@ -67,16 +67,21 @@
 //! monitor.stop_command(exit_code)?;
 //! ```
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ah_hang_diag::{
+    ArtifactStore, BlockedCategory, Classification, DiagnosticLevel, HangEvidenceBundle,
+    StallConclusion, StallDelivery, StallSubject, redact_evidence_bundle,
+};
 use ah_loop_detector::{AgentAction, LoopDetector};
 use ah_output_guard::{OutputGuard, OutputSummary};
 use ah_stall_detector::{StallDetector, StallType, WorkspaceState};
 use thiserror::Error;
 
 use super::config::AntiHaltingConfig;
-use super::events::{AntiHaltingEvent, EventEmitter, NoOpEventEmitter};
+use super::events::{AntiHaltingEvent, EventEmitter, NoOpEventEmitter, uuid_v4_like};
 use super::feedback::{AgentFeedback, feedback_from_loop_pattern, feedback_from_stall};
 
 /// Errors that can occur during monitor operations.
@@ -115,6 +120,16 @@ struct MonitoredProcess {
     /// Process ID.
     pid: u32,
 
+    /// Monitor-assigned identity of this monitored command instance, carried
+    /// on every event that a consumer keys a standing condition by. Unlike the
+    /// pid it is never reused.
+    command_id: String,
+
+    /// The stall already concluded for this command, if any. A command is
+    /// concluded at most once: re-running the ladder on a command whose stall
+    /// was already reported must not write a second bundle or report it again.
+    concluded: Option<StallConclusion>,
+
     /// Command string.
     command: String,
 
@@ -144,6 +159,8 @@ impl MonitoredProcess {
 
         Self {
             pid,
+            command_id: format!("cmd-{}", uuid_v4_like()),
+            concluded: None,
             command,
             started_at: now,
             deadline: now + config.initial_timeout,
@@ -245,6 +262,13 @@ impl AntiHaltingMonitor {
         self.active_process.as_ref().map(|p| p.pid)
     }
 
+    /// Returns the monitor-assigned identity of the command currently being
+    /// monitored, if any.
+    #[must_use]
+    pub fn active_command_id(&self) -> Option<&str> {
+        self.active_process.as_ref().map(|p| p.command_id.as_str())
+    }
+
     /// Starts monitoring a command execution.
     ///
     /// This initializes the output guard and begins tracking the process.
@@ -270,11 +294,14 @@ impl AntiHaltingMonitor {
         }
 
         // Create the monitored process
-        self.active_process = Some(MonitoredProcess::new(pid, command.clone(), &self.config));
+        let process = MonitoredProcess::new(pid, command.clone(), &self.config);
+        let command_id = process.command_id.clone();
+        self.active_process = Some(process);
 
         // Emit event
         self.event_emitter.emit(AntiHaltingEvent::ProgressMonitoringStarted {
             pid,
+            command_id,
             timeout_secs: self.config.initial_timeout.as_secs(),
             timestamp_secs: current_timestamp(),
         });
@@ -310,8 +337,12 @@ impl AntiHaltingMonitor {
             None => "stopped".to_string(),
         };
 
+        // The stop is also what resolves a concluded stall: a command that is
+        // no longer running cannot still be stalled, so a consumer retracts
+        // the conclusion it published when it sees this.
         self.event_emitter.emit(AntiHaltingEvent::ProgressMonitoringStopped {
             pid: process.pid,
+            command_id: process.command_id.clone(),
             reason,
             timestamp_secs: current_timestamp(),
         });
@@ -425,9 +456,36 @@ impl AntiHaltingMonitor {
                     .with_suggestion("The process has not completed within the allowed time".into())
                     .with_suggestion("Consider terminating the process".into());
 
+            // The ladder is exhausted: every extension it may grant has been
+            // granted and the command still has not completed. That is the
+            // monitor's conclusion, so it is reported — once — with a bundle
+            // that says honestly how little the conclusion rests on. No
+            // diagnostic engine ran on this path, which is what `degraded`
+            // and the L0 level state; a richer bundle replaces it when the
+            // L0-L3 engine concludes first.
+            let conclusion = if process.concluded.is_none() {
+                let extensions = process.extension_count;
+                let bundle = HangEvidenceBundle::new(
+                    process.pid,
+                    Classification::new(BlockedCategory::Unknown, 0.0).with_evidence(format!(
+                        "deadline extended {extensions} time(s), the configured maximum, \
+                         without the command completing"
+                    )),
+                )
+                .with_command(process.command.clone())
+                .with_diagnostic_level(DiagnosticLevel::L0)
+                .with_degradation(
+                    "no diagnostic engine ran: the ladder was exhausted by timeout extensions",
+                );
+                Some(self.conclude_stall(bundle)?)
+            } else {
+                None
+            };
+
             return Ok(Some(HangCheckResult {
                 feedback,
                 action: HangAction::Kill,
+                conclusion,
             }));
         }
 
@@ -460,6 +518,7 @@ impl AntiHaltingMonitor {
             return Ok(Some(HangCheckResult {
                 feedback,
                 action: HangAction::ExtendDeadline(extension),
+                conclusion: None,
             }));
         }
 
@@ -479,7 +538,140 @@ impl AntiHaltingMonitor {
         Ok(Some(HangCheckResult {
             feedback,
             action: HangAction::TriggerDiagnosis,
+            conclusion: None,
         }))
+    }
+
+    /// Report that the diagnostic engine started `level` of the escalation
+    /// ladder for the monitored command.
+    ///
+    /// Diagnostic detail: observers see it as an escalation step, and the
+    /// agent notification channel publishes nothing for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no process is being monitored.
+    pub fn record_diagnostic_level_started(&self, level: DiagnosticLevel) -> MonitorResult<()> {
+        let process = self.active_process.as_ref().ok_or(MonitorError::NoActiveProcess)?;
+        self.event_emitter.emit(AntiHaltingEvent::diagnostic_started(
+            process.pid,
+            level.as_u8(),
+        ));
+        Ok(())
+    }
+
+    /// Report that a diagnostic level finished with an interim
+    /// `classification`.
+    ///
+    /// Still diagnostic detail: an interim classification is not a
+    /// conclusion, however confident. Only [`Self::conclude_stall`] concludes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no process is being monitored.
+    pub fn record_diagnostic_level_completed(
+        &self,
+        classification: &Classification,
+    ) -> MonitorResult<()> {
+        let process = self.active_process.as_ref().ok_or(MonitorError::NoActiveProcess)?;
+        self.event_emitter.emit(AntiHaltingEvent::diagnostic_complete(
+            process.pid,
+            classification.category.code(),
+            classification.confidence,
+            classification.requires_intervention(),
+        ));
+        Ok(())
+    }
+
+    /// **Conclude** that the monitored command is stalled, on the evidence in
+    /// `bundle`.
+    ///
+    /// This is the end of the escalation ladder and the only step an agent is
+    /// told about. In order:
+    ///
+    ///   1. the bundle is redacted (`ah_hang_diag::redact_evidence_bundle`), so
+    ///      nothing persisted or referenced carries a credential the command
+    ///      printed;
+    ///   2. it is persisted under [`AntiHaltingConfig::evidence_dir`], and its
+    ///      absolute path becomes the conclusion's reference;
+    ///   3. [`AntiHaltingEvent::StallConcluded`] is emitted with a
+    ///      [`StallConclusion`] — the reference plus the bundle's
+    ///      substrate-classified fields, never its prose.
+    ///
+    /// A failure to persist does **not** suppress the conclusion
+    /// (`specs/Agent-Anti-Halting.md` § "Safety Invariants" 3: evidence
+    /// collection must not block recovery). The conclusion is still emitted,
+    /// with no path, and the failure is logged; a consumer then reports the
+    /// stall and says the bundle is unavailable instead of pointing at nothing.
+    ///
+    /// A command is concluded at most once. Concluding it again returns the
+    /// first conclusion's identity without writing or emitting anything, so a
+    /// caller that re-runs the ladder on an already-reported stall cannot make
+    /// it a second line in the agent's context.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no process is being monitored.
+    pub fn conclude_stall(
+        &mut self,
+        mut bundle: HangEvidenceBundle,
+    ) -> MonitorResult<StallConclusion> {
+        let evidence_dir = self.config.evidence_dir.clone();
+        let process = self.active_process.as_mut().ok_or(MonitorError::NoActiveProcess)?;
+        let subject = StallSubject::new(process.command_id.clone(), process.pid);
+        let stalled_for = process.elapsed();
+
+        if let Some(first) = process.concluded.clone() {
+            tracing::debug!(
+                component = "ah-command-trace-server",
+                operation = "anti_halting_conclude",
+                command_id = %subject.command_id,
+                pid = subject.pid,
+                diagnosis_id = %first.diagnosis_id,
+                "stall already concluded for this command; not reporting it again"
+            );
+            return Ok(first);
+        }
+
+        redact_evidence_bundle(&mut bundle);
+        let bundle_path = match persist_bundle(&evidence_dir, &bundle) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                tracing::warn!(
+                    component = "ah-command-trace-server",
+                    operation = "anti_halting_conclude",
+                    command_id = %subject.command_id,
+                    diagnosis_id = %bundle.diagnosis_id,
+                    evidence_dir = %evidence_dir.display(),
+                    "could not persist the evidence bundle; the stall is still concluded and \
+                     reported without a reference: {error}"
+                );
+                None
+            }
+        };
+
+        let conclusion = StallConclusion::from_bundle(
+            subject,
+            &bundle,
+            bundle_path,
+            stalled_for,
+            StallDelivery::Monitor,
+        );
+        process.concluded = Some(conclusion.clone());
+        tracing::info!(
+            component = "ah-command-trace-server",
+            operation = "anti_halting_conclude",
+            command_id = %conclusion.subject.command_id,
+            pid = conclusion.subject.pid,
+            diagnosis_id = %conclusion.diagnosis_id,
+            category = conclusion.category.code(),
+            "concluded a stall"
+        );
+        self.event_emitter.emit(AntiHaltingEvent::StallConcluded {
+            conclusion: conclusion.clone(),
+            timestamp_secs: current_timestamp(),
+        });
+        Ok(conclusion)
     }
 
     /// Records a file read operation for loop/stall detection.
@@ -659,6 +851,27 @@ pub struct HangCheckResult {
 
     /// Recommended action.
     pub action: HangAction,
+
+    /// The stall this check concluded, when it concluded one — the ladder
+    /// exhausted its extensions. `None` while the ladder is still working,
+    /// and on a command whose stall was already concluded.
+    pub conclusion: Option<StallConclusion>,
+}
+
+/// Persist `bundle` under `evidence_dir` and return its absolute path.
+///
+/// Absolute because the path is the reference a notification carries, and a
+/// reader runs the follow-up command from its own working directory.
+fn persist_bundle(
+    evidence_dir: &std::path::Path,
+    bundle: &HangEvidenceBundle,
+) -> std::io::Result<PathBuf> {
+    let base = if evidence_dir.is_absolute() {
+        evidence_dir.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(evidence_dir)
+    };
+    ArtifactStore::new(base).store_bundle(bundle)
 }
 
 /// Action recommended based on hang detection.

@@ -2090,7 +2090,7 @@ Tests MUST run serially (`--test-threads=1`):
 
 ## Milestone 32: Anti-Halting Monitor Runtime Integration
 
-**Status**: In Progress (Standalone crates and `AntiHaltingMonitor` wrapper built; runtime wiring into `CommandTraceBridge`, `ah-recorder`, `ah-cli`, and `ah agent monitor` tracked here and in `milestones/2026-09-26-Agent-Notification-Channel.milestones.org` M9–M12)
+**Status**: In Progress (Standalone crates and `AntiHaltingMonitor` wrapper built; the monitor's conclusion signal, redacted evidence-bundle persistence and the class-1 `stall.concluded` notification producer landed with Agent Notification Channel M7; runtime wiring into `CommandTraceBridge`, `ah-recorder`, `ah-cli`, and `ah agent monitor` tracked here and in `milestones/2026-09-26-Agent-Notification-Channel.milestones.org` M9–M12)
 
 **Target Crates**: `ah-command-trace-server`, `ah-agents`, `ah-recorder`, `ah-cli`, `llm-api-proxy`
 
@@ -2102,6 +2102,7 @@ Integrate all standalone diagnostic, containment, and detector crates into live 
 
 - [x] Add dependencies on diagnostic crates in `ah-command-trace-server`
 - [x] Implement initial `AntiHaltingMonitor` wrapper over `OutputGuard`, `LoopDetector`, and `StallDetector`
+- [x] Conclude a stall as a first-class monitor step and publish it as the class-1 `stall.concluded` notification: `AntiHaltingMonitor::conclude_stall` redacts and persists the `HangEvidenceBundle` under `evidence_dir` and emits `StallConcluded`; `AntiHaltingEvent::ladder_event` + `LadderEventForwarder` hand only ladder events to `ah_notification_routing::AntiHaltingChannel`, which publishes the conclusion (never an escalation step) with an `ah agent evidence show <bundle>` follow-up and retracts it when the command stops (Agent Notification Channel M7)
 - [ ] Replace `check_command_hang` output-activity stub in `crates/ah-command-trace-server/src/anti_halting/monitor.rs` with real `ah-hang-diag::HangDiagnosticEngine` L0–L3 escalation (`ah-proc-inspect`, stack similarity, network `sock_diag`, runtime probes, EWMA progress scoring, and redacted `HangEvidenceBundle`)
 - [ ] Instantiate `AntiHaltingMonitor` and `StallIncident` inside `CommandTraceBridge` (`crates/ah-agents/src/command_trace_bridge.rs`) and `ah-rest-server/src/executor.rs`, emitting `SessionEvent::AntiHaltingResumeConfirmed` on confirmed recovery
 - [ ] Implement proxy first-response `ah agent monitor` bootstrap in `crates/llm-api-proxy/` (M9 of `2026-09-26-Agent-Notification-Channel.milestones.org`)
@@ -2125,6 +2126,7 @@ Integrate all standalone diagnostic, containment, and detector crates into live 
 ### Verification
 
 - [ ] `cargo test -p ah-command-trace-server test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process` — Real `HangDiagnosticEngine` L0–L3 diagnosis triggered
+- [x] `cargo test -p ah-notification-routing --test agent_session_anti_halting` — the real monitor's conclusion reaches the session queue as one `stall.concluded` referencing its persisted bundle, and no escalation step publishes (Agent Notification Channel M7)
 - [ ] `cargo test -p ah-agents test_command_trace_bridge_drives_monitor_and_emits_resume_confirmed` — Live bridge drives monitor and emits `AntiHaltingResumeConfirmed`
 - [ ] `cargo test -p ah-command-trace-server test_process_timeout_monitor_emits_exponential_backoff_notifications` — Periodic exponential backoff on `ah agent monitor`
 - [ ] `cargo test -p ah-background-proc test_session_end_terminates_all_taken_over_background_processes` — Session-end teardown of taken-over process trees

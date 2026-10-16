@@ -725,6 +725,13 @@ impl ImplementArgs {
         // args[0] is the cli.js path; the rest are the loop-driver arguments.
         let mut cmd = std::process::Command::new("node");
         cmd.args(&args);
+        // The driver shells out to `ah` (the planning strategy announces each
+        // milestone it accepts with `ah milestone announce`). Point it at THIS
+        // binary, as `ah exec` does for loop scripts, rather than whatever `ah`
+        // is first on PATH.
+        if let Ok(bin) = std::env::current_exe() {
+            cmd.env("AH_BIN", bin);
+        }
 
         println!("Running loop driver: node {}", cli_js.display());
         let status =

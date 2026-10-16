@@ -2883,6 +2883,34 @@ pub struct SessionDeliveryReconciliationResponse {
     pub finalized: bool,
 }
 
+/// One durable session delivery operation, read back by its id.
+///
+/// GET /api/v1/sessions/{id}/delivery-operations/{operation_id}
+///
+/// The retrieval half of the agent notification channel's `manager.corrected`
+/// pointer (`specs/Agent-Notification-Channel.md` § "3. Messages addressed to
+/// this agent"): the event names the delivery's id, and this returns what was
+/// delivered. `message` is **not** Agent Harbor's text — it is whatever the
+/// sender wrote — so a client presenting it to an agent labels it as such.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDeliveryOperationResponse {
+    /// The session the operation was addressed to.
+    pub session_id: String,
+    /// The stable operation id.
+    pub operation_id: String,
+    /// Durable state: `pending`, `in_flight`, `delivered`, `uncertain`, …
+    pub state: String,
+    /// What the operation completes: `direct`, `feedback` or `suggestion`.
+    pub source_kind: String,
+    /// Who delivered it, from the operation's recorded identity: `manager`,
+    /// `human`, `system` or `unknown`.
+    pub sender: String,
+    /// The delivered text, as the sender wrote it.
+    pub message: String,
+}
+
 /// Task creation response
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -9398,6 +9426,17 @@ pub struct FeedbackResponse {
     /// Optional user comment submitted with the response.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    /// The authenticated user that answered, when a human answered and an
+    /// authentication layer identified them (`specs/Agent-Feedback.md`
+    /// § "Read the response"). Absent while pending, for a Manager answer, and
+    /// on a single-user daemon that authenticates nobody.
+    #[serde(
+        rename = "respondedBy",
+        alias = "responded_by",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub responded_by: Option<String>,
     /// Human-friendly timeout metadata supplied by the agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<String>,

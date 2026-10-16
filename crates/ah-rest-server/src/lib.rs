@@ -64,6 +64,7 @@ pub mod handlers;
 pub mod hosted_placement;
 pub mod hosted_share_backends;
 pub mod inbound_email;
+pub mod inbound_messages;
 pub mod irc_inbound;
 pub mod linear_inbound;
 pub mod local_vm_image_launcher;

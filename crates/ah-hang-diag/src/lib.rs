@@ -122,8 +122,8 @@ pub use category::BlockedCategory;
 pub use classification::{BlockedInfo, Classification};
 pub use error::DiagError;
 pub use evidence::{
-    ArtifactStore, DiagnosticLevel, HangEvidenceBundle, OutputSample, redact_evidence_bundle,
-    redact_string,
+    ArtifactStore, DiagnosticLevel, EscalationStep, HangEvidenceBundle, LadderEvent, OutputSample,
+    StallConclusion, StallDelivery, StallSubject, redact_evidence_bundle, redact_string,
 };
 pub use interactive::InteractivePatternMatcher;
 #[cfg(target_os = "linux")]
