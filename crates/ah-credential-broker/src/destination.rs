@@ -85,8 +85,71 @@ macro_rules! provider_endpoints {
                     _ => None,
                 }
             }
+
+            /// Every declared path is addressable with **no query string** —
+            /// checked by the compiler, per declared prefix (M26 unit 7, closing
+            /// M20 residual 3).
+            ///
+            /// The relay refuses a query string
+            /// ([`RelayRefusal::QueryStringNotPermitted`](crate::relay::RelayRefusal::QueryStringNotPermitted)),
+            /// so a provider route that needs one cannot be served by this build.
+            /// That was a true limitation nothing checked: it held because every
+            /// prefix below happens to be query-free, and the next provider added
+            /// here would have discovered it at a customer's first request. M20
+            /// residual 3 offered two resolutions — build a query grammar, or state
+            /// the constraint so a later provider is checked against it. The
+            /// constraint was chosen, and *stating* it is this constant: adding
+            /// `"/v1beta/models?key="` to a declaration does not compile.
+            ///
+            /// It is a `const` rather than a test because a test can be deleted and
+            /// because the declaration is where the decision is made. The
+            /// addressability half — that each prefix really is accepted by
+            /// `validate_destination` with no query — is not expressible at compile
+            /// time and is swept by
+            /// `t_a_brokered_provider_route_with_a_query_parameter`.
+            const PATH_PREFIXES_ARE_QUERY_FREE: () = {
+                $( $( assert!(path_prefix_carries_no_query($prefix)); )+ )+
+            };
+
+            /// Force [`Self::PATH_PREFIXES_ARE_QUERY_FREE`] to be evaluated.
+            ///
+            /// An unused associated `const` is not guaranteed to be const-evaluated,
+            /// which would make the assertion above exactly the decorative check
+            /// this unit exists to remove. Reading it from a shipped `const fn` the
+            /// crate's own tests call is what makes the compiler the enforcement
+            /// point.
+            pub const fn assert_path_prefixes_are_query_free() {
+                Self::PATH_PREFIXES_ARE_QUERY_FREE
+            }
         }
     };
+}
+
+/// Whether a declared path prefix is addressable without a query string.
+///
+/// `const` so the answer is the compiler's. A prefix containing `?` would mean
+/// the broker's allowlist decision is made about a string whose query half
+/// nothing validates; a prefix containing `#` would mean a fragment, which never
+/// crosses the wire at all and so can only be a declaration mistake.
+///
+/// Deliberately **not** a re-implementation of [`path_is_normalized`]: that
+/// function judges a caller's path and a second copy of it here would be a second
+/// source of truth. This answers one question — is there a query in the
+/// declaration — and `t_a_brokered_provider_route_with_a_query_parameter` drives
+/// every declared prefix through the real `validate_destination` for the rest.
+const fn path_prefix_carries_no_query(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'?' || bytes[index] == b'#' {
+            return false;
+        }
+        index += 1;
+    }
+    true
 }
 
 /// How a provider expects the credential to be presented.
