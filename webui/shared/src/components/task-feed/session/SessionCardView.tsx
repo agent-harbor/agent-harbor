@@ -16,6 +16,7 @@
 import { For, Show } from 'solid-js';
 
 import type { SessionCardViewProps } from '../../../viewmodel/session-card-vm.js';
+import { sessionAccountBadges } from '../../../viewmodel/session-account-affinity-vm.js';
 import { getStatusDisplay } from './SessionStatusDisplay.js';
 import { FeedbackBadge } from './FeedbackBadge.js';
 import { Icon } from '../../common/Icon/index.js';
@@ -27,6 +28,11 @@ import { MilestoneProgressBar } from '../../task-details/MilestoneProgress.js';
  */
 export const SessionCardView = (props: SessionCardViewProps) => {
   const statusDisplay = () => getStatusDisplay(props.sessionStatus);
+  const accountBadges = () => sessionAccountBadges(props.accountAffinity, Date.now());
+  const permittedTitle = () => {
+    const permitted = accountBadges().permitted;
+    return permitted?.length ? `permitted: ${permitted.join(', ')}` : undefined;
+  };
 
   // Determine if the task is actively running (for pulsing indicator)
   const isRunning = () =>
@@ -176,6 +182,30 @@ export const SessionCardView = (props: SessionCardViewProps) => {
             <Show when={isPaused()}>
               <span class="text-muted mx-1">·</span>
               <span class="text-brand text-xs font-bold animate-pulse">● Needs input</span>
+            </Show>
+
+            {/* Account affinity and any live rate-limit wait (`RAR6`). The
+                countdown is computed when the card renders; the card
+                re-renders on session updates, and the wait's own events
+                (`SessionWaitingForRateLimitReset`,
+                `SessionRateLimitWaitCompleted`) are such updates, so it does
+                not need a timer of its own to stay truthful about *whether*
+                a session waits -- only the displayed remainder ages between
+                renders. */}
+            <Show when={accountBadges().account}>
+              <span class="text-muted mx-1">·</span>
+              <span class="text-muted text-xs" title={permittedTitle()}>
+                {accountBadges().account}
+              </span>
+            </Show>
+            <Show when={accountBadges().switchedFrom}>
+              <span class="text-muted text-xs">
+                {' '}(from {accountBadges().switchedFrom})
+              </span>
+            </Show>
+            <Show when={accountBadges().waiting}>
+              <span class="text-muted mx-1">·</span>
+              <span class="text-brand text-xs font-bold">{accountBadges().waiting}</span>
             </Show>
 
             {/* Feedback badge for pending feedback requests */}

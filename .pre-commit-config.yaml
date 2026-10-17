@@ -322,6 +322,15 @@ repos:
         files: ^(?:Justfile|\.pre-commit-config\.yaml|scripts/(?:test_platform_runner\.py|with-ephemeral-postgres\.sh))$
         pass_filenames: false
 
+      - id: verify-just-variadic-args
+        name: verify test recipes forward *args with their quoting intact
+        # `{{args}}` splices the arguments as raw text, so a nextest filter like
+        # `-E 'test(a) | test(b)'` was re-parsed into a shell pipe.
+        entry: just test-just-variadic-args
+        language: system
+        files: ^(?:Justfile|\.pre-commit-config\.yaml|scripts/(?:test_just_variadic_args\.py|nix-env\.sh))$
+        pass_filenames: false
+
       # ========================================================================
       # Rust linting
       # ========================================================================

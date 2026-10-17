@@ -11901,6 +11901,78 @@ async fn a_sandboxed_proxy_note_is_bound_to_its_own_drain_endpoint() {
     assert!(!dir.exists(), "the endpoint is torn down with the launch");
 }
 
+/// Agent Notification Channel M5: the session's own monitor, inside this
+/// launch's local sandbox, is given a live monitor endpoint scoped to the
+/// binding's session, organization and database, for the `monitor` reader —
+/// never the note's or the hook's — handed down under its own variable. And a
+/// note is handed only to a session whose monitor can record: never inside
+/// this launch's own Linux sandbox without that endpoint, and elsewhere only
+/// when this process (whose privileges the agent inherits) can write the
+/// database.
+///
+/// Fails if `bind_monitor_drain_endpoint` binds for another reader or scope,
+/// or if `own_monitor_can_record` answers "yes" for a monitor that could
+/// record neither through an endpoint nor in the database (the note would
+/// then deliver every event that monitor streams).
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag unit
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_sandboxed_sessions_monitor_is_bound_to_its_own_endpoint() {
+    use crate::notification_drain::{
+        DrainOp, DrainReader, DrainRequest, DrainResponse, ENV_NOTIFICATION_MONITOR_SOCKET,
+        exchange,
+    };
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let database = scratch.path().join("absent-daemon.sqlite");
+    let binding = ah_agents::notification_capability::HookBinding::new("ses_m5", database.clone())
+        .and_then(|binding| binding.with_tenant("org_a"))
+        .expect("binding");
+    let endpoint = bind_monitor_drain_endpoint(&binding).expect("an endpoint is bound");
+    assert_eq!(endpoint.reader(), DrainReader::Monitor);
+    assert_eq!(
+        endpoint.handoff_environment(),
+        [
+            (
+                ENV_NOTIFICATION_MONITOR_SOCKET,
+                endpoint.socket_path().to_string_lossy().into_owned()
+            ),
+            (
+                crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
+                "ses_m5".to_string()
+            ),
+        ]
+    );
+    let record = DrainRequest::monitor(DrainOp::RecordDelivery, Some(0));
+    match exchange(endpoint.socket_path(), &record).await {
+        Ok(DrainResponse::Refused { reason }) => {
+            assert!(reason.contains("absent-daemon.sqlite"), "{reason}");
+        }
+        other => panic!("the bound endpoint must answer for its own scope: {other:?}"),
+    }
+    let dir = endpoint.socket_dir().to_path_buf();
+    drop(endpoint);
+    assert!(!dir.exists(), "the endpoint is torn down with the launch");
+
+    // Without an endpoint: never in this launch's own Linux sandbox; else
+    // as this process can write the database.
+    let writable = scratch.path().join("daemon.sqlite");
+    drop(
+        sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&writable)
+                    .create_if_missing(true),
+            )
+            .await
+            .expect("create a database"),
+    );
+    assert!(!own_monitor_can_record(true, &writable).await);
+    assert!(own_monitor_can_record(false, &writable).await);
+}
+
 /// The sandbox environment keeps the session's tenant — the notification
 /// queue's in-session readers resolve the session within it — and admits a
 /// notification-hook binding only as an explicit entry from the adapter,

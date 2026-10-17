@@ -37,6 +37,8 @@
 import type { Session, SessionStatus, MilestoneProgressResponse } from '../api.js';
 
 /** The closed vocabulary of a report's `outcome:` line (specs/Sub-Session-Reporting.md). */
+import type { SessionAccountAffinity } from './session-account-affinity-vm.js';
+
 export type ReportedOutcome = 'done' | 'partial' | 'blocked' | 'failed';
 
 const REPORTED_OUTCOMES: readonly ReportedOutcome[] = ['done', 'partial', 'blocked', 'failed'];
@@ -203,6 +205,11 @@ export const shouldShowActivity = (status: string): boolean => {
 export interface SessionCardViewProps {
   /** Session unique identifier */
   sessionId: string;
+  /**
+   * The session's account affinity and any live rate-limit wait (`RAR6`).
+   * Absent for a session on ambient credentials, which then renders as before.
+   */
+  accountAffinity?: SessionAccountAffinity | undefined;
 
   /** Full prompt text (used for title attribute / tooltip) */
   prompt: string;

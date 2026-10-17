@@ -343,16 +343,19 @@ async fn drain(
             Ok(
                 other @ (DrainResponse::Peeked { .. }
                 | DrainResponse::Claimed { .. }
-                | DrainResponse::Released { .. }),
+                | DrainResponse::Released { .. }
+                | DrainResponse::MonitorRecorded { .. }
+                | DrainResponse::Acknowledged),
             ) => {
                 // A single-shot drain is never answered with a phase of the
-                // two-phase protocol; an endpoint that does is not the hook's.
+                // two-phase or the monitor protocol; an endpoint that does is
+                // not the hook's.
                 warn!(
                     component = "ah-cli",
                     operation = "agent_notification_hook",
                     session_id,
                     socket = %socket.display(),
-                    "the notification drain endpoint answered with a two-phase reply; \
+                    "the notification drain endpoint answered with another reader's reply; \
                      delivering nothing: {other:?}"
                 );
                 return Ok(HookOutcome::noop());

@@ -188,10 +188,10 @@ you are deliberately iterating on this workspace alone.
 
 Passing extra args to `just test-rust` **skips the platform leg** and says so.
 Selectors written for this workspace do not transfer (an `-E 'package(ah-cli)'`
-matches nothing over there), and `just` interpolates `{{args}}` with the caller's
-quotes already stripped, so forwarding filter syntax like `package(x)` through a
-second recipe re-parses it as shell. Narrow the platform side explicitly with
-`just test-platform <args>`.
+matches nothing over there), so a narrowed run is not widened to a workspace you
+did not name. Narrow the platform side explicitly with `just test-platform <args>`.
+Arguments reach nextest with their quoting intact, so a multi-term filter such as
+`just test-rust-package ah-cli -E 'test(a) | test(b)'` works in every test recipe.
 
 Useful narrower targets while iterating on one failure:
 

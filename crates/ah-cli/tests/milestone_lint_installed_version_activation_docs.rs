@@ -784,7 +784,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
         &justfile,
         &[
             "test-linux-package-activation-gate *args:",
-            "run-linux-package-activation-gate.sh {{args}}",
+            "run-linux-package-activation-gate.sh \"$@\"",
             "test-linux-package-activation-gate-self-test:",
             "run-linux-package-activation-gate.sh --self-test",
         ],
@@ -3439,7 +3439,7 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
         &justfile,
         &[
             "test-package-activation-release-gate *args:",
-            "run-package-activation-release-gate.sh {{args}}",
+            "run-package-activation-release-gate.sh \"$@\"",
             "test-package-activation-release-gate-self-test:",
             "run-package-activation-release-gate.sh --self-test",
         ],

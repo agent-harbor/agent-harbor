@@ -1546,6 +1546,7 @@ pub(crate) async fn create_sub_session_admitted(
                     origin_field: "SpawnSessionRequest.execution".to_string(),
                     launch_slot,
                 }),
+                configured_accounts: None,
             };
             match crate::admission::admit(&state, &scope, spec).await? {
                 crate::admission::Admission::Prepared(prepared) => {

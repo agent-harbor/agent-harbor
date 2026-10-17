@@ -98,6 +98,44 @@ fn brain_dir_of_logs_dir(logs_dir: &Path) -> Option<&Path> {
     Some(brain_dir)
 }
 
+/// The `brain/<id>` directory of a reference in the documented layout: the
+/// directory itself, its logs directory, or a transcript in it. Structural.
+fn brain_dir_of_layout_path(path: &Path) -> Option<&Path> {
+    if is_agy_transcript_path(path) {
+        return brain_dir_of_logs_dir(path.parent()?);
+    }
+    if let Some(brain_dir) = brain_dir_of_logs_dir(path) {
+        return Some(brain_dir);
+    }
+    path.parent()?.file_name().is_some_and(|name| name == "brain").then_some(path)
+}
+
+/// The conversation a path names by the AntiGravity path rule (R3): the
+/// `<id>` of `brain/<id>/` (the directory, its logs directory or a transcript
+/// in it), or of `conversations/<id>.db`. Purely structural: it never reads
+/// the filesystem.
+pub fn conversation_id_from_path(path: &Path) -> Option<String> {
+    if let Some(brain_dir) = brain_dir_of_layout_path(path) {
+        return brain_dir.file_name()?.to_str().map(str::to_string);
+    }
+    let db = database_reference(path)?;
+    db.data_root.is_some().then_some(db.id)
+}
+
+/// The conversation database next to a transcript (or a `brain/<id>/`
+/// directory): `<root>/conversations/<id>.db` for `<root>/brain/<id>/`,
+/// after resolving symlinks, when that file exists.
+pub fn database_of_transcript(transcript: &Path) -> Option<PathBuf> {
+    let transcript = canonical_or_self(transcript);
+    let brain_dir = brain_dir_of_layout_path(&transcript)?;
+    let id = brain_dir.file_name()?;
+    let root = brain_dir.parent()?.parent()?;
+    let mut file_name = id.to_os_string();
+    file_name.push(".db");
+    let db = root.join("conversations").join(file_name);
+    db.is_file().then_some(db)
+}
+
 /// Is `value` a conversation ID (`agy` uses hyphenated v4 UUIDs)?
 pub fn is_conversation_id(value: &str) -> bool {
     uuid::Uuid::parse_str(value.trim()).is_ok()
@@ -1084,6 +1122,54 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    #[test]
+    fn path_rule_names_the_conversation_and_never_a_file_stem() {
+        let id = "0f3c2a4e-1111-4b22-8c33-444455556666";
+        for path in [
+            format!("/h/.gemini/antigravity/brain/{id}"),
+            format!("/h/.gemini/antigravity/brain/{id}/.system_generated/logs"),
+            format!("/h/.gemini/antigravity/brain/{id}/.system_generated/logs/transcript.jsonl"),
+            format!("/r/brain/{id}/.system_generated/logs/transcript_full.jsonl"),
+            format!("/h/.gemini/antigravity/conversations/{id}.db"),
+        ] {
+            assert_eq!(
+                conversation_id_from_path(Path::new(&path)).as_deref(),
+                Some(id),
+                "{path}"
+            );
+        }
+        for path in [
+            "/tmp/copied/transcript_full.jsonl",
+            "/tmp/copied/transcript.jsonl",
+            "/tmp/loose.db",
+            "/home/brain/x/project/notes.jsonl",
+        ] {
+            assert_eq!(conversation_id_from_path(Path::new(path)), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn database_of_transcript_finds_the_sibling_store() {
+        let (_temp, gemini) = temp_gemini();
+        let root = gemini.join("antigravity");
+        let id = uuid::Uuid::new_v4().to_string();
+        let logs = write_conversation(&root, &id, true, false);
+        let db = root.join("conversations").join(format!("{id}.db"));
+        assert_eq!(
+            database_of_transcript(&logs.join(TRANSCRIPT_FULL_FILE_NAME)),
+            Some(db.clone())
+        );
+        assert_eq!(
+            database_of_transcript(&root.join("brain").join(&id)),
+            Some(db.clone())
+        );
+        std::fs::remove_file(&db).unwrap();
+        assert_eq!(
+            database_of_transcript(&logs.join(TRANSCRIPT_FULL_FILE_NAME)),
+            None
+        );
     }
 
     #[test]

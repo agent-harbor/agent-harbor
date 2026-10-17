@@ -3129,13 +3129,90 @@ pub struct SessionView {
     /// The authoritative liveness / restore state, derived from the durable
     /// session status.
     pub liveness: SessionLiveness,
+    /// The session's durable account affinity and any live rate-limit wait
+    /// (`RAR6`). `None` when the server did not resolve it, and for a session
+    /// on ambient credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_affinity: Option<SessionAccountAffinity>,
+}
+
+/// What a session's account affinity looks like to a reader (`RAR6`):
+/// the account it is bound to, how it got there, what it is allowed to use,
+/// and whether it is waiting out a rate limit right now.
+///
+/// The account is a `String` here, where the durable event types hold
+/// `Option<Vec<u8>>`: those are UTF-8 bytes for SSZ compatibility in the event
+/// log, a constraint this view does not share.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAccountAffinity {
+    /// The account the session is bound to
+    /// (`ah_local_db::account_affinity`). `None` on ambient credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub associated_account: Option<String>,
+    /// Every account this session has been bound to, oldest first, as
+    /// `AccountLineageReplay` reconstructs it. A session that never switched
+    /// has one entry, or none when it never bound an account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub account_lineage: Vec<SessionAccountSwitch>,
+    /// The accounts its governed repositories permit, intersected -- what a
+    /// switch is allowed to choose from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effective_allowed_accounts: Vec<String>,
+    /// The rate-limit wait it is parked in, when it is parked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_wait: Option<SessionRateLimitWait>,
+}
+
+/// One step of a session's account lineage (`RAR6`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAccountSwitch {
+    /// The account bound at this step.
+    pub account: String,
+    /// Why it was bound (`launch`, `rate-limit`, `operator`), as the durable
+    /// event recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// When it was bound, Unix milliseconds.
+    pub at_ms: u64,
+}
+
+/// A live 5-hour limit wait-out (`RAR6`), from
+/// `ah_local_db::active_rate_limit_wait`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRateLimitWait {
+    /// The rate-limited account being waited out.
+    pub account: String,
+    /// When the limit resets, Unix milliseconds -- the authoritative value, so
+    /// a reader that renders its own countdown stays correct across a clock
+    /// skew or a slow page.
+    pub reset_at_ms: u64,
+    /// Seconds left at the moment this view was built, for a reader that only
+    /// prints it. Derived from `reset_at_ms`, never the other way round.
+    pub remaining_seconds: u64,
 }
 
 impl SessionView {
     /// Wrap a session, deriving its liveness from the persisted status.
     pub fn new(session: Session) -> Self {
         let liveness = session.status.liveness();
-        Self { session, liveness }
+        Self {
+            session,
+            liveness,
+            account_affinity: None,
+        }
+    }
+
+    /// Record the session's account affinity (`RAR6`).
+    #[must_use]
+    pub fn with_account_affinity(mut self, affinity: SessionAccountAffinity) -> Self {
+        self.account_affinity = Some(affinity);
+        self
     }
 }
 

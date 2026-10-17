@@ -1,0 +1,49 @@
+#+TITLE: The OpenCode session writer accepts a session ID without the =ses_= prefix
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-17
+  :observed_in: agent-harbor @ 1f209a047 plus the uncommitted M2 work of Native-Session-Migration (code reading)
+  :area: crates/ah-agents/src/opencode_session/session_writer.rs (=resolve_session_id=), crates/ah-agents/src/session_identity.rs (=TargetIdentityRules::for_agent=)
+  :END:
+
+* Observed
+
+  =OpenCodeSessionWriter::resolve_session_id= uses the caller's
+  =SessionMetadata::session_id= as the opencode session ID whenever it is non-empty, and
+  generates an =opencode_id("ses")= value (=ses_<24 hex>=) only when it is empty. Every
+  opencode ID the writer itself makes carries a type prefix (=ses_=, =msg_=, =prt_=).
+
+  With the M2 identity rules of
+  [[file:../specs/Native-Session-Migration.md][Native-Session-Migration.md]] R3, a
+  conversion keeps the source's session ID. =ah session-file convert --to opencode= from an
+  AntiGravity, Claude Code or Codex source therefore writes an opencode session whose ID is
+  a bare UUID. =TargetIdentityRules::for_agent(OpenCode)= marks the ID format as =any=,
+  because no rule for the prefix exists.
+
+* Expected
+
+  R3 says that a target which needs a particular session-ID format gets a reported fresh ID
+  when the source ID does not fit ("UUID-requiring targets ... check each writer"). If
+  opencode requires the =ses_= prefix, the same rule applies: a fresh =ses_= ID, reported as
+  =generated= along with the ID it replaced.
+
+* Evidence
+
+  Code reading only. It is *not established* that opencode refuses, or mis-sorts, a session
+  whose ID lacks the =ses_= prefix. The writer's own convention and its test fixtures
+  (=ses_test001=, =ses_provider01=) are the only evidence that the prefix matters. No resume
+  of a converted session was attempted against a real =opencode=.
+
+* Suggested direction
+
+  Check what the installed =opencode= does with =opencode run --session <uuid>= against a
+  converted =opencode.db=. If it needs the prefix, add an
+  =SessionIdFormat::Prefixed("ses_")= variant to =session_identity= (the fresh value comes
+  from the writer's =opencode_id=), and give OpenCode that format in
+  =TargetIdentityRules::for_agent=.
+
+* Related
+
+  - [[file:../milestones/Native-Session-Migration.milestones.org][Native-Session-Migration.milestones.org]] M2, which added the per-target session-ID rules.

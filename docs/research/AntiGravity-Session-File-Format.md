@@ -68,8 +68,9 @@ lossy-input warning (`--require-full` refuses the fallback). The live recorder
 
 `<conversation-id>` is a v4 UUID. It is _not_ derived from the working
 directory — unlike Claude Code or Grok, `agy` does not encode the cwd into the
-session path. The cwd association is recorded inside the trajectory instead
-(`history.jsonl` carries a `workspace` field per prompt).
+session path. The cwd association is recorded inside the trajectory instead:
+the conversation database's `trajectory_metadata_blob` (see below), and
+`history.jsonl` carries a `workspace` field per prompt.
 
 Headless behavior differs from the GUI and has varied by release. In isolated
 `--print` runs, both `agy` 1.0.15 and 1.1.10 wrote the transcript but omitted
@@ -150,6 +151,22 @@ The transcript mirrors below are a supported, stable-enough surface and are
 what the watcher and writer target. Passing the `.db` itself to
 `ah session-file` resolves to the conversation's transcript; a SQLite file is
 never parsed as JSONL.
+
+Two values are read from the store, because the transcripts do not carry
+them (`specs/Native-Session-Migration.md` R3, R4;
+`crates/ah-agents/src/agy_session/metadata.rs`):
+
+- the conversation ID, from the `trajectory_meta.cascade_id` column (equal to
+  the `<id>` of `conversations/<id>.db` in every store observed);
+- the workspace, from `trajectory_metadata_blob.data` (row `main`), an
+  `exa.cortex_pb.CortexTrajectoryMetadata` message whose field numbers come
+  from the descriptor embedded in `agy` 1.3.6: field 1 is `repeated
+CortexWorkspaceMetadata workspaces` (its field 1 is
+  `workspace_folder_absolute_uri`) and field 7 is `repeated string
+workspace_uris`. Both hold percent-encoded `file://` URIs; a
+  single-workspace conversation records the same URI in both. The message is
+  decoded with `prost` against only these fields, so other fields are
+  skipped, and a blob that does not decode is reported, not guessed at.
 
 ### 2. `brain/<id>/.system_generated/logs/transcript_full.jsonl` and `transcript.jsonl` (what AH parses)
 

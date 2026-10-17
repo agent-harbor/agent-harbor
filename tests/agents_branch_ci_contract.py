@@ -148,21 +148,25 @@ NEXTEST = (
     "bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT=\"{{root-dir}}\" {{CARGO_DEBUG_ENV}} "
     "cargo nextest run -p ah-cli --profile single --no-tests=fail "
 )
+# The caller's arguments, re-quoted onto the `bash -c` string (see `quote-args`
+# in the Justfile): splicing `{{args}}` there let the shell re-parse a filter
+# such as `-E 'test(a) | test(b)'` into a pipe.
+ARGS = "'\"$({{quote-args}})\""
 HOSTED_BODY = (
     WRAPPERS + NEXTEST
     + "".join(f"--test {suite} " for suite in HOSTED_SUITES)
-    + f'-E "not ({SANDBOX_FILTER})" {{{{args}}}}\''
+    + f'-E "not ({SANDBOX_FILTER})"' + ARGS
 )
 SANDBOXED_BODY = (
     WRAPPERS + CGROUP_WRAPPER + NEXTEST
     + "--test sub_session_reporting --test sandbox_repository_boundary "
-    + f'-E "({SANDBOX_FILTER}) | (binary(sandbox_repository_boundary) & not test(/^({{{{{ZFS_VARIABLE}}}}})$/))" {{{{args}}}}\''
+    + f'-E "({SANDBOX_FILTER}) | (binary(sandbox_repository_boundary) & not test(/^({{{{{ZFS_VARIABLE}}}}})$/))"' + ARGS
 )
 # The ZFS-host recipe runs the same suite, so it needs the same delegated cgroup.
 ZFS_BODY = (
     WRAPPERS + CGROUP_WRAPPER + NEXTEST
     + "--test sandbox_repository_boundary "
-    + f'-E "test(/^({{{{{ZFS_VARIABLE}}}}})$/)" {{{{args}}}}\''
+    + f'-E "test(/^({{{{{ZFS_VARIABLE}}}}})$/)"' + ARGS
 )
 ZFS_LIST_BODY = f"@printf '%s\\n' \"{{{{{ZFS_VARIABLE}}}}}\" | tr '|' '\\n' | sed 's/^/zfs-only-test: /'"
 ZFS_LIST_SED = "sed -n 's/^zfs-only-test: /::notice title=Not run here (needs ZFS and ah-fs-snapshots-daemon)::ah-cli sandbox_repository_boundary::/p'"
@@ -455,7 +459,13 @@ class Contract:
     def recipe(self, recipes: dict, name: str, body: str | None = None) -> str:
         require(name in recipes, f"Just recipe {name!r} missing")
         entry = recipes[name]
-        require(not entry["attributes"], f"{name}: recipe cannot be platform-conditional")
+        # `[positional-arguments]` is how a recipe forwards its `*args` intact;
+        # any other attribute (`[linux]`, `[unix]`, ...) could drop the recipe
+        # on some platform.
+        require(
+            all(attribute == "positional-arguments" for attribute in entry["attributes"]),
+            f"{name}: recipe cannot be platform-conditional",
+        )
         rendered = self.recipe_body(entry)
         if body is not None:
             require(rendered == body, f"{name}: recipe body changed:\n{rendered}\nexpected:\n{body}")

@@ -264,7 +264,7 @@ fn responses_suppression(payload: &Value) -> Option<String> {
     None
 }
 
-/// One note [`fold_injected_notes`] took out of the model's turn.
+/// One note [`fold_injected_notes_where`] took out of the model's turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoldedNote {
     /// The note's id.
@@ -274,26 +274,30 @@ pub struct FoldedNote {
     pub placed: bool,
 }
 
-/// Fold every delivered note in a request's history out of the assistant
-/// turn it was delivered in, into the turn that follows, as
-/// [`folded_note_text`]. Returns the notes folded; an empty list means the
-/// payload is untouched.
-///
-/// The fold is a pure function of the request, keyed by the note markers, so
-/// it yields the same bytes on every request of the conversation (the
-/// provider's prompt cache sees an append-only history) and it holds across a
-/// proxy restart. Every proxy path applies it, whether or not it injects.
-/// Removing the note restores the model's turn to what the provider produced,
-/// which also keeps a signed thinking block valid for the turn it belongs to.
-pub fn fold_injected_notes(wire: NoteWire, payload: &mut Value) -> Vec<FoldedNote> {
+/// [`fold_injected_notes_where`] admitting every well-formed note: the fold's
+/// mechanics, for the wire tests. No proxy path folds this way — a path folds
+/// only what its session's ledger records (`LedgerNotes::confirms`).
+#[cfg(test)]
+fn fold_injected_notes(wire: NoteWire, payload: &mut Value) -> Vec<FoldedNote> {
     fold_injected_notes_where(wire, payload, &|_, _| true)
 }
 
-/// [`fold_injected_notes`], folding only the notes `accept` admits as ones
-/// Agent Harbor delivered (`NoteInjector` admits the notes its ledger
-/// recorded). Note-shaped text it refuses stays in the model's turn as the
-/// model's own: moving it into the following turn under Agent Harbor's name
-/// would hand text the model was induced to write the substrate's authority.
+/// Fold the delivered notes `accept` admits out of the assistant turn each
+/// was delivered in, into the turn that follows, as [`folded_note_text`].
+/// Returns the notes folded; an empty list means the payload is untouched.
+///
+/// `accept` admits a note as one Agent Harbor delivered: the proxy admits only
+/// the notes its session's audit ledger records (`LedgerNotes::confirms`).
+/// Note-shaped text it refuses stays in the model's turn as the model's own:
+/// moving it into the following turn under Agent Harbor's name would hand
+/// text the model was induced to write the substrate's authority.
+///
+/// The fold is a pure function of the request and the ledger, keyed by the
+/// note markers, so it yields the same bytes on every request of the
+/// conversation (the provider's prompt cache sees an append-only history) and
+/// it holds across a proxy restart. Removing the note restores the model's
+/// turn to what the provider produced, which also keeps a signed thinking
+/// block valid for the turn it belongs to.
 pub fn fold_injected_notes_where(
     wire: NoteWire,
     payload: &mut Value,

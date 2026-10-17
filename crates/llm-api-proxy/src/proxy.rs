@@ -2309,20 +2309,16 @@ impl LlmApiProxy {
         };
         crate::monitor_bootstrap::check_requested_ledger_path(ledger)?;
         let injector = crate::notification_injection::NoteInjector::new(spec)?;
-        // A session with both defers its note to the monitor its bootstrap
-        // starts (`NoteInjector::defer_to_bootstrap`). `/prepare-session`
-        // registers the bootstrap first.
-        if let Some(bootstrap) = self.monitor_bootstraps.read().await.get(&api_key) {
-            injector.defer_to_bootstrap(bootstrap.clone());
-        }
         self.note_injectors.write().await.insert(api_key, Arc::new(injector));
         Ok(())
     }
 
-    /// The note stage of [`Self::proxy_request`] on the request side: fold
-    /// delivered notes out of the history (every session, so every proxy
-    /// sends the provider the same history), and, for a session with notes,
-    /// whether this request's response may carry one.
+    /// The note stage of [`Self::proxy_request`] on the request side: for a
+    /// session with notes, fold the notes its ledger records out of the
+    /// history and decide whether this request's response may carry one. A
+    /// session registered without a note spec has no ledger here, so nothing
+    /// is folded: note-shaped text this proxy cannot confirm stays the
+    /// model's own (`notification_injection::prepare_request`).
     async fn note_request_stage(
         &self,
         request: &mut ProxyRequest,
@@ -2342,6 +2338,7 @@ impl LlmApiProxy {
         };
         let decided = prepare_request(
             injector.as_deref(),
+            None,
             NoteEndpoint::Inference(wire),
             &mut request.payload,
         );
@@ -2358,15 +2355,43 @@ impl LlmApiProxy {
         wire: crate::notification_injection::NoteWire,
         mut response: ProxyResponse,
     ) -> ProxyResponse {
-        use crate::notification_injection::note_complete_body;
+        use crate::notification_injection::note_complete_body_checked;
         if !(200..300).contains(&response.status) {
             return response;
         }
+        // The noted body becomes a `String` (SSE) or a parsed payload (JSON)
+        // here, so it is checked to be one **before** the note's events are
+        // claimed and recorded (`note_complete_body_checked`): a body that
+        // failed afterwards would have consumed events nobody was given.
         if let Some(sse) = response.sse_data.as_deref() {
-            let Some(noted) = note_complete_body(injector, wire, true, sse.as_bytes()).await else {
+            let noted_text = std::sync::Mutex::new(None);
+            let accept = |noted: &[u8]| match std::str::from_utf8(noted) {
+                Ok(text) => {
+                    if let Ok(mut slot) = noted_text.lock() {
+                        *slot = Some(text.to_string());
+                    }
+                    true
+                }
+                Err(error) => {
+                    tracing::error!(
+                        component = "llm-api-proxy",
+                        operation = "proxy_note",
+                        "a noted event stream would not be UTF-8; delivering the provider's: \
+                         {error}"
+                    );
+                    false
+                }
+            };
+            let Some(noted) =
+                note_complete_body_checked(injector, wire, true, sse.as_bytes(), &accept).await
+            else {
                 return response;
             };
-            let noted = String::from_utf8_lossy(&noted).into_owned();
+            let Some(noted) =
+                noted_text.into_inner().ok().flatten().or_else(|| String::from_utf8(noted).ok())
+            else {
+                return response;
+            };
             let original = response.sse_data.replace(noted);
             response.provider_original = Some(Box::new(ProviderOriginalResponse {
                 payload: response.payload.clone(),
@@ -2377,22 +2402,38 @@ impl LlmApiProxy {
         let Ok(body) = serde_json::to_vec(&response.payload) else {
             return response;
         };
-        let Some(noted) = note_complete_body(injector, wire, false, &body).await else {
+        let noted_payload = std::sync::Mutex::new(None);
+        let accept = |noted: &[u8]| match serde_json::from_slice::<serde_json::Value>(noted) {
+            Ok(payload) => {
+                if let Ok(mut slot) = noted_payload.lock() {
+                    *slot = Some(payload);
+                }
+                true
+            }
+            Err(error) => {
+                tracing::error!(
+                    component = "llm-api-proxy",
+                    operation = "proxy_note",
+                    "a noted response body would not parse; delivering the provider's: {error}"
+                );
+                false
+            }
+        };
+        let Some(noted) = note_complete_body_checked(injector, wire, false, &body, &accept).await
+        else {
             return response;
         };
-        match serde_json::from_slice(&noted) {
-            Ok(payload) => {
-                let original = std::mem::replace(&mut response.payload, payload);
-                response.provider_original = Some(Box::new(ProviderOriginalResponse {
-                    payload: original,
-                    sse_data: None,
-                }));
-            }
-            Err(error) => tracing::error!(
-                component = "llm-api-proxy",
-                operation = "proxy_note",
-                "a noted response body no longer parses; delivering the provider's: {error}"
-            ),
+        if let Some(payload) = noted_payload
+            .into_inner()
+            .ok()
+            .flatten()
+            .or_else(|| serde_json::from_slice(&noted).ok())
+        {
+            let original = std::mem::replace(&mut response.payload, payload);
+            response.provider_original = Some(Box::new(ProviderOriginalResponse {
+                payload: original,
+                sse_data: None,
+            }));
         }
         response
     }

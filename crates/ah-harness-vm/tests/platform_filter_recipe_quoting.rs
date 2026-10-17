@@ -26,6 +26,15 @@
 //! can word-split), expanding it as a quoted bash array element at the point of
 //! use.
 //!
+//! # Later: the general fix
+//!
+//! `[positional-arguments]` hands a recipe its arguments as `"$@"` *before*
+//! `just` flattens them, which is the hop the reasoning above treats as lost.
+//! Every test recipe now forwards `*args` that way (the Justfile's `quote-args`;
+//! `scripts/test_just_variadic_args.py` runs them), so `just test-platform -E
+//! "<expr>"` works too. `test-platform-filter` stays supported, and this test
+//! keeps pinning its environment route.
+//!
 //! # What this test does, and the one thing it deliberately does not
 //!
 //! It **measures the mechanism** rather than asserting the Justfile's text is
@@ -174,11 +183,12 @@ fn t_platform_filter_recipe_survives_quoting() {
         "a filtered platform run must announce the narrowing on stderr"
     );
 
-    // ---- 3. the limitation is disclosed in the file, not only in a ledger ----
-    // The general `*args` quoting defect is NOT fixed. A reader who finds this
-    // recipe must not conclude that `just test-rust -E '<expr>'` now works.
+    // ---- 3. the general route: `*args` re-quoted onto the `bash -c` string ----
+    // `test-platform-impl` forwards the remaining arguments past `profile` with
+    // their quoting intact, so `just test-platform -E '<expr>'` also reaches
+    // nextest as one argument. scripts/test_just_variadic_args.py runs it.
     assert!(
-        justfile.contains("LIMITATION, stated rather than papered over"),
-        "the Justfile must state that only the filter case is fixed"
+        justfile.contains(r#""${filter_args[@]}"'"$(shift; {{quote-args}})""#),
+        "test-platform-impl must re-quote its remaining arguments with `quote-args`"
     );
 }
