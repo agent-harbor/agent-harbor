@@ -3,6 +3,7 @@
 
 use super::*;
 use clap::Parser;
+use std::collections::HashMap;
 
 /// The agent-home credential-ownership check must not log the credential
 /// registry's *source* when the registry fails to load.
@@ -1835,20 +1836,21 @@ fn minted_claude_setup_token_account_is_a_subscription_credential() {
         "token_kind": "setup-token",
         "expires_at": "2027-10-12T00:00:00Z",
     });
-    let (provider_kind, credential) = AgentStartArgs::proxy_credential_from_stored_credentials(
-        AgentSoftware::Claude,
-        &credentials,
-    )
-    .expect("setup-token account should yield a proxy credential");
+    let (provider_kind, credential) =
+        ah_credentials::provider_headers::credential_info_from_stored(
+            AgentSoftware::Claude,
+            &credentials,
+        )
+        .expect("setup-token account should yield a proxy credential");
     assert_eq!(provider_kind, ProxyProviderKind::Anthropic);
     assert_eq!(credential.token, "sk-ant-oat01-minted");
     assert_eq!(credential.auth_mode, AgentAuthMode::OAuthSubscription);
     assert_eq!(
-        AgentStartArgs::claude_setup_token(&credentials).as_deref(),
+        ah_credentials::provider_headers::claude_setup_token(&credentials).as_deref(),
         Some("sk-ant-oat01-minted")
     );
     assert!(
-        AgentStartArgs::claude_setup_token(
+        ah_credentials::provider_headers::claude_setup_token(
             &serde_json::json!({"claudeAiOauth": {"accessToken": "a"}})
         )
         .is_none()
@@ -1911,18 +1913,19 @@ fn proxy_credential_info_extracts_codex_subscription_account() {
         }
     });
 
-    let (provider_kind, credential) = AgentStartArgs::proxy_credential_from_stored_credentials(
-        AgentSoftware::Codex,
-        &credentials,
-    )
-    .expect("codex credential should be extracted");
+    let (provider_kind, credential) =
+        ah_credentials::provider_headers::credential_info_from_stored(
+            AgentSoftware::Codex,
+            &credentials,
+        )
+        .expect("codex credential should be extracted");
 
     assert_eq!(provider_kind, ProxyProviderKind::OpenAi);
     assert_eq!(credential.token, "codex-access-token");
     assert_eq!(credential.auth_mode, AgentAuthMode::OAuthSubscription);
     assert_eq!(credential.chatgpt_account_id.as_deref(), Some("acct_123"));
 
-    let headers = AgentStartArgs::proxy_headers_for_credential("openai", &credential);
+    let headers = ah_credentials::provider_headers::provider_headers("openai", &credential);
     assert_eq!(
         headers.get("authorization").map(String::as_str),
         Some("Bearer codex-access-token")
@@ -1940,7 +1943,7 @@ fn proxy_credential_info_extracts_codex_subscription_account() {
         }
     });
     let (_provider_kind, native_credential) =
-        AgentStartArgs::proxy_credential_from_stored_credentials(
+        ah_credentials::provider_headers::credential_info_from_stored(
             AgentSoftware::Codex,
             &native_credentials,
         )
@@ -2012,7 +2015,7 @@ fn proxy_credential_info_extracts_claude_oauth_and_api_key_headers() {
             "accessToken": "sk-ant-oat01-test"
         }
     });
-    let (oauth_provider, oauth) = AgentStartArgs::proxy_credential_from_stored_credentials(
+    let (oauth_provider, oauth) = ah_credentials::provider_headers::credential_info_from_stored(
         AgentSoftware::Claude,
         &oauth_credentials,
     )
@@ -2020,7 +2023,7 @@ fn proxy_credential_info_extracts_claude_oauth_and_api_key_headers() {
     assert_eq!(oauth_provider, ProxyProviderKind::Anthropic);
     assert_eq!(oauth.auth_mode, AgentAuthMode::OAuthSubscription);
     assert_eq!(
-        AgentStartArgs::proxy_headers_for_credential("anthropic", &oauth)
+        ah_credentials::provider_headers::provider_headers("anthropic", &oauth)
             .get("authorization")
             .map(String::as_str),
         Some("Bearer sk-ant-oat01-test")
@@ -2029,15 +2032,16 @@ fn proxy_credential_info_extracts_claude_oauth_and_api_key_headers() {
     let api_key_credentials = serde_json::json!({
         "ANTHROPIC_API_KEY": "sk-ant-api03-test"
     });
-    let (api_key_provider, api_key) = AgentStartArgs::proxy_credential_from_stored_credentials(
-        AgentSoftware::Claude,
-        &api_key_credentials,
-    )
-    .expect("claude api key should be extracted");
+    let (api_key_provider, api_key) =
+        ah_credentials::provider_headers::credential_info_from_stored(
+            AgentSoftware::Claude,
+            &api_key_credentials,
+        )
+        .expect("claude api key should be extracted");
     assert_eq!(api_key_provider, ProxyProviderKind::Anthropic);
     assert_eq!(api_key.auth_mode, AgentAuthMode::ApiKey);
     assert_eq!(
-        AgentStartArgs::proxy_headers_for_credential("anthropic", &api_key)
+        ah_credentials::provider_headers::provider_headers("anthropic", &api_key)
             .get("x-api-key")
             .map(String::as_str),
         Some("sk-ant-api03-test")
@@ -2115,11 +2119,11 @@ fn proxy_credential_info_covers_open_source_agent_auth_schemes() {
         ),
     ] {
         let (provider_kind, credential) =
-            AgentStartArgs::proxy_credential_from_stored_credentials(agent, &credentials)
+            ah_credentials::provider_headers::credential_info_from_stored(agent, &credentials)
                 .expect("credential should be extracted");
         assert_eq!(provider_kind, expected_provider);
         let headers =
-            AgentStartArgs::proxy_headers_for_credential(provider_kind.name(), &credential);
+            ah_credentials::provider_headers::provider_headers(provider_kind.name(), &credential);
         assert_eq!(
             headers.get(expected_header.0).map(String::as_str),
             Some(expected_header.1),
@@ -2159,11 +2163,12 @@ fn proxy_credential_info_extracts_grok_api_keys_and_oauth_bearers() {
     ];
 
     for (credentials, expected_mode, expected_token) in cases {
-        let (provider_kind, credential) = AgentStartArgs::proxy_credential_from_stored_credentials(
-            AgentSoftware::Grok,
-            &credentials,
-        )
-        .expect("Grok credential should be extracted");
+        let (provider_kind, credential) =
+            ah_credentials::provider_headers::credential_info_from_stored(
+                AgentSoftware::Grok,
+                &credentials,
+            )
+            .expect("Grok credential should be extracted");
         assert_eq!(provider_kind, ProxyProviderKind::OpenAi);
         assert_eq!(credential.auth_mode, expected_mode);
         assert_eq!(credential.token, expected_token);
@@ -2178,7 +2183,7 @@ fn proxy_credential_info_preserves_closed_source_subscription_bearers() {
         "cursorAuth/apiKey": "cursor-metered-api-key"
     });
     let (cursor_provider, cursor_credential) =
-        AgentStartArgs::proxy_credential_from_stored_credentials(
+        ah_credentials::provider_headers::credential_info_from_stored(
             AgentSoftware::CursorCli,
             &cursor_credentials,
         )
@@ -2187,18 +2192,19 @@ fn proxy_credential_info_preserves_closed_source_subscription_bearers() {
     assert_eq!(cursor_credential.auth_mode, AgentAuthMode::BearerToken);
     assert_eq!(cursor_credential.token, "cursor-access-token");
     assert_eq!(
-        AgentStartArgs::proxy_headers_for_credential("cursor", &cursor_credential)
+        ah_credentials::provider_headers::provider_headers("cursor", &cursor_credential)
             .get("authorization")
             .map(String::as_str),
         Some("Bearer cursor-access-token")
     );
 
     let cursor_api_key = serde_json::json!({"apiKey": "cursor-api-key"});
-    let (_, cursor_api_key_credential) = AgentStartArgs::proxy_credential_from_stored_credentials(
-        AgentSoftware::CursorCli,
-        &cursor_api_key,
-    )
-    .expect("cursor api key should be extracted");
+    let (_, cursor_api_key_credential) =
+        ah_credentials::provider_headers::credential_info_from_stored(
+            AgentSoftware::CursorCli,
+            &cursor_api_key,
+        )
+        .expect("cursor api key should be extracted");
     assert_eq!(cursor_api_key_credential.auth_mode, AgentAuthMode::ApiKey);
 
     let copilot_credentials = serde_json::json!({
@@ -2211,7 +2217,7 @@ fn proxy_credential_info_preserves_closed_source_subscription_bearers() {
         }
     });
     let (copilot_provider, copilot_credential) =
-        AgentStartArgs::proxy_credential_from_stored_credentials(
+        ah_credentials::provider_headers::credential_info_from_stored(
             AgentSoftware::Copilot,
             &copilot_credentials,
         )
@@ -2219,7 +2225,7 @@ fn proxy_credential_info_preserves_closed_source_subscription_bearers() {
     assert_eq!(copilot_provider, ProxyProviderKind::GitHub);
     assert_eq!(copilot_credential.auth_mode, AgentAuthMode::BearerToken);
     assert_eq!(
-        AgentStartArgs::proxy_headers_for_credential("github", &copilot_credential)
+        ah_credentials::provider_headers::provider_headers("github", &copilot_credential)
             .get("authorization")
             .map(String::as_str),
         Some("Bearer github-copilot-token")
@@ -2239,7 +2245,7 @@ fn gemini_code_assist_oauth_credentials_fail_closed_for_proxy_switching() {
     });
 
     assert!(
-        AgentStartArgs::proxy_credential_from_stored_credentials(
+        ah_credentials::provider_headers::credential_info_from_stored(
             AgentSoftware::Gemini,
             &oauth_credentials,
         )
@@ -4775,8 +4781,11 @@ async fn managed_proxy_local_selected_claude_refreshes_before_provider_capture()
                     .context("refreshed projection should be re-readable")?,
             )
             .context("refreshed projection should remain valid JSON")?;
-            AgentStartArgs::json_string_at(&credentials, &["claudeAiOauth", "accessToken"])
-                .context("captured projection should contain an access token")
+            ah_credentials::provider_headers::json_string_at(
+                &credentials,
+                &["claudeAiOauth", "accessToken"],
+            )
+            .context("captured projection should contain an access token")
         },
     )
     .await

@@ -3,10 +3,10 @@
 * Document
 :PROPERTIES:
 :status: in_progress
-:last_updated: 2026-10-16
-:current_milestone: M2
-:executive_summary: Remote llm-api-proxy with a name-constrained, server-vouched CA and per-device tokens. M0 done (intercept hosts, constrained CA, trust env); M1 done (serve-remote: TLS-first listener, persistent CA with rotate-ca, well-known CA endpoints, device-token auth, deny-by-default CONNECT, /p/<host>/ base-URL routing); M2 next.
-:next_steps: M1 is complete. Confirm decisions Q1-Q16 with the owner of specs/Remote-LLM-Proxy.md (in particular Q6 and the 407/401 split recorded in M1's Implementation Details), then execute M2: credential injection from the proxy host's registry and capture sessions, hung off remote::server's AuthenticatedDevice (which already carries the Basic user-name as capture_session_id) and the interceptor's AccountCacheCapture rewriting, which the remote listener currently constructs with Default.
+:last_updated: 2026-10-17
+:current_milestone: M3
+:executive_summary: Remote llm-api-proxy with a name-constrained, server-vouched CA and per-device tokens. M0 done (intercept hosts, constrained CA, trust env); M1 done (serve-remote: TLS-first listener, persistent CA with rotate-ca, well-known CA endpoints, device-token auth, deny-by-default CONNECT, /p/<host>/ base-URL routing); M2 done (shared provider-header mapping in ah-credentials, injection from the proxy host's registry with every agent credential dropped, rotating credentials refused, intercepted hosts without an injection rule refused, device-bound capture sessions with per-session logs, idle/max-age expiry and a per-device cap); M3 next.
+:next_steps: M2 is complete. Confirm decisions Q1-Q16 with the owner of specs/Remote-LLM-Proxy.md (in particular Q2's per-host account selection and the capture-session refusal codes recorded in M2's Implementation Details), then execute M3: the server side (device tokens, service token, introspection, registration) and ServerIntrospectionVerifier, which implements remote::auth::DeviceTokenVerifier; capture sessions bind to the token digest AuthenticatedDevice carries, so a server-reissued token needs a new capture session.
 :END:
 
 * Introduction
@@ -281,7 +281,7 @@ Add the =serve-remote= subcommand: a TLS-first listener that intercepts only rou
 
 ** M2: Credential Injection and Capture Sessions on the Proxy
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M1
 :complexity: large
 :END:
@@ -290,60 +290,84 @@ Inject upstream credentials from the proxy host's registry, never forwarding wha
 
 *** Deliverables
 
-- [ ] Move the provider-header mapping (=proxy_headers_for_credential= and the =codex_=/=qwen_=/=grok_proxy_credential_info= helpers in =ah-cli=) into =crates/ah-credentials= as =provider_headers=, used by both =ah-cli= and the proxy.
-- [ ] =RegistryCredentialSource=: resolves the account for a request from the proxy host's =AccountRegistry= (=resolve_account= / =read_credentials=) per the routing policy (Q2), and refuses rotating credentials with =remote_proxy_rotating_credential_unsupported= (Q10).
-- [ ] Strip every account-bound header and query credential (=ACCOUNT_BOUND_HEADERS=, =x-goog-api-key=, =?key==) at the h1, h2 and WebSocket rewrite sites and replace them with the injected credential (Q12).
-- [ ] =POST /.well-known/agent-harbor/capture-sessions= (token-authenticated) issuing capture session ids bound to the device and token; =Proxy-Authorization: Basic base64(capture_session_id:token)= accepted; a per-capture-session log (Q15).
+- [x] Move the provider-header mapping (=proxy_headers_for_credential= and the =codex_=/=qwen_=/=grok_proxy_credential_info= helpers in =ah-cli=) into =crates/ah-credentials= as =provider_headers=, used by both =ah-cli= and the proxy.
+- [x] =RegistryCredentialSource=: resolves the account for a request from the proxy host's =AccountRegistry= (=resolve_account= / =read_credentials=) per the routing policy (Q2), and refuses rotating credentials with =remote_proxy_rotating_credential_unsupported= (Q10).
+- [x] Strip every account-bound header and query credential (=ACCOUNT_BOUND_HEADERS=, =x-goog-api-key=, =?key==) at the h1, h2 and WebSocket rewrite sites and replace them with the injected credential (Q12).
+- [x] =POST /.well-known/agent-harbor/capture-sessions= (token-authenticated) issuing capture session ids bound to the device and token; =Proxy-Authorization: Basic base64(capture_session_id:token)= accepted; a per-capture-session log (Q15).
 
 *** Verification
 
 - test_name: remote_injection_replaces_placeholder_and_never_forwards_agent_credential
-  description: (Planned file: crates/llm-api-proxy/tests/remote_injection.rs.) Requests carrying the placeholder, and requests carrying a fake agent-supplied key in Authorization, x-api-key, x-goog-api-key and ?key=, all reach the simulated provider with only the proxy-host credential.
-  status: pending
+  file: crates/llm-api-proxy/tests/remote_injection.rs
+  description: Requests carrying the placeholder, and requests carrying a fake agent-supplied key in Authorization, x-api-key, x-goog-api-key and ?key=, all reach the simulated provider with only the proxy-host credential.
+  status: passing 2026-10-17
   vacuity_guard: Asserts the provider saw the injected fake key on every request and the request count equals the number sent.
   negative_control: The agent-supplied fake key never appears in any provider-side header, query string or body.
   falsifying_mutation: Skipping the ?key= query rewrite lets the agent key reach the provider and turns the test red.
   allowed_mocks: Loopback HTTPS provider simulator recording received headers (external determinism, no metered API calls).
 
 - test_name: remote_injection_resolves_account_from_proxy_host_registry
-  description: (Planned file: crates/llm-api-proxy/tests/remote_injection.rs.) With a temporary registry holding two fake accounts, the account selected for the device is the one injected; switching the selection changes the injected credential.
-  status: pending
+  file: crates/llm-api-proxy/tests/remote_injection.rs
+  description: With a temporary registry holding two fake accounts, the account selected for the device is the one injected; switching the selection changes the injected credential.
+  status: passing 2026-10-17
   vacuity_guard: Asserts the two fake keys differ and each appears at the provider in its phase.
   negative_control: A device with no permitted account is refused before any upstream connection.
   falsifying_mutation: Always taking the first registry account makes the second phase inject the wrong key.
   allowed_mocks: Loopback HTTPS provider simulator (external determinism).
 
 - test_name: remote_injection_refuses_rotating_token_account
-  description: (Planned file: crates/llm-api-proxy/tests/remote_injection.rs.) An account whose credential is an OAuth refresh-token login is refused with remote_proxy_rotating_credential_unsupported and no upstream connection.
-  status: pending
+  file: crates/llm-api-proxy/tests/remote_injection.rs
+  description: An account whose credential is an OAuth refresh-token login is refused with remote_proxy_rotating_credential_unsupported and no upstream connection.
+  status: passing 2026-10-17
   vacuity_guard: Asserts the error code appears in the response and the provider connection count stays zero.
   negative_control: A static API key account on the same proxy is served.
   falsifying_mutation: Treating refresh-token credentials as static injects them and turns the test red.
   allowed_mocks: Loopback HTTPS provider simulator (external determinism).
 
 - test_name: capture_session_rejected_for_other_devices_token
-  description: (Planned file: crates/llm-api-proxy/tests/remote_injection.rs.) A capture session id issued to device A is refused when presented with device B's valid token.
-  status: pending
+  file: crates/llm-api-proxy/tests/remote_injection.rs
+  description: A capture session id issued to device A is refused when presented with device B's valid token.
+  status: passing 2026-10-17
   vacuity_guard: Asserts device A's own token with the same id is accepted.
   negative_control: Device B with its own newly issued capture session is accepted.
   falsifying_mutation: Validating only the token, not the binding, accepts device B and turns the test red.
   allowed_mocks: Static device-token verifier with two fake tokens (the server verifier is covered in M3).
 
 - test_name: remote_capture_log_attributes_requests_to_capture_session
-  description: (Planned file: crates/llm-api-proxy/tests/remote_injection.rs.) Requests sent under two capture sessions are written to the per-session logs, each log holding only its own requests, with credentials redacted.
-  status: pending
+  file: crates/llm-api-proxy/tests/remote_injection.rs
+  description: Requests sent under two capture sessions are written to the per-session logs, each log holding only its own requests, with credentials redacted.
+  status: passing 2026-10-17
   vacuity_guard: Asserts each log contains the exact number of requests sent in its session.
   negative_control: No injected credential or token appears in either log.
   falsifying_mutation: Logging to a single shared file mixes the sessions and turns the test red.
   allowed_mocks: Loopback HTTPS provider simulator (external determinism).
 
 - test_name: provider_headers_match_legacy_ah_cli_mapping
-  description: (Planned file: crates/ah-credentials/src/provider_headers.rs.) For each agent kind and fake credential shape, provider_headers in ah-credentials yields the same headers as the former ah-cli proxy_headers_for_credential mapping.
-  status: pending
+  file: crates/ah-credentials/src/provider_headers.rs
+  description: For each agent kind and fake credential shape, provider_headers in ah-credentials yields the same headers as the former ah-cli proxy_headers_for_credential mapping.
+  status: passing 2026-10-17
   vacuity_guard: Asserts every case yields at least one header.
   negative_control: A credential for a different provider does not produce the case's headers.
   falsifying_mutation: Dropping the chatgpt-account-id header for Codex turns the comparison red.
   allowed_mocks: none
+
+- test_name: remote_injection_refuses_hosts_without_injection_rule
+  file: crates/llm-api-proxy/tests/remote_injection.rs
+  description: Intercepted hosts that no stored credential belongs to (opencode.ai, because the registry stores no OpenCode accounts; cloudcode-pa.googleapis.com) are refused with remote_proxy_no_injection_rule on CONNECT and base-URL requests from Claude, Codex and Gemini sessions. A credential sent to another provider's host is refused with remote_proxy_host_not_served_by_account. An OpenCode capture session is refused with remote_proxy_no_account.
+  status: passing 2026-10-17
+  vacuity_guard: Every refused host is routed to the simulator, so each refusal comes from the injection rule and not from a missing route (that would be 403). The same sessions are served at their own hosts afterwards.
+  negative_control: The provider sees zero connections for the refused requests, and the agent's key appears nowhere upstream or in the proxy output.
+  falsifying_mutation: Skipping the has_injection_rule check (the credential's host scope then answers with a different code), or skipping the listener's serves_host check (the CONNECT gets 200), turns the test red.
+  allowed_mocks: Loopback HTTPS provider simulator (external determinism).
+
+- test_name: capture_sessions_expire_and_are_capped_per_device
+  file: crates/llm-api-proxy/tests/remote_injection.rs
+  description: With --capture-sessions-per-device 2, opening a third session evicts the device's least recently used session. The owner then gets 403 remote_proxy_capture_session_expired, another device gets ..._rejected, and the record is renamed session.closed.json. With --capture-session-idle-ttl 4, the next HTTP/2 stream inside a tunnel opened before expiry is refused with 502 remote_proxy_capture_session_expired before anything goes upstream. The expired session cannot open a new tunnel.
+  status: passing 2026-10-17
+  vacuity_guard: The non-evicted sessions and the other device's session serve (200, provider sees each request), the first stream in the tunnel serves with the injected key, and a fresh session serves after expiry.
+  negative_control: Another device's sessions are never evicted by this device's cap. No refused request reaches the provider.
+  falsifying_mutation: Removing the per-request touch in the injection hook (the stale stream is served), disabling the cap, or evicting the most recently used session instead turns the test red.
+  allowed_mocks: Loopback HTTPS provider simulator; static device-token verifier with two fake tokens.
 
 *** Key Source Files
 
@@ -353,8 +377,40 @@ Inject upstream credentials from the proxy host's registry, never forwarding wha
 - crates/llm-api-proxy/src/mitm.rs - h1/h2/WebSocket rewrite sites, =should_forward_request_header=
 - crates/llm-api-proxy/src/remote/injection.rs - new =RegistryCredentialSource=
 - crates/llm-api-proxy/src/remote/capture.rs - new capture-session endpoint and logs
-- crates/ah-cli/src/agent/start.rs - =proxy_headers_for_credential= call sites
+- crates/ah-cli/src/agent/start.rs - =proxy_headers_for_credential= call sites (now =ah_credentials::provider_headers=)
 - crates/llm-api-proxy/tests/remote_injection.rs - new integration tests
+- crates/ah-credentials/src/kind.rs - new =CredentialKind::rotates_on_use=
+- crates/ah-agents/src/traits.rs - =AuthMode= / =CredentialInfo= re-exported from =ah_credentials::provider_headers=
+- crates/llm-api-proxy/src/subscription_mode.rs - =ANTHROPIC_OAUTH_BETA_FEATURE=; =is_anthropic_oauth_token= delegates to =ah-credentials=
+- crates/llm-api-proxy/src/remote/server.rs - capture-session endpoint, per-connection injection before =200= / dial
+- crates/llm-api-proxy/src/remote/auth.rs - =AuthenticatedDevice::token_sha256=
+- crates/llm-api-proxy/src/main.rs - =--credentials-config= / =--credentials-dir=; trace cap on =tungstenite::handshake::client=
+- crates/llm-api-proxy/tests/support/remote_proxy.rs - fixtures shared by =serve_remote.rs= and =remote_injection.rs=
+- specs/LLM-Request-Capture.md, specs/Credentials-Management.md - serve-remote capture sessions and injection; § Remote proxy accounts
+
+*** Implementation Details
+
+- *Shared mapping, no cycle.* =cargo metadata= shows =ah-credentials='s normal closure contains neither =ah-agents=, =llm-api-proxy= nor =ah-cli=; =ah-agents= depends on =ah-credentials= and only dev-depends on =llm-api-proxy=. So =AuthMode= and =CredentialInfo= moved from =ah-agents::traits= into =ah_credentials::provider_headers= (re-exported by =ah-agents= under the old names, type identity unchanged), together with =ProviderKind= (=ah-cli='s former =ProxyProviderKind=, imported under that name), =credential_info_from_stored= (the per-agent =*_proxy_credential_info= helpers) and =provider_headers=. =ah-cli= calls them directly; its copies are deleted. =CredentialInfo='s =Debug= now redacts the token and ChatGPT account id. The legacy test keeps a verbatim copy of the old =ah-cli= functions (types renamed) and compares 26 payload shapes across every mapped agent.
+- *Claude OAuth rule.* =ANTHROPIC_OAUTH_TOKEN_PREFIX= / =is_anthropic_oauth_token= live in =ah-credentials=; =subscription_mode::is_anthropic_oauth_token= delegates to it. When the remote proxy injects a Claude subscription token it merges =subscription_mode::ANTHROPIC_OAUTH_BETA_FEATURE= into the agent's =anthropic-beta= list (an agent launched with a placeholder key does not send it); other subscription-mode rewrites (tool names, user agent) are not applied, because the agent is the real Claude Code.
+- *Resolution (Q2).* =UpstreamCredentialSource::resolve(&AccountSelection)= (object-safe, =BoxFuture=). =RegistryCredentialSource= re-reads the configuration (=--credentials-config=: the =[credentials]= table of an Agent Harbor config file; =--credentials-dir= overrides =storage-path=) and the registry on every resolution: the named account by exact name and agent, else =default-accounts[agent]=; no alias, no first-account, no cross-agent fallback. Refusals (=InjectionError::code=): =remote_proxy_no_account=, =..._account_not_found=, =..._account_inactive=, =..._account_locked= (encrypted), =remote_proxy_rotating_credential_unsupported=, =..._unsupported_credential=, =..._provider_not_routed=, =..._host_not_served_by_account=, =..._credential_store_unavailable=. Storage errors are dropped (they can quote file contents). The serve-remote CLI always uses the registry source; no test-only static source was needed because tests build real temporary registries.
+- *Rotating credentials (Q10).* =CredentialKind::rotates_on_use(declared, payload)=: a declared =RotatingToken= / =BrowserSession=, or a non-empty =refresh_token= / =refreshToken= / =cookies= / =session_cookies= anywhere in the payload (nested search: =claudeAiOauth.refreshToken=, Codex =tokens.refresh_token=; =CredentialKind::classify= only reads top-level keys and would call both static). A minted setup token (=CLAUDE_CODE_OAUTH_TOKEN=) is not rotating and is served.
+- *Host scope.* =injection_hosts(agent, provider)= = the provider family's hosts (Anthropic: =api.anthropic.com=; OpenAI: =api.openai.com=, =chatgpt.com=, or =api.x.ai= / =cli-chat-proxy.grok.com= for Grok's xAI key; Google: =generativelanguage.googleapis.com=; Cursor: =api2.cursor.sh=) intersected with the agent's non-forward-only production hosts. GitHub and OpenRouter accounts have no routed host and are refused.
+- *Hosts without an injection rule.* =has_injection_rule(host)= holds iff some credential-capable agent (=AgentSoftware::credential_capable_variants=, the agents the registry can store) has a credential audience that includes the host. The listener checks it after binding the capture session and before resolving the credential. A host without a rule gets =502= =remote_proxy_no_injection_rule= and nothing is dialed. Today these hosts are =opencode.ai=, =cloudcode-pa.googleapis.com=, =daily-cloudcode-pa.googleapis.com= and =businessaicode.googleapis.com= (pinned by =intercepted_hosts_without_injection_rule_are_pinned=). OpenCode accounts are not storable (=supports_credentials= is false), so the proxy never holds OpenCode's own key, and an OpenCode capture session gets =remote_proxy_no_account=. The mapping still files OpenCode's own key (=OPENCODE_API_KEY= or a bare =api_key=) under the OpenAI header shape. =CredentialAudience::of_stored= therefore binds that key to =opencode.ai= only and never to =api.openai.com=. =opencode_credential_info= was split into =opencode_provider_key_info= and =opencode_own_key=, and its result is unchanged (checked by the legacy comparison). If OpenCode storage is added later, =opencode.ai= gains a rule with no change to the proxy.
+- *Rewrite sites.* =mitm.rs= gained a private-to-crate =UpstreamRequestHooks= trait and a =MitmProxyContext::upstream_hooks= field (=None= on the local listener, so local behaviour is unchanged). =forwarded_request_headers= replaces the three =account_cache.rewrite= calls (HTTP/1.1, HTTP/2, WebSocket upgrade) and uses the hooks when present; the URL hook runs right after =upstream_url_for_request= on the HTTP/1.1 and HTTP/2 paths (the WebSocket URL derives from the HTTP/1.1 one); =publish_capture= replaces the three =capture_tx= sends and also feeds the hooks. =ConnectionInjection= drops =ACCOUNT_BOUND_HEADERS= + =x-goog-api-key= (case-insensitive), strips every =key== query parameter, and appends the account's headers. =serve_connect_tunnel= / =serve_http11_request= take the hooks, so the shared interceptor carries no per-device state.
+- *Fail closed, before dialing.* The listener resolves the capture session and the credential and checks the host *before* answering =CONNECT= =200= or dialing a base-URL request; refusals are JSON (={"error": code, "message": ...}=): =403= =remote_proxy_capture_session_required= (no session; a bare =Bearer= token can still open sessions but forwards nothing), =403= =remote_proxy_capture_session_rejected= (unknown id, or another device's or token's — one code so ids cannot be probed), =400= invalid session request, =503= log storage, =502= injection errors. The route check (=403= for unrouted hosts) still comes first. The in-tunnel hook re-checks the host and refuses with the same code.
+- *Capture sessions (Q15).* =remote/capture.rs=: =POST /.well-known/agent-harbor/capture-sessions= (=deny_unknown_fields= body ≤ 4 KiB: =ah_session_id= 1-128 of =[A-Za-z0-9-_.:]=, a known =agent=, an optional account validated by =validate_account_name=) resolves the selection once (so a launch can fail before its agent starts) and answers =201= with a UUIDv7 id. Binding = device id *and* SHA-256 of the token (=AuthenticatedDevice::token_sha256=, new). Records live in =STATE_DIR/capture-sessions/<id>/session.json= (=O_EXCL=, =O_NOFOLLOW=, =0600=, directory =0700=) and are reloaded after a restart (only canonical UUIDs name a session, keeping the id one path component). =requests.jsonl= gets one line per served exchange from =record_exchange= (time, method, host, path without query, status, byte counts, latency, account); no bodies, no header values.
+- *Capture-session bounds.* =CaptureSessionLimits= sets the bounds. CLI flags: =--capture-session-idle-ttl= (seconds, default 1 day), =--capture-session-max-age= (default 7 days) and =--capture-sessions-per-device= (default 64), each at least 1.
+  - A session expires when it has gone =idle_ttl= without use, or =max_age= after it was issued.
+  - Use = a bind at =CONNECT= / base-URL time, or a request inside a tunnel. The injection hook calls =CaptureSession::touch= for every HTTP/1.1 request, HTTP/2 stream and WebSocket upgrade, so a session that expires while its tunnel is open carries nothing more.
+  - Issuing a session first sweeps expired sessions of every device. It then evicts the issuing device's least recently used sessions until the new one fits. Ties go to the older session, then the smaller id. Other devices' sessions are never evicted.
+  - Closing a session (expiry or eviction) is idempotent. It sets a flag that in-flight tunnels see, removes the table entry, and renames =session.json= to =session.closed.json= so a restart does not reload it; =requests.jsonl= is kept.
+  - The owner of a closed session gets =403= =remote_proxy_capture_session_expired=. Anyone else gets =..._rejected=, so closing reveals nothing about other devices' ids.
+  - A reloaded session's last use is the later of =created_at= and the mtime of =requests.jsonl=, so a restart does not revive an idle session. Reloads also count against the cap.
+  - Memory is bounded by the cap per known device, with no background task. M3's revocation can close sessions through the same path.
+- *Secret hygiene.* =UpstreamCredential= and =CredentialInfo= redact values in =Debug=; log lines carry account and agent names and codes only. The first test run with =RUST_LOG=trace= found the injected Codex key in the proxy's stderr: tungstenite's client handshake traces the whole WebSocket upgrade request (=tungstenite::handshake::client=, "Request: ..."). =main.rs= now caps that target at =debug= whatever =RUST_LOG= says (=CREDENTIAL_BEARING_LOG_TARGETS=); =remote_injection_replaces_placeholder_and_never_forwards_agent_credential= scans the proxy output for every injected key, the agent key and the device token.
+- *M1 tests.* Since every forwarded request now needs a capture session, the M1 tests that reach the provider open one first (=ProxyProcess::session_auth=), over a temporary registry with fake default Claude and Codex accounts; their refusal paths are unchanged. The fixtures moved to =tests/support/remote_proxy.rs= (shared with =remote_injection.rs=); the provider simulator gained header accessors, a plaintext variant and WebSocket upgrade handling (the MITM's WebSocket upstream client trusts only the web PKI, so the WebSocket site is tested against a =ws://= route).
+- *Mutation checks run.* Making the URL hook a no-op failed =remote_injection_replaces_placeholder_and_never_forwards_agent_credential= (the =key== query reached the provider); disabling the =rotates_on_use= check failed =remote_injection_refuses_rotating_token_account=; binding on nothing (accepting any device) failed =capture_session_rejected_for_other_devices_token= (the stolen session's =CONNECT= got =200=); writing every session to one shared =requests.jsonl= failed =remote_capture_log_attributes_requests_to_capture_session=; dropping =chatgpt-account-id= from =provider_headers= failed =provider_headers_match_legacy_ah_cli_mapping=. Re-run at review (each restored byte-for-byte): making =is_agent_credential_header= always false, or the URL hook a no-op, failed =remote_injection_replaces_placeholder_and_never_forwards_agent_credential=. Accepting any device in =record_is_bound_to= failed =capture_session_rejected_for_other_devices_token=. Skipping =rotates_on_use= failed =remote_injection_refuses_rotating_token_account=. Skipping =has_injection_rule= or the listener's =serves_host= check failed =remote_injection_refuses_hosts_without_injection_rule=. Removing the per-request =touch= in the injection hook, disabling the per-device cap, or evicting the most recently used session (=max_by=) failed =capture_sessions_expire_and_are_capped_per_device=. Dropping =chatgpt-account-id= failed =provider_headers_match_legacy_ah_cli_mapping=.
+- *Additional unit tests.* =remote/injection.rs= (header drop/inject including Google's two headers, OAuth beta merge, =key== stripping incl. percent-encoded and duplicate names, per-provider host scope incl. OpenCode and Grok, OpenCode's own key bound to =opencode.ai=, pinned hosts without an injection rule, redacted =Debug=), =remote/capture.rs= (request validation, device+token binding, reload after restart, file modes, idle/max-age expiry, LRU per-device eviction, reload counting against the cap and keeping its idle clock), =kind.rs= (=rotates_on_use=), =provider_headers.rs= (redacted =Debug=, OAuth prefix rule).
 
 ** M3: Server: Device Tokens, Introspection, and Proxy Registration
 :PROPERTIES:

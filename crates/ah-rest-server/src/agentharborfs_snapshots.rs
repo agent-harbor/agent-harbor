@@ -794,10 +794,23 @@ impl AgentHarborFsSnapshotService {
     }
 
     fn import_mount_path(&self, import_id: &str) -> PathBuf {
+        // macOS mounts the import under a short `/tmp` path rather than under
+        // `storage_root`, which can sit deep enough to exceed the limits a
+        // mount path has to respect.
+        //
+        // The directory is per-user because `/tmp` is not. A machine that runs
+        // CI and interactive work -- which this one does -- has the runner user
+        // create the shared directory `drwxr-xr-x` first, and every other
+        // user's run then fails at `create_dir_all` with
+        // `Permission denied (os error 13)`; it is what three `ah-rest-server`
+        // snapshot tests were failing on. The uid keeps the path short, so the
+        // reason this arm exists still holds.
         #[cfg(target_os = "macos")]
         {
+            // SAFETY: `getuid` is always safe; it reads the caller's own uid.
+            let uid = unsafe { libc::getuid() };
             PathBuf::from("/tmp")
-                .join("agent-harbor-agentharborfs-imports")
+                .join(format!("agent-harbor-agentharborfs-imports-{uid}"))
                 .join(import_id)
                 .join("mount")
         }

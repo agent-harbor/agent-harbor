@@ -24,11 +24,40 @@
   | =agentharborfs_snapshots::tests::static_import_materialization_never_follows_a_link_on_disk= | =the manifest is a valid tree: Internal("failed to create A…")= |
   | =tenant_isolation::test_agentharborfs_rest_resources_are_isolated_by_authenticated_tenant= | =tenant A should create a…= |
 
-  All three fail at *creating* a server-side AgentHarborFS store. That is the subject of
-  =issues/2026-10-14-server-agentharborfs-snapshots-fail-on-windows-with-persistent-stores.org=,
-  which is scoped =:observed_in: agent-harbor @ 13b884838 (native Windows)= and whose list of
-  28 tests includes the =tenant_isolation= one. It reproduces on macOS, so that issue's root
-  cause is not a Windows peculiarity and its title understates it.
+**** Corrected (2026-10-17): not the Windows issue, and now fixed
+
+  This note first said these share the root cause of
+  =issues/2026-10-14-server-agentharborfs-snapshots-fail-on-windows-with-persistent-stores.org=
+  and that "that root cause is not a Windows peculiarity". *That was wrong.* The evidence was
+  matching test *names*; the errors differ:
+
+  | where | error |
+  |-------+-------|
+  | that issue, Windows | a =BackstoreMode::Persistent= store under =storage_root/stores/=, =Access is denied. (os error 5)= |
+  | here, macOS | an AHR *import mount* under =/tmp=, =Permission denied (os error 13)= |
+
+  Different code path, different cause. Same-named tests failing on two platforms is as
+  consistent with two causes meeting at one assertion as with one shared cause, and the former
+  is what this was.
+
+  The macOS cause, in full:
+
+  #+begin_example
+  failed to create AgentHarborFS AHR import mount
+    '/tmp/agent-harbor-agentharborfs-imports/<uuid>/mount': Permission denied (os error 13)
+
+  drwxr-xr-x 74 _github-runner-agent-harbor wheel /tmp/agent-harbor-agentharborfs-imports
+  #+end_example
+
+  =AgentHarborFsSnapshots::import_mount_path= mounts under a short fixed =/tmp= path on macOS
+  rather than under =storage_root= as every other platform does -- plausibly because a mount
+  path has length limits, though the arm carried no stated reason. =/tmp= is shared between
+  users, so on a machine that runs CI *and* interactive work the runner user creates the
+  directory =drwxr-xr-x= first and every other user's run then fails at =create_dir_all=. The
+  74 links are that many CI runs.
+
+  Fixed by making the directory per-uid, which keeps the path short so whatever the arm exists
+  for still holds: =ah-rest-server agentharborfs_snapshots= goes 14 run, 14 passed.
 
 ** 2. Session diff/files routing answers 404 where the test wants 503 (4 tests)
 

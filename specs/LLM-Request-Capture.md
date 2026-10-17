@@ -669,7 +669,9 @@ connection reaches that path.
 ```text
 llm-api-proxy serve-remote --state-dir DIR --public-name NAME... \
     --device-tokens FILE [--listen ADDR] [--route HOST=URL]... \
-    [--upstream-ca-cert PEM]
+    [--upstream-ca-cert PEM] [--credentials-config FILE] [--credentials-dir DIR] \
+    [--capture-session-idle-ttl SECONDS] [--capture-session-max-age SECONDS] \
+    [--capture-sessions-per-device COUNT]
 llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
 ```
 
@@ -698,7 +700,7 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   Both are served without a token. The CA key is never served or logged.
 - Every other request must carry a device token in `Proxy-Authorization`, as
   `Bearer <token>` or `Basic base64(<capture-session-id>:<token>)` (the
-  user-name part is reserved for a capture session id). The token is checked
+  user-name part names a capture session, see below). The token is checked
   on the request head, before the body is read and before any route lookup or
   upstream connection: a missing header is answered
   `407`, a malformed, unknown, revoked or expired token `401`, and a verifier
@@ -706,6 +708,84 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   `<sha256-hex-of-token> <device-id>` lines (`#` comments allowed); only token
   digests are stored. The verifier is a trait, so other token sources can
   replace the file.
+- `POST /.well-known/agent-harbor/capture-sessions` (token-authenticated,
+  never forwarded) opens a **capture session**. Its JSON body is
+  `{"ah_session_id": "...", "agent": "claude", "account": "work"}`, with
+  `account` optional. The proxy checks at once that the selection resolves to
+  a credential it can inject (below), so a launch fails before its agent
+  starts, and answers `201` with
+  `{"capture_session_id", "ah_session_id", "agent", "account", "created_at"}`.
+  The id is a UUIDv7. The session is bound to the device and to the token it
+  was opened with.
+- Every `CONNECT` tunnel and base-URL request must name a capture session in
+  the `Basic` user-name part. No session is answered `403`
+  `remote_proxy_capture_session_required`. An unknown session, or one bound to
+  another device or token, is answered `403`
+  `remote_proxy_capture_session_rejected` (one code for both, so a device
+  cannot probe for other devices' ids). Both happen before any upstream
+  connection.
+- **Capture-session bounds.**
+  - A session expires after `--capture-session-idle-ttl` seconds without use
+    (default one day) or `--capture-session-max-age` seconds after it was
+    issued (default seven days). Use means naming the session on a `CONNECT`
+    or base-URL request, or carrying a request inside a tunnel: every
+    HTTP/1.1 request, HTTP/2 stream and WebSocket upgrade.
+  - A device holds at most `--capture-sessions-per-device` sessions (default
+    64). Issuing one more first drops every expired session. It then evicts
+    the device's least recently used sessions until the new one fits; ties
+    go to the older session. Another device's sessions are never evicted.
+  - When a session is expired or evicted, `session.json` is renamed
+    `session.closed.json` (the log is kept).
+  - A request under a closed session from its own device and token gets
+    `403` `remote_proxy_capture_session_expired` (`502` with that code when
+    it arrives inside an already open tunnel). Nothing is sent upstream. The
+    device opens a new session. Any other device still gets
+    `remote_proxy_capture_session_rejected`.
+  - After a restart, a reloaded session's last use is the later of its
+    creation and the last write to its `requests.jsonl`.
+- **Credential injection.** The session's account selection is resolved
+  against the proxy host's own `ah-credentials` registry (see
+  [Credentials-Management.md](Credentials-Management.md) § Remote proxy
+  accounts) before the `CONNECT` is answered `200` or a base-URL request is
+  dialed, and the credential must belong to the requested host (an Anthropic
+  key is never presented to an OpenAI host). A failure is answered `502` with
+  a JSON body `{"error": "<code>", "message": "..."}` and nothing is dialed:
+  `remote_proxy_no_account`, `remote_proxy_account_not_found`,
+  `remote_proxy_account_inactive`, `remote_proxy_account_locked` (encrypted),
+  `remote_proxy_rotating_credential_unsupported`,
+  `remote_proxy_unsupported_credential`, `remote_proxy_provider_not_routed`,
+  `remote_proxy_host_not_served_by_account`,
+  `remote_proxy_credential_store_unavailable` or
+  `remote_proxy_no_injection_rule`. The last code is for an intercepted host
+  that no storable account's credential belongs to. Today those are
+  `opencode.ai` and the Gemini and agy Cloud Code hosts. The registry stores
+  no OpenCode accounts, so the proxy never holds OpenCode's own key; if one is
+  stored in future it goes to `opencode.ai` only, never to `api.openai.com`.
+  The proxy never forwards the agent's own credential to such a host. On every forwarded request
+  (HTTP/1.1, HTTP/2 and WebSocket upgrades alike) the proxy drops every
+  credential the agent sent (`authorization`, `x-api-key`,
+  `chatgpt-account-id`, `openai-organization`, `x-goog-api-key` and `key=`
+  query parameters) and adds the account's headers, computed by the same
+  mapping a local launch uses. A Claude subscription token also gets the
+  `oauth-2025-04-20` entry in `anthropic-beta`. Credential values are never
+  logged; `RUST_LOG=trace` cannot enable the one third-party trace line that
+  would print a forwarded WebSocket upgrade.
+- `--credentials-config FILE` names an Agent Harbor configuration file whose
+  `[credentials]` table (`storage-path`, `default-accounts`) locates the
+  registry and names each agent's default account; `--credentials-dir DIR`
+  overrides the registry directory. Both are re-read for every new
+  connection, so a changed default or a re-added account applies without a
+  restart. Without them the host's standard credentials directory is used and
+  no account is a default.
+- **Capture logs.** Each session has a directory
+  `STATE_DIR/capture-sessions/<id>/` (`0700`) holding `session.json` (the
+  device id, the token's SHA-256, the AHR session id, the agent, the account
+  selection and the creation time) and `requests.jsonl`, one line per served
+  request: time, method, host, path without its query, status, request and
+  response byte counts, latency and the account presented. No body and no
+  header value is written; both files are `0600`. A restarted proxy reloads
+  `session.json`, so a session outlives the proxy process, within the bounds
+  above.
 - `CONNECT host:port` to an intercepted provider host is answered `200`, and
   the TLS inside the tunnel is intercepted with a leaf signed by the CA. The
   tunnel serves `host` only: an inner TLS SNI naming another host closes it,

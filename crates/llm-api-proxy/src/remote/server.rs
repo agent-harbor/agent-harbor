@@ -31,6 +31,22 @@
 //! 6. Any other request is **base-URL mode**: `/p/<provider-host>/<path>` is
 //!    forwarded to `<provider-host>` as `/<path>`. A host outside the route
 //!    table is refused with `403`; a path without the prefix is `404`.
+//! 7. `POST /.well-known/agent-harbor/capture-sessions` (authenticated, no
+//!    upstream) issues a capture session ([`super::capture`]).
+//!
+//! # Credential injection
+//!
+//! A `CONNECT` tunnel or base-URL request to a routed host is served only
+//! with a capture session issued to the same device and token (`403`
+//! `remote_proxy_capture_session_required` / `..._rejected` otherwise). The
+//! session's account selection is resolved through the
+//! [`UpstreamCredentialSource`] **before** the `200` / the upstream dial; a
+//! resolution failure, or a credential that does not belong to the requested
+//! host, is answered `502` with the [`InjectionError`] code and nothing is
+//! dialed. Every request then goes upstream through
+//! [`super::injection`]'s rewrite (agent credentials dropped, the account's
+//! headers added) and is appended to the session's log. Refusals carry a
+//! JSON body `{"error": "<code>", "message": "..."}`.
 //!
 //! # Routes
 //!
@@ -47,12 +63,13 @@
 //! reloads the directory (fully re-checked) and new connections use the new
 //! CA at once. A state that does not load keeps the current CA and logs why.
 //!
-//! # Extension points
+//! # Request path
 //!
 //! Requests reach the MITM request path only after [`authenticate`] produced
-//! an [`AuthenticatedDevice`]; credential injection and capture-session
-//! attribution hang off that value and the interceptor's existing
-//! account-bound header rewriting.
+//! an [`AuthenticatedDevice`] and the connection's capture session and
+//! credential resolved; the interceptor is shared by all connections and the
+//! per-connection injection is passed to it as
+//! [`crate::mitm::UpstreamRequestHooks`].
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -71,6 +88,13 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs
 
 use super::auth::{AuthFailure, AuthenticatedDevice, DeviceTokenVerifier, authenticate};
 use super::ca::PublicName;
+use super::capture::{
+    CaptureSessionError, CaptureSessionIssued, CaptureSessionLimits, CaptureSessions,
+    WELL_KNOWN_CAPTURE_SESSIONS,
+};
+use super::injection::{
+    ConnectionInjection, InjectionError, UpstreamCredentialSource, has_injection_rule,
+};
 use super::state::{CaMetadata, CaStateDir, CaStateError, ProxyCa, dns_name_permitted};
 use crate::mitm::{
     ConnectDecision, ConnectPolicy, MitmInterceptor, MitmRoute, RawHttpRequest, TlsMitmConfig,
@@ -140,6 +164,12 @@ pub struct RemoteProxyConfig {
     pub upstream_ca_cert_path: Option<PathBuf>,
     /// Decides whether a device token is valid.
     pub verifier: Arc<dyn DeviceTokenVerifier>,
+    /// Resolves a capture session's account selection to the credential
+    /// injected upstream.
+    pub credentials: Arc<dyn UpstreamCredentialSource>,
+    /// Bounds of the capture-session table (idle TTL, maximum age,
+    /// per-device cap; `super::capture` § Bounds).
+    pub capture_session_limits: CaptureSessionLimits,
 }
 
 /// Errors starting a remote proxy.
@@ -165,6 +195,9 @@ pub enum RemoteProxyError {
     /// The CA state directory cannot be used.
     #[error(transparent)]
     State(#[from] CaStateError),
+    /// The capture-session log directory cannot be created.
+    #[error("open capture-session logs: {0}")]
+    CaptureLogs(#[source] std::io::Error),
     /// The listener's TLS material or interceptor cannot be built.
     #[error("build listener TLS: {0:#}")]
     Tls(anyhow::Error),
@@ -298,6 +331,8 @@ struct Shared {
     state: CaStateDir,
     settings: Settings,
     verifier: Arc<dyn DeviceTokenVerifier>,
+    credentials: Arc<dyn UpstreamCredentialSource>,
+    capture_sessions: CaptureSessions,
     current: RwLock<Arc<Generation>>,
 }
 
@@ -368,8 +403,12 @@ impl RemoteProxyServer {
             public_names: config.public_names,
             upstream_ca_cert_path: config.upstream_ca_cert_path,
         };
+        let capture_root = config.state_dir.clone();
         let state = CaStateDir::new(config.state_dir);
         let (ca, generated_ca) = state.load_or_generate(&settings.public_names)?;
+        // After the CA load: that checked the state directory is private.
+        let capture_sessions = CaptureSessions::open(&capture_root, config.capture_session_limits)
+            .map_err(RemoteProxyError::CaptureLogs)?;
         let generation = Generation::build(ca, &settings).map_err(RemoteProxyError::Tls)?;
         let listener = TcpListener::bind(config.listen_addr).await.map_err(|source| {
             RemoteProxyError::Bind {
@@ -383,6 +422,8 @@ impl RemoteProxyServer {
                 state,
                 settings,
                 verifier: config.verifier,
+                credentials: config.credentials,
+                capture_sessions,
                 current: RwLock::new(Arc::new(generation)),
             }),
             generated_ca,
@@ -485,11 +526,189 @@ async fn handle_connection(
 
     let read = tokio::time::timeout_at(read_deadline, read_http11_body(&mut tls, head)).await;
     let request = request_read_step(&mut tls, read).await?;
-    if request.method.eq_ignore_ascii_case("CONNECT") {
-        serve_connect(&generation, tls, &request, &device).await
+    if request.target == WELL_KNOWN_CAPTURE_SESSIONS {
+        serve_capture_session_request(&shared, tls, &request, &device).await
+    } else if request.method.eq_ignore_ascii_case("CONNECT") {
+        serve_connect(&shared, &generation, tls, &request, &device).await
     } else {
-        serve_base_url(&generation, tls, request, &device).await
+        serve_base_url(&shared, &generation, tls, request, &device).await
     }
+}
+
+/// A refusal answered with a JSON error body.
+struct Refusal {
+    status: u16,
+    reason: &'static str,
+    code: &'static str,
+    message: String,
+}
+
+impl Refusal {
+    fn injection(error: &InjectionError) -> Self {
+        Self {
+            status: 502,
+            reason: "Bad Gateway",
+            code: error.code(),
+            message: error.to_string(),
+        }
+    }
+
+    fn capture_session(error: &CaptureSessionError) -> Self {
+        let (status, reason) = match error {
+            CaptureSessionError::InvalidRequest(_) => (400, "Bad Request"),
+            CaptureSessionError::Rejected | CaptureSessionError::Expired => (403, "Forbidden"),
+            CaptureSessionError::Storage(_) => (503, "Service Unavailable"),
+        };
+        Self {
+            status,
+            reason,
+            code: error.code(),
+            message: error.to_string(),
+        }
+    }
+
+    async fn send<W>(&self, writer: &mut W) -> anyhow::Result<()>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        let body = serde_json::json!({ "error": self.code, "message": self.message }).to_string();
+        respond(
+            writer,
+            self.status,
+            self.reason,
+            &[("content-type", "application/json")],
+            body.as_bytes(),
+        )
+        .await
+    }
+}
+
+/// The upstream injection for a connection of `device` to `host`: its
+/// capture session, and the session's account resolved to a credential that
+/// belongs to `host`. Nothing upstream is touched.
+async fn connection_injection(
+    shared: &Shared,
+    device: &AuthenticatedDevice,
+    host: &str,
+) -> Result<Arc<ConnectionInjection>, Refusal> {
+    let Some(session_id) = device.capture_session_id.as_deref() else {
+        return Err(Refusal {
+            status: 403,
+            reason: "Forbidden",
+            code: "remote_proxy_capture_session_required",
+            message: "proxied requests must name a capture session issued to this device \
+                      (Proxy-Authorization: Basic base64(<capture-session-id>:<token>))"
+                .to_string(),
+        });
+    };
+    let session = shared.capture_sessions.bind(session_id, device).map_err(|error| {
+        tracing::info!(
+            device_id = %device.identity.device_id,
+            code = error.code(),
+            "refused a request naming an unusable capture session"
+        );
+        Refusal::capture_session(&error)
+    })?;
+    let refuse = |error: InjectionError| {
+        tracing::info!(
+            device_id = %device.identity.device_id,
+            capture_session_id = %session.id(),
+            code = error.code(),
+            error = %error,
+            "refused a request: no upstream credential"
+        );
+        Refusal::injection(&error)
+    };
+    // A host no stored credential belongs to: nothing to present, and the
+    // agent's own credential is never forwarded instead.
+    if !has_injection_rule(host) {
+        return Err(refuse(InjectionError::NoInjectionRule {
+            host: host.to_string(),
+        }));
+    }
+    let credential = shared.credentials.resolve(session.selection()).await.map_err(refuse)?;
+    if !credential.serves_host(host) {
+        return Err(refuse(InjectionError::HostNotServed {
+            account: credential.account_name().to_string(),
+            host: host.to_string(),
+        }));
+    }
+    Ok(Arc::new(ConnectionInjection::new(
+        credential,
+        session.clone(),
+    )))
+}
+
+/// Answer `POST /.well-known/agent-harbor/capture-sessions`: validate the
+/// selection, check it resolves to a credential now (so a launch fails
+/// before its agent starts rather than on its first request), and issue a
+/// session bound to the device and token.
+async fn serve_capture_session_request<S>(
+    shared: &Shared,
+    mut stream: S,
+    request: &RawHttpRequest,
+    device: &AuthenticatedDevice,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + AsyncWrite + Unpin,
+{
+    if !request.method.eq_ignore_ascii_case("POST") {
+        return respond(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            &[("allow", "POST")],
+            b"capture sessions are created with POST",
+        )
+        .await;
+    }
+    let parsed = CaptureSessions::parse_request(&request.body)
+        .and_then(|body| CaptureSessions::selection_of(&body).map(|selection| (body, selection)));
+    let (body, selection) = match parsed {
+        Ok(parsed) => parsed,
+        Err(error) => return Refusal::capture_session(&error).send(&mut stream).await,
+    };
+    if let Err(error) = shared.credentials.resolve(&selection).await {
+        tracing::info!(
+            device_id = %device.identity.device_id,
+            agent = %selection.agent.cli_arg(),
+            code = error.code(),
+            error = %error,
+            "refused a capture session: no upstream credential"
+        );
+        return Refusal::injection(&error).send(&mut stream).await;
+    }
+    let session = match shared.capture_sessions.issue(device, &body) {
+        Ok(session) => session,
+        Err(error) => {
+            tracing::warn!(%error, "cannot issue a capture session");
+            return Refusal::capture_session(&error).send(&mut stream).await;
+        }
+    };
+    let record = session.record();
+    tracing::info!(
+        device_id = %record.device_id,
+        capture_session_id = %record.capture_session_id,
+        agent = %record.agent,
+        account = record.account.as_deref().unwrap_or("<host default>"),
+        "issued capture session"
+    );
+    let issued = CaptureSessionIssued {
+        capture_session_id: record.capture_session_id.clone(),
+        ah_session_id: record.ah_session_id.clone(),
+        agent: record.agent.clone(),
+        account: record.account.clone(),
+        created_at: record.created_at,
+    };
+    let body = serde_json::to_vec(&issued).context("serialise capture session")?;
+    respond(
+        &mut stream,
+        201,
+        "Created",
+        &[("content-type", "application/json")],
+        &body,
+    )
+    .await
 }
 
 /// Unwrap one step of reading the proxy request, answering `400` for a
@@ -517,6 +736,7 @@ where
 /// Answer an authenticated `CONNECT`: intercept a routed host, refuse
 /// anything else without dialing it.
 async fn serve_connect<S>(
+    shared: &Shared,
     generation: &Generation,
     mut stream: S,
     request: &RawHttpRequest,
@@ -535,13 +755,19 @@ where
             // `decide_connect` parsed the same authority, so this is present.
             let host = connect_authority_host(&request.target)
                 .ok_or_else(|| anyhow!("CONNECT target is not host:port"))?;
+            // Resolved before the 200: a tunnel that would carry no
+            // credential, or another provider's, is never opened.
+            let injection = match connection_injection(shared, device, &host).await {
+                Ok(injection) => injection,
+                Err(refusal) => return refusal.send(&mut stream).await,
+            };
             stream
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .await
                 .context("write CONNECT response")?;
             // The tunnel is bound to the host it was authorised for: neither
             // the inner SNI nor any request's Host may name another one.
-            generation.interceptor.serve_connect_tunnel(stream, &host).await
+            generation.interceptor.serve_connect_tunnel(stream, &host, injection).await
         }
         // Unreachable under `DenyUnrouted`. The policy alone decides, so the
         // listener's behaviour cannot drift from the policy it names.
@@ -578,6 +804,7 @@ where
 
 /// Answer an authenticated base-URL request (`/p/<provider-host>/<path>`).
 async fn serve_base_url<S>(
+    shared: &Shared,
     generation: &Generation,
     mut stream: S,
     mut request: RawHttpRequest,
@@ -611,9 +838,17 @@ where
         )
         .await;
     }
+    let injection = match connection_injection(shared, device, &host).await {
+        Ok(injection) => injection,
+        Err(refusal) => return refusal.send(&mut stream).await,
+    };
     request.host = host;
     request.target = path;
-    if let Err(error) = generation.interceptor.serve_http11_request(&mut stream, request).await {
+    if let Err(error) = generation
+        .interceptor
+        .serve_http11_request(&mut stream, request, injection)
+        .await
+    {
         let _ = write_error_response(&mut stream, 502, "Bad Gateway").await;
         return Err(error);
     }
