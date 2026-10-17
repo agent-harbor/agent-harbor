@@ -1341,6 +1341,12 @@ pub(crate) struct BackfillExtractedTurn {
     /// payload carrying both keys does not fail with a duplicate-field error.
     #[serde(default)]
     pub(crate) timestamp: Option<String>,
+    /// Model that produced an assistant turn, when the provider reports it.
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    /// Sources the turn cites, numbered as the `[n]` markers in `content`.
+    #[serde(default)]
+    pub(crate) citations: Vec<ah_local_db::ChatCitation>,
 }
 
 impl BackfillExtractedTurn {
@@ -1379,6 +1385,12 @@ pub(crate) struct BackfillExtractedThread {
     pub(crate) turns: Vec<BackfillExtractedTurn>,
     #[serde(default)]
     pub(crate) markdown: String,
+    /// Model of the conversation's newest reply, when the provider reports it.
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    /// The provider's raw conversation payload (absent for page-scraped threads).
+    #[serde(default)]
+    pub(crate) source: Option<ah_local_db::ChatSourceCapture>,
 }
 
 /// Response from the `backfillThreads` RPC.

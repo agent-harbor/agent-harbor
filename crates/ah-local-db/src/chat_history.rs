@@ -741,6 +741,17 @@ pub fn decrypt_and_decompress_bytes(
 
 /// Construct the canonical AEAD Additional Authenticated Data (AAD) binding a
 /// sealed blob to its row identity and origin classification.
+/// AAD for a sealed [`ChatSourceCapture`].
+///
+/// Binds the capture to its session and provider and to its role, so it can
+/// never be swapped with a payload or with another session's capture. Unlike
+/// [`build_session_aad`] it leaves out `origin_kind`: a later upsert may
+/// change a row's origin (an `ah ask` consultation of the same provider
+/// conversation) without re-sealing the capture it keeps.
+pub fn source_capture_aad(session_id: &str, provider: &str) -> Vec<u8> {
+    format!("AH/chat-history/source/v1|{session_id}|{provider}").into_bytes()
+}
+
 pub fn build_session_aad(
     blob_role: &str,
     session_id: &str,
@@ -1059,6 +1070,13 @@ pub enum ChatRole {
 }
 
 /// A single message turn within an encrypted conversation payload.
+///
+/// `content` is GitHub-flavoured Markdown. Backfilled assistant turns mark
+/// each cited source inline as `[n]` (a link to the source when it has a
+/// URL) and close with a `**Sources**` list; `citations` carries the same
+/// sources as data, so a UI can render source chips without parsing the
+/// Markdown. See "Conversation payload" in
+/// `specs/Encrypted-Chat-History-Database.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatTurn {
     pub turn_index: u32,
@@ -1066,6 +1084,51 @@ pub struct ChatTurn {
     pub content: String,
     pub created_at: Option<String>,
     pub model: Option<String>,
+    /// Sources this turn cites, numbered as the `[n]` markers in `content`.
+    /// Absent from payloads written before citations were captured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citations: Vec<ChatCitation>,
+}
+
+/// One source cited by a [`ChatTurn`].
+///
+/// Serialized in camelCase in the stored payload and in the REST API alike.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatCitation {
+    /// 1-based number of the `[n]` marker in the turn's Markdown.
+    pub index: u32,
+    /// Source URL with redirect wrappers removed; absent for uploaded files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Source title, or the file name of an uploaded file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The span of the reply this source supports, when the provider says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cited_text: Option<String>,
+    /// `file` (an uploaded file) or `post` (a social post); absent for web pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+/// The provider's own payload for a conversation, kept verbatim so a better
+/// rendering can be re-derived later without downloading it again.
+///
+/// Stored apart from [`ChatConversationPayload`] (see
+/// `chat_sessions.encrypted_source_blob`): it is often ten times larger than
+/// the turns, and listing or searching sessions must not decompress it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSourceCapture {
+    /// `chatgpt`, `claude`, `grok` or `gemini`.
+    pub provider: String,
+    /// Endpoint and wrapper shape of `body`, e.g. `chatgpt.backend-api.conversation/v1`.
+    pub schema: String,
+    /// When the payload was fetched (RFC 3339).
+    pub captured_at: String,
+    /// The payload as JSON text.
+    pub body: String,
 }
 
 /// Summary metadata sealed inside `chat_sessions.encrypted_summary_blob`.
@@ -1123,6 +1186,19 @@ pub fn normalize_chat_timestamp(raw: &str) -> String {
         .unwrap_or_else(|| raw.to_string())
 }
 
+/// Stored sizes for one provider, from [`EncryptedChatHistoryStore::storage_totals`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatStorageTotals {
+    pub provider: String,
+    pub sessions: u64,
+    pub payload_uncompressed_bytes: u64,
+    pub payload_compressed_bytes: u64,
+    pub sessions_with_source: u64,
+    pub source_uncompressed_bytes: u64,
+    pub source_compressed_bytes: u64,
+}
+
 /// Input parameters for inserting or updating an encrypted chat session.
 #[derive(Debug, Clone)]
 pub struct UpsertChatSessionRequest {
@@ -1135,6 +1211,8 @@ pub struct UpsertChatSessionRequest {
     pub created_at: String,
     pub updated_at: String,
     pub payload: ChatConversationPayload,
+    /// The provider's raw payload. `None` keeps a previously stored capture.
+    pub source: Option<ChatSourceCapture>,
 }
 
 /// Input parameters for indexing an Agent Harbor coding session (`.ahr` recording / task)
@@ -1606,11 +1684,18 @@ impl EncryptedChatHistoryStore {
         }
 
         // Idempotent migration guards for databases created before `session_kind`,
-        // `account_email`, and `task_id` columns were added to `chat_sessions`.
+        // `account_email`, `task_id` and the source-capture columns were added
+        // to `chat_sessions`.
         for alter in [
             "ALTER TABLE chat_sessions ADD COLUMN session_kind TEXT NOT NULL DEFAULT 'chat'",
             "ALTER TABLE chat_sessions ADD COLUMN account_email TEXT",
             "ALTER TABLE chat_sessions ADD COLUMN task_id TEXT",
+            // The provider's raw payload (see `ChatSourceCapture`), sealed
+            // like the payload but under its own AAD role, and sized for
+            // storage reports.
+            "ALTER TABLE chat_sessions ADD COLUMN encrypted_source_blob BLOB",
+            "ALTER TABLE chat_sessions ADD COLUMN source_uncompressed_bytes INTEGER",
+            "ALTER TABLE chat_sessions ADD COLUMN source_compressed_bytes INTEGER",
             "CREATE INDEX IF NOT EXISTS idx_chat_sessions_kind_updated ON chat_sessions (session_kind, updated_at DESC)",
         ] {
             let _ = sqlx::query(alter).execute(pool).await;
@@ -1687,6 +1772,7 @@ impl EncryptedChatHistoryStore {
                 surface: ChatSurface::Cli,
             },
             cipher: ChatAeadCipher::Aes256Gcm,
+            source: None,
             created_at: input.created_at.clone(),
             updated_at: input.updated_at.clone(),
             payload: ChatConversationPayload {
@@ -1929,17 +2015,24 @@ impl EncryptedChatHistoryStore {
         .execute(&self.pool)
         .await?;
 
-        // Refresh blind-index tokens for this session.
-        sqlx::query("DELETE FROM chat_blind_index WHERE session_id = ?")
-            .bind(&effective_session_id)
-            .execute(&self.pool)
-            .await?;
+        if let Some(source) = &req.source {
+            self.store_source_capture(&effective_session_id, &req.provider, req.cipher, source)
+                .await?;
+        }
 
+        // Refresh blind-index tokens for this session in one transaction: a
+        // conversation yields thousands of tokens, and committing each insert
+        // on its own made a single upsert take seconds on a large database.
         let blind_tokens = build_session_blind_index(
             self.keys.blind_index_key(),
             &req.payload.title,
             &req.payload.turns,
         );
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM chat_blind_index WHERE session_id = ?")
+            .bind(&effective_session_id)
+            .execute(&mut *tx)
+            .await?;
         for (token_hmac, kind) in blind_tokens {
             sqlx::query(
                 "INSERT OR IGNORE INTO chat_blind_index (token_hmac, token_kind, session_id) VALUES (?, ?, ?)",
@@ -1947,11 +2040,99 @@ impl EncryptedChatHistoryStore {
             .bind(&token_hmac[..])
             .bind(kind.as_i32())
             .bind(&effective_session_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         }
+        tx.commit().await?;
 
         Ok(effective_session_id)
+    }
+
+    /// Seal `source` into `chat_sessions.encrypted_source_blob` of an existing row.
+    ///
+    /// The capture is compressed and encrypted exactly like the payload, with
+    /// the conversation's own key, under [`source_capture_aad`].
+    async fn store_source_capture(
+        &self,
+        session_id: &str,
+        provider: &str,
+        cipher: ChatAeadCipher,
+        source: &ChatSourceCapture,
+    ) -> ChatHistoryResult<()> {
+        let source_json = serde_json::to_vec(source)?;
+        let dek = self.keys.conversation_dek(session_id);
+        let aad = source_capture_aad(session_id, provider);
+        let (blob, compressed_bytes) =
+            compress_and_encrypt_bytes(cipher, &dek, &source_json, &aad)?;
+        sqlx::query(
+            "UPDATE chat_sessions SET encrypted_source_blob = ?, source_uncompressed_bytes = ?, \
+             source_compressed_bytes = ? WHERE session_id = ?",
+        )
+        .bind(&blob)
+        .bind(source_json.len() as i64)
+        .bind(compressed_bytes as i64)
+        .bind(session_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Decrypt the provider's raw payload stored for a session, if any.
+    pub async fn get_session_source(
+        &self,
+        session_id: &str,
+    ) -> ChatHistoryResult<Option<ChatSourceCapture>> {
+        let row = sqlx::query(
+            "SELECT provider, encrypted_source_blob FROM chat_sessions WHERE session_id = ?",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let blob: Option<Vec<u8>> = row.try_get("encrypted_source_blob")?;
+        let Some(blob) = blob else {
+            return Ok(None);
+        };
+        let provider: String = row.try_get("provider")?;
+        let dek = self.keys.conversation_dek(session_id);
+        let aad = source_capture_aad(session_id, &provider);
+        let bytes = decrypt_and_decompress_bytes(&dek, &blob, &aad)?;
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    /// Stored sizes per provider: conversation payloads and source captures,
+    /// uncompressed and as stored (compressed and sealed).
+    pub async fn storage_totals(&self) -> ChatHistoryResult<Vec<ChatStorageTotals>> {
+        let rows = sqlx::query(
+            "SELECT provider, COUNT(*) AS sessions, \
+                    COALESCE(SUM(uncompressed_bytes), 0) AS payload_uncompressed, \
+                    COALESCE(SUM(compressed_bytes), 0) AS payload_compressed, \
+                    COALESCE(SUM(CASE WHEN encrypted_source_blob IS NULL THEN 0 ELSE 1 END), 0) AS with_source, \
+                    COALESCE(SUM(source_uncompressed_bytes), 0) AS source_uncompressed, \
+                    COALESCE(SUM(source_compressed_bytes), 0) AS source_compressed \
+             FROM chat_sessions GROUP BY provider ORDER BY provider",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let get = |name: &str| -> ChatHistoryResult<u64> {
+                let value: i64 = row.try_get(name)?;
+                Ok(value.max(0) as u64)
+            };
+            out.push(ChatStorageTotals {
+                provider: row.try_get("provider")?,
+                sessions: get("sessions")?,
+                payload_uncompressed_bytes: get("payload_uncompressed")?,
+                payload_compressed_bytes: get("payload_compressed")?,
+                sessions_with_source: get("with_source")?,
+                source_uncompressed_bytes: get("source_uncompressed")?,
+                source_compressed_bytes: get("source_compressed")?,
+            });
+        }
+        Ok(out)
     }
 
     /// Retrieve, authenticate, decrypt, and `zstd`-decompress a stored chat session by ID.
@@ -2857,6 +3038,7 @@ mod tests {
                 content: "How do we configure key-committing XChaCha20-Poly1305 and AES-256-GCM with zstd compression in Agent Harbor?".to_string(),
                 created_at: Some("2026-10-15T10:00:00Z".to_string()),
                 model: None,
+                citations: Vec::new(),
             },
             ChatTurn {
                 turn_index: 1,
@@ -2864,6 +3046,7 @@ mod tests {
                 content: "Always compress the JSON transcript with zstd first (AHZ1 header), then seal with ah_vault_crypto::aead::seal and an HKDF-SHA-256 per-conversation DEK.".to_string(),
                 created_at: Some("2026-10-15T10:00:05Z".to_string()),
                 model: Some("claude-opus-4-6".to_string()),
+                citations: Vec::new(),
             },
         ]
     }
@@ -2998,6 +3181,7 @@ mod tests {
                 ),
                 created_at: Some("2026-10-15T12:00:00Z".to_string()),
                 model: Some("claude-opus-4-6".to_string()),
+                citations: Vec::new(),
             });
         }
         let payload = ChatConversationPayload {
@@ -3109,6 +3293,7 @@ mod tests {
                     surface: ChatSurface::SlintUi,
                 },
                 cipher: ChatAeadCipher::Aes256Gcm,
+                source: None,
                 created_at: "2026-10-15T10:00:00Z".to_string(),
                 updated_at: "2026-10-15T10:05:00Z".to_string(),
                 payload: ChatConversationPayload {
@@ -3136,6 +3321,7 @@ mod tests {
                     ahr_path: Some("/var/ah/sessions/ahr-run-77/events.ahr".to_string()),
                 },
                 cipher: ChatAeadCipher::XChaCha20Poly1305,
+                source: None,
                 created_at: "2026-10-15T11:00:00Z".to_string(),
                 updated_at: "2026-10-15T11:01:00Z".to_string(),
                 payload: ChatConversationPayload {
@@ -3148,6 +3334,7 @@ mod tests {
                         content: "What is the XChaCha20-Poly1305 nonce size in bytes?".to_string(),
                         created_at: None,
                         model: None,
+                        citations: Vec::new(),
                     }],
                     extra_metadata: BTreeMap::new(),
                 },
@@ -3204,6 +3391,7 @@ mod tests {
                     surface: ChatSurface::Backfill,
                 },
                 cipher: ChatAeadCipher::Aes256Gcm,
+                source: None,
                 created_at: "2026-10-15T11:00:00Z".to_string(),
                 updated_at: "2026-10-15T11:05:00Z".to_string(),
                 payload: ChatConversationPayload {
@@ -3216,6 +3404,7 @@ mod tests {
                         content: "What is the XChaCha20-Poly1305 nonce size in bytes?".to_string(),
                         created_at: None,
                         model: None,
+                        citations: Vec::new(),
                     }],
                     extra_metadata: BTreeMap::new(),
                 },
@@ -3273,6 +3462,7 @@ mod tests {
                             .to_string(),
                     created_at: Some("2026-10-15T14:00:00Z".to_string()),
                     model: None,
+                    citations: Vec::new(),
                 }],
             })
             .await
@@ -3291,6 +3481,7 @@ mod tests {
                     surface: ChatSurface::Backfill,
                 },
                 cipher: ChatAeadCipher::Aes256Gcm,
+                source: None,
                 created_at: "2026-10-15T15:00:00Z".to_string(),
                 updated_at: "2026-10-15T15:05:00Z".to_string(),
                 payload: ChatConversationPayload {
@@ -3307,6 +3498,7 @@ mod tests {
                                 .to_string(),
                         created_at: Some("2026-10-15T15:00:00Z".to_string()),
                         model: None,
+                        citations: Vec::new(),
                     }],
                     extra_metadata: chat_meta,
                 },
@@ -3446,6 +3638,7 @@ mod tests {
                 surface: ChatSurface::Backfill,
             },
             cipher: ChatAeadCipher::Aes256Gcm,
+            source: None,
             created_at: created_at.to_string(),
             updated_at: updated_at.to_string(),
             payload: ChatConversationPayload {
@@ -3609,5 +3802,175 @@ mod tests {
         sort_sessions_newest_first(&mut sessions);
         let order: Vec<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
         assert_eq!(order, vec!["d", "b", "a", "c"]);
+    }
+
+    fn sample_source(body: &str) -> ChatSourceCapture {
+        ChatSourceCapture {
+            provider: "gemini".to_string(),
+            schema: "gemini.batchexecute.hNvQHb/v1".to_string(),
+            captured_at: "2026-10-16T12:00:00Z".to_string(),
+            body: body.to_string(),
+        }
+    }
+
+    /// The raw provider payload is sealed beside the turns, survives an
+    /// upsert that carries no capture, is replaced by one that does, and is
+    /// reported in the storage totals.
+    #[tokio::test]
+    async fn test_source_capture_roundtrip_and_retention() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::generate(),
+        )
+        .await
+        .unwrap();
+        let session_id = "gemini:work:c_src";
+        let first = sample_source(&format!("[[\"{}\"]]", "x".repeat(4096)));
+
+        let mut req = backfill_request("c_src", "2026-10-01T00:00:00Z", "2026-10-02T00:00:00Z");
+        req.source = Some(first.clone());
+        store.upsert_session(&req).await.unwrap();
+        assert_eq!(
+            store.get_session_source(session_id).await.unwrap(),
+            Some(first.clone())
+        );
+
+        // The capture is sealed: its plaintext never appears in the row.
+        let raw: Vec<u8> =
+            sqlx::query("SELECT encrypted_source_blob FROM chat_sessions WHERE session_id = ?")
+                .bind(session_id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap()
+                .try_get("encrypted_source_blob")
+                .unwrap();
+        assert!(!raw.windows(16).any(|w| w == b"xxxxxxxxxxxxxxxx"));
+
+        // A re-sync without a capture (page-scraped) keeps the stored one,
+        // even when the row's origin changes meanwhile.
+        sqlx::query("UPDATE chat_sessions SET origin_kind = 'agent_ask' WHERE session_id = ?")
+            .bind(session_id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        req.source = None;
+        store.upsert_session(&req).await.unwrap();
+        assert_eq!(
+            store.get_session_source(session_id).await.unwrap(),
+            Some(first)
+        );
+
+        let second = sample_source("[[\"newer\"]]");
+        req.source = Some(second.clone());
+        store.upsert_session(&req).await.unwrap();
+        assert_eq!(
+            store.get_session_source(session_id).await.unwrap(),
+            Some(second.clone())
+        );
+
+        // A session without a capture reads as `None`.
+        store
+            .upsert_session(&backfill_request(
+                "c_plain",
+                "2026-10-01T00:00:00Z",
+                "2026-10-01T00:00:00Z",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_session_source("gemini:work:c_plain").await.unwrap(),
+            None
+        );
+        assert_eq!(
+            store.get_session_source("gemini:work:missing").await.unwrap(),
+            None
+        );
+
+        let totals = store.storage_totals().await.unwrap();
+        assert_eq!(totals.len(), 1);
+        let gemini = &totals[0];
+        assert_eq!(gemini.provider, "gemini");
+        assert_eq!(gemini.sessions, 2);
+        assert_eq!(gemini.sessions_with_source, 1);
+        let second_len = serde_json::to_vec(&second).unwrap().len() as u64;
+        assert_eq!(gemini.source_uncompressed_bytes, second_len);
+        assert!(gemini.source_compressed_bytes > 0);
+        assert!(gemini.payload_uncompressed_bytes > 0);
+    }
+
+    /// A capture sealed for one session cannot be opened as another's: the
+    /// AAD binds it to its session (and to the `source` role).
+    #[tokio::test]
+    async fn test_source_capture_is_bound_to_its_session() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::generate(),
+        )
+        .await
+        .unwrap();
+        for conv in ["c_a", "c_b"] {
+            let mut req = backfill_request(conv, "2026-10-01T00:00:00Z", "2026-10-01T00:00:00Z");
+            req.source = Some(sample_source(&format!("{{\"conv\":\"{conv}\"}}")));
+            store.upsert_session(&req).await.unwrap();
+        }
+        sqlx::query(
+            "UPDATE chat_sessions SET encrypted_source_blob = \
+             (SELECT encrypted_source_blob FROM chat_sessions WHERE session_id = 'gemini:work:c_a') \
+             WHERE session_id = 'gemini:work:c_b'",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert!(store.get_session_source("gemini:work:c_b").await.is_err());
+    }
+
+    /// Turn citations round-trip through the sealed payload, and payloads
+    /// written before citations existed still decode.
+    #[tokio::test]
+    async fn test_turn_citations_roundtrip_and_legacy_payloads() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::generate(),
+        )
+        .await
+        .unwrap();
+        let mut req = backfill_request("c_cite", "2026-10-01T00:00:00Z", "2026-10-01T00:00:00Z");
+        req.payload.turns[1].content =
+            "Use the prefix key.[\\[1\\]](https://example.org/prefix)\n\n**Sources**\n\n1. [Prefix keys](https://example.org/prefix)".to_string();
+        req.payload.turns[1].citations = vec![
+            ChatCitation {
+                index: 1,
+                url: Some("https://example.org/prefix".to_string()),
+                title: Some("Prefix keys".to_string()),
+                cited_text: Some("Use the prefix key.".to_string()),
+                kind: None,
+            },
+            ChatCitation {
+                index: 2,
+                url: None,
+                title: Some("notes.md, passage 4".to_string()),
+                cited_text: None,
+                kind: Some("file".to_string()),
+            },
+        ];
+        store.upsert_session(&req).await.unwrap();
+        let loaded = store.get_session("gemini:work:c_cite").await.unwrap().unwrap();
+        assert_eq!(loaded.payload.turns, req.payload.turns);
+
+        // camelCase on the wire, empty lists and absent fields omitted.
+        let json = serde_json::to_value(&loaded.payload.turns[1].citations[0]).unwrap();
+        assert_eq!(json["citedText"], "Use the prefix key.");
+        assert!(json.get("kind").is_none());
+        let user_json = serde_json::to_value(&loaded.payload.turns[0]).unwrap();
+        assert!(user_json.get("citations").is_none());
+
+        let legacy: ChatTurn = serde_json::from_str(
+            r#"{"turn_index":0,"role":"assistant","content":"hi","created_at":null,"model":null}"#,
+        )
+        .unwrap();
+        assert!(legacy.citations.is_empty());
     }
 }

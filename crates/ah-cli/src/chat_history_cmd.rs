@@ -530,7 +530,8 @@ fn build_chat_turns(
                     role,
                     content: t.content.clone(),
                     created_at: t.time().map(normalize_chat_timestamp),
-                    model: None,
+                    model: t.model.clone().filter(|m| !m.trim().is_empty()),
+                    citations: t.citations.clone(),
                 }
             })
             .collect();
@@ -553,6 +554,7 @@ fn build_chat_turns(
                         content,
                         created_at: None,
                         model: None,
+                        citations: Vec::new(),
                     });
                 }
             }
@@ -568,6 +570,7 @@ fn build_chat_turns(
                         content,
                         created_at: None,
                         model: None,
+                        citations: Vec::new(),
                     });
                 }
             }
@@ -590,6 +593,7 @@ fn build_chat_turns(
                 content,
                 created_at: None,
                 model: None,
+                citations: Vec::new(),
             });
         }
     }
@@ -601,6 +605,7 @@ fn build_chat_turns(
             content: markdown_fallback.trim().to_string(),
             created_at: None,
             model: None,
+            citations: Vec::new(),
         });
     }
 
@@ -752,12 +757,13 @@ pub async fn execute_backfill(args: ChatHistoryBackfillArgs) -> Result<()> {
                                 surface: ChatSurface::Backfill,
                             },
                             cipher: ChatAeadCipher::Aes256Gcm,
+                            source: extracted.source.clone(),
                             created_at: times.created_at,
                             updated_at: times.updated_at,
                             payload: ChatConversationPayload {
                                 title,
                                 provider_url: extracted.url.clone(),
-                                model: None,
+                                model: extracted.model.clone().filter(|m| !m.trim().is_empty()),
                                 turns,
                                 extra_metadata,
                             },
@@ -1161,6 +1167,7 @@ async fn execute_status(args: ChatHistoryStatusArgs) -> Result<()> {
         .await?;
     let cursors = store.list_backfill_cursors().await?;
     let fts_snapshot = store.load_fts_snapshot("latest").await.ok().flatten();
+    let storage = store.storage_totals().await?;
 
     let mut total_uncompressed = 0usize;
     let mut total_compressed = 0usize;
@@ -1191,6 +1198,7 @@ async fn execute_status(args: ChatHistoryStatusArgs) -> Result<()> {
             "ftsSnapshotDocuments": fts_snapshot.as_ref().map(|f| f.documents.len()).unwrap_or(0),
             "ftsSnapshotCoveredUpTo": fts_snapshot.as_ref().map(|f| f.covered_up_to_updated_at.clone()),
             "backfillCursors": cursors,
+            "storageByProvider": storage,
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
@@ -1207,6 +1215,19 @@ async fn execute_status(args: ChatHistoryStatusArgs) -> Result<()> {
     println!("\nBy Provider:");
     for (prov, count) in &by_provider {
         println!("  {prov:<12} {count}");
+    }
+    println!("\nStorage by provider (bytes, uncompressed / stored):");
+    for t in &storage {
+        println!(
+            "  {:<12} payload {:>12} / {:>11}   raw source ({} of {}) {:>12} / {:>11}",
+            t.provider,
+            t.payload_uncompressed_bytes,
+            t.payload_compressed_bytes,
+            t.sessions_with_source,
+            t.sessions,
+            t.source_uncompressed_bytes,
+            t.source_compressed_bytes,
+        );
     }
     println!("\nBy Account / Profile:");
     for (acct, count) in &by_account {
@@ -1260,9 +1281,13 @@ mod tests {
                     created_at: None,
                     // The Electron handler sends per-turn times as `timestamp`.
                     timestamp: t.map(str::to_string),
+                    model: None,
+                    citations: Vec::new(),
                 })
                 .collect(),
             markdown: String::new(),
+            model: None,
+            source: None,
         }
     }
 
@@ -1427,5 +1452,44 @@ mod tests {
             turns[1].created_at.as_deref(),
             Some("2025-01-01T00:00:05.000Z")
         );
+    }
+
+    /// The Electron side sends per-turn citations and models and the raw
+    /// provider payload; all of them must reach what is stored.
+    #[test]
+    fn citations_models_and_source_capture_deserialize() {
+        let raw = r#"{
+            "id": "conv-9",
+            "model": "gemini-3.1-pro",
+            "turns": [
+                {"index": 0, "role": "user", "content": "Which key?"},
+                {"index": 1, "role": "assistant", "model": "gemini-3.1-pro",
+                 "content": "The prefix key.[\\[1\\]](https://example.org/a)",
+                 "citations": [
+                    {"index": 1, "url": "https://example.org/a", "title": "A", "citedText": "The prefix key."},
+                    {"index": 2, "title": "notes.md, passage 3", "kind": "file"}
+                 ]}
+            ],
+            "markdown": "",
+            "source": {"provider": "gemini", "schema": "gemini.batchexecute.hNvQHb/v1",
+                       "capturedAt": "2026-10-16T12:00:00Z", "body": "{\"rpc\":\"hNvQHb\",\"pages\":[]}"}
+        }"#;
+        let t: BackfillExtractedThread = serde_json::from_str(raw).unwrap();
+        assert_eq!(t.model.as_deref(), Some("gemini-3.1-pro"));
+        let source = t.source.as_ref().unwrap();
+        assert_eq!(source.schema, "gemini.batchexecute.hNvQHb/v1");
+        assert_eq!(source.body, r#"{"rpc":"hNvQHb","pages":[]}"#);
+
+        let turns = build_chat_turns(&t.turns, &t.markdown);
+        assert!(turns[0].citations.is_empty());
+        assert_eq!(turns[0].model, None);
+        assert_eq!(turns[1].model.as_deref(), Some("gemini-3.1-pro"));
+        assert_eq!(turns[1].citations.len(), 2);
+        assert_eq!(
+            turns[1].citations[0].cited_text.as_deref(),
+            Some("The prefix key.")
+        );
+        assert_eq!(turns[1].citations[1].kind.as_deref(), Some("file"));
+        assert_eq!(turns[1].citations[1].url, None);
     }
 }
