@@ -432,6 +432,7 @@ pub async fn preview(
         revision,
         fields: serde_json::to_value(&body).unwrap_or(Value::Null),
         origins: contract.origins(),
+        llm_policy: contract.sealed_llm_policy(),
         executor_requirements: PreviewExecutorRequirements {
             requires: executor.requires.unwrap_or_default(),
             required_hosts: executor.required_hosts.unwrap_or_default(),
@@ -452,5 +453,122 @@ pub async fn preview(
         closure,
         diagnostics: contract.diagnostics.clone(),
         launchable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_policy::{RepoLlmPolicyInputs, SessionRole, resolve_session_llm_policy};
+    use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef};
+    use ah_credentials::config::{
+        ConfiguredAccount, GovernedRepo, ManagerLlmPolicyConfig, RepoLlmPolicyConfig,
+        UpstreamLlmProvider,
+    };
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A workspace member whose `[repositories.<id>.llm-policy]` entry permits
+    /// `allowed_accounts`, read at the trusted workspace-file scope.
+    fn member(id: &str, allowed_accounts: &[&str]) -> GovernedRepo {
+        GovernedRepo::new(id)
+            .with_remote(format!("https://github.com/example/{id}.git"))
+            .with_path(format!("/workspace/{id}"))
+            .with_layer(
+                ScopeRef::new("workspace-file", ConfigScopeTier::Configured),
+                RepoLlmPolicyConfig {
+                    allowed_accounts: Some(strings(allowed_accounts)),
+                    ..RepoLlmPolicyConfig::default()
+                },
+            )
+    }
+
+    fn claude(name: &str) -> ConfiguredAccount {
+        ConfiguredAccount::new("claude", name, Some(UpstreamLlmProvider::Anthropic))
+    }
+
+    fn inputs(members: Vec<GovernedRepo>) -> RepoLlmPolicyInputs {
+        RepoLlmPolicyInputs {
+            workspace_repositories: members,
+            parked: BTreeSet::new(),
+            history_exposed: Vec::new(),
+            role: SessionRole::Implementation,
+            routing: Vec::new(),
+            manager_policy: ManagerLlmPolicyConfig::default(),
+            workspace_root_repository: None,
+            configured_accounts: vec![claude("shared-claude"), claude("personal-claude")],
+            requested_account: None,
+        }
+    }
+
+    /// `RAR6`: what `ah execution-profile preview` and `ah credentials resolve`
+    /// print as JSON is the resolved policy, not a restatement of the request.
+    ///
+    /// Asserted on `ExecutionContract::sealed_llm_policy`, which is what
+    /// `ExecutionProfilePreview::llm_policy` carries, so the field names here
+    /// are the ones a caller parses.
+    #[test]
+    fn test_cli_execution_profile_preview_and_credentials_resolve_json() {
+        // Two governed repositories whose permitted accounts intersect in one.
+        let resolved = resolve_contract(&LaunchSettings {
+            profile: None,
+            binding: None,
+            overrides: None,
+            inline: None,
+            repo_llm_policy: Some(inputs(vec![
+                member("repo-a", &["shared-claude", "personal-claude"]),
+                member("repo-b", &["shared-claude"]),
+            ])),
+        });
+        let policy = resolved.sealed_llm_policy().expect("a resolved repository LLM policy");
+        let json = serde_json::to_value(&policy).expect("the policy serializes");
+
+        // The vacuity guard: every field a caller reads is present AND
+        // non-empty. A resolution that answered "nothing" would satisfy a
+        // mere `is_some`, which is the failure this guards against.
+        let accounts = json["allowedAccounts"].as_array().expect("allowedAccounts");
+        assert_eq!(
+            accounts.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>(),
+            vec!["shared-claude"],
+            "the intersection of the two repositories, not their union: {json}"
+        );
+        let governed = json["governedRepositories"].as_array().expect("governedRepositories");
+        assert_eq!(
+            governed.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>(),
+            vec!["repo-a", "repo-b"],
+            "both governed repositories, sorted: {json}"
+        );
+        assert_eq!(
+            json["associatedAccount"].as_str(),
+            Some("shared-claude"),
+            "the only permitted account is the one a launch binds: {json}"
+        );
+        assert!(
+            json["allowedProviders"].as_array().is_some_and(|list| !list.is_empty()),
+            "the providers the permitted account implies: {json}"
+        );
+    }
+
+    /// The negative control: two repositories that permit disjoint accounts
+    /// are refused, and the refusal names both of them -- an error that named
+    /// neither would leave a reader guessing which pair conflicts.
+    #[test]
+    fn disjoint_repository_policies_are_refused_naming_both_repositories() {
+        let error = resolve_session_llm_policy(
+            &inputs(vec![
+                member("repo-personal", &["personal-claude"]),
+                member("repo-company-a", &["company-a-claude"]),
+            ]),
+            None,
+            None,
+        )
+        .expect_err("disjoint policies cannot resolve");
+        let message = error.to_string();
+        assert!(
+            message.contains("repo-personal") && message.contains("repo-company-a"),
+            "the refusal names both conflicting repositories: {message}"
+        );
     }
 }

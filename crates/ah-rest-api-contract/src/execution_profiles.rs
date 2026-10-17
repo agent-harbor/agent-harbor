@@ -473,6 +473,13 @@ pub struct ExecutionProfilePreview {
     /// Every resolved field's origins (several for grants and narrowed
     /// fields, which every contributing layer constrains).
     pub origins: BTreeMap<String, Vec<FieldOrigin>>,
+    /// The repository LLM policy the preview resolved (`RAR6`): the governed
+    /// repositories, the intersected providers and accounts, and the account a
+    /// launch would bind. `None` when no policy applies, or when the caller
+    /// reported no account inventory -- without this field a server-side
+    /// resolution is invisible to the caller that asked for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_policy: Option<ContractLlmPolicy>,
     /// The sandbox profile the contract pins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<PinnedSandboxProfile>,

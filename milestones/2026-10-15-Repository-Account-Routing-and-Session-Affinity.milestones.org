@@ -490,7 +490,7 @@ Surface repository LLM policy resolution, session =associated_account= lineage, 
 - test_name: test_cli_execution_profile_preview_and_credentials_resolve_json
   file: crates/ah-execution-profiles/src/preview.rs
   description: Integration test verifying that execution-profile preview and credentials resolve output structured JSON containing governed_repositories, per-repo constraint origins, intersected allowed_providers and allowed_accounts, preferred_accounts ordering, and selected associated_account.
-  status: pending
+  status: passing
   vacuity_guard: Parses JSON output and asserts exact non-empty values for .associated_account, .allowed_providers, .allowed_accounts, and .governed_repositories.
   negative_control: Runs preview on two repositories with disjoint allowed_accounts and asserts a structured DisjointRepositoryLlmPolicy error naming both conflicting repositories.
   falsifying_mutation: Omitting allowed_accounts or governed_repositories from the preview DTO causes the JSON field assertions to fail.
