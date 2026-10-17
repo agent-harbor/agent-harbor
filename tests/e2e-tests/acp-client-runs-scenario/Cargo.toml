@@ -469,7 +469,7 @@ thiserror = "1.0"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 # The library serializes isolated native Codex trust config. EX5b tests also
-# parse the user-scope `[extras] default` array.
+# parse the user-scope `[extensions] default` array.
 toml = { workspace = true }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

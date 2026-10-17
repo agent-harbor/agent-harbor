@@ -9,11 +9,11 @@
 //! `--with`/`--without` + disabled/entitlement clamps + `affects_sessions`
 //! routing. The `ah` CLI local launch path
 //! ([`crate::agent::extras_launch::resolve_launch_enablement`]) uses it directly,
-//! off the EX3 `[extras] default` array model.
+//! off the EX3 `[extensions] default` array model.
 //!
 //! The EX3 monotonic policy **floor** ([`compose_layered_default_with_floor`])
 //! is NOT retired: because configuration arrays merge wholesale, the floor is
-//! still the live self-grant protection for the file-based `[extras] default`
+//! still the live self-grant protection for the file-based `[extensions] default`
 //! array, which the launch path bridges into the `enabled` key model under the
 //! floor before running the resolver. Its `resolve_extras` union/override helper
 //! is reused by both the EX12 [`resolve_enablement`] and the EX14 per-role
@@ -29,7 +29,7 @@ pub use ah_extras::enablement::{
     DisabledExclusion, EntitlementRefusal, ExtraFacts, ResolvedEnablement, resolve_enablement,
 };
 pub use ah_extras::floor::{
-    EXTRAS_DEFAULT_KEY, ExtraClampDiagnostic, LayeredDefault, compose_layered_default_with_floor,
-    compose_layered_default_with_floor_in, layered_default_contributions, ref_identity,
-    resolve_extras,
+    EXTENSIONS_DEFAULT_KEY, ExtraClampDiagnostic, LayeredDefault,
+    compose_layered_default_with_floor, compose_layered_default_with_floor_in,
+    layered_default_contributions, ref_identity, resolve_extras,
 };

@@ -147,6 +147,97 @@ fn an_unloadable_discovered_layer_is_recorded_with_its_failing_key_or_line() {
     );
 }
 
+/// A key the Extensions rebrand retired without an alias makes its layer
+/// invalid, naming the key and its replacement, instead of loading cleanly and
+/// configuring nothing.
+///
+/// Regression for Extensions M2: `[extras]` stopped being read as the
+/// `[extensions]` section, and the root schema leaves unknown tables open, so a
+/// user's `[extras.trust] unsigned = "refuse"` loaded with no diagnostic and
+/// silently stopped refusing unsigned installs. A table at `extras.default` is
+/// the per-Extension namespace of an Extension named `default` and still loads.
+///
+/// @tag config-core
+/// @tag unit
+#[test]
+fn a_retired_extras_key_is_reported_with_its_replacement() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    for (contents, key, replacement) in [
+        (
+            "[extras.trust]\nunsigned = \"refuse\"\n",
+            "extras.trust.unsigned",
+            "extensions.trust.unsigned",
+        ),
+        (
+            "[extras.trust]\nrequire-signature = true\n",
+            "extras.trust.require-signature",
+            "extensions.trust.require-signature",
+        ),
+        (
+            "[extras]\ndefault = [\"figma-wireframing\"]\n",
+            "extras.default",
+            "extensions.default",
+        ),
+    ] {
+        let path = write(tmp.path(), &format!("editor = \"vim\"\n{contents}"));
+
+        // Discovered layer: skipped, and recorded with the key and replacement.
+        let resolved = load_all(&user_scope_only(&path), None).expect("lenient policy resolves");
+        assert_eq!(
+            resolved.json.get("editor"),
+            None,
+            "{key}: the layer must not load"
+        );
+        let error = resolved.layer_errors.first().expect("the retired key is recorded");
+        assert_eq!(error.kind, LayerLoadErrorKind::Invalid);
+        assert!(
+            error.faults.iter().any(|fault| matches!(
+                fault,
+                LayerFault::Key { key: k, problem } if k == key && problem.contains(replacement)
+            )),
+            "{key}: the fault must name the key and {replacement}, got {:?}",
+            error.faults
+        );
+
+        // Strict policy: refused, with the same names.
+        let refusal = load_all_with_policy(
+            &user_scope_only(&path),
+            None,
+            &[],
+            FileLayerPolicy::RejectInvalid,
+        )
+        .expect_err("the strict policy refuses a retired key");
+        let rendered = format!("{refusal:#}");
+        assert!(
+            rendered.contains(key) && rendered.contains(replacement),
+            "{key}: {rendered}"
+        );
+    }
+
+    // The canonical spellings, and an Extension named `default` under the
+    // per-Extension `extras.<name>.*` keys, load with no error.
+    let path = write(
+        tmp.path(),
+        "[extensions]\ndefault = [\"figma-wireframing\"]\n[extensions.trust]\nunsigned = \
+         \"refuse\"\nrequire-signature = true\n[extras.default]\nenabled = true\n",
+    );
+    let resolved = load_all(&user_scope_only(&path), None).expect("resolve");
+    assert!(
+        resolved.layer_errors.is_empty(),
+        "{:?}",
+        resolved.layer_errors
+    );
+    assert_eq!(
+        resolved.json.pointer("/extensions/trust/unsigned").and_then(|v| v.as_str()),
+        Some("refuse")
+    );
+    assert_eq!(
+        resolved.json.pointer("/extras/default/enabled").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+}
+
 /// The diagnostic names keys and positions and **never a value from the file**.
 ///
 /// `jsonschema`'s own rendering of this failure is

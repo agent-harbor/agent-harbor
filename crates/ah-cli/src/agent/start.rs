@@ -2607,7 +2607,7 @@ pub struct AgentStartArgs {
 
     /// Add an Extra (by `name` or `name@version`) to the effective set for this
     /// launch. Repeatable. Resolved AFTER the config layers merge, mirroring
-    /// `--auto-answer`: `effective = (layered [extras] default ∪ --with) \
+    /// `--auto-answer`: `effective = (layered [extensions] default ∪ --with) \
     /// --without`. See `specs/Extras.md`.
     #[arg(long = "with", value_name = "EXTRA")]
     pub with_extras: Vec<String>,
@@ -6532,7 +6532,7 @@ impl AgentStartArgs {
         let _sudo_broker_guard = self.arm_sudo_broker(&mut config)?;
 
         // Extras (EX4): resolve the effective Extra set from the layered config
-        // (`[extras] default`) plus the `--with`/`--without` launch flags,
+        // (`[extensions] default`) plus the `--with`/`--without` launch flags,
         // materialize the per-agent artifacts on the local executor, inject the
         // required vault credentials into the child env, and arm teardown for
         // session end. This is a strict no-op when no Extras are configured or
@@ -9068,7 +9068,7 @@ impl AgentStartArgs {
     }
 
     /// Resolve the effective Extra set for this launch from the layered
-    /// `[extras] default` config plus the `--with`/`--without` launch flags,
+    /// `[extensions] default` config plus the `--with`/`--without` launch flags,
     /// **failing closed** (before any vault access) on a withheld / missing /
     /// unresolvable / revoked Extra. Returns the per-scope contributions (for the
     /// trust-tier posture) and the resolved set, or `None` when no Extras are
@@ -9095,7 +9095,7 @@ impl AgentStartArgs {
 
         // Load the merged configuration. Its `extras` subtree is the EX11 key
         // model (`extras.<name>.enabled` / `.disabled` / `.options`) the EX12
-        // resolver reads; the per-scope `[extras] default` array history feeds the
+        // resolver reads; the per-scope `[extensions] default` array history feeds the
         // file→key-model bridge under the monotonic floor. A config-load hiccup
         // must not break a launch that uses no Extras.
         let repo_path = self.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
@@ -9117,7 +9117,7 @@ impl AgentStartArgs {
             crate::extras_resolve::layered_default_contributions(&config_result.provenance);
 
         // Strict no-op only when there is genuinely nothing to resolve: no
-        // `[extras] default` array at any scope, no merged `extras.<name>.enabled`
+        // `[extensions] default` array at any scope, no merged `extras.<name>.enabled`
         // key, and no `--with`. (A merged `enabled` key alone — e.g. from a
         // database `extras` fragment — is now a live launch, off the floor array.)
         let has_enabled_keys = !enabled_flags(&config_result.resolved_json).is_empty();
@@ -9154,7 +9154,7 @@ impl AgentStartArgs {
         // LIVE launch resolution off the EX3 floor array: the EX12 enablement
         // resolver over the merged `extras` fragment (union base +
         // `--with`/`--without` + disabled/entitlement clamps + `affects_sessions`
-        // routing), with the file `[extras] default` array bridged into the key
+        // routing), with the file `[extensions] default` array bridged into the key
         // model under the monotonic floor.
         let launch = extras_launch::resolve_launch_enablement(
             &config_result.resolved_json,

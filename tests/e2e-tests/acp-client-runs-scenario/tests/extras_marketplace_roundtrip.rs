@@ -28,7 +28,7 @@
 //!    against the registry trust anchor (recomputing the content hash from the
 //!    artifact bytes), and reduces to the add-from-file primitive — landing the
 //!    store tree at `$AH_HOME/extensions/<name>/` and appending `<name>` to the
-//!    user-scope `[extras] default`. Asserted: the CLI (NOT a direct `--from`)
+//!    user-scope `[extensions] default`. Asserted: the CLI (NOT a direct `--from`)
 //!    wrote the store tree AND the config, proving fetch+verify+add-from-file.
 //! 3. **Launch.** `ah <agent> --non-interactive --llm-api <proxy>` launches the
 //!    real agent end-to-end over the installed Extra; the production
@@ -83,7 +83,7 @@ use tracing::info;
 /// signal that the materialized skill (not something else) surfaced.
 const FIXTURE_SKILL_NAME: &str = "extras-fixture-skill-ex6b";
 
-/// The Extra's name (its registry key, store directory + the `[extras] default`
+/// The Extra's name (its registry key, store directory + the `[extensions] default`
 /// reference).
 const EXTRA_NAME: &str = "figma-wireframing";
 
@@ -269,7 +269,7 @@ fn seal_vault(ah_home: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Read the `[extras] default` list from the user config at
+/// Read the `[extensions] default` list from the user config at
 /// `$AH_HOME/config.toml`.
 fn read_user_default(ah_home: &Path) -> Vec<String> {
     let path = ah_home.join("config.toml");
@@ -282,7 +282,7 @@ fn read_user_default(ah_home: &Path) -> Vec<String> {
     let Ok(doc) = text.parse::<toml::Value>() else {
         return Vec::new();
     };
-    doc.get("extras")
+    doc.get("extensions")
         .and_then(|e| e.get("default"))
         .and_then(|d| d.as_array())
         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
@@ -345,7 +345,7 @@ async fn drive_ah_extras_publish(
 /// Drive the REAL `ah extras install <EXTRA_NAME> --marketplace <registry_dir>`
 /// binary against the isolated `AH_HOME` (same binary-resolution + env as the
 /// launch). This is the deliverable under test: fetch → verify signature →
-/// add-from-file, landing the store tree AND appending to `[extras] default`.
+/// add-from-file, landing the store tree AND appending to `[extensions] default`.
 async fn drive_ah_extras_install(
     ah_bin: &Path,
     ah_home: &Path,
@@ -493,7 +493,7 @@ fn tree_contains_secret(root: &Path, secret: &str) -> bool {
 
 /// Drive one real `ah <agent>` launch end-to-end through the proxy and return
 /// the captured LLM request bodies. `ah_home` carries the extras store, the
-/// vault, and the user-scope `[extras] default`. `without` requests
+/// vault, and the user-scope `[extensions] default`. `without` requests
 /// `--without <EXTRA_NAME>`.
 async fn drive_ah_launch(
     ah_bin: &Path,
@@ -745,18 +745,18 @@ async fn run_cell(
             stored.join("skills").join(format!("{EXTRA_NAME}.md")).display()
         );
     }
-    // Assert the install appended <name> to the user-scope `[extras] default`.
+    // Assert the install appended <name> to the user-scope `[extensions] default`.
     let default = read_user_default(&ah_home);
     if !default.iter().any(|n| n == EXTRA_NAME) {
         bail!(
             "{:?}: `ah extras install --marketplace` did not append '{EXTRA_NAME}' to the user \
-             [extras] default set (got {default:?})",
+             [extensions] default set (got {default:?})",
             agent
         );
     }
     info!(
         "EX6b cell {:?}: `ah extras install --marketplace` fetched+verified+landed the store tree \
-         + appended to [extras] default ({default:?})",
+         + appended to [extensions] default ({default:?})",
         agent
     );
 
@@ -1030,7 +1030,7 @@ fn ensure_non_vacuous(results: &MatrixTestResults) -> Result<()> {
 /// into a hermetic local Marketplace registry via the REAL `ah extras publish
 /// --marketplace` CLI (asserting the signed artifact landed), then installs it
 /// via the REAL `ah extras install --marketplace` CLI (fetch → verify signature
-/// → add-from-file, asserting it lands the store tree AND appends to `[extras]
+/// → add-from-file, asserting it lands the store tree AND appends to `[extensions]
 /// default`), then asserts the same launch-machinery + model-facing guarantees
 /// as the EX4b flagship over the installed Extra — proving the Marketplace
 /// install shares the integration-tested add-from-file → live-session path.

@@ -65,7 +65,11 @@ website.
 
 An Extension is a manifest plus its payload. The manifest is
 source-format-neutral; the payload is whatever the pieces need.
-`extension.toml` is the manifest filename.
+`extension.toml` is the manifest filename. A directory written before the
+rename may carry the legacy `extra.toml` instead, which loaders still read when
+it is the only manifest. A directory holding both is refused, not resolved by
+precedence, and neither name may be used as a payload path. The manifest's
+filename is not part of its content address.
 
 ```toml
 # extension.toml

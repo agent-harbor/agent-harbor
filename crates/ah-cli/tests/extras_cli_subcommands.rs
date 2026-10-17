@@ -6,7 +6,7 @@
 //! - [`verify_ah_extras_subcommands`] drives the REAL `ah extras
 //!   add/remove/list/info` binary end-to-end against an isolated `AH_HOME`,
 //!   asserting that `add --from` lands the store tree AND appends to the
-//!   `[extras] default` set at the chosen scope, that `remove` removes it, that
+//!   `[extensions] default` set at the chosen scope, that `remove` removes it, that
 //!   `list`/`info` report the set + installed store, and that dedup-by-name
 //!   holds (adding `name@version` over a bare `name` collapses to one entry).
 //! - [`verify_launch_flags_override_after_merge`] asserts the launch overrides
@@ -341,7 +341,7 @@ fn run_extras(ah_home: &Path, args: &[&str]) -> (bool, String, String) {
     )
 }
 
-/// Read the `[extras] default` list from the user config at `$AH_HOME/config.toml`.
+/// Read the `[extensions] default` list from the user config at `$AH_HOME/config.toml`.
 fn read_user_default(ah_home: &Path) -> Vec<String> {
     let path = ah_home.join("config.toml");
     if !path.exists() {
@@ -349,7 +349,6 @@ fn read_user_default(ah_home: &Path) -> Vec<String> {
     }
     let doc: toml::Value = fs::read_to_string(&path).unwrap().parse().unwrap();
     doc.get("extensions")
-        .or_else(|| doc.get("extras"))
         .and_then(|e| e.get("default"))
         .and_then(|d| d.as_array())
         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
@@ -367,7 +366,7 @@ fn verify_ah_extras_subcommands() {
     let my_src = write_extra_source(&sources, "my-extra", "1.0.0");
     let other_src = write_extra_source(&sources, "other-extra", "2.0.0");
 
-    // 1. `add --from` lands the store tree AND appends to `[extras] default`.
+    // 1. `add --from` lands the store tree AND appends to `[extensions] default`.
     let (ok, _out, err) = run_extras(
         &ah_home,
         &[
@@ -396,7 +395,7 @@ fn verify_ah_extras_subcommands() {
     assert_eq!(
         read_user_default(&ah_home),
         vec!["my-extra".to_string()],
-        "add --from must append the name to the user [extras] default set"
+        "add --from must append the name to the user [extensions] default set"
     );
 
     // 2. `add` a second Extra at the (default) user scope.
@@ -526,14 +525,18 @@ fn verify_launch_flags_override_after_merge() {
 
     // Lower scope (user): default = [a, b].
     let user_config = temp.path().join("config.toml");
-    fs::write(&user_config, "[extras]\ndefault = [\"a\", \"b\"]\n").unwrap();
+    fs::write(&user_config, "[extensions]\ndefault = [\"a\", \"b\"]\n").unwrap();
 
     // Higher scope (repo): default = [a, b, c] — adds `c` on top of the user
     // list. All non-privileged, so the floor keeps every entry; the point here
     // is the post-merge override ordering, not the floor.
     let repo_config = repo_root.join(".agents").join("config.toml");
     fs::create_dir_all(repo_config.parent().unwrap()).unwrap();
-    fs::write(&repo_config, "[extras]\ndefault = [\"a\", \"b\", \"c\"]\n").unwrap();
+    fs::write(
+        &repo_config,
+        "[extensions]\ndefault = [\"a\", \"b\", \"c\"]\n",
+    )
+    .unwrap();
 
     let paths = Paths {
         system: temp.path().join("absent-system.toml"),
@@ -579,7 +582,7 @@ fn verify_launch_flags_override_after_merge() {
 /// the Marketplace install reduces to. This proves the shipped worked-example
 /// Extra (official Figma MCP + `figma-pat` credential + skill) genuinely
 /// replaces the hand-wired plaintext `.mcp.json` setup: it lands the store
-/// tree AND appends to the `[extras] default` set. No real Figma token or
+/// tree AND appends to the `[extensions] default` set. No real Figma token or
 /// network is involved — the credential is sealed into the vault out-of-band.
 #[test]
 fn verify_shipped_figma_wireframing_extra_installs_via_add_from() {
@@ -628,11 +631,11 @@ fn verify_shipped_figma_wireframing_extra_installs_via_add_from() {
         "the shipped Extra's skill payload must be copied into the store"
     );
 
-    // The name is appended to the `[extras] default` set.
+    // The name is appended to the `[extensions] default` set.
     assert_eq!(
         read_user_default(&ah_home),
         vec!["figma-wireframing".to_string()],
-        "add --from must append the shipped Extra to the user [extras] default set"
+        "add --from must append the shipped Extra to the user [extensions] default set"
     );
 
     // `info --json` reports the parsed manifest, including the figma MCP + the

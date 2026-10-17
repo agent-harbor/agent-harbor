@@ -2527,7 +2527,7 @@ pub struct CreateTaskRequest {
     ///
     /// The REST surface of the launch-time Extra overrides. Carries `with` /
     /// `without` reference lists, resolved on the executor after the layered
-    /// `[extras] default` merges under the monotonic policy floor. Omitting it
+    /// `[extensions] default` merges under the monotonic policy floor. Omitting it
     /// (serde default) falls through to the layered defaults. See
     /// `specs/Extras.md`.
     ///
@@ -7232,7 +7232,7 @@ pub struct ManagerRequest {
 /// Overrides").
 ///
 /// Carried on `CreateTaskRequest.extras`. Resolved on the executor **after** the
-/// layered `[extras] default` merges (and passes through the monotonic policy
+/// layered `[extensions] default` merges (and passes through the monotonic policy
 /// floor): `effective = (layered_default ∪ with) \ without`. Omitting the field
 /// (serde default) falls through to the layered defaults, exactly as
 /// `manager.autoAnswer` is carried and defaulted.
@@ -7439,7 +7439,7 @@ impl<'de> Deserialize<'de> for ExtrasWithEntry {
 // =============================================================================
 // The list/info/add/remove/install management endpoints used by the CLI, GUI,
 // and Marketplace. See `specs/Extras.md` §"REST surface". The scope of an
-// `add`/`remove` is the config scope its `[extras] default` edit lands in
+// `add`/`remove` is the config scope its `[extensions] default` edit lands in
 // (`user` | `repo` | `repo-user`); the workspace scopes are untrusted and
 // surface the EX3 monotonic policy floor.
 
@@ -7599,7 +7599,7 @@ pub struct ExtrasMutationResponse {
     pub scope: String,
     /// The Extra reference that was added/removed.
     pub reference: String,
-    /// The resulting `[extras] default` list at the edited scope.
+    /// The resulting `[extensions] default` list at the edited scope.
     pub default: Vec<String>,
     /// An honest warning when a privileged Extra is added at an untrusted scope
     /// (the monotonic policy floor may clamp it at launch).

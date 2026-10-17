@@ -4,7 +4,7 @@
 //! EX3 verification: the monotonic policy floor over security-critical Extra
 //! grants.
 //!
-//! Drives the REAL `config-core` layering for `[extras] default` across a user
+//! Drives the REAL `config-core` layering for `[extensions] default` across a user
 //! (trusted floor) and a repo (untrusted workspace) scope, then composes the
 //! effective layered default under the monotonic floor
 //! (`ah_cli::extras_resolve`), classifying Extra privilege via the real
@@ -123,7 +123,7 @@ fn verify_extra_grant_obeys_monotonic_floor() {
     fs::write(
         &user_config_path,
         r#"
-[extras]
+[extensions]
 default = ["figma-wireframing", "user-only-extra"]
 "#,
     )
@@ -137,7 +137,7 @@ default = ["figma-wireframing", "user-only-extra"]
     fs::write(
         &repo_config_path,
         r#"
-[extras]
+[extensions]
 default = ["figma-wireframing", "repo-skill", "sneaky-cred"]
 "#,
     )

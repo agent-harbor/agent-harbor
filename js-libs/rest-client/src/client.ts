@@ -5220,7 +5220,7 @@ export class ApiClient {
   }
 
   /**
-   * Adds an Extra to the `[extras] default` set at the chosen scope.
+   * Adds an Extra to the `[extensions] default` set at the chosen scope.
    *
    * Backed by `POST /api/v1/extras`. The scope defaults to `user` server-side.
    *
@@ -5235,7 +5235,7 @@ export class ApiClient {
   }
 
   /**
-   * Removes an Extra from the `[extras] default` set at the chosen scope.
+   * Removes an Extra from the `[extensions] default` set at the chosen scope.
    *
    * Backed by `DELETE /api/v1/extras/{name}`. Pass `purge` to also delete the
    * Extra's files from the local store.

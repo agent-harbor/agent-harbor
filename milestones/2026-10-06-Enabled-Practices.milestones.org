@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: EP8, EP10, EP14, EP16 and EP17 are complete (live legs opt-in and not yet run: EP8 needs AH_FORGE_LIVE_REPO/AH_FORGE_LIVE_TOKEN; EP10 live_agent_fork_cache_read needs AH_LIVE_AGENT_FORK=1; EP14 live_cost_predicted_hit_billed_as_hit needs AH_LIVE_COST=1 and a provider key). Next is EP1 (practice model), which waits on Extensions M2 and Workspace-and-Execution-Profiles WA1; EP11 (persistent-agent type) then waits on EP1, EP5, EP10 and Agent-Session-Supervision M1 and M5; EP12 (the Coordinator) then needs EP11 besides EP14, EP16 and EP17; EP15 can start once EP11 lands. The sweep plans with the built-in plain Git materializer; the Reprobuild adapter's tracked branches reach it once WA2b makes the server plan through the materializer a workspace names. A multi-tenant sweep fetches public repositories only, without the server's Git credentials; private ones need the scoped repository credentials WA5 releases. Review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md.
+  :next_steps: EP8, EP10, EP14, EP16 and EP17 are complete (live legs opt-in and not yet run: EP8 needs AH_FORGE_LIVE_REPO/AH_FORGE_LIVE_TOKEN; EP10 live_agent_fork_cache_read needs AH_LIVE_AGENT_FORK=1; EP14 live_cost_predicted_hit_billed_as_hit needs AH_LIVE_COST=1 and a provider key). Next is EP1 (practice model), which waits on Workspace-and-Execution-Profiles WA1 (Extensions M2 is complete); EP11 (persistent-agent type) then waits on EP1, EP5, EP10 and Agent-Session-Supervision M1 and M5; EP12 (the Coordinator) then needs EP11 besides EP14, EP16 and EP17; EP15 can start once EP11 lands. The sweep plans with the built-in plain Git materializer; the Reprobuild adapter's tracked branches reach it once WA2b makes the server plan through the materializer a workspace names. A multi-tenant sweep fetches public repositories only, without the server's Git credentials; private ones need the scoped repository credentials WA5 releases. Review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md.
   :last_updated: 2026-10-16
   :current_milestone: EP1
   :executive_summary: EP8, EP10, EP14, EP16 and EP17 done: the workspace event feed (log, checkpoints, producers) is swept by the server over each enrolled workspace's tracked branches; practice model (EP1) next.
@@ -54,9 +54,9 @@
   [[file:2026-09-25-Extensions.milestones.org][Extensions Milestones]].
 
   This campaign consumes milestones of three others, named in
-  =:external_prereqs:=. EP1 needs Extensions M2, because the payload loader reads
-  only =extra.toml= and built-in practices are specified with =extension.toml=
-  manifests. The later Extensions renames (M3-M7) touch EP1's files but block
+  =:external_prereqs:=. EP1 needed Extensions M2, because built-in practices are
+  specified with =extension.toml= manifests and the payload loader read only
+  =extra.toml= before it. The later Extensions renames (M3-M7) touch EP1's files but block
   nothing here. EP1, EP4 and EP5 need Workspace-and-Execution-Profiles WA1,
   which wires the database workspace layer into session configuration
   resolution and injects database layers on the client. Until then the
@@ -92,7 +92,7 @@
     - [ ] Add the =duration= option type (=OptionType= has =string=, =bool=, =int=, =enum= and =secret-ref= today) with the configuration duration syntax (=45s=, =30m=, =2h=, =1d=; a bare number is seconds): a malformed =default= fails install-time validation, a malformed value is refused when written, and =${options.<key>}= interpolates the string as written (Extensions.md, Options & Schema-Driven Dialogs).
     - [ ] Rename the =extras= configuration fragment and its =extras.<name>.*= keys to =extensions= (=crates/ah-extensions/src/fragment.rs=), migrating stored fragments. Extensions M2 renames only the file-scope =[extensions]= section; no Extensions milestone renames the fragment.
     - [ ] Select the database repository layer when resolving a session's configuration, so a repository-scope enablement reaches the session. Today only the Extensions defaults endpoint selects it (=DbLayerSelectors= in =crates/ah-rest-server/src/config.rs=); WA1 wires the workspace layer.
-    - [ ] Add =ah extensions enable|disable <name> [--scope] [--clear]=, which write or clear only =extensions.<name>.enabled= at one scope, refuse pinned keys naming the pinning scope, and refuse writes that fail enablement resolution (today =add= and =remove= edit only the file-scope =[extras] default= list).
+    - [ ] Add =ah extensions enable|disable <name> [--scope] [--clear]=, which write or clear only =extensions.<name>.enabled= at one scope, refuse pinned keys naming the pinning scope, and refuse writes that fail enablement resolution (today =add= and =remove= edit only the file-scope =[extensions] default= list).
 
 *** Verification
     - test_name: e2e_practices_exclusive_slot_conflict_explained
@@ -119,7 +119,7 @@
     - crates/ah-extensions/src/enablement.rs - EX12 enablement-resolution pipeline, extended by the final step
     - crates/ah-extensions/src/role.rs - Per-role effective sets (EX14)
     - crates/ah-extensions/src/store.rs - Extension source-directory lookup
-    - crates/ah-extensions/src/payload.rs - Payload capture that reads only =extra.toml=
+    - crates/ah-extensions/src/payload.rs - Payload capture (=extension.toml=, or a legacy =extra.toml=)
     - crates/ah-cli/src/extras_resolve.rs - CLI launch-time enablement resolution
     - crates/ah-rest-server/src/extras_consume.rs - Server task-creation enablement resolution
     - crates/ah-config-types/src/extensions.rs - Extension config section
