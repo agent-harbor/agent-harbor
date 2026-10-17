@@ -260,6 +260,7 @@ fn write_session(ah_home: &std::path::Path, server: &str) {
         refresh_token: "test-refresh-token".to_string(),
         access_token_expires_at: None,
         device_name: Some("device-a".to_string()),
+        kind: None,
     });
     store.save(&path).expect("save session store");
 }

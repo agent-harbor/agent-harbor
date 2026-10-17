@@ -54,8 +54,16 @@ OPTIONS
   --all                       Request the full unbounded session list
   --workspace <...>           Filter by workspace
   --repo <...>                Filter by repository
+  --server <NAME|URL>         Target server (catalog name or URL); wins over --remote-server
   --remote-server <NAME|URL>  Target remote server
 ```
+
+Every REST-backed `ah session` command accepts `--server <NAME|URL>`. The value
+is resolved exactly as `ah login --server` resolves it and authenticated with
+the session `ah login` stored for that server (renewed when it has expired or is
+refused) or else the catalog entry's API key; an explicit `--api-key` /
+`--bearer-token` wins (Self-Hosted-Fleet.md §3.5). A server that answers `401`
+fails the command with a message naming `ah login`.
 
 Under auto-daemonization, `ah session` commands (`list`, `view`, `attach`, `stop`, `prompt`, `diff`, `timeline`) connect to the local resident daemon via its local control socket (`control_sock`). If the daemon is not running, it is auto-spawned on demand.
 
@@ -133,14 +141,16 @@ parent UUID is not abbreviated. `ah session join` does not resolve prefixes: its
 ### ah session attach
 
 ```text
-ah session attach <SESSION_ID> [--read-only] [--server <URL>]
+ah session attach <SESSION_ID> [--read-only] [--server <NAME|URL>]
                                [--backlog <screen|N|none>] [--token <TOKEN>]
 
 OPTIONS
   --read-only            Watch without typing. Enforced on the machine running
                          the session, not merely in this client.
-  --server <URL>         Origin to ask about fleet sessions. Defaults to the
-                         configured / logged-in server.
+  --server <NAME|URL>    Server to ask about fleet sessions: a [servers.<name>]
+                         catalog name or a URL. Defaults to the configured /
+                         logged-in server. Its stored session or catalog API
+                         key authenticates the lookup and the WebSocket upgrade.
   --backlog <screen|N|none>
                          How much of the current screen to repaint before live
                          output resumes. Default `screen`.

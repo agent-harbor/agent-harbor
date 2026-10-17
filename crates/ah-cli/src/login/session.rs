@@ -46,8 +46,21 @@ use std::os::unix::fs::PermissionsExt;
 /// File name of the session store under `{credentials_dir}/vault/`.
 pub const SESSION_FILE: &str = "session.json";
 
+/// How a stored session was obtained, which decides how it is renewed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    /// The hosted platform's OAuth (device or browser) sign-in; renewed at
+    /// `POST /api/v1/auth/refresh`.
+    Platform,
+    /// An OSS single-user server's API-key exchange
+    /// (Self-Hosted-Fleet.md §3.1); renewed through the `refresh_token` grant
+    /// at `POST /api/v1/auth/token`.
+    OssApiKey,
+}
+
 /// A single persisted platform session for one `--server` target.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionEntry {
     /// Resolved platform base URL this session authenticates against.
     pub server: String,
@@ -61,18 +74,90 @@ pub struct SessionEntry {
     /// Human-readable device name advertised to the platform at login time.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub device_name: Option<String>,
+    /// How the session was obtained. `None` for a session stored before the
+    /// kind was recorded; renewal then infers it from the refresh token
+    /// ([`Self::effective_kind`]), and otherwise tries the hosted platform's
+    /// endpoint first and the OSS grant when the server does not serve it.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub kind: Option<SessionKind>,
+}
+
+// Hand-written so neither token can reach a log line through `{:?}`.
+impl std::fmt::Debug for SessionEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionEntry")
+            .field("server", &self.server)
+            .field("access_token", &"<redacted>")
+            .field("refresh_token", &"<redacted>")
+            .field("access_token_expires_at", &self.access_token_expires_at)
+            .field("device_name", &self.device_name)
+            .field("kind", &self.kind)
+            .finish()
+    }
 }
 
 impl SessionEntry {
+    /// When the access token expires: the stored expiry, else the `exp` claim
+    /// of the token itself when it is a JWT (a refresh that returned no
+    /// lifetime stores none). The claim is read without verifying the
+    /// signature; it only decides when to renew early, never what to trust.
+    pub fn effective_expiry(&self) -> Option<i64> {
+        self.access_token_expires_at.or_else(|| jwt_expiry(&self.access_token))
+    }
+
+    /// How the session was obtained: the recorded [`Self::kind`], else, for a
+    /// session stored before the kind was recorded, what its refresh token
+    /// says. The OSS API-key exchange marks its refresh tokens
+    /// `token_use = "oss_refresh"` (Self-Hosted-Fleet.md §3.1); an OSS server
+    /// answers the hosted `/api/v1/auth/refresh` with `401`, not `404`, so the
+    /// renewal could not tell the two apart from the response alone. The claim
+    /// is read without verifying the signature: it only picks the endpoint.
+    pub fn effective_kind(&self) -> Option<SessionKind> {
+        self.kind.or_else(|| {
+            (jwt_claim(&self.refresh_token, "token_use")?.as_str()? == "oss_refresh")
+                .then_some(SessionKind::OssApiKey)
+        })
+    }
+
+    /// [`Self::is_access_token_expired`] over [`Self::effective_expiry`].
+    pub fn is_effectively_expired(&self, now_unix: i64) -> bool {
+        self.effective_expiry().is_some_and(|exp| now_unix >= exp - EXPIRY_SKEW_SECS)
+    }
+
     /// Whether the access token is at or past its expiry (with a small skew so
     /// we refresh slightly early rather than racing the server clock).
     pub fn is_access_token_expired(&self, now_unix: i64) -> bool {
         match self.access_token_expires_at {
             // 30s skew: refresh just before the server would reject the token.
-            Some(exp) => now_unix >= exp - 30,
+            Some(exp) => now_unix >= exp - EXPIRY_SKEW_SECS,
             None => false,
         }
     }
+}
+
+/// Renew this long before the server would reject the token.
+const EXPIRY_SKEW_SECS: i64 = 30;
+
+/// The `exp` claim of a JWT, read without verifying it (RFC 7519 §4.1.4).
+fn jwt_expiry(token: &str) -> Option<i64> {
+    jwt_claim(token, "exp")?.as_i64()
+}
+
+/// One claim of a JWT's payload, read without verifying the signature
+/// (RFC 7519 §7.2 steps 1-7 without the signature check).
+fn jwt_claim(token: &str, name: &str) -> Option<serde_json::Value> {
+    use base64::Engine as _;
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    serde_json::from_slice::<serde_json::Value>(&bytes).ok()?.get(name).cloned()
+}
+
+/// The session store's exclusive lock ([`SessionStore::lock`]); released when
+/// dropped (closing the file releases the `flock`).
+pub struct SessionStoreLock {
+    _file: fs::File,
 }
 
 /// The on-disk session store: a map of server-URL → [`SessionEntry`].
@@ -104,6 +189,62 @@ impl SessionStore {
     /// Look up the session for a server URL.
     pub fn get(&self, server: &str) -> Option<&SessionEntry> {
         self.sessions.get(server)
+    }
+
+    /// Look up the session for a server URL, ignoring a trailing `/` on
+    /// either side (`ah login` stores the URL as the catalog spells it, while a
+    /// parsed base URL always ends in `/`).
+    pub fn find_for_url(&self, url: &str) -> Option<&SessionEntry> {
+        let wanted = url.trim_end_matches('/');
+        self.get(url).or_else(|| {
+            self.sessions
+                .values()
+                .find(|entry| entry.server.trim_end_matches('/') == wanted)
+        })
+    }
+
+    /// Take the store's exclusive lock (`session.json.lock` beside `path`),
+    /// held until the returned guard drops.
+    ///
+    /// A renewal is a read-modify-write of the whole file: without the lock,
+    /// two commands renewing different servers at once could each write back
+    /// a store missing the other's new session, and two renewing the same one
+    /// could spend one refresh token twice. Every renewal therefore re-reads
+    /// the store under this lock.
+    pub fn lock(path: &Path) -> Result<SessionStoreLock> {
+        use fs2::FileExt as _;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create session dir {}", parent.display()))?;
+            set_dir_private(parent)?;
+        }
+        let lock_path = path.with_extension("json.lock");
+        let mut options = fs::OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options
+            .open(&lock_path)
+            .with_context(|| format!("open session lock {}", lock_path.display()))?;
+        file.lock_exclusive()
+            .with_context(|| format!("lock session store {}", lock_path.display()))?;
+        Ok(SessionStoreLock { _file: file })
+    }
+
+    /// Read-modify-write the store at `path` under its exclusive lock
+    /// ([`Self::lock`]): load the current contents, apply `change`, save
+    /// atomically. Every writer goes through this (or holds the lock itself,
+    /// as the renewal does), so a concurrent `ah login`, `ah logout` and
+    /// session renewal never undo one another or race on the temp file.
+    pub fn update<R>(path: &Path, change: impl FnOnce(&mut Self) -> R) -> Result<R> {
+        let _lock = Self::lock(path)?;
+        let mut store = Self::load(path)?;
+        let result = change(&mut store);
+        store.save(path)?;
+        Ok(result)
     }
 
     /// Insert or replace the session for its server (idempotent re-login).
@@ -149,12 +290,25 @@ impl SessionStore {
         {
             use std::io::Write as _;
 
-            create_private_file(&tmp)?
-                .write_all(&json)
+            let mut file = create_private_file(&tmp)?;
+            file.write_all(&json)
                 .with_context(|| format!("write temp session store {}", tmp.display()))?;
+            // Durable before it replaces the old store: a renewal has already
+            // spent the old refresh token, so a crash must not leave an empty
+            // or stale store behind the rename.
+            file.sync_all()
+                .with_context(|| format!("sync temp session store {}", tmp.display()))?;
         }
         fs::rename(&tmp, path)
             .with_context(|| format!("rename session store into place {}", path.display()))?;
+        // Persist the rename itself (best effort: not every platform can open
+        // a directory for syncing).
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     }
 }
@@ -225,6 +379,7 @@ mod tests {
             refresh_token: "refresh".to_string(),
             access_token_expires_at: Some(1_000),
             device_name: Some("dev".to_string()),
+            kind: None,
         }
     }
 
@@ -261,6 +416,70 @@ mod tests {
         store.save(&path).unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "got 0o{mode:o}");
+    }
+
+    #[test]
+    fn debug_never_renders_the_tokens() {
+        let mut entry = sample("https://a");
+        entry.access_token = "secret-access".to_string();
+        entry.refresh_token = "secret-refresh".to_string();
+        let rendered = format!("{entry:?} {entry:#?}");
+        assert!(!rendered.contains("secret-access"), "{rendered}");
+        assert!(!rendered.contains("secret-refresh"), "{rendered}");
+        assert!(rendered.contains("https://a"));
+    }
+
+    #[test]
+    fn a_url_finds_its_session_with_or_without_a_trailing_slash() {
+        let mut store = SessionStore::default();
+        store.upsert(sample("http://127.0.0.1:8080"));
+        assert!(store.find_for_url("http://127.0.0.1:8080/").is_some());
+        assert!(store.find_for_url("http://127.0.0.1:8080").is_some());
+        assert!(store.find_for_url("http://127.0.0.1:8081").is_none());
+    }
+
+    #[test]
+    fn effective_expiry_falls_back_to_the_jwt_exp_claim() {
+        use base64::Engine as _;
+        let encode = |value: serde_json::Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+        };
+        let jwt = format!(
+            "{}.{}.signature",
+            encode(serde_json::json!({ "alg": "HS256" })),
+            encode(serde_json::json!({ "sub": "owner", "exp": 5_000 }))
+        );
+        let mut entry = sample("https://a");
+        entry.access_token = jwt;
+        entry.access_token_expires_at = None;
+        assert_eq!(entry.effective_expiry(), Some(5_000));
+        assert!(!entry.is_effectively_expired(4_000));
+        assert!(entry.is_effectively_expired(4_990), "within the skew");
+        // A recorded expiry wins; an opaque token has none.
+        entry.access_token_expires_at = Some(9_000);
+        assert_eq!(entry.effective_expiry(), Some(9_000));
+        entry.access_token = "opaque".to_string();
+        entry.access_token_expires_at = None;
+        assert_eq!(entry.effective_expiry(), None);
+        assert!(!entry.is_effectively_expired(i64::MAX));
+    }
+
+    #[test]
+    fn the_lock_is_exclusive_and_released_on_drop() {
+        use fs2::FileExt as _;
+        let dir = tempdir().unwrap();
+        let path = SessionStore::path_in(dir.path());
+        let guard = SessionStore::lock(&path).unwrap();
+        let probe = fs::OpenOptions::new()
+            .write(true)
+            .open(path.with_extension("json.lock"))
+            .unwrap();
+        assert!(
+            probe.try_lock_exclusive().is_err(),
+            "held while the guard lives"
+        );
+        drop(guard);
+        probe.try_lock_exclusive().expect("released when the guard drops");
     }
 
     #[test]

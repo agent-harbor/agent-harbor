@@ -1637,7 +1637,14 @@ async fn drive_connection(
     let default_cwd = pick_in_vm_default_cwd();
     let mut in_vm_services = crate::server::in_vm_local_services::InVmLocalServices::new()
         .with_server_url(entry.remote_server.clone())
-        .with_vm_id(hello_ident.executor_id.clone());
+        .with_vm_id(hello_ident.executor_id.clone())
+        // Self-Hosted-Fleet M5: a placed session's recording upload
+        // authenticates with a token the hub issues over this enrollment's
+        // SVID-authenticated connection — the live slot, so a run that
+        // outlives this connection asks over the next one.
+        .with_recording_credentials(
+            crate::server::recording_credentials::FleetRecordingCredentials::new((*live).clone()),
+        );
     if let Some(cwd) = default_cwd {
         in_vm_services = in_vm_services.with_default_cwd(cwd);
     }

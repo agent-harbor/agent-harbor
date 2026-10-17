@@ -657,12 +657,20 @@ impl Server {
         auth_config.log_startup_summary();
 
         // Build tenant middleware config
+        // Self-Hosted-Fleet M5: the signer the embedding process shares with
+        // its fleet gateway, else the one derived from the session secret.
+        let recording_upload_tokens =
+            crate::recording_upload_auth::RecordingUploadTokens::for_server(
+                config.recording_upload_tokens.as_ref(),
+                auth_config.jwt_secret.as_deref(),
+            );
         let tenant_config = TenantMiddlewareConfig {
             deployment_mode: config.deployment_mode,
             auth_config,
             hosted_platform: Some(state.hosted_platform.clone()),
             hosted_request_pool: hosted_request_pool.clone(),
             sdk_tokens: Some(state.sdk_tokens.clone()),
+            recording_upload_tokens,
         };
         let novnc_tenant_config = tenant_config.clone();
 

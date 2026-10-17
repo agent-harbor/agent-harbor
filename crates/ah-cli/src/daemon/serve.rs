@@ -205,6 +205,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         // `StaticExecutorRouter`.
         executor_session_router: None,
         token_signing_key: None,
+        recording_upload_tokens: None,
     };
 
     run_unified_server(config).await

@@ -707,6 +707,16 @@ pub enum ControlMessage {
 
     /// Server→executor: the redemption was refused.
     CredentialRedemptionRefused(CredentialRedemptionRefused),
+
+    /// Executor→server: issue a recording-upload token for one session placed
+    /// on this executor. See [`IssueRecordingUploadToken`].
+    IssueRecordingUploadToken(IssueRecordingUploadToken),
+
+    /// Server→executor: the recording-upload token.
+    RecordingUploadTokenIssued(RecordingUploadTokenIssued),
+
+    /// Server→executor: no token was issued.
+    RecordingUploadTokenRefused(RecordingUploadTokenRefused),
 }
 
 /// Redeem the single-use credential reference an `ExecuteAgent` command
@@ -759,6 +769,49 @@ pub struct CredentialRedemptionRefused {
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+}
+
+/// Ask the gateway for a recording-upload token for one session
+/// (Self-Hosted-Fleet.md §3.5, "The executor's recording credential").
+///
+/// Sent by the executor on a fresh bidirectional stream of its own
+/// SVID-authenticated connection; the gateway answers with
+/// [`RecordingUploadTokenIssued`] or [`RecordingUploadTokenRefused`] on the
+/// same stream. Like [`RedeemCredentials`] the message names no executor and
+/// no organization: the gateway takes both from the connection's validated
+/// SVID and issues a token only for a session the hub placed on that executor.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueRecordingUploadToken {
+    pub session_id: String,
+}
+
+/// The token an [`IssueRecordingUploadToken`] produced, presented as
+/// `Authorization: AhRecordingToken <token>` on the session's recording
+/// append/finalize routes only.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingUploadTokenIssued {
+    pub token: String,
+    /// Seconds until the token expires; the executor asks again after that.
+    pub expires_in_secs: u64,
+}
+
+impl std::fmt::Debug for RecordingUploadTokenIssued {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordingUploadTokenIssued")
+            .field("token", &"<redacted>")
+            .field("expires_in_secs", &self.expires_in_secs)
+            .finish()
+    }
+}
+
+/// A refused [`IssueRecordingUploadToken`]. Every refusal carries the same
+/// `code` (`recording_upload_refused`); the reason is audited on the hub.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingUploadTokenRefused {
+    pub code: String,
 }
 
 /// Attach to a session's live terminal over the enrollment channel.
@@ -850,6 +903,10 @@ impl ControlMessage {
             ControlMessage::RedeemCredentials(_) => None,
             ControlMessage::CredentialsRedeemed(_) => None,
             ControlMessage::CredentialRedemptionRefused(_) => None,
+            // Bound to the connection's validated SVID, like a redemption.
+            ControlMessage::IssueRecordingUploadToken(_) => None,
+            ControlMessage::RecordingUploadTokenIssued(_) => None,
+            ControlMessage::RecordingUploadTokenRefused(_) => None,
         }
     }
 
@@ -902,6 +959,9 @@ impl ControlMessage {
             ControlMessage::RedeemCredentials(_) => Ok(()),
             ControlMessage::CredentialsRedeemed(_) => Ok(()),
             ControlMessage::CredentialRedemptionRefused(_) => Ok(()),
+            ControlMessage::IssueRecordingUploadToken(_) => Ok(()),
+            ControlMessage::RecordingUploadTokenIssued(_) => Ok(()),
+            ControlMessage::RecordingUploadTokenRefused(_) => Ok(()),
         }
     }
 }
@@ -945,6 +1005,51 @@ mod tests {
             granted
         );
         assert!(!format!("{granted:?}").contains("secret-token"));
+    }
+
+    /// Self-Hosted-Fleet M5: the recording-upload token messages carry no
+    /// tenant, keep their wire tags, and never render the token in `Debug`.
+    #[test]
+    fn recording_upload_token_messages_round_trip_and_redact() {
+        let ask = ControlMessage::IssueRecordingUploadToken(IssueRecordingUploadToken {
+            session_id: "sess-1".to_string(),
+        });
+        let json = serde_json::to_string(&ask).expect("serialize");
+        assert!(
+            json.contains("\"type\":\"issue-recording-upload-token\""),
+            "{json}"
+        );
+        assert!(json.contains("\"sessionId\":\"sess-1\""), "{json}");
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(&json).expect("decode"),
+            ask
+        );
+        assert_eq!(ask.org_id(), None);
+        assert!(ask.validate_tenant("any-org").is_ok());
+
+        let issued = ControlMessage::RecordingUploadTokenIssued(RecordingUploadTokenIssued {
+            token: "secret-recording-token".to_string(),
+            expires_in_secs: 3600,
+        });
+        let json = serde_json::to_string(&issued).expect("serialize");
+        assert!(
+            json.contains("\"type\":\"recording-upload-token-issued\""),
+            "{json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(&json).expect("decode"),
+            issued
+        );
+        assert!(!format!("{issued:?}").contains("secret-recording-token"));
+
+        let refused = ControlMessage::RecordingUploadTokenRefused(RecordingUploadTokenRefused {
+            code: "recording_upload_refused".to_string(),
+        });
+        let json = serde_json::to_string(&refused).expect("serialize");
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(&json).expect("decode"),
+            refused
+        );
     }
 
     #[test]

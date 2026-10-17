@@ -1022,7 +1022,10 @@ impl ExecArgs {
             let auth_token = match &target.rest_client().auth().method {
                 ah_rest_client::AuthMethod::ApiKey(token) => token.clone(),
                 ah_rest_client::AuthMethod::Bearer(token) => token.clone(),
-                ah_rest_client::AuthMethod::None => String::new(),
+                // A recording-upload token authorizes one session's recording
+                // routes only; it is never a credential for a workflow run.
+                ah_rest_client::AuthMethod::RecordingUpload(_)
+                | ah_rest_client::AuthMethod::None => String::new(),
             };
 
             // A workflow run IS a unit of work, so it gets a task, and every

@@ -105,12 +105,18 @@ pub fn build_nested_router(
     // Apply the same tenant middleware that the rest of the API uses.
     // Without this layer, requests would never have `TenantContext`
     // injected and our `inject_tenant_id` middleware would 500.
+    let auth_config = crate::auth::AuthConfig::from_server_config(config);
+    let recording_upload_tokens = crate::recording_upload_auth::RecordingUploadTokens::for_server(
+        config.recording_upload_tokens.as_ref(),
+        auth_config.jwt_secret.as_deref(),
+    );
     let tenant_config = TenantMiddlewareConfig {
         deployment_mode: config.deployment_mode,
-        auth_config: crate::auth::AuthConfig::from_server_config(config),
+        auth_config,
         hosted_platform: Some(state.hosted_platform.clone()),
         hosted_request_pool,
         sdk_tokens: Some(state.sdk_tokens.clone()),
+        recording_upload_tokens,
     };
     Some(nested.layer(axum::middleware::from_fn_with_state(
         create_tenant_layer(tenant_config),

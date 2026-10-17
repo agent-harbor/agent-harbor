@@ -29,6 +29,7 @@ pub mod api_key;
 pub mod browser_flow;
 pub mod device_flow;
 pub mod pkce;
+pub mod renewal;
 pub mod session;
 
 use std::io::IsTerminal;
@@ -138,7 +139,7 @@ pub async fn sign_in<R: device_flow::DeviceFlowReporter>(
 ) -> Result<SignInOutcome> {
     let mut notes = Vec::new();
     let session_path = SessionStore::path_in(credentials_dir);
-    let mut store = SessionStore::load(&session_path)?;
+    let store = SessionStore::load(&session_path)?;
 
     // Idempotent re-login: an existing session's refresh token is exchanged for
     // a fresh pair rather than re-prompting the human. Any refresh failure
@@ -165,14 +166,18 @@ pub async fn sign_in<R: device_flow::DeviceFlowReporter>(
             }
         };
 
-    store.upsert(SessionEntry {
-        server: server.to_owned(),
-        access_token,
-        refresh_token,
-        access_token_expires_at: expires_at,
-        device_name: Some(device_name),
-    });
-    store.save(&session_path)?;
+    // Re-read under the store lock: the OAuth flow above can take minutes,
+    // and other commands may have written the store meanwhile.
+    SessionStore::update(&session_path, |store| {
+        store.upsert(SessionEntry {
+            server: server.to_owned(),
+            access_token,
+            refresh_token,
+            access_token_expires_at: expires_at,
+            device_name: Some(device_name),
+            kind: Some(crate::login::session::SessionKind::Platform),
+        })
+    })?;
 
     // Fleet Connect M2: poke the per-user daemon so this machine joins the
     // fleet now rather than at the next daemon start. Signing in is precisely
@@ -446,7 +451,16 @@ fn resolve_server_entry(flag: Option<&str>, config: &ConfigResult) -> Result<Res
         .or_else(|| config.config.network().service_base_url.clone())
         .or_else(|| std::env::var("AH_REMOTE_SERVER").ok().filter(|s| !s.is_empty()))
         .or_else(|| std::env::var("AH_REST_BASE_URL").ok().filter(|s| !s.is_empty()));
-    let catalog = crate::server_catalog::load_user_catalog(&config.paths.user)
+    resolve_server_entry_in(candidate, &config.paths.user)
+}
+
+/// [`resolve_server_entry`] for an already-chosen candidate, against the
+/// catalog in the user configuration at `user_config_path`.
+fn resolve_server_entry_in(
+    candidate: Option<String>,
+    user_config_path: &std::path::Path,
+) -> Result<ResolvedServer> {
+    let catalog = crate::server_catalog::load_user_catalog(user_config_path)
         .context("read the [servers] catalog")?;
     let Some(server) = candidate else {
         let mut enabled = catalog.iter().filter(|(_, entry)| entry.enabled);
@@ -501,7 +515,29 @@ pub fn resolve_login_target(
     config: &ConfigResult,
 ) -> Result<LoginTarget> {
     let override_key = read_api_key_file_opt(api_key_file)?;
-    match resolve_server_entry(flag, config)? {
+    login_target_for(resolve_server_entry(flag, config)?, override_key)
+}
+
+/// Resolve `value` — a `[servers.<name>]` catalog name or a raw `http(s)` URL —
+/// to the server it names and the API key its catalog entry carries, exactly
+/// as `ah login --server <value>` does.
+///
+/// This is the resolver every REST-backed command shares
+/// ([`crate::server_access`]): `agent start`, the `session` commands and
+/// `attach` reach the same URL with the same catalog credentials `ah login`
+/// would, because they ask the same function.
+pub fn resolve_named_server(
+    value: &str,
+    user_config_path: &std::path::Path,
+) -> Result<LoginTarget> {
+    login_target_for(
+        resolve_server_entry_in(Some(value.to_string()), user_config_path)?,
+        None,
+    )
+}
+
+fn login_target_for(resolved: ResolvedServer, override_key: Option<String>) -> Result<LoginTarget> {
+    match resolved {
         ResolvedServer::Url(url) => Ok(LoginTarget {
             url,
             api_key: override_key,

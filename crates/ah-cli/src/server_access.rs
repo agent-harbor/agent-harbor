@@ -1,0 +1,300 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Which server, and with which credential: the one resolution every
+//! REST-backed command shares (Self-Hosted-Fleet.md §3.5).
+//!
+//! `ah agent start`, the `ah session` commands and `ah session attach` accept
+//! `--server <NAME|URL>`. The value is resolved by
+//! [`crate::login::resolve_named_server`] — the resolver `ah login` uses — to a
+//! URL and the API key its `[servers.<name>]` catalog entry carries. The
+//! credential is then, in order:
+//!
+//! 1. the session `ah login` stored for that URL, renewed when it is known to
+//!    be expired or the server refuses it
+//!    ([`crate::login::renewal::StoredSessionRenewal`]);
+//! 2. the catalog entry's API key (`Authorization: ApiKey`);
+//! 3. none.
+//!
+//! An explicit credential (`--api-key`, `--bearer-token`, or their
+//! environment variables) is the caller's and wins over both; that precedence
+//! lives with the flags in [`crate::rest_cli`].
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use ah_rest_client::{AuthConfig, AuthMethod, CredentialRenewal, RestClient};
+use anyhow::{Context, Result};
+
+use crate::config::{Config, ConfigResult};
+use crate::login::renewal::StoredSessionRenewal;
+use crate::login::session::SessionStore;
+
+/// Where servers and sessions are looked up: the user configuration that
+/// holds the `[servers.<name>]` catalog, and the credentials directory that
+/// holds the session store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerAccessContext {
+    pub user_config_path: PathBuf,
+    pub credentials_dir: Option<PathBuf>,
+}
+
+impl ServerAccessContext {
+    /// The context a configuration resolution produced.
+    pub fn from_resolution(
+        paths: &config_core::paths::Paths,
+        resolved_json: &serde_json::Value,
+    ) -> Self {
+        let credentials_dir = ah_credentials::CredentialsConfig::from_resolved_config(
+            resolved_json,
+            crate::config::base_config_dir(paths),
+        )
+        .ok()
+        .and_then(|cfg| cfg.storage_dir().ok());
+        Self {
+            user_config_path: paths.user.clone(),
+            credentials_dir,
+        }
+    }
+
+    /// The context of a full configuration result.
+    pub fn from_config_result(config: &ConfigResult) -> Self {
+        Self::from_resolution(&config.paths, &config.resolved_json)
+    }
+
+    /// The context `config` was resolved with, or the discovered default for a
+    /// `Config` that did not come from a resolution.
+    pub fn for_config(config: &Config) -> Self {
+        config.server_access.clone().unwrap_or_else(Self::discover)
+    }
+
+    /// The context of a full configuration resolution from the process
+    /// environment and working directory, falling back to the default
+    /// locations when the configuration cannot be resolved.
+    pub fn discover() -> Self {
+        match crate::config::load_config(None, None, None) {
+            Ok(config) => Self::from_config_result(&config),
+            Err(error) => {
+                tracing::debug!("server lookup uses the default locations: {error:#}");
+                let paths = config_core::paths::discover_paths(None);
+                Self::from_resolution(&paths, &serde_json::Value::Null)
+            }
+        }
+    }
+}
+
+/// A resolved server and the credential to present to it.
+pub struct ServerAccess {
+    /// The server's base URL.
+    pub url: String,
+    /// The `[servers.<name>]` entry it resolved from, if any.
+    pub catalog_name: Option<String>,
+    /// The credential to present.
+    pub method: AuthMethod,
+    /// Renews `method` when it is a stored session.
+    pub renewal: Option<Arc<StoredSessionRenewal>>,
+    /// `method` is a stored session already past its expiry: renew before the
+    /// first request.
+    pub renew_first: bool,
+}
+
+// Hand-written: `AuthMethod`'s `Debug` already redacts; this keeps the
+// renewal opaque too.
+impl std::fmt::Debug for ServerAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerAccess")
+            .field("url", &self.url)
+            .field("catalog_name", &self.catalog_name)
+            .field("method", &self.method)
+            .field("renewal", &self.renewal.is_some())
+            .field("renew_first", &self.renew_first)
+            .finish()
+    }
+}
+
+impl ServerAccess {
+    /// A client for this server presenting this credential (renewing it when
+    /// it is a stored session), carrying `template`'s non-credential headers
+    /// (tenant, team, user attribution).
+    pub fn rest_client(&self, template: AuthConfig) -> Result<RestClient> {
+        let auth = AuthConfig {
+            method: self.method.clone(),
+            ..template
+        };
+        let client = RestClient::from_url(&self.url, auth)
+            .with_context(|| format!("invalid REST base URL: {}", self.url))?;
+        Ok(match self.renewal.clone() {
+            Some(renewal) => client.with_credential_renewal_due(
+                renewal as Arc<dyn CredentialRenewal>,
+                self.renew_first,
+            ),
+            None => client,
+        })
+    }
+}
+
+/// Whether `value` is a raw `http(s)` URL rather than a catalog name.
+fn is_http_url(value: &str) -> bool {
+    value.starts_with("http://") || value.starts_with("https://")
+}
+
+/// Resolve `value` (`--server <NAME|URL>`, or a configured remote server) to
+/// the server and the credential to present to it (see the module docs).
+///
+/// A catalog name that is not configured is an error that says how to
+/// register it. A raw URL always resolves: an unreadable catalog only costs it
+/// the catalog's API key, and an unreadable session store only its session
+/// (both logged), because a URL names its server by itself.
+pub fn resolve_server_access(value: &str, ctx: &ServerAccessContext) -> Result<ServerAccess> {
+    let target = if is_http_url(value) {
+        crate::login::resolve_named_server(value, &ctx.user_config_path).unwrap_or_else(|error| {
+            tracing::warn!("using {value} without its catalog entry: {error:#}");
+            crate::login::LoginTarget {
+                url: value.to_string(),
+                api_key: None,
+                catalog_name: None,
+            }
+        })
+    } else {
+        crate::login::resolve_named_server(value, &ctx.user_config_path)?
+    };
+    let login_hint = target.catalog_name.clone().unwrap_or_else(|| target.url.clone());
+
+    let stored = ctx.credentials_dir.as_ref().and_then(|dir| {
+        match SessionStore::load(&SessionStore::path_in(dir)) {
+            Ok(store) => store.find_for_url(&target.url).cloned().map(|entry| (dir.clone(), entry)),
+            Err(error) => {
+                tracing::warn!("ignoring the unreadable session store: {error:#}");
+                None
+            }
+        }
+    });
+
+    let (method, renewal, renew_first) = match (stored, target.api_key.clone()) {
+        (Some((dir, entry)), _) => {
+            let expired = entry.is_effectively_expired(chrono::Utc::now().timestamp());
+            let renewal = Arc::new(StoredSessionRenewal::new(
+                entry.server.clone(),
+                dir,
+                login_hint,
+            ));
+            (
+                AuthMethod::bearer(entry.access_token),
+                Some(renewal),
+                expired,
+            )
+        }
+        (None, Some(key)) => (AuthMethod::api_key(key), None, false),
+        (None, None) => (AuthMethod::None, None, false),
+    };
+    Ok(ServerAccess {
+        url: target.url,
+        catalog_name: target.catalog_name,
+        method,
+        renewal,
+        renew_first,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::login::session::{SessionEntry, SessionKind};
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        ctx: ServerAccessContext,
+    }
+
+    fn fixture(catalog: &str) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, catalog).unwrap();
+        let credentials = dir.path().join("credentials");
+        Fixture {
+            ctx: ServerAccessContext {
+                user_config_path: config,
+                credentials_dir: Some(credentials),
+            },
+            _dir: dir,
+        }
+    }
+
+    fn store(ctx: &ServerAccessContext, server: &str, expires_at: i64) {
+        let mut store = SessionStore::default();
+        store.upsert(SessionEntry {
+            server: server.to_string(),
+            access_token: "at-stored".to_string(),
+            refresh_token: "rt-stored".to_string(),
+            access_token_expires_at: Some(expires_at),
+            device_name: None,
+            kind: Some(SessionKind::OssApiKey),
+        });
+        store
+            .save(&SessionStore::path_in(
+                ctx.credentials_dir.as_ref().unwrap(),
+            ))
+            .unwrap();
+    }
+
+    const CATALOG: &str = "[servers.hub]\nurl = \"http://127.0.0.1:39999\"\nauth_mode = \"api_key\"\napi_key = \"catalog-key\"\n";
+
+    #[test]
+    fn a_name_resolves_to_its_catalog_url_and_api_key() {
+        let fx = fixture(CATALOG);
+        let access = resolve_server_access("hub", &fx.ctx).expect("resolved");
+        assert_eq!(access.url, "http://127.0.0.1:39999");
+        assert_eq!(access.catalog_name.as_deref(), Some("hub"));
+        assert_eq!(access.method, AuthMethod::api_key("catalog-key"));
+        assert!(access.renewal.is_none());
+        assert!(!format!("{access:?}").contains("catalog-key"));
+    }
+
+    #[test]
+    fn a_stored_session_is_preferred_and_renewed_when_expired() {
+        let fx = fixture(CATALOG);
+        let future = chrono::Utc::now().timestamp() + 3600;
+        store(&fx.ctx, "http://127.0.0.1:39999", future);
+        let access = resolve_server_access("hub", &fx.ctx).expect("resolved");
+        assert_eq!(access.method, AuthMethod::bearer("at-stored"));
+        assert!(access.renewal.is_some());
+        assert!(!access.renew_first);
+
+        store(&fx.ctx, "http://127.0.0.1:39999", 1);
+        let access = resolve_server_access("hub", &fx.ctx).expect("resolved");
+        assert!(
+            access.renew_first,
+            "an expired session is renewed before use"
+        );
+    }
+
+    #[test]
+    fn a_url_matches_its_catalog_entry_and_its_stored_session() {
+        let fx = fixture(CATALOG);
+        let access = resolve_server_access("http://127.0.0.1:39999/", &fx.ctx).expect("resolved");
+        assert_eq!(access.catalog_name.as_deref(), Some("hub"));
+        assert_eq!(access.method, AuthMethod::api_key("catalog-key"));
+
+        let raw = resolve_server_access("http://127.0.0.1:40000", &fx.ctx).expect("resolved");
+        assert_eq!(raw.method, AuthMethod::None);
+        assert!(raw.catalog_name.is_none());
+    }
+
+    #[test]
+    fn an_unknown_name_says_how_to_register_it() {
+        let fx = fixture(CATALOG);
+        let err = resolve_server_access("nope", &fx.ctx).expect_err("unknown");
+        assert!(
+            format!("{err:#}").contains("ah servers add nope"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn a_url_survives_an_unreadable_catalog() {
+        let fx = fixture("this is [not toml");
+        let access = resolve_server_access("http://127.0.0.1:40001", &fx.ctx).expect("resolved");
+        assert_eq!(access.url, "http://127.0.0.1:40001");
+        assert!(resolve_server_access("hub", &fx.ctx).is_err());
+    }
+}

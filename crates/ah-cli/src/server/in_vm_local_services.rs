@@ -256,6 +256,13 @@ pub struct InVmLocalServices {
     /// choice, since remote is the branch that must infer and may fail
     /// closed.
     pub request_origin: RequestOrigin,
+    /// Self-Hosted-Fleet M5: the enrollment's recording-upload credentials.
+    /// When set, the recording uploader authenticates with a token the hub
+    /// issues over the enrollment's SVID-authenticated connection for the one
+    /// session being uploaded, instead of a REST credential from the
+    /// environment (`AH_REST_TOKEN` / `AH_REST_BEARER`).
+    pub recording_credentials:
+        Option<crate::server::recording_credentials::FleetRecordingCredentials>,
 }
 
 impl std::fmt::Debug for InVmLocalServices {
@@ -405,6 +412,17 @@ impl InVmLocalServices {
     /// SC8: pin the VM identifier so the recorder can derive the
     /// legacy fallback session id (`vm-session-<vm_id>`) when the
     /// host does not send an explicit launch session id.
+    /// Self-Hosted-Fleet M5: authenticate recording uploads with the
+    /// enrollment's recording-upload credentials
+    /// ([`Self::recording_credentials`]).
+    pub fn with_recording_credentials(
+        mut self,
+        credentials: crate::server::recording_credentials::FleetRecordingCredentials,
+    ) -> Self {
+        self.recording_credentials = Some(credentials);
+        self
+    }
+
     pub fn with_vm_id(mut self, vm_id: String) -> Self {
         self.vm_id = Some(vm_id);
         self
@@ -4867,7 +4885,17 @@ impl LocalServices for InVmLocalServices {
         let upload_seq = Arc::new(AtomicU64::new(0));
         let (live_uploader, uploader_init_error): (Option<Arc<AhrUploader>>, Option<String>) =
             if let Some(ref url) = self.server_url {
-                match AhrUploader::new(url, recordings_root) {
+                let uploader = match self.recording_credentials.as_ref() {
+                    // Self-Hosted-Fleet M5: the enrollment's own credential,
+                    // scoped by the hub to this one session.
+                    Some(credentials) => {
+                        let credential = credentials.for_session(&session_id);
+                        let initial = credential.initial().await;
+                        AhrUploader::new_with_renewal(url, recordings_root, initial, credential)
+                    }
+                    None => AhrUploader::new(url, recordings_root),
+                };
+                match uploader {
                     Ok(uploader) => (Some(Arc::new(uploader)), None),
                     Err(err) => {
                         warn!(

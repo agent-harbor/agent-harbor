@@ -261,6 +261,7 @@ impl AgentStartArgs {
             output_format: ah_domain_types::OutputFormat::Text,
             executor: None,
             requires: Vec::new(),
+            server: None,
             non_interactive: true,
             branch: None,
             role: None,
