@@ -68,6 +68,8 @@ pub mod hosted_share_backends;
 pub mod inbound_email;
 pub mod inbound_messages;
 pub mod irc_inbound;
+/// Stops and cancels that reach a session while its launch is in progress.
+pub mod launch_fence;
 pub mod linear_inbound;
 pub mod local_vm_image_launcher;
 pub mod manager_channel_handler;

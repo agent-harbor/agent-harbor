@@ -3738,12 +3738,53 @@ async fn build_enrollment_service(
     }
 }
 
+/// How [`DefaultServerDependencies::build`] wires the instance.
+struct BuildOptions {
+    /// Whether the task executor runs. A read-only replay server must not pick
+    /// up queued persisted sessions.
+    start_executor: bool,
+    /// Test-support seam into the executor's launches.
+    #[cfg(feature = "test-support")]
+    launch_probe: Option<Arc<dyn crate::launch_fence::LaunchProbe>>,
+}
+
+impl BuildOptions {
+    fn serving() -> Self {
+        Self {
+            start_executor: true,
+            #[cfg(feature = "test-support")]
+            launch_probe: None,
+        }
+    }
+
+    fn read_only() -> Self {
+        Self {
+            start_executor: false,
+            ..Self::serving()
+        }
+    }
+}
+
 impl DefaultServerDependencies {
     /// Build default dependencies (SQLite + TaskExecutor) and start background workers
     pub fn new(
         config: ServerConfig,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send + 'static>> {
-        Box::pin(async move { Self::build(config, true).await })
+        Box::pin(async move { Self::build(config, BuildOptions::serving()).await })
+    }
+
+    /// [`Self::new`], with a [`crate::launch_fence::LaunchProbe`] installed on
+    /// the task executor (tests that stop or cancel a session at a chosen
+    /// point of its launch only).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn new_with_launch_probe(
+        config: ServerConfig,
+        probe: Arc<dyn crate::launch_fence::LaunchProbe>,
+    ) -> Result<Self> {
+        let mut options = BuildOptions::serving();
+        options.launch_probe = Some(probe);
+        Self::build(config, options).await
     }
 
     /// Build dependencies for read-only replay/inspection.
@@ -3752,10 +3793,11 @@ impl DefaultServerDependencies {
     /// not start the task executor. Historical replay servers must not pick up
     /// queued persisted sessions and execute them as fresh work.
     pub async fn new_read_only(config: ServerConfig) -> Result<Self> {
-        Self::build(config, false).await
+        Self::build(config, BuildOptions::read_only()).await
     }
 
-    async fn build(config: ServerConfig, start_executor: bool) -> Result<Self> {
+    async fn build(config: ServerConfig, options: BuildOptions) -> Result<Self> {
+        let start_executor = options.start_executor;
         // Notification-Routing A.1 wires its own SqlitePool against the
         // same database URL (sqlite only — postgres support lands later).
         // Captured here so we can build the store after the main DB.
@@ -4201,23 +4243,27 @@ impl DefaultServerDependencies {
                     None,
                 ),
             );
-            let task_executor = Arc::new(
-                build_default_task_executor(
-                    Arc::clone(&background_db),
-                    Arc::clone(&background_session_store),
-                    &config,
-                    background_database_path,
-                    Arc::clone(&branch_maintenance_service),
-                )
-                // Admission reads (the session's contract, and the grants it is
-                // re-authorized against at dispatch) run in the session's org's
-                // signed REQUEST transaction: on a real hosted cell
-                // `background_db` is the worker login, which holds no grant on
-                // `execution_contracts`, `workspaces` or `team_members`.
-                .with_admission_database(Arc::clone(&db))
-                .with_handoff_feedback_relay(feedback_relay)
-                .with_side_effects(Arc::clone(&side_effects)),
-            );
+            let task_executor = build_default_task_executor(
+                Arc::clone(&background_db),
+                Arc::clone(&background_session_store),
+                &config,
+                background_database_path,
+                Arc::clone(&branch_maintenance_service),
+            )
+            // Admission reads (the session's contract, and the grants it is
+            // re-authorized against at dispatch) run in the session's org's
+            // signed REQUEST transaction: on a real hosted cell
+            // `background_db` is the worker login, which holds no grant on
+            // `execution_contracts`, `workspaces` or `team_members`.
+            .with_admission_database(Arc::clone(&db))
+            .with_handoff_feedback_relay(feedback_relay)
+            .with_side_effects(Arc::clone(&side_effects));
+            #[cfg(feature = "test-support")]
+            let task_executor = match options.launch_probe {
+                Some(probe) => task_executor.with_launch_probe(probe),
+                None => task_executor,
+            };
+            let task_executor = Arc::new(task_executor);
             let executor_abort_handle = task_executor.start();
             let task_controller: Arc<dyn TaskController> = task_executor.clone();
             (Some(task_controller), Some(executor_abort_handle))

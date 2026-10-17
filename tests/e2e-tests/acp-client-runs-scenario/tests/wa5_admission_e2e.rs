@@ -55,6 +55,7 @@ use ah_rest_client::auth::AuthConfig;
 use ah_rest_server::Server;
 use ah_rest_server::config::{ExecutionConfig, ServerConfig};
 use ah_rest_server::dependencies::DefaultServerDependencies;
+use ah_rest_server::launch_fence::{LaunchProbe, LaunchStage};
 use ah_rest_server::side_effects::SideEffectCounters;
 use ah_rest_server::state::AppState;
 use reqwest::StatusCode;
@@ -180,6 +181,17 @@ async fn start_server(
     materializer_dir: &Path,
     max_concurrent_sessions: Option<usize>,
 ) -> RunningServer {
+    start_server_with_probe(dir, materializer_dir, max_concurrent_sessions, None).await
+}
+
+/// [`start_server`], with `probe` holding the executor's launches at the
+/// stages a test chooses ([`HeldLaunch`]).
+async fn start_server_with_probe(
+    dir: &Path,
+    materializer_dir: &Path,
+    max_concurrent_sessions: Option<usize>,
+    probe: Option<Arc<dyn LaunchProbe>>,
+) -> RunningServer {
     let recordings_dir = dir.join("recordings");
     std::fs::create_dir_all(&recordings_dir).expect("recordings");
     // A persistent master key for the channel secrets, as a deployment has:
@@ -201,9 +213,13 @@ async fn start_server(
         },
         ..ServerConfig::default()
     };
-    let deps = DefaultServerDependencies::new(config.clone())
-        .await
-        .expect("server dependencies");
+    let deps = match probe {
+        None => DefaultServerDependencies::new(config.clone()).await,
+        Some(probe) => {
+            DefaultServerDependencies::new_with_launch_probe(config.clone(), probe).await
+        }
+    }
+    .expect("server dependencies");
     let (state, mut abort_handles) = deps.into_state_with_abort_handles();
     let side_effects = Arc::clone(&state.side_effects);
     let server = Server::with_state(config, state.clone()).await.expect("server");
@@ -609,7 +625,8 @@ fn triage_profile(env: &Environment, scenario: &Path) -> Value {
 /// [`triage_profile`] whose agent takes ten minutes to start: a script
 /// that sleeps before it hands over to `mock-agent`, so its sessions stay
 /// unfinished for as long as a test needs them to (`mock-agent` itself
-/// replays a scenario at once, whatever its timeline says).
+/// replays a scenario at once, whatever its timeline says). Each start
+/// appends its pid to `slow-agent.pids` ([`slow_agents`]).
 fn unfinishing_profile(env: &Environment, scenario: &Path) -> Value {
     use std::os::unix::fs::PermissionsExt as _;
     let script = env.dir().join("slow-agent");
@@ -619,9 +636,9 @@ fn unfinishing_profile(env: &Environment, scenario: &Path) -> Value {
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\n# An ACP agent that takes ten minutes to start.\ni=0\nwhile [ $i -lt 600 ] \
-             && [ -d '{dir}' ]; do sleep 1; i=$((i + 1)); done\n[ -d '{dir}' ] || exit 1\nexec \
-             mock-agent \"$@\"\n"
+            "#!/bin/sh\n# An ACP agent that takes ten minutes to start.\necho $$ >> \
+             '{dir}/slow-agent.pids'\ni=0\nwhile [ $i -lt 600 ] && [ -d '{dir}' ]; do sleep 1; \
+             i=$((i + 1)); done\n[ -d '{dir}' ] || exit 1\nexec mock-agent \"$@\"\n"
         ),
     )
     .expect("slow agent");
@@ -2279,12 +2296,145 @@ fn e2e_wa5_budget_ledger_counts_children() {
     });
 }
 
+// ---------------------------------------------------------------------------
+// Cancelling a launched task, before and after its agent starts
+// ---------------------------------------------------------------------------
+
+/// A [`LaunchProbe`] that holds the first launch reaching `stage` until the
+/// test releases it, and records how each launch attempt ended: a stop or a
+/// cancel can then be issued at exactly that point of the launch.
+#[derive(Debug)]
+struct HeldLaunch {
+    stage: Option<LaunchStage>,
+    held: std::sync::Mutex<Option<String>>,
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    /// `(session, whether it left an agent process registered)`.
+    ended: std::sync::Mutex<Vec<(String, bool)>>,
+}
+
+impl HeldLaunch {
+    /// Hold the first launch that reaches `stage`; `None` holds nothing and
+    /// only records how launches ended.
+    fn at(stage: Option<LaunchStage>) -> Arc<Self> {
+        Arc::new(Self {
+            stage,
+            held: std::sync::Mutex::default(),
+            reached: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            ended: std::sync::Mutex::default(),
+        })
+    }
+
+    /// The session whose launch is held at the stage.
+    async fn held_session(&self) -> String {
+        tokio::time::timeout(Duration::from_secs(90), self.reached.notified())
+            .await
+            .expect("no launch reached the held stage");
+        self.held.lock().expect("held").clone().expect("the held session")
+    }
+
+    fn release(&self) {
+        self.release.notify_one();
+    }
+
+    /// Whether `session`'s launch attempt left an agent process registered,
+    /// once it is over.
+    async fn ended_for(&self, session: &str) -> bool {
+        let ended = || {
+            self.ended
+                .lock()
+                .expect("ended")
+                .iter()
+                .find(|(id, _)| id == session)
+                .map(|(_, started)| *started)
+        };
+        wait_until(
+            Duration::from_secs(90),
+            "the launch attempt to end",
+            || async { ended().is_some() },
+        )
+        .await;
+        ended().expect("ended")
+    }
+}
+
+#[async_trait::async_trait]
+impl LaunchProbe for HeldLaunch {
+    async fn reached(&self, session_id: &str, stage: LaunchStage) {
+        if self.stage != Some(stage) {
+            return;
+        }
+        {
+            let mut held = self.held.lock().expect("held");
+            if held.is_some() {
+                return;
+            }
+            *held = Some(session_id.to_string());
+        }
+        self.reached.notify_one();
+        self.release.notified().await;
+    }
+
+    async fn ended(&self, session_id: &str, agent_started: bool) {
+        self.ended.lock().expect("ended").push((session_id.to_string(), agent_started));
+    }
+}
+
+/// The pids of the slow agents ([`unfinishing_profile`]) started so far.
+fn slow_agents(env: &Environment) -> Vec<i32> {
+    std::fs::read_to_string(env.dir().join("slow-agent.pids"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect()
+}
+
+/// A task launched under the slow `triage` profile; its id and its session.
+async fn launch_slow_triage(env: &Environment, server: &RunningServer) -> (String, String) {
+    let scenario = env.reply_scenario("cancel", 120_000);
+    set_profiles(
+        server,
+        json!({ "triage": unfinishing_profile(env, &scenario) }),
+    )
+    .await;
+    let driver = Driver { server };
+    let (status, created) = driver.manual(&launch_of("triage", json!({})), None).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let task_id = created["task_id"].as_str().expect("task").to_string();
+    let (_, sessions) = send(
+        reqwest::Method::GET,
+        &server.api(&format!("/sessions?task_id={task_id}")),
+        None,
+        &[],
+    )
+    .await;
+    let session = sessions["items"][0]["id"].as_str().expect("session").to_string();
+    (task_id, session)
+}
+
+/// The session's status as its durable row records it.
+async fn durable_status(server: &RunningServer, session: &str) -> String {
+    sqlx::query_scalar("SELECT status FROM sessions WHERE id = ?")
+        .bind(session)
+        .fetch_one(server.db().pool())
+        .await
+        .expect("the session row")
+}
+
 /// Regression for `issues/2026-10-14-the-scheduled-fire-dispatcher-posts-to-port-zero.org`
 /// (retired with its fix). The server's scheduled-task dispatcher cancels a
 /// run's downstream task in process, through the task-cancel route's body:
 /// the running session of the task is cancelled. It used to send
 /// `POST http://127.0.0.1:0/api/v1/tasks/{id}/cancel` (a port never set, a
 /// route the server does not serve), so every cancel failed or did nothing.
+///
+/// The cancel is issued once the agent process really runs (it recorded its
+/// pid): a session reads `running` before its agent is spawned, so waiting
+/// for the status alone cancelled a launch rather than a running agent
+/// (the launch cases are the `the_task_cancel_*` tests below). That the
+/// agent process itself outlives the cancel is
+/// `issues/2026-10-17-a-cancelled-sessions-acp-agent-keeps-running.org`.
 #[test]
 fn the_scheduled_dispatcher_cancels_a_runs_task_in_process() {
     use ah_scheduled_tasks_runtime::FireDispatcher as _;
@@ -2294,34 +2444,28 @@ fn the_scheduled_dispatcher_cancels_a_runs_task_in_process() {
             ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
         launch_repository(&env.launch_dir());
         env.resolve_source().await;
-        let server = start_server(env.dir(), &env.materializer_dir(), None).await;
-        env.enroll(&server).await;
-        let scenario = env.reply_scenario("cancel", 120_000);
-        set_profiles(
-            &server,
-            json!({ "triage": unfinishing_profile(&env, &scenario) }),
-        )
-        .await;
-        let driver = Driver { server: &server };
-        let (status, created) = driver.manual(&launch_of("triage", json!({})), None).await;
-        assert_eq!(status, StatusCode::CREATED, "{created}");
-        let task_id = created["task_id"].as_str().expect("task").to_string();
-        let (_, sessions) = send(
-            reqwest::Method::GET,
-            &server.api(&format!("/sessions?task_id={task_id}")),
+        let probe = HeldLaunch::at(None);
+        let server = start_server_with_probe(
+            env.dir(),
+            &env.materializer_dir(),
             None,
-            &[],
+            Some(Arc::clone(&probe) as Arc<dyn LaunchProbe>),
         )
         .await;
-        let session = sessions["items"][0]["id"].as_str().expect("session").to_string();
-        // Its agent takes ten minutes to start: the session is launched and
-        // unfinished when the dispatcher cancels it.
-        // `running`: its agent process is started (`provisioning` comes before
-        // the process exists).
-        wait_until(Duration::from_secs(60), "the session to run", || async {
-            session_status(&server, &session).await == "running"
+        env.enroll(&server).await;
+        let (task_id, session) = launch_slow_triage(&env, &server).await;
+        // Its agent takes ten minutes to start: it is running, and
+        // unfinished, when the dispatcher cancels it.
+        assert!(
+            probe.ended_for(&session).await,
+            "the launch started no agent"
+        );
+        wait_until(Duration::from_secs(90), "the agent to run", || async {
+            !slow_agents(&env).is_empty()
         })
         .await;
+        let agents = slow_agents(&env);
+        env.log.line(format!("running agents {agents:?}"));
 
         let dispatcher =
             ah_rest_server::scheduled_launch::AdmittingFireDispatcher::new(server.state.clone());
@@ -2340,6 +2484,359 @@ fn the_scheduled_dispatcher_cancels_a_runs_task_in_process() {
         );
         // A task that no longer exists is not an error.
         dispatcher.cancel(ORG, Some("no-such-task")).await.expect("an absent task");
+
+        drop(server);
+        daemon.cleanup().expect("daemon cleanup");
+    });
+}
+
+/// How a test ends a task during its launch.
+#[derive(Debug, Clone, Copy)]
+enum Withdraw {
+    /// The scheduled-task dispatcher's in-process cancel (`Replace`,
+    /// `timeout_secs`), the body of `DELETE /api/v1/tasks/{id}`.
+    DispatcherCancel,
+    /// `POST /api/v1/tasks/{id}/stop`.
+    RestStop,
+}
+
+/// Launch a slow task, hold its launch at `stage`, end the task there with
+/// `how`, then let the launch go on: the session ends `expected` and its
+/// agent is never started.
+///
+/// The defect this guards: the launch kept its own copy of the session and
+/// wrote `running` from it after provisioning, over the `cancelled` the
+/// cancel had written, then spawned the agent; the cancel had found no
+/// process to stop, so it was lost and the agent ran to its end (the cause
+/// of a 60-second timeout of the test above under load, when its cancel
+/// landed during provisioning).
+fn withdraw_during_launch(name: &str, stage: LaunchStage, how: Withdraw, expected: &str) {
+    use ah_scheduled_tasks_runtime::FireDispatcher as _;
+    let mut env = Environment::new(name);
+    runtime().block_on(async {
+        let mut daemon =
+            ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
+        launch_repository(&env.launch_dir());
+        env.resolve_source().await;
+        let probe = HeldLaunch::at(Some(stage));
+        let server = start_server_with_probe(
+            env.dir(),
+            &env.materializer_dir(),
+            None,
+            Some(Arc::clone(&probe) as Arc<dyn LaunchProbe>),
+        )
+        .await;
+        env.enroll(&server).await;
+        let (task_id, session) = launch_slow_triage(&env, &server).await;
+
+        let held = probe.held_session().await;
+        assert_eq!(held, session, "the held launch is the task's session");
+        let before = session_status(&server, &session).await;
+        let durable_before = durable_status(&server, &session).await;
+        env.log.line(format!(
+            "held at {stage:?}: status {before}, durable {durable_before}"
+        ));
+        let pre_running = match stage {
+            LaunchStage::Queued => durable_before == "queued",
+            LaunchStage::Claimed | LaunchStage::Provisioned => durable_before == "provisioning",
+            LaunchStage::Starting => before == "running",
+        };
+        assert!(
+            pre_running,
+            "held at {stage:?}, the session reads {before} (durable {durable_before})"
+        );
+
+        // The stop or cancel completes while the launch is held: it does not
+        // wait for an agent that is not there.
+        match how {
+            Withdraw::DispatcherCancel => {
+                let dispatcher = ah_rest_server::scheduled_launch::AdmittingFireDispatcher::new(
+                    server.state.clone(),
+                );
+                tokio::time::timeout(
+                    Duration::from_secs(60),
+                    dispatcher.cancel(ORG, Some(&task_id)),
+                )
+                .await
+                .expect("the cancel waited for the held launch")
+                .expect("the in-process cancel");
+            }
+            Withdraw::RestStop => {
+                let (status, stopped) = tokio::time::timeout(
+                    Duration::from_secs(60),
+                    send(
+                        reqwest::Method::POST,
+                        &server.api(&format!("/tasks/{task_id}/stop")),
+                        None,
+                        &[],
+                    ),
+                )
+                .await
+                .expect("the stop waited for the held launch");
+                env.log.line(format!("stop: {status} {stopped}"));
+                assert!(status.is_success(), "{stopped}");
+            }
+        }
+        env.log.line(format!(
+            "after {how:?}: {}",
+            session_status(&server, &session).await
+        ));
+
+        probe.release();
+        let agent_started = probe.ended_for(&session).await;
+        let after = session_status(&server, &session).await;
+        let durable_after = durable_status(&server, &session).await;
+        let started = server.side_effects.snapshot().script_executions;
+        env.log.line(format!(
+            "launch ended: agent registered {agent_started}, status {after}, durable \
+             {durable_after}, agent processes started {started}"
+        ));
+        assert!(
+            !agent_started,
+            "the launch registered an agent after {how:?}"
+        );
+        assert_eq!(started, 0, "an agent process was started after {how:?}");
+        assert_eq!(after, expected, "the session's status after {how:?}");
+        assert_eq!(durable_after, expected, "the session row after {how:?}");
+        assert!(slow_agents(&env).is_empty(), "the agent ran after {how:?}");
+
+        drop(server);
+        daemon.cleanup().expect("daemon cleanup");
+    });
+}
+
+/// Cancelled while queued: never claimed.
+#[test]
+fn the_task_cancel_reaches_a_queued_session() {
+    withdraw_during_launch(
+        "the_task_cancel_reaches_a_queued_session",
+        LaunchStage::Queued,
+        Withdraw::DispatcherCancel,
+        "cancelled",
+    );
+}
+
+/// Cancelled between its claim and its provisioning.
+#[test]
+fn the_task_cancel_reaches_a_claimed_session() {
+    withdraw_during_launch(
+        "the_task_cancel_reaches_a_claimed_session",
+        LaunchStage::Claimed,
+        Withdraw::DispatcherCancel,
+        "cancelled",
+    );
+}
+
+/// Cancelled once provisioned, before it is marked `running`.
+#[test]
+fn the_task_cancel_reaches_a_provisioning_session() {
+    withdraw_during_launch(
+        "the_task_cancel_reaches_a_provisioning_session",
+        LaunchStage::Provisioned,
+        Withdraw::DispatcherCancel,
+        "cancelled",
+    );
+}
+
+/// Cancelled while it reads `running` but its agent is not spawned yet.
+#[test]
+fn the_task_cancel_reaches_a_running_session_before_its_agent_starts() {
+    withdraw_during_launch(
+        "the_task_cancel_reaches_a_running_session_before_its_agent_starts",
+        LaunchStage::Starting,
+        Withdraw::DispatcherCancel,
+        "cancelled",
+    );
+}
+
+/// A graceful stop during provisioning is honoured the same way.
+#[test]
+fn the_task_stop_reaches_a_provisioning_session() {
+    withdraw_during_launch(
+        "the_task_stop_reaches_a_provisioning_session",
+        LaunchStage::Provisioned,
+        Withdraw::RestStop,
+        "stopped",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The scheduled-task runner cancels a run's running downstream task
+// ---------------------------------------------------------------------------
+
+/// A schedule launching the slow `triage` profile under `policy`, with
+/// `timeout_secs`; not due (it fires yearly) until a test makes it so. Its id.
+async fn slow_schedule(server: &RunningServer, policy: &str, timeout_secs: Option<u32>) -> String {
+    let (status, created) = post(
+        &server.api("/scheduled-tasks"),
+        &json!({
+            "name": format!("slow-{policy}"),
+            "schedule": {
+                "trigger": { "kind": "cron", "expression": "0 0 1 1 *" },
+                "timezone": "UTC",
+                "jitter_secs": 0,
+            },
+            "target": { "kind": "task", "task_payload_json": launch_of("triage", json!({})) },
+            "concurrency_policy": policy,
+            "timeout_secs": timeout_secs,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    created["id"].as_str().expect("schedule id").to_string()
+}
+
+/// Record a `Running` run of `schedule`, started `age` ago, whose downstream
+/// task is `task_id`; its id.
+///
+/// The runner itself leaves a run's in-flight states as soon as its task is
+/// created (`issues/2026-10-11-a-scheduled-run-leaves-the-in-flight-states-at-dispatch.org`),
+/// so no fire it makes is in flight when the next one comes; the row a run
+/// that stayed in flight would leave is written here, over a task that really
+/// runs.
+async fn seed_running_run(
+    server: &RunningServer,
+    schedule: &str,
+    task_id: &str,
+    age: chrono::Duration,
+) -> String {
+    use ah_domain_types::scheduled_task::{RunState, ScheduledTaskRun};
+    let started = chrono::Utc::now() - age;
+    let run = ScheduledTaskRun {
+        id: uuid::Uuid::now_v7().to_string(),
+        scheduled_task_id: schedule.to_string(),
+        org_id: ORG.to_string(),
+        fire_at: started,
+        started_at: Some(started),
+        ended_at: None,
+        state: RunState::Running,
+        target_session_id: None,
+        target_task_id: Some(task_id.to_string()),
+        error: None,
+        skipped_reason: None,
+        failure_reason: None,
+        metadata_json: None,
+        created_at: started,
+    };
+    ah_local_db::ScheduledTasksStore::new(server.db().pool())
+        .create_run(&run)
+        .await
+        .expect("the in-flight run");
+    run.id
+}
+
+/// A running slow task: its id, its session and its agent's pids.
+async fn running_slow_task(
+    env: &Environment,
+    server: &RunningServer,
+    probe: &HeldLaunch,
+) -> (String, String, Vec<i32>) {
+    let (task_id, session) = launch_slow_triage(env, server).await;
+    assert!(
+        probe.ended_for(&session).await,
+        "the launch started no agent"
+    );
+    wait_until(Duration::from_secs(90), "the agent to run", || async {
+        !slow_agents(env).is_empty()
+    })
+    .await;
+    (task_id, session, slow_agents(env))
+}
+
+/// Wait until `session` is cancelled: the task's own state shows the
+/// runner's cancel.
+async fn wait_cancelled(server: &RunningServer, session: &str) {
+    wait_until(
+        Duration::from_secs(90),
+        "the session to be cancelled",
+        || async { session_status(server, session).await == "cancelled" },
+    )
+    .await;
+}
+
+/// `specs/Scheduled-Tasks.md` § Concurrency policy, verification point 14:
+/// a `Replace` fire cancels the previous run's downstream task through the
+/// task-cancel route — the task's running session is cancelled, not only the run row marked `Replaced`
+/// (`issues/2026-10-11-cancelling-a-scheduled-runs-downstream-task-does-nothing.org`).
+#[test]
+fn a_replace_fire_cancels_the_previous_runs_running_task() {
+    let mut env = Environment::new("a_replace_fire_cancels_the_previous_runs_running_task");
+    runtime().block_on(async {
+        let mut daemon =
+            ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
+        launch_repository(&env.launch_dir());
+        env.resolve_source().await;
+        let probe = HeldLaunch::at(None);
+        let server = start_server_with_probe(
+            env.dir(),
+            &env.materializer_dir(),
+            None,
+            Some(Arc::clone(&probe) as Arc<dyn LaunchProbe>),
+        )
+        .await;
+        env.enroll(&server).await;
+        let (task_id, session, agents) = running_slow_task(&env, &server, &probe).await;
+        env.log.line(format!("previous run's task {task_id}: agents {agents:?}"));
+
+        let schedule = slow_schedule(&server, "Replace", None).await;
+        let previous =
+            seed_running_run(&server, &schedule, &task_id, chrono::Duration::seconds(5)).await;
+        // The next occurrence comes while the previous run is in flight.
+        let store = ah_local_db::ScheduledTasksStore::new(server.db().pool());
+        let mut task = store.get_task(ORG, &schedule).await.expect("read").expect("schedule");
+        task.next_fire_at = Some(chrono::Utc::now());
+        store.update_task(&task).await.expect("make the schedule due");
+
+        wait_cancelled(&server, &session).await;
+        let run = store.get_run(ORG, &previous).await.expect("read").expect("the previous run");
+        env.log.line(format!("previous run: {run:?}"));
+        assert_eq!(
+            run.state,
+            ah_domain_types::scheduled_task::RunState::Replaced
+        );
+        assert_eq!(run.skipped_reason.as_deref(), Some("ConcurrencyReplace"));
+
+        drop(server);
+        daemon.cleanup().expect("daemon cleanup");
+    });
+}
+
+/// `specs/Scheduled-Tasks.md` § Failure surfaces, verification point 26: a
+/// run past its schedule's `timeout_secs` is failed with reason `Timeout`
+/// and its downstream task cancelled — the task's running session is
+/// cancelled
+/// (`issues/2026-10-11-cancelling-a-scheduled-runs-downstream-task-does-nothing.org`).
+#[test]
+fn a_timed_out_run_cancels_its_running_task() {
+    let mut env = Environment::new("a_timed_out_run_cancels_its_running_task");
+    runtime().block_on(async {
+        let mut daemon =
+            ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
+        launch_repository(&env.launch_dir());
+        env.resolve_source().await;
+        let probe = HeldLaunch::at(None);
+        let server = start_server_with_probe(
+            env.dir(),
+            &env.materializer_dir(),
+            None,
+            Some(Arc::clone(&probe) as Arc<dyn LaunchProbe>),
+        )
+        .await;
+        env.enroll(&server).await;
+        let (task_id, session, agents) = running_slow_task(&env, &server, &probe).await;
+        env.log.line(format!("the run's task {task_id}: agents {agents:?}"));
+
+        // Started a minute ago, under a schedule that allows it one second.
+        let schedule = slow_schedule(&server, "Allow", Some(1)).await;
+        let run_id =
+            seed_running_run(&server, &schedule, &task_id, chrono::Duration::seconds(60)).await;
+
+        wait_cancelled(&server, &session).await;
+        let store = ah_local_db::ScheduledTasksStore::new(server.db().pool());
+        let run = store.get_run(ORG, &run_id).await.expect("read").expect("the run");
+        env.log.line(format!("the run: {run:?}"));
+        assert_eq!(run.state, ah_domain_types::scheduled_task::RunState::Failed);
+        assert_eq!(run.failure_reason.as_deref(), Some("Timeout"));
 
         drop(server);
         daemon.cleanup().expect("daemon cleanup");
