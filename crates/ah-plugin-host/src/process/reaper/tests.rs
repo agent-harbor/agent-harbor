@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use super::super::walk::{self, Guard, Walker};
 use super::super::{LaunchError, imp};
 #[cfg(target_os = "linux")]
-use super::serve::cgroup_target_permitted;
+use super::serve::{SETTLE, cgroup_target_permitted};
 use super::*;
 use crate::test_log::{UnitLog, ensure, logged};
 
@@ -302,11 +302,27 @@ fn kill_is_acknowledged_kills_the_tree_and_reports_the_root_exit() {
             // (the root) has exited: the acknowledgement does not wait out
             // the reaper's 2 s settle bound for it. (Generous for a loaded
             // machine: `sh` and `sleep` exit within milliseconds.)
+            //
+            // That shortcut is the provable host's. Behind a restricted
+            // `/proc` there is none: `kill_and_confirm` loops until its
+            // deadline because `verify_dead` can never succeed there --
+            // "the walk's listing is never complete, so the answer is always
+            // 'unconfirmed', even when every member is in fact killed" -- so
+            // the acknowledgement necessarily costs the whole settle bound.
+            // Measured on the Linux runners at 2.004 s against a 1.5 s bound.
+            // Budget that case from SETTLE itself rather than dropping the
+            // assertion, so a reaper that hangs, or that settles more than
+            // once, still fails here.
+            let bound = if provable() {
+                Duration::from_millis(1500)
+            } else {
+                SETTLE + Duration::from_millis(1500)
+            };
             log.line(format!("kill acknowledged after {took:?}"));
             ensure!(
                 log,
-                took < Duration::from_millis(1500),
-                "the acknowledgement waited {took:?} for already exited processes"
+                took < bound,
+                "the acknowledgement waited {took:?} (bound {bound:?}) for already exited processes"
             );
             ensure!(
                 log,

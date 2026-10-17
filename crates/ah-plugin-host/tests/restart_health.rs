@@ -313,16 +313,30 @@ fn rust_plugin_host_restart_generation_and_stable_recovery() {
                 .filter(|(_, _, probe)| *probe)
                 .map(|(_, delay, _)| *delay)
                 .collect();
-            // Two conditions, reported apart: a run that observed too few
-            // probe cool-downs says nothing about the jitter source, and
-            // conflating them reports "jitter varies between restarts" for a
-            // schedule whose delays plainly differ. On the Linux runners this
-            // failed with exactly two delays, 2.5308s and 2.7042s -- not
-            // constant jitter at all, just one probe short.
+            // Two conditions, reported apart: a run with too few probe
+            // cool-downs to compare says nothing about the jitter source,
+            // and conflating the two reports "jitter varies between
+            // restarts" for a schedule whose delays plainly differ.
+            //
+            // Two is the floor because it is what the comparison below
+            // needs, not because the scenario always schedules two. How many
+            // of the five restarts are probes depends on where the crash
+            // episode boundary falls, and that moves with machine load:
+            // `probe == (attempt >= 3)` counts attempts *within an episode*,
+            // and the attempt counter restarts when a new episode begins.
+            // The generation-2 `StaleGenerationResponse` lands in the first
+            // episode on a fast machine (uptime ~100 ms, attempts run 1..5,
+            // three probes) and opens a second one on a loaded CI runner
+            // (uptime ~4 s, attempts 1, 1, 2, 3, 4, two probes). Both are
+            // healthy runs -- `schedule.len() == 5`, the crash-loop raise at
+            // the third crash and the stable recovery all hold either way --
+            // so a test that pins the probe count to either number fails on
+            // the other host. An earlier `>= 3` failed on CI for exactly
+            // this reason.
             check!(
                 log,
-                probe_delays.len() >= 3,
-                "a jitter judgement needs at least three probe cool-downs, got {}: {probe_delays:?}",
+                probe_delays.len() >= 2,
+                "comparing jitter needs at least two probe cool-downs, got {}: {probe_delays:?}",
                 probe_delays.len()
             );
             check!(
