@@ -619,10 +619,62 @@ pub fn preferred_transcript_in_logs_dir(
     logs_dir: &Path,
     mut exists: impl FnMut(&Path) -> bool,
 ) -> Option<PathBuf> {
-    [TRANSCRIPT_FULL_FILE_NAME, TRANSCRIPT_FILE_NAME]
+    transcript_paths_in_logs_dir(logs_dir)
         .into_iter()
-        .map(|name| logs_dir.join(name))
         .find(|candidate| exists(candidate))
+}
+
+/// Both transcript paths of a logs directory in reader precedence order:
+/// `transcript_full.jsonl`, then the lossy `transcript.jsonl`. Not
+/// canonicalized and not checked for existence.
+pub fn transcript_paths_in_logs_dir(logs_dir: &Path) -> [PathBuf; 2] {
+    [
+        logs_dir.join(TRANSCRIPT_FULL_FILE_NAME),
+        logs_dir.join(TRANSCRIPT_FILE_NAME),
+    ]
+}
+
+/// Keep one AntiGravity transcript per conversation from a set of discovered
+/// paths, for readers that consume every path they are handed (one watcher
+/// and one event stream per path).
+///
+/// `agy` writes the same steps to `transcript_full.jsonl` and the lossy
+/// `transcript.jsonl`, so consuming both duplicates every step. Per logs
+/// directory this keeps:
+///
+/// 1. the sibling `is_pinned` accepts (the one a reader already consumes),
+///    when `found` contains it. A pinned source is never switched: the other
+///    file's line offsets differ, so a reader that switched would re-emit
+///    every step already forwarded. If the pinned file is not in `found`, the
+///    conversation is dropped from this round rather than switched;
+/// 2. otherwise the [`preferred_transcript_in_logs_dir`] choice among `found`.
+///
+/// Paths that are not AntiGravity transcripts ([`is_agy_transcript_path`])
+/// pass through unchanged, and the relative order of `found` is kept.
+pub fn keep_one_transcript_per_conversation(
+    found: Vec<PathBuf>,
+    is_pinned: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let found_set = found.iter().cloned().collect::<std::collections::HashSet<_>>();
+    found
+        .into_iter()
+        .filter(|path| {
+            if !is_agy_transcript_path(path) {
+                return true;
+            }
+            let Some(logs_dir) = path.parent() else {
+                return true;
+            };
+            let siblings = transcript_paths_in_logs_dir(logs_dir);
+            let kept = match siblings.iter().find(|sibling| is_pinned(sibling)) {
+                Some(pinned) => Some(pinned.clone()),
+                None => preferred_transcript_in_logs_dir(logs_dir, |candidate| {
+                    found_set.contains(candidate)
+                }),
+            };
+            kept.as_deref() == Some(path.as_path())
+        })
+        .collect()
 }
 
 /// Is `path` the lossy `transcript.jsonl` (by file name)?
@@ -1043,6 +1095,59 @@ mod tests {
         assert_eq!(pick(&[&full]), Some(full.clone()));
         assert_eq!(pick(&[]), None);
         assert!(is_lossy_transcript_path(&lossy) && !is_lossy_transcript_path(&full));
+    }
+
+    /// One transcript per conversation for readers that consume every path:
+    /// the full file when both are present, the lossy file alone as the
+    /// fallback, a pinned sibling never switched, other paths untouched.
+    #[test]
+    fn keep_one_transcript_per_conversation_prefers_full_and_honours_pins() {
+        let both = Path::new("/r/brain/a/.system_generated/logs");
+        let lossy_only = Path::new("/r/brain/b/.system_generated/logs");
+        let both_full = both.join(TRANSCRIPT_FULL_FILE_NAME);
+        let both_lossy = both.join(TRANSCRIPT_FILE_NAME);
+        let only_lossy = lossy_only.join(TRANSCRIPT_FILE_NAME);
+        let unrelated = PathBuf::from("/r/brain/a/.system_generated/logs/chunks.jsonl");
+        let found = vec![
+            both_lossy.clone(),
+            unrelated.clone(),
+            both_full.clone(),
+            only_lossy.clone(),
+        ];
+
+        assert_eq!(
+            keep_one_transcript_per_conversation(found.clone(), |_| false),
+            vec![unrelated.clone(), both_full.clone(), only_lossy.clone()],
+        );
+        assert_eq!(
+            keep_one_transcript_per_conversation(found.clone(), |path| path == both_lossy),
+            vec![both_lossy.clone(), unrelated.clone(), only_lossy.clone()],
+            "a pinned lossy transcript must not be switched to the late full one"
+        );
+        assert_eq!(
+            keep_one_transcript_per_conversation(vec![both_lossy.clone()], |path| path
+                == both_full),
+            Vec::<PathBuf>::new(),
+            "a pinned sibling that vanished must not hand the conversation to the other file"
+        );
+        assert_eq!(
+            transcript_paths_in_logs_dir(both),
+            [both_full.clone(), both_lossy.clone()]
+        );
+    }
+
+    /// The session forker (ah-core, which cannot depend on this crate) names
+    /// an AntiGravity fork after the complete transcript: the writer elides
+    /// nothing, so readers must not treat a fork as a lossy fallback.
+    #[test]
+    fn forked_transcript_is_named_after_the_full_transcript() {
+        assert_eq!(
+            ah_core::session_forker::ANTIGRAVITY_FORK_TRANSCRIPT_FILE_NAME,
+            TRANSCRIPT_FULL_FILE_NAME
+        );
+        let fork = Path::new("/h/.gemini/antigravity-cli/brain/c/.system_generated/logs")
+            .join(ah_core::session_forker::ANTIGRAVITY_FORK_TRANSCRIPT_FILE_NAME);
+        assert!(is_agy_transcript_path(&fork) && !is_lossy_transcript_path(&fork));
     }
 
     #[test]

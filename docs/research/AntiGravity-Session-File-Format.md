@@ -75,6 +75,19 @@ A `transcript_full.jsonl` that appears only after the recorder started tailing
 file rather than switch, because the other file's watcher would replay every
 step already recorded.
 
+The in-VM guest upload (`crates/ah-cli/src/server/in_vm_local_services.rs`,
+`find_vm_native_session_files`) follows the same rules through the shared
+`keep_one_transcript_per_conversation` helper in
+`crates/ah-agents/src/agy_session/source.rs`. Both file names are accepted, and
+each conversation is uploaded once: from `transcript_full.jsonl` when it is
+present, otherwise from `transcript.jsonl`. A transcript whose events the live
+watchers already uploaded is pinned, and the final replay sweep reads that same
+file rather than its sibling. When the sweep runs in the dropped-privilege
+reader child, the parent passes the pinned paths with `--pinned-path`. Every
+path is uploaded as its own event stream, deduplicated by
+`(path, byte offset)`, so uploading both siblings would count every step
+twice.
+
 Write pacing was observed structurally (file metadata and line counts only)
 on 2026-10-17, on the only conversation with transcripts in a local macOS
 `agy` installation (a two-step conversation written 2026-10-15):
@@ -104,6 +117,35 @@ the transcript UUID through that log transition to the project registry. It can
 also use the metadata cache or prompt history when a release writes them; all
 vendor-owned sources that are present must agree. A recent transcript timestamp
 or a model-supplied tool `Cwd` is never accepted as ownership proof.
+
+#### Forks
+
+An AntiGravity fork written by the session forker
+(`crates/ah-core/src/session_forker.rs`) is named `transcript_full.jsonl`.
+The session writer elides nothing, so the fork is a complete transcript, not a
+lossy fallback. Naming it `transcript.jsonl` would make every AH reader report
+it as lossy and `--require-full` refuse it.
+
+The name does not change how `agy` resumes. This was checked on 2026-10-17
+against the strings of the local `agy` 1.3.6 binary (structure only: no session
+was started, and `agy --help` hung under an empty `HOME` the way
+`agy --version` did, so it was killed):
+
+- resuming is by ID. The flag help reads "Resume a previous conversation by
+  ID", the launcher formats `agy --conversation=%s`, and an unknown ID yields
+  "Conversation %s not found, ignoring --conversation flag". No help text
+  describes resuming from a file or directory path.
+- both transcript names appear only as mirrors. They show up in the
+  `<appDataDir>/brain/<conversation-id>/.system_generated/logs/…` paths and in
+  the instructions that tell the model to read `transcript.jsonl` first and
+  then `transcript_full.jsonl` for lines with `truncated_fields`. Nothing points
+  to a resume path that loads a conversation from either file. The trajectory
+  comes from `conversations/<id>.db` (below).
+
+So a fork that carries only a transcript was never resumable by a real `agy`,
+whatever the file is named. A fork that a real `agy` could resume would need a
+`conversations/<id>.db` trajectory, which AH does not write (see "Two
+representations of the same session").
 
 ## Two representations of the same session
 
@@ -451,6 +493,10 @@ confined to one module and gated on a tested-version allowlist.
 - `has_subtrajectory` / `parent_references` model sub-agent trajectories. The
   transcript mirror flattens them into `INVOKE_SUBAGENT` entries, so AH sees the
   dispatch but not the sub-agent's own steps.
+- `AgentLaunchConfig::to_cli_args` passes an AntiGravity fork as
+  `--resume <transcript path>`. The 1.3.6 binary documents only
+  `--conversation <ID>` and `--continue` for resuming, so that spelling is not
+  known to work with a real `agy`.
 - `truncated_fields` marks content elided in `transcript.jsonl`. A session
   converted or forked from it is lossy; prefer `transcript_full.jsonl`, which
   carries the same steps without elision.

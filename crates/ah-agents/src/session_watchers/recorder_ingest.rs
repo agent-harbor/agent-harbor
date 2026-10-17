@@ -684,8 +684,7 @@ fn collapse_antigravity_transcripts(
     reported_late_full: &mut HashSet<PathBuf>,
 ) -> Vec<PathBuf> {
     use crate::agy_session::source::{
-        TRANSCRIPT_FILE_NAME, TRANSCRIPT_FULL_FILE_NAME, is_lossy_transcript_path,
-        preferred_transcript_in_logs_dir,
+        is_lossy_transcript_path, preferred_transcript_in_logs_dir, transcript_paths_in_logs_dir,
     };
 
     let found_set = found.iter().cloned().collect::<HashSet<_>>();
@@ -700,10 +699,7 @@ fn collapse_antigravity_transcripts(
         }
     }
     for logs_dir in logs_dirs {
-        let siblings = [
-            logs_dir.join(TRANSCRIPT_FULL_FILE_NAME),
-            logs_dir.join(TRANSCRIPT_FILE_NAME),
-        ];
+        let siblings = transcript_paths_in_logs_dir(&logs_dir);
         if siblings.iter().any(|sibling| baseline_files.contains(sibling)) {
             continue;
         }

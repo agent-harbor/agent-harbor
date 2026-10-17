@@ -102,6 +102,12 @@ const GROK_SESSIONS_DIR: &str = "sessions";
 const GROK_CHAT_HISTORY_FILE: &str = "chat_history.jsonl";
 
 const GEMINI_DIR: &str = ".gemini";
+
+/// File name of an AntiGravity fork's transcript: the complete transcript
+/// `agy` writes (`transcript_full.jsonl`), because the session writer elides
+/// nothing. Equal to `ah_agents::agy_session::source::TRANSCRIPT_FULL_FILE_NAME`
+/// (asserted by a test in `ah-agents`, which ah-core cannot depend on).
+pub const ANTIGRAVITY_FORK_TRANSCRIPT_FILE_NAME: &str = "transcript_full.jsonl";
 const GEMINI_PROJECTS_FILE: &str = "projects.json";
 const GEMINI_PROJECT_ROOT_FILE: &str = ".project_root";
 
@@ -1519,10 +1525,18 @@ impl SessionForker {
                 return Err(ForkError::UnsupportedAgent(AgentType::Copilot));
             }
             AgentType::AntiGravity => {
-                // agy resumes by conversation id (`--conversation <ID>`) and
-                // reads the transcript from
-                // brain/<id>/.system_generated/logs/transcript.jsonl, so a fork
-                // must materialize at that exact shape to be resumable.
+                // A fork materializes in agy's transcript layout,
+                // brain/<id>/.system_generated/logs/, so AH readers find it
+                // by conversation id. The writer emits every field in full
+                // (no `truncated_fields`), so the fork is named after the
+                // complete transcript, `transcript_full.jsonl`: naming it after
+                // the lossy `transcript.jsonl` would make every AH reader
+                // report the fork as a lossy fallback and `--require-full`
+                // refuse it. The name does not affect `agy` itself: it resumes
+                // by conversation ID (`--conversation <ID>`) from its
+                // authoritative `conversations/<id>.db` store, and writes both
+                // transcripts only as mirrors (see
+                // docs/research/AntiGravity-Session-File-Format.md, "Forks").
                 let conversation_id =
                     fork_session_id.unwrap_or(session_metadata.session_id.as_str());
                 base.join(".gemini")
@@ -1531,7 +1545,7 @@ impl SessionForker {
                     .join(conversation_id)
                     .join(".system_generated")
                     .join("logs")
-                    .join("transcript.jsonl")
+                    .join(ANTIGRAVITY_FORK_TRANSCRIPT_FILE_NAME)
             }
             AgentType::MockAgent => {
                 // Mock agent for testing
