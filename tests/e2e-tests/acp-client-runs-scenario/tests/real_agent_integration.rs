@@ -142,7 +142,7 @@ async fn e2e_m4_claude_code_real_agent_structural_match() -> Result<()> {
             }
 
             // Agent generated its native session file - now compare with our writer
-            let writer = ClaudeCodeSessionWriter::default();
+            let writer = ClaudeCodeSessionWriter::for_forks();
             tracing::info!(
                 "ClaudeCodeSessionWriter file extension: {}",
                 writer.file_extension()
