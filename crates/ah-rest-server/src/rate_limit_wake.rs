@@ -21,6 +21,13 @@
 //!   the session's persisted `associated_account`
 //!   ([`ah_local_db::resume_session_account_affinity`]), so the session
 //!   continues on the **same** account and its warm prompt cache;
+//! - a session whose agent process the daemon did not launch and cannot
+//!   retire — an `ah agent start` in the user's terminal, recorded into the
+//!   daemon ([`AgentProcessOwnership::External`]) — is never resumed into a
+//!   second process: at the reset it goes `Live` again and the continuation is
+//!   delivered into that still-attached process, the same live route a
+//!   follow-up prompt takes; its proxy session kept the account binding, so the
+//!   continued turn runs on the same account;
 //! - once the session is resumed it records `SessionRateLimitWaitCompleted`
 //!   (`resumed_same_account`, or `cancelled` when the account could not be
 //!   kept), which ends the wait for every reader of the durable log.
@@ -32,12 +39,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_domain_types::RateLimitWaitOutcome;
-use ah_local_db::{Database, ParkedRateLimitWait, SessionEventStore, TenantContext, TenantId};
-use ah_rest_api_contract::{DURABLE_ACCOUNT_EVENT_CODEC, SessionDeliverer};
+use ah_local_db::{
+    DORMANT_SESSION_STATUSES, Database, ParkedRateLimitWait, SessionEventStore, TenantContext,
+    TenantId,
+};
+use ah_rest_api_contract::{DURABLE_ACCOUNT_EVENT_CODEC, SessionDeliverer, SessionStatus};
 use tracing::{debug, info, warn};
 
-use crate::dependencies::TaskController;
+use crate::dependencies::{AgentProcessOwnership, TaskController};
 use crate::models::SessionStore;
+
+/// The `Live` status a terminal-owned parked session returns to at its reset.
+const LIVE_STATUS: &str = "running";
 
 /// How often the worker looks for parked sessions.
 pub const RATE_LIMIT_WAKE_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -155,6 +168,50 @@ impl RateLimitWakeWorker {
                 return;
             }
         };
+        let tenant = match TenantId::new(parked.org_id.clone()) {
+            Ok(org) => TenantContext::new(org),
+            Err(error) => {
+                warn!(session_id, %error, "parked session has an invalid organization id");
+                report.failed.push(session_id.to_string());
+                return;
+            }
+        };
+        let store = ah_local_db::SessionStore::for_database(&self.database, &tenant);
+
+        // A live agent process the daemon did not launch (an `ah agent start`
+        // in the user's terminal, recorded into the daemon) is still attached:
+        // its parked turn ended on the 429 and it is idle. Resuming the
+        // `Dormant` session would launch a second process for the same
+        // session, so the session goes `Live` again and the continuation is
+        // delivered into that process. Its proxy session still carries the
+        // account binding, so the continued turn runs on the same account.
+        let ownership = match &self.controller {
+            Some(controller) => controller.agent_process_ownership(session_id).await,
+            None => AgentProcessOwnership::NotRunning,
+        };
+        let mut reactivated = false;
+        let status = if ownership == AgentProcessOwnership::External {
+            match store
+                .compare_and_set_status(session_id, DORMANT_SESSION_STATUSES, LIVE_STATUS)
+                .await
+            {
+                Ok(true) => {
+                    reactivated = true;
+                    SessionStatus::Running
+                }
+                // No longer `Dormant` (it went live on its own); route on
+                // whatever it is now.
+                Ok(false) => status,
+                Err(error) => {
+                    warn!(session_id, %error, "could not reactivate a terminal-owned parked session");
+                    report.failed.push(session_id.to_string());
+                    return;
+                }
+            }
+        } else {
+            status
+        };
+
         let message = wake_message(&parked.wait.account);
         if let Err(error) = crate::session_delivery::deliver_to_session(
             self.session_store.clone(),
@@ -167,22 +224,23 @@ impl RateLimitWakeWorker {
         )
         .await
         {
+            if reactivated {
+                // Keep it parked and due, so the next pass retries (and
+                // resumes it if the terminal process has gone by then).
+                if let Err(error) =
+                    store.compare_and_set_status(session_id, &[LIVE_STATUS], &parked.status).await
+                {
+                    warn!(session_id, %error, "could not return a session to Dormant after a failed wake-up");
+                }
+            }
             warn!(session_id, %error, "could not resume a session at its rate-limit reset; retrying");
             report.failed.push(session_id.to_string());
             return;
         }
 
         // The continuation re-bound the persisted account (RAR4); a session
-        // that could not keep it was switched inside its policy on resume.
-        let tenant = match TenantId::new(parked.org_id.clone()) {
-            Ok(org) => TenantContext::new(org),
-            Err(error) => {
-                warn!(session_id, %error, "parked session has an invalid organization id");
-                report.failed.push(session_id.to_string());
-                return;
-            }
-        };
-        let store = ah_local_db::SessionStore::for_database(&self.database, &tenant);
+        // that could not keep it was switched inside its policy on resume. A
+        // continuation pushed into a live process kept its binding.
         let bound = match store.account_affinity(session_id).await {
             Ok(affinity) => affinity.and_then(|affinity| affinity.associated_account),
             Err(error) => {
@@ -269,13 +327,26 @@ mod tests {
     };
     use async_trait::async_trait;
 
-    /// A controller that owns a live process per session and consumes
-    /// structured continuations, recording what the worker asked of it.
+    /// A controller with a live process per session that consumes structured
+    /// continuations, recording what the worker asked of it. The process is
+    /// daemon-managed (retired by `park_task`, after which nothing runs) or,
+    /// with `external`, a terminal launch recorded into the daemon that the
+    /// controller cannot retire and that stays attached.
     #[derive(Default)]
     struct ParkingController {
+        external: bool,
         parked: Mutex<Vec<String>>,
         resumed: Mutex<Vec<String>>,
         delivered: Mutex<Vec<(String, String)>>,
+    }
+
+    impl ParkingController {
+        fn terminal_owned() -> Self {
+            Self {
+                external: true,
+                ..Self::default()
+            }
+        }
     }
 
     #[async_trait]
@@ -293,7 +364,17 @@ mod tests {
             let mut parked = self.parked.lock().unwrap();
             let first = !parked.iter().any(|id| id == session_id);
             parked.push(session_id.to_string());
-            Ok(first)
+            Ok(first && !self.external)
+        }
+
+        async fn agent_process_ownership(&self, session_id: &str) -> AgentProcessOwnership {
+            if self.external {
+                AgentProcessOwnership::External
+            } else if self.parked.lock().unwrap().iter().any(|id| id == session_id) {
+                AgentProcessOwnership::NotRunning
+            } else {
+                AgentProcessOwnership::DaemonManaged
+            }
         }
 
         async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
@@ -371,12 +452,12 @@ mod tests {
         }
     }
 
-    /// A session the proxy parked until its account's reset: the worker
-    /// keeps it `Dormant` (retiring its live process) until the reset, then
-    /// resumes it through `Session::deliver` on the same account and ends the
-    /// wait-out.
-    #[tokio::test]
-    async fn parked_session_is_kept_dormant_then_woken_on_the_same_account_at_reset() {
+    const ACCOUNT: &str = "company-a-primary";
+    const RESET_AT_MS: u64 = 1_760_000_600_000;
+
+    /// A running session bound to [`ACCOUNT`] that the proxy parked until
+    /// [`RESET_AT_MS`], in a real SQLite store.
+    async fn parked_session() -> (Arc<Database>, Arc<dyn SessionStore>, String) {
         let database = Arc::new(Database::open_in_memory().await.unwrap());
         let rest_store: Arc<dyn SessionStore> =
             Arc::new(DatabaseSessionStore::new(database.clone()));
@@ -389,14 +470,13 @@ mod tests {
         let store = ah_local_db::SessionStore::for_database(&database, &tenant);
         let mut affinity = SessionAccountAffinity::default();
         affinity.bind(
-            "company-a-primary",
+            ACCOUNT,
             Some("anthropic".to_string()),
             AccountLineageReason::Initial,
             1,
         );
         store.record_account_affinity(&session_id, &affinity).await.unwrap();
         let events = SessionEventStore::for_database(&database, tenant.org_id().as_str());
-        let reset_at_ms = 1_760_000_600_000;
         assert!(
             ah_local_db::park_session_for_rate_limit(
                 &store,
@@ -404,19 +484,56 @@ mod tests {
                 DURABLE_ACCOUNT_EVENT_CODEC,
                 &session_id,
                 &SessionAccountEvent::SessionWaitingForRateLimitReset {
-                    account: "company-a-primary".to_string(),
+                    account: ACCOUNT.to_string(),
                     provider: Some("anthropic".to_string()),
                     limit_window: Some("5h".to_string()),
-                    reset_at_ms,
+                    reset_at_ms: RESET_AT_MS,
                     wait_seconds: 600,
                     mode: RateLimitWaitMode::ParkDormant,
                 },
-                reset_at_ms - 600_000,
+                RESET_AT_MS - 600_000,
             )
             .await
             .unwrap(),
             "the park moved the live session Dormant"
         );
+        (database, rest_store, session_id)
+    }
+
+    /// The `SessionRateLimitWaitCompleted` events in the session's durable log.
+    async fn wait_completions(
+        database: &Database,
+        session_id: &str,
+    ) -> Vec<(String, RateLimitWaitOutcome)> {
+        let tenant = TenantContext::default();
+        let events = SessionEventStore::for_database(database, tenant.org_id().as_str());
+        let mut completions = Vec::new();
+        for row in events.read_after(session_id, 0).await.unwrap() {
+            let Some(payload) = row.payload.as_deref() else {
+                continue;
+            };
+            if let Ok(Some((
+                SessionAccountEvent::SessionRateLimitWaitCompleted { account, outcome },
+                _,
+            ))) = (DURABLE_ACCOUNT_EVENT_CODEC.decode)(payload)
+            {
+                completions.push((account, outcome));
+            }
+        }
+        completions
+    }
+
+    /// A daemon-managed session the proxy parked until its account's reset:
+    /// the worker keeps it `Dormant` (retiring its live process) until the
+    /// reset, then resumes it through `Session::deliver` — a continuation
+    /// launch — on the same account and ends the wait-out.
+    #[tokio::test]
+    async fn parked_session_is_kept_dormant_then_woken_on_the_same_account_at_reset() {
+        let (database, rest_store, session_id) = parked_session().await;
+        let tenant = TenantContext::default();
+        let store = ah_local_db::SessionStore::for_database(&database, &tenant);
+        let events = SessionEventStore::for_database(&database, tenant.org_id().as_str());
+        let reset_at_ms = RESET_AT_MS;
 
         let controller = Arc::new(ParkingController::default());
         let worker = RateLimitWakeWorker::new(
@@ -470,5 +587,89 @@ mod tests {
             worker.tick(reset_at_ms + 60_000).await,
             RateLimitWakeReport::default()
         );
+        assert_eq!(
+            wait_completions(&database, &session_id).await,
+            vec![(
+                ACCOUNT.to_string(),
+                RateLimitWaitOutcome::ResumedSameAccount
+            )]
+        );
+    }
+
+    /// A parked session whose agent runs in the user's terminal (recorded into
+    /// the daemon, so the executor cannot retire it): the worker never starts a
+    /// second process for it. At the reset the session goes `Live` again and
+    /// the continuation is delivered into the still-attached process, on the
+    /// same account, ending the wait-out.
+    #[tokio::test]
+    async fn terminal_owned_parked_session_is_woken_in_place_without_a_second_process() {
+        let (database, rest_store, session_id) = parked_session().await;
+        let tenant = TenantContext::default();
+        let store = ah_local_db::SessionStore::for_database(&database, &tenant);
+        let events = SessionEventStore::for_database(&database, tenant.org_id().as_str());
+
+        let controller = Arc::new(ParkingController::terminal_owned());
+        let worker = RateLimitWakeWorker::new(
+            database.clone(),
+            rest_store.clone(),
+            Some(controller.clone()),
+        );
+
+        // Before the reset: nothing the daemon could retire, nothing delivered.
+        let report = worker.tick(RESET_AT_MS - 1).await;
+        assert!(report.retired.is_empty());
+        assert!(report.woken.is_empty());
+        assert!(controller.delivered.lock().unwrap().is_empty());
+        assert_eq!(
+            rest_store.get_session(&session_id).await.unwrap().unwrap().session.status,
+            SessionStatus::Paused
+        );
+
+        // At the reset: delivered into the live terminal process, no
+        // continuation launched.
+        let report = worker.tick(RESET_AT_MS).await;
+        assert_eq!(
+            report.woken,
+            vec![(session_id.clone(), RateLimitWaitOutcome::ResumedSameAccount)]
+        );
+        assert!(report.failed.is_empty());
+        assert!(
+            controller.resumed.lock().unwrap().is_empty(),
+            "no second agent process was launched for the terminal-owned session"
+        );
+        assert_eq!(
+            controller.delivered.lock().unwrap().clone(),
+            vec![(session_id.clone(), wake_message(ACCOUNT))]
+        );
+        assert_eq!(
+            rest_store.get_session(&session_id).await.unwrap().unwrap().session.status,
+            SessionStatus::Running
+        );
+        assert_eq!(
+            store.get(&session_id).await.unwrap().unwrap().associated_account.as_deref(),
+            Some(ACCOUNT)
+        );
+        assert!(
+            ah_local_db::active_rate_limit_wait(&events, DURABLE_ACCOUNT_EVENT_CODEC, &session_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the wake-up ended the wait-out"
+        );
+        assert_eq!(
+            wait_completions(&database, &session_id).await,
+            vec![(
+                ACCOUNT.to_string(),
+                RateLimitWaitOutcome::ResumedSameAccount
+            )]
+        );
+
+        // Nothing is left to wake, and still only the one process.
+        assert_eq!(
+            worker.tick(RESET_AT_MS + 60_000).await,
+            RateLimitWakeReport::default()
+        );
+        assert!(controller.resumed.lock().unwrap().is_empty());
+        assert_eq!(controller.delivered.lock().unwrap().len(), 1);
     }
 }
