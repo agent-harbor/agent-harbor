@@ -1001,6 +1001,9 @@ pub async fn handle_session_command(
                 print_json_value(value)
             } else {
                 let mut rendered = format_session_detail(&response.session);
+                rendered.push_str(&format_session_account_affinity(
+                    response.account_affinity.as_ref(),
+                ));
                 rendered.push_str(&format_session_child_count(
                     &args.session_id,
                     children.as_ref().map(Vec::len),
@@ -3990,6 +3993,68 @@ async fn handle_session_children(
 /// tells them the question was asked and answered. `None` means the child
 /// listing itself failed, which is reported as unknown rather than as zero —
 /// a count the command could not compute must not be printed as a fact.
+/// The session's account affinity (`RAR6`) for `ah session show`: the account
+/// it is bound to, the switches that got it there, and any live rate-limit
+/// wait. Empty when the server reported none, so a session on ambient
+/// credentials prints nothing rather than an empty heading.
+fn format_session_account_affinity(
+    affinity: Option<&ah_rest_api_contract::SessionAccountAffinity>,
+) -> String {
+    let Some(affinity) = affinity else {
+        return String::new();
+    };
+    let mut out = String::new();
+    if let Some(account) = &affinity.associated_account {
+        out.push_str(&format!("Bound account: {account}\n"));
+    }
+    if !affinity.effective_allowed_accounts.is_empty() {
+        out.push_str(&format!(
+            "  permitted:   {}\n",
+            affinity.effective_allowed_accounts.join(", ")
+        ));
+    }
+    if affinity.account_lineage.len() > 1 {
+        // One entry is the launch binding, not a switch; a trail only means
+        // something once the session has moved.
+        let trail: Vec<String> = affinity
+            .account_lineage
+            .iter()
+            .map(|step| match &step.reason {
+                Some(reason) => format!("{} ({reason})", step.account),
+                None => step.account.clone(),
+            })
+            .collect();
+        out.push_str(&format!("  switched:    {}\n", trail.join(" -> ")));
+    }
+    if let Some(wait) = &affinity.rate_limit_wait {
+        out.push_str(&format!(
+            "Rate limit:    waiting on {} for {} (resets at {} ms)\n",
+            wait.account,
+            format_remaining_wait(wait.remaining_seconds),
+            wait.reset_at_ms
+        ));
+    }
+    out
+}
+
+/// A countdown, rendered so hours read as hours.
+///
+/// The 5-hour limit means `remaining` is routinely hours, and the only
+/// existing duration formatter (`ah-tui`'s `format_duration`) measures
+/// *elapsed* time and would print four hours as `252m 0s`.
+fn format_remaining_wait(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let secs = seconds % 60;
+    if hours > 0 {
+        format!("{hours}h {minutes:02}m")
+    } else if minutes > 0 {
+        format!("{minutes}m {secs:02}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
 fn format_session_child_count(session_id: &str, children: Option<usize>) -> String {
     match children {
         Some(0) => "Children:  0\n".to_string(),
