@@ -26,762 +26,19 @@
 //!   `CONNECT` is proven not to have dialed it.
 //!
 //! The device tokens are throwaway test values listed (as SHA-256 digests) in
-//! a static token file; nothing here touches a real credential.
+//! a static token file; nothing here touches a real credential. Since M2 a
+//! forwarded request must name a capture session, so the requests that reach
+//! the provider open one first; the proxy host's registry is a temporary
+//! `ah-credentials` registry holding fake keys (the injection itself is
+//! verified in `tests/remote_injection.rs`). The fixtures live in
+//! `tests/support/remote_proxy.rs`.
 
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+#[path = "support/remote_proxy.rs"]
+mod support;
 
-use llm_api_proxy::mitm::{GeneratedCa, generate_ca, issue_server_certificate};
-use llm_api_proxy::remote::DeviceToken;
+use llm_api_proxy::mitm::GeneratedCa;
 use llm_api_proxy::remote::ca as remote_ca;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
-use tokio::time::{Duration, sleep, timeout};
-use tokio_rustls::rustls::{
-    ClientConfig, RootCertStore, ServerConfig,
-    crypto::aws_lc_rs,
-    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
-};
-use tokio_rustls::{TlsAcceptor, TlsConnector};
-
-const PROVIDER_HOST: &str = "api.anthropic.com";
-const PUBLIC_NAME: &str = "localhost";
-const VALID_TOKEN: &str = "ahpx_test_valid_device_token_0001";
-const UNKNOWN_TOKEN: &str = "ahpx_test_unknown_device_token_0002";
-const DEVICE_ID: &str = "test-device-1";
-const PROVIDER_BODY: &str = r#"{"ok":true,"source":"simulated-provider"}"#;
-const STEP_TIMEOUT: Duration = Duration::from_secs(30);
-
-// ---------------------------------------------------------------------------
-// Test log
-// ---------------------------------------------------------------------------
-
-/// Per-test log file (AGENTS.md: every test writes a unique log; failures
-/// name the file instead of flooding the console).
-struct TestLog {
-    path: PathBuf,
-    file: std::fs::File,
-}
-
-impl TestLog {
-    fn new(test: &str) -> Self {
-        let dir = std::env::temp_dir().join("ah-serve-remote-tests");
-        std::fs::create_dir_all(&dir).expect("create test log dir");
-        let path = dir.join(format!("{test}-{}.log", std::process::id()));
-        let file = std::fs::File::create(&path).expect("create test log");
-        Self { path, file }
-    }
-
-    fn line(&mut self, text: impl AsRef<str>) {
-        use std::io::Write as _;
-        let _ = writeln!(self.file, "{}", text.as_ref());
-    }
-
-    #[track_caller]
-    fn check(&mut self, condition: bool, message: impl AsRef<str>) {
-        if condition {
-            self.line(format!("ok: {}", message.as_ref()));
-        } else {
-            self.fail(message);
-        }
-    }
-
-    #[track_caller]
-    fn fail(&mut self, message: impl AsRef<str>) -> ! {
-        self.line(format!("FAILURE: {}", message.as_ref()));
-        let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
-        panic!(
-            "{} (full log: {}, {size} bytes)",
-            message.as_ref(),
-            self.path.display()
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Simulated provider and decoy
-// ---------------------------------------------------------------------------
-
-#[derive(Debug)]
-struct ObservedRequest {
-    head: String,
-    body: Vec<u8>,
-}
-
-impl ObservedRequest {
-    fn request_line(&self) -> &str {
-        self.head.lines().next().unwrap_or("")
-    }
-
-    fn has_header(&self, name: &str) -> bool {
-        self.head.lines().skip(1).any(|line| {
-            line.split_once(':')
-                .is_some_and(|(header, _)| header.trim().eq_ignore_ascii_case(name))
-        })
-    }
-}
-
-/// Read one HTTP/1.1 request (head and `content-length` body).
-async fn read_request<S>(stream: &mut S) -> Option<(String, Vec<u8>)>
-where
-    S: AsyncRead + Unpin,
-{
-    let mut buffer = Vec::new();
-    let mut chunk = [0_u8; 4096];
-    let head_end = loop {
-        let read = stream.read(&mut chunk).await.ok()?;
-        if read == 0 {
-            return None;
-        }
-        buffer.extend_from_slice(&chunk[..read]);
-        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-            break position;
-        }
-    };
-    let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
-    let length = head
-        .lines()
-        .filter_map(|line| line.split_once(':'))
-        .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    let mut body = buffer[head_end + 4..].to_vec();
-    while body.len() < length {
-        let read = stream.read(&mut chunk).await.ok()?;
-        if read == 0 {
-            return None;
-        }
-        body.extend_from_slice(&chunk[..read]);
-    }
-    body.truncate(length);
-    Some((head, body))
-}
-
-/// Loopback HTTPS provider simulator that counts accepted TCP connections.
-struct ProviderSim {
-    addr: SocketAddr,
-    ca_path: PathBuf,
-    accepted: Arc<AtomicUsize>,
-    requests: mpsc::UnboundedReceiver<ObservedRequest>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for ProviderSim {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl ProviderSim {
-    async fn start(dir: &Path) -> Self {
-        let ca = generate_ca("agent-harbor-test-provider-ca").expect("provider CA");
-        let leaf = issue_server_certificate(&ca.cert_pem, &ca.key_pem, &["localhost".to_string()])
-            .expect("provider leaf");
-        let ca_path = dir.join("provider-ca.pem");
-        std::fs::write(&ca_path, ca.cert_pem.as_bytes()).expect("write provider CA");
-        let tls = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("provider TLS versions")
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![
-                    CertificateDer::from(leaf.cert_der),
-                    CertificateDer::from(ca.cert_der),
-                ],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_der)),
-            )
-            .expect("provider TLS config");
-        let acceptor = TlsAcceptor::from(Arc::new(tls));
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind provider");
-        let addr = listener.local_addr().expect("provider addr");
-        let accepted = Arc::new(AtomicUsize::new(0));
-        let (tx, requests) = mpsc::unbounded_channel();
-        let counter = accepted.clone();
-        let task = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    return;
-                };
-                counter.fetch_add(1, Ordering::SeqCst);
-                let acceptor = acceptor.clone();
-                let tx = tx.clone();
-                tokio::spawn(async move {
-                    let Ok(mut stream) = acceptor.accept(stream).await else {
-                        return;
-                    };
-                    let Some((head, body)) = read_request(&mut stream).await else {
-                        return;
-                    };
-                    let _ = tx.send(ObservedRequest { head, body });
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{PROVIDER_BODY}",
-                        PROVIDER_BODY.len()
-                    );
-                    let _ = stream.write_all(response.as_bytes()).await;
-                    let _ = stream.shutdown().await;
-                });
-            }
-        });
-        Self {
-            addr,
-            ca_path,
-            accepted,
-            requests,
-            task,
-        }
-    }
-
-    fn accepted(&self) -> usize {
-        self.accepted.load(Ordering::SeqCst)
-    }
-
-    fn route_arg(&self) -> String {
-        format!("{PROVIDER_HOST}=https://localhost:{}", self.addr.port())
-    }
-
-    async fn next_request(&mut self, log: &mut TestLog) -> ObservedRequest {
-        match timeout(STEP_TIMEOUT, self.requests.recv()).await {
-            Ok(Some(request)) => {
-                log.line(format!("provider saw: {}", request.request_line()));
-                request
-            }
-            _ => log.fail("the simulated provider received no request"),
-        }
-    }
-}
-
-/// Loopback TCP listener outside the route table; counts accepted connections.
-struct Decoy {
-    addr: SocketAddr,
-    accepted: Arc<AtomicUsize>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for Decoy {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl Decoy {
-    async fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind decoy");
-        let addr = listener.local_addr().expect("decoy addr");
-        let accepted = Arc::new(AtomicUsize::new(0));
-        let counter = accepted.clone();
-        let task = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                counter.fetch_add(1, Ordering::SeqCst);
-                let _ = stream.write_all(b"decoy").await;
-            }
-        });
-        Self {
-            addr,
-            accepted,
-            task,
-        }
-    }
-
-    fn accepted(&self) -> usize {
-        self.accepted.load(Ordering::SeqCst)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The proxy process
-// ---------------------------------------------------------------------------
-
-/// Everything a test needs to (re)start a proxy on one state directory.
-struct ProxySetup {
-    work: PathBuf,
-    state_dir: PathBuf,
-    tokens_file: PathBuf,
-    routes: Vec<String>,
-    upstream_ca: Option<PathBuf>,
-}
-
-impl ProxySetup {
-    fn new(work: &Path) -> Self {
-        let tokens_file = work.join("device-tokens");
-        std::fs::write(
-            &tokens_file,
-            format!(
-                "# throwaway test token\n{} {DEVICE_ID}\n",
-                DeviceToken::new(VALID_TOKEN).sha256_hex()
-            ),
-        )
-        .expect("write token file");
-        Self {
-            work: work.to_path_buf(),
-            // Not created up front: serve-remote creates it.
-            state_dir: work.join("state"),
-            tokens_file,
-            routes: Vec::new(),
-            upstream_ca: None,
-        }
-    }
-
-    fn with_provider(mut self, provider: &ProviderSim) -> Self {
-        self.routes.push(provider.route_arg());
-        self.upstream_ca = Some(provider.ca_path.clone());
-        self
-    }
-
-    fn ca_pem(&self) -> String {
-        std::fs::read_to_string(self.state_dir.join("ca.pem")).expect("read ca.pem")
-    }
-
-    fn key_pem(&self) -> String {
-        std::fs::read_to_string(self.state_dir.join("ca-key.pem")).expect("read ca-key.pem")
-    }
-
-    async fn start(&self, log: &mut TestLog, run: &str) -> ProxyProcess {
-        let stdout_path = self.work.join(format!("proxy-{run}.stdout"));
-        let stderr_path = self.work.join(format!("proxy-{run}.stderr"));
-        let mut command = Command::new(env!("CARGO_BIN_EXE_llm-api-proxy"));
-        command
-            .arg("serve-remote")
-            .args(["--listen", "127.0.0.1:0"])
-            .arg("--state-dir")
-            .arg(&self.state_dir)
-            .args(["--public-name", PUBLIC_NAME])
-            .arg("--device-tokens")
-            .arg(&self.tokens_file);
-        for route in &self.routes {
-            command.args(["--route", route]);
-        }
-        if let Some(ca) = &self.upstream_ca {
-            command.arg("--upstream-ca-cert").arg(ca);
-        }
-        // Maximum verbosity, so the key-material scan covers every log line.
-        command
-            .env("RUST_LOG", "trace")
-            .stdin(Stdio::null())
-            .stdout(std::fs::File::create(&stdout_path).expect("stdout file"))
-            .stderr(std::fs::File::create(&stderr_path).expect("stderr file"));
-        let child = command.spawn().expect("spawn serve-remote");
-        let mut process = ProxyProcess {
-            child,
-            stdout_path,
-            stderr_path,
-            addr: None,
-            ca_sha256: String::new(),
-        };
-        process.wait_ready(log).await;
-        process
-    }
-
-    /// `serve-remote rotate-ca` on this state directory.
-    fn rotate_ca(&self, log: &mut TestLog) {
-        let output = Command::new(env!("CARGO_BIN_EXE_llm-api-proxy"))
-            .args(["serve-remote", "rotate-ca", "--state-dir"])
-            .arg(&self.state_dir)
-            .args(["--public-name", PUBLIC_NAME])
-            .output()
-            .expect("run rotate-ca");
-        log.line(format!(
-            "rotate-ca: {} stdout={} stderr={}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ));
-        log.check(output.status.success(), "rotate-ca exits successfully");
-    }
-}
-
-struct ProxyProcess {
-    child: Child,
-    stdout_path: PathBuf,
-    stderr_path: PathBuf,
-    addr: Option<SocketAddr>,
-    ca_sha256: String,
-}
-
-impl Drop for ProxyProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl ProxyProcess {
-    async fn wait_ready(&mut self, log: &mut TestLog) {
-        const MARKER: &str = "serve-remote listening on ";
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-        loop {
-            let stdout = std::fs::read_to_string(&self.stdout_path).unwrap_or_default();
-            if let Some(line) = stdout.lines().find(|line| line.contains(MARKER)) {
-                let rest = &line[line.find(MARKER).expect("marker") + MARKER.len()..];
-                let mut parts = rest.split_whitespace();
-                let addr = parts.next().and_then(|addr| addr.parse().ok());
-                let sha = parts
-                    .next()
-                    .and_then(|field| field.strip_prefix("ca_sha256="))
-                    .unwrap_or_default();
-                log.line(format!("proxy ready: {line}"));
-                self.addr = addr;
-                self.ca_sha256 = sha.to_string();
-                if self.addr.is_none() {
-                    log.fail(format!("cannot parse the ready line {line:?}"));
-                }
-                return;
-            }
-            if let Ok(Some(status)) = self.child.try_wait() {
-                log.line(format!(
-                    "stderr: {}",
-                    std::fs::read_to_string(&self.stderr_path).unwrap_or_default()
-                ));
-                log.fail(format!("serve-remote exited before it was ready: {status}"));
-            }
-            if tokio::time::Instant::now() > deadline {
-                log.fail("serve-remote did not report readiness within 60s");
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-    }
-
-    fn addr(&self) -> SocketAddr {
-        self.addr.expect("proxy address")
-    }
-
-    /// Everything the process wrote so far.
-    fn output(&self) -> String {
-        format!(
-            "{}\n{}",
-            std::fs::read_to_string(&self.stdout_path).unwrap_or_default(),
-            std::fs::read_to_string(&self.stderr_path).unwrap_or_default()
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Clients
-// ---------------------------------------------------------------------------
-
-fn client_config(ca_pem: &str) -> Arc<ClientConfig> {
-    client_config_with_alpn(ca_pem, b"http/1.1")
-}
-
-fn client_config_with_alpn(ca_pem: &str, alpn: &[u8]) -> Arc<ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    for cert in rustls_pemfile::certs(&mut ca_pem.as_bytes()) {
-        roots.add(cert.expect("CA PEM")).expect("add root");
-    }
-    let mut config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()
-        .expect("client TLS versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![alpn.to_vec()];
-    Arc::new(config)
-}
-
-/// TLS to the proxy listener, trusting only `ca_pem`, as `localhost`.
-async fn listener_tls(
-    addr: SocketAddr,
-    ca_pem: &str,
-) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let tcp = TcpStream::connect(addr).await?;
-    TlsConnector::from(client_config(ca_pem))
-        .connect(ServerName::try_from(PUBLIC_NAME).expect("server name"), tcp)
-        .await
-}
-
-#[derive(Debug)]
-struct HttpResponse {
-    status: u16,
-    head: String,
-    body: Vec<u8>,
-}
-
-impl HttpResponse {
-    fn body_text(&self) -> String {
-        String::from_utf8_lossy(&self.body).into_owned()
-    }
-}
-
-/// Write `request`, read until the peer closes, and parse the response.
-async fn exchange<S>(stream: &mut S, request: &[u8]) -> HttpResponse
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    stream.write_all(request).await.expect("write request");
-    stream.flush().await.expect("flush request");
-    let mut raw = Vec::new();
-    let mut chunk = [0_u8; 8192];
-    loop {
-        match timeout(STEP_TIMEOUT, stream.read(&mut chunk))
-            .await
-            .expect("response timed out")
-        {
-            Ok(0) => break,
-            Ok(read) => raw.extend_from_slice(&chunk[..read]),
-            // A peer that closes without close_notify still delivered its bytes.
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(error) => panic!("read response: {error}"),
-        }
-    }
-    parse_response(&raw)
-}
-
-fn parse_response(raw: &[u8]) -> HttpResponse {
-    let end = raw
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .unwrap_or_else(|| panic!("no response head in {:?}", String::from_utf8_lossy(raw)));
-    let head = String::from_utf8_lossy(&raw[..end]).into_owned();
-    let status = head
-        .split_whitespace()
-        .nth(1)
-        .and_then(|status| status.parse().ok())
-        .expect("status code");
-    let mut body = raw[end + 4..].to_vec();
-    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        body = dechunk(&body);
-    }
-    HttpResponse { status, head, body }
-}
-
-fn dechunk(mut input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    loop {
-        let Some(line_end) = input.windows(2).position(|window| window == b"\r\n") else {
-            return out;
-        };
-        let size = usize::from_str_radix(
-            std::str::from_utf8(&input[..line_end]).expect("chunk size").trim(),
-            16,
-        )
-        .expect("chunk size hex");
-        input = &input[line_end + 2..];
-        if size == 0 {
-            return out;
-        }
-        out.extend_from_slice(&input[..size]);
-        input = &input[size + 2..];
-    }
-}
-
-/// One request over a fresh TLS connection to the listener.
-async fn fetch(addr: SocketAddr, ca_pem: &str, request: &str) -> HttpResponse {
-    let mut tls = listener_tls(addr, ca_pem).await.expect("TLS to listener");
-    exchange(&mut tls, request.as_bytes()).await
-}
-
-fn get(path: &str, auth: Option<&str>) -> String {
-    let auth = auth
-        .map(|value| format!("Proxy-Authorization: {value}\r\n"))
-        .unwrap_or_default();
-    format!("GET {path} HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\n{auth}\r\n")
-}
-
-fn post(path: &str, auth: Option<&str>, body: &str) -> String {
-    let auth = auth
-        .map(|value| format!("Proxy-Authorization: {value}\r\n"))
-        .unwrap_or_default();
-    format!(
-        "POST {path} HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\ncontent-type: application/json\r\nx-test-header: preserved\r\n{auth}content-length: {}\r\n\r\n{body}",
-        body.len()
-    )
-}
-
-fn bearer(token: &str) -> String {
-    format!("Bearer {token}")
-}
-
-/// Send `CONNECT target` over TLS to the listener. Returns the response head
-/// and, on `200`, the open tunnel.
-async fn connect_tunnel(
-    addr: SocketAddr,
-    ca_pem: &str,
-    target: &str,
-    auth: Option<&str>,
-) -> (
-    u16,
-    String,
-    Option<tokio_rustls::client::TlsStream<TcpStream>>,
-) {
-    let mut tls = listener_tls(addr, ca_pem).await.expect("TLS to listener");
-    let auth = auth
-        .map(|value| format!("Proxy-Authorization: {value}\r\n"))
-        .unwrap_or_default();
-    tls.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{auth}\r\n").as_bytes())
-        .await
-        .expect("write CONNECT");
-    tls.flush().await.expect("flush CONNECT");
-    // Read the head byte by byte so no tunnel bytes are consumed.
-    let mut head = Vec::new();
-    let mut byte = [0_u8; 1];
-    while !head.ends_with(b"\r\n\r\n") {
-        match timeout(STEP_TIMEOUT, tls.read(&mut byte))
-            .await
-            .expect("CONNECT response timed out")
-        {
-            Ok(1) => head.push(byte[0]),
-            _ => break,
-        }
-    }
-    let head = String::from_utf8_lossy(&head).into_owned();
-    let status = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-    (status, head, (status == 200).then_some(tls))
-}
-
-/// TLS through an open tunnel to `host`, trusting only `ca_pem`.
-async fn tunnel_tls<S>(
-    tunnel: S,
-    ca_pem: &str,
-    host: &str,
-) -> std::io::Result<tokio_rustls::client::TlsStream<S>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    TlsConnector::from(client_config(ca_pem))
-        .connect(
-            ServerName::try_from(host.to_string()).expect("server name"),
-            tunnel,
-        )
-        .await
-}
-
-fn intercepted_post(body: &str) -> String {
-    intercepted_post_to(PROVIDER_HOST, "/v1/messages", body)
-}
-
-fn intercepted_post_to(host: &str, target: &str, body: &str) -> String {
-    format!(
-        "POST {target} HTTP/1.1\r\nHost: {host}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
-        body.len()
-    )
-}
-
-/// Like [`exchange`], but `None` when the peer closes or fails without
-/// sending a response head (a refused connection).
-async fn try_exchange<S>(stream: &mut S, request: &[u8]) -> Option<HttpResponse>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    stream.write_all(request).await.ok()?;
-    stream.flush().await.ok()?;
-    let mut raw = Vec::new();
-    let mut chunk = [0_u8; 8192];
-    loop {
-        match timeout(STEP_TIMEOUT, stream.read(&mut chunk))
-            .await
-            .expect("response timed out")
-        {
-            Ok(0) | Err(_) => break,
-            Ok(read) => raw.extend_from_slice(&chunk[..read]),
-        }
-    }
-    raw.windows(4).any(|window| window == b"\r\n\r\n").then(|| parse_response(&raw))
-}
-
-/// Open an authenticated `CONNECT` tunnel to `connect_host:443` and speak TLS
-/// inside it with SNI `sni`, offering only `alpn`.
-async fn authenticated_tunnel_tls(
-    proxy: &ProxyProcess,
-    ca_pem: &str,
-    connect_host: &str,
-    sni: &str,
-    alpn: &[u8],
-) -> std::io::Result<tokio_rustls::client::TlsStream<tokio_rustls::client::TlsStream<TcpStream>>> {
-    let (status, head, tunnel) = connect_tunnel(
-        proxy.addr(),
-        ca_pem,
-        &format!("{connect_host}:443"),
-        Some(&bearer(VALID_TOKEN)),
-    )
-    .await;
-    assert_eq!(status, 200, "CONNECT {connect_host}: {head:?}");
-    TlsConnector::from(client_config_with_alpn(ca_pem, alpn))
-        .connect(
-            ServerName::try_from(sni.to_string()).expect("server name"),
-            tunnel.expect("tunnel"),
-        )
-        .await
-}
-
-/// One HTTP/2 POST with `:authority` `authority` over `tls`; the status.
-async fn h2_post_status<S>(tls: S, authority: &str) -> anyhow::Result<u16>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut client, connection) = h2::client::handshake(tls).await?;
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    let request = http::Request::builder()
-        .method("POST")
-        .uri(format!("https://{authority}/v1/messages"))
-        .header("content-type", "application/json")
-        .body(())?;
-    let (response, mut send) = client.send_request(request, false)?;
-    send.send_data(bytes::Bytes::from_static(b"{}"), true)?;
-    let response = timeout(STEP_TIMEOUT, response).await??;
-    let status = response.status().as_u16();
-    let mut body = response.into_body();
-    while let Some(chunk) = timeout(STEP_TIMEOUT, body.data()).await? {
-        let chunk = chunk?;
-        let _ = body.flow_control().release_capacity(chunk.len());
-    }
-    Ok(status)
-}
-
-// ---------------------------------------------------------------------------
-// Key-material checks
-// ---------------------------------------------------------------------------
-
-/// Fails if `haystack` holds the key PEM's base64 body, any 32+ character
-/// line of it, or a PEM private-key marker.
-fn assert_no_key_material(log: &mut TestLog, label: &str, haystack: &str, key_pem: &str) {
-    let body_lines: Vec<&str> = key_pem
-        .lines()
-        .filter(|line| !line.starts_with("-----") && line.len() >= 32)
-        .collect();
-    let compact: String = haystack.chars().filter(|c| !c.is_whitespace()).collect();
-    let joined: String = body_lines.concat();
-    log.check(
-        !body_lines.is_empty(),
-        "the key PEM has a base64 body to scan for",
-    );
-    log.check(
-        !compact.contains(&joined),
-        format!("{label}: no full key body"),
-    );
-    for line in &body_lines {
-        log.check(
-            !haystack.contains(line),
-            format!("{label}: no key PEM line"),
-        );
-    }
-    log.check(
-        !haystack.contains("PRIVATE KEY"),
-        format!("{label}: no PEM private-key marker"),
-    );
-}
-
-fn spki_of_cert(cert_pem: &str) -> Vec<u8> {
-    let der = rustls_pemfile::certs(&mut cert_pem.as_bytes())
-        .next()
-        .expect("one certificate")
-        .expect("certificate PEM");
-    let (_, cert) = x509_parser::parse_x509_certificate(der.as_ref()).expect("parse certificate");
-    cert.public_key().raw.to_vec()
-}
-
-fn fetch_json(response: &HttpResponse) -> serde_json::Value {
-    serde_json::from_slice(&response.body).expect("proxy-ca.json is JSON")
-}
-
-#[cfg(unix)]
-fn mode_of(path: &Path) -> u32 {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::metadata(path).expect("stat").permissions().mode() & 0o777
-}
+use support::*;
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -791,7 +48,7 @@ fn mode_of(path: &Path) -> u32 {
 async fn serve_remote_generates_ca_once_with_0600_key_and_never_serves_key() {
     let mut log = TestLog::new("serve_remote_generates_ca_once");
     let work = tempfile::tempdir().expect("tempdir");
-    let setup = ProxySetup::new(work.path());
+    let setup = ProxySetup::new(work.path()).await;
     log.check(
         !setup.state_dir.exists(),
         "the state directory starts absent",
@@ -822,7 +79,7 @@ async fn serve_remote_generates_ca_once_with_0600_key_and_never_serves_key() {
 
     // Collect every response body the listener gives, authenticated or not.
     let addr = first.addr();
-    let valid = bearer(VALID_TOKEN);
+    let valid = first.session_auth(&ca_pem).await;
     let mut bodies = Vec::new();
     let pem_response = fetch(
         addr,
@@ -927,7 +184,7 @@ async fn serve_remote_generates_ca_once_with_0600_key_and_never_serves_key() {
 async fn serve_remote_ca_json_matches_served_pem() {
     let mut log = TestLog::new("serve_remote_ca_json_matches_served_pem");
     let work = tempfile::tempdir().expect("tempdir");
-    let setup = ProxySetup::new(work.path());
+    let setup = ProxySetup::new(work.path()).await;
     let proxy = setup.start(&mut log, "only").await;
     let ca_pem = setup.ca_pem();
 
@@ -1008,7 +265,7 @@ async fn serve_remote_rejects_missing_and_unknown_token_before_upstream_connecti
     let mut log = TestLog::new("serve_remote_rejects_missing_and_unknown_token");
     let work = tempfile::tempdir().expect("tempdir");
     let mut provider = ProviderSim::start(work.path()).await;
-    let setup = ProxySetup::new(work.path()).with_provider(&provider);
+    let setup = ProxySetup::new(work.path()).await.with_provider(&provider);
     let proxy = setup.start(&mut log, "only").await;
     let ca_pem = setup.ca_pem();
     let addr = proxy.addr();
@@ -1055,7 +312,7 @@ async fn serve_remote_rejects_missing_and_unknown_token_before_upstream_connecti
     let response = fetch(
         addr,
         &ca_pem,
-        &post(&path, Some(&bearer(VALID_TOKEN)), "{}"),
+        &post(&path, Some(&proxy.session_auth(&ca_pem).await), "{}"),
     )
     .await;
     log.line(format!(
@@ -1081,10 +338,10 @@ async fn serve_remote_refuses_unrouted_connect_without_dialing() {
     let work = tempfile::tempdir().expect("tempdir");
     let mut provider = ProviderSim::start(work.path()).await;
     let decoy = Decoy::start().await;
-    let setup = ProxySetup::new(work.path()).with_provider(&provider);
+    let setup = ProxySetup::new(work.path()).await.with_provider(&provider);
     let proxy = setup.start(&mut log, "only").await;
     let ca_pem = setup.ca_pem();
-    let valid = bearer(VALID_TOKEN);
+    let valid = proxy.session_auth(&ca_pem).await;
 
     // Vacuity guard: the decoy is reachable directly.
     let mut direct = TcpStream::connect(decoy.addr).await.expect("decoy reachable");
@@ -1141,7 +398,7 @@ async fn serve_remote_connect_over_tls_intercepts_routed_host() {
     let mut log = TestLog::new("serve_remote_connect_over_tls_intercepts_routed_host");
     let work = tempfile::tempdir().expect("tempdir");
     let mut provider = ProviderSim::start(work.path()).await;
-    let setup = ProxySetup::new(work.path()).with_provider(&provider);
+    let setup = ProxySetup::new(work.path()).await.with_provider(&provider);
     let proxy = setup.start(&mut log, "only").await;
     let ca_pem = setup.ca_pem();
 
@@ -1179,7 +436,7 @@ async fn serve_remote_connect_over_tls_intercepts_routed_host() {
         proxy.addr(),
         &ca_pem,
         &format!("{PROVIDER_HOST}:443"),
-        Some(&bearer(VALID_TOKEN)),
+        Some(&proxy.session_auth(&ca_pem).await),
     )
     .await;
     log.line(format!("CONNECT: {head:?}"));
@@ -1223,10 +480,10 @@ async fn serve_remote_base_url_prefix_routes_to_provider_host() {
     let mut log = TestLog::new("serve_remote_base_url_prefix_routes_to_provider_host");
     let work = tempfile::tempdir().expect("tempdir");
     let mut provider = ProviderSim::start(work.path()).await;
-    let setup = ProxySetup::new(work.path()).with_provider(&provider);
+    let setup = ProxySetup::new(work.path()).await.with_provider(&provider);
     let proxy = setup.start(&mut log, "only").await;
     let ca_pem = setup.ca_pem();
-    let valid = bearer(VALID_TOKEN);
+    let valid = proxy.session_auth(&ca_pem).await;
     let body =
         r#"{"model":"test-model","messages":[{"role":"user","content":"hello via base URL"}]}"#;
 
@@ -1319,7 +576,7 @@ async fn serve_remote_rotate_ca_changes_fingerprint_and_rotated_at() {
     let mut log = TestLog::new("serve_remote_rotate_ca_changes_fingerprint");
     let work = tempfile::tempdir().expect("tempdir");
     let mut provider = ProviderSim::start(work.path()).await;
-    let setup = ProxySetup::new(work.path()).with_provider(&provider);
+    let setup = ProxySetup::new(work.path()).await.with_provider(&provider);
 
     let first = setup.start(&mut log, "first").await;
     let old_ca = setup.ca_pem();
@@ -1396,7 +653,7 @@ async fn serve_remote_rotate_ca_changes_fingerprint_and_rotated_at() {
     log.check(new_rotated > old_rotated, "rotated_at moves forward");
 
     // Intercepted leaves chain to the new CA, and not to the old one.
-    let valid = bearer(VALID_TOKEN);
+    let valid = rotated.session_auth(&new_ca).await;
     let target = format!("{PROVIDER_HOST}:443");
     let (status, _, tunnel) = connect_tunnel(rotated.addr(), &new_ca, &target, Some(&valid)).await;
     log.check(status == 200, "CONNECT after rotation is 200");
@@ -1422,7 +679,7 @@ async fn serve_remote_rotate_ca_changes_fingerprint_and_rotated_at() {
 async fn serve_remote_reloads_rotated_ca_without_restart() {
     let mut log = TestLog::new("serve_remote_reloads_rotated_ca_without_restart");
     let work = tempfile::tempdir().expect("tempdir");
-    let setup = ProxySetup::new(work.path());
+    let setup = ProxySetup::new(work.path()).await;
     let proxy = setup.start(&mut log, "only").await;
     let old_ca = setup.ca_pem();
     let before = fetch_json(
@@ -1476,7 +733,7 @@ async fn serve_remote_connect_tunnel_is_bound_to_its_connect_host() {
     let work = tempfile::tempdir().expect("tempdir");
     let mut provider = ProviderSim::start(work.path()).await;
     let decoy = Decoy::start().await;
-    let mut setup = ProxySetup::new(work.path()).with_provider(&provider);
+    let mut setup = ProxySetup::new(work.path()).await.with_provider(&provider);
     // The second provider host is routed to the same simulator, so a request
     // that reached it would be counted (and nothing contacts a real provider).
     setup.routes.push(format!(
@@ -1633,7 +890,7 @@ async fn serve_remote_refuses_unauthenticated_request_before_reading_its_body() 
     let mut log = TestLog::new("serve_remote_refuses_before_reading_body");
     let work = tempfile::tempdir().expect("tempdir");
     let mut provider = ProviderSim::start(work.path()).await;
-    let setup = ProxySetup::new(work.path()).with_provider(&provider);
+    let setup = ProxySetup::new(work.path()).await.with_provider(&provider);
     let proxy = setup.start(&mut log, "only").await;
     let ca_pem = setup.ca_pem();
     let path = format!("/p/{PROVIDER_HOST}/v1/messages");
@@ -1668,7 +925,7 @@ async fn serve_remote_refuses_unauthenticated_request_before_reading_its_body() 
     let response = fetch(
         proxy.addr(),
         &ca_pem,
-        &post(&path, Some(&bearer(VALID_TOKEN)), body),
+        &post(&path, Some(&proxy.session_auth(&ca_pem).await), body),
     )
     .await;
     log.check(response.status == 200, "a valid request is forwarded");

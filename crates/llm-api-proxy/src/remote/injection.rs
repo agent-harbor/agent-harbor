@@ -1,0 +1,893 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Upstream credential injection on the remote proxy
+//! (`specs/Remote-LLM-Proxy.md` § The proxy service, "Upstream credentials").
+//!
+//! Devices hold only a proxy token; the remote proxy presents the real
+//! provider credential upstream. For every forwarded request it:
+//!
+//! 1. drops every **account-bound** header the agent sent
+//!    ([`crate::account_cache::ACCOUNT_BOUND_HEADERS`] plus `x-goog-api-key`)
+//!    and every `key=` query parameter (Google's query-string API key), so a
+//!    credential presented by the agent — the placeholder, or a real key an
+//!    operator left in the agent's environment — is never forwarded;
+//! 2. adds the headers of the account the device selected
+//!    ([`UpstreamCredential`]), computed by the same mapping a local launch
+//!    uses (`ah_credentials::provider_headers`).
+//!
+//! # Where credentials come from
+//!
+//! [`UpstreamCredentialSource`] resolves a device's [`AccountSelection`]
+//! (agent, optional account name; it travels in the device's capture
+//! session) to a credential. [`RegistryCredentialSource`] reads the proxy
+//! host's own `ah-credentials` registry: the named account, else the host's
+//! configured default account for the agent. There is no further fallback
+//! (no "first account", no other agent's account), because a fallback would
+//! present an account the device did not choose. The server's credential
+//! vault is zero-knowledge and cannot supply plaintext, which is why the
+//! proxy host's registry is the source (decision Q2 of the remote-proxy
+//! milestones).
+//!
+//! # What is refused
+//!
+//! Every refusal is an [`InjectionError`] with a stable `code`, answered
+//! before any upstream connection:
+//!
+//! - a credential that rotates on use (OAuth refresh-token logins, browser
+//!   sessions) — `remote_proxy_rotating_credential_unsupported`. Presenting
+//!   it from the proxy host as well as from the device that refreshes it
+//!   would trip refresh-token reuse detection (RFC 9700 §4.14.2) and
+//!   invalidate the token family (decision Q10);
+//! - an encrypted account (the service holds no passphrase), an inactive
+//!   one, one that is missing, or a payload the mapping cannot present;
+//! - a request to a provider host the credential does not belong to
+//!   ([`UpstreamCredential::serves_host`]): an Anthropic key is never sent to
+//!   an OpenAI host, even for an agent that talks to both. OpenCode's own
+//!   key goes to OpenCode's gateway only ([`CredentialAudience`]);
+//! - a request to an intercepted host no stored credential belongs to
+//!   ([`has_injection_rule`]) — `remote_proxy_no_injection_rule`.
+//!
+//! Credential values are never logged or formatted: [`UpstreamCredential`]
+//! redacts them in `Debug`, and error messages carry account and agent names
+//! only.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use ah_credentials::provider_headers::{
+    AuthMode, ProviderKind, credential_info_from_stored, opencode_provider_key_info,
+    provider_headers,
+};
+use ah_credentials::{AccountRegistry, AccountStatus, CredentialKind, CredentialsConfig};
+use ah_domain_types::AgentSoftware;
+use futures::future::BoxFuture;
+
+use super::capture::CaptureSession;
+use crate::account_cache::ACCOUNT_BOUND_HEADERS;
+use crate::mitm::{MitmCapture, UpstreamRequestHooks};
+use crate::subscription_mode::ANTHROPIC_OAUTH_BETA_FEATURE;
+
+/// Error code of a refused rotating credential (decision Q10).
+pub const ROTATING_CREDENTIAL_UNSUPPORTED: &str = "remote_proxy_rotating_credential_unsupported";
+
+/// Headers the remote proxy never forwards from an agent: the account-bound
+/// headers, plus Google's API-key header, which the local account rewrite
+/// does not need to name because no local profile carries a Google key.
+pub fn is_agent_credential_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("x-goog-api-key")
+        || ACCOUNT_BOUND_HEADERS.iter().any(|bound| bound.eq_ignore_ascii_case(name))
+}
+
+/// Remove every `key=` query parameter (Google's query-string API key,
+/// <https://ai.google.dev/gemini-api/docs/api-key>) from `url`. Returns
+/// whether one was removed. The other parameters keep their order.
+pub fn strip_query_credentials(url: &mut reqwest::Url) -> bool {
+    if url.query().is_none() {
+        return false;
+    }
+    let pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect();
+    let kept: Vec<&(String, String)> =
+        pairs.iter().filter(|(name, _)| !name.eq_ignore_ascii_case("key")).collect();
+    if kept.len() == pairs.len() {
+        return false;
+    }
+    if kept.is_empty() {
+        url.set_query(None);
+    } else {
+        url.query_pairs_mut().clear().extend_pairs(kept.iter().map(|(n, v)| (n, v)));
+    }
+    true
+}
+
+/// The provider hosts a credential of `provider` may be presented to when
+/// `agent` uses it: the provider family's API hosts that are also among the
+/// agent's own production hosts. Empty when the remote proxy does not route
+/// that provider for that agent.
+pub fn injection_hosts(agent: AgentSoftware, provider: ProviderKind) -> Vec<&'static str> {
+    let family: &[&str] = match provider {
+        ProviderKind::Anthropic => &["api.anthropic.com"],
+        // Grok's xAI key is presented through the OpenAI-compatible proxy
+        // provider, but belongs to xAI's hosts, never OpenAI's.
+        ProviderKind::OpenAi if agent == AgentSoftware::Grok => {
+            &["api.x.ai", "cli-chat-proxy.grok.com"]
+        }
+        ProviderKind::OpenAi => &["api.openai.com", "chatgpt.com"],
+        ProviderKind::Google => &["generativelanguage.googleapis.com"],
+        ProviderKind::Cursor => &["api2.cursor.sh"],
+        ProviderKind::GitHub | ProviderKind::OpenRouter => &[],
+    };
+    let agent_hosts: BTreeSet<&str> = agent
+        .provider_model()
+        .production_redirect_hosts()
+        .filter(|host| !host.forward_only)
+        .map(|host| host.host)
+        .collect();
+    family.iter().copied().filter(|host| agent_hosts.contains(host)).collect()
+}
+
+/// OpenCode's hosted gateway: the only host OpenCode's own key
+/// (`ah_credentials::provider_headers::opencode_own_key`) is presented to.
+pub const OPENCODE_GATEWAY_HOST: &str = "opencode.ai";
+
+/// The hosts a stored credential belongs to.
+///
+/// Usually a provider family's API hosts. OpenCode's own key is the one
+/// credential whose header shape is a provider's (OpenAI-compatible
+/// `Authorization: Bearer`, so the shared mapping files it under
+/// [`ProviderKind::OpenAi`]) but whose owner is not: it belongs to OpenCode's
+/// gateway and must never reach `api.openai.com`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialAudience {
+    /// The API hosts of a provider family ([`injection_hosts`]).
+    Provider(ProviderKind),
+    /// OpenCode's gateway ([`OPENCODE_GATEWAY_HOST`]).
+    OpenCodeGateway,
+}
+
+impl CredentialAudience {
+    /// Every audience, for the host-coverage check ([`has_injection_rule`]).
+    pub const ALL: [Self; 7] = [
+        Self::Provider(ProviderKind::OpenAi),
+        Self::Provider(ProviderKind::Anthropic),
+        Self::Provider(ProviderKind::Google),
+        Self::Provider(ProviderKind::GitHub),
+        Self::Provider(ProviderKind::Cursor),
+        Self::Provider(ProviderKind::OpenRouter),
+        Self::OpenCodeGateway,
+    ];
+
+    /// The audience of a stored payload that the shared mapping read as a
+    /// `provider` credential for `agent`: OpenCode's gateway when an OpenCode
+    /// account stores no provider key (the mapping then fell through to
+    /// OpenCode's own key), else the provider.
+    pub fn of_stored(
+        agent: AgentSoftware,
+        provider: ProviderKind,
+        payload: &serde_json::Value,
+    ) -> Self {
+        if agent == AgentSoftware::Opencode && opencode_provider_key_info(payload).is_none() {
+            Self::OpenCodeGateway
+        } else {
+            Self::Provider(provider)
+        }
+    }
+
+    /// The hosts a credential of this audience may be presented to when
+    /// `agent` uses it; empty when the remote proxy routes none of them for
+    /// that agent.
+    pub fn hosts(self, agent: AgentSoftware) -> Vec<&'static str> {
+        match self {
+            Self::Provider(provider) => injection_hosts(agent, provider),
+            Self::OpenCodeGateway => agent
+                .provider_model()
+                .production_redirect_hosts()
+                .filter(|host| !host.forward_only && host.host == OPENCODE_GATEWAY_HOST)
+                .map(|host| host.host)
+                .collect(),
+        }
+    }
+}
+
+/// Whether any stored credential can be injected for `host`: the credential
+/// of some agent whose accounts the registry can hold
+/// ([`AgentSoftware::credential_capable_variants`]) belongs to it, for some
+/// audience.
+///
+/// An intercepted host without an injection rule is refused with
+/// `remote_proxy_no_injection_rule` before any upstream connection: the proxy
+/// has nothing to present there, and it never forwards the agent's own
+/// credential instead. Today these are OpenCode's gateway (`opencode.ai`:
+/// the registry stores no OpenCode accounts, so the proxy never holds
+/// OpenCode's own key) and Gemini's and agy's Cloud Code hosts (whose OAuth
+/// logins the mapping does not present). The rule set follows the registry:
+/// once OpenCode accounts become storable, `opencode.ai` gains a rule for
+/// OpenCode's own key ([`CredentialAudience::OpenCodeGateway`]) without a
+/// change here.
+pub fn has_injection_rule(host: &str) -> bool {
+    let host = crate::mitm::normalize_host(host);
+    AgentSoftware::credential_capable_variants().iter().any(|agent| {
+        CredentialAudience::ALL
+            .iter()
+            .any(|audience| audience.hosts(*agent).contains(&host.as_str()))
+    })
+}
+
+/// Which account a device wants its requests presented as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSelection {
+    /// The agent the account belongs to.
+    pub agent: AgentSoftware,
+    /// The account name; `None` selects the proxy host's default for the
+    /// agent.
+    pub account: Option<String>,
+}
+
+/// A resolved upstream credential: the account's provider headers and the
+/// hosts they may be presented to. `Debug` redacts the header values.
+#[derive(Clone)]
+pub struct UpstreamCredential {
+    account_name: String,
+    agent: AgentSoftware,
+    provider: ProviderKind,
+    auth_mode: AuthMode,
+    headers: Vec<(String, String)>,
+    hosts: Vec<&'static str>,
+}
+
+impl std::fmt::Debug for UpstreamCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpstreamCredential")
+            .field("account_name", &self.account_name)
+            .field("agent", &self.agent)
+            .field("provider", &self.provider)
+            .field("auth_mode", &self.auth_mode)
+            .field("header_names", &self.header_names())
+            .field("hosts", &self.hosts)
+            .finish()
+    }
+}
+
+impl UpstreamCredential {
+    /// Build a credential for `account_name` from its provider mapping.
+    /// Fails when the remote proxy routes none of the provider's hosts for
+    /// the agent.
+    pub fn new(
+        account_name: impl Into<String>,
+        agent: AgentSoftware,
+        provider: ProviderKind,
+        credential: &ah_credentials::provider_headers::CredentialInfo,
+    ) -> Result<Self, InjectionError> {
+        Self::for_audience(
+            account_name,
+            agent,
+            provider,
+            CredentialAudience::Provider(provider),
+            credential,
+        )
+    }
+
+    /// Build a credential whose headers follow `provider`'s mapping and
+    /// which is presented to `audience`'s hosts only. Fails when the remote
+    /// proxy routes none of them for the agent.
+    pub fn for_audience(
+        account_name: impl Into<String>,
+        agent: AgentSoftware,
+        provider: ProviderKind,
+        audience: CredentialAudience,
+        credential: &ah_credentials::provider_headers::CredentialInfo,
+    ) -> Result<Self, InjectionError> {
+        let account_name = account_name.into();
+        let hosts = audience.hosts(agent);
+        if hosts.is_empty() {
+            return Err(InjectionError::ProviderNotRouted {
+                account: account_name,
+                provider: provider.name(),
+            });
+        }
+        let mut headers: Vec<(String, String)> =
+            provider_headers(provider.name(), credential).into_iter().collect();
+        headers.sort();
+        Ok(Self {
+            account_name,
+            agent,
+            provider,
+            auth_mode: credential.auth_mode,
+            headers,
+            hosts,
+        })
+    }
+
+    /// The registry account the credential belongs to.
+    pub fn account_name(&self) -> &str {
+        &self.account_name
+    }
+
+    /// The agent the account belongs to.
+    pub fn agent(&self) -> AgentSoftware {
+        self.agent
+    }
+
+    /// The provider family the credential is presented to.
+    pub fn provider(&self) -> ProviderKind {
+        self.provider
+    }
+
+    /// Names of the headers the credential is presented in.
+    pub fn header_names(&self) -> Vec<&str> {
+        self.headers.iter().map(|(name, _)| name.as_str()).collect()
+    }
+
+    /// Whether the credential may be presented to `host`.
+    pub fn serves_host(&self, host: &str) -> bool {
+        let host = crate::mitm::normalize_host(host);
+        self.hosts.iter().any(|served| *served == host)
+    }
+
+    /// The headers to send upstream in place of the agent's `headers`: the
+    /// agent's headers without any credential, plus this credential's.
+    ///
+    /// A Claude subscription token also needs Anthropic's OAuth beta feature
+    /// (`llm_api_proxy::subscription_mode`), which an agent configured with a
+    /// placeholder API key did not send; it is merged into the agent's
+    /// `anthropic-beta` list.
+    pub fn apply(&self, headers: &[(String, String)]) -> Vec<(String, String)> {
+        let anthropic_oauth = self.provider == ProviderKind::Anthropic
+            && self.auth_mode == AuthMode::OAuthSubscription;
+        let mut beta_features: Vec<String> = Vec::new();
+        let mut forwarded: Vec<(String, String)> = Vec::with_capacity(headers.len() + 2);
+        for (name, value) in headers {
+            if is_agent_credential_header(name) {
+                continue;
+            }
+            if anthropic_oauth && name.eq_ignore_ascii_case("anthropic-beta") {
+                beta_features.extend(
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|feature| !feature.is_empty())
+                        .map(str::to_string),
+                );
+                continue;
+            }
+            forwarded.push((name.clone(), value.clone()));
+        }
+        if anthropic_oauth {
+            if !beta_features.iter().any(|feature| feature == ANTHROPIC_OAUTH_BETA_FEATURE) {
+                beta_features.push(ANTHROPIC_OAUTH_BETA_FEATURE.to_string());
+            }
+            forwarded.push(("anthropic-beta".to_string(), beta_features.join(",")));
+        }
+        forwarded.extend(self.headers.iter().cloned());
+        forwarded
+    }
+}
+
+/// Why a device's requests cannot be given an upstream credential. The
+/// message names accounts and agents only, never credential material.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InjectionError {
+    /// No account was named and the proxy host has no default for the agent.
+    #[error("no account selected for {agent} and the proxy host has no default account for it")]
+    NoAccount {
+        /// The agent's CLI name.
+        agent: String,
+    },
+    /// The named (or default) account is not in the proxy host's registry.
+    #[error("the proxy host has no {agent} account named {account:?}")]
+    AccountNotFound {
+        /// The agent's CLI name.
+        agent: String,
+        /// The account name.
+        account: String,
+    },
+    /// The account is not active.
+    #[error("the proxy host's account {account:?} is not active")]
+    AccountInactive {
+        /// The account name.
+        account: String,
+    },
+    /// The account's credential is encrypted; the service has no passphrase.
+    #[error("the proxy host's account {account:?} is encrypted and the proxy cannot unlock it")]
+    AccountLocked {
+        /// The account name.
+        account: String,
+    },
+    /// The credential rotates on use (decision Q10).
+    #[error(
+        "the proxy host's account {account:?} holds a credential that rotates on use; the \
+         remote proxy serves static API keys and long-lived issued tokens only"
+    )]
+    RotatingCredentialUnsupported {
+        /// The account name.
+        account: String,
+    },
+    /// The stored payload has no credential the proxy can present.
+    #[error("the proxy host's account {account:?} has no credential the proxy can present")]
+    UnsupportedCredential {
+        /// The account name.
+        account: String,
+    },
+    /// The remote proxy routes none of the provider's hosts for the agent.
+    #[error("the remote proxy routes no {provider} host for account {account:?}")]
+    ProviderNotRouted {
+        /// The account name.
+        account: String,
+        /// The provider family name.
+        provider: &'static str,
+    },
+    /// The request's host is not one the credential belongs to.
+    #[error("account {account:?} is not presented to {host}")]
+    HostNotServed {
+        /// The account name.
+        account: String,
+        /// The requested host.
+        host: String,
+    },
+    /// The registry or the credential file cannot be read.
+    #[error("the proxy host's credential store cannot be read")]
+    CredentialStoreUnavailable,
+    /// No stored credential of any agent belongs to the requested host, so
+    /// the proxy has nothing to present there ([`has_injection_rule`]).
+    #[error("the remote proxy has no credential injection rule for {host}")]
+    NoInjectionRule {
+        /// The requested host.
+        host: String,
+    },
+}
+
+impl InjectionError {
+    /// The stable, machine-readable code of the refusal.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NoAccount { .. } => "remote_proxy_no_account",
+            Self::AccountNotFound { .. } => "remote_proxy_account_not_found",
+            Self::AccountInactive { .. } => "remote_proxy_account_inactive",
+            Self::AccountLocked { .. } => "remote_proxy_account_locked",
+            Self::RotatingCredentialUnsupported { .. } => ROTATING_CREDENTIAL_UNSUPPORTED,
+            Self::UnsupportedCredential { .. } => "remote_proxy_unsupported_credential",
+            Self::ProviderNotRouted { .. } => "remote_proxy_provider_not_routed",
+            Self::HostNotServed { .. } => "remote_proxy_host_not_served_by_account",
+            Self::CredentialStoreUnavailable => "remote_proxy_credential_store_unavailable",
+            Self::NoInjectionRule { .. } => "remote_proxy_no_injection_rule",
+        }
+    }
+}
+
+/// Resolves a device's account selection to an upstream credential.
+///
+/// Implementations must fail closed: an error is a refusal, never a reason
+/// to forward the agent's own credential.
+pub trait UpstreamCredentialSource: Send + Sync {
+    /// Resolve `selection`.
+    fn resolve<'a>(
+        &'a self,
+        selection: &'a AccountSelection,
+    ) -> BoxFuture<'a, Result<UpstreamCredential, InjectionError>>;
+}
+
+/// [`UpstreamCredentialSource`] over the proxy host's own `ah-credentials`
+/// registry.
+///
+/// The configuration (registry location and per-agent default accounts) is
+/// re-read on every resolution, like the registry itself, so an operator's
+/// change to either applies to the next connection without a restart.
+#[derive(Debug, Clone)]
+pub struct RegistryCredentialSource {
+    config_file: Option<PathBuf>,
+    storage_dir: Option<PathBuf>,
+}
+
+impl RegistryCredentialSource {
+    /// A source reading the `[credentials]` table of `config_file` (an
+    /// Agent Harbor configuration file: `storage-path`, `default-accounts`)
+    /// when given, with the registry directory overridden by `storage_dir`
+    /// when given. With neither, the host's standard credentials directory
+    /// (`AH_HOME`, else the platform configuration directory) and no default
+    /// accounts.
+    pub fn new(config_file: Option<PathBuf>, storage_dir: Option<PathBuf>) -> Self {
+        Self {
+            config_file,
+            storage_dir,
+        }
+    }
+
+    /// Load the credentials configuration. Errors name the file, never its
+    /// contents.
+    pub fn load_config(&self) -> anyhow::Result<CredentialsConfig> {
+        let mut config = match &self.config_file {
+            Some(path) => read_credentials_config(path)?,
+            None => CredentialsConfig::default(),
+        };
+        if let Some(dir) = &self.storage_dir {
+            config.storage_path = Some(dir.clone());
+        }
+        Ok(config)
+    }
+
+    async fn resolve_selection(
+        &self,
+        selection: &AccountSelection,
+    ) -> Result<UpstreamCredential, InjectionError> {
+        let agent_name = selection.agent.cli_arg().to_string();
+        let config = self.load_config().map_err(|error| {
+            tracing::warn!(error = %format!("{error:#}"), "cannot load the credentials configuration");
+            InjectionError::CredentialStoreUnavailable
+        })?;
+        let account_name = match &selection.account {
+            Some(name) => name.clone(),
+            None => config.default_account_for_agent(&agent_name).map(str::to_string).ok_or_else(
+                || InjectionError::NoAccount {
+                    agent: agent_name.clone(),
+                },
+            )?,
+        };
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.map_err(|_| InjectionError::CredentialStoreUnavailable)?;
+        let account = registry
+            .find_account_by_name_and_agent(&account_name, &selection.agent)
+            .await
+            .ok_or_else(|| InjectionError::AccountNotFound {
+                agent: agent_name.clone(),
+                account: account_name.clone(),
+            })?;
+        if account.status != AccountStatus::Active {
+            return Err(InjectionError::AccountInactive {
+                account: account.name,
+            });
+        }
+        if account.encrypted {
+            return Err(InjectionError::AccountLocked {
+                account: account.name,
+            });
+        }
+        // The storage error is dropped on purpose: it can quote the file.
+        let payload = ah_credentials::storage::read_account_credentials(&config, &account, None)
+            .await
+            .map_err(|_| InjectionError::CredentialStoreUnavailable)?;
+        if CredentialKind::rotates_on_use(account.credential_kind, &payload) {
+            return Err(InjectionError::RotatingCredentialUnsupported {
+                account: account.name,
+            });
+        }
+        let (provider, credential) = credential_info_from_stored(account.agent, &payload).ok_or(
+            InjectionError::UnsupportedCredential {
+                account: account.name.clone(),
+            },
+        )?;
+        let audience = CredentialAudience::of_stored(account.agent, provider, &payload);
+        UpstreamCredential::for_audience(
+            account.name,
+            account.agent,
+            provider,
+            audience,
+            &credential,
+        )
+    }
+}
+
+impl UpstreamCredentialSource for RegistryCredentialSource {
+    fn resolve<'a>(
+        &'a self,
+        selection: &'a AccountSelection,
+    ) -> BoxFuture<'a, Result<UpstreamCredential, InjectionError>> {
+        Box::pin(self.resolve_selection(selection))
+    }
+}
+
+/// Read the `[credentials]` table of an Agent Harbor configuration file.
+/// A file without the table yields the defaults.
+fn read_credentials_config(path: &Path) -> anyhow::Result<CredentialsConfig> {
+    use anyhow::Context as _;
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read credentials configuration {}", path.display()))?;
+    let document: toml::Table = toml::from_str(&text)
+        .map_err(|_| anyhow::anyhow!("{} is not valid TOML", path.display()))?;
+    match document.get("credentials") {
+        Some(table) => table.clone().try_into().map_err(|_| {
+            anyhow::anyhow!(
+                "the [credentials] table of {} is not a valid credentials configuration",
+                path.display()
+            )
+        }),
+        None => Ok(CredentialsConfig::default()),
+    }
+}
+
+/// The upstream rewriting of one authenticated connection: a resolved
+/// credential and the capture session its requests are attributed to.
+pub(crate) struct ConnectionInjection {
+    credential: UpstreamCredential,
+    session: Arc<CaptureSession>,
+}
+
+impl ConnectionInjection {
+    pub(crate) fn new(credential: UpstreamCredential, session: Arc<CaptureSession>) -> Self {
+        Self {
+            credential,
+            session,
+        }
+    }
+}
+
+impl UpstreamRequestHooks for ConnectionInjection {
+    fn rewrite_upstream_url(&self, url: &mut reqwest::Url) {
+        strip_query_credentials(url);
+    }
+
+    fn rewrite_upstream_headers(
+        &self,
+        origin_host: &str,
+        headers: &[(String, String)],
+    ) -> Result<Vec<(String, String)>, String> {
+        // Every request a tunnel carries (HTTP/1.1, each HTTP/2 stream, a
+        // WebSocket upgrade) uses the session: one that expired or was
+        // evicted while the tunnel was open carries nothing more.
+        self.session.touch().map_err(|error| format!("{}: {error}", error.code()))?;
+        // The listener checked the CONNECT / base-URL host already and the
+        // tunnel is bound to it; this re-check keeps the rule local to the
+        // credential.
+        if !self.credential.serves_host(origin_host) {
+            let refusal = InjectionError::HostNotServed {
+                account: self.credential.account_name().to_string(),
+                host: origin_host.to_string(),
+            };
+            return Err(format!("{}: {refusal}", refusal.code()));
+        }
+        Ok(self.credential.apply(headers))
+    }
+
+    fn record_exchange(&self, capture: &MitmCapture) {
+        self.session.record_exchange(capture, self.credential.account_name());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_credentials::provider_headers::CredentialInfo;
+
+    fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn apply_drops_every_agent_credential_and_adds_the_account_headers() {
+        let credential = UpstreamCredential::new(
+            "acct",
+            AgentSoftware::Gemini,
+            ProviderKind::Google,
+            &CredentialInfo::api_key("injected-google"),
+        )
+        .expect("credential");
+        let forwarded = credential.apply(&headers(&[
+            ("Authorization", "Bearer agent"),
+            ("X-Api-Key", "agent"),
+            ("x-goog-api-key", "agent"),
+            ("ChatGPT-Account-Id", "agent"),
+            ("OpenAI-Organization", "agent"),
+            ("content-type", "application/json"),
+        ]));
+        assert!(
+            !forwarded.iter().any(|(_, value)| value.contains("agent")),
+            "{forwarded:?}"
+        );
+        assert!(forwarded.contains(&("content-type".into(), "application/json".into())));
+        assert!(forwarded.contains(&("x-goog-api-key".into(), "injected-google".into())));
+        assert!(forwarded.contains(&("x-api-key".into(), "injected-google".into())));
+    }
+
+    #[test]
+    fn apply_adds_the_oauth_beta_for_claude_subscription_tokens() {
+        let credential = UpstreamCredential::new(
+            "setup",
+            AgentSoftware::Claude,
+            ProviderKind::Anthropic,
+            &CredentialInfo::oauth_subscription("sk-ant-oat01-fake"),
+        )
+        .expect("credential");
+        let forwarded = credential.apply(&headers(&[
+            ("x-api-key", "ah-proxy-managed"),
+            (
+                "anthropic-beta",
+                "claude-code-20250219, fine-grained-tool-streaming-2025-05-14",
+            ),
+        ]));
+        let beta: Vec<&str> = forwarded
+            .iter()
+            .filter(|(name, _)| name == "anthropic-beta")
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(
+            beta,
+            vec!["claude-code-20250219,fine-grained-tool-streaming-2025-05-14,oauth-2025-04-20"]
+        );
+        assert!(forwarded.contains(&("authorization".into(), "Bearer sk-ant-oat01-fake".into())));
+        assert!(!forwarded.iter().any(|(name, _)| name == "x-api-key"));
+
+        // An API key gets no beta header.
+        let key = UpstreamCredential::new(
+            "key",
+            AgentSoftware::Claude,
+            ProviderKind::Anthropic,
+            &CredentialInfo::api_key("sk-ant-api03-fake"),
+        )
+        .expect("credential");
+        assert!(!key.apply(&[]).iter().any(|(name, _)| name == "anthropic-beta"));
+    }
+
+    #[test]
+    fn strip_query_credentials_removes_only_key_parameters() {
+        let mut url = reqwest::Url::parse(
+            "https://generativelanguage.googleapis.com/v1/m?alt=sse&key=k&KEY=x",
+        )
+        .expect("url");
+        assert!(strip_query_credentials(&mut url));
+        assert_eq!(url.query(), Some("alt=sse"));
+        // Percent-encoded names, duplicates and empty values are all the
+        // same parameter to a server that decodes the query.
+        let mut encoded = reqwest::Url::parse(
+            "https://generativelanguage.googleapis.com/v1/m?%6Bey=a&k%65y=b&key&key=&alt=sse&keys=x",
+        )
+        .expect("url");
+        assert!(strip_query_credentials(&mut encoded));
+        assert_eq!(encoded.query(), Some("alt=sse&keys=x"));
+        let mut only = reqwest::Url::parse("https://example.com/v1?key=k").expect("url");
+        assert!(strip_query_credentials(&mut only));
+        assert_eq!(only.as_str(), "https://example.com/v1");
+        let mut none = reqwest::Url::parse("https://example.com/v1?alt=sse").expect("url");
+        assert!(!strip_query_credentials(&mut none));
+        assert_eq!(none.query(), Some("alt=sse"));
+    }
+
+    #[test]
+    fn injection_hosts_keep_each_provider_on_its_own_hosts() {
+        assert_eq!(
+            injection_hosts(AgentSoftware::Claude, ProviderKind::Anthropic),
+            vec!["api.anthropic.com"]
+        );
+        assert_eq!(
+            injection_hosts(AgentSoftware::Codex, ProviderKind::OpenAi),
+            vec!["api.openai.com", "chatgpt.com"]
+        );
+        assert_eq!(
+            injection_hosts(AgentSoftware::Grok, ProviderKind::OpenAi),
+            vec!["api.x.ai", "cli-chat-proxy.grok.com"]
+        );
+        // OpenCode talks to both Anthropic and OpenAI: each key stays on its
+        // own provider's host.
+        assert_eq!(
+            injection_hosts(AgentSoftware::Opencode, ProviderKind::Anthropic),
+            vec!["api.anthropic.com"]
+        );
+        assert_eq!(
+            injection_hosts(AgentSoftware::Opencode, ProviderKind::OpenAi),
+            vec!["api.openai.com"]
+        );
+        // OpenCode's own key goes to its gateway only, and only OpenCode
+        // presents it.
+        assert_eq!(
+            CredentialAudience::OpenCodeGateway.hosts(AgentSoftware::Opencode),
+            vec![OPENCODE_GATEWAY_HOST]
+        );
+        for agent in AgentSoftware::all() {
+            if *agent != AgentSoftware::Opencode {
+                assert!(
+                    CredentialAudience::OpenCodeGateway.hosts(*agent).is_empty(),
+                    "{agent:?}"
+                );
+            }
+        }
+        assert!(injection_hosts(AgentSoftware::Copilot, ProviderKind::GitHub).is_empty());
+        // Every injection host is one the remote proxy intercepts.
+        let intercepted = ah_domain_types::remote_proxy_intercept_hosts();
+        for agent in AgentSoftware::all() {
+            for provider in [
+                ProviderKind::OpenAi,
+                ProviderKind::Anthropic,
+                ProviderKind::Google,
+                ProviderKind::Cursor,
+            ] {
+                for host in injection_hosts(*agent, provider) {
+                    assert!(intercepted.contains(&host), "{agent:?} {host}");
+                }
+            }
+        }
+    }
+
+    /// Pinned: which intercepted hosts the proxy can inject for, so adding an
+    /// intercepted host (or an injection rule) is an explicit decision here.
+    #[test]
+    fn intercepted_hosts_without_injection_rule_are_pinned() {
+        let uncovered: Vec<&str> = ah_domain_types::remote_proxy_intercept_hosts()
+            .into_iter()
+            .filter(|host| !has_injection_rule(host))
+            .collect();
+        assert_eq!(
+            uncovered,
+            vec![
+                "businessaicode.googleapis.com",
+                "cloudcode-pa.googleapis.com",
+                "daily-cloudcode-pa.googleapis.com",
+                // The registry stores no OpenCode accounts, so the proxy never
+                // holds OpenCode's own key.
+                OPENCODE_GATEWAY_HOST,
+            ]
+        );
+        assert!(!AgentSoftware::Opencode.supports_credentials());
+        assert!(has_injection_rule("API.Anthropic.com"));
+        assert!(!has_injection_rule("example.com"));
+    }
+
+    #[test]
+    fn opencode_own_key_is_presented_to_the_gateway_only() {
+        let own = serde_json::json!({ "OPENCODE_API_KEY": "fake-opencode-key" });
+        let (provider, info) =
+            credential_info_from_stored(AgentSoftware::Opencode, &own).expect("mapped");
+        let audience = CredentialAudience::of_stored(AgentSoftware::Opencode, provider, &own);
+        assert_eq!(audience, CredentialAudience::OpenCodeGateway);
+        let credential = UpstreamCredential::for_audience(
+            "oc",
+            AgentSoftware::Opencode,
+            provider,
+            audience,
+            &info,
+        )
+        .expect("credential");
+        assert!(credential.serves_host(OPENCODE_GATEWAY_HOST));
+        assert!(!credential.serves_host("api.openai.com"));
+        assert!(!credential.serves_host("api.anthropic.com"));
+        assert!(credential.apply(&[]).contains(&(
+            "authorization".to_string(),
+            "Bearer fake-opencode-key".to_string()
+        )));
+
+        // A provider key in the same payload wins, as in the shared mapping,
+        // and belongs to that provider's host, never the gateway.
+        let both = serde_json::json!({
+            "OPENCODE_API_KEY": "fake-opencode-key",
+            "ANTHROPIC_API_KEY": "fake-anthropic-key",
+        });
+        let (provider, info) =
+            credential_info_from_stored(AgentSoftware::Opencode, &both).expect("mapped");
+        let audience = CredentialAudience::of_stored(AgentSoftware::Opencode, provider, &both);
+        assert_eq!(
+            audience,
+            CredentialAudience::Provider(ProviderKind::Anthropic)
+        );
+        let credential = UpstreamCredential::for_audience(
+            "oc",
+            AgentSoftware::Opencode,
+            provider,
+            audience,
+            &info,
+        )
+        .expect("credential");
+        assert!(credential.serves_host("api.anthropic.com"));
+        assert!(!credential.serves_host(OPENCODE_GATEWAY_HOST));
+
+        // Another agent's generic key is never OpenCode's gateway key.
+        assert_eq!(
+            CredentialAudience::of_stored(AgentSoftware::Codex, ProviderKind::OpenAi, &own),
+            CredentialAudience::Provider(ProviderKind::OpenAi)
+        );
+    }
+
+    #[test]
+    fn upstream_credential_debug_redacts_values() {
+        let credential = UpstreamCredential::new(
+            "acct",
+            AgentSoftware::Codex,
+            ProviderKind::OpenAi,
+            &CredentialInfo::api_key("sk-secret-value"),
+        )
+        .expect("credential");
+        let debug = format!("{credential:?}");
+        assert!(!debug.contains("sk-secret-value"), "{debug}");
+        assert!(debug.contains("authorization"), "{debug}");
+    }
+}

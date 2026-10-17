@@ -158,6 +158,59 @@ impl CredentialKind {
         // (api_key / key / value fields, or a bare string map).
         CredentialKind::StaticKey
     }
+
+    /// Whether a stored credential rotates on use, so that only one holder
+    /// may present it: a declared [`CredentialKind::RotatingToken`] or
+    /// [`CredentialKind::BrowserSession`], or a payload that carries a refresh
+    /// token or cookies anywhere in it.
+    ///
+    /// Unlike [`CredentialKind::classify`], which reads only top-level keys,
+    /// this searches nested objects too: agent logins keep their refresh
+    /// token one level down (Claude Code's `claudeAiOauth.refreshToken`,
+    /// Codex's `tokens.refresh_token`). It errs towards `true`: a payload that
+    /// shows rotation state is rotating whatever kind was declared for it. A
+    /// minted setup token (`CLAUDE_CODE_OAUTH_TOKEN`) is a long-lived issued
+    /// token and does not rotate.
+    ///
+    /// The remote LLM proxy refuses such credentials
+    /// (`specs/Remote-LLM-Proxy.md` § Open Questions, "Subscription
+    /// credentials"): presenting one from a central host as well as from the
+    /// device that refreshes it trips refresh-token reuse detection
+    /// (RFC 9700 §4.14.2) and invalidates the whole token family.
+    pub fn rotates_on_use(declared: Option<CredentialKind>, data: &serde_json::Value) -> bool {
+        if matches!(
+            declared,
+            Some(CredentialKind::RotatingToken | CredentialKind::BrowserSession)
+        ) {
+            return true;
+        }
+        fn shows_rotation(value: &serde_json::Value, depth: usize) -> bool {
+            // Stored payloads are shallow; the bound only stops a hostile
+            // payload from recursing without limit.
+            if depth > 8 {
+                return true;
+            }
+            match value {
+                serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
+                    let rotation_key = matches!(
+                        key.as_str(),
+                        "refresh_token" | "refreshToken" | "cookies" | "session_cookies"
+                    );
+                    let present = match value {
+                        serde_json::Value::Null => false,
+                        serde_json::Value::String(text) => !text.trim().is_empty(),
+                        _ => true,
+                    };
+                    (rotation_key && present) || shows_rotation(value, depth + 1)
+                }),
+                serde_json::Value::Array(items) => {
+                    items.iter().any(|item| shows_rotation(item, depth + 1))
+                }
+                _ => false,
+            }
+        }
+        shows_rotation(data, 0)
+    }
 }
 
 /// A validated executor identifier — the third dimension of a per-executor
@@ -229,6 +282,45 @@ impl From<ExecutorId> for String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotates_on_use_finds_nested_refresh_tokens_and_declared_kinds() {
+        use serde_json::json;
+        // Agent logins keep the refresh token one level down.
+        assert!(CredentialKind::rotates_on_use(
+            None,
+            &json!({"claudeAiOauth": {"accessToken": "a", "refreshToken": "r"}})
+        ));
+        assert!(CredentialKind::rotates_on_use(
+            None,
+            &json!({"auth_mode": "chatgpt", "tokens": {"access_token": "a", "refresh_token": "r"}})
+        ));
+        assert!(CredentialKind::rotates_on_use(
+            Some(CredentialKind::StaticKey),
+            &json!({"refresh_token": "r"})
+        ));
+        assert!(CredentialKind::rotates_on_use(
+            Some(CredentialKind::RotatingToken),
+            &json!({"api_key": "k"})
+        ));
+        assert!(CredentialKind::rotates_on_use(
+            None,
+            &json!({"cookies": [{"name": "s"}]})
+        ));
+        // Static keys and minted setup tokens do not rotate.
+        assert!(!CredentialKind::rotates_on_use(
+            None,
+            &json!({"ANTHROPIC_API_KEY": "k"})
+        ));
+        assert!(!CredentialKind::rotates_on_use(
+            Some(CredentialKind::LongLivedIssuedToken),
+            &json!({"CLAUDE_CODE_OAUTH_TOKEN": "t"})
+        ));
+        assert!(!CredentialKind::rotates_on_use(
+            None,
+            &json!({"refresh_token": "", "api_key": "k"})
+        ));
+    }
 
     #[test]
     fn shared_kinds_are_exempt_from_executor_lineage() {

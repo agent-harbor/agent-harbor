@@ -25,6 +25,7 @@ pub mod lineage;
 pub mod login_driver;
 pub mod login_mailboxes;
 pub mod profile_safe;
+pub mod provider_headers;
 pub mod references;
 pub mod refresh;
 pub mod registry;

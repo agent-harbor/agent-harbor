@@ -5,7 +5,7 @@
 
 use clap::Args;
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::future::Future;
@@ -42,6 +42,7 @@ use ah_agents::{
 use ah_config_types::sandbox::SandboxConfig;
 use ah_core::agent_executor::ah_full_path;
 use ah_core::starting_point_selector::encode_starting_point_mode_selector;
+use ah_credentials::provider_headers::ProviderKind as ProxyProviderKind;
 use ah_domain_types::AcpLaunchCommand;
 use ah_domain_types::starting_point::{
     StartingPointArtifactKind, StartingPointExecutionEnvironmentKind, StartingPointMode,
@@ -1790,16 +1791,6 @@ struct VmSessionDaemonContext {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProxyProviderKind {
-    OpenAi,
-    Anthropic,
-    Google,
-    GitHub,
-    Cursor,
-    OpenRouter,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RemoteApiKeyMaterial {
     None,
     PlaceholderOnly,
@@ -1810,62 +1801,6 @@ enum RemoteApiKeyMaterial {
 enum ClaudeCredentialPreflightContext {
     DirectRemoteLaunch,
     ManagedProxyProviderCapture,
-}
-
-impl ProxyProviderKind {
-    fn name(self) -> &'static str {
-        match self {
-            Self::OpenAi => "openai",
-            Self::Anthropic => "anthropic",
-            Self::Google => "google",
-            Self::GitHub => "github",
-            Self::Cursor => "cursor",
-            Self::OpenRouter => "openrouter",
-        }
-    }
-
-    /// The upstream provider repository policy names this proxy provider by
-    /// (`allowed-providers`). OpenRouter is an aggregator whose upstream is a
-    /// per-model fact, so it is `Openrouter`, permitted only where the policy
-    /// names it.
-    fn upstream_provider(self) -> Option<ah_credentials::config::UpstreamLlmProvider> {
-        use ah_credentials::config::UpstreamLlmProvider as P;
-        Some(match self {
-            Self::OpenAi => P::Openai,
-            Self::Anthropic => P::Anthropic,
-            Self::Google => P::Google,
-            Self::GitHub => P::Github,
-            Self::Cursor => P::Cursor,
-            Self::OpenRouter => P::Openrouter,
-        })
-    }
-
-    fn base_url(self) -> &'static str {
-        match self {
-            Self::OpenAi => "https://api.openai.com/v1",
-            Self::Anthropic => "https://api.anthropic.com",
-            Self::Google => "https://generativelanguage.googleapis.com/v1beta",
-            Self::GitHub => "https://api.github.com",
-            Self::Cursor => "https://api2.cursor.sh",
-            Self::OpenRouter => "https://openrouter.ai/api/v1",
-        }
-    }
-
-    fn default_for_agent(agent_software: AgentSoftware) -> Self {
-        match agent_software {
-            AgentSoftware::Codex
-            | AgentSoftware::Opencode
-            | AgentSoftware::Qwen
-            | AgentSoftware::Goose
-            | AgentSoftware::Grok
-            | AgentSoftware::AntiGravity => Self::OpenAi,
-            AgentSoftware::Claude => Self::Anthropic,
-            AgentSoftware::Gemini => Self::Google,
-            AgentSoftware::Copilot => Self::GitHub,
-            AgentSoftware::CursorCli | AgentSoftware::Cursor => Self::Cursor,
-            _ => Self::OpenRouter,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -4749,18 +4684,32 @@ impl AgentStartArgs {
     }
 
     fn codex_remote_credentials_are_usable(credentials: &serde_json::Value, path: &Path) -> bool {
-        let api_key = Self::json_string_at(credentials, &["OPENAI_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["apiKey"]));
+        let api_key =
+            ah_credentials::provider_headers::json_string_at(credentials, &["OPENAI_API_KEY"])
+                .or_else(|| {
+                    ah_credentials::provider_headers::json_string_at(credentials, &["api_key"])
+                })
+                .or_else(|| {
+                    ah_credentials::provider_headers::json_string_at(credentials, &["apiKey"])
+                });
 
         if api_key.as_deref().is_some_and(|key| !Self::api_key_is_known_placeholder(key)) {
             return true;
         }
 
-        if Self::json_string_at(credentials, &["oauth", "access_token"])
-            .or_else(|| Self::json_string_at(credentials, &["tokens", "access_token"]))
-            .or_else(|| Self::json_string_at(credentials, &["access_token"]))
-            .or_else(|| Self::json_string_at(credentials, &["accessToken"]))
+        if ah_credentials::provider_headers::json_string_at(credentials, &["oauth", "access_token"])
+            .or_else(|| {
+                ah_credentials::provider_headers::json_string_at(
+                    credentials,
+                    &["tokens", "access_token"],
+                )
+            })
+            .or_else(|| {
+                ah_credentials::provider_headers::json_string_at(credentials, &["access_token"])
+            })
+            .or_else(|| {
+                ah_credentials::provider_headers::json_string_at(credentials, &["accessToken"])
+            })
             .is_some()
         {
             return true;
@@ -8041,7 +7990,7 @@ impl AgentStartArgs {
 
         let auth_mode_str =
             Self::proxy_auth_mode_str(credential_materials.credential_info.auth_mode);
-        let provider_headers = Self::proxy_headers_for_credential(
+        let provider_headers = ah_credentials::provider_headers::provider_headers(
             provider_name,
             &credential_materials.credential_info,
         );
@@ -8052,7 +8001,7 @@ impl AgentStartArgs {
             .map(|(index, credential)| {
                 json!({
                     "account_name": credential.account_name,
-                    "headers": Self::proxy_headers_for_credential(
+                    "headers": ah_credentials::provider_headers::provider_headers(
                         credential.provider_kind.name(),
                         &credential.credential_info,
                     ),
@@ -8458,385 +8407,11 @@ impl AgentStartArgs {
                 )
             })?;
 
-        Ok(Self::proxy_credential_from_stored_credentials(
-            account.agent,
-            &material.credentials,
-        ))
-    }
-
-    fn proxy_credential_from_stored_credentials(
-        agent_software: AgentSoftware,
-        credentials: &serde_json::Value,
-    ) -> Option<(ProxyProviderKind, AgentCredentialInfo)> {
-        match agent_software {
-            AgentSoftware::Claude => Self::claude_proxy_credential_info(credentials)
-                .map(|credential| (ProxyProviderKind::Anthropic, credential)),
-            AgentSoftware::Codex => Self::codex_proxy_credential_info(credentials)
-                .map(|credential| (ProxyProviderKind::OpenAi, credential)),
-            AgentSoftware::Gemini => Self::gemini_proxy_credential_info(credentials)
-                .map(|credential| (ProxyProviderKind::Google, credential)),
-            AgentSoftware::Opencode => Self::opencode_proxy_credential_info(credentials),
-            AgentSoftware::Qwen => Self::qwen_proxy_credential_info(credentials)
-                .map(|credential| (ProxyProviderKind::OpenAi, credential)),
-            AgentSoftware::Goose => Self::goose_proxy_credential_info(credentials),
-            AgentSoftware::Grok => Self::grok_proxy_credential_info(credentials)
-                .map(|credential| (ProxyProviderKind::OpenAi, credential)),
-            AgentSoftware::AntiGravity => None,
-            AgentSoftware::CursorCli | AgentSoftware::Cursor => {
-                Self::cursor_proxy_credential_info(credentials)
-                    .map(|credential| (ProxyProviderKind::Cursor, credential))
-            }
-            AgentSoftware::Copilot => Self::copilot_proxy_credential_info(credentials)
-                .map(|credential| (ProxyProviderKind::GitHub, credential)),
-            _ => None,
-        }
-    }
-
-    fn claude_proxy_credential_info(
-        credentials: &serde_json::Value,
-    ) -> Option<AgentCredentialInfo> {
-        if let Some(token) = Self::json_string_at(credentials, &["claudeAiOauth", "accessToken"]) {
-            return Some(AgentCredentialInfo::oauth_subscription(token));
-        }
-        // An `ah credentials mint` setup-token account (CM1): the token is a
-        // subscription OAuth token carried under its environment-variable name.
-        if let Some(token) = Self::claude_setup_token(credentials) {
-            return Some(AgentCredentialInfo::oauth_subscription(token));
-        }
-
-        let token = Self::json_string_at(credentials, &["api_key"])
-            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
-            .or_else(|| Self::json_string_at(credentials, &["ANTHROPIC_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["primaryApiKey"]))?;
-
-        if token.starts_with("sk-ant-oat01-") {
-            Some(AgentCredentialInfo::oauth_subscription(token))
-        } else {
-            Some(AgentCredentialInfo::api_key(token))
-        }
-    }
-
-    fn codex_proxy_credential_info(credentials: &serde_json::Value) -> Option<AgentCredentialInfo> {
-        if let Some(api_key) = Self::json_string_at(credentials, &["OPENAI_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
-        {
-            return Some(AgentCredentialInfo::api_key(api_key));
-        }
-
-        let auth_mode = Self::json_string_at(credentials, &["auth_mode"]);
-        let access_token = Self::json_string_at(credentials, &["oauth", "access_token"])
-            .or_else(|| Self::json_string_at(credentials, &["tokens", "access_token"]))
-            .or_else(|| Self::json_string_at(credentials, &["access_token"]))
-            .or_else(|| Self::json_string_at(credentials, &["accessToken"]));
-
-        let access_token = access_token?;
-
-        if !auth_mode.as_deref().is_some_and(Self::codex_auth_mode_is_chatgpt_subscription) {
-            tracing::warn!(
-                "Stored Codex OAuth credentials without a known ChatGPT auth_mode cannot be exchanged in the proxy; using subscription token directly"
-            );
-        }
-
-        let mut credential = AgentCredentialInfo::oauth_subscription(access_token);
-        if let Some(account_id) = Self::json_string_at(credentials, &["chatgpt_account_id"])
-            .or_else(|| Self::json_string_at(credentials, &["oauth", "chatgpt_account_id"]))
-            .or_else(|| Self::json_string_at(credentials, &["oauth", "account_id"]))
-            .or_else(|| Self::json_string_at(credentials, &["tokens", "chatgpt_account_id"]))
-            .or_else(|| Self::json_string_at(credentials, &["tokens", "account_id"]))
-        {
-            credential = credential.with_chatgpt_account_id(account_id);
-        }
-        Some(credential)
-    }
-
-    fn codex_auth_mode_is_chatgpt_subscription(auth_mode: &str) -> bool {
-        matches!(
-            auth_mode,
-            "oauth_subscription" | "chatgpt" | "chatgptAuthTokens"
-        )
-    }
-
-    fn gemini_proxy_credential_info(
-        credentials: &serde_json::Value,
-    ) -> Option<AgentCredentialInfo> {
-        Self::json_string_at(credentials, &["GEMINI_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["GOOGLE_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
-            .map(AgentCredentialInfo::api_key)
-    }
-
-    fn opencode_proxy_credential_info(
-        credentials: &serde_json::Value,
-    ) -> Option<(ProxyProviderKind, AgentCredentialInfo)> {
-        if let Some(key) = Self::json_string_at(credentials, &["OPENAI_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["openai", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["openai", "apiKey"]))
-            .or_else(|| Self::json_string_at(credentials, &["openai", "key"]))
-            .or_else(|| Self::json_string_at(credentials, &["providers", "openai", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["providers", "openai", "key"]))
-        {
-            return Some((ProxyProviderKind::OpenAi, AgentCredentialInfo::api_key(key)));
-        }
-
-        if let Some(key) = Self::json_string_at(credentials, &["ANTHROPIC_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["anthropic", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["anthropic", "apiKey"]))
-            .or_else(|| Self::json_string_at(credentials, &["anthropic", "key"]))
-            .or_else(|| Self::json_string_at(credentials, &["providers", "anthropic", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["providers", "anthropic", "key"]))
-        {
-            return Some((
-                ProxyProviderKind::Anthropic,
-                AgentCredentialInfo::api_key(key),
-            ));
-        }
-
-        if let Some(key) = Self::json_string_at(credentials, &["GOOGLE_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["GEMINI_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["google", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["google", "apiKey"]))
-            .or_else(|| Self::json_string_at(credentials, &["google", "key"]))
-            .or_else(|| Self::json_string_at(credentials, &["gemini", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["gemini", "key"]))
-            .or_else(|| Self::json_string_at(credentials, &["providers", "google", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["providers", "google", "key"]))
-        {
-            return Some((ProxyProviderKind::Google, AgentCredentialInfo::api_key(key)));
-        }
-
-        Self::json_string_at(credentials, &["OPENCODE_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
-            .map(|key| (ProxyProviderKind::OpenAi, AgentCredentialInfo::api_key(key)))
-    }
-
-    fn qwen_proxy_credential_info(credentials: &serde_json::Value) -> Option<AgentCredentialInfo> {
-        Self::json_string_at(credentials, &["OPENAI_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["QWEN_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
-            .or_else(|| Self::json_string_at(credentials, &["security", "auth", "apiKey"]))
-            .map(AgentCredentialInfo::api_key)
-    }
-
-    fn goose_proxy_credential_info(
-        credentials: &serde_json::Value,
-    ) -> Option<(ProxyProviderKind, AgentCredentialInfo)> {
-        if let Some(key) = Self::json_string_at(credentials, &["OPENAI_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["GOOSE_OPENAI_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["openai", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["openai", "apiKey"]))
-            .or_else(|| Self::json_string_at(credentials, &["openai", "key"]))
-        {
-            return Some((ProxyProviderKind::OpenAi, AgentCredentialInfo::api_key(key)));
-        }
-
-        if let Some(key) = Self::json_string_at(credentials, &["ANTHROPIC_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["GOOSE_ANTHROPIC_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["anthropic", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["anthropic", "apiKey"]))
-            .or_else(|| Self::json_string_at(credentials, &["anthropic", "key"]))
-        {
-            return Some((
-                ProxyProviderKind::Anthropic,
-                AgentCredentialInfo::api_key(key),
-            ));
-        }
-
-        if let Some(key) = Self::json_string_at(credentials, &["GOOGLE_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["GEMINI_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["GOOSE_GOOGLE_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["GOOSE_GEMINI_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["google", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["google", "apiKey"]))
-            .or_else(|| Self::json_string_at(credentials, &["google", "key"]))
-            .or_else(|| Self::json_string_at(credentials, &["gemini", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["gemini", "key"]))
-        {
-            return Some((ProxyProviderKind::Google, AgentCredentialInfo::api_key(key)));
-        }
-
-        if let Some(key) = Self::json_string_at(credentials, &["OPENROUTER_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["GOOSE_OPENROUTER_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["openrouter", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["openrouter", "apiKey"]))
-            .or_else(|| Self::json_string_at(credentials, &["openrouter", "key"]))
-        {
-            return Some((
-                ProxyProviderKind::OpenRouter,
-                AgentCredentialInfo::api_key(key),
-            ));
-        }
-
-        let provider_kind =
-            Self::goose_provider_hint(credentials).unwrap_or(ProxyProviderKind::OpenAi);
-        Self::json_string_at(credentials, &["GOOSE_PROVIDER__API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
-            .map(|key| (provider_kind, AgentCredentialInfo::api_key(key)))
-    }
-
-    fn grok_proxy_credential_info(credentials: &serde_json::Value) -> Option<AgentCredentialInfo> {
-        if let Some(key) = Self::json_string_at(credentials, &["XAI_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["GROK_CODE_XAI_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
-        {
-            return Some(AgentCredentialInfo::api_key(key));
-        }
-
-        if let Some(token) = Self::json_string_at(credentials, &["access_token"])
-            .or_else(|| Self::json_string_at(credentials, &["accessToken"]))
-            .or_else(|| Self::json_string_at(credentials, &["key"]))
-        {
-            return Some(AgentCredentialInfo::oauth_subscription(token));
-        }
-
-        if let Some(entries) = credentials.as_object() {
-            for entry in entries.values() {
-                for field in ["XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "api_key", "apiKey"] {
-                    if let Some(key) = entry.get(field).and_then(|value| value.as_str()) {
-                        if !key.trim().is_empty() {
-                            return Some(AgentCredentialInfo::api_key(key.to_string()));
-                        }
-                    }
-                }
-
-                for field in ["key", "access_token", "accessToken"] {
-                    if let Some(token) = entry.get(field).and_then(|value| value.as_str()) {
-                        if !token.trim().is_empty() {
-                            return Some(AgentCredentialInfo::oauth_subscription(
-                                token.to_string(),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-
-        None
-    }
-
-    fn cursor_proxy_credential_info(
-        credentials: &serde_json::Value,
-    ) -> Option<AgentCredentialInfo> {
-        if let Some(token) = Self::json_string_at(credentials, &["accessToken"])
-            .or_else(|| Self::json_string_at(credentials, &["access_token"]))
-            .or_else(|| Self::json_string_at(credentials, &["cursorAuth", "accessToken"]))
-            .or_else(|| Self::json_string_at(credentials, &["cursorAuth/accessToken"]))
-            .or_else(|| Self::json_string_at(credentials, &["CURSOR_ACCESS_TOKEN"]))
-        {
-            return Some(AgentCredentialInfo::bearer_token(token));
-        }
-
-        Self::json_string_at(credentials, &["apiKey"])
-            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["cursorAuth", "apiKey"]))
-            .or_else(|| Self::json_string_at(credentials, &["cursorAuth/apiKey"]))
-            .map(AgentCredentialInfo::api_key)
-    }
-
-    fn copilot_proxy_credential_info(
-        credentials: &serde_json::Value,
-    ) -> Option<AgentCredentialInfo> {
-        Self::json_string_at(credentials, &["oauth_token"])
-            .or_else(|| Self::json_string_at(credentials, &["access_token"]))
-            .or_else(|| Self::json_string_at(credentials, &["github_token"]))
-            .or_else(|| Self::json_string_at(credentials, &["GITHUB_TOKEN"]))
-            .or_else(|| Self::copilot_token_from_config(credentials))
-            .map(AgentCredentialInfo::bearer_token)
-    }
-
-    fn copilot_token_from_config(credentials: &serde_json::Value) -> Option<String> {
-        let tokens = credentials.get("copilot_tokens")?.as_object()?;
-
-        if let Some(login) = credentials.get("last_logged_in_user").and_then(|value| value.as_str())
-        {
-            let key = format!("https://github.com:{login}");
-            if let Some(token) = tokens
-                .get(&key)
-                .and_then(|value| value.as_str())
-                .map(str::trim)
-                .filter(|token| !token.is_empty())
-            {
-                return Some(token.to_string());
-            }
-        }
-
-        if let Some(user) =
-            credentials.get("last_logged_in_user").and_then(|value| value.as_object())
-        {
-            if let Some(login) = user.get("login").and_then(|value| value.as_str()) {
-                let host = user
-                    .get("host")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("https://github.com");
-                let key = format!("{host}:{login}");
-                if let Some(token) = tokens
-                    .get(&key)
-                    .and_then(|value| value.as_str())
-                    .map(str::trim)
-                    .filter(|token| !token.is_empty())
-                {
-                    return Some(token.to_string());
-                }
-            }
-        }
-
-        if let Some(token) = credentials
-            .get("logged_in_users")
-            .and_then(|value| value.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|user| user.as_object())
-            .find_map(|user| {
-                let login = user.get("login").and_then(|value| value.as_str())?;
-                let host = user
-                    .get("host")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("https://github.com");
-                let key = format!("{host}:{login}");
-                tokens
-                    .get(&key)
-                    .and_then(|value| value.as_str())
-                    .map(str::trim)
-                    .filter(|token| !token.is_empty())
-                    .map(str::to_string)
-            })
-        {
-            return Some(token);
-        }
-
-        tokens
-            .values()
-            .filter_map(|value| value.as_str())
-            .map(str::trim)
-            .find(|token| !token.is_empty())
-            .map(str::to_string)
-    }
-
-    fn goose_provider_hint(credentials: &serde_json::Value) -> Option<ProxyProviderKind> {
-        let provider = Self::json_string_at(credentials, &["GOOSE_PROVIDER"])
-            .or_else(|| Self::json_string_at(credentials, &["provider"]))
-            .or_else(|| Self::json_string_at(credentials, &["PROVIDER"]))?;
-
-        match provider.to_ascii_lowercase().as_str() {
-            "openai" => Some(ProxyProviderKind::OpenAi),
-            "anthropic" | "claude" => Some(ProxyProviderKind::Anthropic),
-            "google" | "gemini" => Some(ProxyProviderKind::Google),
-            "openrouter" => Some(ProxyProviderKind::OpenRouter),
-            _ => None,
-        }
-    }
-
-    /// The `CLAUDE_CODE_OAUTH_TOKEN` of a setup-token account payload
-    /// (`ah_credentials::setup_token_credential_json`), if this is one.
-    fn claude_setup_token(credentials: &serde_json::Value) -> Option<String> {
-        Self::json_string_at(
-            credentials,
-            &[ah_credentials::login_driver::CLAUDE_SETUP_TOKEN_ENV],
+        Ok(
+            ah_credentials::provider_headers::credential_info_from_stored(
+                account.agent,
+                &material.credentials,
+            ),
         )
     }
 
@@ -8881,19 +8456,6 @@ impl AgentStartArgs {
         Ok(true)
     }
 
-    fn json_string_at(credentials: &serde_json::Value, path: &[&str]) -> Option<String> {
-        let mut value = credentials;
-        for segment in path {
-            value = value.get(*segment)?;
-        }
-
-        value
-            .as_str()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    }
-
     fn proxy_auth_mode_str(auth_mode: AgentAuthMode) -> &'static str {
         match auth_mode {
             AgentAuthMode::ApiKey => "api_key",
@@ -8934,37 +8496,6 @@ impl AgentStartArgs {
             .iter()
             .map(|pattern| json!({ "source_pattern": pattern, "provider": provider }))
             .collect()
-    }
-
-    fn proxy_headers_for_credential(
-        provider_name: &str,
-        credential_info: &AgentCredentialInfo,
-    ) -> HashMap<String, String> {
-        let mut headers = HashMap::new();
-
-        match (provider_name, credential_info.auth_mode) {
-            ("anthropic", AgentAuthMode::ApiKey) => {
-                headers.insert("x-api-key".to_string(), credential_info.token.clone());
-            }
-            ("google", AgentAuthMode::ApiKey) => {
-                headers.insert("x-goog-api-key".to_string(), credential_info.token.clone());
-                headers.insert("x-api-key".to_string(), credential_info.token.clone());
-            }
-            _ => {
-                headers.insert(
-                    "authorization".to_string(),
-                    format!("Bearer {}", credential_info.token),
-                );
-            }
-        }
-
-        if credential_info.is_oauth() {
-            if let Some(account_id) = &credential_info.chatgpt_account_id {
-                headers.insert("chatgpt-account-id".to_string(), account_id.clone());
-            }
-        }
-
-        headers
     }
 
     /// Validate command-line arguments
@@ -9959,7 +9490,11 @@ impl AgentStartArgs {
                             // Disable default credential copying since we've already set them up
                             config = config.copy_credentials(false);
                             let claude_setup_token = (account.agent == AgentSoftware::Claude)
-                                .then(|| Self::claude_setup_token(&projection.credentials))
+                                .then(|| {
+                                    ah_credentials::provider_headers::claude_setup_token(
+                                        &projection.credentials,
+                                    )
+                                })
                                 .flatten();
                             if let Some(token) = claude_setup_token {
                                 // A minted setup-token account authenticates through
@@ -9986,10 +9521,12 @@ impl AgentStartArgs {
                                 )
                             {
                                 if let Some(credential) =
-                                    Self::codex_proxy_credential_info(&projection.credentials)
-                                        .filter(|credential| {
-                                            credential.auth_mode == AgentAuthMode::ApiKey
-                                        })
+                                    ah_credentials::provider_headers::codex_credential_info(
+                                        &projection.credentials,
+                                    )
+                                    .filter(|credential| {
+                                        credential.auth_mode == AgentAuthMode::ApiKey
+                                    })
                                 {
                                     // Codex strips native auth.json when a custom
                                     // endpoint is selected, to exclude OAuth's
@@ -10003,10 +9540,12 @@ impl AgentStartArgs {
                             }
                             if account.agent == AgentSoftware::Grok {
                                 if let Some(credential) =
-                                    Self::grok_proxy_credential_info(&projection.credentials)
-                                        .filter(|credential| {
-                                            credential.auth_mode == AgentAuthMode::ApiKey
-                                        })
+                                    ah_credentials::provider_headers::grok_credential_info(
+                                        &projection.credentials,
+                                    )
+                                    .filter(|credential| {
+                                        credential.auth_mode == AgentAuthMode::ApiKey
+                                    })
                                 {
                                     config = config.env("XAI_API_KEY", credential.token);
                                 }
@@ -10938,8 +10477,14 @@ impl AgentStartArgs {
         agent_home_credentials: &serde_json::Value,
     ) -> bool {
         match (
-            Self::proxy_credential_from_stored_credentials(agent, registry_credentials),
-            Self::proxy_credential_from_stored_credentials(agent, agent_home_credentials),
+            ah_credentials::provider_headers::credential_info_from_stored(
+                agent,
+                registry_credentials,
+            ),
+            ah_credentials::provider_headers::credential_info_from_stored(
+                agent,
+                agent_home_credentials,
+            ),
         ) {
             (
                 Some((registry_provider, registry_credential)),
@@ -10963,7 +10508,7 @@ impl AgentStartArgs {
         credentials: &serde_json::Value,
         path: &[&str],
     ) {
-        if let Some(value) = Self::json_string_at(credentials, path) {
+        if let Some(value) = ah_credentials::provider_headers::json_string_at(credentials, path) {
             let value = value.trim().to_ascii_lowercase();
             if !value.is_empty() {
                 identities.insert(value);
@@ -11485,14 +11030,14 @@ impl AgentStartArgs {
         }
 
         let credentials_for_agent_home = if account.agent == AgentSoftware::Grok {
-            match Self::grok_proxy_credential_info(&material.credentials) {
+            match ah_credentials::provider_headers::grok_credential_info(&material.credentials) {
                 Some(credential) if credential.auth_mode == AgentAuthMode::ApiKey => {
                     serde_json::json!({})
                 }
                 _ => material.credentials.clone(),
             }
         } else if account.agent == AgentSoftware::Claude
-            && Self::claude_setup_token(&material.credentials).is_some()
+            && ah_credentials::provider_headers::claude_setup_token(&material.credentials).is_some()
         {
             // A setup-token is delivered as `CLAUDE_CODE_OAUTH_TOKEN` in the
             // launch environment, not as `.claude/.credentials.json` (whose
