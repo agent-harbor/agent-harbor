@@ -649,9 +649,10 @@ pub use vm_lifecycle::{
 /// backfill cursor state machine ([`specs/Encrypted-Chat-History-Database.md`]).
 pub use chat_history::{
     AHRC_MAGIC, AHRE_MAGIC, BackfillCursor, BackfillSweepPlan, BackfillSyncPlanner, BlindTokenKind,
-    ChatAeadCipher, ChatConversationPayload, ChatHistoryError, ChatHistoryKeyHierarchy,
-    ChatHistoryResult, ChatOrigin, ChatOriginFilter, ChatRole, ChatSearchHit, ChatSearchQuery,
-    ChatSessionSummary, ChatSurface, ChatTurn, CodingSessionIndexInput, DecryptedChatSession,
+    ChatAeadCipher, ChatCitation, ChatConversationPayload, ChatHistoryError,
+    ChatHistoryKeyHierarchy, ChatHistoryResult, ChatOrigin, ChatOriginFilter, ChatRole,
+    ChatSearchHit, ChatSearchQuery, ChatSessionSummary, ChatSourceCapture, ChatStorageTotals,
+    ChatSurface, ChatTurn, CodingSessionIndexInput, DecryptedChatSession,
     EncryptedChatHistoryStore, EncryptedFtsDocEntry, EncryptedFtsSnapshotPayload, INFO_AHR_ARCHIVE,
     INFO_AHR_DEK, ProviderThreadSummary, SessionKind, SessionKindFilter, UpsertChatSessionRequest,
     compress_and_encrypt_bytes, compute_blind_token, decrypt_ahr_archive_or_passthrough,

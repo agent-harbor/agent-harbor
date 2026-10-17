@@ -22,9 +22,9 @@ use std::collections::BTreeMap;
 use crate::error::{ServerError, ServerResult};
 use crate::state::AppState;
 use ah_local_db::{
-    BackfillCursor, ChatHistoryError, ChatOrigin, ChatOriginFilter, ChatRole, ChatSearchQuery,
-    ChatTurn, CodingSessionIndexInput, DecryptedChatSession, EncryptedChatHistoryStore,
-    SessionKind, SessionKindFilter, SymmetricKey,
+    BackfillCursor, ChatCitation, ChatHistoryError, ChatOrigin, ChatOriginFilter, ChatRole,
+    ChatSearchQuery, ChatTurn, CodingSessionIndexInput, DecryptedChatSession,
+    EncryptedChatHistoryStore, SessionKind, SessionKindFilter, SymmetricKey,
 };
 use ah_rest_api_contract::{FilterQuery, SessionEvent};
 use axum::{
@@ -113,6 +113,9 @@ pub struct ChatHistoryTurnDto {
     pub created_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Sources the turn cites, numbered as the `[n]` markers in `content`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citations: Vec<ChatCitation>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,6 +236,7 @@ async fn sync_live_coding_sessions(
                 content: session.task.prompt.clone(),
                 created_at: Some(session.created_at.to_rfc3339()),
                 model: None,
+                citations: Vec::new(),
             });
         }
         for event in events.iter().take(64) {
@@ -246,6 +250,7 @@ async fn sync_live_coding_sessions(
                             content: text.into_owned(),
                             created_at: Some(thought.timestamp.to_string()),
                             model: None,
+                            citations: Vec::new(),
                         });
                     }
                 }
@@ -258,6 +263,7 @@ async fn sync_live_coding_sessions(
                             content: text.into_owned(),
                             created_at: Some(input.timestamp.to_string()),
                             model: None,
+                            citations: Vec::new(),
                         });
                     }
                 }
@@ -271,6 +277,7 @@ async fn sync_live_coding_sessions(
                 content: session.task.prompt.clone(),
                 created_at: Some(session.created_at.to_rfc3339()),
                 model: None,
+                citations: Vec::new(),
             });
         }
 
@@ -364,6 +371,7 @@ fn detail_from_decrypted(session: DecryptedChatSession) -> ChatHistorySessionDet
             timestamp: t.created_at.clone(),
             created_at: t.created_at,
             model: t.model,
+            citations: t.citations,
         })
         .collect();
 
@@ -582,6 +590,7 @@ mod tests {
                     surface: ChatSurface::Backfill,
                 },
                 cipher: ChatAeadCipher::Aes256Gcm,
+                source: None,
                 created_at: "2026-10-16T01:00:00Z".to_string(),
                 updated_at: "2026-10-16T01:00:05Z".to_string(),
                 payload: ChatConversationPayload {
@@ -596,6 +605,7 @@ mod tests {
                                 .to_string(),
                             created_at: Some("2026-10-16T01:00:00Z".to_string()),
                             model: None,
+                            citations: Vec::new(),
                         },
                         ChatTurn {
                             turn_index: 1,
@@ -605,6 +615,7 @@ mod tests {
                                     .to_string(),
                             created_at: Some("2026-10-16T01:00:05Z".to_string()),
                             model: Some("gpt-5".to_string()),
+                            citations: Vec::new(),
                         },
                     ],
                     extra_metadata,
@@ -631,6 +642,7 @@ mod tests {
                     content: "Encrypt Brotli AHRC blocks with K_ahr_dek at rest.".to_string(),
                     created_at: Some("2026-10-16T02:00:00Z".to_string()),
                     model: None,
+                    citations: Vec::new(),
                 }],
             })
             .await

@@ -215,7 +215,10 @@ CREATE TABLE IF NOT EXISTS chat_sessions (
     last_synced_at           TEXT,                       -- RFC3339 UTC (for backfilled/synced threads)
     content_hash             BLOB NOT NULL,              -- 32-byte keyed HMAC digest of canonical payload for change detection
     encrypted_summary_blob   BLOB NOT NULL,              -- zstd + AEAD sealed ChatSessionSummary (title, snippet, model)
-    encrypted_payload_blob   BLOB NOT NULL               -- zstd + AEAD sealed ChatConversationPayload (all turns & attachments metadata)
+    encrypted_payload_blob   BLOB NOT NULL,              -- zstd + AEAD sealed ChatConversationPayload (all turns & attachments metadata)
+    encrypted_source_blob    BLOB,                       -- zstd + AEAD sealed ChatSourceCapture (the provider's raw payload), §3.4
+    source_uncompressed_bytes INTEGER,                   -- size of the serialized ChatSourceCapture
+    source_compressed_bytes  INTEGER                     -- size of encrypted_source_blob
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_sessions_provider_conv
@@ -269,6 +272,92 @@ CREATE TABLE IF NOT EXISTS chat_backfill_cursors (
     PRIMARY KEY (provider, profile_name)
 );
 ```
+
+### 3.4 Conversation Payload: Turns, Citations and Source Captures
+
+<!-- cspell:ignore batchexecute Ziqc -->
+
+`ChatConversationPayload` (sealed in `encrypted_payload_blob`) holds the
+conversation `title`, `provider_url`, `model`, `extra_metadata` and its
+`turns`. Each `ChatTurn` is:
+
+| Field        | Type                 | Meaning                                                                  |
+| ------------ | -------------------- | ------------------------------------------------------------------------ |
+| `turn_index` | integer              | Position in the conversation, from 0                                     |
+| `role`       | string               | `user`, `assistant`, `system` or `tool`                                  |
+| `content`    | string               | The turn as GitHub-flavoured Markdown (see below)                        |
+| `created_at` | string or null       | Provider time of the turn (RFC 3339)                                     |
+| `model`      | string or null       | Model that produced an assistant turn, when the provider reports it      |
+| `citations`  | array, may be absent | Sources the turn cites (below); omitted when empty and in older payloads |
+
+Backfilled `content` follows one convention for every provider, so stored
+turns read the same whatever their source:
+
+- **Markdown is the provider's own.** ChatGPT, Claude, Grok and Gemini (via
+  its `hNvQHb` read RPC) return their replies' Markdown source, which is
+  stored as-is: paragraphs, lists, headings, GFM tables and fenced code with
+  their language survive. When Gemini's RPC is unavailable, the rendered page
+  is converted back to Markdown (never flattened with `textContent`).
+- **User turns are verbatim.** The prompt is stored exactly as typed, line
+  breaks included; a renderer should keep single line breaks in user turns.
+- **Citations.** Each cited source is marked inline as `[n]` right after the
+  text it supports: a Markdown link to the source (`[\[n\]](url)`) when it has
+  a URL, escaped plain text (`\[n\]`) for an uploaded file. The turn closes
+  with a `**Sources**` list (`n. [title](url)`, or `n. File: name`).
+  Provider-private markers (ChatGPT's `U+E200…U+E201` and `【…】` forms,
+  Grok's `<grok:render>` tags, Gemini's `[cite_start]`/`[cite: n]`) never reach
+  stored content: each is replaced by its rendering or removed when it stands
+  for nothing visible (ChatGPT's `hidden` references).
+- **Links** keep their real targets: Google redirects (`google.com/url?q=`),
+  Gemini's `google.com/search?q=<url>` wrappers and ChatGPT's
+  `utm_source=chatgpt.com` parameter are removed.
+- **Attachments, images, canvases, tools.** Uploaded files appear as an
+  `*Attachment: name (type, size)*` line; images whose URLs are private or
+  expiring as `*Image: name*` / `*Generated image: prompt*` placeholders;
+  canvases and artifacts (ChatGPT canvas, Claude artifacts and created files,
+  Gemini canvas) inline with their content; tool calls as one compact line
+  per run (`*Tools: searched the web ("…"); ran code 3×*`, or a `*Tool calls:*`
+  list for Claude). Model reasoning is not part of the stored turn.
+
+`citations` carries the same sources as data, so a UI can render source
+chips without parsing Markdown. Field names are camelCase in the stored
+payload and in the REST API alike:
+
+| Field       | Type             | Meaning                                                                 |
+| ----------- | ---------------- | ----------------------------------------------------------------------- |
+| `index`     | integer          | The `n` of the `[n]` markers in `content` (1-based, order of first use) |
+| `url`       | string, optional | Source URL (redirect wrappers removed); absent for uploaded files       |
+| `title`     | string, optional | Source title, or the uploaded file's name                               |
+| `citedText` | string, optional | The span of the reply the source supports, when the provider says       |
+| `kind`      | string, optional | `file` (uploaded file) or `post` (social post); absent for web pages    |
+
+A source listed but not marked inline (Grok's search results not cited inline, a
+ChatGPT sources footer) has an entry and a `**Sources**` line but no `[n]`
+in the text. Gemini replies converted from the rendered page carry titles
+only (the page's source chips show a site name, not a URL).
+
+**Source captures.** Every conversation read through a provider JSON
+endpoint also stores that endpoint's response verbatim as a
+`ChatSourceCapture` (`provider`, `schema`, `capturedAt`, `body`), so a better
+rendering can be re-derived later without downloading the conversation again:
+
+| `schema`                              | `body`                                                                                           |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `chatgpt.backend-api.conversation/v1` | `GET /backend-api/conversation/{id}` response                                                    |
+| `claude.chat_conversations.tree/v1`   | `GET …/chat_conversations/{id}?tree=True&rendering_mode=messages&render_all_tools=true` response |
+| `grok.app-chat.load-responses/v1`     | `{"responseNode": <response-node body>, "loadResponses": <load-responses body>}`                 |
+| `gemini.batchexecute.hNvQHb/v1`       | `{"rpc": "hNvQHb", "pages": [<decoded page payload>, …]}`                                        |
+
+The capture is sealed in its own column, `encrypted_source_blob`, with the
+conversation's `K_conv` and the AAD `AH/chat-history/source/v1|session_id|provider`,
+so it cannot be swapped with the payload or with another session's capture.
+The AAD leaves out `origin_kind`, which a later upsert may change without
+re-sealing the capture it keeps.
+It is kept apart from the payload because it is often ten times larger, and
+listing and searching decrypt every payload they touch. An upsert without a
+capture (a page-scraped conversation) keeps the stored one.
+`EncryptedChatHistoryStore::get_session_source` reads it back, and
+`ah chat-history status` reports payload and capture sizes per provider.
 
 ---
 
@@ -451,6 +540,32 @@ stateDiagram-v2
    - **Never steal focus or prompt for login:** Backfill runs strictly with `display_session = None` (headless offscreen). If `requireAuthenticated` returns `JsonRpcErrorCode.AuthenticationFailed (-32003)`, the state machine marks `last_error = "unauthenticated"` and skips that provider until the user next logs in interactively.
    - **Exponential Backoff:** Transient RPC/network errors increment `consecutive_failures` and schedule `next_eligible_sync_at = now + min(3600, 60 * 2^consecutive_failures)` seconds.
 
+### 6.4 `backfillThreads`: Extraction for `ah chat-history backfill`
+
+`ah chat-history backfill` drives one Electron RPC per `(provider, profile)`,
+`backfillThreads`, implemented in
+`electron-app/src/main/browser-automation/chat-history/backfill.ts`. It reads
+each conversation through the JSON endpoint the provider's own web app uses,
+from inside the signed-in page (same origin, the page's cookies; ChatGPT's
+bearer token is read in the page and never leaves it):
+
+| Provider | Listing                                                     | Conversation                                                                             |
+| -------- | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| ChatGPT  | `/backend-api/conversations` (each workspace, archived too) | `/backend-api/conversation/{id}`; the branch ending at `current_node`                    |
+| Claude   | `/api/organizations` → `…/chat_conversations`               | `…/chat_conversations/{id}?tree=True…`; the branch ending at `current_leaf_message_uuid` |
+| Grok     | `/rest/app-chat/conversations`                              | `…/response-node?includeThreads=true` then `…/load-responses`; the newest branch         |
+| Gemini   | sidebar merged with the `MaZiqc` RPC                        | the `hNvQHb` RPC; the rendered page when it yields nothing                               |
+
+Requests run in batches of 12 with 3 in flight and are retried with
+exponential backoff that honours `Retry-After`: ChatGPT answers bursts with
+HTTP 429. When a listing endpoint returns nothing, the provider's sidebar and
+rendered pages are scraped instead (without a source capture). Each returned
+thread carries its turns as in §3.4 (with `index`, `timestamp`, `turnId`,
+`model` and `citations`), the conversation `model`, the whole conversation as
+`## User` / `## Assistant` Markdown (`markdown`), and its `source` capture.
+`ah chat-history backfill --force` re-extracts conversations already stored,
+replacing their turns and source captures.
+
 ---
 
 ## 7. REST API & WebUI Unified Session Sidebar + Conversation History View
@@ -464,6 +579,7 @@ stateDiagram-v2
   - Each returned item includes `session_id`, `session_kind` (`"coding"` | `"chat"`), `provider`, `profile_name`, `account_email`, `title`, `preview_snippet`, `model`, `turn_count`, `created_at`, `updated_at`, `task_id`, and `origin`.
 - **`GET /api/v1/chat-history/sessions/{id}`:**
   - Opens and decrypts the full `DecryptedChatSession` for `id` (`session_id`, `session_kind`, `provider`, `profile_name`, `account_email`, `provider_conversation_id`, `origin`, `summary`, `payload.turns`, `created_at`, `updated_at`, `turn_count`).
+  - Each turn is `{ turnIndex, role, content, timestamp?, createdAt?, model?, citations? }`, with `content` and `citations` as specified in §3.4. The source capture is not returned.
 
 ### 7.2 WebUI Unified Sidebar & Conversation History Viewer (`webui/app/src/routes/(app)/tasks/[id].tsx`)
 
