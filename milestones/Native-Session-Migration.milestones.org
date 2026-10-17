@@ -2,10 +2,10 @@
 
 * Document
 :PROPERTIES:
-:next_steps: M2 — session identity and working directory from the source (R3, R4, R8): turn test_t4 and test_t5 green; ResolvedAgyTranscript already carries conversation_id and database for the ID and cwd rules
-:last_updated: 2026-10-16
-:current_milestone: M2
-:executive_summary: M0–M1 done: agy references resolve to transcript_full.jsonl, inputs are sniffed; T1/T2/T3/T7 green, T4/T5/T6/T10 red until M2–M3.
+:next_steps: M3 — ah session migrate (R5): install under $CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl reusing ah_agents::session_identity (resolve_identity, FidelityReport) and SessionIdentityArgs; stamp claude --version; turn test_t6 and test_t10 green
+:last_updated: 2026-10-17
+:current_milestone: M3
+:executive_summary: M0–M2 done: agy refs resolve to transcript_full.jsonl; ID/cwd come from the source (DB protobuf), R8 fidelity reported; T6/T10 red until M3.
 :END:
 
 Executor table (old-school tmux fleet campaign, one driver session):
@@ -312,34 +312,227 @@ for AntiGravity and resolved by its ID.
 
 ** M2: Session identity and working directory from the source (R3, R4, R8)
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M1
 :complexity: medium
 :END:
 
 *** Deliverables
-- [ ] Session-ID precedence: =--session-id=, then native metadata, then the
+- [x] Session-ID precedence: =--session-id=, then native metadata, then the
   per-agent path rule (AntiGravity: =brain/<id>= or =conversations/<id>.db=).
   Generic stems are never used. UUID-requiring targets get the source UUID or
   a reported fresh v4. Directory outputs are named =<session-id>.<ext>=; a
   stem mismatch for stem-keyed targets is an error.
-- [ ] Working-directory precedence: =--cwd=, then native metadata (AntiGravity:
+- [x] Working-directory precedence: =--cwd=, then native metadata (AntiGravity:
   the decoded =trajectory_metadata_blob= workspace URI), else an error for
   cwd-keyed targets. The process cwd is never used. Multiple workspaces are an
   error that lists them. A missing directory is an error unless
   =--allow-missing-cwd=.
-- [ ] The R8 fidelity fields in text and JSON output (event counts, lossy
+- [x] The R8 fidelity fields in text and JSON output (event counts, lossy
   flag, ID/cwd sources, a note that tool names are kept).
+- [x] M1-review leftover: the AntiGravity hint of an input refused by R2
+  sniffing searches =--agy-data-dir= roots too.
 
 *** Verification
 - test_name: test_t4_session_id_from_conversation_not_file_stem
   file: crates/ah-cli/tests/session_migration_cli.rs
   description: Converting transcript_full.jsonl yields sessionId == the conversation UUID, in content and file name; an explicit Claude Code output file whose stem differs from the session ID is refused
-  status: failing 2026-10-16; red by design since M0, turns green with M2
+  status: passing 2026-10-17; assertions unchanged since M0
 - test_name: test_t5_cwd_from_agy_workspace_not_process_cwd
   file: crates/ah-cli/tests/session_migration_cli.rs
   description: Running the conversion from an unrelated directory still stamps the fixture's workspace; a fixture without a workspace errors naming --cwd, one with two errors listing both; a recorded workspace that no longer exists errors unless --allow-missing-cwd
-  status: failing 2026-10-16; red by design since M0, turns green with M2
+  status: passing 2026-10-17; assertions unchanged since M0
+- test_name: test_r3_session_id_flag_overrides_metadata
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: --session-id beats the conversation metadata and names the directory output; without it the source is metadata, and without a database the brain/<id> path rule gives the same ID; a non-UUID --session-id is refused for Claude Code; an explicit <session-id>.jsonl output file is accepted
+  status: passing 2026-10-17
+- test_name: test_r3_non_uuid_source_gets_reported_fresh_uuid
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: A brain/conv-0001 transcript (no database) converted to Claude Code gets a fresh v4 UUID, used for sessionId and the file name, and reported as generated with the replaced ID and its source in JSON and in text
+  status: passing 2026-10-17
+- test_name: test_r4_cwd_flag_overrides_workspace_and_must_exist
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: --cwd beats the recorded workspace (cwd_source flag) and chooses between two recorded workspaces; a --cwd that does not exist is refused naming it and --allow-missing-cwd, and accepted with the flag (cwd_exists false)
+  status: passing 2026-10-17
+- test_name: test_r4_percent_encoded_workspace_uri_is_decoded
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: A workspace whose file:// URI percent-encodes a space, %, # and é decodes to the real directory in the result and every record
+  status: passing 2026-10-17
+  vacuity_guard: Asserts the fixture's recorded URI really contains %20, %25, %23 and %C3%A9
+- test_name: test_r8_fidelity_fields_in_text_and_json
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: A lossy (transcript.jsonl-only) conversion reports parsed entry/event counts, skipped lines, lossy_input, session_id_source and cwd_source, tool_names "source" with the note and the source names (run_command, schedule), and live_state null (not checked); the text output carries the same facts
+  status: passing 2026-10-17
+- test_name: test_r2_refusal_hint_honors_agy_data_dir
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: A conversation database copied as <id>.jsonl is refused as SQLite; with --agy-data-dir naming the conversation's root the hint names its transcript
+  status: passing 2026-10-17
+  negative_control: Without --agy-data-dir the same refusal does not name the transcript
+- test_name: workspace_uris_come_from_fields_1_and_7_only
+  file: crates/ah-agents/src/agy_session/metadata.rs
+  description: Unit test of the protobuf decode against a message that also carries git_root (1.2), created_at (2), root_conversation_id (6) and project_id (18): only fields 1.1 and 7 are workspaces
+  status: passing 2026-10-17
+- test_name: file_uris_are_percent_decoded_to_paths
+  file: crates/ah-agents/src/agy_session/metadata.rs
+  description: file:// URIs percent-decode (space, UTF-8, %25, %2B), drop a trailing slash and accept localhost; a remote host, another scheme or a bare path is not a local directory
+  status: passing 2026-10-17
+- test_name: session_id_precedence_is_flag_then_metadata_then_path
+  file: crates/ah-agents/src/session_identity.rs
+  description: Library-level R3 precedence
+  status: passing 2026-10-17
+- test_name: cwd_precedence_and_errors
+  file: crates/ah-agents/src/session_identity.rs
+  description: Library-level R4: --cwd then metadata; none is an error naming --cwd for a keyed target and an empty cwd with a warning for Codex; several workspaces are an error listing them; a missing directory (from flag or metadata) is an error unless allow_missing_cwd
+  status: passing 2026-10-17
+- test_name: just test-rust-package-focused ah-cli --test session_migration_cli
+  file: Justfile
+  description: The migration suite after M2 passes apart from test_t6 and test_t10, which stay red by design until M3 (this entry is passing when exactly those two fail, on their documented reasons)
+  status: passing 2026-10-17; 23 run, 21 passed; only test_t6 (no migrate command) and test_t10 (1.0.0 stamp) fail, on their documented M3 reasons
+
+*** Implementation Details
+Identity is library code in =crates/ah-agents/src/session_identity.rs=
+(=ah_agents::session_identity=), so =ah session migrate= (M3) calls the
+same functions:
+
+- =SourceIdentity= is what the source says about itself:
+  =metadata_session_id=, =path_session_id=, =metadata_cwds=,
+  =unusable_workspaces= (non-=file= URIs, kept for messages) and =warnings=.
+  =SourceIdentity::from_session_events(agent, path, events)= reads
+  =SessionHeader= entries (Codex, Copilot, Gemini, Goose) and the
+  =sessionId=/=cwd= keys of each raw line (Claude Code, Qwen; the first
+  recorded cwd wins, i.e. where the session started).
+  =.with_agy_database(db)= adds the AntiGravity database's conversation ID
+  and every workspace; an unreadable or undecodable database becomes a
+  warning, and resolution falls through to the next source.
+- =path_session_id(agent, path)= is the per-agent path rule. AntiGravity:
+  =agy_source::conversation_id_from_path= (=brain/<id>/=, its logs dir or a
+  transcript in it, or =conversations/<id>.db=), else a UUID stem. Codex: the
+  UUID that ends =rollout-<ts>-<uuid>=, or =<id>.rollout=. Copilot and AHR
+  (=<id>/events.ahr=): the parent directory. Gemini and Grok: none. Others:
+  the stem. =GENERIC_SESSION_FILE_STEMS= (=transcript=, =transcript_full=,
+  =chat_history=, =events=, =session=, ...) are never IDs.
+- =TargetIdentityRules::for_agent(&AgentType)= records each writer's needs,
+  from reading each writer: UUID IDs for Claude Code, Qwen, Gemini, Codex and
+  AntiGravity; stem-keyed stores for Claude Code and Qwen
+  (=<sessionId>.jsonl=); cwd =Keyed= (required) for Claude Code, Qwen, Gemini
+  (=projectHash=), Grok (=sessions/<encoded cwd>=) and OpenCode (project by
+  directory), =Recorded= for Codex and Goose (written empty with a warning
+  when unknown), =Ignored= for AntiGravity (its transcript writer records
+  none).
+- =resolve_identity(source, IdentityOverrides, rules, target)= returns
+  =ResolvedIdentity { session_id, session_id_source (flag|metadata|path|generated),
+  replaced_session_id, cwd, cwd_source (flag|metadata), cwd_exists, warnings }=
+  or a typed =IdentityError=: a non-UUID =--session-id= for a UUID target, no
+  cwd for a keyed target (names =--cwd= and says the process cwd is never
+  used), several workspaces (lists them and asks for =--cwd=), a missing
+  directory (names it and =--allow-missing-cwd=), and =StemMismatch= from
+  =check_output_file_name=. A fresh v4 replaces a non-UUID source ID, or
+  stands in when the source names none; it is =generated= and the replaced
+  ID and its source are kept. A relative =--cwd= is made absolute (an
+  explicit operator choice, not an implicit default).
+- =FidelityReport= (R8): =parsed_entry_count=, =parsed_event_count=,
+  =skipped_line_count=, =lossy_input=, both sources, =tool_names: "source"=
+  with =TOOL_NAMES_NOTE= and up to eight distinct =source_tool_names=, and
+  =live_state: Option<Vec<LiveStateItem>>=. =LiveStateItem= has the fields R7
+  names. =None= means not checked: M4 fills the list, and an empty list
+  will mean "checked, nothing live". Nothing pretends to have checked.
+  =format_identity_report= renders the text lines.
+
+AntiGravity metadata (=crates/ah-agents/src/agy_session/metadata.rs=):
+=read_conversation_metadata(db)= opens the store read-only (retrying as
+=immutable=1= when a WAL store cannot be opened read-only). It takes the ID
+from =trajectory_meta.cascade_id= (only when the table names one ID) and
+decodes =trajectory_metadata_blob.data= with =prost= structs that declare only
+field 1 (=workspaces[].workspace_folder_absolute_uri=) and field 7
+(=workspace_uris=); other fields are skipped as unknown. URIs are decoded with
+=url::Url::to_file_path= (percent-decoding, =localhost=), a trailing
+separator is dropped, and workspaces are de-duplicated by path (a real store
+records the same URI in both fields). A structure-only probe of the two local
+=agy= 1.3.6 stores confirmed it: =cascade_id= and =root_conversation_id=
+equal the file stem, with one URI each in fields 1 and 7. =cascade_id= is used
+rather than =root_conversation_id= (field 6) because, by its name, a
+sub-agent conversation's root would be its parent. =prost 0.14= is a new
+=ah-agents= dependency, already in the lockfile.
+
+CLI (=crates/ah-cli/src/session_file_cmd.rs=): =SessionIdentityArgs=
+(=--session-id=, =--cwd=, =--allow-missing-cwd=) is flattened into
+=session-file convert= and =ah session export=; M3's =migrate= should flatten
+it too. =ResolvedSessionInput.agy_database= carries the database from
+resolution, or from =agy_source::database_of_transcript= for discovered
+transcripts. =read_native_session= builds the =SourceIdentity=, and
+=convert_native_session_file= resolves the identity, the output path
+(=ConvertOutput::Directory= gives =<dir>/<session-id>.<ext>=; =File= is
+checked by =check_output_file_name=) and the writer before writing anything.
+=--session-id= with several inputs is refused. The JSON result gains
+=session_id=, =cwd=, =identity= and =fidelity=, and the text result gains the
+report lines. =inspect= reports the source's own =session_id=/=cwd= with
+their sources (=null= instead of the process cwd). =events_to_timeline= and
+=ahr_events_to_timeline= no longer call =std::env::current_dir()=, and
+=default_session_id=/=default_output_filename= (the file-stem IDs) are gone.
+=ah session export= without =--output= now writes =<session-id>.<ext>= next
+to the recording (it used to write =events.jsonl=, which Claude Code would
+never find). The audit found no other process-cwd use on the session-file
+paths. Grok's =url_encode_absolute_path= falls back to it only for a relative
+path, which no resolved cwd is.
+
+Hint fix (M1 review): =wrong_input_hint= now takes the =--agy-data-dir= roots
+(threaded through =NativeReadOptions= and =scan_jsonl_input=).
+
+Existing tests updated, each because R3/R4 now demands it (no assertion
+weakened):
+- =converts_claude_session_file_to_codex_with_existing_infrastructure=,
+  =convert_command_accepts_explicit_source_format_for_one_file= and the AHR
+  round trip in =imports_native_codex_session_file_to_binary_ahr=: the Claude
+  Code fixture records the fictional cwd =/tmp/session-file-cli-test=, which
+  R4 now refuses as missing. They pass =allow_missing_cwd=, and the first one
+  now also asserts the metadata cwd and the reported fresh UUID (Codex IDs
+  are UUIDs).
+- =converts_antigravity_session_file_to_claude_with_existing_infrastructure=:
+  a hand-written =brain/conv-0001= transcript with no database has no cwd
+  and no UUID, and its output was named =session.jsonl=. It now passes
+  =--session-id=/=--cwd= and writes =<uuid>.jsonl=, as an operator must, and
+  asserts both sources are =flag=.
+- =exports_binary_ahr_session_events_to_codex_session_file= now asserts the
+  replaced =session-abc= ID and that no cwd is invented.
+No existing integration test in =session_local_conversion_cli= or the other
+=ah-cli= binaries relied on the process cwd.
+
+Spec interpretation:
+- R8 lists the sources as =flag=, =metadata= and =path=. A fresh v4 is
+  reported as a fourth value, =generated=, with the replaced ID and its
+  source.
+- R3's "check each writer": Gemini, Qwen and Codex also get UUID IDs, and
+  Qwen is stem-keyed like Claude Code. OpenCode's =ses_= prefix is not
+  enforced; that is recorded as
+  [[file:../issues/2026-10-17-the-opencode-writer-accepts-a-session-id-without-the-ses-prefix.org][the-opencode-writer-accepts-a-session-id-without-the-ses-prefix]].
+- R4's "error for any target keyed by working directory" covers the =Keyed=
+  targets. =Recorded= targets write an empty cwd with a warning, so the
+  process cwd is never substituted. The existence check applies to every
+  target that uses the cwd. For targets that ignore it (AntiGravity), several
+  workspaces are not an error.
+- A metadata ID that disagrees with the path ID wins (metadata comes first
+  in R3) and adds a warning. An empty or generic metadata ID falls through
+  to the path rule.
+- A relative recorded cwd is never used: resolving it (or checking that it
+  exists) would consult the process cwd. It counts as unusable, so a
+  =Keyed= target gets the =--cwd= error naming it.
+
+Suite state on 2026-10-17: =session_migration_cli= 23 run, 21 passed (T6, T10
+red for M3); =ah-agents= package 1343 passed; =ah-cli= =session_file_cmd=
+units 21 passed; =session_local_conversion_cli= 4 passed. Clippy
+=-D warnings= is clean on =ah-agents= (all targets) and on the =ah-cli=
+lib, bins and the two session test binaries. =--all-targets= on =ah-cli=
+fails only on the dead code already recorded in
+[[file:../issues/2026-10-16-ah-cli-all-targets-clippy-fails-on-notification-drain-endpoint-dead-code.org][ah-cli-all-targets-clippy-fails-on-notification-drain-endpoint-dead-code]].
+
+*** Key Source Files
+- crates/ah-agents/src/session_identity.rs - R3/R4 resolution, per-target rules, path rules, FidelityReport and its text form
+- crates/ah-agents/src/agy_session/metadata.rs - AntiGravity database reader: cascade_id, protobuf workspace URIs, file:// decoding
+- crates/ah-agents/src/agy_session/source.rs - conversation_id_from_path, database_of_transcript
+- crates/ah-cli/src/session_file_cmd.rs - SessionIdentityArgs, identity-aware convert/export/inspect, hint fix
+- crates/ah-cli/src/session_cmd.rs - ah session export takes SessionIdentityArgs and prints the fidelity report
+- crates/ah-cli/tests/session_migration_cli.rs - R3/R4/R8 integration tests and the hint test
+- docs/research/AntiGravity-Session-File-Format.md - What AH reads from the conversation database
 
 ** M3: =ah session migrate= installs a resumable session (R5)
 :PROPERTIES:

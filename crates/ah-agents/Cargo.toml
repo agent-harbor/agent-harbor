@@ -66,6 +66,9 @@ dunce = "1.0"
 flate2 = "1.0"
 fs2 = { workspace = true }
 futures = { workspace = true }
+# Decodes the AntiGravity conversation database's protobuf metadata
+# (`agy_session::metadata`).
+prost = "0.14"
 regex = "1.10"
 reqwest = { workspace = true, features = ["json"] }
 rusqlite = { workspace = true }

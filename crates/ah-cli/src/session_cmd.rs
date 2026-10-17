@@ -26,7 +26,8 @@ use crate::rest_cli::{
     print_json_value, write_stdout, write_stdout_line,
 };
 use crate::session_file_cmd::{
-    SessionFileAgent, export_ahr_to_native_session_file, import_native_session_file_to_ahr,
+    SessionFileAgent, SessionIdentityArgs, export_ahr_to_native_session_file,
+    format_convert_result, import_native_session_file_to_ahr,
 };
 
 const DEFAULT_SESSION_LIST_PAGE: u32 = 1;
@@ -853,9 +854,11 @@ pub struct ExportArgs {
     /// Target agent format.
     #[arg(long, value_parser = ["claude-code", "codex", "opencode", "goose"])]
     pub format: String,
-    /// Output file path (default: stdout or auto-generated).
+    /// Output file path (default: <session-id>.<ext> next to the AHR file).
     #[arg(long)]
     pub output: Option<PathBuf>,
+    #[command(flatten)]
+    pub identity: SessionIdentityArgs,
 }
 
 #[derive(Args)]
@@ -1385,18 +1388,13 @@ pub async fn handle_session_command(
                 &args.ahr_file,
                 &args.format,
                 args.output.as_deref(),
+                &args.identity.overrides(),
             )
             .await?;
             if json {
                 print_json(&result)
             } else {
-                write_stdout_line(format!(
-                    "{} -> {} ({}, {} bytes)",
-                    result.input.display(),
-                    result.output.display(),
-                    result.to.as_str(),
-                    result.output_bytes
-                ))
+                write_stdout(format_convert_result(&result))
             }
         }
         SessionCommands::Import(args) => {

@@ -3,6 +3,7 @@
 
 //! AntiGravity session module.
 
+pub mod metadata;
 pub mod session_writer;
 pub mod source;
 

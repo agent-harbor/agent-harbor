@@ -28,6 +28,14 @@
 //! `list`, the CLI-root-only layout `agy` writes by default, the OpenCode
 //! sniffing exemption, and the counted-once parse-failure summary.
 //!
+//! The `test_r3_*`, `test_r4_*` and `test_r8_*` tests (M2) cover the
+//! identity and fidelity rules beyond T4/T5: `--session-id` and `--cwd`
+//! precedence, the path rule without a database, a reported fresh UUID for a
+//! non-UUID source, a missing `--cwd`, a percent-encoded workspace URI, and
+//! the R8 fields in text and JSON. `test_r2_refusal_hint_honors_agy_data_dir`
+//! covers the M1-review leftover: the hint of a refused input searches
+//! `--agy-data-dir` too.
+//!
 //! T8 and T9 land with M4. `test_agy_fixture_matches_documented_layout` checks
 //! the fixture itself and passes from M0 on: it is the guard that the trap
 //! tests fail because of the code under test, not because of a broken fixture.
@@ -1438,5 +1446,435 @@ fn test_r2_opencode_sqlite_store_is_not_refused_as_sqlite() {
     assert!(
         !output.status.success() && combined(&output).contains("is a SQLite database"),
         "control: a JSONL parser does refuse the same file"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// R3, R4, R8 — identity, working directory and fidelity beyond the traps (M2)
+// ---------------------------------------------------------------------------
+
+/// The one converted session in `out`, and its records.
+fn single_converted(out: &Path) -> (PathBuf, Vec<Value>) {
+    let files = jsonl_files(out);
+    assert_eq!(files.len(), 1, "one converted file in {}", out.display());
+    let records = claude_records(&files[0]);
+    assert!(!records.is_empty(), "the converted session has records");
+    (files[0].clone(), records)
+}
+
+/// `--session-id` wins over the conversation metadata; the directory output
+/// is named after it; a non-UUID `--session-id` is refused for Claude Code;
+/// an explicit output file named `<session-id>.jsonl` is accepted.
+#[test]
+fn test_r3_session_id_flag_overrides_metadata() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r3-session-id-flag");
+    let chosen = "5b8f9c1e-0000-4a11-8b22-c33d44e55f66";
+
+    let out = env.out_dir("r3-flag");
+    let output = convert_to_claude(
+        &env,
+        &mut log,
+        "convert-with-flag",
+        path_str(&conv.transcript_full_path),
+        &out,
+        &["--session-id", chosen],
+    );
+    assert!(
+        output.status.success(),
+        "conversion with --session-id succeeds"
+    );
+    let json = stdout_json(&output);
+    assert_eq!(json[0]["session_id"], chosen);
+    assert_eq!(json[0]["fidelity"]["session_id_source"], "flag");
+    let (file, records) = single_converted(&out);
+    assert_eq!(
+        file,
+        out.join(format!("{chosen}.jsonl")),
+        "named <session-id>.jsonl"
+    );
+    assert!(records.iter().all(|r| r["sessionId"] == chosen));
+
+    // Without the flag the metadata (the conversation ID) is used.
+    let out = env.out_dir("r3-metadata");
+    let output = convert_to_claude(
+        &env,
+        &mut log,
+        "convert-metadata",
+        path_str(&conv.transcript_full_path),
+        &out,
+        &[],
+    );
+    assert!(output.status.success());
+    assert_eq!(
+        stdout_json(&output)[0]["fidelity"]["session_id_source"],
+        "metadata"
+    );
+
+    // Without the database, the path rule (brain/<id>) gives the same ID.
+    let no_db = env.conversation(AgyConversationSpec::new().without_database());
+    let out = env.out_dir("r3-path");
+    let workspace = env.root.join("r3-path-cwd");
+    std::fs::create_dir_all(&workspace).expect("create cwd");
+    let output = convert_to_claude(
+        &env,
+        &mut log,
+        "convert-path-rule",
+        path_str(&no_db.transcript_full_path),
+        &out,
+        &["--cwd", path_str(&workspace)],
+    );
+    assert!(
+        output.status.success(),
+        "conversion without a database succeeds with --cwd"
+    );
+    let json = stdout_json(&output);
+    assert_eq!(json[0]["session_id"], no_db.id().as_str());
+    assert_eq!(json[0]["fidelity"]["session_id_source"], "path");
+
+    // A non-UUID --session-id cannot name a Claude Code session.
+    let out = env.out_dir("r3-not-uuid");
+    let output = convert_to_claude(
+        &env,
+        &mut log,
+        "convert-non-uuid-flag",
+        path_str(&conv.transcript_full_path),
+        &out,
+        &["--session-id", "my-session"],
+    );
+    assert!(
+        !output.status.success() && combined(&output).contains("not a UUID"),
+        "a non-UUID --session-id is refused for Claude Code"
+    );
+    assert!(jsonl_files(&out).is_empty(), "nothing written");
+
+    // An explicit file named <session-id>.jsonl is the right name.
+    let out = env.out_dir("r3-named-file");
+    let named = out.join(format!("{}.jsonl", conv.id()));
+    let output = env.ah(
+        &mut log,
+        "convert-named-file",
+        &[
+            "session-file",
+            "convert",
+            "--from",
+            "anti-gravity",
+            path_str(&conv.transcript_full_path),
+            "--to",
+            "claude-code",
+            "--output",
+            path_str(&named),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "a file named after the session ID is accepted"
+    );
+    assert!(named.is_file());
+}
+
+/// A source whose ID is not a UUID gets a fresh v4 for Claude Code, reported
+/// in the JSON result (`generated`, with the replaced ID) and in the text.
+#[test]
+fn test_r3_non_uuid_source_gets_reported_fresh_uuid() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r3-fresh-uuid");
+    // A hand-made data root whose brain/<id> is not a UUID, with no database.
+    let logs = env
+        .root
+        .join("handmade-root")
+        .join("brain")
+        .join("conv-0001")
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&logs).expect("create logs dir");
+    let transcript = logs.join("transcript_full.jsonl");
+    std::fs::copy(&conv.transcript_full_path, &transcript).expect("copy transcript");
+    let cwd = path_str(&conv.workspaces[0]).to_string();
+
+    let out = env.out_dir("r3-fresh-json");
+    let output = convert_to_claude(
+        &env,
+        &mut log,
+        "convert-json",
+        path_str(&transcript),
+        &out,
+        &["--cwd", &cwd],
+    );
+    assert!(output.status.success(), "conversion succeeds");
+    let json = stdout_json(&output);
+    let id = json[0]["session_id"].as_str().expect("session_id").to_string();
+    let parsed = uuid::Uuid::parse_str(&id).expect("a UUID");
+    assert_eq!(parsed.get_version_num(), 4, "a v4 UUID");
+    assert_eq!(json[0]["fidelity"]["session_id_source"], "generated");
+    assert_eq!(
+        json[0]["identity"]["replaced_session_id"]["session_id"],
+        "conv-0001"
+    );
+    assert_eq!(json[0]["identity"]["replaced_session_id"]["source"], "path");
+    let (file, records) = single_converted(&out);
+    assert_eq!(file, out.join(format!("{id}.jsonl")));
+    assert!(records.iter().all(|r| r["sessionId"] == id.as_str()));
+
+    let out = env.out_dir("r3-fresh-text");
+    let output = env.ah(
+        &mut log,
+        "convert-text",
+        &[
+            "session-file",
+            "convert",
+            "--from",
+            "anti-gravity",
+            path_str(&transcript),
+            "--to",
+            "claude-code",
+            "--output",
+            path_str(&out),
+            "--cwd",
+            &cwd,
+        ],
+    );
+    let text = combined(&output);
+    assert!(output.status.success());
+    assert!(
+        text.contains("fresh v4 UUID") && text.contains("conv-0001"),
+        "the text output reports the fresh UUID and the ID it replaced"
+    );
+}
+
+/// `--cwd` wins over the recorded workspace; a `--cwd` that does not exist
+/// is refused unless `--allow-missing-cwd`.
+#[test]
+fn test_r4_cwd_flag_overrides_workspace_and_must_exist() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r4-cwd-flag");
+    let other = env.root.join("chosen-cwd");
+    std::fs::create_dir_all(&other).expect("create cwd");
+
+    let out = env.out_dir("r4-flag");
+    let output = convert_to_claude(
+        &env,
+        &mut log,
+        "convert-cwd-flag",
+        path_str(&conv.transcript_full_path),
+        &out,
+        &["--cwd", path_str(&other)],
+    );
+    assert!(output.status.success());
+    let json = stdout_json(&output);
+    assert_eq!(json[0]["cwd"], path_str(&other));
+    assert_eq!(json[0]["fidelity"]["cwd_source"], "flag");
+    let (_, records) = single_converted(&out);
+    assert!(records.iter().all(|r| r["cwd"] == path_str(&other)));
+
+    // Two recorded workspaces are resolved by --cwd.
+    let multi = env.conversation(AgyConversationSpec::new().with_workspaces(2));
+    let out = env.out_dir("r4-multi-flag");
+    let output = convert_to_claude(
+        &env,
+        &mut log,
+        "convert-two-workspaces-with-flag",
+        path_str(&multi.transcript_full_path),
+        &out,
+        &["--cwd", path_str(&multi.workspaces[1])],
+    );
+    assert!(
+        output.status.success(),
+        "--cwd chooses among recorded workspaces"
+    );
+    assert_eq!(
+        stdout_json(&output)[0]["cwd"],
+        path_str(&multi.workspaces[1])
+    );
+
+    let gone = env.root.join("no-such-dir");
+    let out = env.out_dir("r4-missing-flag");
+    let output = convert_to_claude(
+        &env,
+        &mut log,
+        "convert-missing-cwd-flag",
+        path_str(&conv.transcript_full_path),
+        &out,
+        &["--cwd", path_str(&gone)],
+    );
+    assert!(
+        !output.status.success()
+            && combined(&output).contains(path_str(&gone))
+            && combined(&output).contains("--allow-missing-cwd"),
+        "a missing --cwd is refused, naming it and --allow-missing-cwd"
+    );
+    assert!(jsonl_files(&out).is_empty());
+    let output = convert_to_claude(
+        &env,
+        &mut log,
+        "convert-missing-cwd-flag-allowed",
+        path_str(&conv.transcript_full_path),
+        &out,
+        &["--cwd", path_str(&gone), "--allow-missing-cwd"],
+    );
+    assert!(output.status.success(), "--allow-missing-cwd accepts it");
+    assert_eq!(stdout_json(&output)[0]["identity"]["cwd_exists"], false);
+}
+
+/// A workspace URI with percent-encoded characters (space, `%`, `#`,
+/// non-ASCII) decodes to the real directory.
+#[test]
+fn test_r4_percent_encoded_workspace_uri_is_decoded() {
+    let env = MigrationEnv::new();
+    let mut log = FailureLog::new(SUITE, "r4-percent-encoded");
+    let workspace = env.root.join("work spaces").join("café #1 100%");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    let workspace = canonical(&workspace);
+    let conv =
+        env.conversation(AgyConversationSpec::new().with_workspace_paths(vec![workspace.clone()]));
+    let uri = file_uri(&workspace);
+    assert!(
+        uri.contains("%20") && uri.contains("%25") && uri.contains("%23") && uri.contains("%C3%A9"),
+        "the fixture records the percent-encoded URI {uri}"
+    );
+
+    let out = env.out_dir("r4-percent");
+    let output = convert_to_claude(
+        &env,
+        &mut log,
+        "convert-percent-encoded",
+        path_str(&conv.transcript_full_path),
+        &out,
+        &[],
+    );
+    assert!(output.status.success(), "conversion succeeds");
+    assert_eq!(stdout_json(&output)[0]["cwd"], path_str(&workspace));
+    let (_, records) = single_converted(&out);
+    assert!(records.iter().all(|r| r["cwd"] == path_str(&workspace)));
+}
+
+/// The R8 fidelity fields are in the JSON and the text results: event
+/// counts, lossy input, ID and cwd sources, the tool-name note with the
+/// source's own tool names, and a live-state report that says it was not
+/// checked rather than pretending nothing is live.
+#[test]
+fn test_r8_fidelity_fields_in_text_and_json() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new().without_transcript_full());
+    let mut log = FailureLog::new(SUITE, "r8-fidelity");
+    let input = conv.id();
+
+    let out = env.out_dir("r8-json");
+    let output = convert_to_claude(&env, &mut log, "convert-json", &input, &out, &[]);
+    assert!(
+        output.status.success(),
+        "conversion of the lossy transcript succeeds"
+    );
+    let fidelity = &stdout_json(&output)[0]["fidelity"];
+    assert!(fidelity["parsed_entry_count"].as_u64().unwrap_or(0) > 0);
+    assert!(fidelity["parsed_event_count"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(fidelity["skipped_line_count"], 0);
+    assert_eq!(fidelity["lossy_input"], true);
+    assert_eq!(fidelity["session_id_source"], "metadata");
+    assert_eq!(fidelity["cwd_source"], "metadata");
+    assert_eq!(fidelity["tool_names"], "source");
+    assert!(
+        fidelity["tool_names_note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("source agent")
+    );
+    let names = fidelity["source_tool_names"].as_array().expect("tool names");
+    for name in ["run_command", "schedule"] {
+        assert!(
+            names.iter().any(|n| n == name),
+            "{name} listed as a source tool name"
+        );
+    }
+    assert!(
+        fidelity["live_state"].is_null(),
+        "live state is not checked yet (M4)"
+    );
+
+    let out = env.out_dir("r8-text");
+    let output = env.ah(
+        &mut log,
+        "convert-text",
+        &[
+            "session-file",
+            "convert",
+            "--from",
+            "anti-gravity",
+            &input,
+            "--to",
+            "claude-code",
+            "--output",
+            path_str(&out),
+        ],
+    );
+    let text = combined(&output);
+    assert!(output.status.success());
+    for needle in [
+        "Session ID:",
+        "(from metadata)",
+        "CWD:",
+        "parsed entries",
+        "line(s) skipped",
+        "Lossy input: yes",
+        "source agent's tool names",
+        "run_command",
+        "Live state:",
+        "not checked",
+    ] {
+        assert!(text.contains(needle), "text output lacks {needle:?}");
+    }
+}
+
+/// When R2 refuses a file, the AntiGravity hint resolves the conversation
+/// through every root, including `--agy-data-dir`.
+#[test]
+fn test_r2_refusal_hint_honors_agy_data_dir() {
+    let env = MigrationEnv::new();
+    let mut log = FailureLog::new(SUITE, "r2-hint-agy-data-dir");
+    let extra = env.root.join("hint-root");
+    let conv =
+        env.conversation(AgyConversationSpec::new().with_layout(AgyLayout::Root(extra.clone())));
+    // A copy of the database under a name resolution does not recognize, so
+    // the input reaches the sniff and is refused as SQLite.
+    let misnamed = env.root.join(format!("{}.jsonl", conv.id()));
+    std::fs::copy(&conv.db_path, &misnamed).expect("copy database");
+    let transcript = canonical(&conv.transcript_full_path);
+    let args = |extra_args: &[&'static str]| {
+        let mut args = vec![
+            "session-file".to_string(),
+            "inspect".to_string(),
+            "--agent".to_string(),
+            "anti-gravity".to_string(),
+            path_str(&misnamed).to_string(),
+        ];
+        args.extend(extra_args.iter().map(|arg| arg.to_string()));
+        args
+    };
+
+    let without = args(&[]);
+    let without: Vec<&str> = without.iter().map(String::as_str).collect();
+    let output = env.ah(&mut log, "inspect-without-flag", &without);
+    assert!(!output.status.success() && combined(&output).contains("SQLite"));
+    assert!(
+        !combined(&output).contains(path_str(&transcript)),
+        "negative control: without --agy-data-dir the transcript is not found"
+    );
+
+    let mut with = args(&[]);
+    with.push("--agy-data-dir".to_string());
+    with.push(path_str(&extra).to_string());
+    let with: Vec<&str> = with.iter().map(String::as_str).collect();
+    let output = env.ah(&mut log, "inspect-with-flag", &with);
+    let text = combined(&output);
+    assert!(
+        !output.status.success() && text.contains("SQLite"),
+        "still refused"
+    );
+    assert!(
+        text.contains(path_str(&transcript)),
+        "the hint names the transcript under the --agy-data-dir root"
     );
 }

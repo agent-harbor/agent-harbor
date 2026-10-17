@@ -848,6 +848,7 @@ dependencies = [
  "futures",
  "libc",
  "llm-api-proxy",
+ "prost",
  "regex",
  "reqwest 0.12.28",
  "rusqlite",
