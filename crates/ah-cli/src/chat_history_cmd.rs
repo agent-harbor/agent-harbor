@@ -192,6 +192,8 @@ struct SweepTotals {
     discovered: usize,
     extracted: usize,
     synced: usize,
+    /// Page-scraped conversations not stored over a source-captured row.
+    kept_captured: usize,
     account_email: Option<String>,
     /// `(status, message)` of the failure that ended the sweep, if any.
     error: Option<(String, String)>,
@@ -785,6 +787,17 @@ pub async fn execute_backfill(args: ChatHistoryBackfillArgs) -> Result<()> {
 
                             let session_id =
                                 format!("{}:{}:{}", provider, profile_name, extracted.id);
+                            // A page-scraped conversation (no source capture:
+                            // its provider endpoint failed, e.g. while
+                            // rate-limited) never replaces one read through the
+                            // endpoint, which carries citations and the raw
+                            // payload.
+                            if extracted.source.is_none()
+                                && store.has_session_source(&session_id).await.unwrap_or(false)
+                            {
+                                sweep.kept_captured += 1;
+                                continue;
+                            }
                             let req = UpsertChatSessionRequest {
                                 session_id,
                                 provider: provider.clone(),
@@ -899,8 +912,18 @@ pub async fn execute_backfill(args: ChatHistoryBackfillArgs) -> Result<()> {
             let skipped_count = sweep.discovered.saturating_sub(sweep.extracted);
             if !args.json && sweep.error.is_none() {
                 eprintln!(
-                    "[chat-history]   -> ok: discovered={} newly_synced={} skipped_existing={}",
-                    sweep.discovered, sweep.synced, skipped_count
+                    "[chat-history]   -> ok: discovered={} newly_synced={} skipped_existing={}{}",
+                    sweep.discovered,
+                    sweep.synced,
+                    skipped_count,
+                    if sweep.kept_captured > 0 {
+                        format!(
+                            " kept_captured={} (page-scraped copies not stored over API captures)",
+                            sweep.kept_captured
+                        )
+                    } else {
+                        String::new()
+                    }
                 );
             }
             let (status, error) = match sweep.error {
