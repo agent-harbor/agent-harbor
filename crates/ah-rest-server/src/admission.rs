@@ -115,6 +115,19 @@ pub struct LaunchSpec {
     pub scope_workspace: Option<String>,
     /// For a child launch: what it narrows.
     pub child: Option<ChildSpec>,
+    /// The binding that started the launch (a child's is its parent's): its
+    /// budget ledger must admit it ([`crate::binding_ledger`]).
+    pub binding: Option<String>,
+    /// The launching executor's configured credential accounts (`RAR6`), as
+    /// labels only -- [`ConfiguredAccount`] is `{ agent, name, provider }` and
+    /// carries no secret material, so reporting the inventory never puts a
+    /// credential on the server.
+    ///
+    /// `None` means the caller reported none, and the repository LLM policy is
+    /// then left unresolved exactly as before: with an empty inventory no
+    /// account could be bound and every governed repository would read as
+    /// refused, which is worse than not answering.
+    pub configured_accounts: Option<Vec<ah_credentials::routing::ConfiguredAccount>>,
 }
 
 /// A child launch: the parent's contract, what the parent used, and what the
@@ -175,6 +188,7 @@ impl AdmittedContract {
             session_id: self.stored.session_id.clone(),
             parent_contract_id: self.stored.parent_contract_id.clone(),
             idempotency_key: self.stored.idempotency_key.clone(),
+            binding: self.stored.binding.clone(),
             created_at: self.stored.created_at.clone(),
         }
     }
@@ -246,6 +260,7 @@ impl PreparedLaunch {
             request_digest: self.spec.request_digest.as_deref(),
             principal: self.scope.principal.as_deref(),
             scope_workspace: self.spec.scope_workspace.as_deref(),
+            binding: self.spec.binding.as_deref(),
         };
         let mut tx = db.begin_tenant_tx(&self.scope.org_id).await?;
         let outcome = ExecutionContracts::insert(tx.as_mut(), &self.scope.org_id, &new).await?;
@@ -505,6 +520,47 @@ async fn selected_profile(
 
 /// Admit a launch: resolve, authorize and seal its contract. Nothing is
 /// written; [`PreparedLaunch::persist`] stores it.
+/// The repository LLM policy inputs (`RAR6`) for a launch, from the planned
+/// dependency closure and the resolved configuration.
+///
+/// `parked` is empty and `history_exposed` likewise: the server has no session
+/// root to read a parking directory from, and nothing is parked before a
+/// launch. The contract's `repositories` grant is *not* applied here --
+/// `ExecutionContract::apply_repo_llm_policy` passes it to
+/// `resolve_session_llm_policy` separately, which is where
+/// RemainingRepos(S) is formed.
+fn repo_llm_policy_inputs(
+    resolved: &config_core::Resolved,
+    closure: &ah_execution_profiles::preview::PlannedClosure,
+    accounts: &[ah_credentials::routing::ConfiguredAccount],
+) -> Result<ah_execution_profiles::session_policy::RepoLlmPolicyInputs, String> {
+    use ah_credentials::routing::{GovernedRepo, repo_policy_layers_from_resolved};
+    let routing = ah_credentials::routing::routing_layers_from_resolved(&resolved.layers)?;
+    let mut workspace_repositories = Vec::new();
+    for repository in &closure.plan.repositories {
+        workspace_repositories.push(GovernedRepo {
+            id: repository.id.clone(),
+            remote_url: Some(repository.url.clone()),
+            path: Some(repository.path.clone()),
+            policy_layers: repo_policy_layers_from_resolved(
+                &resolved.layers,
+                Some(&repository.id),
+            )?,
+        });
+    }
+    Ok(ah_execution_profiles::session_policy::RepoLlmPolicyInputs {
+        workspace_repositories,
+        parked: std::collections::BTreeSet::new(),
+        history_exposed: Vec::new(),
+        role: ah_execution_profiles::session_policy::SessionRole::Implementation,
+        routing,
+        manager_policy: Default::default(),
+        workspace_root_repository: None,
+        configured_accounts: accounts.to_vec(),
+        requested_account: None,
+    })
+}
+
 pub async fn admit(
     state: &AppState,
     scope: &AdmissionScope,
@@ -515,6 +571,19 @@ pub async fn admit(
         if let Some(existing) = by_idempotency_key(&state.db, &scope.org_id, key).await? {
             check_same_request(&existing.stored, scope, spec.request_digest.as_deref())?;
             return Ok(Admission::Replay(Box::new(existing)));
+        }
+    }
+
+    // The binding's ledger: an exhausted budget refuses the launch before
+    // anything is resolved or created. A retry above is answered from its
+    // contract regardless: it was admitted while the budget held.
+    if let Some(binding) = &spec.binding {
+        if let Some(diagnostic) =
+            crate::binding_ledger::check_admits(state, &scope.org_id, binding).await?
+        {
+            return Err(ServerError::AdmissionRefused {
+                diagnostics: vec![diagnostic],
+            });
         }
     }
 
@@ -627,6 +696,21 @@ pub async fn admit(
         match planner.plan(&workspace_ref(found), projects).await {
             Ok(closure) => planned = Some(closure),
             Err(reason) => unavailable = Some(reason),
+        }
+    }
+
+    // The repository LLM policy (`RAR6`), which `RAR3` had to leave unresolved
+    // here: its inputs come from the closure above, and the closure is planned
+    // from the contract body's projects, so they cannot exist when the contract
+    // is resolved. Applying it now, before `seal`, keeps the refusal in the
+    // same place -- a disjoint policy is a `seal` diagnostic either way.
+    if let (Some(accounts), Some(closure)) = (&spec.configured_accounts, planned.as_ref()) {
+        match repo_llm_policy_inputs(&resolved, closure, accounts) {
+            Ok(inputs) => contract.apply_repo_llm_policy(&inputs),
+            Err(reason) => tracing::warn!(
+                %reason,
+                "cannot read the repository LLM policy layers; leaving the policy unresolved"
+            ),
         }
     }
 
@@ -800,6 +884,9 @@ pub struct TaskLaunchOrigin {
     pub idempotency_key: Option<String>,
     /// A schedule's `timeout_secs`, which `max-runtime` subsumes.
     pub schedule_timeout_secs: Option<u32>,
+    /// The binding that started the launch (`schedule:<id>`,
+    /// `conversation:<channel-id>`), whose budget ledger counts it.
+    pub binding: Option<String>,
 }
 
 impl TaskLaunchOrigin {
@@ -812,6 +899,7 @@ impl TaskLaunchOrigin {
             },
             idempotency_key,
             schedule_timeout_secs: None,
+            binding: None,
         }
     }
 }
@@ -894,6 +982,8 @@ pub async fn admit_task_request(
         inline: Some(inline),
         scope_workspace: request.workspace.as_ref().and_then(|w| w.id.clone()),
         child: None,
+        binding: origin.binding.clone(),
+        configured_accounts: None,
     };
     let admitted = match admit(state, scope, spec).await {
         // A request whose own fields are malformed (a non-positive budget, a
@@ -991,6 +1081,10 @@ impl ah_delegated_agent_session::SessionAdmission for DelegatedAgentAdmission {
             )),
             scope_workspace: Some(agent.workspace_id.clone()),
             child: None,
+            // A delegated agent keeps its own monthly budget and concurrency;
+            // it is not a ledger binding.
+            binding: None,
+            configured_accounts: None,
         };
         let admitted = match admit(&self.state, &scope, spec).await.map_err(|e| e.to_string())? {
             Admission::Prepared(prepared) => {

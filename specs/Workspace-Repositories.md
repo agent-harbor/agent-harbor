@@ -329,14 +329,68 @@ to run them unless its caller opted into the fallback. Only the interactive
 reports `Plan isolation: unconfined` (`plan_isolation` in JSON). Nothing a
 checkout contains selects the fallback; hosted and other unattended preparation
 never opts in, and the conformance suite fails `plan-is-pure` when `plan` did not
-run in the sandbox. `resolve` runs in the preparer-owned cache directory,
-`materialize` in its staging directory, each in its own process group, which a
-timeout, a cancellation or the operation's end kills.
+run in the sandbox.
+
+✓ (WA5) `resolve` and `materialize` run confined by default
+(`PreparerOptions::fetch_isolation`), in the same session sandbox:
+
+- **Writes.** `resolve`'s only writable path is the materializer's cache
+  directory (also its working directory and `HOME`); `materialize`'s is its
+  staging directory, with the cache readable but not writable. A write anywhere
+  else fails (`EROFS`, or `ENOENT` for a host path the sandbox does not show).
+- **Reads.** The system paths, the materializer's own directory, the workspace
+  source when it is a local path or `file://` URL, the cache (for
+  `materialize`) and the local remotes the caller declares it trusts
+  (`PreparerOptions::readable_paths`; a server or test names the directories
+  of its `file://` remotes and their alternates). The home directory, `~/.ssh`,
+  the SSH agent socket and the host's Git configuration are not visible; Git
+  runs with no system or global configuration and never prompts. The sandbox
+  replaces `/tmp` and `/dev/shm` with private mounts, so a readable path below
+  either is refused rather than silently missing.
+- **Network.** The host network only when the descriptor declares
+  `network.fetch` and the preparer grants it; otherwise a private network with
+  only loopback. The sandbox has no per-host allowlist, so a fetch with
+  `network.fetch` can reach any host, not only the granted remotes; narrowing
+  it to them needs an egress-filtering sandbox and is not claimed here.
+- **Credentials.** Only through the preparer's credential broker (below), for
+  the repositories whose credential reference the caller releases.
+
+Where no sandbox is available the fetch fails: there is no automatic fallback.
+Only a caller acting for its own user may choose to run them unconfined
+(`Isolation::Unconfined`), as the interactive `ah workspace materialize` does;
+it reports `Fetch isolation: unconfined` (`fetch_isolation` in JSON). Confined,
+the sandbox's PID namespace ends with the operation, so a timeout, a
+cancellation or the materializer's exit kills everything it started;
+unconfined, each operation runs in its own process group, which those events
+kill. The conformance suite runs fetches unconfined on purpose: its filesystem
+diff must see what a materializer would write on its own, and confinement is
+the preparer's policy, checked by `e2e_wa5_materializer_fetches_are_confined`.
+
+**Scoped repository credentials.** The caller passes the credential references
+the admitted execution contract releases (`CredentialRelease`: the references
+and a `CredentialSource` that holds their secrets). The preparer scopes each
+reference to the URLs of the repositories that need it — for `materialize`, the
+authorized plan's repositories naming it; for `resolve`, which reads the
+membership itself, the caller's `ResolveScope` (on a server, the admitted
+contract's closure, planned from the recorded snapshot), never a URL the
+materializer names. When `credentials.repository` is granted and something is
+in scope, a broker serves the confined Git's credential requests over a Unix
+socket in a private `0700` directory that the sandbox reaches read-only (a
+socket on a read-only mount can be connected to, not bound, replaced or
+unlinked). It speaks the protocol of Git's own
+[`git-credential-cache--daemon`](https://git-scm.com/docs/git-credential-cache),
+so Git uses its stock client (`credential.helper = cache --socket <path>` and
+`credential.useHttpPath = true`, passed through `GIT_CONFIG_COUNT`). A request
+for a URL in scope gets that repository's credential; any other request gets
+nothing and is logged. Secrets never appear in the sandbox's files, argv or
+environment. HTTP(S) Basic credentials are what the broker serves; SSH remotes
+get no credential in a confined fetch.
 
 **Checks shared by every adapter**, applied by the preparer:
 
-- `resolve` writes only to the preparer-owned cache (verified by the conformance
-  suite's filesystem diff) and returns a content-addressed snapshot.
+- `resolve` writes only to the preparer-owned cache (enforced by its sandbox,
+  and verified unconfined by the conformance suite's filesystem diff) and
+  returns a content-addressed snapshot.
 - Before anything is written, the plan is judged: final materialization must
   match the authorized plan, so reject unknown projects, path traversal, absolute
   or overlapping roots (and empty, `.` or `.git` components), symlinked
@@ -371,31 +425,25 @@ absolute path or a bare program name looked up on `PATH`, never a path relative
 to the working directory, which a checkout could supply.
 
 **Trust model.** A registered materializer is trusted code: registration (above)
-is the gate, and a checkout cannot pass it. What runs confined today is the pure
-half: `describe` and `plan` (above). `resolve` and `materialize` run as the
-invoking user — unconfined, with the user's network, Git configuration and
-credentials — because they fetch repositories that need those credentials and
-nothing yet releases scoped credentials to a confined process (the session
-sandbox hides `~/.ssh`, the SSH agent socket and the home directory). What is
-enforced about their writes is that nothing is _published_ unless it is exactly
-the plan: `materialize` is pointed at the staging directory, which is inspected
-before it is renamed onto the destination, and is killed with its process group
-when it ends. That `resolve` writes only to the cache is checked by the
-conformance suite's filesystem diff, not enforced at run time.
+is the gate, and a checkout cannot pass it. Every operation still runs confined
+(✓ WA5 for the fetching half): `describe` and `plan` purely, `resolve` and
+`materialize` with destination-only writes (`resolve` confined to the cache,
+`materialize` to its staging directory with a read-only view of the cache),
+network only with `network.fetch`, and only the scoped repository credentials the
+admitted contract releases for the plan ("Isolation of each operation" above).
+On top of that, nothing is _published_ unless it is exactly the plan:
+`materialize` is pointed at the staging directory, which is inspected before it
+is renamed onto the destination. Remaining limits: with `network.fetch` the
+fetch can reach any host (the sandbox has no per-host allowlist); the broker
+serves HTTP(S) credentials only; and the interactive `ah workspace materialize`
+runs fetches unconfined with its user's own rights, which it reports.
 
-The target is to execute materializers with scoped repository credentials (the
-plan's credential references, released for one preparation), destination-only
-writes (`resolve` confined to the cache, `materialize` to its staging directory
-with a read-only view of the cache), bounded network/build capabilities
-(network only with `network.fetch`), and logged outputs. It is planned with the
-admission path that releases credential references (WA5); until then a registered
-materializer's `resolve` and `materialize` run with the full rights of whoever runs
-the preparer. A multi-tenant server's workspace feed sweep, which fetches the
-URLs a membership declares, uses no credential at all until then: it never
-fetches with the server account's own
-([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#the-servers-own-credentials)). Build
-hooks require the same explicit authorization as other executable workspace
-assets.
+A multi-tenant server's workspace feed sweep, which fetches the URLs a
+membership declares, uses no credential at all: it never fetches with the server
+account's own
+([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#the-servers-own-credentials)).
+Build hooks require the same explicit authorization as other executable
+workspace assets.
 
 CLI ([`ah workspace materialize`](CLI/workspace.md#ah-workspace-materialize)):
 

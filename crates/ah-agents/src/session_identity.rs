@@ -1,0 +1,1201 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Session identity and working directory of a converted session, taken from
+//! the source session, never from where the command runs.
+//!
+//! This implements R3, R4 and the identity part of R8 of
+//! `specs/Native-Session-Migration.md`, as library code shared by
+//! `ah session-file convert`, `ah session export` and `ah session migrate`:
+//!
+//! - **Session ID** (R3), in order: the operator's `--session-id`; the
+//!   source's native metadata; a per-agent path rule (AntiGravity: the `<id>`
+//!   of `brain/<id>/` or `conversations/<id>.db`). A generic file stem such as
+//!   `transcript_full` is never an ID ([`GENERIC_SESSION_FILE_STEMS`]). A
+//!   target whose IDs are UUIDs keeps a UUID source ID and otherwise gets a
+//!   fresh v4, reported as [`SessionIdSource::Generated`] together with the
+//!   ID it replaced.
+//! - **Working directory** (R4), in order: the operator's `--cwd`; the
+//!   source's native metadata (AntiGravity: the workspace `file://` URIs in
+//!   the conversation database, see [`crate::agy_session::metadata`]).
+//!   Otherwise a target whose store is keyed by working directory gets an
+//!   error naming `--cwd`. The process working directory is never consulted.
+//!   Several recorded workspaces are an error that lists them; a directory
+//!   that does not exist is an error unless `--allow-missing-cwd`.
+//! - **Fidelity** (R8): [`FidelityReport`] carries what the text and JSON
+//!   results must always say.
+//!
+//! [`TargetIdentityRules::for_agent`] records, per target writer, whether IDs
+//! must be UUIDs, whether the store is keyed by file stem, and how the
+//! working directory is used.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use ah_core::AgentType;
+use serde::Serialize;
+
+use crate::agy_session::metadata::{AgyConversationMetadata, read_conversation_metadata};
+use crate::agy_session::source as agy_source;
+use crate::session_watchers::{SessionEntryType, SessionFileEvent};
+
+/// File stems that name a kind of file, not a session. A session ID is never
+/// taken from one of these (R3, trap T4).
+pub const GENERIC_SESSION_FILE_STEMS: &[&str] = &[
+    "chat",
+    "chat_history",
+    "conversation",
+    "events",
+    "history",
+    "messages",
+    "opencode",
+    "opencode-stable",
+    "rollout",
+    "session",
+    "sessions",
+    "transcript",
+    "transcript_full",
+];
+
+/// Is `stem` a generic file stem ([`GENERIC_SESSION_FILE_STEMS`])?
+pub fn is_generic_file_stem(stem: &str) -> bool {
+    GENERIC_SESSION_FILE_STEMS.contains(&stem.to_ascii_lowercase().as_str())
+}
+
+/// Is `value` a UUID (any version, any accepted spelling)?
+pub fn is_uuid(value: &str) -> bool {
+    uuid::Uuid::parse_str(value.trim()).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Target rules
+// ---------------------------------------------------------------------------
+
+/// What a target accepts as a session ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionIdFormat {
+    /// Any non-empty string.
+    Any,
+    /// A UUID: the agent generates UUIDs and resumes or looks sessions up by
+    /// one.
+    Uuid,
+}
+
+/// How a target uses the working directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CwdUse {
+    /// The store is keyed by it (Claude Code's `projects/<slug>/`): without
+    /// one the session cannot be placed or found, so it is required.
+    Keyed,
+    /// It is written into the session, but sessions are not looked up by it.
+    /// When the source has none, it is written empty and a warning says so.
+    Recorded,
+    /// The target's writer does not use it.
+    Ignored,
+}
+
+/// The identity requirements of one target format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct TargetIdentityRules {
+    pub session_id_format: SessionIdFormat,
+    /// The store finds a session by its file stem (`<session-id>.jsonl`), so a
+    /// file named anything else is never found.
+    pub keyed_by_file_stem: bool,
+    pub cwd: CwdUse,
+}
+
+impl TargetIdentityRules {
+    /// The rules for a target agent's session writer.
+    ///
+    /// - Claude Code: `~/.claude/projects/<slug(cwd)>/<sessionId>.jsonl`;
+    ///   `claude --resume` takes a UUID.
+    /// - Qwen Code: `~/.qwen/projects/<sanitize(cwd)>/chats/<sessionId>.jsonl`,
+    ///   UUID session IDs (`qwen_session::session_writer`).
+    /// - Gemini CLI: UUID `sessionId`; sessions are grouped by
+    ///   `projectHash = sha256(cwd)`.
+    /// - Codex: `session_meta.id` is a thread UUID, and `codex resume <id>`
+    ///   finds the rollout by the UUID in its file name; sessions are listed
+    ///   by date, the cwd is recorded.
+    /// - Grok: `sessions/<url-encoded cwd>/…`; the writer has no session ID.
+    /// - OpenCode: sessions belong to the project of their directory.
+    /// - Goose: `sessions.db` rows record `working_dir`; lookup is by ID.
+    /// - AntiGravity: conversation IDs are UUIDs; the transcript writer
+    ///   records no working directory.
+    pub fn for_agent(agent: &AgentType) -> Self {
+        let rules = |session_id_format, keyed_by_file_stem, cwd| Self {
+            session_id_format,
+            keyed_by_file_stem,
+            cwd,
+        };
+        match agent {
+            AgentType::ClaudeCode | AgentType::Qwen => {
+                rules(SessionIdFormat::Uuid, true, CwdUse::Keyed)
+            }
+            AgentType::Gemini => rules(SessionIdFormat::Uuid, false, CwdUse::Keyed),
+            AgentType::Codex => rules(SessionIdFormat::Uuid, false, CwdUse::Recorded),
+            AgentType::Grok | AgentType::OpenCode => {
+                rules(SessionIdFormat::Any, false, CwdUse::Keyed)
+            }
+            AgentType::AntiGravity => rules(SessionIdFormat::Uuid, false, CwdUse::Ignored),
+            AgentType::Goose
+            | AgentType::Copilot
+            | AgentType::MockAgent
+            | AgentType::Unknown(_) => rules(SessionIdFormat::Any, false, CwdUse::Recorded),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sources
+// ---------------------------------------------------------------------------
+
+/// Where the session ID came from (R8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionIdSource {
+    /// `--session-id`.
+    Flag,
+    /// The source's native metadata.
+    Metadata,
+    /// The per-agent path rule.
+    Path,
+    /// A fresh v4 UUID: the source had no usable ID, or the target needs a
+    /// UUID and the source ID is not one.
+    Generated,
+}
+
+impl fmt::Display for SessionIdSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            SessionIdSource::Flag => "flag",
+            SessionIdSource::Metadata => "metadata",
+            SessionIdSource::Path => "path",
+            SessionIdSource::Generated => "generated",
+        })
+    }
+}
+
+/// Where the working directory came from (R8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CwdSource {
+    /// `--cwd`.
+    Flag,
+    /// The source's native metadata.
+    Metadata,
+}
+
+impl fmt::Display for CwdSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            CwdSource::Flag => "flag",
+            CwdSource::Metadata => "metadata",
+        })
+    }
+}
+
+/// What the source session says about its own identity, before any operator
+/// override or target rule applies.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SourceIdentity {
+    /// The session ID in the source's native metadata.
+    pub metadata_session_id: Option<String>,
+    /// The session ID by the per-agent path rule.
+    pub path_session_id: Option<String>,
+    /// The working directories the native metadata records (usually one).
+    pub metadata_cwds: Vec<PathBuf>,
+    /// Recorded workspaces that do not name a local directory (a non-`file`
+    /// URI), kept for error messages.
+    pub unusable_workspaces: Vec<String>,
+    /// Problems reading the metadata (an unreadable database, say). They are
+    /// reported, and the resolution falls through to the next source.
+    pub warnings: Vec<String>,
+}
+
+impl SourceIdentity {
+    /// The identity a parsed source session carries: `SessionHeader` entries
+    /// (Codex, Copilot, Gemini, Goose), the `sessionId`/`cwd` keys of each
+    /// line (Claude Code, Qwen), and the per-agent path rule for `path`.
+    ///
+    /// For a session that changes directory part-way, the first recorded
+    /// working directory (the one the session started in) is used.
+    pub fn from_session_events(
+        agent: &AgentType,
+        path: &Path,
+        events: &[SessionFileEvent],
+    ) -> Self {
+        let mut identity = Self {
+            path_session_id: path_session_id(agent, path),
+            ..Self::default()
+        };
+        let reads_line_keys = matches!(agent, AgentType::ClaudeCode | AgentType::Qwen);
+        for event in events {
+            let (session_id, cwd) = match &event.entry_type {
+                SessionEntryType::SessionHeader {
+                    session_id, cwd, ..
+                } => (Some(session_id.clone()), Some(cwd.clone())),
+                _ if reads_line_keys => line_identity(event.raw_json.as_deref()),
+                _ => (None, None),
+            };
+            if identity.metadata_session_id.is_none() {
+                identity.metadata_session_id = session_id.filter(|id| !id.trim().is_empty());
+            }
+            if identity.metadata_cwds.is_empty() {
+                if let Some(cwd) = cwd.filter(|cwd| !cwd.trim().is_empty()) {
+                    identity.metadata_cwds.push(PathBuf::from(cwd));
+                }
+            }
+        }
+        identity
+    }
+
+    /// Add what an AntiGravity conversation database records: the
+    /// conversation ID and every workspace. A database that cannot be read
+    /// adds a warning instead.
+    pub fn with_agy_database(mut self, database: &Path) -> Self {
+        match read_conversation_metadata(database) {
+            Ok(metadata) => self.merge_agy_metadata(metadata),
+            Err(error) => self.warnings.push(error.to_string()),
+        }
+        self
+    }
+
+    fn merge_agy_metadata(&mut self, metadata: AgyConversationMetadata) {
+        if let Some(id) = metadata.conversation_id {
+            if let Some(path_id) = &self.path_session_id {
+                if *path_id != id {
+                    self.warnings.push(format!(
+                        "the conversation database names conversation {id}, but the path names \
+                         {path_id}; using {id} from the database"
+                    ));
+                }
+            }
+            self.metadata_session_id = Some(id);
+        }
+        for workspace in metadata.workspaces {
+            match workspace.path {
+                Some(path) => {
+                    if !self.metadata_cwds.contains(&path) {
+                        self.metadata_cwds.push(path);
+                    }
+                }
+                None => self.unusable_workspaces.push(workspace.uri),
+            }
+        }
+    }
+}
+
+/// The `sessionId` and `cwd` keys of one JSONL line.
+fn line_identity(raw_json: Option<&str>) -> (Option<String>, Option<String>) {
+    let Some(value) = raw_json.and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+    else {
+        return (None, None);
+    };
+    let text = |key: &str| value.get(key).and_then(|v| v.as_str()).map(str::to_string);
+    (text("sessionId"), text("cwd"))
+}
+
+/// The session ID a source path names by the per-agent path rule (R3), never
+/// a generic stem ([`GENERIC_SESSION_FILE_STEMS`]).
+///
+/// - AntiGravity: the `<id>` of `brain/<id>/` or `conversations/<id>.db`
+///   ([`agy_source::conversation_id_from_path`]); else a UUID file stem.
+/// - Codex: the UUID at the end of `rollout-<timestamp>-<uuid>`, or `<id>` of
+///   `<id>.rollout.jsonl`.
+/// - Copilot (`session-state/<id>/events.jsonl`) and AHR recordings
+///   (`<session-id>/events.ahr`): the parent directory.
+/// - Gemini (`session-<timestamp>-<prefix>`) and Grok (`chat_history.jsonl`):
+///   none; their IDs are only in the metadata.
+/// - Others: the file stem, unless generic.
+pub fn path_session_id(agent: &AgentType, path: &Path) -> Option<String> {
+    let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
+    let usable = |value: &str| {
+        let value = value.trim();
+        (!value.is_empty() && !is_generic_file_stem(value)).then(|| value.to_string())
+    };
+    let parent_name = || {
+        path.parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .and_then(usable)
+    };
+    match agent {
+        AgentType::AntiGravity => agy_source::conversation_id_from_path(path)
+            .or_else(|| is_uuid(stem).then(|| stem.to_string())),
+        AgentType::Codex => {
+            if let Some(id) = stem.strip_suffix(".rollout") {
+                return usable(id);
+            }
+            stem.len()
+                .checked_sub(36)
+                .and_then(|start| stem.get(start..))
+                .filter(|tail| is_uuid(tail))
+                .map(str::to_string)
+                .or_else(|| usable(stem).filter(|_| !stem.starts_with("rollout-")))
+        }
+        AgentType::Copilot => parent_name(),
+        AgentType::Gemini | AgentType::Grok => None,
+        _ if stem == "events" && path.extension().is_some_and(|ext| ext == "ahr") => parent_name(),
+        _ => usable(stem),
+    }
+}
+
+/// [`path_session_id`] for an AHR recording (`<session-id>/events.ahr`).
+pub fn ahr_path_session_id(path: &Path) -> Option<String> {
+    path_session_id(&AgentType::Unknown("ahr".to_string()), path)
+}
+
+// ---------------------------------------------------------------------------
+// Resolution
+// ---------------------------------------------------------------------------
+
+/// The operator's overrides (`--session-id`, `--cwd`, `--allow-missing-cwd`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdentityOverrides {
+    pub session_id: Option<String>,
+    /// Used as given; a relative path is made absolute (it is the operator's
+    /// explicit choice, not an implicit process-cwd default).
+    pub cwd: Option<PathBuf>,
+    pub allow_missing_cwd: bool,
+}
+
+/// A source ID a UUID-requiring target could not keep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReplacedSessionId {
+    pub session_id: String,
+    pub source: SessionIdSource,
+}
+
+/// The identity a converted session is written with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResolvedIdentity {
+    pub session_id: String,
+    pub session_id_source: SessionIdSource,
+    /// Set when a fresh UUID replaced a source ID that is not a UUID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaced_session_id: Option<ReplacedSessionId>,
+    /// `None` when neither `--cwd` nor the source names one and the target
+    /// does not require it; it is then written empty.
+    pub cwd: Option<PathBuf>,
+    pub cwd_source: Option<CwdSource>,
+    /// `false` when the directory does not exist (only with
+    /// `--allow-missing-cwd`, or for a target that ignores it).
+    pub cwd_exists: bool,
+    /// Things the operator should know: metadata that could not be read, a
+    /// cwd written empty, a missing directory accepted.
+    pub warnings: Vec<String>,
+}
+
+impl ResolvedIdentity {
+    /// The working directory to write: the resolved one, or empty.
+    pub fn cwd_or_empty(&self) -> PathBuf {
+        self.cwd.clone().unwrap_or_default()
+    }
+}
+
+/// Why no identity could be resolved.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum IdentityError {
+    #[error("--session-id must not be empty")]
+    EmptySessionIdFlag,
+
+    #[error("--session-id {session_id} is not a UUID, and {target} session IDs are UUIDs")]
+    SessionIdFlagNotUuid { session_id: String, target: String },
+
+    #[error(
+        "the source session records no working directory{}, and {target} keys its sessions by \
+         working directory; pass --cwd <dir> (the directory this command runs in is never used)",
+        unusable_note(.unusable_workspaces)
+    )]
+    NoWorkingDirectory {
+        target: String,
+        unusable_workspaces: Vec<String>,
+    },
+
+    #[error(
+        "the source session records {} workspaces: {}; pass --cwd <dir> to choose the working \
+         directory",
+        .workspaces.len(),
+        display_paths(.workspaces)
+    )]
+    MultipleWorkspaces { workspaces: Vec<PathBuf> },
+
+    #[error(
+        "the working directory {} (from {source_name}) does not exist; recreate it, pass \
+         --cwd <dir>, or pass --allow-missing-cwd to keep it",
+        .cwd.display()
+    )]
+    MissingWorkingDirectory { cwd: PathBuf, source_name: String },
+
+    #[error(
+        "{} is named {stem}, but {target} finds a session by its file stem, which must be the \
+         session ID {session_id}; name the file {session_id}.{extension}, pass --output <dir> \
+         to have it named so, or pass --session-id {stem} if {stem} is the ID you want",
+        .output.display()
+    )]
+    StemMismatch {
+        output: PathBuf,
+        stem: String,
+        session_id: String,
+        extension: String,
+        target: String,
+    },
+}
+
+fn unusable_note(unusable: &[String]) -> String {
+    if unusable.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " as an absolute local directory (recorded, but unusable: {})",
+            unusable.join(", ")
+        )
+    }
+}
+
+fn display_paths(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Resolve the session ID and working directory a converted session gets
+/// (R3, R4); see the module docs for the precedence. `target` names the
+/// target in messages.
+pub fn resolve_identity(
+    source: &SourceIdentity,
+    overrides: &IdentityOverrides,
+    rules: TargetIdentityRules,
+    target: &str,
+) -> Result<ResolvedIdentity, IdentityError> {
+    let mut warnings = source.warnings.clone();
+
+    // R3: session ID.
+    let (session_id, session_id_source, replaced_session_id) = match &overrides.session_id {
+        Some(flag) => {
+            let flag = flag.trim();
+            if flag.is_empty() {
+                return Err(IdentityError::EmptySessionIdFlag);
+            }
+            if rules.session_id_format == SessionIdFormat::Uuid && !is_uuid(flag) {
+                return Err(IdentityError::SessionIdFlagNotUuid {
+                    session_id: flag.to_string(),
+                    target: target.to_string(),
+                });
+            }
+            (flag.to_string(), SessionIdSource::Flag, None)
+        }
+        None => {
+            // An unusable (empty or generic) metadata ID falls through to the
+            // path rule rather than skipping it.
+            let usable = |id: &Option<String>, from| {
+                id.as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty() && !is_generic_file_stem(id))
+                    .map(|id| (id.to_string(), from))
+            };
+            let candidate = usable(&source.metadata_session_id, SessionIdSource::Metadata)
+                .or_else(|| usable(&source.path_session_id, SessionIdSource::Path));
+            match candidate {
+                Some((id, from))
+                    if rules.session_id_format == SessionIdFormat::Any || is_uuid(&id) =>
+                {
+                    (id, from, None)
+                }
+                Some((id, from)) => (
+                    fresh_uuid(),
+                    SessionIdSource::Generated,
+                    Some(ReplacedSessionId {
+                        session_id: id,
+                        source: from,
+                    }),
+                ),
+                None => (fresh_uuid(), SessionIdSource::Generated, None),
+            }
+        }
+    };
+
+    // R4: working directory. The process cwd is never a candidate: a
+    // relative recorded cwd would be resolved against it, so it is unusable.
+    let (absolute_cwds, relative_cwds): (Vec<PathBuf>, Vec<PathBuf>) =
+        source.metadata_cwds.iter().cloned().partition(|cwd| cwd.is_absolute());
+    let (cwd, cwd_source) = match &overrides.cwd {
+        Some(flag) => (
+            Some(std::path::absolute(flag).unwrap_or_else(|_| flag.clone())),
+            Some(CwdSource::Flag),
+        ),
+        None => match absolute_cwds.as_slice() {
+            [] => {
+                if rules.cwd == CwdUse::Keyed {
+                    let mut unusable_workspaces = source.unusable_workspaces.clone();
+                    unusable_workspaces
+                        .extend(relative_cwds.iter().map(|cwd| cwd.display().to_string()));
+                    return Err(IdentityError::NoWorkingDirectory {
+                        target: target.to_string(),
+                        unusable_workspaces,
+                    });
+                }
+                for relative in &relative_cwds {
+                    warnings.push(format!(
+                        "the source records the relative working directory {}, which is not used",
+                        relative.display()
+                    ));
+                }
+                (None, None)
+            }
+            [only] => (Some(only.clone()), Some(CwdSource::Metadata)),
+            several => {
+                if rules.cwd == CwdUse::Ignored {
+                    (None, None)
+                } else {
+                    return Err(IdentityError::MultipleWorkspaces {
+                        workspaces: several.to_vec(),
+                    });
+                }
+            }
+        },
+    };
+    let cwd_exists = cwd.as_deref().is_some_and(Path::is_dir);
+    if let (Some(dir), Some(from)) = (&cwd, cwd_source) {
+        if !cwd_exists && rules.cwd != CwdUse::Ignored {
+            if !overrides.allow_missing_cwd {
+                return Err(IdentityError::MissingWorkingDirectory {
+                    cwd: dir.clone(),
+                    source_name: match from {
+                        CwdSource::Flag => "--cwd".to_string(),
+                        CwdSource::Metadata => "the source session's metadata".to_string(),
+                    },
+                });
+            }
+            warnings.push(format!(
+                "the working directory {} does not exist (kept because of --allow-missing-cwd)",
+                dir.display()
+            ));
+        }
+    }
+    if cwd.is_none() && rules.cwd == CwdUse::Recorded {
+        warnings.push(format!(
+            "the source session records no working directory, so the {target} session is written \
+             with an empty one; pass --cwd <dir> to set it"
+        ));
+    }
+
+    Ok(ResolvedIdentity {
+        session_id,
+        session_id_source,
+        replaced_session_id,
+        cwd,
+        cwd_source,
+        cwd_exists,
+        warnings,
+    })
+}
+
+fn fresh_uuid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// `<session-id>.<extension>`: the file name for a directory output (R3).
+pub fn output_file_name(session_id: &str, extension: &str) -> String {
+    format!("{session_id}.{extension}")
+}
+
+/// Refuse an explicit output file a stem-keyed target would never find (R3):
+/// its name must be [`output_file_name`] of the session ID.
+pub fn check_output_file_name(
+    output: &Path,
+    session_id: &str,
+    extension: &str,
+    rules: TargetIdentityRules,
+    target: &str,
+) -> Result<(), IdentityError> {
+    if !rules.keyed_by_file_stem {
+        return Ok(());
+    }
+    let name = output.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    if name == output_file_name(session_id, extension) {
+        return Ok(());
+    }
+    let stem = name.strip_suffix(&format!(".{extension}")).unwrap_or(name).to_string();
+    Err(IdentityError::StemMismatch {
+        output: output.to_path_buf(),
+        stem,
+        session_id: session_id.to_string(),
+        extension: extension.to_string(),
+        target: target.to_string(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Fidelity report (R8)
+// ---------------------------------------------------------------------------
+
+/// The note R8 requires: tool calls keep the source agent's tool names.
+pub const TOOL_NAMES_NOTE: &str = "tool calls keep the source agent's tool names; they are not \
+     mapped to the target agent's tools";
+
+/// How many distinct source tool names a report lists.
+const TOOL_NAME_SAMPLE: usize = 8;
+
+/// One item of still-active scheduled or background work in the source (R7);
+/// see [`crate::session_live_state`].
+pub use crate::session_live_state::LiveStateItem;
+
+/// What a conversion's text and JSON results always say about its fidelity
+/// (R8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FidelityReport {
+    /// Native entries the parser produced.
+    pub parsed_entry_count: usize,
+    /// Timeline events written to the target (tool results fold into their
+    /// calls, so this can be lower than `parsed_entry_count`).
+    pub parsed_event_count: usize,
+    /// Non-empty input lines that failed to parse and were skipped.
+    pub skipped_line_count: usize,
+    /// The input is a lossy transcript (AntiGravity `transcript.jsonl`).
+    pub lossy_input: bool,
+    pub session_id_source: SessionIdSource,
+    pub cwd_source: Option<CwdSource>,
+    /// Always `"source"`: see [`TOOL_NAMES_NOTE`].
+    pub tool_names: &'static str,
+    pub tool_names_note: &'static str,
+    /// Distinct tool names in the session, as the source wrote them (sorted,
+    /// at most a few).
+    pub source_tool_names: Vec<String>,
+    /// Still-active scheduled and background work (R7), with each item's
+    /// disposition for the target. `None` means it was **not checked** (no
+    /// extractor exists for the source agent, or extraction failed with a
+    /// warning); an empty list means "checked, nothing live". The caller
+    /// fills it: [`FidelityReport::new`] leaves it `None`.
+    pub live_state: Option<Vec<LiveStateItem>>,
+}
+
+impl FidelityReport {
+    /// A report for `identity`, with the counts and tool names of the
+    /// session. `live_state` starts as `None` (not checked); a caller with a
+    /// live-state extractor for the source sets it.
+    pub fn new<'a>(
+        identity: &ResolvedIdentity,
+        parsed_entry_count: usize,
+        parsed_event_count: usize,
+        skipped_line_count: usize,
+        lossy_input: bool,
+        tool_names: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let distinct: BTreeSet<&str> = tool_names.into_iter().collect();
+        Self {
+            parsed_entry_count,
+            parsed_event_count,
+            skipped_line_count,
+            lossy_input,
+            session_id_source: identity.session_id_source,
+            cwd_source: identity.cwd_source,
+            tool_names: "source",
+            tool_names_note: TOOL_NAMES_NOTE,
+            source_tool_names: distinct
+                .into_iter()
+                .take(TOOL_NAME_SAMPLE)
+                .map(str::to_string)
+                .collect(),
+            live_state: None,
+        }
+    }
+}
+
+/// The human-readable report of an identity and its fidelity: indented
+/// `Label: value` lines, one fact per line.
+pub fn format_identity_report(identity: &ResolvedIdentity, fidelity: &FidelityReport) -> String {
+    let mut out = String::new();
+    let mut line = |label: &str, value: String| {
+        out.push_str(&format!("  {label:<13}{value}\n"));
+    };
+    let id_note = match (&identity.session_id_source, &identity.replaced_session_id) {
+        (SessionIdSource::Generated, Some(replaced)) => format!(
+            "fresh v4 UUID; the source ID {} (from {}) is not a UUID",
+            replaced.session_id, replaced.source
+        ),
+        (SessionIdSource::Generated, None) => {
+            "fresh v4 UUID; the source names no session ID".to_string()
+        }
+        (from, _) => format!("from {from}"),
+    };
+    line(
+        "Session ID:",
+        format!("{} ({id_note})", identity.session_id),
+    );
+    line(
+        "CWD:",
+        match (&identity.cwd, identity.cwd_source) {
+            (Some(cwd), Some(from)) => format!(
+                "{} (from {from}{})",
+                cwd.display(),
+                if identity.cwd_exists {
+                    ""
+                } else {
+                    "; does not exist"
+                }
+            ),
+            _ => "(none recorded)".to_string(),
+        },
+    );
+    line(
+        "Events:",
+        format!(
+            "{} parsed entries, {} events written, {} line(s) skipped",
+            fidelity.parsed_entry_count, fidelity.parsed_event_count, fidelity.skipped_line_count
+        ),
+    );
+    line(
+        "Lossy input:",
+        if fidelity.lossy_input { "yes" } else { "no" }.to_string(),
+    );
+    let names = if fidelity.source_tool_names.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", fidelity.source_tool_names.join(", "))
+    };
+    line("Tool names:", format!("{TOOL_NAMES_NOTE}{names}"));
+    let (summary, items) =
+        crate::session_live_state::format_live_state(fidelity.live_state.as_deref());
+    line("Live state:", summary);
+    for item in items {
+        out.push_str(&format!("    {item}\n"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const UUID_A: &str = "0f3c2a4e-1111-4b22-8c33-444455556666";
+    const UUID_B: &str = "9a8b7c6d-2222-4e33-9f44-555566667777";
+
+    fn claude() -> TargetIdentityRules {
+        TargetIdentityRules::for_agent(&AgentType::ClaudeCode)
+    }
+
+    fn source(metadata: Option<&str>, path: Option<&str>, cwds: &[&Path]) -> SourceIdentity {
+        SourceIdentity {
+            metadata_session_id: metadata.map(str::to_string),
+            path_session_id: path.map(str::to_string),
+            metadata_cwds: cwds.iter().map(|cwd| cwd.to_path_buf()).collect(),
+            ..SourceIdentity::default()
+        }
+    }
+
+    fn existing_dir() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        (temp, dir)
+    }
+
+    #[test]
+    fn session_id_precedence_is_flag_then_metadata_then_path() {
+        let (_temp, dir) = existing_dir();
+        let src = source(Some(UUID_A), Some(UUID_B), &[&dir]);
+        let resolve = |overrides: &IdentityOverrides, src: &SourceIdentity| {
+            resolve_identity(src, overrides, claude(), "claude-code").unwrap()
+        };
+        let flag = resolve(
+            &IdentityOverrides {
+                session_id: Some(UUID_B.into()),
+                ..Default::default()
+            },
+            &src,
+        );
+        assert_eq!(
+            (flag.session_id.as_str(), flag.session_id_source),
+            (UUID_B, SessionIdSource::Flag)
+        );
+        let metadata = resolve(&IdentityOverrides::default(), &src);
+        assert_eq!(
+            (metadata.session_id.as_str(), metadata.session_id_source),
+            (UUID_A, SessionIdSource::Metadata)
+        );
+        let path = resolve(
+            &IdentityOverrides::default(),
+            &source(None, Some(UUID_B), &[&dir]),
+        );
+        assert_eq!(
+            (path.session_id.as_str(), path.session_id_source),
+            (UUID_B, SessionIdSource::Path)
+        );
+        // A generic metadata ID falls through to the path rule.
+        let generic_metadata = resolve(
+            &IdentityOverrides::default(),
+            &source(Some("session"), Some(UUID_B), &[&dir]),
+        );
+        assert_eq!(
+            (
+                generic_metadata.session_id.as_str(),
+                generic_metadata.session_id_source
+            ),
+            (UUID_B, SessionIdSource::Path)
+        );
+    }
+
+    #[test]
+    fn uuid_targets_replace_a_non_uuid_source_id_and_say_so() {
+        let (_temp, dir) = existing_dir();
+        let resolved = resolve_identity(
+            &source(None, Some("conv-0001"), &[&dir]),
+            &IdentityOverrides::default(),
+            claude(),
+            "claude-code",
+        )
+        .unwrap();
+        assert_eq!(resolved.session_id_source, SessionIdSource::Generated);
+        let parsed = uuid::Uuid::parse_str(&resolved.session_id).unwrap();
+        assert_eq!(parsed.get_version_num(), 4);
+        assert_eq!(
+            resolved.replaced_session_id,
+            Some(ReplacedSessionId {
+                session_id: "conv-0001".into(),
+                source: SessionIdSource::Path,
+            })
+        );
+        // A target that takes any ID keeps it.
+        let goose = resolve_identity(
+            &source(None, Some("conv-0001"), &[&dir]),
+            &IdentityOverrides::default(),
+            TargetIdentityRules::for_agent(&AgentType::Goose),
+            "goose",
+        )
+        .unwrap();
+        assert_eq!(goose.session_id, "conv-0001");
+        // A non-UUID --session-id for a UUID target is refused.
+        let err = resolve_identity(
+            &source(None, None, &[&dir]),
+            &IdentityOverrides {
+                session_id: Some("my-name".into()),
+                ..Default::default()
+            },
+            claude(),
+            "claude-code",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, IdentityError::SessionIdFlagNotUuid { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn generic_stems_are_never_session_ids() {
+        for stem in [
+            "transcript",
+            "transcript_full",
+            "chat_history",
+            "events",
+            "Session",
+        ] {
+            assert!(is_generic_file_stem(stem), "{stem}");
+        }
+        let (_temp, dir) = existing_dir();
+        let resolved = resolve_identity(
+            &source(None, Some("transcript_full"), &[&dir]),
+            &IdentityOverrides::default(),
+            TargetIdentityRules::for_agent(&AgentType::Goose),
+            "goose",
+        )
+        .unwrap();
+        assert_eq!(resolved.session_id_source, SessionIdSource::Generated);
+        assert_ne!(resolved.session_id, "transcript_full");
+        for (agent, path) in [
+            (AgentType::AntiGravity, "/x/logs-copy/transcript_full.jsonl"),
+            (AgentType::ClaudeCode, "/x/session.jsonl"),
+            (AgentType::Grok, "/x/chat_history.jsonl"),
+            (AgentType::Codex, "/x/rollout.jsonl"),
+        ] {
+            assert_eq!(path_session_id(&agent, Path::new(path)), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn path_rules_per_agent() {
+        let cases = [
+            (
+                AgentType::AntiGravity,
+                format!("/r/brain/{UUID_A}/.system_generated/logs/transcript_full.jsonl"),
+                Some(UUID_A),
+            ),
+            (
+                AgentType::AntiGravity,
+                format!("/r/conversations/{UUID_A}.db"),
+                Some(UUID_A),
+            ),
+            (
+                AgentType::AntiGravity,
+                format!("/flat/{UUID_A}.jsonl"),
+                Some(UUID_A),
+            ),
+            (
+                AgentType::Codex,
+                format!("/c/2026/10/16/rollout-2026-10-16T09-00-00-{UUID_A}.jsonl"),
+                Some(UUID_A),
+            ),
+            (
+                AgentType::Codex,
+                format!("/c/{UUID_A}.rollout.jsonl"),
+                Some(UUID_A),
+            ),
+            (
+                AgentType::Copilot,
+                format!("/s/session-state/{UUID_A}/events.jsonl"),
+                Some(UUID_A),
+            ),
+            (
+                AgentType::ClaudeCode,
+                format!("/p/-x/{UUID_A}.jsonl"),
+                Some(UUID_A),
+            ),
+            (
+                AgentType::Gemini,
+                "/g/chats/session-2026-10-16T09-00-0f3c2a4e.jsonl".to_string(),
+                None,
+            ),
+        ];
+        for (agent, path, expected) in cases {
+            assert_eq!(
+                path_session_id(&agent, Path::new(&path)).as_deref(),
+                expected,
+                "{path}"
+            );
+        }
+        assert_eq!(
+            ahr_path_session_id(Path::new("/r/session-abc/events.ahr")).as_deref(),
+            Some("session-abc")
+        );
+    }
+
+    #[test]
+    fn cwd_precedence_and_errors() {
+        let (_temp, dir) = existing_dir();
+        let other = dir.join("other");
+        std::fs::create_dir(&other).unwrap();
+        let src = source(Some(UUID_A), None, &[&dir]);
+
+        let from_flag = resolve_identity(
+            &src,
+            &IdentityOverrides {
+                cwd: Some(other.clone()),
+                ..Default::default()
+            },
+            claude(),
+            "claude-code",
+        )
+        .unwrap();
+        assert_eq!(
+            (from_flag.cwd.as_deref(), from_flag.cwd_source),
+            (Some(other.as_path()), Some(CwdSource::Flag))
+        );
+        let from_metadata =
+            resolve_identity(&src, &IdentityOverrides::default(), claude(), "claude-code").unwrap();
+        assert_eq!(
+            (from_metadata.cwd.as_deref(), from_metadata.cwd_source),
+            (Some(dir.as_path()), Some(CwdSource::Metadata))
+        );
+
+        // None recorded: an error naming --cwd for a keyed target, an empty
+        // cwd with a warning for a target that only records it.
+        let bare = source(Some(UUID_A), None, &[]);
+        let err = resolve_identity(
+            &bare,
+            &IdentityOverrides::default(),
+            claude(),
+            "claude-code",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--cwd"), "{err}");
+        let codex = resolve_identity(
+            &bare,
+            &IdentityOverrides::default(),
+            TargetIdentityRules::for_agent(&AgentType::Codex),
+            "codex",
+        )
+        .unwrap();
+        assert_eq!(codex.cwd, None);
+        assert!(codex.warnings.iter().any(|w| w.contains("--cwd")));
+
+        // A relative recorded cwd would resolve against the process cwd, so
+        // it is never used.
+        let relative = source(Some(UUID_A), None, &[Path::new("some/rel")]);
+        let err = resolve_identity(
+            &relative,
+            &IdentityOverrides::default(),
+            claude(),
+            "claude-code",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, IdentityError::NoWorkingDirectory { .. })
+                && err.to_string().contains("some/rel"),
+            "{err}"
+        );
+        let codex = resolve_identity(
+            &relative,
+            &IdentityOverrides::default(),
+            TargetIdentityRules::for_agent(&AgentType::Codex),
+            "codex",
+        )
+        .unwrap();
+        assert_eq!(codex.cwd, None);
+
+        // Several: an error listing them, unless --cwd chooses.
+        let two = source(Some(UUID_A), None, &[&dir, &other]);
+        let err = resolve_identity(&two, &IdentityOverrides::default(), claude(), "claude-code")
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("--cwd")
+                && message.contains(&dir.display().to_string())
+                && message.contains(&other.display().to_string()),
+            "{message}"
+        );
+        assert!(
+            resolve_identity(
+                &two,
+                &IdentityOverrides {
+                    cwd: Some(other.clone()),
+                    ..Default::default()
+                },
+                claude(),
+                "claude-code"
+            )
+            .is_ok()
+        );
+
+        // Missing: an error unless --allow-missing-cwd, for flag and metadata.
+        let gone = dir.join("gone");
+        for (src, overrides) in [
+            (
+                source(Some(UUID_A), None, &[&gone]),
+                IdentityOverrides::default(),
+            ),
+            (
+                source(Some(UUID_A), None, &[&dir]),
+                IdentityOverrides {
+                    cwd: Some(gone.clone()),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let err = resolve_identity(&src, &overrides, claude(), "claude-code").unwrap_err();
+            assert!(
+                matches!(err, IdentityError::MissingWorkingDirectory { .. })
+                    && err.to_string().contains(&gone.display().to_string())
+                    && err.to_string().contains("--allow-missing-cwd"),
+                "{err}"
+            );
+            let allowed = resolve_identity(
+                &src,
+                &IdentityOverrides {
+                    allow_missing_cwd: true,
+                    ..overrides
+                },
+                claude(),
+                "claude-code",
+            )
+            .unwrap();
+            assert_eq!(allowed.cwd.as_deref(), Some(gone.as_path()));
+            assert!(!allowed.cwd_exists);
+        }
+    }
+
+    #[test]
+    fn stem_keyed_targets_refuse_a_mismatched_file_name() {
+        let ok = Path::new("/o").join(format!("{UUID_A}.jsonl"));
+        assert!(check_output_file_name(&ok, UUID_A, "jsonl", claude(), "claude-code").is_ok());
+        let err = check_output_file_name(
+            Path::new("/o/not-the-id.jsonl"),
+            UUID_A,
+            "jsonl",
+            claude(),
+            "claude-code",
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("not-the-id")
+                && message.contains(UUID_A)
+                && message.contains("--output"),
+            "{message}"
+        );
+        // Codex finds rollouts by the UUID inside the name, not the stem.
+        assert!(
+            check_output_file_name(
+                Path::new("/o/anything.rollout.jsonl"),
+                UUID_A,
+                "rollout.jsonl",
+                TargetIdentityRules::for_agent(&AgentType::Codex),
+                "codex"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn line_keys_are_metadata_for_claude_code_sources() {
+        let mut event = SessionFileEvent::new(
+            "e1".into(),
+            SessionEntryType::UserMessage {
+                content: "hi".into(),
+            },
+            0,
+            AgentType::ClaudeCode,
+        );
+        event.raw_json = Some(format!(r#"{{"sessionId":"{UUID_A}","cwd":"/w/p"}}"#));
+        let identity = SourceIdentity::from_session_events(
+            &AgentType::ClaudeCode,
+            Path::new("/p/-w-p/session.jsonl"),
+            &[event],
+        );
+        assert_eq!(identity.metadata_session_id.as_deref(), Some(UUID_A));
+        assert_eq!(identity.metadata_cwds, vec![PathBuf::from("/w/p")]);
+        assert_eq!(identity.path_session_id, None);
+    }
+
+    #[test]
+    fn fidelity_report_lists_tool_names_and_leaves_live_state_unchecked() {
+        let (_temp, dir) = existing_dir();
+        let identity = resolve_identity(
+            &source(Some(UUID_A), None, &[&dir]),
+            &IdentityOverrides::default(),
+            claude(),
+            "claude-code",
+        )
+        .unwrap();
+        let report = FidelityReport::new(
+            &identity,
+            10,
+            7,
+            2,
+            true,
+            ["view_file", "run_command", "view_file"],
+        );
+        assert_eq!(report.source_tool_names, vec!["run_command", "view_file"]);
+        assert_eq!(report.live_state, None);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["session_id_source"], "metadata");
+        assert_eq!(json["cwd_source"], "metadata");
+        assert_eq!(json["tool_names"], "source");
+        assert!(json["live_state"].is_null());
+        let text = format_identity_report(&identity, &report);
+        for needle in [
+            UUID_A,
+            "from metadata",
+            "2 line(s) skipped",
+            "Lossy input: yes",
+            "view_file",
+            "not checked",
+        ] {
+            assert!(text.contains(needle), "{needle} missing in:\n{text}");
+        }
+    }
+}

@@ -1035,9 +1035,7 @@ async fn test_a_proxy_note_endpoint_admits_only_its_own_two_phases() {
 /// since: a claim with no peek before it is refused; a monitor that wrote
 /// part of the shown batch out (and withdrew, leaving no heartbeat) between
 /// the peek and the claim makes the claim lose, and a fresh peek starts after
-/// what it wrote; a claim flagged as following the monitor bootstrap is
-/// refused while no monitor has recorded a delivery. The hook's endpoint
-/// refuses that flag.
+/// what it wrote. The hook's endpoint refuses the note's phases.
 ///
 /// Fails if the endpoint judges a claim against a fresh read instead of the
 /// batch it showed (the note would deliver what the monitor wrote out).
@@ -1111,37 +1109,206 @@ async fn test_a_proxy_note_endpoint_claims_only_what_it_showed_and_what_no_monit
         }
     );
 
-    // A second session, bootstrapped, whose monitor never recorded anything.
-    let bootstrapped = "ses-shown-batch-bootstrapped";
-    ledger.record_session(bootstrapped, ORG).await;
-    let event = ledger.append(ORG, bootstrapped, "four").await;
-    let endpoint = ledger.bind_for(bootstrapped, ORG, DrainReader::ProxyInject);
-    let peek = exchange(
-        endpoint.socket_path(),
+    let hook = ledger.bind(session, ORG);
+    let answer = exchange(
+        hook.socket_path(),
         &DrainRequest::phase(DrainOp::Peek, None, None),
     )
     .await
     .expect("an answer");
-    assert!(matches!(peek, DrainResponse::Peeked { .. }), "{peek:?}");
-    let mut after_bootstrap = DrainRequest::phase(DrainOp::Claim, Some(0), Some(event));
-    after_bootstrap.after_monitor_bootstrap = true;
-    let deferred = exchange(endpoint.socket_path(), &after_bootstrap).await.expect("an answer");
-    assert_eq!(
-        deferred,
-        DrainResponse::Claimed {
-            outcome: ClaimAnswer::MonitorAttached
-        },
-        "a bootstrapped monitor that recorded nothing may be streaming"
-    );
-
-    let hook = ledger.bind(session, ORG);
-    let mut flagged = DrainRequest::current();
-    flagged.after_monitor_bootstrap = true;
-    let answer = exchange(hook.socket_path(), &flagged).await.expect("an answer");
     assert!(
         refused(&answer),
         "the hook's endpoint drains in one shot only: {answer:?}"
     );
+}
+
+/// M5: the session's own monitor, inside a sandbox that denies it the database
+/// write, records its presence and deliveries through a **monitor endpoint**
+/// bound outside — and that endpoint admits exactly those three phases, for
+/// exactly its own session, under the `monitor` reader. Over the real socket:
+/// a record returns the note's position from the same transaction and writes
+/// the `monitor` and `monitor-delivered` rows of the bound session only (a
+/// second session in the same database, and the same session id in another
+/// organization, are untouched); a position past the session's newest event is
+/// recorded as the newest, so a holder cannot mark not-yet-queued events
+/// delivered; a heartbeat makes the monitor attached and a withdrawal detaches
+/// it; every drain or note phase, every forged key (session, organization,
+/// reader, database) and every phase missing its position is refused and
+/// writes nothing; and neither the hook's nor the note's endpoint admits a
+/// monitor phase.
+///
+/// Fails if the monitor endpoint can be steered to another session, reader or
+/// organization, or lets a holder skip the note past events that do not exist.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag security
+/// @tag integration
+#[tokio::test]
+async fn test_a_monitor_endpoint_records_only_its_own_sessions_monitor() {
+    use ah_cli::notification_drain::{DrainOp, DrainRequest, exchange};
+    use ah_domain_types::proxy_note::PROXY_INJECT_READER;
+    use ah_notification_routing::{MONITOR_DELIVERED_READER, MonitorPresence};
+    let mut log = FailureLog::new("notification_drain_endpoint", "monitor-endpoint");
+    let ledger = Ledger::new().await;
+    let session = "ses-monitor-endpoint";
+    let neighbour = "ses-monitor-endpoint-neighbour";
+    ledger.record_session(session, ORG).await;
+    ledger.record_session(neighbour, ORG).await;
+    let first = ledger.append(ORG, session, "one").await;
+    let second = ledger.append(ORG, session, "two").await;
+    ledger.append(ORG, neighbour, "theirs").await;
+    ledger.append(OTHER_ORG, session, "other tenant").await;
+    let queue = AgentEventQueue::new(ledger.store.pool().clone(), AdmissionAllowlist::new());
+    // The note has delivered event 1.
+    assert!(
+        queue
+            .advance_reader_cursor(ORG, session, PROXY_INJECT_READER, 0, first)
+            .await
+            .expect("advance")
+    );
+    let rows = |org: &'static str, session: &'static str| {
+        let queue = &queue;
+        async move {
+            let mut rows = Vec::new();
+            for reader in ["monitor", MONITOR_DELIVERED_READER] {
+                rows.push(queue.reader_position(org, session, reader).await.expect("row"));
+            }
+            rows
+        }
+    };
+    let presence = MonitorPresence::new(ledger.store.pool().clone());
+    let attached = |session: &'static str, org: &'static str| {
+        let presence = presence.clone();
+        async move { presence.attached(org, session, chrono::Utc::now()).await.expect("read") }
+    };
+    let endpoint = ledger.bind_for(session, ORG, DrainReader::Monitor);
+    let socket = endpoint.socket_path().to_path_buf();
+    let ask = |request: DrainRequest| {
+        let socket = socket.clone();
+        async move { exchange(&socket, &request).await.expect("an answer") }
+    };
+    let refused = |response: &DrainResponse| matches!(response, DrainResponse::Refused { .. });
+
+    // Refused, and nothing written.
+    for forged in [
+        r#"{"protocol":1}"#.to_string(),
+        r#"{"protocol":1,"op":"peek"}"#.to_string(),
+        format!(r#"{{"protocol":1,"op":"claim","from":0,"to":{second}}}"#),
+        r#"{"protocol":1,"op":"release","from":1,"to":0}"#.to_string(),
+        r#"{"protocol":1,"op":"record_delivery"}"#.to_string(),
+        r#"{"protocol":1,"op":"heartbeat"}"#.to_string(),
+        r#"{"protocol":1,"op":"withdraw","through":1}"#.to_string(),
+        r#"{"protocol":1,"op":"record_delivery","through":1,"from":0}"#.to_string(),
+        format!(
+            r#"{{"protocol":1,"op":"record_delivery","through":1,"session_id":"{neighbour}"}}"#
+        ),
+        format!(r#"{{"protocol":1,"op":"heartbeat","through":1,"org_id":"{OTHER_ORG}"}}"#),
+        r#"{"protocol":1,"op":"heartbeat","through":1,"reader":"proxy-inject"}"#.to_string(),
+        r#"{"protocol":1,"op":"heartbeat","through":1,"database":"/elsewhere.sqlite"}"#.to_string(),
+        r#"{"protocol":2,"op":"heartbeat","through":1}"#.to_string(),
+    ] {
+        let answer = raw_exchange(&socket, &forged).await;
+        log.note(&format!("[monitor] {forged} -> {}", answer.trim()));
+        assert!(
+            answer.contains(r#""result":"refused""#),
+            "the monitor endpoint must refuse {forged}: {answer}"
+        );
+    }
+    assert_eq!(rows(ORG, session).await, [0, 0], "a refusal writes nothing");
+
+    // A record: the note's position from the same transaction, and the bound
+    // session's own rows.
+    let recorded = ask(DrainRequest::monitor(DrainOp::RecordDelivery, Some(second))).await;
+    log.note(&format!("record_delivery({second}) -> {recorded:?}"));
+    assert_eq!(
+        recorded,
+        DrainResponse::MonitorRecorded {
+            note_position: first
+        }
+    );
+    assert_eq!(rows(ORG, session).await, [second, second]);
+    assert!(attached(session, ORG).await, "a record is a heartbeat too");
+    assert_eq!(
+        rows(ORG, neighbour).await,
+        [0, 0],
+        "another session is untouched"
+    );
+    assert_eq!(
+        rows(OTHER_ORG, session).await,
+        [0, 0],
+        "the same id in another organization is untouched"
+    );
+
+    // Past the newest event: recorded as the newest.
+    let ahead = ask(DrainRequest::monitor(
+        DrainOp::RecordDelivery,
+        Some(u64::MAX / 2),
+    ))
+    .await;
+    log.note(&format!("record_delivery(far ahead) -> {ahead:?}"));
+    assert!(
+        matches!(ahead, DrainResponse::MonitorRecorded { .. }),
+        "{ahead:?}"
+    );
+    let ahead = ask(DrainRequest::monitor(
+        DrainOp::Heartbeat,
+        Some(u64::MAX / 2),
+    ))
+    .await;
+    assert_eq!(ahead, DrainResponse::Acknowledged);
+    assert_eq!(
+        rows(ORG, session).await,
+        [second, second],
+        "a monitor can only have written out events that exist"
+    );
+    let third = ledger.append(ORG, session, "three").await;
+    let peek = queue
+        .peek_for_reader_above(
+            ORG,
+            session,
+            PROXY_INJECT_READER,
+            &[MONITOR_DELIVERED_READER],
+            8,
+        )
+        .await
+        .expect("peek");
+    assert_eq!(
+        peek.events.iter().map(|event| event.id).collect::<Vec<_>>(),
+        vec![third],
+        "the note still delivers the event queued after the far-ahead record"
+    );
+
+    // Withdraw detaches; the delivery record outlives it.
+    assert_eq!(
+        ask(DrainRequest::monitor(DrainOp::Withdraw, None)).await,
+        DrainResponse::Acknowledged
+    );
+    assert!(!attached(session, ORG).await);
+    assert_eq!(
+        queue
+            .reader_position(ORG, session, MONITOR_DELIVERED_READER)
+            .await
+            .expect("row"),
+        second
+    );
+
+    // The hook's and the note's endpoints admit no monitor phase.
+    for reader in [DrainReader::Hook, DrainReader::ProxyInject] {
+        let other = ledger.bind_for(neighbour, ORG, reader);
+        for request in [
+            DrainRequest::monitor(DrainOp::RecordDelivery, Some(1)),
+            DrainRequest::monitor(DrainOp::Heartbeat, Some(1)),
+            DrainRequest::monitor(DrainOp::Withdraw, None),
+        ] {
+            let answer = exchange(other.socket_path(), &request).await.expect("an answer");
+            assert!(
+                refused(&answer),
+                "{reader:?}'s endpoint must refuse {request:?}: {answer:?}"
+            );
+        }
+    }
+    assert_eq!(rows(ORG, neighbour).await, [0, 0]);
 }
 
 /// M5: a note the audit ledger cannot record leaves its batch queued, on both
@@ -1460,4 +1627,243 @@ async fn test_a_statically_sandboxed_proxy_delivers_its_note_through_the_hosted_
         after.cursor, event,
         "consumed exactly once, by the note's reader"
     );
+}
+
+/// Spawn the session's own `ah agent monitor` inside `ah sandbox --mode
+/// static --no-escape --session-id <session>`, the way an agent of that
+/// session starts it itself — no bootstrap, no flags beyond the database the
+/// sandbox sees read-only. Its stdout goes to `monitor.out` in the workspace,
+/// the one place the static sandbox lets it write. Returns the child and the
+/// workspace.
+#[cfg(target_os = "linux")]
+fn spawn_monitor_in_static_sandbox(
+    ledger: &Ledger,
+    label: &str,
+    session: &str,
+) -> (std::process::Child, PathBuf) {
+    let root = ledger.dir(label);
+    let workspace = root.join("ws");
+    let home = root.join("home");
+    for dir in [&workspace, &home] {
+        std::fs::create_dir_all(dir).expect("create a scratch directory");
+    }
+    let script = format!(
+        "exec '{AH}' agent monitor --database '{}' > monitor.out",
+        ledger.database.display()
+    );
+    let mut command = Command::new(AH);
+    command
+        .args([
+            "sandbox",
+            "--mode",
+            "static",
+            "--no-escape",
+            "--fs-snapshots",
+            "disable",
+        ])
+        .arg(format!("--session-id={session}"))
+        .args(["--", "sh", "-c", &script])
+        .current_dir(&workspace)
+        .env("HOME", &home)
+        .env("AH_LOG_FILE", workspace.join("ah.log"))
+        .env("RUST_LOG", "debug")
+        .env("AH_CMDTRACE_LOG", "0")
+        .env("STACKABLE_HOOKS_LOG", "0")
+        // `ah sandbox` scopes the hosted endpoints to the daemon database it
+        // resolves from its own environment, as for the proxy cell.
+        .env("AH_HOME", ledger.database.parent().expect("AH_HOME"))
+        .env_remove("AH_SESSION_ID")
+        .env_remove("AH_TENANT_ID")
+        .env_remove("AH_DAEMON_DB_PATH")
+        .env_remove("AH_SOCKET_DIR")
+        .env_remove("AH_SANDBOX_VIA_DAEMON")
+        .env_remove("AH_NOTIFICATION_DRAIN_SOCKET")
+        .env_remove("AH_NOTIFICATION_PROXY_DRAIN_SOCKET")
+        .env_remove("AH_NOTIFICATION_MONITOR_SOCKET")
+        .env_remove("AH_NOTIFICATION_DRAIN_SESSION_ID")
+        .env_remove("AH_SANDBOX_SESSION_ID")
+        .env_remove("GEMINI_CLI_AH_NOTIFICATION_SESSION_ID")
+        .env_remove("IN_AGENT_SHELL")
+        .env_remove("AH_TASK_MANAGER_SOCKET")
+        .env_remove("AH_CMDTRACE_SOCKET")
+        .env_remove("AH_CMDTRACE_SESSION_SOCKET")
+        .env_remove("AH_CMDTRACE_PARENT_SOCKET")
+        .env_remove("AH_RECORDER_IPC_SOCKET")
+        .env_remove("AH_NOTIFICATION_SOCKET")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    (command.spawn().expect("spawn ah sandbox"), workspace)
+}
+
+/// The event ids the monitor has written to `monitor.out` so far.
+#[cfg(target_os = "linux")]
+fn monitor_wrote(workspace: &Path) -> Vec<u64> {
+    std::fs::read_to_string(workspace.join("monitor.out"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|event| event["id"].as_u64())
+        .collect()
+}
+
+/// **The sandboxed self-started monitor, end to end.** The session's own `ah
+/// agent monitor`, started by the agent itself (no bootstrap) inside a real
+/// `ah sandbox --mode static --no-escape --session-id <S>`, sees the daemon
+/// database read-only, so it cannot write its presence or delivery rows
+/// there. Beside it, the session's Active Proxy note runs on the database route
+/// (as the managed proxy does, outside the sandbox). The monitor records
+/// through the monitor endpoint `ah sandbox` hosts and hands down
+/// (`AH_NOTIFICATION_MONITOR_SOCKET`), so the note sees it: while the monitor
+/// streams events 1 and 2 the note delivers nothing, the monitor's delivery
+/// row says 2, and after the monitor exits with the session the note delivers
+/// only event 3. No event reaches the agent twice.
+///
+/// Fails before the monitor endpoint existed — and with `ah sandbox` not
+/// hosting it, or the monitor not using it: the monitor's records are denied,
+/// the note sees no monitor and delivers event 1 beside it.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag sandbox
+/// @tag e2e
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_statically_sandboxed_own_monitor_and_the_note_never_deliver_one_event_twice() {
+    use ah_domain_types::proxy_note::ProxyNoteSpec;
+    use ah_notification_routing::MONITOR_DELIVERED_READER;
+    use llm_api_proxy::notification_injection::{NoteInjector, NoteWire, note_complete_body};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    const DEADLINE: Duration = Duration::from_secs(120);
+
+    let mut log = FailureLog::new("notification_drain_endpoint", "static_own_monitor");
+    let ledger = Ledger::new().await;
+    let session = "ses-static-own-monitor";
+    ledger.record_session(session, ORG).await;
+    let ledger_dir = ledger.dir("note-ledger");
+    let injector = Arc::new(
+        NoteInjector::new(ProxyNoteSpec {
+            agent: "goose".into(),
+            agent_version: None,
+            session_id: session.into(),
+            org_id: ORG.into(),
+            database: ledger.database.clone(),
+            ledger: Some(ledger_dir.join("synthesized-turns.jsonl")),
+            endpoint: None,
+        })
+        .expect("injector"),
+    );
+    let body = serde_json::json!({
+        "id": "msg_provider", "type": "message", "role": "assistant", "model": "m",
+        "content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn",
+        "stop_sequence": null, "usage": {"input_tokens": 1, "output_tokens": 1}
+    })
+    .to_string();
+    let note_ids = |injector: Arc<NoteInjector>| {
+        let body = body.clone();
+        async move {
+            let noted = note_complete_body(
+                injector,
+                NoteWire::AnthropicMessages,
+                false,
+                body.as_bytes(),
+            )
+            .await?;
+            let message: serde_json::Value = serde_json::from_slice(&noted).ok()?;
+            let note = message["content"][1]["text"].as_str()?.to_string();
+            Some(
+                note.lines()
+                    .filter_map(|line| line.strip_prefix("[event "))
+                    .filter_map(|rest| rest.split(']').next()?.parse::<u64>().ok())
+                    .collect::<Vec<_>>(),
+            )
+        }
+    };
+    let wait_until = |workspace: &Path, ids: &[u64]| {
+        let started = Instant::now();
+        while started.elapsed() < DEADLINE {
+            if monitor_wrote(workspace).len() >= ids.len() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    let first = ledger.append(ORG, session, "one").await;
+    let (mut child, workspace) = spawn_monitor_in_static_sandbox(&ledger, "own", session);
+    tokio::task::block_in_place(|| wait_until(&workspace, &[first]));
+    let mut noted = Vec::new();
+    let during_first = note_ids(injector.clone()).await;
+    log.note(&format!(
+        "monitor wrote {:?}; note while it streams event 1: {during_first:?}",
+        monitor_wrote(&workspace)
+    ));
+    noted.extend(during_first.clone().unwrap_or_default());
+    let second = ledger.append(ORG, session, "two").await;
+    tokio::task::block_in_place(|| wait_until(&workspace, &[first, second]));
+    let during_second = note_ids(injector.clone()).await;
+    noted.extend(during_second.clone().unwrap_or_default());
+    let queue = AgentEventQueue::new(ledger.store.pool().clone(), AdmissionAllowlist::new());
+    let delivered_row = queue
+        .reader_position(ORG, session, MONITOR_DELIVERED_READER)
+        .await
+        .expect("row");
+
+    sqlx::query("UPDATE sessions SET status = 'completed' WHERE id = ? AND org_id = ?")
+        .bind(session)
+        .bind(ORG)
+        .execute(ledger.store.pool())
+        .await
+        .expect("end the session");
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll the sandbox") {
+            break Some(status);
+        }
+        if started.elapsed() > DEADLINE {
+            let _ = child.kill();
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let output = child.wait_with_output().expect("collect the sandbox");
+    log.output("sandbox", &output);
+    if let Ok(text) = std::fs::read_to_string(workspace.join("ah.log")) {
+        log.note(&format!("ah.log:\n{text}"));
+    }
+    let monitor = monitor_wrote(&workspace);
+    log.note(&format!(
+        "monitor wrote {monitor:?}; note during: {during_first:?} / {during_second:?}; \
+         monitor-delivered row {delivered_row}; exit {status:?}"
+    ));
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "the sandboxed monitor exits with its session"
+    );
+    assert_eq!(
+        monitor,
+        vec![first, second],
+        "the monitor streams both events"
+    );
+    assert_eq!(
+        during_first, None,
+        "the note must see the sandboxed monitor and deliver nothing beside it"
+    );
+    assert_eq!(during_second, None);
+    assert_eq!(
+        delivered_row, second,
+        "the sandboxed monitor recorded its deliveries through its endpoint"
+    );
+
+    let third = ledger.append(ORG, session, "three").await;
+    let after = note_ids(injector).await;
+    noted.extend(after.clone().unwrap_or_default());
+    assert_eq!(
+        after,
+        Some(vec![third]),
+        "after the monitor exits, the note delivers only what it did not"
+    );
+    let both: Vec<u64> = noted.iter().filter(|id| monitor.contains(id)).copied().collect();
+    assert!(both.is_empty(), "delivered twice: {both:?}");
 }

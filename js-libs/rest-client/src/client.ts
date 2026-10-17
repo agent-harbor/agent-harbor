@@ -74,6 +74,11 @@ import type {
   ExecutionProfilePreviewRequest,
   ExecutionProfileRevision,
   ExecutionContractRecord,
+  PutBindingBudgetRequest,
+  BindingLedger,
+  ConversationDispatch,
+  ConversationDispatchList,
+  ConversationDispatchState,
   PublishExecutionProfileRequest,
   DeleteOrgConfirmation,
   DeleteSnapshotResponse,
@@ -3226,6 +3231,73 @@ export class ApiClient {
    */
   async getSessionExecutionContract(sessionId: string): Promise<ExecutionContractRecord> {
     return this.request(`/sessions/${encodeURIComponent(sessionId)}/execution-contract`);
+  }
+
+  /**
+   * Reads a binding's budget ledger (`GET /api/v1/binding-budgets/{binding}`):
+   * its ceiling, what its tasks spent (child sessions included) and its
+   * unfinished obligations.
+   *
+   * @param binding - `schedule:<id>` or `conversation:<channel-id>`
+   */
+  async getBindingBudget(binding: string): Promise<BindingLedger> {
+    return this.request(`/binding-budgets/${encodeURIComponent(binding)}`);
+  }
+
+  /**
+   * Sets (or tops up) a binding's lifetime spend ceiling
+   * (`PUT /api/v1/binding-budgets/{binding}`).
+   *
+   * @param binding - `schedule:<id>` or `conversation:<channel-id>`
+   * @param budget - The ceiling
+   * @returns The ledger under the new ceiling
+   */
+  async putBindingBudget(binding: string, budget: PutBindingBudgetRequest): Promise<BindingLedger> {
+    return this.request(`/binding-budgets/${encodeURIComponent(binding)}`, {
+      method: 'PUT',
+      body: JSON.stringify(budget),
+    });
+  }
+
+  /**
+   * Removes a binding's spend ceiling (`DELETE /api/v1/binding-budgets/{binding}`).
+   *
+   * @param binding - `schedule:<id>` or `conversation:<channel-id>`
+   */
+  async deleteBindingBudget(binding: string): Promise<void> {
+    await this.request(`/binding-budgets/${encodeURIComponent(binding)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  /**
+   * Lists the organization's conversation dispatches
+   * (`GET /api/v1/conversation-dispatches`), oldest first.
+   *
+   * @param state - Only dispatches in this state
+   */
+  async listConversationDispatches(
+    state?: ConversationDispatchState,
+  ): Promise<ConversationDispatchList> {
+    const query = state ? `?state=${encodeURIComponent(state)}` : '';
+    return this.request(`/conversation-dispatches${query}`);
+  }
+
+  /**
+   * Approves or rejects a draft conversation reply
+   * (`POST /api/v1/conversation-dispatches/{id}/approve|reject`).
+   *
+   * @param id - The dispatch (`cdp_…`)
+   * @param decision - `approve` or `reject`
+   */
+  async decideConversationDispatch(
+    id: string,
+    decision: 'approve' | 'reject',
+  ): Promise<ConversationDispatch> {
+    return this.request(`/conversation-dispatches/${encodeURIComponent(id)}/${decision}`, {
+      method: 'POST',
+      body: '{}',
+    });
   }
 
   /**

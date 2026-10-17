@@ -13,10 +13,14 @@
 //! The pure operations (`describe`, `plan`) run with no network and a
 //! read-only filesystem: on Linux in a [`sandbox_core::SessionSandbox`] whose
 //! only writable path is an empty scratch directory, which must still be empty
-//! afterwards. `resolve` and `materialize` run as plain child processes in
-//! their own process group, started in the preparer-owned cache or the staging
-//! directory; a timeout, a cancellation or the materializer's exit kills the
-//! whole group.
+//! afterwards. `resolve` and `materialize` run confined too
+//! ([`Confinement::Fetch`]): in the session sandbox with only the cache, or
+//! only the staging directory, writable, the network only with
+//! `network.fetch`, and the credential broker's socket as the only source of
+//! credentials. Unconfined ([`Confinement::Direct`]), as WA2 ran them, they
+//! are plain child processes in their own process group, started in the
+//! preparer-owned cache or the staging directory. Either way a timeout, a
+//! cancellation or the materializer's exit kills everything it started.
 
 use crate::error::{ProjectMaterializerError as Error, Result};
 use crate::protocol::{Operation, PROTOCOL_VERSION, Request, SUPPORTED_PROTOCOL_VERSIONS};
@@ -64,11 +68,38 @@ pub enum Confinement {
         /// The isolation to use.
         isolation: Isolation,
     },
-    /// An operation that may use the network and write: started in `cwd`.
+    /// An operation that may use the network and write, run as a plain
+    /// process (unconfined, as WA2 ran it): started in `cwd`.
     Direct {
         /// Working directory (the cache, or the staging directory).
         cwd: PathBuf,
     },
+    /// A fetching operation (`resolve`, `materialize`) confined to the
+    /// session sandbox. See [`FetchSandbox`].
+    Fetch(FetchSandbox),
+}
+
+/// The sandbox a confined `resolve` or `materialize` runs in
+/// (`specs/Workspace-Repositories.md` §"Isolation of each operation").
+#[derive(Clone, Debug)]
+pub struct FetchSandbox {
+    /// The only writable path, also the working directory and `HOME`: the
+    /// materializer's cache for `resolve`, the staging directory for
+    /// `materialize`.
+    pub writable: PathBuf,
+    /// Host paths readable besides the system defaults and the program's
+    /// directory: the cache (for `materialize`), the workspace source, the
+    /// local remotes the caller trusts. None may lie below `/tmp` or
+    /// `/dev/shm`, which the sandbox replaces with private mounts.
+    pub readable: Vec<PathBuf>,
+    /// Share the host network (`network.fetch` granted); otherwise the
+    /// sandbox has a private network with only loopback.
+    pub network: bool,
+    /// Extra environment (the credential broker's Git configuration).
+    pub env: Vec<(String, String)>,
+    /// Directories of sockets the operation connects to (the credential
+    /// broker's), reachable read-only.
+    pub endpoint_dirs: Vec<PathBuf>,
 }
 
 /// Cancels an in-flight invocation and reports when its process started.
@@ -335,6 +366,18 @@ impl ProjectMaterializerClient {
             }
             Confinement::Direct { cwd } => {
                 self.run_direct(operation, &bytes, cwd, self.timeouts.fetch, cancel).await
+            }
+            Confinement::Fetch(sandbox) => {
+                run_fetch_sandboxed(
+                    &self.program,
+                    &self.descriptor.argv[1..],
+                    &bytes,
+                    sandbox,
+                    operation,
+                    self.timeouts.fetch,
+                    cancel,
+                )
+                .await
             }
         }
     }
@@ -604,16 +647,7 @@ async fn run_sandboxed(
 
     // The request travels as a file the sandbox cannot see; only its
     // descriptor crosses, as stdin.
-    let mut request_file =
-        tempfile::tempfile().map_err(|e| sandbox_error(format!("request file: {e}")))?;
-    {
-        use std::io::{Seek, Write};
-        request_file
-            .write_all(request)
-            .and_then(|()| request_file.flush())
-            .and_then(|()| request_file.seek(std::io::SeekFrom::Start(0)).map(|_| ()))
-            .map_err(|e| sandbox_error(format!("request file: {e}")))?;
-    }
+    let request_file = request_file(request).map_err(sandbox_error)?;
 
     let mut argv = vec![program.display().to_string()];
     argv.extend(args.iter().cloned());
@@ -642,6 +676,154 @@ async fn run_sandboxed(
     })
 }
 
+/// The paths the sandbox replaces with private mounts: a readable host path
+/// below one of them would silently be invisible, so it is refused.
+pub const SANDBOX_PRIVATE_DIRS: &[&str] = &["/tmp", "/dev/shm"];
+
+/// Run a fetching operation in the Linux session sandbox: `writable` the only
+/// writable path (and the working directory and `HOME`), the system defaults,
+/// the program's directory and `readable` visible read-only, the host network
+/// only with `network`, the request on stdin from a file the sandbox cannot
+/// see. A cancellation drops the sandboxed child, which kills the sandbox
+/// (its PID namespace takes every process the materializer started); so does
+/// the materializer's own exit.
+#[cfg(target_os = "linux")]
+async fn run_fetch_sandboxed(
+    program: &Path,
+    args: &[String],
+    request: &[u8],
+    spec: &FetchSandbox,
+    operation: Operation,
+    timeout: Duration,
+    cancel: Option<&CancelToken>,
+) -> Result<RawOutput> {
+    use sandbox_core::{SessionCommand, SessionNetwork, SessionSandbox, SessionSandboxConfig};
+    let sandbox_error = |message: String| Error::Sandbox { operation, message };
+
+    let mut readable = sandbox_core::default_readable_paths();
+    let mut extra: Vec<PathBuf> = program.parent().map(Path::to_path_buf).into_iter().collect();
+    extra.extend(spec.readable.iter().cloned());
+    for path in extra {
+        let path = dunce::canonicalize(&path).unwrap_or(path);
+        if let Some(private) =
+            SANDBOX_PRIVATE_DIRS.iter().find(|dir| path.starts_with(Path::new(dir)))
+        {
+            return Err(sandbox_error(format!(
+                "{} cannot be made readable in the sandbox: {private} is private to it",
+                path.display()
+            )));
+        }
+        if !readable.iter().any(|known| path.starts_with(known)) {
+            readable.push(path);
+        }
+    }
+    // A readable path inside another is redundant, and one inside the
+    // writable path is refused by the sandbox; keep the outermost.
+    readable.sort();
+    readable.dedup_by(|later, earlier| later.starts_with(&*earlier));
+    let writable = dunce::canonicalize(&spec.writable)
+        .map_err(|e| sandbox_error(format!("{}: {e}", spec.writable.display())))?;
+    readable.retain(|path| !path.starts_with(&writable));
+    let config = SessionSandboxConfig {
+        writable_paths: vec![writable.clone()],
+        readable_paths: readable,
+        hidden_paths: Vec::new(),
+        network: if spec.network {
+            SessionNetwork::Host
+        } else {
+            SessionNetwork::Isolated {
+                resolvable_hosts: Vec::new(),
+            }
+        },
+    };
+    let sandbox = SessionSandbox::new(config)
+        .and_then(|sandbox| sandbox.with_endpoint_dirs(spec.endpoint_dirs.clone()))
+        .map_err(|e| sandbox_error(e.to_string()))?;
+    let request_file = request_file(request).map_err(sandbox_error)?;
+
+    let mut argv = vec![program.display().to_string()];
+    argv.extend(args.iter().cloned());
+    let home = writable.display().to_string();
+    let mut command = SessionCommand::new(argv)
+        .current_dir(&writable)
+        .env("HOME", home)
+        // Git reads no configuration but what is passed here: not the
+        // system's, not a global one (the caller's would name its
+        // credential helpers and URL rewrites), and it never prompts.
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(path) = std::env::var_os("PATH") {
+        command = command.env("PATH", path.to_string_lossy().into_owned());
+    }
+    for (key, value) in &spec.env {
+        command = command.env(key.clone(), value.clone());
+    }
+    let child = sandbox
+        .process_manager(&command)
+        .map_err(|e| sandbox_error(e.to_string()))?
+        .spawn_captured_with_stdin(request_file)
+        .await
+        .map_err(|e| sandbox_error(e.to_string()))?;
+    if let Some(cancel) = cancel {
+        cancel.mark_spawned(child.id());
+    }
+    let never = CancelToken::new();
+    let cancel_wait = cancel.unwrap_or(&never);
+    let output = tokio::select! {
+        output = child.wait_with_output_timeout(timeout) => {
+            output.map_err(|e| sandbox_error(e.to_string()))?
+        }
+        // Dropping the wait future drops the child, which kills the sandbox.
+        _ = cancel_wait.cancelled() => return Err(Error::Cancelled { operation }),
+    };
+    if output.timed_out {
+        return Err(Error::Timeout {
+            operation,
+            after: timeout,
+        });
+    }
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(Error::Cancelled { operation });
+    }
+    Ok(RawOutput {
+        code: output.code(),
+        status: output.status.to_string(),
+        stdout: output.stdout,
+        stderr: output.stderr,
+        isolation: Some(Isolation::Sandbox),
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn run_fetch_sandboxed(
+    _program: &Path,
+    _args: &[String],
+    _request: &[u8],
+    _spec: &FetchSandbox,
+    operation: Operation,
+    _timeout: Duration,
+    _cancel: Option<&CancelToken>,
+) -> Result<RawOutput> {
+    Err(Error::Sandbox {
+        operation,
+        message: "no sandbox for materializer operations on this platform".to_string(),
+    })
+}
+
+/// The request as an unlinked file positioned at its start: only its
+/// descriptor crosses into the sandbox, as stdin.
+#[cfg(target_os = "linux")]
+fn request_file(request: &[u8]) -> std::result::Result<std::fs::File, String> {
+    use std::io::{Seek, Write};
+    let mut file = tempfile::tempfile().map_err(|e| format!("request file: {e}"))?;
+    file.write_all(request)
+        .and_then(|()| file.flush())
+        .and_then(|()| file.seek(std::io::SeekFrom::Start(0)).map(|_| ()))
+        .map_err(|e| format!("request file: {e}"))?;
+    Ok(file)
+}
+
 #[cfg(not(target_os = "linux"))]
 async fn run_sandboxed(
     _program: &Path,
@@ -664,5 +846,40 @@ pub fn default_isolation() -> Isolation {
         Isolation::Sandbox
     } else {
         Isolation::Unconfined
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// A readable path below `/tmp` would be invisible in the sandbox (its
+    /// `/tmp` is private), so a confined fetch refuses it before anything
+    /// runs rather than failing obscurely inside.
+    #[tokio::test]
+    async fn a_readable_path_below_tmp_is_refused() {
+        let writable = tempfile::tempdir().expect("writable");
+        let spec = FetchSandbox {
+            writable: writable.path().to_path_buf(),
+            readable: vec![PathBuf::from("/tmp/remotes")],
+            network: false,
+            env: Vec::new(),
+            endpoint_dirs: Vec::new(),
+        };
+        let error = run_fetch_sandboxed(
+            Path::new("/bin/sh"),
+            &[],
+            b"{}",
+            &spec,
+            Operation::Resolve,
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .expect_err("refused");
+        assert!(
+            matches!(&error, Error::Sandbox { message, .. } if message.contains("/tmp is private")),
+            "{error}"
+        );
     }
 }

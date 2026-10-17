@@ -169,6 +169,10 @@ pub enum DiagnosticCode {
     /// set (`specs/Credentials-Management.md` §"Fail-closed on empty
     /// intersection").
     DisjointRepositoryLlmPolicy,
+    /// The binding that starts the launch has spent its budget
+    /// (`specs/Execution-Profiles.md` § "Binding budgets"): its ledger, children
+    /// included, leaves nothing available.
+    BindingBudgetExhausted,
 }
 
 impl DiagnosticCode {
@@ -198,6 +202,7 @@ impl DiagnosticCode {
             Self::GrantRevoked => "grant-revoked",
             Self::NotAuthorized => "not-authorized",
             Self::DisjointRepositoryLlmPolicy => "disjoint-repository-llm-policy",
+            Self::BindingBudgetExhausted => "binding-budget-exhausted",
         }
     }
 }
@@ -304,6 +309,34 @@ pub struct ExecutionProfilePreviewRequest {
     /// that the profile also sets without an override is ambiguous.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<Box<CreateTaskRequest>>,
+    /// The caller's configured credential accounts (`RAR6`), so the preview can
+    /// resolve the repository LLM policy the server cannot see by itself.
+    ///
+    /// Labels only, never secret material. Omitted or empty leaves the policy
+    /// unresolved, as before: with no inventory no account could be bound and
+    /// every governed repository would read as refused.
+    ///
+    /// Note that this struct is `deny_unknown_fields`, so a client that sends
+    /// this to a server predating it is refused rather than silently ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_accounts: Option<Vec<PreviewConfiguredAccount>>,
+}
+
+/// One credential account a preview caller reports (`RAR6`): the agent
+/// spelling, the account label, and the upstream provider when the caller
+/// knows it. Deliberately not a credential -- nothing here can authenticate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreviewConfiguredAccount {
+    /// The agent software spelling (`claude`, `codex`, …) that qualifies the
+    /// account token (`claude:company-a`).
+    pub agent: String,
+    /// The account label.
+    pub name: String,
+    /// The upstream provider, when the caller knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 /// The sandbox profile a contract pins.
@@ -445,6 +478,13 @@ pub struct ExecutionProfilePreview {
     /// Every resolved field's origins (several for grants and narrowed
     /// fields, which every contributing layer constrains).
     pub origins: BTreeMap<String, Vec<FieldOrigin>>,
+    /// The repository LLM policy the preview resolved (`RAR6`): the governed
+    /// repositories, the intersected providers and accounts, and the account a
+    /// launch would bind. `None` when no policy applies, or when the caller
+    /// reported no account inventory -- without this field a server-side
+    /// resolution is invisible to the caller that asked for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_policy: Option<ContractLlmPolicy>,
     /// The sandbox profile the contract pins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<PinnedSandboxProfile>,
@@ -477,6 +517,12 @@ pub struct PublishExecutionProfileRequest {
     /// The workspace whose configuration scope the profile resolves in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    /// The caller's configured credential accounts (`RAR6`), as on
+    /// [`ExecutionProfilePreviewRequest::configured_accounts`]: labels only, so
+    /// the published contract's repository LLM policy resolves against the same
+    /// inventory a preview would.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_accounts: Option<Vec<PreviewConfiguredAccount>>,
 }
 
 /// An immutable published profile revision.
@@ -545,6 +591,10 @@ pub enum LaunchCallerKind {
     SubSession,
     /// A durable session operation (Graph Workflows GW1).
     Operation,
+    /// An inbound conversation message (chat or email) dispatched onto task
+    /// creation (`specs/External-Conversation-Routing.md` § "Conversation
+    /// dispatch").
+    Conversation,
 }
 
 impl LaunchCallerKind {
@@ -556,6 +606,7 @@ impl LaunchCallerKind {
             Self::DelegatedAgent => "delegated-agent",
             Self::SubSession => "sub-session",
             Self::Operation => "operation",
+            Self::Conversation => "conversation",
         }
     }
 
@@ -567,6 +618,7 @@ impl LaunchCallerKind {
             Self::DelegatedAgent,
             Self::SubSession,
             Self::Operation,
+            Self::Conversation,
         ]
         .into_iter()
         .find(|kind| kind.as_str() == value)
@@ -746,6 +798,12 @@ pub struct ExecutionContractRecord {
     /// The launch's idempotency key, when it sent one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    /// The binding that started the launch (`schedule:<id>`,
+    /// `conversation:<channel-id>`), inherited by every
+    /// child launch; its budget ledger counts the launch
+    /// (`specs/Execution-Profiles.md` § "Binding budgets").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<String>,
     /// When it was admitted (RFC 3339).
     pub created_at: String,
 }

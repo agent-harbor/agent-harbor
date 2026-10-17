@@ -268,7 +268,9 @@ pub struct ProductionSlackDispatcher {
 
 impl ProductionSlackDispatcher {
     /// Construct a production-shaped Slack dispatcher.  Tests inject a
-    /// scripted [`MessageHandler`]; production builds a `RealAgentHandler`.
+    /// scripted [`MessageHandler`]; production passes the acknowledgement
+    /// handler (Slack has no agent dispatch; conversation dispatch is
+    /// `crate::conversation_dispatch`).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Arc<Database>,

@@ -355,7 +355,10 @@ The AAD leaves out `origin_kind`, which a later upsert may change without
 re-sealing the capture it keeps.
 It is kept apart from the payload because it is often ten times larger, and
 listing and searching decrypt every payload they touch. An upsert without a
-capture (a page-scraped conversation) keeps the stored one.
+capture (a page-scraped conversation) keeps the stored one. Backfill also never
+stores a page-scraped conversation over a row that has a capture: the
+scraped copy has no citations, and scraping happens only when the provider's
+endpoint failed (for example while rate-limited).
 `EncryptedChatHistoryStore::get_session_source` reads it back, and
 `ah chat-history status` reports payload and capture sizes per provider.
 

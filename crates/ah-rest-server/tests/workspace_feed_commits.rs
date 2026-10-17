@@ -862,7 +862,12 @@ async fn e2e_feed_server_sweeps_declared_branches() {
     let snapshot = ProjectMaterializerPreparer::new(
         ProjectMaterializerClient::new(descriptor).expect("client"),
         dirs,
-        PreparerOptions::default(),
+        // `resolve` runs confined (WA5): it may read the fixture's local
+        // `file://` remotes, which live in the fixture's directory.
+        PreparerOptions {
+            readable_paths: vec![fixture.base.clone()],
+            ..PreparerOptions::default()
+        },
     )
     .resolve(&SourceSpec {
         repository: fixture.root.display().to_string(),

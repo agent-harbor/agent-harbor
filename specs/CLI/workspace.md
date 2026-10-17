@@ -210,7 +210,12 @@ DESCRIPTION
   directory: repeating the command (or a retry after a crash) returns the
   published result without running the materializer again. Where no sandbox
   is available, describe and plan run unconfined; a warning on stderr and the
-  plan isolation in the report say so.
+  plan isolation in the report say so. resolve and materialize run as the
+  user who runs the command, with the user's network, Git configuration and
+  credentials, because they fetch the user's own repositories; the report
+  says so (Fetch isolation: unconfined, fetch_isolation in JSON). Unattended
+  preparation confines them instead (Workspace-Repositories.md, "Trust
+  model").
 
   Materializers come from the registry only: the built-in plain-git adapter
   (served by ah itself), [project-materializers.<id>] from trusted

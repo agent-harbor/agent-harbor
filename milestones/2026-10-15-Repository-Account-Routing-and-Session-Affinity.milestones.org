@@ -4,9 +4,9 @@
 :PROPERTIES:
 :status: in_progress
 :last_updated: 2026-10-16
-:current_milestone: RAR6
+:current_milestone: RAR6 (completed)
 :executive_summary: Repository-scoped LLM provider and account routing across Manager-reduced workspaces (with cumulative history taint), durable session-to-account affinity across fork/crash/migration for prompt-cache preservation, and configurable 5-hour session limit wait-out before runtime credential switching.
-:next_steps: RAR1-RAR5 are completed. Execute RAR6: surface the persisted affinity (associated_account, account_lineage, effective policy), the active rate_limit_wait (reset_at_ms and remaining seconds from AccountLineageReplay::active_wait / ah_local_db::active_rate_limit_wait) and account-switch audit trails in the CLI (ah credentials resolve, ah session show, ah execution-profile preview), REST DTOs, TUI and WebUI, and make the server-side execution-profile preview resolve the repository LLM policy.
+:next_steps: RAR1-RAR6 are completed. The repository LLM policy now resolves on all three server paths that held =repo_llm_policy: None= (launch admission, =POST /execution-profiles/preview=, publish), the account inventory reaches them over the wire, =SessionView.accountAffinity= carries the affinity and any live wait, and =ah credentials resolve=, =ah session show=, the TUI session indicators and the WebUI session card surface them. Both named tests pass. Remaining for the campaign, none of it RAR work: the twelve pre-existing =ah-rest-server= failures recorded in =issues/2026-10-17-ah-rest-server-package-suite-fails-twelve-tests-on-macos.org= (three families, one of which shows the 2026-10-14 AgentHarborFS store issue is not Windows-only).
 :END:
 
 * Introduction
@@ -473,7 +473,7 @@ Implement configurable rate/usage-limit wait-out (=wait-out-session-limit-up-to 
 
 ** RAR6: CLI, REST, TUI, and WebUI Surfacing & End-to-End Acceptance
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: RAR4, RAR5
 :complexity: medium
 :END:
@@ -482,15 +482,15 @@ Surface repository LLM policy resolution, session =associated_account= lineage, 
 
 *** Deliverables
 
-- [ ] **CLI Inspection & Preview Commands (=crates/ah-cli= & =crates/ah-execution-profiles=)**: Implement =ah credentials resolve [--agent <AGENT>] [--repo <NAME_OR_PATH>...] [--profile <EXECUTION_PROFILE>] [--explain] [--json]=, and update =ah execution-profile preview= and =ah session show <session-id> [--json]= to display governed repositories ($\text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$), per-repository LLM policy origins, intersected =allowed_providers= / =allowed_accounts=, =associated_account=, =account_lineage=, live =concurrent_sessions=, and active =rate_limit_wait= countdowns.
-- [ ] **REST, TUI, and WebUI Surfacing (=crates/ah-rest-api-contract=, =crates/ah-tui=, =webui/=)**: Make the server-side =POST /api/v1/execution-profiles/preview= (and =publish=) resolve the repository LLM policy (=PreviewContext::repo_llm_policy= is =None= there since =RAR3=: the server holds no credential account registry and no view of the executor's session root, so it needs the executor's configured accounts and the closure's =[repositories.<id>.llm-policy]= / DB repo layers to build =RepoLlmPolicyInputs=); include =associated_account=, =account_lineage=, =effective_allowed_accounts=, and active =rate_limit_wait= state in REST session DTOs, and render bound account badges, wait-out countdown indicators, and account-switch audit trails in TUI (=crates/ah-tui/src/viewer.rs=) and WebUI session views.
+- [x] **CLI Inspection & Preview Commands (=crates/ah-cli= & =crates/ah-execution-profiles=)**: Implement =ah credentials resolve [--agent <AGENT>] [--repo <NAME_OR_PATH>...] [--profile <EXECUTION_PROFILE>] [--explain] [--json]=, and update =ah execution-profile preview= and =ah session show <session-id> [--json]= to display governed repositories ($\text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$), per-repository LLM policy origins, intersected =allowed_providers= / =allowed_accounts=, =associated_account=, =account_lineage=, live =concurrent_sessions=, and active =rate_limit_wait= countdowns.
+- [x] **REST, TUI, and WebUI Surfacing (=crates/ah-rest-api-contract=, =crates/ah-tui=, =webui/=)**: Make the server-side =POST /api/v1/execution-profiles/preview= (and =publish=) resolve the repository LLM policy (=PreviewContext::repo_llm_policy= is =None= there since =RAR3=: the server holds no credential account registry and no view of the executor's session root, so it needs the executor's configured accounts and the closure's =[repositories.<id>.llm-policy]= / DB repo layers to build =RepoLlmPolicyInputs=); include =associated_account=, =account_lineage=, =effective_allowed_accounts=, and active =rate_limit_wait= state in REST session DTOs, and render bound account badges, wait-out countdown indicators, and account-switch audit trails in TUI (=crates/ah-tui/src/viewer.rs=) and WebUI session views.
 
 *** Verification
 
 - test_name: test_cli_execution_profile_preview_and_credentials_resolve_json
   file: crates/ah-execution-profiles/src/preview.rs
   description: Integration test verifying that execution-profile preview and credentials resolve output structured JSON containing governed_repositories, per-repo constraint origins, intersected allowed_providers and allowed_accounts, preferred_accounts ordering, and selected associated_account.
-  status: pending
+  status: passing
   vacuity_guard: Parses JSON output and asserts exact non-empty values for .associated_account, .allowed_providers, .allowed_accounts, and .governed_repositories.
   negative_control: Runs preview on two repositories with disjoint allowed_accounts and asserts a structured DisjointRepositoryLlmPolicy error naming both conflicting repositories.
   falsifying_mutation: Omitting allowed_accounts or governed_repositories from the preview DTO causes the JSON field assertions to fail.
@@ -499,11 +499,164 @@ Surface repository LLM policy resolution, session =associated_account= lineage, 
 - test_name: test_rest_and_tui_surface_associated_account_and_rate_limit_wait_countdown
   file: crates/ah-tui/src/viewer.rs
   description: TUI and REST contract test verifying that a session undergoing a 5-hour rate-limit wait-out and a subsequent account switch renders its bound associated_account badge, live rate_limit_wait countdown (reset_at and remaining_seconds), and account_lineage switch badge in the TUI session viewer and REST SessionEvent DTOs.
-  status: pending
+  status: passing
   vacuity_guard: Feeds SessionStarted("company-a-primary"), SessionWaitingForRateLimitReset(remaining=480s), and SessionAccountSwitched("company-a-primary" -> "company-a-backup") into the viewer model and asserts the rendered frame contains "company-a-primary", the countdown text, and the switched badge "company-a-backup".
   negative_control: Verifies that when SessionRateLimitWaitCompleted is received, the waiting countdown badge is cleared from the active session header.
   falsifying_mutation: Ignoring SessionWaitingForRateLimitReset or SessionAccountSwitched in the TUI view model causes the rendered frame assertions to fail.
   allowed_mocks: none
+
+*** Implementation Notes (surveyed 2026-10-17, before implementation)
+
+Where the server-side repository LLM policy can enter, and where it cannot.
+
+- *Not at =resolve_contract=.* =admission.rs= resolves the contract at
+  =crates/ah-rest-server/src/admission.rs:557= and passes =repo_llm_policy: None=
+  there. It cannot pass anything else: the inputs would have to come from the dependency
+  closure, the closure is planned from =body.projects=, and =body= *is* the resolved
+  contract's body. The dependency is circular, which is why =RAR3= left the =None= and
+  deferred it rather than threading one more argument.
+- *At =seal=.* The closure is planned a few lines further down (=admission.rs:622=, through
+  =ServerPlanner=) and reaches =seal= as =SealInputs::closure=. =seal= is already the place a
+  disjoint policy becomes a refusal (the comment at =admission.rs:550= says so), so
+  =SealInputs<'a>= is where =repo_llm_policy: Option<&'a RepoLlmPolicyInputs>= belongs,
+  beside the closure it is derived from.
+
+What the closure already carries, so nothing new has to be fetched for it. Mind which type:
+=ClosureRepository= (=ah-rest-api-contract/src/execution_profiles.rs:350=, with =in_grant=) is
+the *serialized* form, built after admission. At =admit= the closure is a
+=PlannedClosure= whose =plan= is =ah_project_materializer::protocol::Plan=, so the elements are
+=PlannedRepository= (=crates/ah-project-materializer/src/protocol.rs:211=)
+={ id, path, url, git_ref, commit, depends_on, … }=. That still maps onto =GovernedRepo=
+(=crates/ah-credentials/src/routing.rs:147=) ={ id, remote_url, path, policy_layers }=: =url=
+drives =remote-glob= / =remote-regex= and =path= drives =path-glob=.
+
+The missing =in_grant= is not needed. =apply_repo_llm_policy= already passes the contract's
+grant separately -- =resolve_session_llm_policy(inputs, body.repositories.as_deref(),
+agent.as_deref())= -- so the grant intersection that yields $\text{RemainingRepos}(S)$ happens
+inside, not in the caller.
+
+The three layer readers the server needs all exist, and =config_core::Resolved::layers= is a
+public field: =ah_credentials::routing::routing_layers_from_resolved= (=routing.rs:450=) for
+=[credentials.routing]=, and =repo_policy_layers_from_resolved= (=routing.rs:398=) per
+repository -- it takes =repo_id: Option<&str>= and contributes both that layer's
+=repo.llm-policy= and its =repositories.<id>.llm-policy= membership entry, which is exactly the
+pair this milestone's deliverable names.
+
+The one input the server genuinely does not hold is =configured_accounts=. =ConfiguredAccount=
+(=crates/ah-credentials/src/routing.rs:66=) is ={ agent, name, provider }= -- labels and a
+provider, *no secret material* -- so the executor can report its inventory without the server
+ever holding a credential. For =POST /api/v1/execution-profiles/preview= that means a new
+optional field on =ExecutionProfilePreviewRequest=
+(=crates/ah-rest-api-contract/src/execution_profiles.rs:286=); note it is
+=deny_unknown_fields=, so a new client sending it to an older server is refused rather than
+silently ignored.
+
+=parked= is empty for a preview (the server has no session root, and nothing is parked before
+a launch) and =history_exposed= comes from the fork/resume spec when there is one.
+
+
+*** Scope correction (2026-10-17): three =None=s, not one
+
+  =ea5eab6817= resolved the policy on the *launch admission* path
+  (=ah-rest-server/src/admission.rs=, at the =resolve_contract= call). That is one of three
+  places, and *not* the one this deliverable names. The other two are the handlers:
+
+  - =crates/ah-rest-server/src/handlers/execution_profiles.rs:245= -- =POST
+    /api/v1/execution-profiles/preview=
+  - =crates/ah-rest-server/src/handlers/execution_profiles.rs:324= -- the publish path
+
+  both building =PreviewContext { ..., repo_llm_policy: None }= under the same comment about
+  the server not seeing the requester's checkout. Until those two are done this deliverable is
+  not met, whatever the admission path now does.
+
+  They are *not* a copy of the admission fix, because the ordering differs. In =admit= the
+  closure is planned in the same function, so the policy can be applied to the contract after
+  planning and before =seal=. In =preview= the closure is planned *inside*
+  =ah_execution_profiles::preview::preview()=, while =PreviewContext::repo_llm_policy= is
+  consumed by the contract resolution that happens first (=preview.rs:215= hands it to
+  =LaunchSettings::repo_llm_policy=). A caller therefore cannot hand in inputs derived from a
+  closure that does not exist yet: the circularity that defeated =RAR3= applies one level up.
+
+  Two ways out, and the choice belongs with whoever owns =ah-execution-profiles=:
+
+  1. =preview()= applies the policy itself once it has planned the closure -- the shape
+     =ea5eab6817= used -- taking an account inventory from the context instead of whole
+     =RepoLlmPolicyInputs=. One code path for both callers, and
+     =PreviewContext::repo_llm_policy= narrows to =configured_accounts=.
+  2. The caller supplies complete =RepoLlmPolicyInputs=, including repositories it already
+     knows, accepting that they are the requester's view rather than the planned closure's.
+     Cheaper, but then preview answers a different question than a launch does, which is
+     exactly how a preview stops being one.
+
+  Option 1 keeps =ah execution-profile preview= and a real launch answering the same thing.
+
+  The wire type is owed either way: =ah-rest-api-contract= does not depend on
+  =ah-credentials=, so =ExecutionProfilePreviewRequest= needs its own serialisable account DTO
+  -- =camelCase=, and the struct is =deny_unknown_fields=, so an older server refuses a new
+  client's field rather than ignoring it -- mapped to =ConfiguredAccount= in the handler.
+
+
+*** Progress (2026-10-17): the server and REST halves are done
+
+  Landed and compiling: the policy now resolves on *all three* paths that held
+  =repo_llm_policy: None= -- launch admission, =POST /execution-profiles/preview= and the
+  publish path -- plus the wire inventory and the REST view.
+
+  | piece | where |
+  |-------+-------|
+  | launch admission resolves after planning, before =seal= | =ah-rest-server/src/admission.rs= |
+  | =preview()= resolves after it plans the closure | =ah-execution-profiles/src/preview.rs= |
+  | =PreviewConfiguredAccount= on the preview *and* publish requests | =ah-rest-api-contract/src/execution_profiles.rs= |
+  | =configured_accounts_of= maps wire -> resolver | =ah-rest-server/src/handlers/execution_profiles.rs= |
+  | =SessionView.accountAffinity= (bound account, lineage, allowed accounts, live wait) | =ah-rest-api-contract/src/types.rs= |
+
+  =ah-execution-profiles=: 26 tests run, 26 passed. =cargo check= clean for
+  =ah-rest-api-contract=, =ah-rest-server= and =ah-execution-profiles=.
+
+**** What =ah credentials resolve= needs, already traced
+
+  The variant belongs in =CredentialCommands= (=ah-cli/src/credentials/commands.rs:47=,
+  beside =Mint=/=Add=/=List=/=Verify=), dispatched from
+  =CredentialCommands::run= (=:686=), which already has =credentials_config=, =self.json= and
+  =self.compact= in scope. The milestone's spelling is
+  =[--agent <AGENT>] [--repo <NAME_OR_PATH>...] [--profile <EXECUTION_PROFILE>] [--explain]
+  [--json]=.
+
+  Its inputs, all local to the client -- which is the point: the client is the side that holds
+  both the accounts and the checkout, so unlike the server it can resolve without being told:
+
+  - *Accounts.* =load_registry(config).await?= then =registry.all_accounts().await=, as
+    =list_accounts= (=:2460=) does. Each record carries =agent= (an enum -- the canonical
+    =claude=/=codex= spelling is still to be looked up, =format!("{:?}")= gives the Rust
+    variant name, not the token spelling), =name=, =status= and =aliases=. Map to
+    =ConfiguredAccount { agent, name, provider }=.
+  - *Routing and per-repository layers.* The same two readers the server uses, in their
+    view or resolved flavour: =routing_layers_from_resolved= / =_from_views= and
+    =repo_policy_layers_from_resolved= / =_from_views= with =Some(repo_id)=.
+  - *Resolution.* =resolve_session_llm_policy(inputs, grant, agent)=, whose
+    =EffectiveRepoLlmPolicy= already carries =allowed_providers=, =allowed_accounts= and the
+    bound =associated_account= -- so the command formats a result rather than computing one.
+
+  =--explain= wants the per-repository origins, which the contract already keeps
+  (=ExecutionContract::origins()=, keyed by field); the =DisjointRepositoryLlmPolicy=
+  diagnostic is what the named test's negative control expects to see, naming both conflicting
+  repositories.
+
+**** Still open, in the order that unblocks the most
+
+  1. =ah credentials resolve= (above), then =ah session show= / =ah execution-profile preview=
+     reading =SessionView.accountAffinity= and =ah_local_db::active_rate_limit_wait=.
+  2. =test_cli_execution_profile_preview_and_credentials_resolve_json=.
+  3. The TUI: =view_model/session_indicators.rs= (=SessionIndicatorsViewModel=) and the status
+     bar in =session_viewer_model.rs=. This is the *large* half -- =ah-tui= consumes no session
+     events at all today (=SessionStarted= appears in no file under =crates/ah-tui/src=), so
+     the named test's "feeds events into the viewer model" needs that path built, not extended.
+     Its countdown wants a new formatter: the only existing one (=fleet_status.rs:390=)
+     measures *elapsed* time from =started_at=/=completed_at= and renders four hours as
+     =252m 0s=.
+  4. =test_rest_and_tui_surface_associated_account_and_rate_limit_wait_countdown=.
+  5. WebUI session views (=webui/app=, with e2e specs under =webui/e2e-tests=).
+
 
 *** Modules to Study & Entry Points
 

@@ -815,13 +815,6 @@ impl AgentEventQueue {
     /// - the monitor is attached at `now` (a presence heartbeat younger than
     ///   [`crate::agent_session_presence::MONITOR_PRESENCE_TTL`]):
     ///   [`ClaimOutcome::MonitorAttached`];
-    /// - the claim follows the session's monitor bootstrap
-    ///   ([`BatchClaim::after_monitor_bootstrap`]) and no monitor of the
-    ///   session has ever recorded a delivery
-    ///   ([`crate::agent_session_presence::MONITOR_DELIVERED_READER`]): a
-    ///   monitor was started that may be streaming without being able to
-    ///   record it (a sandbox that denies it the database write), so nothing
-    ///   proves it is gone — [`ClaimOutcome::MonitorAttached`];
     /// - a monitor has written out events past where the peeked batch starts
     ///   ([`BatchClaim::start`]) since the peek: part of the batch is already
     ///   in the agent — [`ClaimOutcome::Lost`], and a fresh peek starts after
@@ -834,6 +827,13 @@ impl AgentEventQueue {
     /// so the two serialize: a claim that commits first is skipped by the
     /// monitor, and a monitor record that commits first refuses the claim. No
     /// event is both claimed and streamed, however long either side stalls.
+    ///
+    /// That holds only for a monitor that **can** record: one in a sandbox
+    /// that denies it the database write records through its session's
+    /// monitor drain endpoint, bound outside the sandbox by the launcher
+    /// (`ah_cli::notification_drain`, `DrainReader::Monitor`), which runs the
+    /// same [`crate::agent_session_presence::MonitorPresence::record_delivery`]
+    /// on the trusted side.
     pub async fn claim_unless_monitor_attached(
         &self,
         org_id: &str,
@@ -885,8 +885,7 @@ impl AgentEventQueue {
         let attached = presence.as_ref().is_some_and(|(_, heartbeat)| {
             crate::agent_session_presence::heartbeat_is_fresh(heartbeat, now)
         });
-        let bootstrapped_unseen = claim.after_monitor_bootstrap && delivered.is_none();
-        if attached || bootstrapped_unseen {
+        if attached {
             tx.commit().await?;
             return Ok(ClaimOutcome::MonitorAttached);
         }
@@ -987,10 +986,6 @@ pub struct BatchClaim {
     pub start: EventId,
     /// The last event of the batch the claim takes.
     pub to: EventId,
-    /// The session's monitor bootstrap has started a monitor, so the claim is
-    /// refused until a monitor of the session has recorded a delivery (one
-    /// that cannot record it may still be streaming).
-    pub after_monitor_bootstrap: bool,
 }
 
 impl BatchClaim {
@@ -1001,7 +996,6 @@ impl BatchClaim {
             expected: peek.cursor,
             start: peek.start,
             to,
-            after_monitor_bootstrap: false,
         }
     }
 }

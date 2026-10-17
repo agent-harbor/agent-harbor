@@ -404,6 +404,35 @@ pub fn write_stdout_line(text: impl AsRef<str>) -> Result<()> {
     stdout.write_all(b"\n").context("failed to write stdout")
 }
 
+/// The user-facing sentence for a REST client error.
+///
+/// A server refusal is rendered from its problem document (RFC 9457,
+/// <https://www.rfc-editor.org/rfc/rfc9457>) as `<status>: <detail>`, followed
+/// by one line per `errors` entry, sorted by key, instead of the `Debug` dump
+/// of the whole structure. A placement refusal, for example, carries the
+/// connected executors there (Self-Hosted-Fleet.md §3.4). Every other error
+/// keeps its own `Display`.
+#[must_use]
+pub fn describe_rest_client_error(error: &ah_rest_client::RestClientError) -> String {
+    let ah_rest_client::RestClientError::ServerError { status, details } = error else {
+        return error.to_string();
+    };
+    let detail = if details.detail.trim().is_empty() {
+        details.title.as_str()
+    } else {
+        details.detail.as_str()
+    };
+    let mut message = format!("{status}: {detail}");
+    let mut keys: Vec<&String> = details.errors.keys().collect();
+    keys.sort();
+    for key in keys {
+        for value in &details.errors[key] {
+            message.push_str(&format!("\n  {key}: {value}"));
+        }
+    }
+    message
+}
+
 /// Write one line of user-facing output (a warning, not a log record) to
 /// stderr. Unlike `tracing`, it is shown whatever the log level.
 pub fn write_stderr_line(text: impl AsRef<str>) -> Result<()> {
@@ -989,6 +1018,35 @@ fn env_nonempty(name: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// A problem document renders as its detail plus its `errors`, sorted;
+    /// any other error keeps its own message.
+    #[test]
+    fn test_describe_rest_client_error_renders_problem_documents() {
+        let error = ah_rest_client::RestClientError::ServerError {
+            status: StatusCode::CONFLICT,
+            details: Box::new(ah_rest_api_contract::ProblemDetails {
+                problem_type: "about:blank".to_string(),
+                title: "No Matching Executor".to_string(),
+                status: Some(409),
+                detail: "Cannot place this session.".to_string(),
+                errors: std::collections::HashMap::from([
+                    ("unmet".to_string(), vec!["os.windows: missing".to_string()]),
+                    (
+                        "connectedExecutors".to_string(),
+                        vec!["a [os.linux]".to_string(), "b [os.linux]".to_string()],
+                    ),
+                ]),
+            }),
+        };
+        assert_eq!(
+            describe_rest_client_error(&error),
+            "409 Conflict: Cannot place this session.\n  connectedExecutors: a [os.linux]\n  \
+             connectedExecutors: b [os.linux]\n  unmet: os.windows: missing"
+        );
+        let other = ah_rest_client::RestClientError::Timeout;
+        assert_eq!(describe_rest_client_error(&other), other.to_string());
+    }
 
     struct TestLog {
         path: PathBuf,

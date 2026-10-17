@@ -156,6 +156,16 @@ pub struct AgentLaunchConfig {
     /// adapter **ignores this field**; only Claude Code has a verified
     /// background stream-watching tool.
     pub monitor_bootstrap: Option<crate::notification_capability::MonitorBootstrapLaunch>,
+
+    /// Arguments the operator passed to the agent CLI after `--`
+    /// (`ah <agent> … -- AGENT_ARGS…`), verbatim and in order.
+    ///
+    /// Every adapter appends them with [`crate::passthrough_args::append`] at
+    /// the point in its argv where they still parse as the agent's own options
+    /// — before a trailing prompt and before any stdin-prompt wrapping — so
+    /// each element reaches the agent as exactly one argv element. See
+    /// [`crate::passthrough_args`] and `specs/CLI/direct-launchers.md`.
+    pub passthrough_args: Vec<String>,
 }
 
 /// A system prompt and the channel it travels on.
@@ -214,91 +224,12 @@ pub enum AgentEvent {
     Complete { summary: Option<String> },
 }
 
-/// Authentication mode for provider credentials.
+/// Authentication mode and credential information for proxy authentication.
 ///
-/// This determines how the proxy authenticates requests to the upstream provider.
-/// Different auth modes require different header construction and may enable
-/// special features like tool name transformation or User-Agent spoofing.
-///
-/// Note: This mirrors `llm_api_proxy::AuthMode` but is defined here to avoid
-/// a circular dependency between ah-agents and llm-api-proxy crates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthMode {
-    /// Standard API key authentication (default).
-    /// For Anthropic: uses `x-api-key` header.
-    /// For OpenAI: uses `Authorization: Bearer` header.
-    #[default]
-    ApiKey,
-
-    /// OAuth/subscription token authentication.
-    /// For Anthropic (Claude Code OAuth): uses `Authorization: Bearer` with special beta headers.
-    /// For OpenAI (ChatGPT subscription): routes to `chatgpt.com/backend-api/codex/responses`.
-    OAuthSubscription,
-
-    /// Opaque bearer-token authentication on the provider's native transport.
-    ///
-    /// This is intentionally distinct from `OAuthSubscription`: Cursor and
-    /// GitHub Copilot bearer tokens must keep their provider-specific endpoints
-    /// and must not be routed through Claude Code or Codex subscription handling.
-    BearerToken,
-}
-
-/// Credential information for proxy authentication.
-///
-/// This structure contains the token and authentication mode needed
-/// to configure the LLM API proxy for a specific credential.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CredentialInfo {
-    /// The authentication token (API key, OAuth token, or provider-native bearer token)
-    pub token: String,
-
-    /// The authentication mode to use with this token
-    pub auth_mode: AuthMode,
-
-    /// Optional ChatGPT account ID (for OpenAI subscription mode)
-    pub chatgpt_account_id: Option<String>,
-}
-
-impl CredentialInfo {
-    /// Create a new CredentialInfo with API key authentication
-    pub fn api_key(token: impl Into<String>) -> Self {
-        Self {
-            token: token.into(),
-            auth_mode: AuthMode::ApiKey,
-            chatgpt_account_id: None,
-        }
-    }
-
-    /// Create a new CredentialInfo with OAuth subscription authentication
-    pub fn oauth_subscription(token: impl Into<String>) -> Self {
-        Self {
-            token: token.into(),
-            auth_mode: AuthMode::OAuthSubscription,
-            chatgpt_account_id: None,
-        }
-    }
-
-    /// Create a new CredentialInfo with provider-native bearer authentication.
-    pub fn bearer_token(token: impl Into<String>) -> Self {
-        Self {
-            token: token.into(),
-            auth_mode: AuthMode::BearerToken,
-            chatgpt_account_id: None,
-        }
-    }
-
-    /// Set the ChatGPT account ID for OpenAI subscription mode
-    pub fn with_chatgpt_account_id(mut self, account_id: impl Into<String>) -> Self {
-        self.chatgpt_account_id = Some(account_id.into());
-        self
-    }
-
-    /// Check if this is an OAuth subscription credential
-    pub fn is_oauth(&self) -> bool {
-        self.auth_mode == AuthMode::OAuthSubscription
-    }
-}
+/// Both are defined in `ah_credentials::provider_headers`, next to the shared
+/// credential → provider-header mapping that the local launch and the remote
+/// LLM proxy both use, and re-exported here under their historical names.
+pub use ah_credentials::provider_headers::{AuthMode, CredentialInfo};
 
 /// Result type for agent operations
 pub type AgentResult<T> = Result<T, AgentError>;
@@ -637,7 +568,22 @@ impl AgentLaunchConfig {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         }
+    }
+
+    /// Forward `args` — the operator's arguments after `--` — to the agent CLI
+    /// verbatim (see [`Self::passthrough_args`]).
+    pub fn passthrough_args(mut self, args: Vec<String>) -> Self {
+        self.passthrough_args = args;
+        self
+    }
+
+    /// Whether the operator's passthrough arguments already choose `agent`'s
+    /// model, so Agent Harbor must not add a `--model` of its own
+    /// ([`crate::passthrough_args::selects_model`]).
+    pub fn passthrough_selects_model(&self, agent: ah_domain_types::AgentSoftware) -> bool {
+        crate::passthrough_args::selects_model(agent, &self.passthrough_args)
     }
 
     /// Observe this session's compactions (and carry launch-time compaction

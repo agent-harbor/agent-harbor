@@ -228,6 +228,13 @@ async fn conform(
     report
 }
 
+/// A preparer whose pure operations are sandboxed and whose fetches run
+/// unconfined, as WA2 ran them. These tests hold the publication checks
+/// (plan judgement, result verification, invocation keys, killing a
+/// materializer's process group), which must hold whatever the fetches'
+/// confinement, and the unconfined path is the one `ah workspace
+/// materialize` uses. Confined fetches have their own test
+/// (`wa5_confined_fetch_e2e.rs`).
 fn preparer(
     descriptor: ProjectMaterializerDescriptor,
     dirs: &PreparerDirs,
@@ -237,6 +244,7 @@ fn preparer(
         dirs.clone(),
         PreparerOptions {
             isolation: Isolation::Sandbox,
+            fetch_isolation: Isolation::Unconfined,
             ..PreparerOptions::default()
         },
     )
@@ -503,6 +511,7 @@ async fn e2e_wa2_materializer_conformance_git_adapter() {
         unconfined_dirs,
         PreparerOptions {
             isolation: Isolation::Unconfined,
+            fetch_isolation: Isolation::Unconfined,
             ..PreparerOptions::default()
         },
     );

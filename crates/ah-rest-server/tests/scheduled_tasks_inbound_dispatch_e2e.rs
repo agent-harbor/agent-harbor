@@ -268,3 +268,58 @@ async fn rest_fire_dispatcher_delegated_inbound_e2e() {
     assert_eq!(row.delegated_agent_id, agent_id);
     assert_eq!(row.scope_key, "thread:scheduler:install-1:e2e");
 }
+
+// =====================================================================
+// the_server_runner_dispatches_a_delegated_inbound_fire_in_process
+// =====================================================================
+
+/// Regression for `issues/2026-10-14-the-scheduled-fire-dispatcher-posts-to-port-zero.org`
+/// (retired with its fix). The server's own scheduled-task runner fires a
+/// due `delegated_agent_inbound` schedule; the occurrence lands on the
+/// agent's session. The runner used to wrap a `RestFireDispatcher` whose base
+/// URL was `http://127.0.0.1:{server_port.unwrap_or(0)}/api/v1` with the port
+/// never set, so this fire failed with a transport error to port 0 and the
+/// run row recorded it. It now runs the inbound route's body in process.
+///
+/// Nothing in this test calls a dispatcher: the schedule row is inserted due
+/// and the server's runner (`Server::with_state`) picks it up, exactly as an
+/// operator-created schedule is fired.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_runner_dispatches_a_delegated_inbound_fire_in_process() {
+    let h = boot_server().await;
+    let agent_id = seed_agent(&h.pool, DEFAULT_TENANT_ID).await;
+    let scope_key = "thread:scheduler:install-1:runner";
+    let task = make_scheduled_task(&agent_id, scope_key);
+    let store = ah_local_db::ScheduledTasksStore::new(&h.pool);
+    store.create_task(&task).await.expect("insert the due schedule");
+
+    // The runner polls every few seconds; wait for the occurrence to settle.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let run = loop {
+        let runs = store.list_runs(&task.org_id, &task.id, 10).await.expect("runs");
+        if let Some(run) = runs
+            .into_iter()
+            .find(|run| run.target_session_id.is_some() || run.state == RunState::Failed)
+        {
+            break run;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the server's runner never dispatched the occurrence"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    let session_id = run.target_session_id.clone().unwrap_or_else(|| {
+        panic!(
+            "the occurrence did not reach the agent's session: state {:?}, error {:?}",
+            run.state, run.error
+        )
+    });
+    assert_eq!(run.error, None, "the occurrence recorded an error");
+
+    // The session it names is the agent's, for the schedule's scope key.
+    let agents = DelegatedAgentsStore::new(&h.pool);
+    let session = agents.get_session(&session_id).await.expect("get").expect("the session row");
+    assert_eq!(session.delegated_agent_id, agent_id);
+    assert_eq!(session.scope_key, scope_key);
+}

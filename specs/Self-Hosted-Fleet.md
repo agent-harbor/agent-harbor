@@ -160,6 +160,21 @@ Daemon-enrolled executors advertise the executor-feature catalog
 `--requires <feature>` on any executor advertising the feature; an
 unsatisfiable request fails listing the connected executors.
 
+The daemon probes before its first Hello and re-probes in the background after
+each later one, merging the operator manifest
+(`AH_EXECUTOR_FEATURES_MANIFEST`, Executor-Enrollment.md §6.8), which can add
+features and mark probed ones `unavailable`. The hub records the inventory per
+executor; `ah executor list` projects the OS and architecture from the `os.*`
+feature. Placement applies when the hub has BYO executors enabled and the task
+is native (`ah agent start --api-base-url …`) and names an executor or declares
+`requires`; it reuses the hosted placement path (choice among connected,
+owner-admitted executors, durable assignment, dispatch through the command
+queue). Other tasks still run on the hub, and an orchestrated task that names
+an executor is refused. `--requires <feature>[@<semver-req>]` is repeatable; a
+launch without a server refuses it. The refusal is a `409` problem document
+whose `errors` list `connectedExecutors` (each with its advertised features)
+and `unmet`.
+
 ### 3.5 Session commands, attach, and multiplexer placement
 
 Every session command (`agent start`, `session list|view|attach|logs|watch|prompt|stop`)

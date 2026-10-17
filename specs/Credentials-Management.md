@@ -448,6 +448,50 @@ per-agent variable table with the session launchers. The full statement,
 including how credential aliases are grouped, lives in
 [LLM Request Capture](LLM-Request-Capture.md#credential-precedence-for-a-proxied-agent).
 
+### Remote proxy accounts
+
+A remote LLM proxy (`specs/Remote-LLM-Proxy.md`) presents
+credentials from **the proxy host's own registry**, not from the device. The
+precedence above therefore changes in remote mode:
+
+1. **The proxy host's account is the only credential that reaches the
+   provider.** The proxy drops every credential the agent sends (the
+   authorization and API-key headers, `chatgpt-account-id`,
+   `openai-organization`, `x-goog-api-key` and `key=` query parameters) on
+   every request and adds the headers of the selected account. A credential
+   exported on the device (step 2 above) or a placeholder (step 3) is never
+   forwarded; it is replaced.
+2. **The device selects the account through its capture session.** The
+   selection names an agent and optionally an account name. A named account
+   must exist in the proxy host's registry under exactly that name for that
+   agent. Without a name, the proxy host's configured default account for the
+   agent (`[credentials] default-accounts` in the configuration file given to
+   `serve-remote --credentials-config`) is used.
+3. **There is no further fallback.** A missing account, a missing default, an
+   inactive account or an encrypted account (the service holds no passphrase)
+   is refused with a typed error before any upstream connection. The proxy
+   never picks another account or another agent's account, and never falls
+   back to the agent's own credential.
+4. **Only static keys and long-lived issued tokens are served.** A credential
+   that rotates on use (an OAuth login carrying a refresh token, or a browser
+   session) is refused with `remote_proxy_rotating_credential_unsupported`.
+   Presenting it from the proxy host as well as from the machine that
+   refreshes it would trip refresh-token reuse detection and invalidate the
+   token family. The check reads the declared credential kind and also
+   searches the stored payload for refresh tokens and cookies
+   (`CredentialKind::rotates_on_use`).
+5. **A credential is presented only to its own provider's hosts.** An
+   Anthropic key is never sent to an OpenAI host, even for an agent that talks
+   to both. OpenCode's own key belongs to `opencode.ai` only. A request to
+   an intercepted host that no storable account's credential belongs to is
+   refused with `remote_proxy_no_injection_rule`.
+
+The mapping from a stored account to provider headers is the one a local
+launch uses (`ah_credentials::provider_headers`), so an account is presented
+the same way locally and through a remote proxy. The configuration and the
+registry are re-read for every new connection, so an account added or a
+default changed on the proxy host applies without restarting the proxy.
+
 ### AH-Managed Agent Homes and Subscription Token Refresh
 
 As of 2026-05-22, isolated runtime homes are not treated as throwaway session scratch space. Agent

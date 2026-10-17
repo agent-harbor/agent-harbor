@@ -154,7 +154,7 @@ async fn supervisor_isolates_two_bots() {
         handler_factory,
         telegram_api_override: None,
         telegram_api_per_row: Some(api_per_row),
-        workspace_root: std::env::temp_dir(),
+        conversation_state: None,
         webhook_inboxes: Arc::new(ah_bot_manager::WebhookInboxRegistry::new()),
     };
 
@@ -299,7 +299,7 @@ async fn token_conflict_marks_row_errored() {
         handler_factory,
         telegram_api_override: None,
         telegram_api_per_row: Some(api_per_row),
-        workspace_root: std::env::temp_dir(),
+        conversation_state: None,
         webhook_inboxes: Arc::new(ah_bot_manager::WebhookInboxRegistry::new()),
     };
 

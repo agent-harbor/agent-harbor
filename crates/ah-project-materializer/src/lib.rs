@@ -25,6 +25,7 @@ pub mod canonical;
 pub mod capability;
 pub mod client;
 pub mod conformance;
+pub mod credentials;
 pub mod error;
 pub mod invocation;
 pub mod preparer;
@@ -37,6 +38,9 @@ pub mod validate;
 pub mod verify;
 
 pub use client::{CancelToken, Isolation, ProjectMaterializerClient};
+pub use credentials::{
+    CredentialGrant, CredentialRelease, CredentialSource, RepositoryCredential, ResolveScope,
+};
 pub use error::ProjectMaterializerError;
 pub use invocation::InvocationKey;
 pub use preparer::{

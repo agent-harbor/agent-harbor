@@ -2077,6 +2077,22 @@ impl EncryptedChatHistoryStore {
         Ok(())
     }
 
+    /// Whether a session has a stored [`ChatSourceCapture`] (without
+    /// decrypting it).
+    pub async fn has_session_source(&self, session_id: &str) -> ChatHistoryResult<bool> {
+        let row = sqlx::query(
+            "SELECT CASE WHEN encrypted_source_blob IS NULL THEN 0 ELSE 1 END AS has_source \
+             FROM chat_sessions WHERE session_id = ?",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match row {
+            Some(row) => row.try_get::<i64, _>("has_source")? != 0,
+            None => false,
+        })
+    }
+
     /// Decrypt the provider's raw payload stored for a session, if any.
     pub async fn get_session_source(
         &self,
@@ -3869,6 +3885,7 @@ mod tests {
             Some(second.clone())
         );
 
+        assert!(store.has_session_source(session_id).await.unwrap());
         // A session without a capture reads as `None`.
         store
             .upsert_session(&backfill_request(
@@ -3886,6 +3903,8 @@ mod tests {
             store.get_session_source("gemini:work:missing").await.unwrap(),
             None
         );
+        assert!(!store.has_session_source("gemini:work:c_plain").await.unwrap());
+        assert!(!store.has_session_source("gemini:work:missing").await.unwrap());
 
         let totals = store.storage_totals().await.unwrap();
         assert_eq!(totals.len(), 1);

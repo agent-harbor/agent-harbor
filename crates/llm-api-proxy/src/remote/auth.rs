@@ -26,7 +26,8 @@
 //!   reserved for a capture session id, which a relay sends so the proxy can
 //!   attribute requests to one recorded session. It is parsed and carried in
 //!   [`AuthenticatedDevice::capture_session_id`]; an empty user name means
-//!   none.
+//!   none. The listener accepts only a capture session it issued to the same
+//!   device and token (`crate::remote::capture`).
 //!
 //! The token itself is held in a [`DeviceToken`], whose `Debug` output is
 //! redacted, and is never logged.
@@ -298,7 +299,12 @@ impl AuthFailure {
 pub struct AuthenticatedDevice {
     /// Who the token belongs to.
     pub identity: DeviceIdentity,
-    /// The capture session the client named, if any. Not yet validated.
+    /// Lowercase hex SHA-256 of the presented token: a capture session is
+    /// bound to the device and the token it was issued under.
+    pub token_sha256: String,
+    /// The capture session the client named, if any. Not validated here:
+    /// the listener checks it against the capture sessions it issued
+    /// (`crate::remote::capture`).
     pub capture_session_id: Option<String>,
 }
 
@@ -362,6 +368,7 @@ pub async fn authenticate(
     match verifier.verify(&credentials.token).await {
         Ok(TokenVerdict::Accepted(identity)) => Ok(AuthenticatedDevice {
             identity,
+            token_sha256: credentials.token.sha256_hex(),
             capture_session_id: credentials.capture_session_id,
         }),
         Ok(TokenVerdict::Rejected(rejection)) => Err(AuthFailure::Rejected(rejection)),

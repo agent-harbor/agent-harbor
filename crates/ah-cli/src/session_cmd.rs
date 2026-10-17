@@ -26,7 +26,8 @@ use crate::rest_cli::{
     print_json_value, write_stdout, write_stdout_line,
 };
 use crate::session_file_cmd::{
-    SessionFileAgent, export_ahr_to_native_session_file, import_native_session_file_to_ahr,
+    SessionFileAgent, SessionIdentityArgs, export_ahr_to_native_session_file,
+    format_convert_result, import_native_session_file_to_ahr,
 };
 
 const DEFAULT_SESSION_LIST_PAGE: u32 = 1;
@@ -194,6 +195,19 @@ pub enum SessionCommands {
     Recording(SessionRecordingArgs),
     /// Export an AHR recording to a native agent session file.
     Export(ExportArgs),
+    /// Migrate a native session from one agent to another and install it
+    /// where the target agent resumes it.
+    ///
+    /// Resolves the source (an AntiGravity conversation ID,
+    /// conversations/<id>.db, brain/<id>/ or a transcript), takes the session
+    /// ID and working directory from it, converts it, and installs it into
+    /// the target agent's own store: for Claude Code,
+    /// $CLAUDE_CONFIG_DIR/projects/<slug>/<session-id>.jsonl
+    /// (CLAUDE_CONFIG_DIR defaults to ~/.claude). Prints the installed path,
+    /// the exact command that resumes it, and the fidelity report. An
+    /// existing session with the same ID is never overwritten. See
+    /// specs/Native-Session-Migration.md.
+    Migrate(crate::session_migrate_cmd::SessionMigrateArgs),
     /// Import a native agent session file into AHR format.
     Import(ImportArgs),
     /// Local AHR resume placeholder retained under an explicit name.
@@ -853,9 +867,16 @@ pub struct ExportArgs {
     /// Target agent format.
     #[arg(long, value_parser = ["claude-code", "codex", "opencode", "goose"])]
     pub format: String,
-    /// Output file path (default: stdout or auto-generated).
+    /// Output file path (default: <session-id>.<ext> next to the AHR file).
     #[arg(long)]
     pub output: Option<PathBuf>,
+    #[command(flatten)]
+    pub identity: SessionIdentityArgs,
+    /// Agent version to stamp when the format carries one. claude-code
+    /// defaults to the installed `claude --version` (the first claude on
+    /// PATH) and fails when that cannot be determined.
+    #[arg(long = "target-version", value_name = "VERSION")]
+    pub target_version: Option<String>,
 }
 
 #[derive(Args)]
@@ -998,6 +1019,9 @@ pub async fn handle_session_command(
                 print_json_value(value)
             } else {
                 let mut rendered = format_session_detail(&response.session);
+                rendered.push_str(&format_session_account_affinity(
+                    response.account_affinity.as_ref(),
+                ));
                 rendered.push_str(&format_session_child_count(
                     &args.session_id,
                     children.as_ref().map(Vec::len),
@@ -1385,20 +1409,17 @@ pub async fn handle_session_command(
                 &args.ahr_file,
                 &args.format,
                 args.output.as_deref(),
+                &args.identity.overrides(),
+                args.target_version.as_deref(),
             )
             .await?;
             if json {
                 print_json(&result)
             } else {
-                write_stdout_line(format!(
-                    "{} -> {} ({}, {} bytes)",
-                    result.input.display(),
-                    result.output.display(),
-                    result.to.as_str(),
-                    result.output_bytes
-                ))
+                write_stdout(format_convert_result(&result))
             }
         }
+        SessionCommands::Migrate(args) => args.run(json).await,
         SessionCommands::Import(args) => {
             tracing::info!("Importing {}", args.session_file.display());
             let agent = if let Some(agent) = &args.agent {
@@ -1528,6 +1549,7 @@ fn session_id_slots(
         | SessionCommands::List(_)
         | SessionCommands::Join(_)
         | SessionCommands::Export(_)
+        | SessionCommands::Migrate(_)
         | SessionCommands::Import(_)
         | SessionCommands::ResumeAhr(_)
         // `cost` reads an AHR recording named by path, not a session id.
@@ -3992,6 +4014,68 @@ async fn handle_session_children(
 /// tells them the question was asked and answered. `None` means the child
 /// listing itself failed, which is reported as unknown rather than as zero —
 /// a count the command could not compute must not be printed as a fact.
+/// The session's account affinity (`RAR6`) for `ah session show`: the account
+/// it is bound to, the switches that got it there, and any live rate-limit
+/// wait. Empty when the server reported none, so a session on ambient
+/// credentials prints nothing rather than an empty heading.
+fn format_session_account_affinity(
+    affinity: Option<&ah_rest_api_contract::SessionAccountAffinity>,
+) -> String {
+    let Some(affinity) = affinity else {
+        return String::new();
+    };
+    let mut out = String::new();
+    if let Some(account) = &affinity.associated_account {
+        out.push_str(&format!("Bound account: {account}\n"));
+    }
+    if !affinity.effective_allowed_accounts.is_empty() {
+        out.push_str(&format!(
+            "  permitted:   {}\n",
+            affinity.effective_allowed_accounts.join(", ")
+        ));
+    }
+    if affinity.account_lineage.len() > 1 {
+        // One entry is the launch binding, not a switch; a trail only means
+        // something once the session has moved.
+        let trail: Vec<String> = affinity
+            .account_lineage
+            .iter()
+            .map(|step| match &step.reason {
+                Some(reason) => format!("{} ({reason})", step.account),
+                None => step.account.clone(),
+            })
+            .collect();
+        out.push_str(&format!("  switched:    {}\n", trail.join(" -> ")));
+    }
+    if let Some(wait) = &affinity.rate_limit_wait {
+        out.push_str(&format!(
+            "Rate limit:    waiting on {} for {} (resets at {} ms)\n",
+            wait.account,
+            format_remaining_wait(wait.remaining_seconds),
+            wait.reset_at_ms
+        ));
+    }
+    out
+}
+
+/// A countdown, rendered so hours read as hours.
+///
+/// The 5-hour limit means `remaining` is routinely hours, and the only
+/// existing duration formatter (`ah-tui`'s `format_duration`) measures
+/// *elapsed* time and would print four hours as `252m 0s`.
+fn format_remaining_wait(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let secs = seconds % 60;
+    if hours > 0 {
+        format!("{hours}h {minutes:02}m")
+    } else if minutes > 0 {
+        format!("{minutes}m {secs:02}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
 fn format_session_child_count(session_id: &str, children: Option<usize>) -> String {
     match children {
         Some(0) => "Children:  0\n".to_string(),

@@ -28,9 +28,11 @@ use crate::grok_session::GrokSessionWriter;
 /// implementation used to synthesize trimmed `chat_history.jsonl` (or equivalent)
 /// files at snapshot boundaries.
 pub fn register_production_session_writers(forker: &mut SessionForker) {
+    // A fork is stamped with the forked session's Claude Code version, else
+    // the installed one; never a placeholder.
     forker.register_writer(
         AgentType::ClaudeCode,
-        Arc::new(ClaudeCodeSessionWriter::default()),
+        Arc::new(ClaudeCodeSessionWriter::for_forks()),
     );
     forker.register_writer(
         AgentType::Codex,
@@ -66,7 +68,19 @@ mod tests {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
 
-    struct RegistryTestProvider;
+    /// Branches every snapshot into `workspace` (by default a path nothing
+    /// writes to, for the tests that only inspect the registry).
+    struct RegistryTestProvider {
+        workspace: PathBuf,
+    }
+
+    impl RegistryTestProvider {
+        fn new() -> Self {
+            Self {
+                workspace: PathBuf::from("/tmp/registry-test"),
+            }
+        }
+    }
 
     impl FsSnapshotProvider for RegistryTestProvider {
         fn kind(&self) -> SnapshotProviderKind {
@@ -89,7 +103,7 @@ mod tests {
             _mode: WorkingCopyMode,
         ) -> ah_fs_snapshots_traits::Result<PreparedWorkspace> {
             Ok(PreparedWorkspace {
-                exec_path: PathBuf::from("/tmp/registry-test"),
+                exec_path: self.workspace.clone(),
                 working_copy: WorkingCopyMode::CowOverlay,
                 provider: SnapshotProviderKind::AgentHarborFs,
                 cleanup_token: "registry-test".to_string(),
@@ -135,7 +149,7 @@ mod tests {
 
     #[test]
     fn register_production_session_writers_includes_grok() {
-        let provider = Arc::new(RegistryTestProvider);
+        let provider = Arc::new(RegistryTestProvider::new());
         let mut forker = SessionForker::new(provider);
         register_production_session_writers(&mut forker);
 
@@ -157,7 +171,7 @@ mod tests {
 
     #[test]
     fn production_session_forker_includes_grok() {
-        let provider = Arc::new(RegistryTestProvider);
+        let provider = Arc::new(RegistryTestProvider::new());
         let forker = production_session_forker(provider);
 
         assert!(forker.has_writer(&AgentType::ClaudeCode));
@@ -169,5 +183,165 @@ mod tests {
 
         #[cfg(feature = "grok-build")]
         assert!(forker.has_writer(&AgentType::Grok));
+    }
+
+    /// A Claude Code timeline with a user turn and a reply.
+    fn claude_timeline(
+        cwd: &Path,
+        recorded_version: Option<&str>,
+    ) -> ah_core::ObservedEventTimeline {
+        use ah_core::{ObservedEvent, ObservedEventKind, SessionMetadata};
+        let mut metadata = SessionMetadata::new("parent-session".to_string(), cwd.to_path_buf());
+        metadata.agent_version = recorded_version.map(str::to_string);
+        let mut timeline = ah_core::ObservedEventTimeline::new(AgentType::ClaudeCode, metadata);
+        timeline.push_event(ObservedEvent::new(
+            "e1".to_string(),
+            ObservedEventKind::UserMessage {
+                content: "fix the bug".to_string(),
+            },
+            0,
+        ));
+        timeline.push_event(ObservedEvent::new(
+            "e2".to_string(),
+            ObservedEventKind::AgentMessage {
+                content: "fixed".to_string(),
+                is_thinking: false,
+            },
+            10,
+        ));
+        timeline
+    }
+
+    fn file_versions(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .expect("read the fork's session file")
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let value: serde_json::Value = serde_json::from_str(line).expect("JSONL line");
+                value["version"].as_str().expect("version").to_string()
+            })
+            .collect()
+    }
+
+    /// The production registration stamps a fork with the version the forked
+    /// session recorded, not a fixed placeholder (Native-Session-Migration
+    /// R5). The recorded version makes this independent of whatever `claude`
+    /// the machine has: the installed one is only asked when none is recorded.
+    #[test]
+    fn production_claude_writer_stamps_the_forked_sessions_version() {
+        let forker = production_session_forker(Arc::new(RegistryTestProvider::new()));
+        let writer = forker.get_writer(&AgentType::ClaudeCode).expect("claude writer");
+        let timeline = claude_timeline(Path::new("/work"), Some("2.1.42"));
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        let text = String::from_utf8(content.bytes).expect("utf-8");
+        let versions: Vec<_> = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["version"].clone())
+            .collect();
+        assert_eq!(versions.len(), 2);
+        assert!(versions.iter().all(|v| v == "2.1.42"), "{versions:?}");
+        assert!(!text.contains("\"1.0.0\""));
+    }
+
+    /// The time-travel fork (snapshot branch + regenerated session + queued
+    /// turn) and the in-place fork both stamp the recorded version, and fall
+    /// back to the installed Claude Code's when the timeline records none.
+    #[tokio::test]
+    async fn forks_stamp_the_recorded_version_else_the_installed_one() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let workspace = temp.path().join("fork-workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let mut forker = SessionForker::new(Arc::new(RegistryTestProvider {
+            workspace: workspace.clone(),
+        }));
+        forker.register_writer(
+            AgentType::ClaudeCode,
+            Arc::new(ClaudeCodeSessionWriter::for_forks_with_installed_version(
+                || Ok("2.1.300".to_string()),
+            )),
+        );
+        let snapshot = SnapshotRef {
+            id: "snap".to_string(),
+            label: None,
+            provider: SnapshotProviderKind::AgentHarborFs,
+            meta: HashMap::new(),
+        };
+
+        for (recorded, expected) in [(Some("2.1.42"), "2.1.42"), (None, "2.1.300")] {
+            let timeline = claude_timeline(&workspace, recorded);
+            let forked = forker
+                .fork_session_with_messages(
+                    &snapshot,
+                    &timeline,
+                    timeline.len(),
+                    &["queued turn".to_string()],
+                    AgentType::ClaudeCode,
+                )
+                .await
+                .expect("time-travel fork");
+            let versions = file_versions(&forked.session_file_path);
+            assert_eq!(versions.len(), 3, "two forked entries and the queued turn");
+            assert!(
+                versions.iter().all(|v| v == expected),
+                "{recorded:?}: {versions:?}"
+            );
+
+            let agent_home = temp.path().join(format!("home-{expected}"));
+            let fork = forker
+                .fork_session_in_place(
+                    &timeline,
+                    timeline.len(),
+                    &[],
+                    AgentType::ClaudeCode,
+                    &ah_core::InPlaceForkTarget {
+                        working_dir: workspace.clone(),
+                        agent_home,
+                    },
+                )
+                .expect("in-place fork");
+            let versions = file_versions(&fork.session_file_path);
+            assert_eq!(versions.len(), 2);
+            assert!(
+                versions.iter().all(|v| v == expected),
+                "{recorded:?}: {versions:?}"
+            );
+        }
+    }
+
+    /// With no recorded version and no determinable installed Claude Code the
+    /// fork fails before writing a session file, rather than guessing.
+    #[tokio::test]
+    async fn a_fork_with_no_version_anywhere_fails_cleanly() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut forker = SessionForker::new(Arc::new(RegistryTestProvider {
+            workspace: temp.path().to_path_buf(),
+        }));
+        forker.register_writer(
+            AgentType::ClaudeCode,
+            Arc::new(ClaudeCodeSessionWriter::for_forks_with_installed_version(
+                || Err("`claude` was not found on PATH".to_string()),
+            )),
+        );
+        let timeline = claude_timeline(temp.path(), None);
+        let err = forker
+            .fork_session_in_place(
+                &timeline,
+                timeline.len(),
+                &[],
+                AgentType::ClaudeCode,
+                &ah_core::InPlaceForkTarget {
+                    working_dir: temp.path().to_path_buf(),
+                    agent_home: temp.path().join("home"),
+                },
+            )
+            .expect_err("no version to stamp");
+        assert!(err.to_string().contains("Claude Code version"), "{err}");
+        assert!(
+            !temp.path().join("home").join(".claude").exists(),
+            "nothing written"
+        );
     }
 }

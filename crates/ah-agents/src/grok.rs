@@ -591,6 +591,10 @@ impl AgentExecutor for GrokAgent {
 
             Self::apply_acp_proxy_flags(&mut cmd, &config);
 
+            // Operator options belong to `grok agent`, so they precede its
+            // transport subcommand.
+            crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+
             if let Some(acp_cmd) = &config.acp_stdio_command {
                 for arg in &acp_cmd.args {
                     cmd.arg(arg);
@@ -621,6 +625,9 @@ impl AgentExecutor for GrokAgent {
                 cmd.arg("-m").arg(model);
             }
 
+            // The operator's arguments after `--`, verbatim.
+            crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+
             Self::apply_noninteractive_stdio(&mut cmd);
         } else {
             if let Some(prompt) = &config.prompt {
@@ -634,6 +641,9 @@ impl AgentExecutor for GrokAgent {
             if matches!(config.output_config.output_format, OutputFormat::BasicText) {
                 cmd.arg("--no-alt-screen");
             }
+
+            // The operator's arguments after `--`, verbatim.
+            crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
 
             cmd.stdin(Stdio::inherit());
             cmd.stdout(Stdio::inherit());
@@ -878,6 +888,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         }
     }
 

@@ -21,7 +21,8 @@ ah <agent> [PROMPT] [OPTIONS] [-- AGENT_ARGS...]
 
 DESCRIPTION
   Launch the specified agent in a sandbox with session recording. Options
-  after `--` are passed verbatim to the underlying agent CLI.
+  after `--` are passed verbatim to the underlying agent CLI (see "Arguments
+  after `--`" below).
 
 SUPPORTED AGENTS
   ah codex       OpenAI Codex
@@ -216,6 +217,44 @@ EXAMPLES
   session=$(ah claude --branch "$branch" --role implementation --non-interactive)
   ah session prompt "$session" "Read the auth crate and summarize it."
 ```
+
+### Arguments after `--`
+
+Everything after the first `--` is handed to the agent CLI **verbatim**: each
+argument stays one argv element, in the order given, whatever it contains —
+spaces, quotes, `=`, or a further literal `--`. This holds on the recorded path
+(where the launcher re-executes itself under the recorder) and with
+`--no-record`, for every agent above that runs a local CLI. `ah session new`
+and `ah code` follow the same rule.
+
+- **Position.** The arguments follow Agent Harbor's own arguments for the agent
+  and precede anything the agent parses as a positional or after its own `--`
+  (an interactive prompt, `opencode run`'s message, the TUI's project
+  directory). So they are parsed as the agent's options, and on the Unix
+  stdin-prompt wrapper (`sh -c '… "$@" < prompt'`) they are still separate
+  elements.
+- **No environment interpretation.** A `KEY=VALUE` token after `--` is an
+  argument for the agent, never an environment variable. The `KEY=VALUE`
+  environment convention belongs only to `ah agent start --agent-flags`, which
+  is unchanged.
+- **Model.** When these arguments already choose the model, Agent Harbor adds no
+  model argument of its own: neither the policy default
+  ([Configuration.md](../Configuration.md) §"Quality-first model defaults")
+  nor an explicit `--model`, which would put two conflicting model arguments on
+  one argv (a warning is logged). An argument chooses the model when, before
+  any inner `--`, it is the agent's model option — `--model <m>` or
+  `--model=<m>`; also `-m <m>`, `-m=<m>` or `-m<m>` for Codex, Gemini CLI, Qwen
+  Code, Grok and OpenCode, whose CLIs define `-m` — or, for Codex, a
+  `-c`/`--config` override of the `model` key. Recognition does not know which
+  of the agent's options take values, so it errs toward finding a model choice,
+  which only ever withholds Agent Harbor's.
+- **Permission bypass.** Arguments after `--` do not suppress the permission
+  bypass an unsandboxed launch adds.
+- **Refused where there is no agent command line.** With `--acp` (including the
+  ACP launch an empty start selects), `--cloud`, or a Direct API base URL, the
+  launch has no agent argv to carry them, so it is refused before anything is
+  provisioned rather than run without them. The refusal states the count of
+  arguments, not their text, since they may hold a credential.
 
 ### Claude print-mode completion
 

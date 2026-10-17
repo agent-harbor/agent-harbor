@@ -8,6 +8,7 @@
 
 pub mod active_team;
 pub mod admission;
+pub mod binding_budgets;
 pub mod branch_workspaces;
 pub mod chat_history;
 pub mod command_journal;
@@ -16,6 +17,7 @@ pub mod compaction_events;
 pub mod config_files;
 pub mod config_fragments;
 pub mod connection;
+pub mod conversation_dispatches;
 pub mod crash_recovery;
 pub mod db_time;
 pub mod delegated_agents;
@@ -203,6 +205,7 @@ pub use resource_intents::{
     hosted_org_resource_ledger_clear_policy_using,
 };
 
+pub use binding_budgets::{BUDGET_UNITS, BindingBudgets, StoredBindingBudget};
 /// Where a persistent branch's working copy lives: the durable locator
 /// `ah branch exec` / `ah branch enter` resolve a branch id or `--name`
 /// against. It is a locator only — cleanup authority stays in
@@ -220,6 +223,9 @@ pub use config_files::{ConfigFile, ConfigFilesStore, FileScope, NewConfigFile};
 /// fragments plus their pins) for injection into `config_core`.
 pub use config_fragments::{
     ConfigFragment, ConfigFragmentsStore, FragmentScope, NewConfigFragment, assemble_documents,
+};
+pub use conversation_dispatches::{
+    APPROVALS as DISPATCH_APPROVALS, ConversationDispatches, NewDispatch, StoredDispatch,
 };
 pub use execution_contracts::{
     CALLER_KINDS, ContractInsertOutcome, ExecutionContracts, NewContract, StoredContract,

@@ -68,7 +68,7 @@ use crate::account_cache::{
 use crate::monitor_bootstrap::{self, Interception, MonitorBootstrap, SyntheticResponse};
 use crate::notification_injection::response::WebSocketNoter;
 use crate::notification_injection::{
-    self as notes, NoteInjector, NoteWire, ResponseNoteStage, StageOutput,
+    self as notes, LedgerNotes, NoteInjector, NoteWire, ResponseNoteStage, StageOutput,
 };
 use crate::notification_socket::{
     ExpectedEventData, ExpectedEventRequest, LlmApiCallCache, LlmApiCallData,
@@ -692,15 +692,21 @@ impl MitmInterceptor {
                 request_record_tee: config.request_record_tee,
                 cost_capture: Arc::new(CostCapture::new(config.capture_attribution)),
                 account_cache: config.account_cache,
-                notification_injector: link_note_to_bootstrap(
-                    config.notification_injector,
-                    config.monitor_bootstrap.as_ref(),
-                ),
+                notification_injector: config.notification_injector,
+                recorded_notes: None,
                 monitor_bootstrap: config.monitor_bootstrap,
                 pin_upstream_origin: false,
                 tunnel_host: None,
+                upstream_hooks: None,
             },
         })
+    }
+
+    /// See [`TlsMitmProxy::fold_notes_recorded_in`].
+    #[must_use]
+    pub(crate) fn fold_notes_recorded_in(mut self, ledger: impl Into<std::path::PathBuf>) -> Self {
+        self.context.recorded_notes = Some(Arc::new(LedgerNotes::read_only(ledger)));
+        self
     }
 
     /// Refuse, without dialing, every request whose upstream URL is not on
@@ -722,27 +728,40 @@ impl MitmInterceptor {
     /// The tunnel is bound to `host`: a TLS SNI naming another host closes
     /// the connection, and a request whose `Host` / `:authority` names
     /// another host is answered `421` without being forwarded.
-    pub(crate) async fn serve_connect_tunnel<S>(&self, stream: S, host: &str) -> Result<()>
+    ///
+    /// Every request in the tunnel goes upstream through `hooks` (see
+    /// [`UpstreamRequestHooks`]).
+    pub(crate) async fn serve_connect_tunnel<S>(
+        &self,
+        stream: S,
+        host: &str,
+        hooks: Arc<dyn UpstreamRequestHooks>,
+    ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let mut context = self.context.clone();
         context.tunnel_host = Some(normalize_host(host));
+        context.upstream_hooks = Some(hooks);
         handle_raw_tls_connection(stream, self.acceptor.clone(), context).await
     }
 
     /// Serve one HTTP/1.1 request the caller has already read from `stream`
     /// and addressed: its `host` names the routed origin and its `target` is
     /// the origin-form path to forward. The response is written to `stream`.
+    /// The request goes upstream through `hooks`.
     pub(crate) async fn serve_http11_request<S>(
         &self,
         stream: &mut S,
         request: RawHttpRequest,
+        hooks: Arc<dyn UpstreamRequestHooks>,
     ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        handle_http11_request(stream, request, self.context.clone()).await
+        let mut context = self.context.clone();
+        context.upstream_hooks = Some(hooks);
+        handle_http11_request(stream, request, context).await
     }
 }
 
@@ -767,6 +786,18 @@ impl TlsMitmProxy {
     /// Return the actual local address. This is useful when binding port 0.
     pub fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.listener.local_addr()?)
+    }
+
+    /// Fold out of replayed model turns the Agent Harbor notes the session's
+    /// ledger at `ledger` records (read-only), for a proxy handed no note spec
+    /// (Agent Notification Channel M5): an earlier launch of the session may
+    /// have delivered notes its agent now replays. Note-shaped text the ledger
+    /// does not record stays the model's own. A proxy with a note spec folds
+    /// by its injector's own ledger, and this is not consulted.
+    #[must_use]
+    pub fn fold_notes_recorded_in(mut self, ledger: impl Into<std::path::PathBuf>) -> Self {
+        self.interceptor = self.interceptor.fold_notes_recorded_in(ledger);
+        self
     }
 
     /// Run the listener until its task is cancelled or the listener errors.
@@ -1036,6 +1067,67 @@ struct MitmProxyContext {
     /// its own `Host`, as before.
     tunnel_host: Option<String>,
     notification_injector: Option<Arc<NoteInjector>>,
+    /// The session's ledger, read-only, for a proxy handed no note spec: the
+    /// notes it records are folded out of a replayed model turn, and nothing
+    /// else is (`notification_injection::prepare_request`). `None` folds
+    /// nothing.
+    recorded_notes: Option<Arc<LedgerNotes>>,
+    /// The remote proxy's per-connection upstream rewriting (credential
+    /// injection and capture-session logging; see [`UpstreamRequestHooks`]).
+    /// When set it replaces the [`AccountCacheCapture`] rewrite. `None` (the
+    /// local listener) keeps the local behaviour unchanged.
+    upstream_hooks: Option<Arc<dyn UpstreamRequestHooks>>,
+}
+
+/// Per-connection rewriting of what an intercepted request presents upstream,
+/// installed by the remote proxy (`crate::remote`) on every connection it
+/// serves. The local listener installs none.
+///
+/// The hooks run at every request-forwarding site (HTTP/1.1, HTTP/2 and the
+/// WebSocket upgrade), so no transport bypasses them.
+pub(crate) trait UpstreamRequestHooks: Send + Sync {
+    /// Rewrite the upstream URL before it is dialed (the remote proxy drops
+    /// query-string credentials such as `?key=`).
+    fn rewrite_upstream_url(&self, url: &mut reqwest::Url);
+
+    /// The headers to send upstream for a request to `origin_host`, in place
+    /// of the agent's `headers`. An `Err` refuses the request with `502`
+    /// before anything is sent upstream; its text must be secret-free.
+    fn rewrite_upstream_headers(
+        &self,
+        origin_host: &str,
+        headers: &[(String, String)],
+    ) -> std::result::Result<Vec<(String, String)>, String>;
+
+    /// Observe one finished exchange (for per-capture-session logs).
+    fn record_exchange(&self, capture: &MitmCapture);
+}
+
+/// The headers a request is forwarded with: the remote proxy's injection
+/// when it installed one, else the local account-cache rewrite (RAR1).
+fn forwarded_request_headers(
+    context: &MitmProxyContext,
+    origin_host: &str,
+    headers: &[(String, String)],
+) -> Result<RewrittenHeaders> {
+    match &context.upstream_hooks {
+        Some(hooks) => hooks
+            .rewrite_upstream_headers(origin_host, headers)
+            .map(|rewritten| (rewritten, None))
+            .map_err(|refusal| anyhow!(refusal)),
+        None => context.account_cache.rewrite(headers),
+    }
+}
+
+/// Hand a finished exchange to the capture channel and to the connection's
+/// upstream hooks.
+fn publish_capture(context: &MitmProxyContext, capture: &MitmCapture) {
+    if let Some(tx) = &context.capture_tx {
+        let _ = tx.send(capture.clone());
+    }
+    if let Some(hooks) = &context.upstream_hooks {
+        hooks.record_exchange(capture);
+    }
 }
 
 /// Whether a request for `origin_host` may be served on this connection
@@ -1128,8 +1220,11 @@ where
         .routes
         .get(&origin_host)
         .ok_or_else(|| anyhow!("no MITM route configured for host {}", origin_host))?;
-    let (upstream_url, inference_endpoint) =
+    let (mut upstream_url, inference_endpoint) =
         upstream_url_for_request(route, &origin_host, &request.method, &request.target)?;
+    if let Some(hooks) = &context.upstream_hooks {
+        hooks.rewrite_upstream_url(&mut upstream_url);
+    }
     if context.pin_upstream_origin {
         ensure_route_origin(route, &upstream_url)?;
     }
@@ -1201,7 +1296,7 @@ where
     // active-account file naming an unknown profile) fails the request closed
     // rather than forwarding the agent's own credential.
     let (forwarded_headers, active_credential) =
-        match context.account_cache.rewrite(&request.headers) {
+        match forwarded_request_headers(&context, &origin_host, &request.headers) {
             Ok(rewritten) => rewritten,
             Err(error) => {
                 write_error_response(
@@ -1317,9 +1412,7 @@ where
             rate_limit_wait_ms: 0,
         },
     };
-    if let Some(tx) = &context.capture_tx {
-        let _ = tx.send(capture.clone());
-    }
+    publish_capture(&context, &capture);
     if let Some(tx) = context.event_tx.as_ref().filter(|_| inference_endpoint) {
         emit_mitm_events_with_state(
             tx,
@@ -1419,8 +1512,11 @@ async fn handle_h2_request(
         .routes
         .get(&origin_host)
         .ok_or_else(|| anyhow!("no MITM route configured for host {}", origin_host))?;
-    let (upstream_url, inference_endpoint) =
+    let (mut upstream_url, inference_endpoint) =
         upstream_url_for_request(route, &origin_host, &method, target)?;
+    if let Some(hooks) = &context.upstream_hooks {
+        hooks.rewrite_upstream_url(&mut upstream_url);
+    }
     if context.pin_upstream_origin {
         ensure_route_origin(route, &upstream_url)?;
     }
@@ -1490,7 +1586,7 @@ async fn handle_h2_request(
 
     // RAR1: see the HTTP/1.1 path.
     let (forwarded_headers, active_credential) =
-        match context.account_cache.rewrite(&request_headers) {
+        match forwarded_request_headers(&context, &origin_host, &request_headers) {
             Ok(rewritten) => rewritten,
             Err(error) => {
                 let body = format!("Account Credential Rewrite Failed: {error}");
@@ -1614,9 +1710,7 @@ async fn handle_h2_request(
             rate_limit_wait_ms: 0,
         },
     };
-    if let Some(tx) = &context.capture_tx {
-        let _ = tx.send(capture.clone());
-    }
+    publish_capture(&context, &capture);
     if let Some(tx) = context.event_tx.as_ref().filter(|_| inference_endpoint) {
         emit_mitm_events_with_state(
             tx,
@@ -1732,7 +1826,7 @@ where
     // RAR1: the upgrade request carries the account identity for the whole
     // socket, so the rewrite applies here exactly as on the HTTP paths.
     let (forwarded_headers, active_credential) =
-        match context.account_cache.rewrite(&request.headers) {
+        match forwarded_request_headers(&context, &origin_host, &request.headers) {
             Ok(rewritten) => rewritten,
             Err(error) => {
                 write_error_response(
@@ -1966,9 +2060,7 @@ where
         // window, so timing defaults to zero.
         timing: RequestTiming::default(),
     };
-    if let Some(tx) = &context.capture_tx {
-        let _ = tx.send(capture.clone());
-    }
+    publish_capture(&context, &capture);
     Ok(())
 }
 
@@ -3719,26 +3811,13 @@ fn reencode_request_body(
     }
 }
 
-/// The session's note, deferring to the session's monitor bootstrap when the
-/// proxy has both (`NoteInjector::defer_to_bootstrap`): once the bootstrap
-/// starts a monitor, the note claims nothing until a monitor has recorded a
-/// delivery, because one in a sandbox may stream without being able to.
-fn link_note_to_bootstrap(
-    injector: Option<Arc<NoteInjector>>,
-    bootstrap: Option<&Arc<MonitorBootstrap>>,
-) -> Option<Arc<NoteInjector>> {
-    if let (Some(injector), Some(bootstrap)) = (injector.as_ref(), bootstrap) {
-        injector.defer_to_bootstrap(bootstrap.clone());
-    }
-    injector
-}
-
 /// The note stage of the request path (Agent Notification Channel M5,
-/// [`crate::notification_injection`]): fold every delivered note out of the
-/// history before it is forwarded (with or without an injector, so every
-/// proxy sends the provider the same history), and decide whether the
-/// response may carry a note. A body this stage cannot read is forwarded
-/// untouched and its response is not noted.
+/// [`crate::notification_injection`]): fold the delivered notes the session's
+/// ledger records out of the history before it is forwarded (the injector's
+/// ledger, else the one [`TlsMitmProxy::fold_notes_recorded_in`] named; with
+/// neither, nothing is folded), and decide whether the response may carry a
+/// note. A body this stage cannot read is forwarded untouched and its
+/// response is not noted.
 fn apply_note_stage(
     context: &MitmProxyContext,
     method: &str,
@@ -3754,7 +3833,9 @@ fn apply_note_stage(
     };
     // Parsing every inference body only to look for a note would tax every
     // exchange of every session; the ASCII begin marker is a cheap test.
-    if context.notification_injector.is_none() && !notes::may_carry_note(&decoded) {
+    if context.notification_injector.is_none()
+        && (context.recorded_notes.is_none() || !notes::may_carry_note(&decoded))
+    {
         return (body, None);
     }
     let Ok(mut payload) = serde_json::from_slice::<serde_json::Value>(&decoded) else {
@@ -3762,6 +3843,7 @@ fn apply_note_stage(
     };
     let decided = notes::prepare_request(
         context.notification_injector.as_deref(),
+        context.recorded_notes.as_deref(),
         endpoint,
         &mut payload,
     );
@@ -3791,6 +3873,7 @@ fn apply_websocket_note_stage(
     };
     let decided = notes::prepare_request(
         context.notification_injector.as_deref(),
+        context.recorded_notes.as_deref(),
         notes::NoteEndpoint::Inference(NoteWire::OpenAiResponses),
         &mut payload,
     );
@@ -6052,6 +6135,8 @@ mod tests {
             pin_upstream_origin: false,
             tunnel_host: None,
             notification_injector: None,
+            recorded_notes: None,
+            upstream_hooks: None,
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -6287,6 +6372,8 @@ mod tests {
             pin_upstream_origin: false,
             tunnel_host: None,
             notification_injector: None,
+            recorded_notes: None,
+            upstream_hooks: None,
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -8725,6 +8812,8 @@ data: [DONE]
             pin_upstream_origin: false,
             tunnel_host: None,
             notification_injector: None,
+            recorded_notes: None,
+            upstream_hooks: None,
         }
     }
 

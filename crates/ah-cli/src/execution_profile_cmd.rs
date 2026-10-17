@@ -184,6 +184,9 @@ fn preview_request(args: &PreviewArgs) -> anyhow::Result<ExecutionProfilePreview
     };
     Ok(ExecutionProfilePreviewRequest {
         profile: args.name.clone(),
+        // A local preview resolves the policy from this checkout, so it sends
+        // no inventory (`RAR6`); a remote preview is what needs one.
+        configured_accounts: None,
         revision: args.revision.clone(),
         workspace: args.workspace.clone(),
         overrides,
@@ -341,6 +344,9 @@ async fn preview_locally(
         revisions: None,
         tenancy: Tenancy::SingleTenant,
         repo_llm_policy: repo_llm_policy.as_ref(),
+        // The full inputs above are already resolved locally, so the
+        // server-side inventory path (`RAR6`) is not needed here.
+        configured_accounts: &[],
     };
     Ok(preview(&context, request).await)
 }
@@ -483,6 +489,7 @@ pub async fn run(
                 .publish_execution_profile(
                     &publish_args.name,
                     &PublishExecutionProfileRequest {
+                        configured_accounts: None,
                         workspace: publish_args.workspace.clone(),
                     },
                 )

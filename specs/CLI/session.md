@@ -335,6 +335,111 @@ OPTIONS
   --json                  (global) Print the report as JSON
 ```
 
+### ah session migrate
+
+Specified by [Native-Session-Migration.md](../Native-Session-Migration.md) R5.
+
+```text
+ah session migrate <SOURCE> --to <AGENT> [OPTIONS]
+
+DESCRIPTION
+  Convert a native session for another agent and install it where that agent
+  resumes it. The source is resolved like `ah session-file convert` resolves
+  it (an AntiGravity conversation ID, conversations/<id>.db, brain/<id>/ or a
+  transcript, preferring transcript_full.jsonl). The session ID and working
+  directory come from the source, never from the directory the command runs
+  in.
+
+  For Claude Code the session is installed at
+  $CLAUDE_CONFIG_DIR/projects/<slug>/<session-id>.jsonl (CLAUDE_CONFIG_DIR
+  defaults to ~/.claude). <slug> encodes the canonical working directory:
+  every character other than an ASCII letter or digit becomes `-`, and a slug
+  over 200 characters is truncated and suffixed with a hash, as Claude Code
+  does. The file is written atomically. An existing session with the same ID
+  anywhere in the store is never overwritten (Claude Code resolves
+  `--resume <id>` across projects); the command fails and suggests
+  --session-id.
+
+  The session is stamped with the installed `claude --version` (the first
+  claude on PATH, which the printed resume command runs) unless
+  --target-version is given; when the version cannot be determined the
+  command fails naming --target-version.
+
+  Prints the installed path, the fidelity report (event counts, lossy input,
+  where the session ID and working directory came from, that tool names are
+  the source agent's), the live-state and live-source reports, and the exact
+  resume command (`cd '<cwd>' && claude --resume <session-id>`, quoted for a
+  POSIX shell), followed by the re-arm prompt when there is one.
+
+  Live state (R7). The source's still-active scheduled and background work
+  is listed, one line per item, and in JSON as fidelity.live_state[] (kind:
+  recurring_cron, one_shot_wait or background_command; schedule, prompt,
+  source_task_id, disposition: rearm or dropped; also command,
+  timer_condition, source_step_index and status_from: database or
+  transcript). For AntiGravity an item is live while the step that started
+  it is RUNNING and no later `manage_task` kill names its task; the status
+  is read from the conversation database's steps.status, falling back to
+  the transcript without a database. An empty list means checked, nothing
+  live; null means not checked (a source agent with no extractor). For
+  Claude Code, recurring crons are re-armed and the rest is dropped: one
+  prompt says the session was migrated, asks for CronCreate with the same
+  cron expression and prompt (noting the 7-day expiry of recurring jobs),
+  and lists what was dropped. It is appended to the resume command as one
+  quoted argument (`claude --resume <id> '<prompt>'`), reported as
+  rearm_prompt, and written to --rearm-prompt-file. It is never put into the
+  session file, and Claude Code's scheduled_tasks.json is never written.
+  Nothing live, no prompt.
+
+  Live source (R6). Before installing, the command checks whether a running
+  agent still holds the source: for AntiGravity, an agy process of the
+  caller's whose arguments name the conversation, or a presence lock
+  (<data root>/presence/<id>.lock) that another process holds with flock
+  (queried without taking the lock). A lock file nobody holds is reported
+  as stale and does not count. When the
+  source is live the output warns that the copy is a fork of a live
+  conversation, that history added to the source afterwards will not reach
+  the copy, and that the source should be stopped before the copy is used
+  for anything but reading. The source is never stopped.
+
+  With --json the same data is one JSON object (the `ah session-file
+  convert` result plus installed_path, resume_command, dry_run, installed,
+  rearm_prompt, rearm_prompt_file {path, written} and live_source {live,
+  holders, stale_presence_locks, warning}).
+
+  Only claude-code is supported as an install target; use
+  `ah session-file convert` to write other formats to a file.
+
+ARGS
+  SOURCE   The session to migrate (native session file or AntiGravity
+           reference)
+
+OPTIONS
+  --to <AGENT>                 Target agent whose store receives the session
+  --from <AGENT>               Source native agent format (default: detected)
+  --session-id <ID>            Session ID for the installed session (default:
+                               the source's own; a fresh UUID when it is not one)
+  --cwd <DIR>                  Working directory (default: the one the source
+                               records)
+  --allow-missing-cwd          Accept a working directory that does not exist
+  --agy-data-dir <DIR>         Also search this AntiGravity data root
+                               (repeatable)
+  --require-full               Refuse an AntiGravity conversation without
+                               transcript_full.jsonl
+  --dry-run                    Print the path, resume command and report;
+                               write nothing (not the re-arm prompt file
+                               either)
+  --verify                     Load the installed session in the target agent
+                               non-interactively without persisting anything;
+                               may cost model tokens. Not implemented yet: the
+                               command refuses it
+  --rearm-prompt-file <PATH>   Also write the re-arm prompt to this file
+                               (not written with --dry-run, or when there is
+                               nothing to re-arm or drop)
+  --target-version <VERSION>   Agent version to stamp instead of the installed
+                               one
+  --json                       (global) Print the result as JSON
+```
+
 ### ah session logs
 
 ```text
@@ -481,6 +586,17 @@ target format through the existing per-agent `AgentSessionWriter`
 implementations. `inspect-ahr` decodes an Agent Harbor `.ahr` recording by
 path and replaces the debugging-only `just inspect-ahr` helper for normal CLI
 use.
+
+For an AntiGravity source, `inspect` and `convert` also report the
+conversation's still-active scheduled and background work (`live_state`; see
+[`ah session migrate`](#ah-session-migrate) for the rules). `convert` gives
+each item its disposition for the target (`rearm` only for recurring crons
+going to Claude Code); `inspect` has no target and leaves it null.
+
+`convert` is a file-to-file primitive. To install a converted session where
+the target agent resumes it, use [`ah session migrate`](#ah-session-migrate).
+`--target-version` defaults, for a Claude Code target, to the installed
+`claude --version`; there is no fixed placeholder version.
 
 SUPPORTED NATIVE FORMATS
 `claude-code`, `codex`, `goose`, `opencode`, and `grok`. When `--agent`/`--from` is

@@ -109,6 +109,13 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah session cost",
         argv: &["session", "cost"],
     },
+    // Native-Session-Migration M3 (R5). Pinned so the documented migrate
+    // flags, including the refused-until-implemented --verify and
+    // --rearm-prompt-file, are the ones the binary accepts.
+    DocumentedCommand {
+        heading: "ah session migrate",
+        argv: &["session", "migrate"],
+    },
     DocumentedCommand {
         heading: "ah server autostart / ah server remote-tasks",
         argv: &["server", "autostart"],

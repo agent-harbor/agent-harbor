@@ -521,6 +521,9 @@ stuck-binaries = { workspace = true }
 # notification schema and queue the installed hook drains, and the
 # `sessions` record it resolves the session against.
 ah-notification-routing = { workspace = true }
+# The scheduled-task runner's dispatcher trait (`wa5_admission_e2e`: the
+# server's in-process cancel).
+ah-scheduled-tasks-runtime = { workspace = true }
 mock-agent = { workspace = true }
 # Additional test dependencies if needed
 serial_test = { workspace = true }
@@ -528,6 +531,9 @@ sqlx = { version = "0.8", default-features = false, features = [
   "runtime-tokio-rustls",
   "sqlite",
 ] }
+# WA5 conversation dispatch (`wa5_admission_e2e`): the Telegram Bot API the
+# test channel talks to.
+wiremock = "0.6"
 
 # Stuck command scenario tests (M33)
 [[test]]

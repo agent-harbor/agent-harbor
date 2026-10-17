@@ -8,6 +8,14 @@
 //!   filesystem (see [`crate::client`]).
 //! - `resolve` runs in the preparer-owned cache, the only place it may write,
 //!   and its snapshot must be content-addressed.
+//! - `resolve` and `materialize` are confined by default
+//!   ([`PreparerOptions::fetch_isolation`]): in the session sandbox with only
+//!   the cache, or only the staging directory, writable; the host network only
+//!   when `network.fetch` is granted; and credentials only from a
+//!   [`crate::credentials`] broker, scoped to the repositories whose
+//!   reference the caller releases ([`PreparerOptions::credentials`]): the
+//!   authorized plan's for `materialize`, the caller's [`ResolveScope`] for
+//!   `resolve`.
 //! - A plan is judged by [`crate::validate::validate_plan`] before anything is
 //!   written, and the destination must be absent or an empty directory before
 //!   the materializer is invoked.
@@ -20,7 +28,10 @@
 //!   ([`crate::invocation`]); a retry is idempotent, also after a restart.
 
 use crate::capability;
-use crate::client::{CancelToken, Confinement, Invoked, Isolation, ProjectMaterializerClient};
+use crate::client::{
+    CancelToken, Confinement, FetchSandbox, Invoked, Isolation, ProjectMaterializerClient,
+};
+use crate::credentials::{CredentialGrant, CredentialRelease, ResolveScope};
 use crate::error::{ProjectMaterializerError as Error, Result};
 use crate::invocation::{
     InvocationKey, InvocationRecord, InvocationState, InvocationStore, sync_dir,
@@ -86,6 +97,22 @@ pub struct PreparerOptions {
     /// When the sandbox cannot be set up, run pure operations unconfined
     /// (reported) instead of failing.
     pub fall_back_to_unconfined: bool,
+    /// How `resolve` and `materialize` are isolated. [`Isolation::Sandbox`]
+    /// (the default) confines them (see the module docs); there is no
+    /// automatic fallback, so where no sandbox exists they fail.
+    /// [`Isolation::Unconfined`] runs them with the invoking user's rights,
+    /// as WA2 did; only an interactive caller acting for its own user (`ah
+    /// workspace materialize`) may choose it, and reports it.
+    pub fetch_isolation: Isolation,
+    /// Host locations a confined fetch may read besides the system paths,
+    /// the materializer's directory, the workspace source (when it is local)
+    /// and, for `materialize`, the cache: the local remotes (`file://` or
+    /// path URLs, their alternates) the caller trusts. None may lie below
+    /// `/tmp` or `/dev/shm`, which the sandbox replaces.
+    pub readable_paths: Vec<PathBuf>,
+    /// The credential references the admitted contract releases, and their
+    /// source. `None` releases nothing: a confined fetch has no credential.
+    pub credentials: Option<CredentialRelease>,
     /// Capabilities this preparer grants.
     pub granted_capabilities: BTreeSet<String>,
     /// Receives every side effect (`resolve`, `materialize`).
@@ -97,6 +124,9 @@ impl Default for PreparerOptions {
         Self {
             isolation: crate::client::default_isolation(),
             fall_back_to_unconfined: false,
+            fetch_isolation: Isolation::Sandbox,
+            readable_paths: Vec::new(),
+            credentials: None,
             granted_capabilities: capability::default_granted(),
             observer: None,
         }
@@ -288,25 +318,83 @@ impl ProjectMaterializerPreparer {
         })
     }
 
+    /// How `resolve` and `materialize` run under this preparer.
+    pub fn fetch_isolation(&self) -> Isolation {
+        self.options.fetch_isolation
+    }
+
+    /// Where a fetching operation runs: unconfined in `writable`, or in the
+    /// session sandbox with `writable` its only writable path, `readable`
+    /// (and the caller's [`PreparerOptions::readable_paths`]) readable, the
+    /// host network only when `network.fetch` is granted, and a credential
+    /// broker for `grants` when `credentials.repository` is granted. The
+    /// broker lives as long as the returned value.
+    fn fetch_confinement(
+        &self,
+        writable: PathBuf,
+        readable: Vec<PathBuf>,
+        grants: Vec<CredentialGrant>,
+    ) -> Result<(Confinement, Option<Broker>)> {
+        if self.options.fetch_isolation == Isolation::Unconfined {
+            return Ok((Confinement::Direct { cwd: writable }, None));
+        }
+        let granted = self.granted_capabilities();
+        let broker: Option<Broker> = match &self.options.credentials {
+            Some(release)
+                if granted.contains(capability::CREDENTIALS_REPOSITORY) && !grants.is_empty() =>
+            {
+                Some(start_broker(release, &grants)?)
+            }
+            _ => None,
+        };
+        let mut sandbox = FetchSandbox {
+            writable,
+            readable: self.options.readable_paths.iter().cloned().chain(readable).collect(),
+            network: granted.contains(capability::NETWORK_FETCH),
+            env: Vec::new(),
+            endpoint_dirs: Vec::new(),
+        };
+        #[cfg(unix)]
+        if let Some(broker) = &broker {
+            sandbox.env = broker.git_environment();
+            sandbox.endpoint_dirs = vec![broker.dir().to_path_buf()];
+        }
+        Ok((Confinement::Fetch(sandbox), broker))
+    }
+
     /// `resolve` in the materializer's cache directory; the snapshot must be
-    /// content-addressed.
+    /// content-addressed. No credential is released (see
+    /// [`resolve_scoped`](Self::resolve_scoped)).
     pub async fn resolve(&self, source: &SourceSpec) -> Result<ResolutionSnapshot> {
+        self.resolve_scoped(source, &ResolveScope::default()).await
+    }
+
+    /// `resolve`, with the released credentials scoped to `scope`'s
+    /// repositories. Confined, the cache is its only writable path and the
+    /// workspace source (when it is a local path or `file://` URL) is
+    /// readable.
+    pub async fn resolve_scoped(
+        &self,
+        source: &SourceSpec,
+        scope: &ResolveScope,
+    ) -> Result<ResolutionSnapshot> {
         let cache = self.cache_dir();
         std::fs::create_dir_all(&cache).map_err(|e| Error::io("cannot create", &cache, e))?;
         let params = ResolveParams {
             source: source.clone(),
             cache_dir: cache.display().to_string(),
         };
+        let grants = self
+            .options
+            .credentials
+            .as_ref()
+            .map(|release| release.grants_for_scope(scope))
+            .unwrap_or_default();
+        let (confinement, _broker) =
+            self.fetch_confinement(cache, local_location(&source.repository), grants)?;
         self.report(PreparerEffect::Resolve);
-        let invoked: Invoked<ResolveResult> = self
-            .client
-            .invoke(
-                Operation::Resolve,
-                &params,
-                &Confinement::Direct { cwd: cache },
-                None,
-            )
-            .await?;
+        let invoked: Invoked<ResolveResult> =
+            self.client.invoke(Operation::Resolve, &params, &confinement, None).await?;
         let snapshot = invoked.result.snapshot;
         check_snapshot(&snapshot)?;
         // Recorded for pure previews, which plan from the latest resolved
@@ -514,16 +602,26 @@ impl ProjectMaterializerPreparer {
             destination: staging.display().to_string(),
             invocation_key: key.as_str().to_string(),
         };
+        // Confined, the staging directory is the only writable path and the
+        // cache is readable; credentials are released for the authorized
+        // plan's repositories only.
+        let grants = self
+            .options
+            .credentials
+            .as_ref()
+            .map(|release| release.grants_for_plan(&authorized.plan))
+            .unwrap_or_default();
+        let cache = self.cache_dir();
+        let readable = if cache.is_dir() {
+            vec![cache]
+        } else {
+            Vec::new()
+        };
+        let (confinement, _broker) =
+            self.fetch_confinement(staging.to_path_buf(), readable, grants)?;
         let invoked: Invoked<MaterializeResult> = self
             .client
-            .invoke(
-                Operation::Materialize,
-                &params,
-                &Confinement::Direct {
-                    cwd: staging.to_path_buf(),
-                },
-                cancel,
-            )
+            .invoke(Operation::Materialize, &params, &confinement, cancel)
             .await?;
         let result = invoked.result;
         let mut mismatches = compare_result(&authorized.plan, &result);
@@ -561,6 +659,41 @@ impl ProjectMaterializerPreparer {
             sync_dir(parent)?;
         }
         Ok(())
+    }
+}
+
+/// The credential broker of a confined fetch (none where there is no Unix
+/// socket, and no sandbox either).
+#[cfg(unix)]
+type Broker = crate::credentials::CredentialBroker;
+#[cfg(not(unix))]
+type Broker = ();
+
+#[cfg(unix)]
+fn start_broker(release: &CredentialRelease, grants: &[CredentialGrant]) -> Result<Broker> {
+    crate::credentials::CredentialBroker::start(release.source(), grants)
+        .map_err(|e| Error::io("cannot start the credential broker in", "/tmp", e))
+}
+
+#[cfg(not(unix))]
+fn start_broker(_release: &CredentialRelease, _grants: &[CredentialGrant]) -> Result<Broker> {
+    Err(Error::Unsupported(
+        "no credential broker for confined fetches on this platform".to_string(),
+    ))
+}
+
+/// The local directory a source repository names (an absolute path or a
+/// `file://` URL), which a confined `resolve` must read; nothing for a remote
+/// URL.
+fn local_location(repository: &str) -> Vec<PathBuf> {
+    let path = match repository.strip_prefix("file://") {
+        Some(rest) => PathBuf::from(rest),
+        None => PathBuf::from(repository),
+    };
+    if path.is_absolute() {
+        vec![path]
+    } else {
+        Vec::new()
     }
 }
 

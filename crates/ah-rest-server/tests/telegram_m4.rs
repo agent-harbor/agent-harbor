@@ -753,7 +753,7 @@ async fn prod_token_refuses_longpoll_in_dev() {
         handler_factory: Arc::new(StaticHandlerFactory(handler)),
         telegram_api_override: None,
         telegram_api_per_row: Some(supervisor_per_row),
-        workspace_root: std::env::temp_dir(),
+        conversation_state: None,
         webhook_inboxes: Arc::new(WebhookInboxRegistry::new()),
     };
     let notifier = Arc::new(LocalBroadcast::new());

@@ -47,15 +47,19 @@
 //!   provider sent them.
 //! - **What the provider sees.** When the agent replays its history, the note
 //!   is folded out of the model's turn into the following one
-//!   ([`wire::fold_injected_notes`]), so the model is never shown Agent Harbor
-//!   text as its own output and the provider is never sent a turn it did not
-//!   produce.
+//!   ([`wire::fold_injected_notes_where`]), so the model is never shown Agent
+//!   Harbor text as its own output and the provider is never sent a turn it
+//!   did not produce. Only a note the session's audit ledger records is folded
+//!   ([`LedgerNotes`]); note-shaped text it does not record — a forgery the
+//!   model was led to echo — stays the model's own on every path, and a path
+//!   that knows no ledger folds nothing.
 
 mod json_span;
 pub mod response;
 pub mod wire;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use ah_domain_types::notification_notice::AgentNotice;
@@ -74,12 +78,12 @@ use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::monitor_bootstrap::{LEDGER_SCHEMA, MonitorBootstrap, SynthesizedTurnLedger};
+use crate::monitor_bootstrap::{LEDGER_SCHEMA, SynthesizedTurnLedger};
 
 pub use response::{Boundary, Piece, ResponseNoter};
 pub use wire::{
-    FoldedNote, NoteEndpoint, NoteWire, fold_injected_notes, fold_injected_notes_where,
-    may_carry_note, note_endpoint, suppression,
+    FoldedNote, NoteEndpoint, NoteWire, fold_injected_notes_where, may_carry_note, note_endpoint,
+    suppression,
 };
 
 /// The ledger record kind of a delivered note.
@@ -127,20 +131,10 @@ pub struct NoteInjector {
     /// them to lose.
     claim: tokio::sync::Mutex<()>,
     recorded_folds: Mutex<HashSet<String>>,
-    /// Notes delivered with Responses responses, by provider response id
-    /// ([`Self::carry_into`]).
-    carried: Mutex<std::collections::HashMap<String, CarriedNote>>,
-    /// Every note this session was delivered — note id to the SHA-256 of its
-    /// text — the only notes the fold takes out of the model's turn
-    /// ([`Self::is_delivered_note`]).
-    delivered: Mutex<std::collections::HashMap<String, String>>,
-    /// Whether the notes a previous run of the proxy recorded in the ledger
-    /// were read into [`Self::carried`] and [`Self::delivered`] (once, on
-    /// first need; this process records its own as it delivers them).
-    ledger_loaded: std::sync::Once,
-    /// The session's monitor bootstrap in this proxy, if it has one
-    /// ([`Self::defer_to_bootstrap`]).
-    bootstrap: std::sync::OnceLock<Arc<MonitorBootstrap>>,
+    /// The notes the session's ledger records — what the fold takes out of
+    /// the model's turn ([`LedgerNotes::confirms`]) and what a continued
+    /// Responses request carries ([`Self::carry_into`]).
+    notes: LedgerNotes,
 }
 
 /// The `route` a note record names: how its events were claimed.
@@ -207,6 +201,150 @@ struct PreparedNote {
 /// byte stream, or the WebSocket messages joined by line breaks.
 type Render<'a> = &'a (dyn Fn(&Boundary, &str, &str) -> Vec<u8> + Sync);
 
+/// Whether a rendered note may be delivered, judged before anything is
+/// claimed: a path that holds the whole response checks that the noted body
+/// is still one its agent can parse ([`note_complete_body_checked`]). A note
+/// refused here consumes no event.
+type Accept<'a> = &'a (dyn Fn(&[u8]) -> bool + Sync);
+
+/// The notes a session's synthesized-turn ledger records as delivered
+/// (`notification_note` records): the only notes any proxy path folds out of
+/// the model's turn, and, for OpenAI Responses, the note each provider
+/// response carried.
+///
+/// Read-only: the ledger is read incrementally, from where the last read
+/// stopped to the last complete line, whenever a lookup misses — so a note
+/// another proxy instance of the session recorded (a restart, an earlier
+/// launch of a resumed session) is found, and a forged id costs one `stat`.
+/// A ledger that does not exist or cannot be read confirms nothing.
+#[derive(Debug)]
+pub struct LedgerNotes {
+    path: PathBuf,
+    state: Mutex<LedgerState>,
+}
+
+#[derive(Debug, Default)]
+struct LedgerState {
+    /// How far the ledger has been read: just past its last complete line.
+    read_to: u64,
+    /// Note id to the SHA-256 of its text.
+    delivered: HashMap<String, String>,
+    /// Provider response id to the note delivered with it.
+    carried: HashMap<String, CarriedNote>,
+}
+
+impl LedgerNotes {
+    /// The notes recorded in the ledger at `path`, read on demand. Nothing is
+    /// created or written.
+    pub fn read_only(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            state: Mutex::new(LedgerState::default()),
+        }
+    }
+
+    /// Where the ledger is.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether the ledger records `note` (its whole text) under `note_id`.
+    pub fn confirms(&self, note_id: &str, note: &str) -> bool {
+        let digest = note_digest(note);
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if state.delivered.get(note_id) == Some(&digest) {
+            return true;
+        }
+        self.refresh(&mut state);
+        state.delivered.get(note_id) == Some(&digest)
+    }
+
+    /// The note delivered with the provider response `response_id`, if the
+    /// ledger records one.
+    fn carried(&self, response_id: &str) -> Option<CarriedNote> {
+        let mut state = self.state.lock().ok()?;
+        if let Some(carried) = state.carried.get(response_id) {
+            return Some(carried.clone());
+        }
+        self.refresh(&mut state);
+        state.carried.get(response_id).cloned()
+    }
+
+    /// Remember a note this process just recorded, without waiting for the
+    /// next read of the ledger.
+    fn remember(&self, note_id: &str, note: &str, response_id: Option<&str>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.remember(note_id, note, response_id);
+        }
+    }
+
+    /// Read what was appended to the ledger since the last read.
+    fn refresh(&self, state: &mut LedgerState) {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let Ok(mut file) = std::fs::File::open(&self.path) else {
+            return;
+        };
+        let Ok(length) = file.metadata().map(|metadata| metadata.len()) else {
+            return;
+        };
+        if length < state.read_to {
+            // Replaced or truncated: read it again from the start. What was
+            // remembered stays — note ids are unique.
+            state.read_to = 0;
+        }
+        if length == state.read_to || file.seek(SeekFrom::Start(state.read_to)).is_err() {
+            return;
+        }
+        let mut appended = Vec::new();
+        if file.take(length - state.read_to).read_to_end(&mut appended).is_err() {
+            return;
+        }
+        // Only complete lines: a record being appended right now is read
+        // next time, whole.
+        let Some(end) = appended.iter().rposition(|byte| *byte == b'\n') else {
+            return;
+        };
+        for line in appended[..end].split(|byte| *byte == b'\n') {
+            let Ok(record) = serde_json::from_slice::<Value>(line) else {
+                continue;
+            };
+            if record["kind"] != LEDGER_KIND_NOTE {
+                continue;
+            }
+            let (Some(note_id), Some(note)) =
+                (record["note_id"].as_str(), record["note_text"].as_str())
+            else {
+                continue;
+            };
+            if note.is_empty() {
+                continue;
+            }
+            let response_id = (record["wire"] == NoteWire::OpenAiResponses.as_str())
+                .then(|| record.pointer("/provider_original/response_id").and_then(Value::as_str))
+                .flatten();
+            state.remember(note_id, note, response_id);
+        }
+        state.read_to += end as u64 + 1;
+    }
+}
+
+impl LedgerState {
+    fn remember(&mut self, note_id: &str, note: &str, response_id: Option<&str>) {
+        self.delivered.insert(note_id.to_string(), note_digest(note));
+        if let Some(response_id) = response_id {
+            self.carried.insert(
+                response_id.to_string(),
+                CarriedNote {
+                    note_id: note_id.to_string(),
+                    note: note.to_string(),
+                },
+            );
+        }
+    }
+}
+
 impl PreparedNote {
     /// The note for `notices` at `boundary`, `None` when there are none.
     fn new(
@@ -253,27 +391,13 @@ impl NoteInjector {
             queue: tokio::sync::Mutex::new(None),
             claim: tokio::sync::Mutex::new(()),
             recorded_folds: Mutex::new(HashSet::new()),
-            carried: Mutex::new(std::collections::HashMap::new()),
-            delivered: Mutex::new(std::collections::HashMap::new()),
-            ledger_loaded: std::sync::Once::new(),
-            bootstrap: std::sync::OnceLock::new(),
+            notes: LedgerNotes::read_only(ledger_path),
         })
     }
 
-    /// Defer to the session's monitor bootstrap in this proxy: once it has
-    /// started `ah agent monitor`, no batch is claimed until a monitor of the
-    /// session has recorded a delivery. A monitor in a sandbox that denies it
-    /// the database write streams every event without being able to record
-    /// that it is attached, and the note must not deliver the same events
-    /// beside it (`BatchClaim::after_monitor_bootstrap`). Set once; a second
-    /// call is ignored.
-    pub fn defer_to_bootstrap(&self, bootstrap: Arc<MonitorBootstrap>) {
-        let _ = self.bootstrap.set(bootstrap);
-    }
-
-    /// Whether this proxy's monitor bootstrap has started a monitor.
-    fn monitor_bootstrapped(&self) -> bool {
-        self.bootstrap.get().is_some_and(|bootstrap| bootstrap.bootstrapped())
+    /// The notes the session's ledger records.
+    pub fn recorded_notes(&self) -> &LedgerNotes {
+        &self.notes
     }
 
     /// The spec.
@@ -393,9 +517,13 @@ impl NoteInjector {
         wire: NoteWire,
         streaming: bool,
     ) -> Option<Vec<u8>> {
-        self.note_with(boundary, wire, streaming, &|boundary, id, note| {
-            boundary.render(id, note)
-        })
+        self.note_with(
+            boundary,
+            wire,
+            streaming,
+            &|boundary, id, note| boundary.render(id, note),
+            &|_| true,
+        )
         .await
     }
 
@@ -409,7 +537,11 @@ impl NoteInjector {
                 .join("\n")
                 .into_bytes()
         };
-        let delivered = self.note_with(boundary, NoteWire::OpenAiResponses, true, &render).await?;
+        let delivered = self
+            .note_with(boundary, NoteWire::OpenAiResponses, true, &render, &|_| {
+                true
+            })
+            .await?;
         Some(String::from_utf8_lossy(&delivered).lines().map(str::to_string).collect())
     }
 
@@ -419,6 +551,7 @@ impl NoteInjector {
         wire: NoteWire,
         streaming: bool,
         render: Render<'_>,
+        accept: Accept<'_>,
     ) -> Option<Vec<u8>> {
         let _claim = self.claim.lock().await;
         let mut route = match self.spec.endpoint.clone() {
@@ -439,9 +572,17 @@ impl NoteInjector {
             expected: cursor,
             start: batch.start,
             to: last,
-            after_monitor_bootstrap: self.monitor_bootstrapped(),
         };
         let prepared = PreparedNote::new(batch.notices, batch.remaining, boundary, render)?;
+        // Judged before the claim, so a note that may not be delivered
+        // consumes nothing.
+        if !accept(&prepared.delivered) {
+            self.warn(format_args!(
+                "the noted response would not be one the agent can read; delivering the \
+                 provider's, and the events stay queued"
+            ));
+            return None;
+        }
         match self.claim_batch(&route, claim).await {
             Claim::Claimed => {}
             Claim::NotClaimed => return None,
@@ -464,23 +605,11 @@ impl NoteInjector {
             return None;
         }
         self.log_delivery(&prepared, wire, streaming, route.name());
-        self.load_ledger();
-        if let Ok(mut delivered) = self.delivered.lock() {
-            delivered.insert(prepared.note_id.clone(), note_digest(&prepared.note));
-        }
-        if let (NoteWire::OpenAiResponses, Some(response_id)) =
-            (wire, boundary.provider_response_id.clone())
-        {
-            if let Ok(mut carried) = self.carried.lock() {
-                carried.insert(
-                    response_id,
-                    CarriedNote {
-                        note_id: prepared.note_id.clone(),
-                        note: prepared.note.clone(),
-                    },
-                );
-            }
-        }
+        let carried_by = match wire {
+            NoteWire::OpenAiResponses => boundary.provider_response_id.as_deref(),
+            _ => None,
+        };
+        self.notes.remember(&prepared.note_id, &prepared.note, carried_by);
         Some(prepared.delivered)
     }
 
@@ -502,10 +631,7 @@ impl NoteInjector {
         else {
             return Vec::new();
         };
-        self.load_ledger();
-        let remembered =
-            self.carried.lock().ok().and_then(|carried| carried.get(&previous).cloned());
-        let Some(carried) = remembered else {
+        let Some(carried) = self.notes.carried(&previous) else {
             return Vec::new();
         };
         if already.iter().any(|folded| folded.note_id == carried.note_id) {
@@ -526,63 +652,6 @@ impl NoteInjector {
             note_id: carried.note_id,
             placed: true,
         }]
-    }
-
-    /// Read the notes a previous run of this proxy recorded in the ledger,
-    /// once: their texts for the fold ([`Self::is_delivered_note`]) and, for
-    /// Responses notes, the response each continues ([`Self::carry_into`]).
-    /// A ledger that cannot be read leaves both to what this run delivers.
-    fn load_ledger(&self) {
-        self.ledger_loaded.call_once(|| {
-            let Ok(text) = std::fs::read_to_string(self.ledger.path()) else {
-                return;
-            };
-            for line in text.lines() {
-                let Ok(record) = serde_json::from_str::<Value>(line) else {
-                    continue;
-                };
-                if record["kind"] != LEDGER_KIND_NOTE {
-                    continue;
-                }
-                let (Some(note_id), Some(note)) =
-                    (record["note_id"].as_str(), record["note_text"].as_str())
-                else {
-                    continue;
-                };
-                if note.is_empty() {
-                    continue;
-                }
-                if let Ok(mut delivered) = self.delivered.lock() {
-                    delivered.insert(note_id.to_string(), note_digest(note));
-                }
-                let response_id =
-                    record.pointer("/provider_original/response_id").and_then(Value::as_str);
-                if let (true, Some(response_id)) = (
-                    record["wire"] == NoteWire::OpenAiResponses.as_str(),
-                    response_id,
-                ) {
-                    if let Ok(mut carried) = self.carried.lock() {
-                        carried.insert(
-                            response_id.to_string(),
-                            CarriedNote {
-                                note_id: note_id.to_string(),
-                                note: note.to_string(),
-                            },
-                        );
-                    }
-                }
-            }
-        });
-    }
-
-    /// Whether `note` (its whole text) under `note_id` is a note this session
-    /// was delivered: the fold moves only those out of the model's turn.
-    fn is_delivered_note(&self, note_id: &str, note: &str) -> bool {
-        self.load_ledger();
-        self.delivered
-            .lock()
-            .ok()
-            .is_some_and(|delivered| delivered.get(note_id) == Some(&note_digest(note)))
     }
 
     /// Phase one: the next batch, not consumed (`None` when there is none).
@@ -679,9 +748,8 @@ impl NoteInjector {
                 }
             },
             Route::Endpoint(endpoint) => {
-                let mut request =
+                let request =
                     DrainRequest::phase(DrainOp::Claim, Some(claim.expected), Some(claim.to));
-                request.after_monitor_bootstrap = claim.after_monitor_bootstrap;
                 match exchange(endpoint, &request).await {
                     Ok(DrainResponse::Claimed { outcome }) => outcome,
                     Ok(other) => {
@@ -889,23 +957,31 @@ pub struct RequestNotes {
     pub armed: Option<NoteWire>,
 }
 
-/// The request side of the note for one request to `endpoint`: fold every
-/// delivered note out of `payload` (always, with or without an injector), and
-/// decide whether the response may carry one.
+/// The request side of the note for one request to `endpoint`: fold the
+/// delivered notes the session's ledger records out of `payload`, and decide
+/// whether the response may carry one.
+///
+/// The ledger is the injector's own when the path notes the session, else
+/// `recorded` — the session's ledger, read-only, on a path that knows it but
+/// was handed no note spec (the transparent-capture proxy finds it in its
+/// capture directory, where a note spec puts it: an earlier launch of the
+/// same session may have delivered notes the agent now replays). A path that
+/// knows no ledger folds nothing: note-shaped text it cannot confirm stays in
+/// the model's turn as the model's own, because moving it under the lead line
+/// would give a forgery — text a model was led to echo — the substrate's
+/// authority.
 pub fn prepare_request(
     injector: Option<&NoteInjector>,
+    recorded: Option<&LedgerNotes>,
     endpoint: NoteEndpoint,
     payload: &mut Value,
 ) -> RequestNotes {
-    // A proxy that notes this session folds only the notes it delivered (its
-    // ledger says which); one that does not cannot tell, and folds every
-    // well-formed note so that no proxy path sends the provider a turn
-    // carrying Agent Harbor text as the model's.
-    let mut folded = match injector {
-        Some(injector) => fold_injected_notes_where(endpoint.wire(), payload, &|id, note| {
-            injector.is_delivered_note(id, note)
+    let ledger = injector.map(NoteInjector::recorded_notes).or(recorded);
+    let mut folded = match ledger {
+        Some(ledger) => fold_injected_notes_where(endpoint.wire(), payload, &|id, note| {
+            ledger.confirms(id, note)
         }),
-        None => fold_injected_notes(endpoint.wire(), payload),
+        None => Vec::new(),
     };
     if let Some(injector) = injector {
         if endpoint == NoteEndpoint::Inference(NoteWire::OpenAiResponses) {
@@ -1031,22 +1107,57 @@ pub async fn note_complete_body(
     event_stream: bool,
     body: &[u8],
 ) -> Option<Vec<u8>> {
-    let content_type = if event_stream {
-        "text/event-stream"
-    } else {
-        "application/json"
+    note_complete_body_checked(injector, wire, event_stream, body, &|_| true).await
+}
+
+/// [`note_complete_body`], delivering the note only when `accept` admits the
+/// whole noted body — the managed proxy checks that it still parses as the
+/// JSON its agent reads. `accept` is asked **before** the batch is claimed and
+/// the note recorded, so a body it refuses consumes no event: the events stay
+/// queued for a later response and the provider's body is delivered.
+pub async fn note_complete_body_checked(
+    injector: Arc<NoteInjector>,
+    wire: NoteWire,
+    event_stream: bool,
+    body: &[u8],
+    accept: Accept<'_>,
+) -> Option<Vec<u8>> {
+    let mut noter = ResponseNoter::new(wire, event_stream);
+    let mut pieces = noter.push(body);
+    pieces.extend(noter.finish());
+    // At most one boundary (`ResponseNoter`); the provider's bytes around it.
+    let at = pieces.iter().position(|piece| matches!(piece, Piece::Boundary(_)))?;
+    let provider = |pieces: &[Piece]| -> Vec<u8> {
+        pieces
+            .iter()
+            .filter_map(|piece| match piece {
+                Piece::Provider(bytes) => Some(bytes.as_slice()),
+                Piece::Boundary(_) => None,
+            })
+            .flatten()
+            .copied()
+            .collect()
     };
-    let mut stage = ResponseNoteStage::for_response(injector, wire, 200, Some(content_type), None)?;
-    let mut outputs = stage.push(body).await;
-    outputs.extend(stage.finish().await);
-    if !outputs.iter().any(|output| matches!(output, StageOutput::Note(_))) {
+    let before = provider(&pieces[..at]);
+    let after = provider(&pieces[at + 1..]);
+    let Piece::Boundary(boundary) = &pieces[at] else {
         return None;
-    }
-    let mut noted = Vec::with_capacity(body.len() + 4096);
-    for output in outputs {
-        match output {
-            StageOutput::Provider(bytes) | StageOutput::Note(bytes) => noted.extend(bytes),
-        }
-    }
-    Some(noted)
+    };
+    let whole = |note: &[u8]| {
+        let mut noted = Vec::with_capacity(before.len() + note.len() + after.len());
+        noted.extend_from_slice(&before);
+        noted.extend_from_slice(note);
+        noted.extend_from_slice(&after);
+        noted
+    };
+    let note = injector
+        .note_with(
+            boundary,
+            wire,
+            event_stream,
+            &|boundary, id, note| boundary.render(id, note),
+            &|note| accept(&whole(note)),
+        )
+        .await?;
+    Some(whole(&note))
 }

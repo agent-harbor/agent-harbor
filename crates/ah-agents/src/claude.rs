@@ -12,7 +12,6 @@ use crate::traits::{
 use crate::{binary_resolver, binary_resolver::ResolvedBinarySource};
 use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 #[cfg(not(windows))]
 use std::ffi::OsString;
@@ -666,26 +665,21 @@ impl ClaudeAgent {
         }
     }
 
-    /// Parse version from `claude --version` output
+    /// Parse version from `claude --version` output (the shared parser, so
+    /// launches and session conversion read the same version).
     fn parse_version(output: &str) -> AgentResult<AgentVersion> {
-        // Expected format: "claude version X.Y.Z" or "X.Y.Z"
-        let version_regex = Regex::new(r"(\d+\.\d+\.\d+)").map_err(|e| {
-            AgentError::VersionDetectionFailed(format!("Regex compilation failed: {}", e))
-        })?;
-
-        if let Some(caps) = version_regex.captures(output) {
-            let version = caps[1].to_string();
-            Ok(AgentVersion {
+        crate::claude_code::installed_version::parse_claude_version(output)
+            .map(|version| AgentVersion {
                 version,
                 commit: None,
                 release_date: None,
             })
-        } else {
-            Err(AgentError::VersionDetectionFailed(format!(
-                "Could not parse version from output: {}",
-                output
-            )))
-        }
+            .ok_or_else(|| {
+                AgentError::VersionDetectionFailed(format!(
+                    "Could not parse version from output: {}",
+                    output
+                ))
+            })
     }
 
     /// Set up Claude Code configuration to skip onboarding screens
@@ -1321,6 +1315,10 @@ impl AgentExecutor for ClaudeAgent {
             cmd.arg("--settings");
             cmd.arg(settings_json);
         }
+
+        // The operator's arguments after `--`, verbatim. They must precede the
+        // `-- <prompt>` below, past which Claude parses nothing as an option.
+        crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
 
         // Interactive Claude accepts an initial prompt as a positional argument.
         // The `--` separator is mandatory for YAML-frontmatter prompts that
@@ -2225,6 +2223,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         // This should fail because no credentials are available
@@ -2288,6 +2287,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2416,6 +2416,7 @@ mod tests {
                 compaction: None,
                 notification_hook: None,
                 monitor_bootstrap: None,
+                passthrough_args: Vec::new(),
             })
             .await
             .unwrap();
@@ -2593,6 +2594,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2660,6 +2662,7 @@ mod tests {
                 compaction: None,
                 notification_hook: None,
                 monitor_bootstrap: None,
+                passthrough_args: Vec::new(),
             };
             let inherited_config = config.clone();
             let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2742,6 +2745,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2814,6 +2818,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2920,6 +2925,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let _cmd = agent.prepare_launch(config).await.unwrap();
@@ -2963,6 +2969,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         }
     }
 
@@ -3959,6 +3966,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4035,6 +4043,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4100,6 +4109,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4174,6 +4184,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4265,6 +4276,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4320,6 +4332,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4381,8 +4394,9 @@ mod tests {
     // Credential promotion tests (Linux-only — relies on symlink filesystem ops)
     // -------------------------------------------------------------------------
 
-    /// Valid OAuth credentials JSON used across promotion tests.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    /// Valid OAuth credentials JSON for the macOS keychain-projection test, its
+    /// only user.
+    #[cfg(target_os = "macos")]
     const VALID_CREDS: &str = r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test","refreshToken":"sk-ant-ort01-test","expiresAt":9999999999999,"scopes":["user:inference"],"subscriptionType":null}}"#;
 
     /// macOS Claude Code can use native account state from `.claude.json`
@@ -4494,6 +4508,7 @@ mod tests {
                 compaction: None,
                 notification_hook: None,
                 monitor_bootstrap: None,
+                passthrough_args: Vec::new(),
             })
             .await
             .expect("prepare_launch");

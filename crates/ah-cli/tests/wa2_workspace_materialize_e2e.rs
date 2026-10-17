@@ -280,6 +280,11 @@ fn e2e_wa2_cli_materialize_dry_run_and_real() {
             json["plan_isolation"], expected_isolation,
             "{layout:?}: plan isolation"
         );
+        // The interactive command fetches as its user, and reports it.
+        assert_eq!(
+            json["fetch_isolation"], "unconfined",
+            "{layout:?}: fetch isolation"
+        );
         assert!(
             !destination.exists(),
             "{layout:?}: a dry run created the destination"
