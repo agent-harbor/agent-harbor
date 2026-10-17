@@ -596,6 +596,68 @@ a launch) and =history_exposed= comes from the fork/resume spec when there is on
   client's field rather than ignoring it -- mapped to =ConfiguredAccount= in the handler.
 
 
+*** Progress (2026-10-17): the server and REST halves are done
+
+  Landed and compiling: the policy now resolves on *all three* paths that held
+  =repo_llm_policy: None= -- launch admission, =POST /execution-profiles/preview= and the
+  publish path -- plus the wire inventory and the REST view.
+
+  | piece | where |
+  |-------+-------|
+  | launch admission resolves after planning, before =seal= | =ah-rest-server/src/admission.rs= |
+  | =preview()= resolves after it plans the closure | =ah-execution-profiles/src/preview.rs= |
+  | =PreviewConfiguredAccount= on the preview *and* publish requests | =ah-rest-api-contract/src/execution_profiles.rs= |
+  | =configured_accounts_of= maps wire -> resolver | =ah-rest-server/src/handlers/execution_profiles.rs= |
+  | =SessionView.accountAffinity= (bound account, lineage, allowed accounts, live wait) | =ah-rest-api-contract/src/types.rs= |
+
+  =ah-execution-profiles=: 26 tests run, 26 passed. =cargo check= clean for
+  =ah-rest-api-contract=, =ah-rest-server= and =ah-execution-profiles=.
+
+**** What =ah credentials resolve= needs, already traced
+
+  The variant belongs in =CredentialCommands= (=ah-cli/src/credentials/commands.rs:47=,
+  beside =Mint=/=Add=/=List=/=Verify=), dispatched from
+  =CredentialCommands::run= (=:686=), which already has =credentials_config=, =self.json= and
+  =self.compact= in scope. The milestone's spelling is
+  =[--agent <AGENT>] [--repo <NAME_OR_PATH>...] [--profile <EXECUTION_PROFILE>] [--explain]
+  [--json]=.
+
+  Its inputs, all local to the client -- which is the point: the client is the side that holds
+  both the accounts and the checkout, so unlike the server it can resolve without being told:
+
+  - *Accounts.* =load_registry(config).await?= then =registry.all_accounts().await=, as
+    =list_accounts= (=:2460=) does. Each record carries =agent= (an enum -- the canonical
+    =claude=/=codex= spelling is still to be looked up, =format!("{:?}")= gives the Rust
+    variant name, not the token spelling), =name=, =status= and =aliases=. Map to
+    =ConfiguredAccount { agent, name, provider }=.
+  - *Routing and per-repository layers.* The same two readers the server uses, in their
+    view or resolved flavour: =routing_layers_from_resolved= / =_from_views= and
+    =repo_policy_layers_from_resolved= / =_from_views= with =Some(repo_id)=.
+  - *Resolution.* =resolve_session_llm_policy(inputs, grant, agent)=, whose
+    =EffectiveRepoLlmPolicy= already carries =allowed_providers=, =allowed_accounts= and the
+    bound =associated_account= -- so the command formats a result rather than computing one.
+
+  =--explain= wants the per-repository origins, which the contract already keeps
+  (=ExecutionContract::origins()=, keyed by field); the =DisjointRepositoryLlmPolicy=
+  diagnostic is what the named test's negative control expects to see, naming both conflicting
+  repositories.
+
+**** Still open, in the order that unblocks the most
+
+  1. =ah credentials resolve= (above), then =ah session show= / =ah execution-profile preview=
+     reading =SessionView.accountAffinity= and =ah_local_db::active_rate_limit_wait=.
+  2. =test_cli_execution_profile_preview_and_credentials_resolve_json=.
+  3. The TUI: =view_model/session_indicators.rs= (=SessionIndicatorsViewModel=) and the status
+     bar in =session_viewer_model.rs=. This is the *large* half -- =ah-tui= consumes no session
+     events at all today (=SessionStarted= appears in no file under =crates/ah-tui/src=), so
+     the named test's "feeds events into the viewer model" needs that path built, not extended.
+     Its countdown wants a new formatter: the only existing one (=fleet_status.rs:390=)
+     measures *elapsed* time from =started_at=/=completed_at= and renders four hours as
+     =252m 0s=.
+  4. =test_rest_and_tui_surface_associated_account_and_rate_limit_wait_countdown=.
+  5. WebUI session views (=webui/app=, with e2e specs under =webui/e2e-tests=).
+
+
 *** Modules to Study & Entry Points
 
 - =crates/ah-execution-profiles/src/preview.rs= & =crates/ah-execution-profiles/src/contract.rs=
