@@ -119,7 +119,10 @@ jobs:
     # still making progress -- in v0.6.10 two minutes into its last check,
     # with every package built. A timeout costs a full release cycle; the
     # higher limit costs nothing when the job runs fast.
-    timeout-minutes: 600
+    # 1080, not 600: v0.6.12 attempt 1 (run 38876245798) hit 600 minutes on
+    # high-mem-server while still building -- `ah-musl-static` alone took
+    # 4h22m there, against 22 minutes on a 24-core workstation.
+    timeout-minutes: 1080
 
     steps:
       # The `platform` workspace (required by `yarn install --immutable`, which the
@@ -501,7 +504,9 @@ jobs:
     # four minutes into electron-builder.
     # 480, not 240: it hit 240 minutes on slow runners in v0.6.10 and
     # v0.6.11 while still building (see build-linux's limit).
-    timeout-minutes: 480
+    # 720, not 480: v0.6.12 attempt 1 hit 480 minutes in the same musl build
+    # as build-linux, with no output for its last 4.5 h.
+    timeout-minutes: 720
 
     steps:
       # `yarn install` needs the internal `platform` submodule workspace; mint a
@@ -1451,7 +1456,10 @@ jobs:
     # Without this the job gets GitHub's default 360 minutes, and the 0.6.2 dry
     # run (37703648951) used all of them on an uncached build: 2h40 for
     # `yarn install` alone, then 3h in the NSIS/MSI build when it was cut off.
-    timeout-minutes: 720
+    # 1080, not 720: v0.6.12 attempt 1 (run 38876245798) spent 2h21m in
+    # `yarn install` and was cut off after 9h20m in the NSIS/MSI build, which
+    # took 4h12m in v0.6.11 and 6h06m in v0.6.10.
+    timeout-minutes: 1080
     # Surface the Azure signing endpoint as a job-level env var so the
     # post-build signing step can gate on it. Secrets cannot be referenced
     # from a step's own `if:` against its own `env:` block.
