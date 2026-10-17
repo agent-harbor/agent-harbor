@@ -320,16 +320,26 @@ impl<'a> StreamingRehydrator<'a> {
     /// Flush the carried tail at stream end: rehydrate any placeholder that
     /// completed exactly at the end of the stream and emit the remaining bytes.
     pub fn finish(mut self) -> (Vec<u8>, ShieldOutcome) {
-        if self.rehydrator.is_noop() || self.pending.is_empty() {
-            let outcome = ResponseRehydrator::outcome(self.counts, self.unrestored);
-            return (std::mem::take(&mut self.pending), outcome);
-        }
-        let pending = std::mem::take(&mut self.pending);
-        let restored =
-            self.rehydrator.rehydrate_into(&pending, &mut self.counts, &mut self.unrestored);
-        let rehydrated = restored.unwrap_or(pending);
+        let rehydrated = self.flush_at_boundary();
         let outcome = ResponseRehydrator::outcome(self.counts, self.unrestored);
         (rehydrated, outcome)
+    }
+
+    /// Flush the carried tail at a point the caller knows no placeholder
+    /// spans, and keep streaming. The Active Proxy note (Agent Notification
+    /// Channel M5) is written at a structured-item boundary of the response —
+    /// between SSE events, or at the end of a JSON string or array — where a
+    /// placeholder can neither continue nor complete, so emitting the tail
+    /// there is exactly what the stream would have emitted, and the note's
+    /// bytes can follow without being mistaken for the rest of a placeholder.
+    pub fn flush_at_boundary(&mut self) -> Vec<u8> {
+        let pending = std::mem::take(&mut self.pending);
+        if self.rehydrator.is_noop() || pending.is_empty() {
+            return pending;
+        }
+        self.rehydrator
+            .rehydrate_into(&pending, &mut self.counts, &mut self.unrestored)
+            .unwrap_or(pending)
     }
 }
 

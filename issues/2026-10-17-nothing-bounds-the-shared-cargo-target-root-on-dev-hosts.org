@@ -86,6 +86,38 @@
   headroom. With the cleanup above, this host gets its space back around
   2026-10-19 05:00, unless an operator reaps sooner.
 
+** On gpu-server-002, no reaper runs and the snapshots have dependent clones
+
+  The 72 h reaper does not bound reclaim on every ZFS host. On gpu-server-002
+  (2026-10-17 06:30 to 06:45 EEST, =zfs_root/root/home=, pool =zfs_root= 1.72 T),
+  there was no =ah-reap-expired-zfs-resources= timer or unit at all. Each of the
+  4 oldest of the 5 snapshots on the dataset (=ah_snapshot_branch-<uuid>=,
+  created 2026-10-16 16:06 to 2026-10-17 05:57) is the origin of a branch clone
+  =zfs_root/root/home-ah_branch_branch-<uuid>=, mounted under
+  =/tmp/ah-zfs-clones/=. A dry run cannot destroy them without =-R=, which would
+  also destroy the clones:
+
+  #+begin_example
+  $ zfs destroy -nvp 'zfs_root/root/home@ah_snapshot_branch-aab629bb-...%ah_snapshot_branch-d6ce2277-...'
+  cannot destroy '...@ah_snapshot_branch-aab629bb-...': snapshot has dependent clones
+  use '-R' to destroy the following datasets:
+  zfs_root/root/home-ah_branch_branch-aab629bb-7749-4225-be6a-78b994d6a370
+  #+end_example
+
+  Deleting about 220 GB of cargo-target output there (whole dirs whose checkout
+  no longer exists, and =deps/= older than 12 h in idle dirs) took
+  =usedbydataset= from 742 G to 521 G and =usedbysnapshots= from 289 G to 509 G.
+  =avail= stayed at 113 G. =df= reported 87 % -> 83 % because ZFS shrinks the
+  =Size= column along with =refer=, so =df= reads as an improvement that did
+  not happen. On such a host, cargo-target space comes back only after each
+  branch clone whose origin snapshot predates the deletion is destroyed. No age
+  limit or reaper releases it. Item 4 of the suggested direction, keeping build
+  caches on a dataset that the branch snapshots exclude, is therefore the only
+  fix for these hosts, not just a speed-up.
+
+  On m3 (APFS), the same check found =f21964a9c0929bb8= back at 133 GB, up from
+  83 GB when it was measured at about 04:40, a growth of about 50 GB in two hours of live builds.
+
 ** The hook makes the target dir both undeletable and fragile
 
   On nixos-ci-bare-004 and m3, and reportedly m1, the user-level

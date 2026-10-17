@@ -650,7 +650,14 @@ ah agent monitor [--session <id>] [--database <path>] [--since <event-id>] [--fo
   explicitly. The session and database are resolved as a pair, exactly as for the
   notification hook (§ "Hook-mediated delivery").
 - `--since` replays from a known event id, so a reader that restarts does not
-  miss the gap. Events carry monotonic ids per session for exactly this.
+  miss the gap. Events carry monotonic ids per session for exactly this. Without
+  it, a reader starts at the beginning of the queue, except a session's **own**
+  monitor. That one starts after the events the session's Active Proxy note has
+  already delivered into the same agent (§ "Active Proxy delivery").
+  Before every write the own monitor records how far it is about to get
+  (`monitor-delivered`), so the note never delivers those events again, and in
+  the same write transaction reads the note's position: an event the note has
+  already delivered is not written, with or without `--since`.
 - Exits when the session ends, so a supervising reader sees termination as
   end-of-stream rather than silence.
 - Writes **only** events to stdout. Diagnostics go to the log file per
@@ -1406,7 +1413,9 @@ start --agent codex|gemini`, with the agent's home under `$AH_HOME/agents`
   binds the endpoint for that session before starting the workload, carries the
   directory in, and exports the session to the workload as `AH_SESSION_ID`. It
   hands the endpoint down as `AH_NOTIFICATION_DRAIN_SOCKET` and
-  `AH_NOTIFICATION_DRAIN_SESSION_ID`. The nested `ah agent start` is itself
+  `AH_NOTIFICATION_DRAIN_SESSION_ID`. Beside it, it hosts the Active Proxy note's
+  `proxy-inject` endpoint for the same session and hands that down as
+  `AH_NOTIFICATION_PROXY_DRAIN_SOCKET` (§ "Active Proxy delivery"). The nested `ah agent start` is itself
   inside the sandbox, so an endpoint of its own would be denied the same write.
   It binds the hook to the handed-down endpoint when that is scoped to its own
   session, and scrubs both names, and `AH_SANDBOX_SESSION_ID`, from the agent.
@@ -1450,7 +1459,13 @@ trusted side, and cannot be named in a request:
 - the **database** is the one the host resolved outside the sandbox (before
   `ah agent start` scrubs `AH_HOME` and `AH_DAEMON_DB_PATH`, or the daemon's own
   for a sandbox job);
-- the **reader** (`native-hook`) and the batch bound (eight) are the hook's.
+- the **reader** and the batch bound (eight) are the endpoint's: `native-hook`
+  for the hook's endpoint, `proxy-inject` for the Active Proxy note's
+  (§ "Active Proxy delivery"). The wire protocol and its client are shared by
+  both readers (`ah_notification_routing::drain_endpoint`). The hook's endpoint
+  answers only the single-shot `{"protocol":1}`. The note's endpoint answers only
+  its peek, claim and release phases, whose positions it checks against what it
+  has shown and granted.
 
 A request is `{"protocol":1}` and nothing else. An unknown key, such as a session,
 organization, database, reader or limit, is refused rather than ignored, and the
@@ -1502,6 +1517,267 @@ or stderr the agent parses. A delivery is `info` and names the `route`
 fallback is `warn`. Event text is never logged: the hook logs ids, the host logs
 ids and counts.
 
+### Active Proxy delivery (`proxy-inject`)
+
+An agent with neither native tier — no verified hook contract and no verified
+background stream-watching tool for the version it reports — still sends every
+model request through the LLM API proxy when the session is proxied. So the proxy
+appends an Agent Harbor **system note** carrying the session's queued events to
+the next upstream response, and the agent receives it as part of what the model
+returned. The agent needs no mechanism of its own. The delivery point is the next
+response that can carry a note, which is no later than a hook's next tool call.
+The implementation is `crates/llm-api-proxy/src/notification_injection/`.
+
+**Which sessions.** `ah agent start` decides the tier from the capability record
+(`NotificationCapability::delivery_tier`, § "Survey results"). A proxied agent
+with a verified stream tool is `native-stream`. Otherwise one with a verified
+hook is `native-hook`. Otherwise a proxied session is `proxy-inject`, and
+one without a proxy gets `none`. An agent the record does not know is `proxy-inject`.
+The agent's `--version` is probed only for an agent with a verified row, since
+only then does it decide the tier. A note spec
+(`ah_domain_types::proxy_note::ProxyNoteSpec`: the session and the organization
+the launch authenticated — never the proxy's own environment, since one managed
+proxy serves sessions of many organizations — the absolute daemon
+database resolved before the environment scrub, the ledger, and a drain
+endpoint when the proxy runs in a sandbox) is handed to:
+
+- a `proxy-inject` session, as its delivery;
+- a `native-stream` session, as its **fallback**. The monitor bootstrap starts
+  `ah agent monitor` only on a request that offers the stream tool, and the
+  provider can withhold it: Claude Code's `Monitor` is gated server-side and
+  deferred behind tool search (§ "Background stream-watching tools (M9)"). Until
+  the session's own monitor is attached, the note delivers its events.
+
+A `native-hook` session is never handed one: its hook delivers at the next tool
+call.
+
+**No event twice, between the note and the monitor.** Both readers deliver into
+the same agent, so they share positions in `agent_session_reader_cursors`:
+
+- the note's claim (below) is refused while the session's own monitor has a
+  fresh presence heartbeat (§ "The command"), checked **inside** the claim's
+  write transaction;
+- before every write, the monitor records the furthest event it is about to write
+  out, in a row that outlives its exit (`monitor-delivered`), and reads the note's
+  position (`proxy-inject`) in the **same write transaction**
+  (`MonitorPresence::record_delivery`); it writes only events past that position.
+  The note's batch starts after `monitor-delivered`, and its claim is refused
+  (`Lost`) if `monitor-delivered` has moved past where the batch it peeked
+  starts. SQLite admits one writer at a time, so of a claim and a monitor's record
+  the one that commits second sees the other: a claim that won is skipped by the
+  monitor, and a record that won makes the claim lose. This holds however long
+  either side stalls; it does not depend on the heartbeat being fresh;
+- the session's own monitor, started without `--since`, starts after the note's
+  position, read the same way;
+- once the session's monitor bootstrap (§ "Proxy first-response monitor
+  bootstrap") has started a monitor in the same proxy, the note claims nothing
+  until some monitor of the session has recorded a delivery. A monitor in a
+  sandbox that denies it the database write streams every event but can record
+  neither its presence nor its deliveries, so without this the note would deliver
+  every event beside it. A recorded monitor that has since withdrawn lets the note
+  resume.
+
+The same rules apply to a `proxy-inject` session whose agent started a monitor
+itself. One residual case remains: an own monitor that the agent starts itself, in
+a sandbox, without the bootstrap. It cannot record anything, so the note cannot
+see it.
+
+**Where in the response.** Only at a structured-item boundary, after everything
+the model produced. The note is never inside a streamed item and never in place
+of a tool call the agent is about to execute, and the response keeps the
+provider's stop reason. The provider's bytes reach the agent unchanged and in
+order: the note is inserted between them. The one exception is a Chat
+Completions JSON message whose `content` is `null`, which the note's text
+replaces.
+
+| Wire                                                            | The note is                                                                      | Inserted                                                                                                                                                              |
+| --------------------------------------------------------------- | -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Anthropic Messages                                              | a trailing `text` content block                                                  | SSE: `content_block_start`/`_delta`/`_stop` at the next index, before `message_delta`, once every block has stopped. JSON: at the end of `content`                    |
+| OpenAI Chat Completions                                         | appended to the message's `content`, after a blank line when there is model text | SSE: one chunk before choice 0's `finish_reason` chunk, when that chunk carries no content or tool-call delta. JSON: inside the `content` string, or as the `content` |
+| OpenAI Responses                                                | an output item of its own: a `message` with id `msg_agentharbor_note_<hex>`      | SSE: the item's whole event sequence before `response.completed`, once every item is done. JSON: at the end of `output`                                               |
+| Gemini `generateContent`, plain and in the Code Assist envelope | a final text part, after a blank line when it follows model text                 | SSE: a chunk of its own after the provider's last, once the stream ended with `finishReason: STOP`. JSON: at the end of `parts`                                       |
+
+Each representation is one the agent's parser already accepts. Codex takes items
+from `response.output_item.done` and does not read `sequence_number`
+(`codex-rs/codex-api/src/sse/responses.rs`). Gemini CLI reads every chunk to the
+end of the stream, keeps the `finishReason` an earlier chunk carried, and joins
+adjacent model text parts (`packages/core/src/core/geminiChat.ts`,
+`processStreamResponse`). The blank line before the note is what lets the fold
+find it after that join. Some responses carry no note: one cut off by the output
+limit (`max_tokens`, `length`, `incomplete`, Gemini `MAX_TOKENS`), a refusal
+(Anthropic `stop_reason: refusal`, a Chat `refusal`, a Responses `refusal` part)
+or error, a stream cut short, more than one choice, a non-2xx status, or a
+`Content-Encoding` the proxy does not decode.
+
+**The note's text.** It opens with
+`[Agent Harbor system note ahnote_<32 hex digits>]` and a line saying that Agent
+Harbor added it, and that neither the model, the operator nor the model provider
+wrote it. It closes with `[end of Agent Harbor system note ahnote_…]`. Between
+them is the batch, rendered by the renderer the hook uses
+(`ah_domain_types::notification_notice`). Each event's header names its `trust`.
+An external event is marked `UNTRUSTED`, and its text is quoted with `|`
+prefixes between begin and end lines. When more events wait, the note says how
+many. Every line of event text is indented, so no event can forge either marker,
+and the markers are ASCII, so a client that escapes non-ASCII text still carries
+them verbatim.
+
+**Suppressed in constrained output modes.** An extra item only adds to a
+free-form response. In a constrained output mode it changes what the response
+means, so the proxy adds no note in these cases:
+
+- structured output: Anthropic `output_config.format` or `output_format`; OpenAI
+  `response_format` or `text.format` of type `json_schema` or `json_object`;
+  Gemini `responseMimeType` JSON or enum, or a response schema;
+- forced tool use: a `tool_choice` that requires a tool, or Gemini
+  `functionCallingConfig.mode: ANY`;
+- an assistant (model) prefill;
+- a Chat Completions request for several choices;
+- a Responses request that continues a Conversations API conversation
+  (`conversation`). The provider builds that turn from stored output that never
+  held the note, and no request names the response the note went out with. None
+  of the supported agents uses the Conversations API;
+- a Responses prewarm (`generate: false`, Codex's WebSocket warm-up), which
+  produces no output the agent reads.
+
+The events stay queued for the first later response that can carry them. A
+Responses request that continues a response by `previous_response_id` **is**
+noted. The provider rebuilds that conversation from the output it stored, which
+never held the note, and the client sends only what is new. So the proxy carries
+the note into the request that continues the noted response, as a user message
+at the end of its input, and the provider stores it with that turn. A proxy
+restarted in between finds the note again in its ledger, keyed by the response
+id.
+
+**At most once, and only what was delivered.** Two phases, on both claim routes.
+First, only once it holds a boundary, the proxy reads the next batch for its
+reader (`proxy-inject`, a cursor in `agent_session_reader_cursors`) without
+consuming it (`AgentEventQueue::peek_for_reader_above`). The batch starts after
+both its own position and the monitor's `monitor-delivered` row. The proxy
+renders the note. Second, it claims the batch with a compare-and-set of its
+cursor from the position it read (`claim_unless_monitor_attached`, with the
+batch's start), refused while the monitor is attached or once it has delivered
+past that start. Of two claimants, exactly one wins, and the loser adds
+nothing. Events with no boundary to go to are never claimed: the queue was empty,
+or the response was suppressed or ended uncleanly. One note carries at most eight
+events, and claims within one proxy are serialized. A note the audit ledger
+cannot record is not delivered, and its claim is given back by the same
+compare-and-set, so the batch stays queued. On the endpoint route, a claim whose
+answer is lost is given back too. A release undoes nothing if the claim was
+never granted.
+
+**What the provider is sent: the fold.** When the agent replays its history, the
+proxy takes the note out of the model's turn before the request goes upstream.
+That restores the turn the provider produced, byte for byte, which also keeps a
+signed thinking block valid for its turn. The note goes into the turn that
+follows, after a lead line saying Agent Harbor appended it and the model did not
+write it. Where it goes depends on the wire:
+
+- Anthropic: in the next user turn, after its `tool_result` blocks;
+- Gemini: at the end of the next user turn's parts, after the function responses;
+- Chat Completions: as a new user message after the tool messages;
+- Responses: as a user message item after the tool outputs.
+
+A model turn that held nothing but a note is removed, and the user turns on
+either side are merged. The fold is keyed by the markers, so every request of the
+conversation carries the same bytes and the prompt cache sees an append-only
+history. A proxy that notes the session folds **only the notes it delivered**:
+the id and the exact text must match a `notification_note` record in its ledger,
+which it reads once at start, so this holds across a proxy restart. Note-shaped
+text that matches no record stays in the model's turn as the model's own. A model
+can be led to echo a "note" that a file, a tool output or an event showed it, and
+moving that text under the lead line would give it Agent Harbor's authority. A
+proxy path with no note spec cannot tell, and folds every well-formed note, so
+that no path sends the provider Agent Harbor text as the model's. A note in the last turn
+of a request, with no turn after it, is left out of the request. It remains in
+the ledger.
+
+**Audit** ([Active-Proxy.md](Active-Proxy.md#injected-notes)). Before delivery,
+each note is recorded in the session's `synthesized-turns.jsonl` as an
+`agent-harbor.synthesized-turn.v1` record of kind `notification_note`, with
+`origin: agent_harbor_injected`. The record carries the session, agent, wire,
+streaming flag, note id, `notification_ids`, each event's kind and trust, how
+many events remain, and the `route` that claimed them (`database` or `endpoint`).
+It also carries the exact inserted bytes and their SHA-256. Its
+`provider_original` field gives the provider's response id, `modified: false`,
+and the offset in the provider's (shielded) bytes where the note went, plus the
+provider bytes it replaced, if any. Removing the recorded bytes at that offset
+gives back exactly what the provider sent. The trusted capture keeps those
+bytes, and a separate `notification_note_folded` record marks the first request
+that replayed the note folded. The note is never reported as provider output.
+The MITM reports expected tool events and LLM API calls from the provider's
+bytes, and the managed proxy keeps the provider's response beside the noted one
+(`ProxyResponse::provider_original`) for the same consumers.
+
+**Where it runs.** On both proxy paths a production session can take, as for the
+monitor bootstrap:
+
+- the transparent-capture MITM (`llm-api-proxy raw-tls-mitm-launch --proxy-note
+<spec>`, HTTP/1.1 and HTTP/2, and OpenAI Responses over a WebSocket);
+- the managed proxy, where the launcher hands the spec to `/prepare-session` as
+  `proxy_note`. As with the bootstrap, the ledger path in the spec is confined to
+  an absolute `synthesized-turns.jsonl`. The managed proxy's Gemini endpoint
+  converts to Chat Completions internally, so its notes and folds take the Chat
+  Completions form.
+
+The in-VM capture listener only folds, because the in-VM executor binds no queue
+to its agent (§ "Proxy first-response monitor bootstrap").
+
+**OpenAI Responses over a WebSocket.** Codex's WebSocket transport sends each
+turn as a `response.create` message and receives each event as one message.
+Every generating request continues the previous response by
+`previous_response_id`: a prewarm (`generate: false`) comes first, then
+incremental requests (`codex-rs/core/src/client.rs`). Codex builds each
+incremental request from its own history, which already holds the note's item,
+so the request carries only what is new and never the note. The MITM:
+
+- applies the request stage to every `response.create`: the fold, the carry
+  above, and the arming, with the prewarm suppressed;
+- sends the note's item events as messages of their own before the
+  `response.completed` message. The record's offset counts provider messages
+  (`offset_unit: websocket_messages`).
+
+The model sees the note through the carry into the next `response.create`.
+
+**In a sandbox: the endpoint route.** The transparent-capture proxy runs inside
+the agent's sandbox, where the daemon database is read-only, so it cannot
+advance its cursor (§ "The drain endpoint"). A session with a note spec whose
+proxy runs in a sandbox is therefore given a `proxy-inject` drain endpoint,
+bound outside the sandbox:
+
+- `ah agent start`'s Linux local-sandbox arm binds one and puts it into the spec;
+- `ah sandbox --session-id` hosts one beside the hook's and hands it down as
+  `AH_NOTIFICATION_PROXY_DRAIN_SOCKET`, with `AH_NOTIFICATION_DRAIN_SESSION_ID`,
+  and the nested `ah agent start` uses it.
+
+The endpoint speaks the note's two phases, run on the trusted side:
+
+- `{"protocol":1,"op":"peek"}` returns the batch, the position it was read from
+  and where it starts, not consumed. The endpoint remembers the batch it showed;
+- `{"op":"claim","from":C,"to":L}` takes it by compare-and-set, judged against
+  the batch the endpoint last showed: `L` must be one of its events, `C` its
+  position, and the claim is refused while the monitor is attached or once the
+  monitor has delivered past the batch's start. `"after_monitor_bootstrap":true`
+  (the proxy's bootstrap started a monitor) also refuses it until a monitor has
+  recorded a delivery. That flag can only make a claim stricter;
+- `{"op":"release","from":L,"to":C}` gives back exactly the last claim the
+  endpoint granted, once.
+
+A holder can take its own session's batch, or give back the one it just took,
+and nothing else. It cannot skip past events it was not shown, rewind past its
+own claim, choose a session, organization or reader, or drain in one shot. The
+hook's endpoint keeps its single-shot drain and refuses every phase. An
+unreachable endpoint sends the proxy to the database route, as it does the hook.
+The managed proxy runs outside any sandbox and keeps the database route.
+
+**Logging** follows [Logging-Guidelines.md](Logging-Guidelines.md). The proxy
+logs under `component = "llm-api-proxy"`, `operation = "proxy_note"`. A
+delivered note is `info`, with the note id, the wire, the route, and the event
+ids and counts. A suppressed or note-less response is `debug`, with the reason.
+A failed claim, presence read, endpoint exchange or fold record is `warn`, and a
+note the ledger could not record is `error`. `ah agent start` logs the resolved
+tier and the endpoint under `component = "ah-cli"`, `operation = "proxy_note"`.
+Event text is never logged.
+
 ## Security
 
 This channel writes text into an agent's context, which makes it a
@@ -1530,10 +1806,10 @@ organization was read from the request instead of the authenticated context.
 
 ## Implementation gap
 
-- Active Proxy (`proxy-inject`) and TUI (`inject-next-turn`) queue readers for agents that cannot tail a background stream (M5–M6). Until M5 ships, nothing pushes events into a session whose hook tier degrades to `proxy-inject`: they stay in the queue for an agent that reads `ah agent monitor` itself. The hook-mediated (`native-hook`) reader shipped in M4 (§ "Hook-mediated delivery").
+- The TUI (`inject-next-turn`) queue reader, for sessions whose model traffic passes no proxy (M6). The hook-mediated (`native-hook`, M4) and Active Proxy (`proxy-inject`, M5) readers are shipped (§ "Hook-mediated delivery", § "Active Proxy delivery").
 - Class 1 runtime wiring: the Anti-Halting Monitor is not yet instantiated in live command execution (`CommandTraceBridge`, the REST executor — M10), so no production process emits a conclusion yet; and the configurable/capability-gated choice between `ah agent monitor` delivery with backoff reminders and `[AH-ANTI-HALT]` auto-backgrounding (`[anti_halting.process_timeouts]`, M11). The class-1 producer, the conclusion signal and its evidence reference are shipped (M7) and are what those milestones attach.
 
-`SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
+`SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
 
 ## Cross-links
 

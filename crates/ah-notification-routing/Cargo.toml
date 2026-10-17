@@ -11,6 +11,10 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+# Agent Notification Channel M4/M5: the drain-endpoint wire protocol
+# (`drain_endpoint`) carries the `AgentNotice` projection every queue reader
+# renders, which lives with the rest of the shared notice types.
+ah-domain-types = { workspace = true }
 # Async runtime + axum web framework for REST handlers.
 axum = { version = "0.7", features = ["macros", "tokio"] }
 tokio = { workspace = true }

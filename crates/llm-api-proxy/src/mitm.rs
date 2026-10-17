@@ -66,6 +66,10 @@ use crate::account_cache::{
     ResolvedCredential, RewrittenHeaders,
 };
 use crate::monitor_bootstrap::{self, Interception, MonitorBootstrap, SyntheticResponse};
+use crate::notification_injection::response::WebSocketNoter;
+use crate::notification_injection::{
+    self as notes, NoteInjector, NoteWire, ResponseNoteStage, StageOutput,
+};
 use crate::notification_socket::{
     ExpectedEventData, ExpectedEventRequest, LlmApiCallCache, LlmApiCallData,
 };
@@ -74,7 +78,7 @@ use crate::request_shield::{
     PatternDetectionEvent, RequestShieldRuntime, SecretShieldedEvent, ShieldDecision,
     ShieldDirection, ShieldOutcome,
 };
-use crate::response_rehydrate::ResponseRehydrator;
+use crate::response_rehydrate::{ResponseRehydrator, StreamingRehydrator};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -342,6 +346,13 @@ pub struct TlsMitmConfig {
     /// MITM folds an already-synthesized turn out of the requests it
     /// forwards, set or not.
     pub monitor_bootstrap: Option<Arc<MonitorBootstrap>>,
+    /// The session's Active Proxy response note (Agent Notification Channel
+    /// M5; [`crate::notification_injection`]). When set, an inference
+    /// response whose request is not in a constrained output mode gets the
+    /// session's queued events appended as an Agent Harbor note at a
+    /// structured-item boundary. Every MITM folds delivered notes out of the
+    /// requests it forwards, set or not.
+    pub notification_injector: Option<Arc<NoteInjector>>,
     /// Optional task tracker that owns the per-connection MITM handler
     /// tasks. The caller can `tracker.close()` + `tracker.wait()` after
     /// aborting the accept loop to drain any in-flight TLS exchanges,
@@ -681,6 +692,10 @@ impl MitmInterceptor {
                 request_record_tee: config.request_record_tee,
                 cost_capture: Arc::new(CostCapture::new(config.capture_attribution)),
                 account_cache: config.account_cache,
+                notification_injector: link_note_to_bootstrap(
+                    config.notification_injector,
+                    config.monitor_bootstrap.as_ref(),
+                ),
                 monitor_bootstrap: config.monitor_bootstrap,
                 pin_upstream_origin: false,
                 tunnel_host: None,
@@ -1020,6 +1035,7 @@ struct MitmProxyContext {
     /// host through it. `None` (the local listener) routes each request by
     /// its own `Host`, as before.
     tunnel_host: Option<String>,
+    notification_injector: Option<Arc<NoteInjector>>,
 }
 
 /// Whether a request for `origin_host` may be served on this connection
@@ -1150,6 +1166,15 @@ where
         }
         BootstrapStage::Forward(body) => body,
     };
+    // Agent Notification Channel M5: fold delivered notes out of the history
+    // the agent replays, and decide whether this response may carry one.
+    let (request_body, note_wire) = apply_note_stage(
+        &context,
+        &request.method,
+        &request.target,
+        &request.headers,
+        request_body,
+    );
 
     // Secret shielding (M1 known values + M3 backstop): tokenize secret values in
     // the parsed inference request body before it leaves the trust boundary. The
@@ -1258,12 +1283,14 @@ where
         ),
         None => None,
     };
+    let note_stage = note_stage_for(&context, note_wire, status, &headers);
     let (response_body_bytes, response_summary) = write_http11_upstream_response_stream(
         stream,
         status,
         &headers,
         response,
         plaintext_response_body.as_mut(),
+        note_stage,
         inference_endpoint && response_is_event_stream(&headers),
         rehydrator_for(&context, inference_endpoint),
         context.allowlist.as_ref().filter(|_| inference_endpoint),
@@ -1427,6 +1454,9 @@ async fn handle_h2_request(
             }
             BootstrapStage::Forward(body) => body,
         };
+    // Agent Notification Channel M5: see the HTTP/1.1 path.
+    let (request_body, note_wire) =
+        apply_note_stage(&context, &method, target, &request_headers, request_body);
 
     // Secret shielding (M1 known values + M3 backstop): tokenize secret values in
     // the parsed inference request body before relay. The shielded body is
@@ -1554,10 +1584,12 @@ async fn handle_h2_request(
         ),
         None => None,
     };
+    let note_stage = note_stage_for(&context, note_wire, status, &headers);
     let (response_body_bytes, response_summary) = send_h2_upstream_response_stream(
         &mut send_stream,
         response,
         plaintext_response_body.as_mut(),
+        note_stage,
         inference_endpoint && response_is_event_stream(&headers),
         rehydrator_for(&context, inference_endpoint),
         context.allowlist.as_ref().filter(|_| inference_endpoint),
@@ -1766,6 +1798,9 @@ where
     let mut response_summary = Vec::new();
     let mut request_body_bytes = 0_usize;
     let mut response_body_bytes = 0_usize;
+    // Agent Notification Channel M5: the note of the response the last
+    // `response.create` armed, if any (`WebSocketNoter`).
+    let mut ws_note: Option<WebSocketNoter> = None;
 
     loop {
         tokio::select! {
@@ -1785,6 +1820,16 @@ where
                 write_websocket_plaintext_payload(&mut plaintext_request_body, &message)
                     .await
                     .context("write plaintext WebSocket request frame")?;
+                // Agent Notification Channel M5: fold delivered notes out of
+                // (and carry a continued response's note into) the request,
+                // and arm the note for its response.
+                let message = if websocket_response_create(&message) {
+                    let (message, armed) = apply_websocket_note_stage(&context, &path, message);
+                    ws_note = armed.then(WebSocketNoter::default);
+                    message
+                } else {
+                    message
+                };
                 track_websocket_payload(
                     &message,
                     &mut request_body_bytes,
@@ -1826,6 +1871,21 @@ where
                 write_websocket_plaintext_payload(&mut plaintext_response_body, &message)
                     .await
                     .context("write plaintext WebSocket response frame")?;
+                // Agent Notification Channel M5: the note's own messages go
+                // before the event its boundary precedes.
+                if let (Some(noter), Some(injector), Ok(text)) =
+                    (ws_note.as_mut(), context.notification_injector.as_ref(), message.to_text())
+                {
+                    if let Some(boundary) = noter.observe(text) {
+                        ws_note = None;
+                        for event in injector.websocket_note_at(&boundary).await.unwrap_or_default() {
+                            if let Err(err) = downstream_ws.send(WsMessage::Text(event)).await {
+                                tracing::debug!(error = %err, "downstream websocket write ended");
+                                break;
+                            }
+                        }
+                    }
+                }
                 track_websocket_payload(
                     &message,
                     &mut response_body_bytes,
@@ -2738,6 +2798,7 @@ async fn write_http11_upstream_response_stream<W>(
     headers: &reqwest::header::HeaderMap,
     response: reqwest::Response,
     mut plaintext_body: Option<&mut tokio::fs::File>,
+    note_stage: Option<ResponseNoteStage>,
     terminate_on_sse_terminal: bool,
     rehydrator: Option<&ResponseRehydrator>,
     allowlist: Option<&ah_command_trace_server::SharedAllowlist>,
@@ -2771,7 +2832,7 @@ where
     let mut response_body_bytes = 0_usize;
     let mut response_summary = ResponseSummary::default();
     let mut upstream_stream = response.bytes_stream();
-    let mut stream_rehydrate = rehydrator.filter(|r| !r.is_noop()).map(|r| r.stream());
+    let mut transform = AgentFacingTransform::new(note_stage, rehydrator);
     let mut terminal_detector = terminate_on_sse_terminal.then(SseTerminalDetector::default);
     let mut allowlist_scan = allowlist.map(|list| AllowlistPopulator::new(list.clone()));
     while let Some(chunk) = upstream_stream.next().await {
@@ -2790,10 +2851,7 @@ where
             file.write_all(&chunk).await?;
             file.flush().await?;
         }
-        let outbound = match stream_rehydrate.as_mut() {
-            Some(state) => state.push(&chunk),
-            None => chunk.to_vec(),
-        };
+        let outbound = transform.push(&chunk).await;
         if !outbound.is_empty() {
             writer.write_all(format!("{:x}\r\n", outbound.len()).as_bytes()).await?;
             writer.write_all(&outbound).await?;
@@ -2804,14 +2862,14 @@ where
             break;
         }
     }
-    if let Some(state) = stream_rehydrate {
-        let (tail, outcome) = state.finish();
-        if !tail.is_empty() {
-            writer.write_all(format!("{:x}\r\n", tail.len()).as_bytes()).await?;
-            writer.write_all(&tail).await?;
-            writer.write_all(b"\r\n").await?;
-            writer.flush().await?;
-        }
+    let (tail, outcome) = transform.finish().await;
+    if !tail.is_empty() {
+        writer.write_all(format!("{:x}\r\n", tail.len()).as_bytes()).await?;
+        writer.write_all(&tail).await?;
+        writer.write_all(b"\r\n").await?;
+        writer.flush().await?;
+    }
+    if let Some(outcome) = outcome {
         emit_rehydration_events(context, session_id, &outcome);
     }
     writer.write_all(b"0\r\n\r\n").await?;
@@ -2824,6 +2882,7 @@ async fn send_h2_upstream_response_stream(
     send_stream: &mut h2::SendStream<Bytes>,
     response: reqwest::Response,
     mut plaintext_body: Option<&mut tokio::fs::File>,
+    note_stage: Option<ResponseNoteStage>,
     terminate_on_sse_terminal: bool,
     rehydrator: Option<&ResponseRehydrator>,
     allowlist: Option<&ah_command_trace_server::SharedAllowlist>,
@@ -2833,7 +2892,7 @@ async fn send_h2_upstream_response_stream(
     let mut response_body_bytes = 0_usize;
     let mut response_summary = ResponseSummary::default();
     let mut upstream_stream = response.bytes_stream();
-    let mut stream_rehydrate = rehydrator.filter(|r| !r.is_noop()).map(|r| r.stream());
+    let mut transform = AgentFacingTransform::new(note_stage, rehydrator);
     let mut terminal_detector = terminate_on_sse_terminal.then(SseTerminalDetector::default);
     let mut allowlist_scan = allowlist.map(|list| AllowlistPopulator::new(list.clone()));
     let mut saw_sse_terminal = false;
@@ -2873,10 +2932,7 @@ async fn send_h2_upstream_response_stream(
             file.write_all(&chunk).await?;
             file.flush().await?;
         }
-        let outbound = match stream_rehydrate.as_mut() {
-            Some(state) => state.push(&chunk),
-            None => chunk.to_vec(),
-        };
+        let outbound = transform.push(&chunk).await;
         let chunk_has_sse_terminal =
             terminal_detector.as_mut().is_some_and(|detector| detector.observe(&chunk));
         if !outbound.is_empty() {
@@ -2916,19 +2972,19 @@ async fn send_h2_upstream_response_stream(
     // stream reset wins that race.
     let has_terminal_capture_evidence =
         saw_sse_terminal || saw_complete_responses_tool_call || saw_responses_tool_call_identity;
-    if let Some(state) = stream_rehydrate {
-        let (tail, outcome) = state.finish();
-        if !tail.is_empty() {
-            if let Err(error) = send_h2_data(send_stream, Bytes::from(tail), false).await {
-                if !has_terminal_capture_evidence {
-                    return Err(error);
-                }
-                tracing::debug!(
-                    %error,
-                    "downstream reset HTTP/2 stream while flushing terminal SSE rehydration tail"
-                );
+    let (tail, outcome) = transform.finish().await;
+    if !tail.is_empty() {
+        if let Err(error) = send_h2_data(send_stream, Bytes::from(tail), false).await {
+            if !has_terminal_capture_evidence {
+                return Err(error);
             }
+            tracing::debug!(
+                %error,
+                "downstream reset HTTP/2 stream while flushing the held response tail"
+            );
         }
+    }
+    if let Some(outcome) = outcome {
         emit_rehydration_events(context, session_id, &outcome);
     }
     if let Err(error) = send_h2_data(send_stream, Bytes::new(), true).await {
@@ -3582,13 +3638,8 @@ async fn apply_monitor_bootstrap(
     let Some(endpoint) = monitor_bootstrap::messages_endpoint(method, target) else {
         return BootstrapStage::Forward(body);
     };
-    let codec = BodyCodec::from_header(header_value(headers, "content-encoding"));
-    let decoded = match codec {
-        Some(codec) => match codec.decode(&body) {
-            Some(decoded) => std::borrow::Cow::Owned(decoded),
-            None => return BootstrapStage::Forward(body),
-        },
-        None => std::borrow::Cow::Borrowed(body.as_slice()),
+    let Some((codec, decoded)) = decode_request_body(headers, &body) else {
+        return BootstrapStage::Forward(body);
     };
     // Parsing every inference body only for a fold would tax every exchange of
     // every session; the reserved id prefix is a cheap test for a synthesized
@@ -3614,27 +3665,236 @@ async fn apply_monitor_bootstrap(
     match interception {
         Interception::Respond(response) => BootstrapStage::Respond(response),
         Interception::Unchanged => BootstrapStage::Forward(body),
-        Interception::Rewritten => {
-            let Ok(rewritten) = serde_json::to_vec(&payload) else {
-                return BootstrapStage::Forward(body);
-            };
-            match codec {
-                None => BootstrapStage::Forward(rewritten),
-                Some(codec) => match codec.encode(&rewritten) {
-                    Ok(encoded) => BootstrapStage::Forward(encoded),
-                    Err(error) => {
-                        tracing::warn!(
-                            component = "llm-api-proxy",
-                            operation = "monitor_bootstrap",
-                            ?codec,
-                            "could not re-encode the folded request; forwarding it unfolded: \
-                             {error}"
-                        );
-                        BootstrapStage::Forward(body)
+        Interception::Rewritten => BootstrapStage::Forward(reencode_request_body(
+            codec,
+            &payload,
+            body,
+            "monitor_bootstrap",
+        )),
+    }
+}
+
+/// A request body as JSON-readable bytes: decoded from its
+/// `Content-Encoding` when that is a codec this proxy round-trips, the body
+/// itself when it carries none. `None` when it cannot be decoded, which a
+/// rewriting stage answers by forwarding the body untouched.
+fn decode_request_body<'a>(
+    headers: &[(String, String)],
+    body: &'a [u8],
+) -> Option<(Option<BodyCodec>, std::borrow::Cow<'a, [u8]>)> {
+    let codec = BodyCodec::from_header(header_value(headers, "content-encoding"));
+    let decoded = match codec {
+        Some(codec) => std::borrow::Cow::Owned(codec.decode(body)?),
+        None => std::borrow::Cow::Borrowed(body),
+    };
+    Some((codec, decoded))
+}
+
+/// The bytes to forward for a rewritten `payload`: serialized and re-encoded
+/// to the request's `codec`. The `original` body when either step fails —
+/// a rewrite that cannot be sent intact is not sent at all.
+fn reencode_request_body(
+    codec: Option<BodyCodec>,
+    payload: &serde_json::Value,
+    original: Vec<u8>,
+    operation: &'static str,
+) -> Vec<u8> {
+    let Ok(rewritten) = serde_json::to_vec(payload) else {
+        return original;
+    };
+    match codec {
+        None => rewritten,
+        Some(codec) => match codec.encode(&rewritten) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                tracing::warn!(
+                    component = "llm-api-proxy",
+                    operation,
+                    ?codec,
+                    "could not re-encode the rewritten request; forwarding it as sent: {error}"
+                );
+                original
+            }
+        },
+    }
+}
+
+/// The session's note, deferring to the session's monitor bootstrap when the
+/// proxy has both (`NoteInjector::defer_to_bootstrap`): once the bootstrap
+/// starts a monitor, the note claims nothing until a monitor has recorded a
+/// delivery, because one in a sandbox may stream without being able to.
+fn link_note_to_bootstrap(
+    injector: Option<Arc<NoteInjector>>,
+    bootstrap: Option<&Arc<MonitorBootstrap>>,
+) -> Option<Arc<NoteInjector>> {
+    if let (Some(injector), Some(bootstrap)) = (injector.as_ref(), bootstrap) {
+        injector.defer_to_bootstrap(bootstrap.clone());
+    }
+    injector
+}
+
+/// The note stage of the request path (Agent Notification Channel M5,
+/// [`crate::notification_injection`]): fold every delivered note out of the
+/// history before it is forwarded (with or without an injector, so every
+/// proxy sends the provider the same history), and decide whether the
+/// response may carry a note. A body this stage cannot read is forwarded
+/// untouched and its response is not noted.
+fn apply_note_stage(
+    context: &MitmProxyContext,
+    method: &str,
+    target: &str,
+    headers: &[(String, String)],
+    body: Vec<u8>,
+) -> (Vec<u8>, Option<NoteWire>) {
+    let Some(endpoint) = notes::note_endpoint(method, target) else {
+        return (body, None);
+    };
+    let Some((codec, decoded)) = decode_request_body(headers, &body) else {
+        return (body, None);
+    };
+    // Parsing every inference body only to look for a note would tax every
+    // exchange of every session; the ASCII begin marker is a cheap test.
+    if context.notification_injector.is_none() && !notes::may_carry_note(&decoded) {
+        return (body, None);
+    }
+    let Ok(mut payload) = serde_json::from_slice::<serde_json::Value>(&decoded) else {
+        return (body, None);
+    };
+    let decided = notes::prepare_request(
+        context.notification_injector.as_deref(),
+        endpoint,
+        &mut payload,
+    );
+    if !decided.folded {
+        return (body, decided.armed);
+    }
+    let forwarded = reencode_request_body(codec, &payload, body, "proxy_note");
+    (forwarded, decided.armed)
+}
+
+/// The note stage of a WebSocket `response.create` (OpenAI Responses over a
+/// WebSocket): the same fold, carry and arming as [`apply_note_stage`] on the
+/// message's JSON. Returns the message to forward (rewritten only when a note
+/// was folded or carried) and whether its response may carry a note.
+fn apply_websocket_note_stage(
+    context: &MitmProxyContext,
+    path: &str,
+    message: WsMessage,
+) -> (WsMessage, bool) {
+    if notes::note_endpoint("POST", path)
+        != Some(notes::NoteEndpoint::Inference(NoteWire::OpenAiResponses))
+    {
+        return (message, false);
+    }
+    let Some(mut payload) = websocket_payload_json(&message) else {
+        return (message, false);
+    };
+    let decided = notes::prepare_request(
+        context.notification_injector.as_deref(),
+        notes::NoteEndpoint::Inference(NoteWire::OpenAiResponses),
+        &mut payload,
+    );
+    let armed = decided.armed.is_some();
+    if !decided.folded {
+        return (message, armed);
+    }
+    match serde_json::to_string(&payload) {
+        Ok(text) => (WsMessage::Text(text), armed),
+        Err(_) => (message, armed),
+    }
+}
+
+/// The note stage of an armed response, when its status and headers admit
+/// one ([`ResponseNoteStage::for_response`]).
+fn note_stage_for(
+    context: &MitmProxyContext,
+    wire: Option<NoteWire>,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> Option<ResponseNoteStage> {
+    let wire = wire?;
+    let injector = context.notification_injector.clone()?;
+    let header =
+        |name: reqwest::header::HeaderName| headers.get(name).and_then(|value| value.to_str().ok());
+    ResponseNoteStage::for_response(
+        injector,
+        wire,
+        status.as_u16(),
+        header(reqwest::header::CONTENT_TYPE),
+        header(reqwest::header::CONTENT_ENCODING),
+    )
+}
+
+/// The agent-facing transforms of a provider response body, in order: the
+/// Active Proxy note (M5), which finds its boundary in the provider's bytes,
+/// then secret rehydration (M2) of the provider's bytes. A note's own bytes
+/// bypass rehydration — they are Agent Harbor's text, not the provider's — and
+/// the rehydrator is flushed before them, which is exact because a note only
+/// ever goes at a structured-item boundary, where no placeholder can be split.
+struct AgentFacingTransform<'a> {
+    notes: Option<ResponseNoteStage>,
+    rehydrate: Option<StreamingRehydrator<'a>>,
+}
+
+impl<'a> AgentFacingTransform<'a> {
+    fn new(notes: Option<ResponseNoteStage>, rehydrator: Option<&'a ResponseRehydrator>) -> Self {
+        Self {
+            notes,
+            rehydrate: rehydrator.filter(|r| !r.is_noop()).map(|r| r.stream()),
+        }
+    }
+
+    /// The agent-facing bytes for the next provider chunk.
+    async fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let Some(stage) = self.notes.as_mut() else {
+            return self.provider(chunk);
+        };
+        let outputs = stage.push(chunk).await;
+        self.apply(outputs)
+    }
+
+    fn provider(&mut self, bytes: &[u8]) -> Vec<u8> {
+        match self.rehydrate.as_mut() {
+            Some(state) => state.push(bytes),
+            None => bytes.to_vec(),
+        }
+    }
+
+    fn apply(&mut self, outputs: Vec<StageOutput>) -> Vec<u8> {
+        let mut out = Vec::new();
+        for output in outputs {
+            match output {
+                StageOutput::Provider(bytes) => {
+                    let bytes = self.provider(&bytes);
+                    out.extend(bytes);
+                }
+                StageOutput::Note(note) => {
+                    if let Some(state) = self.rehydrate.as_mut() {
+                        out.extend(state.flush_at_boundary());
                     }
-                },
+                    out.extend(note);
+                }
             }
         }
+        out
+    }
+
+    /// Everything still held once the provider stream ended, and the
+    /// rehydration outcome when a rehydrator ran.
+    async fn finish(mut self) -> (Vec<u8>, Option<ShieldOutcome>) {
+        let mut out = match self.notes.as_mut() {
+            Some(stage) => {
+                let outputs = stage.finish().await;
+                self.apply(outputs)
+            }
+            None => Vec::new(),
+        };
+        let outcome = self.rehydrate.take().map(|state| {
+            let (tail, outcome) = state.finish();
+            out.extend(tail);
+            outcome
+        });
+        (out, outcome)
     }
 }
 
@@ -5791,6 +6051,7 @@ mod tests {
             monitor_bootstrap: None,
             pin_upstream_origin: false,
             tunnel_host: None,
+            notification_injector: None,
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -6025,6 +6286,7 @@ mod tests {
             monitor_bootstrap: None,
             pin_upstream_origin: false,
             tunnel_host: None,
+            notification_injector: None,
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -8462,6 +8724,7 @@ data: [DONE]
             monitor_bootstrap: None,
             pin_upstream_origin: false,
             tunnel_host: None,
+            notification_injector: None,
         }
     }
 
@@ -8705,6 +8968,7 @@ data: [DONE]
                 ledger: Some(ledger.clone()),
             },
             monitor_bootstrap: None,
+            notification_injector: None,
             task_tracker: None,
         })
         .await

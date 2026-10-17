@@ -6711,6 +6711,7 @@ async fn test_mcp_config_tilde_expansion() {
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
         launch_affinity: Default::default(),
+        proxy_note: None,
         no_record: true,
         no_monitoring: false,
         no_viewer: false,
@@ -6834,6 +6835,7 @@ async fn test_mcp_config_absolute_path() {
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
         launch_affinity: Default::default(),
+        proxy_note: None,
         no_record: true,
         no_monitoring: false,
         no_viewer: false,
@@ -9670,6 +9672,7 @@ fn vm_orch_test_args(
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
         launch_affinity: Default::default(),
+        proxy_note: None,
         no_record: true,
         no_monitoring: false,
         no_viewer: false,
@@ -11630,6 +11633,124 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
     );
 }
 
+/// Agent Notification Channel M5: the Active Proxy note is resolved for a
+/// proxied `proxy-inject` session (its delivery) and a `native-stream` session
+/// (Claude Code in its verified range: the fallback until its own monitor
+/// attaches, the two sharing reader positions), never for a `native-hook`
+/// session (Codex in its verified range). A version outside a verified range degrades to
+/// `proxy-inject`, an agent with no verified row is `proxy-inject` without a
+/// probe, and the spec names the session, the daemon database and a ledger in
+/// the session's capture directory.
+#[tokio::test]
+async fn the_proxy_note_is_resolved_for_proxy_inject_and_native_stream_sessions_only() {
+    use ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE;
+    let binding = notification_hook_binding(
+        Some("ses_m5"),
+        Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
+        "org_a",
+    )
+    .expect("bindable");
+
+    let codex = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.162.1"));
+    assert!(
+        proxy_note_for_launch(AgentSoftware::Codex, &codex, Some(&binding), true, None)
+            .await
+            .is_none(),
+        "Codex 0.162.1 is served by its hook, so it gets no note"
+    );
+    assert_eq!(codex.probes(), 1, "the tier depends on the version");
+    // A native-stream session gets the note as its fallback until its own
+    // monitor attaches (the bootstrap needs a request that offers the tool).
+    let claude = VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.272"));
+    let fallback =
+        proxy_note_for_launch(AgentSoftware::Claude, &claude, Some(&binding), true, None)
+            .await
+            .expect("a native-stream session gets the note as its fallback");
+    assert_eq!(fallback.agent, "claude_code");
+
+    let unverified = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.162.0"));
+    let spec = proxy_note_for_launch(
+        AgentSoftware::Codex,
+        &unverified,
+        Some(&binding),
+        true,
+        None,
+    )
+    .await
+    .expect("a Codex outside its verified hook range falls back to proxy-inject");
+    assert_eq!(spec.validate(), Ok(()));
+    assert_eq!(spec.agent, "codex");
+    assert_eq!(spec.agent_version.as_deref(), Some("0.162.0"));
+    assert_eq!(spec.session_id, "ses_m5");
+    assert_eq!(spec.database, PathBuf::from("/var/lib/ah/daemon.sqlite"));
+    let ledger = spec.ledger.as_ref().expect("a ledger");
+    assert!(
+        ledger.ends_with(SYNTHESIZED_TURN_LEDGER_FILE),
+        "{}",
+        ledger.display()
+    );
+    assert_eq!(
+        ledger.parent(),
+        Some(
+            crate::agent_launchers::request_capture_out_dir(AgentSoftware::Codex, "ses_m5")
+                .as_path()
+        )
+    );
+
+    let failed_probe = VersionProbeAgent::new(VersionProbeBehaviour::Fails);
+    assert!(
+        proxy_note_for_launch(
+            AgentSoftware::Claude,
+            &failed_probe,
+            Some(&binding),
+            true,
+            None
+        )
+        .await
+        .is_some(),
+        "an unreported version degrades the verified stream tool to proxy-inject"
+    );
+
+    let goose = VersionProbeAgent::new(VersionProbeBehaviour::Reports("1.0.0"));
+    let spec = proxy_note_for_launch(AgentSoftware::Goose, &goose, Some(&binding), true, None)
+        .await
+        .expect("Goose has no native tier");
+    assert_eq!(spec.agent, "goose");
+    assert_eq!(
+        goose.probes(),
+        0,
+        "an agent with no verified row is not probed"
+    );
+
+    let reused = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.162.1"));
+    assert!(
+        proxy_note_for_launch(
+            AgentSoftware::Codex,
+            &reused,
+            Some(&binding),
+            true,
+            Some(Some("0.162.0".to_string()))
+        )
+        .await
+        .is_some(),
+        "an already-probed version decides the tier"
+    );
+    assert_eq!(reused.probes(), 0, "and is not probed again");
+
+    assert!(
+        proxy_note_for_launch(AgentSoftware::Goose, &goose, Some(&binding), false, None)
+            .await
+            .is_none(),
+        "unproxied, nothing can add a note"
+    );
+    assert!(
+        proxy_note_for_launch(AgentSoftware::Goose, &goose, None, true, None)
+            .await
+            .is_none(),
+        "without a session binding the proxy could not find the queue"
+    );
+}
+
 /// The hook is bound to the launch's session and to the daemon database
 /// resolved before the internal scrub, made absolute because the hook runs in
 /// the agent's working directory; anything that cannot be bound leaves the
@@ -11719,6 +11840,57 @@ async fn a_sandboxed_launch_binds_the_hook_to_a_session_scoped_drain_endpoint() 
     // The database does not exist, so the endpoint — reached through the path
     // the binding names — refuses, naming the database it is scoped to.
     match request_drain(bound.endpoint().expect("endpoint")).await {
+        Ok(DrainResponse::Refused { reason }) => {
+            assert!(reason.contains("absent-daemon.sqlite"), "{reason}");
+        }
+        other => panic!("the bound endpoint must answer for its own scope: {other:?}"),
+    }
+    let dir = endpoint.socket_dir().to_path_buf();
+    drop(endpoint);
+    assert!(!dir.exists(), "the endpoint is torn down with the launch");
+}
+
+/// Agent Notification Channel M5: a proxy note whose transparent-capture
+/// proxy runs in the local sandbox is pointed at a live drain endpoint scoped
+/// to the note's session, organization and database, for the `proxy-inject`
+/// reader — never the hook's — and the endpoint is gone once the launch drops
+/// it.
+///
+/// Fails if `bind_proxy_note_drain_endpoint` stops putting the socket into the
+/// spec (the sandboxed proxy falls back to the denied database write) or binds
+/// the endpoint for another reader or scope.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag unit
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_sandboxed_proxy_note_is_bound_to_its_own_drain_endpoint() {
+    use crate::notification_drain::{
+        DrainOp, DrainReader, DrainRequest, DrainResponse, ENV_NOTIFICATION_PROXY_DRAIN_SOCKET,
+        exchange,
+    };
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let mut spec = ah_domain_types::proxy_note::ProxyNoteSpec {
+        agent: "goose".into(),
+        agent_version: None,
+        session_id: "ses_m5".into(),
+        org_id: "org_a".into(),
+        database: scratch.path().join("absent-daemon.sqlite"),
+        ledger: None,
+        endpoint: None,
+    };
+    let endpoint = bind_proxy_note_drain_endpoint(&mut spec).expect("an endpoint is bound");
+    assert_eq!(spec.endpoint.as_deref(), Some(endpoint.socket_path()));
+    assert_eq!(spec.validate(), Ok(()));
+    assert_eq!(endpoint.reader(), DrainReader::ProxyInject);
+    assert_eq!(
+        endpoint.handoff_environment()[0].0,
+        ENV_NOTIFICATION_PROXY_DRAIN_SOCKET,
+        "handed down under the note's variable, not the hook's"
+    );
+    let peek = DrainRequest::phase(DrainOp::Peek, None, None);
+    match exchange(spec.endpoint.as_deref().expect("endpoint"), &peek).await {
         Ok(DrainResponse::Refused { reason }) => {
             assert!(reason.contains("absent-daemon.sqlite"), "{reason}");
         }

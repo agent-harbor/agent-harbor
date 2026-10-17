@@ -246,16 +246,21 @@ address of the zone; there is no pattern matcher
 
 ### 4.2 Amazon SES receiving
 
-An SES receipt rule whose recipient condition is a domain matches every
-address on that domain, apex or subdomain
-([Amazon SES: receipt rules](https://docs.aws.amazon.com/ses/latest/dg/receiving-email-receipt-rules-console-walkthrough.html)),
-so it serves the plain `"{slug}.{purpose}@<mail-domain>"` template on a
-subdomain too. This is what the hosted platform runs. The reference adapter is
-the SES receiving module in the `agent-harbor/infra` repository:
+An SES receipt rule whose recipient condition is a domain name matches every
+address at exactly that name: `mail.example.com` matches every address at
+`mail.example.com` and none at `example.com` or other subdomains
+([Amazon SES: receipt rules](https://docs.aws.amazon.com/ses/latest/dg/receiving-email-receipt-rules-console-walkthrough.html)).
+So it serves the plain `"{slug}.{purpose}@<mail-domain>"` template on a
+subdomain too. This is what the hosted platform runs. The reference
+implementation is the `inbound_email` block of the AWS root in the
+`agent-harbor/infra` repository, its Lambda adapter
+(`inbound_email_adapter.py`) and the "Agent Harbor Inbound Email" runbook:
 
 1. Verify the mail domain in SES in a region that supports receiving, and
-   point its MX at that region's inbound endpoint — only after the adapter key
-   is in place, or mail is deferred.
+   point its MX at that region's inbound endpoint only after the adapter key
+   is in place. SES accepts the mail either way; without a key the adapter
+   sends nothing, and the message waits in the failure queue until its stored
+   copy expires.
 2. Create a receipt rule with the mail domain as its only recipient, TLS
    required and spam scanning on, whose actions store the raw message in a
    private S3 bucket (encrypted, with a short expiry) and invoke a Lambda

@@ -3073,7 +3073,9 @@ impl TaskExecutor {
     /// the resume continuation forks from — and leave the session `Paused`
     /// (`Dormant`). A session launched outside this executor (a CLI launch in
     /// the user's terminal) is not signalled: its agent already ended the
-    /// parked turn, and the wake-up delivers the continuation to it.
+    /// parked turn and stays attached, and the wake-up delivers the
+    /// continuation into that live process
+    /// ([`Self::agent_process_ownership`]) rather than launching another.
     pub async fn park_task(&self, session_id: &str) -> anyhow::Result<bool> {
         let Some(session) = self.session_store.get_session(session_id).await? else {
             return Ok(false);
@@ -3090,6 +3092,36 @@ impl TaskExecutor {
             self.transition_session_status(session_id, SessionStatus::Paused, None).await?;
         }
         Ok(daemon_owned)
+    }
+
+    /// Who runs `session_id`'s agent process
+    /// ([`crate::dependencies::TaskController::agent_process_ownership`]): this
+    /// executor when it holds the process, an external launcher (a CLI launch
+    /// in the user's terminal) when one is attached through a registered
+    /// structured-prompt subscriber or a live recorder control connection,
+    /// and nobody otherwise.
+    pub async fn agent_process_ownership(
+        &self,
+        session_id: &str,
+    ) -> crate::dependencies::AgentProcessOwnership {
+        use crate::dependencies::AgentProcessOwnership;
+        if self.running_tasks.read().await.contains_key(session_id) {
+            return AgentProcessOwnership::DaemonManaged;
+        }
+        if self.prompt_subscribers.is_ready(session_id).await {
+            return AgentProcessOwnership::External;
+        }
+        let recorder_attached = self
+            .recorder_senders
+            .lock()
+            .await
+            .get(session_id)
+            .is_some_and(|sender| !sender.is_closed());
+        if recorder_attached {
+            AgentProcessOwnership::External
+        } else {
+            AgentProcessOwnership::NotRunning
+        }
     }
 
     /// Pause a running task through the runtime controller boundary.

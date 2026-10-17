@@ -679,6 +679,360 @@ impl AgentEventQueue {
         let remaining = usize::try_from(pending).unwrap_or(0).saturating_sub(events.len());
         Ok(Drained { events, remaining })
     }
+
+    /// The events `reader` would be handed next — at most `max_events`, oldest
+    /// first — **without** recording that it has them, together with the
+    /// reader's position they were read from.
+    ///
+    /// This is the first half of a **claim** for a reader that must decide
+    /// whether it can deliver before it consumes anything: the Active Proxy's
+    /// response note (`specs/Agent-Notification-Channel.md` § "Active Proxy
+    /// delivery", milestone M5) only knows it has a place to put events once
+    /// the response reaches a structured-item boundary, and an event it could
+    /// not place must stay queued. The second half is
+    /// [`Self::advance_reader_cursor`] from [`ReaderPeek::cursor`] to the last
+    /// event's id, which succeeds for exactly one claimant, so two peeks of
+    /// the same position cannot both deliver.
+    ///
+    /// A batch contains exactly what [`Self::drain_for_reader`] would hand
+    /// over from the same position. A reader that has never drained stands at
+    /// [`NO_EVENT_SEEN`]. Nothing is written.
+    pub async fn peek_for_reader(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        reader: &str,
+        max_events: usize,
+    ) -> Result<ReaderPeek, QueueError> {
+        self.peek_for_reader_above(org_id, session_id, reader, &[], max_events).await
+    }
+
+    /// [`Self::peek_for_reader`], skipping as well every event another reader
+    /// in `floors` has already delivered: the batch starts after the furthest
+    /// of `reader`'s own position and theirs. [`ReaderPeek::cursor`] is still
+    /// `reader`'s own position, the `expected` value of the claim.
+    ///
+    /// Two readers that deliver into the **same agent** use this to never hand
+    /// it one event twice: the Active Proxy note (`proxy-inject`) skips what
+    /// the session's own `ah agent monitor` has written out
+    /// ([`crate::agent_session_presence::MONITOR_DELIVERED_READER`]).
+    pub async fn peek_for_reader_above(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        reader: &str,
+        floors: &[&str],
+        max_events: usize,
+    ) -> Result<ReaderPeek, QueueError> {
+        // One snapshot for the cursors, the count and the rows, so they agree
+        // with each other.
+        let mut tx = self.pool.begin().await?;
+        let position = |name: &str| {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT last_id FROM agent_session_reader_cursors \
+                 WHERE org_id = ? AND session_id = ? AND reader = ?",
+            )
+            .bind(org_id.to_string())
+            .bind(session_id.to_string())
+            .bind(name.to_string())
+        };
+        let cursor: i64 =
+            position(reader).fetch_optional(&mut *tx).await?.unwrap_or(NO_EVENT_SEEN as i64);
+        let mut start = cursor;
+        for floor in floors {
+            if let Some(floor) = position(floor).fetch_optional(&mut *tx).await? {
+                start = start.max(floor);
+            }
+        }
+        let cursor_value = cursor;
+        let start_value = start;
+        let cursor = start;
+
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM agent_session_events \
+             WHERE org_id = ? AND session_id = ? AND id > ?",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(cursor)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let limit = i64::try_from(max_events).unwrap_or(i64::MAX);
+        let rows = sqlx::query(
+            "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
+                    correlation_id, retracted, supersedes \
+             FROM agent_session_events \
+             WHERE org_id = ? AND session_id = ? AND id > ? \
+             ORDER BY id ASC LIMIT ?",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(cursor)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let events = rows.iter().map(row_to_event).collect::<Result<Vec<_>, _>>()?;
+        let remaining = usize::try_from(pending).unwrap_or(0).saturating_sub(events.len());
+        Ok(ReaderPeek {
+            cursor: u64::try_from(cursor_value).unwrap_or(NO_EVENT_SEEN),
+            start: u64::try_from(start_value).unwrap_or(NO_EVENT_SEEN),
+            events,
+            remaining,
+        })
+    }
+
+    /// `reader`'s position: the last event id it has been handed
+    /// ([`NO_EVENT_SEEN`] when it never has).
+    pub async fn reader_position(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        reader: &str,
+    ) -> Result<EventId, QueueError> {
+        let last: Option<i64> = sqlx::query_scalar(
+            "SELECT last_id FROM agent_session_reader_cursors \
+             WHERE org_id = ? AND session_id = ? AND reader = ?",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(reader)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(last.map_or(NO_EVENT_SEEN, |last| {
+            u64::try_from(last).unwrap_or(NO_EVENT_SEEN)
+        }))
+    }
+
+    /// [`Self::advance_reader_cursor`] for a batch [`Self::peek_for_reader_above`]
+    /// showed, refused whenever the session's own `ah agent monitor` may be
+    /// delivering the same events into the same agent.
+    ///
+    /// Every check runs in **one write transaction**, after the writer lock is
+    /// taken, so it sees every write committed before it and none after:
+    ///
+    /// - the monitor is attached at `now` (a presence heartbeat younger than
+    ///   [`crate::agent_session_presence::MONITOR_PRESENCE_TTL`]):
+    ///   [`ClaimOutcome::MonitorAttached`];
+    /// - the claim follows the session's monitor bootstrap
+    ///   ([`BatchClaim::after_monitor_bootstrap`]) and no monitor of the
+    ///   session has ever recorded a delivery
+    ///   ([`crate::agent_session_presence::MONITOR_DELIVERED_READER`]): a
+    ///   monitor was started that may be streaming without being able to
+    ///   record it (a sandbox that denies it the database write), so nothing
+    ///   proves it is gone — [`ClaimOutcome::MonitorAttached`];
+    /// - a monitor has written out events past where the peeked batch starts
+    ///   ([`BatchClaim::start`]) since the peek: part of the batch is already
+    ///   in the agent — [`ClaimOutcome::Lost`], and a fresh peek starts after
+    ///   what the monitor delivered;
+    /// - the reader's own position moved since the peek: [`ClaimOutcome::Lost`].
+    ///
+    /// A monitor records how far it is about to write, and reads this reader's
+    /// position, in one write transaction of its own before every write
+    /// ([`crate::agent_session_presence::MonitorPresence::record_delivery`]),
+    /// so the two serialize: a claim that commits first is skipped by the
+    /// monitor, and a monitor record that commits first refuses the claim. No
+    /// event is both claimed and streamed, however long either side stalls.
+    pub async fn claim_unless_monitor_attached(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        reader: &str,
+        claim: BatchClaim,
+        now: DateTime<Utc>,
+    ) -> Result<ClaimOutcome, QueueError> {
+        let position = |value: EventId| i64::try_from(value).unwrap_or(i64::MAX);
+        let (expected, start, to) = (
+            position(claim.expected),
+            position(claim.start),
+            position(claim.to),
+        );
+        if to <= start || start < expected {
+            // Not a batch a peek can show: nothing to take.
+            return Ok(ClaimOutcome::Lost);
+        }
+        let stamp = now.to_rfc3339();
+        let mut tx = self.pool.begin().await?;
+        // Writer lock first (see `drain_for_reader`).
+        sqlx::query(
+            "INSERT INTO agent_session_reader_cursors \
+             (org_id, session_id, reader, last_id, updated_at) VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT (org_id, session_id, reader) DO UPDATE SET last_id = last_id",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(reader)
+        .bind(NO_EVENT_SEEN as i64)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await?;
+        let row = |name: &'static str| {
+            sqlx::query_as::<_, (i64, String)>(
+                "SELECT last_id, updated_at FROM agent_session_reader_cursors \
+                 WHERE org_id = ? AND session_id = ? AND reader = ?",
+            )
+            .bind(org_id.to_string())
+            .bind(session_id.to_string())
+            .bind(name)
+        };
+        let presence = row(crate::agent_session_presence::MONITOR_READER)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let delivered = row(crate::agent_session_presence::MONITOR_DELIVERED_READER)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let attached = presence.as_ref().is_some_and(|(_, heartbeat)| {
+            crate::agent_session_presence::heartbeat_is_fresh(heartbeat, now)
+        });
+        let bootstrapped_unseen = claim.after_monitor_bootstrap && delivered.is_none();
+        if attached || bootstrapped_unseen {
+            tx.commit().await?;
+            return Ok(ClaimOutcome::MonitorAttached);
+        }
+        if delivered.is_some_and(|(last, _)| last > start) {
+            tx.commit().await?;
+            return Ok(ClaimOutcome::Lost);
+        }
+        let moved = sqlx::query(
+            "UPDATE agent_session_reader_cursors SET last_id = ?, updated_at = ? \
+             WHERE org_id = ? AND session_id = ? AND reader = ? AND last_id = ?",
+        )
+        .bind(to)
+        .bind(&stamp)
+        .bind(org_id)
+        .bind(session_id)
+        .bind(reader)
+        .bind(expected)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        tx.commit().await?;
+        Ok(if moved {
+            ClaimOutcome::Claimed
+        } else {
+            ClaimOutcome::Lost
+        })
+    }
+
+    /// Move `reader`'s position from `expected` to `to`, only if it still
+    /// stands at `expected`; `true` when it moved.
+    ///
+    /// The compare-and-set half of a claim ([`Self::peek_for_reader`]): of two
+    /// claimants that peeked the same position, the first to advance wins and
+    /// the second is told `false` and must not deliver. Moving a position
+    /// **back** — `to < expected` — returns events to the queue; the proxy
+    /// does that only to undo its own claim when the note it claimed them for
+    /// could not be recorded, and the same compare-and-set keeps it from
+    /// undoing anyone else's progress.
+    ///
+    /// A reader with no position row stands at [`NO_EVENT_SEEN`]; advancing
+    /// it from there creates the row.
+    pub async fn advance_reader_cursor(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        reader: &str,
+        expected: EventId,
+        to: EventId,
+    ) -> Result<bool, QueueError> {
+        let expected = i64::try_from(expected).unwrap_or(i64::MAX);
+        let to = i64::try_from(to).unwrap_or(i64::MAX);
+        let now = Utc::now().to_rfc3339();
+        let mut tx = self.pool.begin().await?;
+        // Writer lock first (module docs on `drain_for_reader`): the row is
+        // created at the "never drained" position when it is missing, a no-op
+        // otherwise.
+        sqlx::query(
+            "INSERT INTO agent_session_reader_cursors \
+             (org_id, session_id, reader, last_id, updated_at) VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT (org_id, session_id, reader) DO UPDATE SET last_id = last_id",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(reader)
+        .bind(NO_EVENT_SEEN as i64)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        let moved = sqlx::query(
+            "UPDATE agent_session_reader_cursors SET last_id = ?, updated_at = ? \
+             WHERE org_id = ? AND session_id = ? AND reader = ? AND last_id = ?",
+        )
+        .bind(to)
+        .bind(&now)
+        .bind(org_id)
+        .bind(session_id)
+        .bind(reader)
+        .bind(expected)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        tx.commit().await?;
+        Ok(moved)
+    }
+}
+
+/// The claim of a batch [`AgentEventQueue::peek_for_reader_above`] showed, for
+/// [`AgentEventQueue::claim_unless_monitor_attached`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchClaim {
+    /// The reader's own position the batch was read from
+    /// ([`ReaderPeek::cursor`]): the compare of the compare-and-set.
+    pub expected: EventId,
+    /// Where the batch starts ([`ReaderPeek::start`]): the claim is refused
+    /// once a monitor of the session has delivered past it.
+    pub start: EventId,
+    /// The last event of the batch the claim takes.
+    pub to: EventId,
+    /// The session's monitor bootstrap has started a monitor, so the claim is
+    /// refused until a monitor of the session has recorded a delivery (one
+    /// that cannot record it may still be streaming).
+    pub after_monitor_bootstrap: bool,
+}
+
+impl BatchClaim {
+    /// The claim of `peek`'s batch through event `to`.
+    #[must_use]
+    pub fn of(peek: &ReaderPeek, to: EventId) -> Self {
+        Self {
+            expected: peek.cursor,
+            start: peek.start,
+            to,
+            after_monitor_bootstrap: false,
+        }
+    }
+}
+
+/// What [`AgentEventQueue::claim_unless_monitor_attached`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimOutcome {
+    /// The position moved: the claimant owns the batch.
+    Claimed,
+    /// Another claimant moved the position first; nothing was claimed.
+    Lost,
+    /// The session's own monitor is attached and delivers the events; nothing
+    /// was claimed.
+    MonitorAttached,
+}
+
+/// What [`AgentEventQueue::peek_for_reader`] found: the next batch for a
+/// reader, not yet claimed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReaderPeek {
+    /// The reader's position the batch was read from: the `expected` value of
+    /// the [`AgentEventQueue::advance_reader_cursor`] that claims it.
+    pub cursor: EventId,
+    /// Where the batch starts: the furthest of [`Self::cursor`] and the
+    /// positions of the readers it skips (`floors`). The claim that takes it
+    /// is refused once one of those moves past this.
+    pub start: EventId,
+    /// The events, oldest first.
+    pub events: Vec<NotificationEvent>,
+    /// How many further events were already waiting beyond this batch.
+    pub remaining: usize,
 }
 
 /// What [`AgentEventQueue::drain_for_reader`] handed a reader.

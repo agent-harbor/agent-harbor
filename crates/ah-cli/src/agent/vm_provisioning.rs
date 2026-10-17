@@ -316,6 +316,7 @@ impl AgentStartArgs {
             extra_mcp_servers: vec![],
             monitor_bootstrap: None,
             launch_affinity: Default::default(),
+            proxy_note: None,
             no_record: true,
             no_monitoring: false,
             no_viewer: true,

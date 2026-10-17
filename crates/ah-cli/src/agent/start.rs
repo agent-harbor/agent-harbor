@@ -298,16 +298,19 @@ pub(crate) fn bind_notification_drain_endpoint(
     Option<ah_agents::notification_capability::HookBinding>,
     Option<crate::notification_drain::NotificationDrainEndpoint>,
 ) {
-    use crate::notification_drain::{NotificationDrainEndpoint, NotificationDrainScope};
+    use crate::notification_drain::{
+        DrainReader, NotificationDrainEndpoint, NotificationDrainScope,
+    };
 
     let Some(binding) = binding else {
         return (None, None);
     };
-    let scope = NotificationDrainScope {
-        session_id: binding.session_id().to_string(),
-        org_id: binding.tenant().map_or_else(super::monitor::authenticated_org, str::to_string),
-        database: binding.database().to_path_buf(),
-    };
+    let scope = NotificationDrainScope::new(
+        binding.session_id(),
+        binding.tenant().map_or_else(super::monitor::authenticated_org, str::to_string),
+        binding.database(),
+        DrainReader::Hook,
+    );
     let endpoint = match NotificationDrainEndpoint::bind(scope) {
         Ok(endpoint) => endpoint,
         Err(error) => {
@@ -331,6 +334,49 @@ pub(crate) fn bind_notification_drain_endpoint(
                 "not binding the hook to its drain endpoint; it keeps the database route: {error}"
             );
             (Some(binding), None)
+        }
+    }
+}
+
+/// Bind a `proxy-inject` drain endpoint for the session's Active Proxy note
+/// (Agent Notification Channel M5) and point the note's spec at it.
+///
+/// The transparent-capture proxy runs inside the agent's sandbox, where the
+/// daemon database is read-only, so it cannot advance its reader cursor; the
+/// endpoint, bound here outside the sandbox and scoped to the spec's session
+/// and the `proxy-inject` reader, claims each note's events for it
+/// (`crate::notification_drain`). The scope — session, organization,
+/// database — is taken from the spec, so the note and its endpoint cannot
+/// disagree about which queue they drain. A failure to bind is logged and leaves the spec on the
+/// database route: the launch proceeds, because the agent's work is not the
+/// notification.
+#[cfg(target_os = "linux")]
+pub(crate) fn bind_proxy_note_drain_endpoint(
+    spec: &mut ah_domain_types::proxy_note::ProxyNoteSpec,
+) -> Option<crate::notification_drain::NotificationDrainEndpoint> {
+    use crate::notification_drain::{
+        DrainReader, NotificationDrainEndpoint, NotificationDrainScope,
+    };
+    let scope = NotificationDrainScope::new(
+        spec.session_id.clone(),
+        spec.org_id.clone(),
+        spec.database.clone(),
+        DrainReader::ProxyInject,
+    );
+    match NotificationDrainEndpoint::bind(scope) {
+        Ok(endpoint) => {
+            spec.endpoint = Some(endpoint.socket_path().to_path_buf());
+            Some(endpoint)
+        }
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "proxy_note",
+                session_id = %spec.session_id,
+                "could not bind the proxy note's drain endpoint; the proxy keeps the database \
+                 route, which the sandbox denies: {error:#}"
+            );
+            None
         }
     }
 }
@@ -497,6 +543,105 @@ pub(crate) async fn monitor_bootstrap_for_launch(
     };
     let launch = MonitorBootstrapLaunch::for_spec(&capability, &spec);
     Some((spec, launch))
+}
+
+/// The Active Proxy response note for this launch (Agent Notification Channel
+/// M5, `proxy-inject`; `specs/Agent-Notification-Channel.md` § "Active Proxy
+/// delivery (`proxy-inject`)"), or `None` when the session is delivered to
+/// some other way, or not at all.
+///
+/// The tier is the agent capability record's answer
+/// (`NotificationCapability::delivery_tier`):
+///
+/// - `proxy-inject` — no verified stream tool and no verified hook — gets the
+///   note as its delivery. An agent the record does not know falls back here,
+///   as the spec requires.
+/// - `native-stream` gets the note as its **fallback**: the monitor bootstrap
+///   only starts `ah agent monitor` on a request that offers the stream tool,
+///   which the provider can withhold (Claude Code's `Monitor` is gated
+///   server-side and deferred behind tool search). Until the session's own
+///   monitor is attached, the note delivers; once it is, the note's claims
+///   are refused, and the monitor starts after what the note delivered — the
+///   two readers share positions, so no event reaches the agent twice.
+/// - `native-hook` gets none: its hook reader delivers at the next tool call.
+///
+/// It needs an LLM API proxy in the session's path (`proxied`) and It needs an LLM API proxy in the session's path (`proxied`) and
+/// the session binding (`binding`: the session id and the absolute daemon
+/// database, resolved before the environment scrub).
+///
+/// The agent's `--version` decides the tier only for an agent with a
+/// verified row, so it is probed only for one, and only when no caller
+/// already probed it (`probed_version`). A failed probe reports no version,
+/// which degrades a verified row — and so selects `proxy-inject`, the
+/// fallback the record names for an unverified agent.
+pub(crate) async fn proxy_note_for_launch(
+    agent: AgentSoftware,
+    executor: &dyn AgentExecutor,
+    binding: Option<&ah_agents::notification_capability::HookBinding>,
+    proxied: bool,
+    probed_version: Option<Option<String>>,
+) -> Option<ah_domain_types::proxy_note::ProxyNoteSpec> {
+    use ah_agents::notification_capability::{
+        NotificationTier, VERIFIED_STREAM_WATCH_TOOLS, VERIFIED_VERSIONS,
+        notification_capability_for_key,
+    };
+    if !proxied {
+        return None;
+    }
+    let key = match notification_agent_type(agent) {
+        Some(agent_type) => ah_agents::agent_compaction::capability::agent_key(&agent_type),
+        None => agent.to_string(),
+    };
+    let has_verified_row = VERIFIED_VERSIONS.iter().any(|row| row.agent == key)
+        || VERIFIED_STREAM_WATCH_TOOLS.iter().any(|row| row.agent == key);
+    let version = match probed_version {
+        Some(version) => version,
+        None if has_verified_row => {
+            probe_agent_version(executor, AGENT_VERSION_PROBE_TIMEOUT).await
+        }
+        None => None,
+    };
+    let capability = notification_capability_for_key(&key, version.as_deref());
+    let tier = capability.delivery_tier(true);
+    if !matches!(
+        tier,
+        NotificationTier::ProxyInject | NotificationTier::NativeStream
+    ) {
+        return None;
+    }
+    let Some(binding) = binding else {
+        tracing::info!(
+            component = "ah-cli",
+            operation = "proxy_note",
+            agent = executor.name(),
+            "no session binding for the Active Proxy note; queued events stay queued"
+        );
+        return None;
+    };
+    let ledger = crate::agent_launchers::request_capture_out_dir(agent, binding.session_id())
+        .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE);
+    tracing::info!(
+        component = "ah-cli",
+        operation = "proxy_note",
+        agent = executor.name(),
+        reported_version = version.as_deref().unwrap_or_default(),
+        hook = capability.hook_degradation().unwrap_or_default(),
+        stream = capability.stream_degradation().unwrap_or_default(),
+        tier = tier.as_str(),
+        "the session gets the Active Proxy note (as its delivery for proxy-inject, as the \
+         fallback until its own monitor attaches for native-stream)"
+    );
+    Some(ah_domain_types::proxy_note::ProxyNoteSpec {
+        agent: key,
+        agent_version: version,
+        session_id: binding.session_id().to_string(),
+        // The organization the launch authenticated, as for the hook's
+        // binding and the monitor bootstrap, never the proxy's environment.
+        org_id: binding.tenant().map_or_else(super::monitor::authenticated_org, str::to_string),
+        database: binding.database().to_path_buf(),
+        ledger: Some(ledger),
+        endpoint: None,
+    })
 }
 
 /// Every agent `ah agent start` can run locally — for the questions that are
@@ -2512,6 +2657,15 @@ pub struct AgentStartArgs {
     #[arg(skip)]
     pub launch_affinity: LaunchAffinityState,
 
+    /// The Active Proxy response note resolved for this launch (Agent
+    /// Notification Channel M5, `proxy-inject`; [`proxy_note_for_launch`]),
+    /// handed to the LLM API proxy the session's traffic passes: the
+    /// transparent-capture wrapper's `--proxy-note`, or a managed proxy
+    /// session's `proxy_note`. Resolved by `run` before the environment
+    /// scrub, not a flag.
+    #[arg(skip)]
+    pub proxy_note: Option<ah_domain_types::proxy_note::ProxyNoteSpec>,
+
     /// Disable AHR session recording (recording is ON by default for launcher commands).
     ///
     /// When set, the agent runs directly without being wrapped in an `ah agent record`
@@ -2645,6 +2799,7 @@ const INTERNAL_ENV_VARS: &[&str] = &[
     // read (and reused for a matching session) before the scrub; the agent
     // reaches it only through its hook binding.
     crate::notification_drain::ENV_NOTIFICATION_DRAIN_SOCKET,
+    crate::notification_drain::ENV_NOTIFICATION_PROXY_DRAIN_SOCKET,
     crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
     // A session declaration for `ah sandbox`: inherited by the agent, it would
     // make every `ah sandbox` the agent runs host a drain endpoint for that
@@ -3393,6 +3548,12 @@ impl AgentStartArgs {
         // session's traffic passes, so it carries the monitor bootstrap.
         let proxy_args = match &self.monitor_bootstrap {
             Some(spec) => crate::agent_launchers::with_monitor_bootstrap_args(proxy_args, spec),
+            None => proxy_args,
+        };
+        // Agent Notification Channel M5: and the Active Proxy note, for a
+        // session whose tier is `proxy-inject`.
+        let proxy_args = match &self.proxy_note {
+            Some(spec) => crate::agent_launchers::with_proxy_note_args(proxy_args, spec),
             None => proxy_args,
         };
 
@@ -6215,6 +6376,16 @@ impl AgentStartArgs {
                 std::env::var(name).ok()
             })
         });
+        // The same for the Active Proxy note's `proxy-inject` endpoint (M5):
+        // an enclosing `ah sandbox` hosts one beside the hook's, for the
+        // transparent-capture proxy that runs in the sandbox with the agent.
+        let inherited_proxy_drain_socket = session_binding.as_ref().and_then(|binding| {
+            crate::notification_drain::inherited_endpoint_for(
+                crate::notification_drain::DrainReader::ProxyInject,
+                binding.session_id(),
+                |name| std::env::var(name).ok(),
+            )
+        });
         let session_binding = match inherited_drain_socket.as_deref() {
             Some(socket) => reuse_inherited_drain_endpoint(session_binding, socket),
             None => session_binding,
@@ -6267,6 +6438,50 @@ impl AgentStartArgs {
             }
             None => None,
         };
+        // Agent notification channel M5 (`proxy-inject`): for an agent with
+        // neither of the native tiers, the proxy appends the session's queued
+        // events to its responses as an Agent Harbor note.
+        self.proxy_note = proxy_note_for_launch(
+            agent_software,
+            agent.as_ref(),
+            session_binding.as_ref(),
+            proxied,
+            config
+                .notification_hook
+                .as_ref()
+                .map(|hook| hook.agent_version.clone())
+                .or_else(|| {
+                    self.monitor_bootstrap.as_ref().map(|spec| Some(spec.agent_version.clone()))
+                }),
+        )
+        .await;
+        // A transparent-capture proxy inside the local sandbox cannot write
+        // the daemon database, so its note claims events through a drain
+        // endpoint outside: the one an enclosing `ah sandbox` handed down,
+        // else one bound here.
+        #[cfg(target_os = "linux")]
+        let mut proxy_note_drain_endpoint = None;
+        #[cfg(target_os = "linux")]
+        let proxy_runs_in_local_sandbox = self.sandbox
+            && self.sandbox_type == "local"
+            && self.request_capture_should_wrap_agent(agent_software);
+        if let Some(spec) = self.proxy_note.as_mut() {
+            if let Some(socket) = inherited_proxy_drain_socket.as_ref() {
+                tracing::info!(
+                    component = "ah-cli",
+                    operation = "proxy_note",
+                    session_id = %spec.session_id,
+                    socket = %socket.display(),
+                    "the proxy note claims through the drain endpoint its enclosing launcher hosts"
+                );
+                spec.endpoint = Some(socket.clone());
+            } else {
+                #[cfg(target_os = "linux")]
+                if proxy_runs_in_local_sandbox {
+                    proxy_note_drain_endpoint = bind_proxy_note_drain_endpoint(spec);
+                }
+            }
+        }
 
         // Handle LLM API proxy configuration.
         if let Some(proxy_url) = &self.llm_api_proxy_url {
@@ -6943,6 +7158,25 @@ impl AgentStartArgs {
                          read-only"
                     );
                     ipc_endpoint_dirs.push(drain_dir);
+                }
+                // The Active Proxy note's endpoint (M5), for the
+                // transparent-capture proxy running in here with the agent.
+                let proxy_drain_dir = proxy_note_drain_endpoint
+                    .as_ref()
+                    .map(|endpoint| endpoint.socket_dir().to_path_buf())
+                    .or_else(|| {
+                        inherited_proxy_drain_socket
+                            .as_deref()
+                            .and_then(Path::parent)
+                            .map(Path::to_path_buf)
+                    });
+                if let Some(proxy_drain_dir) = proxy_drain_dir {
+                    tracing::info!(
+                        socket_dir = %proxy_drain_dir.display(),
+                        "Linux sandbox: carrying the proxy note's drain endpoint directory \
+                         read-only"
+                    );
+                    ipc_endpoint_dirs.push(proxy_drain_dir);
                 }
                 if let Some(socket) = session_fork_socket.as_ref() {
                     if let Some(dir) = socket.parent() {
@@ -7715,7 +7949,10 @@ impl AgentStartArgs {
             "session_account_binding": session_account_binding,
             // Agent Notification Channel M9: the proxy bootstraps `ah agent
             // monitor` on this session's first request (`null`: it does not).
-            "monitor_bootstrap": self.monitor_bootstrap
+            "monitor_bootstrap": self.monitor_bootstrap,
+            // Agent Notification Channel M5: the proxy appends the session's
+            // queued events to its responses (`null`: it does not).
+            "proxy_note": self.proxy_note
         });
 
         let response = client

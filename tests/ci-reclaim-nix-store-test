@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Behaviour of scripts/ci-reclaim-nix-store.sh: it collects Nix store garbage
+# only when the store's filesystem is below the threshold, and never fails
+# the job because a collection failed.
+#
+# Mock justification: `df` and `nix-collect-garbage` are replaced by stubs on
+# PATH. A test cannot put a real filesystem at an exact free-space figure on
+# either side of a threshold, and must not garbage-collect the real store,
+# which the runners share with their host. The stubs record their arguments;
+# the decision logic, argument parsing and messages are the script's own,
+# run unchanged.
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+script="${root}/scripts/ci-reclaim-nix-store.sh"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+mkdir -p "${work}/bin"
+# df -Pk <fs>: report FREE_KIB as the available column, or fail when it is
+# "fail".
+cat >"${work}/bin/df" <<'EOF'
+#!/usr/bin/env bash
+[[ "${FREE_KIB}" == fail ]] && exit 1
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+printf 'store 314572800 1 %s 79%% /\n' "${FREE_KIB}"
+EOF
+# nix-collect-garbage: record the arguments, exit with GC_EXIT.
+cat >"${work}/bin/nix-collect-garbage" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${GC_LOG}"
+exit "${GC_EXIT:-0}"
+EOF
+chmod +x "${work}/bin/df" "${work}/bin/nix-collect-garbage"
+
+failures=0
+fail() {
+  printf 'FAIL %s: %s\n' "$1" "$2" >&2
+  failures=$((failures + 1))
+}
+
+gib=$((1024 * 1024))
+
+# run FREE_KIB GC_EXIT ARGS... -> sets status, out, gc
+run() {
+  local free="$1" gc_exit="$2"
+  shift 2
+  : >"${work}/gc.log"
+  set +e
+  out="$(PATH="${work}/bin:${PATH}" FREE_KIB="$free" GC_EXIT="$gc_exit" \
+    GC_LOG="${work}/gc.log" "$script" "$@" 2>&1)"
+  status=$?
+  set -e
+  gc="$(cat "${work}/gc.log")"
+}
+
+run $((100 * gib)) 0 --min-free-gib 60 --generations-older-than 6h
+[[ $status -eq 0 ]] || fail plenty "exit $status: $out"
+[[ -z "$gc" ]] || fail plenty "collected with 100 GiB free over a 60 GiB threshold: $gc"
+[[ "$out" == *"100 GiB free"*"collecting nothing"* ]] || fail plenty "no explanation: $out"
+
+run $((60 * gib)) 0 --min-free-gib 60
+[[ -z "$gc" ]] || fail at-threshold "collected at exactly the threshold: $gc"
+
+run $((59 * gib)) 0 --min-free-gib 60 --generations-older-than 6h
+[[ $status -eq 0 ]] || fail low "exit $status: $out"
+[[ "$gc" == "--delete-older-than 6h" ]] || fail low "expected one collection with the given age, got: '$gc'"
+[[ "$out" == *"below 60 GiB"* ]] || fail low "no explanation: $out"
+
+run $((14 * gib)) 0
+[[ "$gc" == "--delete-older-than 2d" ]] || fail defaults "default threshold 15 GiB / age 2d not applied: '$gc'"
+run $((15 * gib)) 0
+[[ -z "$gc" ]] || fail defaults-plenty "collected with 15 GiB free under the default threshold: $gc"
+
+run fail 0 --min-free-gib 60
+[[ $status -eq 0 ]] || fail unreadable "exit $status: $out"
+[[ -n "$gc" ]] || fail unreadable "did not collect when free space could not be read"
+
+run $((1 * gib)) 1 --min-free-gib 60
+[[ $status -eq 0 ]] || fail gc-fails "a failed collection failed the job (exit $status)"
+[[ "$out" == *"warning: nix-collect-garbage failed"* ]] || fail gc-fails "failure not reported: $out"
+
+for bad in "--min-free-gib x" "--min-free-gib" "--generations-older-than 2days" "--generations-older-than" "--bogus"; do
+  read -r -a words <<<"$bad"
+  run $((1 * gib)) 0 "${words[@]}"
+  [[ $status -eq 2 ]] || fail "bad-args '$bad'" "expected exit 2, got $status: $out"
+  [[ -z "$gc" ]] || fail "bad-args '$bad'" "collected despite a usage error: $gc"
+done
+
+run $((1 * gib)) 0 --help
+[[ $status -eq 0 && "$out" == *"ci-reclaim-nix-store.sh [--min-free-gib N]"* ]] ||
+  fail help "usage not printed: $out"
+
+if [[ $failures -gt 0 ]]; then
+  exit 1
+fi
+echo "ci-reclaim-nix-store: collects only below the threshold, and never fails the job"

@@ -805,6 +805,17 @@ enum Commands {
         #[arg(long = "monitor-bootstrap", value_name = "JSON")]
         monitor_bootstrap: Option<String>,
 
+        /// The session's Active Proxy response note (Agent Notification
+        /// Channel M5, the `proxy-inject` tier), as the JSON of a
+        /// `ProxyNoteSpec` the launcher resolved from the agent's capability
+        /// record. Inference responses then carry the session's queued events
+        /// as an Agent Harbor note at a structured-item boundary, each note
+        /// recorded in the spec's ledger (default
+        /// `<out-dir>/synthesized-turns.jsonl`). A spec that does not parse or
+        /// validate is logged and ignored: the session runs without notes.
+        #[arg(long = "proxy-note", value_name = "JSON")]
+        proxy_note: Option<String>,
+
         /// Child command and arguments. Use `--` before the child command.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -1044,6 +1055,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             active_account_file,
             cache_affinity_ledger,
             monitor_bootstrap,
+            proxy_note,
             command,
         } => {
             let exit_code = run_raw_tls_mitm_launch(
@@ -1092,6 +1104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cache_affinity_ledger,
                 },
                 monitor_bootstrap,
+                proxy_note,
                 command,
             )
             .await?;
@@ -1573,6 +1586,44 @@ fn build_monitor_bootstrap(
     }
 }
 
+/// The session's response notes from `--proxy-note` (Agent Notification
+/// Channel M5), the ledger defaulting into the capture directory `out_dir`.
+/// `None` — logged — when the spec does not parse, does not validate, or its
+/// ledger cannot be opened: the session then runs without notes rather than
+/// failing to launch, since a notification channel is not a precondition of
+/// the agent's work.
+fn build_note_injector(
+    json: &str,
+    out_dir: &FsPath,
+) -> Option<std::sync::Arc<llm_api_proxy::notification_injection::NoteInjector>> {
+    let mut spec: ah_domain_types::proxy_note::ProxyNoteSpec = match serde_json::from_str(json) {
+        Ok(spec) => spec,
+        Err(error) => {
+            tracing::warn!(
+                component = "llm-api-proxy",
+                operation = "proxy_note",
+                "ignoring a --proxy-note spec that does not parse: {error}"
+            );
+            return None;
+        }
+    };
+    if spec.ledger.is_none() {
+        spec.ledger =
+            Some(out_dir.join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE));
+    }
+    match llm_api_proxy::notification_injection::NoteInjector::new(spec) {
+        Ok(injector) => Some(std::sync::Arc::new(injector)),
+        Err(error) => {
+            tracing::warn!(
+                component = "llm-api-proxy",
+                operation = "proxy_note",
+                "not adding notes to this session's responses: {error:#}"
+            );
+            None
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_raw_tls_mitm_launch(
     origins: Vec<SocketAddr>,
@@ -1600,6 +1651,7 @@ async fn run_raw_tls_mitm_launch(
     capture_attribution: llm_api_proxy::mitm::CaptureAttribution,
     account_cache_args: AccountCacheCliArgs,
     monitor_bootstrap_json: Option<String>,
+    proxy_note_json: Option<String>,
     command: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     // ---- THE SESSION TRUST CLASS IS RESOLVED FIRST, BEFORE ANY SIDE EFFECT ----
@@ -2054,6 +2106,8 @@ async fn run_raw_tls_mitm_launch(
     let monitor_bootstrap = monitor_bootstrap_json
         .as_deref()
         .and_then(|json| build_monitor_bootstrap(json, &out_dir));
+    let notification_injector =
+        proxy_note_json.as_deref().and_then(|json| build_note_injector(json, &out_dir));
 
     let proxy = TlsMitmProxy::bind(TlsMitmConfig {
         listen_addr: SocketAddr::new(bind_host, 0),
@@ -2075,6 +2129,7 @@ async fn run_raw_tls_mitm_launch(
         capture_attribution,
         account_cache,
         monitor_bootstrap: monitor_bootstrap.clone(),
+        notification_injector,
         task_tracker: Some(mitm_connection_tracker.clone()),
     })
     .await?;
@@ -2759,6 +2814,7 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         capture_attribution: Default::default(),
         account_cache: Default::default(),
         monitor_bootstrap: None,
+        notification_injector: None,
         task_tracker: None,
     })
     .await?;
@@ -3792,6 +3848,7 @@ data: [DONE]\n\n"
             ]),
             sse_data: Some(sse_data),
             serving_credential_account: None,
+            provider_original: None,
         };
     }
 
@@ -3819,6 +3876,7 @@ data: [DONE]\n\n"
         headers: HashMap::new(),
         sse_data: None,
         serving_credential_account: None,
+        provider_original: None,
     }
 }
 
@@ -5011,7 +5069,7 @@ async fn cursor_proxy_openai_request(
         .await?;
     if let Some(tx) = &state.event_tx {
         broadcast_llm_api_call_openai(
-            &response.payload,
+            response.provider_payload(),
             &request_id,
             message_count,
             response.serving_credential_account.as_deref(),
@@ -5984,6 +6042,7 @@ async fn handle_antigravity_stream_generate_content(
                 GeminiResponseEnvelope::AntiGravityCloudCode.sse_payload(&gemini_payload),
             ),
             serving_credential_account: None,
+            provider_original: None,
         });
     }
 
@@ -6092,6 +6151,7 @@ async fn handle_gemini_generate_content_inner(
                     ]),
                     sse_data: Some(response_envelope.sse_payload(&gemini_payload)),
                     serving_credential_account: None,
+                    provider_original: None,
                 });
             }
             return proxy_response_to_axum_response(ProxyResponse {
@@ -6100,6 +6160,7 @@ async fn handle_gemini_generate_content_inner(
                 headers: std::collections::HashMap::new(),
                 sse_data: None,
                 serving_credential_account: None,
+                provider_original: None,
             });
         }
     }
@@ -6136,6 +6197,7 @@ async fn handle_gemini_generate_content_inner(
                     ]),
                     sse_data: Some(response_envelope.sse_payload(&gemini_payload)),
                     serving_credential_account: None,
+                    provider_original: None,
                 })
             } else {
                 proxy_response_to_axum_response(ProxyResponse {
@@ -6144,6 +6206,7 @@ async fn handle_gemini_generate_content_inner(
                     headers: std::collections::HashMap::new(),
                     sse_data: None,
                     serving_credential_account: None,
+                    provider_original: None,
                 })
             }
         }
@@ -6240,16 +6303,20 @@ async fn handle_chat_completion(
         Ok(response) => {
             // Extract and broadcast expected events from the response
             if let Some(tx) = &event_tx {
-                if let Some(sse_data) = &response.sse_data {
+                if let Some(sse_data) = response.provider_sse_data() {
                     extract_and_broadcast_openai_chat_sse_events(sse_data, &request_id, tx);
                 } else {
-                    extract_and_broadcast_openai_events(&response.payload, &request_id, tx);
+                    extract_and_broadcast_openai_events(
+                        response.provider_payload(),
+                        &request_id,
+                        tx,
+                    );
                 }
 
                 // Capture full LLM request/response if enabled
                 if capture_all_llm_requests {
                     broadcast_llm_api_call_openai(
-                        &response.payload,
+                        response.provider_payload(),
                         &request_id,
                         message_count,
                         response.serving_credential_account.as_deref(),
@@ -6447,17 +6514,19 @@ async fn handle_prepare_session(
                     ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec,
                 >(spec.clone())
                 {
-                    Ok(spec) => match proxy_guard.register_monitor_bootstrap(api_key, spec).await {
-                        Ok(()) => "enabled".to_string(),
-                        Err(error) => {
-                            tracing::warn!(
-                                component = "llm-api-proxy",
-                                operation = "monitor_bootstrap",
-                                "not bootstrapping ah agent monitor for this session: {error:#}"
-                            );
-                            format!("disabled: {error:#}")
+                    Ok(spec) => {
+                        match proxy_guard.register_monitor_bootstrap(api_key.clone(), spec).await {
+                            Ok(()) => "enabled".to_string(),
+                            Err(error) => {
+                                tracing::warn!(
+                                    component = "llm-api-proxy",
+                                    operation = "monitor_bootstrap",
+                                    "not bootstrapping ah agent monitor for this session: {error:#}"
+                                );
+                                format!("disabled: {error:#}")
+                            }
                         }
-                    },
+                    }
                     Err(error) => {
                         tracing::warn!(
                             component = "llm-api-proxy",
@@ -6468,11 +6537,42 @@ async fn handle_prepare_session(
                     }
                 },
             };
+            // Agent Notification Channel M5: the session's response notes, when
+            // the launcher resolved the `proxy-inject` tier for it. Like the
+            // bootstrap, a refused spec is reported, never a failed session.
+            let proxy_note = match body.get("proxy_note") {
+                None | Some(serde_json::Value::Null) => "absent".to_string(),
+                Some(spec) => match serde_json::from_value::<
+                    ah_domain_types::proxy_note::ProxyNoteSpec,
+                >(spec.clone())
+                {
+                    Ok(spec) => match proxy_guard.register_note_injector(api_key, spec).await {
+                        Ok(()) => "enabled".to_string(),
+                        Err(error) => {
+                            tracing::warn!(
+                                component = "llm-api-proxy",
+                                operation = "proxy_note",
+                                "not adding notes to this session's responses: {error:#}"
+                            );
+                            format!("disabled: {error:#}")
+                        }
+                    },
+                    Err(error) => {
+                        tracing::warn!(
+                            component = "llm-api-proxy",
+                            operation = "proxy_note",
+                            "ignoring a proxy_note spec that does not parse: {error}"
+                        );
+                        format!("disabled: {error}")
+                    }
+                },
+            };
             axum::response::Json(serde_json::json!({
                 "status": "success",
                 "session_id": session_id,
                 "expires_at": expires_at.to_rfc3339(),
-                "monitor_bootstrap": monitor_bootstrap
+                "monitor_bootstrap": monitor_bootstrap,
+                "proxy_note": proxy_note
             }))
         }
         Err(e) => {
@@ -6770,11 +6870,11 @@ async fn handle_openai_responses(
                 );
                 // Extract and broadcast expected events from SSE data or JSON payload.
                 // For Responses API, we need to handle both streaming SSE and non-streaming JSON.
-                if let Some(sse_data) = &response.sse_data {
+                if let Some(sse_data) = response.provider_sse_data() {
                     extract_and_broadcast_openai_responses_sse_events(sse_data, &request_id, tx);
                 } else {
                     extract_and_broadcast_openai_responses_events(
-                        &response.payload,
+                        response.provider_payload(),
                         &request_id,
                         tx,
                     );
@@ -7011,7 +7111,7 @@ async fn handle_openai_responses_websocket(
                         &request_id,
                         tx,
                     );
-                    if let Some(sse_data) = &response.sse_data {
+                    if let Some(sse_data) = response.provider_sse_data() {
                         extract_and_broadcast_openai_responses_sse_events(
                             sse_data,
                             &request_id,
@@ -7019,7 +7119,7 @@ async fn handle_openai_responses_websocket(
                         );
                     } else {
                         extract_and_broadcast_openai_responses_events(
-                            &response.payload,
+                            response.provider_payload(),
                             &request_id,
                             tx,
                         );
@@ -7497,16 +7597,20 @@ async fn handle_anthropic_messages(
             // For streaming responses, SSE data contains the events; for non-streaming,
             // the payload contains the complete message with tool_use blocks.
             if let Some(tx) = event_tx.as_ref().filter(|_| !synthesized) {
-                if let Some(sse_data) = &response.sse_data {
+                if let Some(sse_data) = response.provider_sse_data() {
                     extract_and_broadcast_anthropic_sse_events(sse_data, &request_id, tx);
                 } else {
-                    extract_and_broadcast_anthropic_events(&response.payload, &request_id, tx);
+                    extract_and_broadcast_anthropic_events(
+                        response.provider_payload(),
+                        &request_id,
+                        tx,
+                    );
                 }
 
                 // Capture full LLM request/response if enabled
                 if capture_all_llm_requests {
                     broadcast_llm_api_call_anthropic(
-                        &response.payload,
+                        response.provider_payload(),
                         &request_id,
                         message_count,
                         response.serving_credential_account.as_deref(),

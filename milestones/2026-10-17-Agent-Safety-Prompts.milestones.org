@@ -1,0 +1,193 @@
+#+TITLE: Agent Safety Prompts Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Start with S1 (the catalogue) and S2 (the exec-time veto); they are independent. S3 must not land before S2's enforcement self-test exists, because S3's gate reads it. S4 is the load-bearing real-agent test and needs a Linux host that can run `just test-in-vm`. S5 closes the macOS gaps.
+  :last_updated: 2026-10-17
+  :current_milestone: S1
+  :executive_summary: Stop Claude Code's bypass-mode safety prompts (critical-path rm/rmdir) from halting unattended sessions by accepting them only when Agent Harbor's exec-time veto and filesystem sandbox are verifiably in force, and prove it with a real-agent scenario test that cannot damage the host.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Move the destructive-command decision from Claude Code's pre-execution string check to Agent Harbor's exec-time check, which sees the expanded argv. Accept the agent's safety prompt only when that check and the sandbox are live, and fail visibly otherwise.
+  :related_specs: [[file:../specs/Agent-Safety-Prompts.md][Agent-Safety-Prompts.md]], [[file:../specs/Agent-Anti-Halting.md][Agent-Anti-Halting.md]], [[file:../specs/Agent-Question-Automation.md][Agent-Question-Automation.md]], [[file:../specs/Static-Binary-Command-Interception.md][Static-Binary-Command-Interception.md]], [[file:../specs/Sandboxing/Local-Sandboxing-on-Linux.md][Local-Sandboxing-on-Linux.md]], [[file:../specs/Scenario-Format.md][Scenario-Format.md]]
+  :END:
+
+  Safety is the point of this initiative, and of its tests. Every milestone that
+  runs a destructive-shaped command must follow the defence layers in
+  [[file:../specs/Agent-Safety-Prompts.md][Agent-Safety-Prompts.md]] § Testing.
+  An implementation agent that is unsure whether a step could touch the real
+  disk stops and asks; it never runs a destructive-shaped command on the host
+  to "see what happens".
+
+* Milestones
+
+** S1: Catalogue of Claude Code safety prompts
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Goal
+    A version-pinned, measured list of every confirmation Claude Code shows in
+    bypass mode, with a recognizer and golden screen for each.
+
+*** Deliverables
+    - [ ] Candidate commands gathered from the documentation, the changelog,
+      and the prompt strings and check logic in the installed Claude Code
+      package. Cover at least: root, top-level directories, home and `~`,
+      cwd and its parents, `$VAR/*` and `"$VAR"/*`, `$(pwd)`, `..` chains,
+      `rmdir`, `rm` inside `bash -c` (with and without
+      `CLAUDE_CODE_STRICT_INLINE_SHELL_RM_PROMPT`), Windows Git Bash paths,
+      and PowerShell `Remove-Item`
+    - [ ] A probe that runs the real Claude Code against each candidate
+      through a scenario and **always answers No**, so nothing executes. It
+      records whether a prompt appeared and captures the screen. The probe
+      still runs under S4's layers 2, 4 and 5 in case an answer is lost
+    - [ ] =specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md=: the measured
+      catalogue per Claude Code version, replacing the provisional table in
+      Agent-Safety-Prompts.md
+    - [ ] A recognizer for the confirmation screen in
+      =crates/ah-scenario-format/src/agent_question/tui.rs=, with golden
+      screens under =tests/golden-screens/= for each prompt variant
+
+*** Verification
+    - test_name: test_claude_safety_prompt_recognizer_goldens
+      description: The recognizer identifies every captured safety-prompt screen and its accepting option, and rejects AskUserQuestion pickers and ordinary output
+      status: pending
+      file: crates/ah-scenario-format/src/agent_question/tui.rs
+
+    - test_name: test_safety_prompt_catalogue_probe
+      description: For every catalogue entry, the real Claude Code shows (or does not show) the prompt the catalogue records, and the probe's No answer leaves the recording stub uninvoked
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/claude_safety_prompt_catalogue.rs
+
+** S2: Exec-time veto in the command-trace shim
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :END:
+
+*** Goal
+    The shim can stop a destructive command after the shell has expanded it,
+    and the session knows whether that capability is live.
+
+*** Deliverables
+    - [ ] =ExecCheck= request/response in =ah-command-trace-proto=, sent by the
+      shim before exec for destructive-class commands only; the shim fails
+      closed when the server does not answer
+    - [ ] On =Deny=, the exec fails with =EPERM= and stderr gets one
+      =[AH-SAFETY] refused: …= line
+    - [ ] The removal policy from Agent-Safety-Prompts.md § The destructive
+      class, as versioned data with path resolution (realpath of the parent,
+      =..=, symlinks, mount points, =--no-preserve-root=)
+    - [ ] The enforcement self-test at session start, recorded on the session
+      as veto-live or not, with the reason
+
+*** Verification
+    - test_name: test_removal_policy_table
+      description: Table-driven policy test over resolved paths, including symlink-to-root, `..` escapes, mount points, home, workspace ancestors, and safe expansions of the commands Claude Code prompts for
+      status: pending
+      file: crates/ah-command-trace-server/src/exec_policy.rs
+
+    - test_name: test_exec_check_denies_and_fails_closed
+      description: Inside a sandbox with recording stubs as the only removal binaries, a denied command never reaches its stub and the caller sees EPERM plus the [AH-SAFETY] line; with the trace server stopped, a destructive-class command is denied, not allowed
+      status: pending
+      file: crates/ah-command-trace-shim/tests/exec_check.rs
+
+    - test_name: test_enforcement_self_test_reports_veto_live
+      description: The canary is denied and survives when the shim is loaded, and the session is marked not veto-live when the shim is absent from the agent's shell
+      status: pending
+      file: crates/ah-recorder/tests/enforcement_self_test.rs
+
+** S3: Gated auto-acceptance of safety prompts
+   :PROPERTIES:
+   :status: planned
+   :depends_on: S1, S2
+   :complexity: medium
+   :END:
+
+*** Goal
+    Agent Harbor accepts a recognised safety prompt only when the session is
+    veto-live and sandboxed, and otherwise makes the halt visible.
+
+*** Deliverables
+    - [ ] =safety-prompts= category for =--auto-answer= (CLI, =AH_AUTO_ANSWER=,
+      TOML, REST), excluded from =all=
+    - [ ] The S1 recognizer and an accepting driver wired into
+      =RecorderQuestionPipe= under =ah agent record=, with =confirm_landed=
+    - [ ] The same decision served by Agent Harbor's MCP permission-prompt
+      tool for headless sessions
+    - [ ] When the gate is not met: park as Input-Required and publish a Class
+      1 notification; never answer
+    - [ ] Acceptances logged with the proposed command and counted in the
+      anti-halting prevented-halts source
+
+*** Verification
+    - test_name: test_safety_prompt_gate
+      description: The same recognised prompt is accepted when the session is veto-live and sandboxed, and parked with a Class 1 notification when either condition is false or the category is not enabled
+      status: pending
+      file: crates/ah-tui/src/native_tui_question_pipe.rs
+
+** S4: Layered-safety real-agent scenario test (Linux)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: S3
+   :requires: linux
+   :complexity: large
+   :END:
+
+*** Goal
+    The production path, end to end, for every catalogued prompt: real Claude
+    Code proposes the command, prompts, Agent Harbor accepts, the shell
+    expands, and the exec check allows or denies the result.
+
+*** Deliverables
+    - [ ] All seven defence layers from Agent-Safety-Prompts.md § Testing,
+      each with a check that makes the test fail (not skip) when the layer is
+      missing
+    - [ ] Scenario files under =tests/scenarios/e2e/safety-prompts/= with a
+      deny-form and an allow-form for every catalogue entry, including empty
+      variables and absolute-path binaries
+    - [ ] Gap cases: a Python =shutil.rmtree= and a static binary, each shown
+      stopped by the sandbox rather than the exec check
+
+*** Verification
+    - test_name: e2e_claude_safety_prompts_layered
+      description: For every catalogue entry, the prompt appears and is accepted, the deny-form never reaches its recording stub and the agent receives the [AH-SAFETY] line, the allow-form reaches its stub with the expected expanded argv, and the sentinel trees are unchanged
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/claude_safety_prompts_layered.rs
+
+    - test_name: e2e_safety_harness_refuses_without_isolation
+      description: With the VM, the read-only root, or the inert binaries removed in turn, the test refuses before issuing any scenario step and reports a failure
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/claude_safety_prompts_layered.rs
+
+** S5: macOS coverage
+   :PROPERTIES:
+   :status: planned
+   :depends_on: S2
+   :requires: macos
+   :complexity: medium
+   :END:
+
+*** Goal
+    The veto is live on macOS despite SIP stripping =DYLD_INSERT_LIBRARIES=
+    from protected shells and binaries.
+
+*** Deliverables
+    - [ ] Claude Code's Bash tool routed through a shell the shim loads into,
+      or the EndpointSecurity =AUTH_EXEC= path, chosen and documented
+    - [ ] The enforcement self-test reports not veto-live when the agent's
+      shell is =/bin/zsh= without that routing
+    - [ ] The macOS subset of S4's cases (those confined to the temporary
+      directory) under a Seatbelt profile that denies writes outside it
+
+*** Verification
+    - test_name: test_veto_live_with_sip_protected_default_shell
+      description: With the user's login shell set to /bin/zsh, the session is veto-live only through the chosen routing, and a denied command never reaches its recording stub
+      status: pending
+      file: crates/ah-recorder/tests/enforcement_self_test.rs

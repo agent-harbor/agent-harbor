@@ -263,6 +263,24 @@ pub enum ResumeMaterialization {
     LocalFilesystemFork,
 }
 
+/// Who runs a session's agent process right now, as far as the controller can
+/// see ([`TaskController::agent_process_ownership`], `RAR5` wake-up).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AgentProcessOwnership {
+    /// No agent process is attached to the session: a continuation must launch
+    /// one.
+    NotRunning,
+    /// The controller's executor launched the process and can retire it
+    /// ([`TaskController::park_task`]).
+    DaemonManaged,
+    /// A live process the controller did not launch — an `ah agent start` in
+    /// the user's terminal, recorded into the daemon — is attached through its
+    /// structured-prompt subscriber or recorder control connection. The
+    /// controller cannot retire it, so it must not be duplicated: input for the
+    /// session is delivered into that process.
+    External,
+}
+
 /// A workspace hand-over ([`TaskController::transfer_workspace`]) the
 /// controller refused because it would put two sessions in one workspace or
 /// leak one: the predecessor already handed its workspace to another
@@ -303,6 +321,15 @@ pub trait TaskController: Send + Sync {
     /// processes have nothing to retire.
     async fn park_task(&self, _session_id: &str) -> anyhow::Result<bool> {
         Ok(false)
+    }
+
+    /// Who runs `session_id`'s agent process (`RAR5`): the rate-limit wake-up
+    /// worker delivers the reset continuation into a live
+    /// [`AgentProcessOwnership::External`] process instead of launching a
+    /// second one. Controllers that own and observe no processes report
+    /// [`AgentProcessOwnership::NotRunning`].
+    async fn agent_process_ownership(&self, _session_id: &str) -> AgentProcessOwnership {
+        AgentProcessOwnership::NotRunning
     }
 
     /// Reserve the complete dormant-resume recipe before it can allocate a
@@ -565,6 +592,10 @@ impl TaskController for TaskExecutor {
 
     async fn park_task(&self, session_id: &str) -> anyhow::Result<bool> {
         self.park_task(session_id).await
+    }
+
+    async fn agent_process_ownership(&self, session_id: &str) -> AgentProcessOwnership {
+        self.agent_process_ownership(session_id).await
     }
 
     async fn reserve_resumed_task(

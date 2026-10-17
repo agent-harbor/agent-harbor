@@ -331,6 +331,7 @@ impl Proxy {
             capture_attribution: Default::default(),
             account_cache: Default::default(),
             monitor_bootstrap: Some(Arc::new(bootstrap)),
+            notification_injector: None,
             task_tracker: None,
         })
         .await
